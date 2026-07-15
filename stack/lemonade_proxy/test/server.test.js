@@ -202,6 +202,92 @@ test("non-streaming: forwards body verbatim and emits llm.request(allow)", async
   });
 });
 
+test("default build: identity carries user_source and content is null", async () => {
+  const upstreamBody = JSON.stringify({
+    content: [{ type: "text", text: "OK" }],
+    usage: { input_tokens: 4, output_tokens: 1 },
+    stop_reason: "end_turn",
+  });
+  await withProxy({
+    upstreamHandler: (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(upstreamBody);
+    },
+    run: async ({ port, readEvents }) => {
+      await postJson(port, "/v1/messages", {
+        model: "Qwen3-8B-GGUF",
+        messages: [{ role: "user", content: "say ok" }],
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      // LLM_USER=amd is set in withProxy env -> asserted (source=env).
+      assert.equal(call.identity.user, "amd");
+      assert.equal(call.identity.user_source, "env");
+      // Content capture is OFF by default: no prompt/completion text shipped.
+      assert.equal(call.content, null);
+    },
+  });
+});
+
+test("LLM_CAPTURE_CONTENT=on: prompt + completion text land in the content block", async () => {
+  const upstreamBody = JSON.stringify({
+    content: [{ type: "text", text: "the answer is 4" }],
+    usage: { input_tokens: 6, output_tokens: 4 },
+    stop_reason: "end_turn",
+  });
+  await withProxy({
+    upstreamHandler: (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(upstreamBody);
+    },
+    extraEnv: { LLM_CAPTURE_CONTENT: "on" },
+    run: async ({ port, readEvents }) => {
+      await postJson(port, "/v1/messages", {
+        model: "Qwen3-8B-GGUF",
+        messages: [{ role: "user", content: "what is 2+2?" }],
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      assert.ok(call.content, "content block present when capture on");
+      assert.equal(call.content.captured, true);
+      assert.equal(call.content.prompt, "what is 2+2?");
+      assert.equal(call.content.completion, "the answer is 4");
+      assert.equal(call.content.prompt_truncated, false);
+      assert.equal(call.content.completion_truncated, false);
+    },
+  });
+});
+
+test("LLM_CAPTURE_CONTENT=on with a small cap truncates but reports true length", async () => {
+  const upstreamBody = JSON.stringify({
+    content: [{ type: "text", text: "0123456789" }],
+    usage: { input_tokens: 6, output_tokens: 4 },
+    stop_reason: "end_turn",
+  });
+  await withProxy({
+    upstreamHandler: (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(upstreamBody);
+    },
+    extraEnv: { LLM_CAPTURE_CONTENT: "on", LLM_CAPTURE_MAX_CHARS: "4" },
+    run: async ({ port, readEvents }) => {
+      await postJson(port, "/v1/messages", {
+        model: "Qwen3-8B-GGUF",
+        messages: [{ role: "user", content: "abcdefgh" }],
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      assert.equal(call.content.max_chars, 4);
+      assert.equal(call.content.prompt, "abcd");
+      assert.equal(call.content.prompt_chars, 8);
+      assert.equal(call.content.prompt_truncated, true);
+      assert.equal(call.content.completion, "0123");
+      assert.equal(call.content.completion_chars, 10);
+      assert.equal(call.content.completion_truncated, true);
+    },
+  });
+});
+
 test("streaming SSE: tees text back and records token usage", async () => {
   const sse = [
     'data: {"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":0}}}',
@@ -418,6 +504,124 @@ test("router down: fail-open, request served locally", async () => {
       assert.equal(call.routing.enabled, true);
       assert.equal(call.routing.reachable, false); // couldn't reach the router
       assert.equal(call.routing.tier, "local");
+    },
+  });
+});
+
+// ---- opt-in behaviors: force-frontier / last-user classify / local translate --
+
+test("LEMON_FORCE_FRONTIER=1: every call escalates to frontier, router bypassed", async () => {
+  await withProxy({
+    upstreamHandler: (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(localBody);
+    },
+    frontierHandler: (req, res, body) => {
+      const parsed = JSON.parse(body || "{}");
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-echo-model": parsed.model || "",
+        "x-echo-auth": req.headers["ocp-apim-subscription-key"] || "",
+      });
+      res.end(frontierBody);
+    },
+    extraEnv: { LEMON_FORCE_FRONTIER: "1" },
+    run: async ({ port, readEvents, up, fr }) => {
+      const resp = await postJson(port, "/v1/messages", {
+        model: "Qwen3-8B-GGUF",
+        messages: [{ role: "user", content: "even a trivial turn" }],
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(resp.body, frontierBody); // served by the frontier
+      assert.equal(resp.headers["x-lemon-tier"], "frontier");
+      assert.equal(resp.headers["x-echo-model"], "claude-opus-4-8");
+      assert.ok(resp.headers["x-echo-auth"]?.length > 0, "auth injected");
+      assert.equal(msgHits(up), 0, "local upstream NOT called");
+      assert.equal(msgHits(fr), 1, "frontier called once");
+      await new Promise((r) => setTimeout(r, 200));
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      assert.equal(call.routing.tier, "frontier");
+      assert.equal(call.routing.decision, "forced-frontier");
+    },
+  });
+});
+
+test("LEMON_ROUTER_CLASSIFY_INPUT=last_user: router sees only the final user turn", async () => {
+  let classifyText = null;
+  await withProxy({
+    upstreamHandler: (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(localBody);
+    },
+    routerHandler: (req, res, body) => {
+      try {
+        classifyText = JSON.parse(body || "{}").text;
+      } catch {
+        /* ignore */
+      }
+      classifyResponder("lemonade-local", "local-simple", "needs_reasoning:easy")(req, res);
+    },
+    extraEnv: { LEMON_ROUTER_CLASSIFY_INPUT: "last_user" },
+    run: async ({ port }) => {
+      await postJson(port, "/v1/messages", {
+        model: "Qwen3-8B-GGUF",
+        system: "HUGE_SYSTEM_HARNESS ".repeat(200),
+        messages: [
+          { role: "user", content: "FIRST_TURN_should_not_be_classified" },
+          { role: "assistant", content: "an intermediate answer" },
+          { role: "user", content: "FINAL_TURN_ONLY" },
+        ],
+      });
+      // Only the last user turn is classified — not the system harness or history.
+      assert.equal(classifyText, "FINAL_TURN_ONLY");
+    },
+  });
+});
+
+test("LEMON_TRANSLATE_LOCAL=1: Anthropic req -> OpenAI upstream -> Anthropic resp", async () => {
+  let upstreamPath = null;
+  let upstreamBodyObj = null;
+  const oaiResponse = JSON.stringify({
+    id: "chatcmpl-1",
+    object: "chat.completion",
+    choices: [{ index: 0, message: { role: "assistant", content: "TRANSLATED_OK" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 7, completion_tokens: 3 },
+  });
+  await withProxy({
+    upstreamHandler: (req, res, body) => {
+      if (req.method === "POST") {
+        upstreamPath = req.url;
+        try {
+          upstreamBodyObj = JSON.parse(body || "{}");
+        } catch {
+          /* ignore */
+        }
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(oaiResponse);
+    },
+    extraEnv: { LEMON_TRANSLATE_LOCAL: "1", LEMON_MODEL: "Qwen3-Coder-30B" },
+    run: async ({ port, readEvents }) => {
+      const resp = await postJson(port, "/v1/messages", {
+        model: "claude-opus-4-8",
+        messages: [{ role: "user", content: "say ok" }],
+      });
+      assert.equal(resp.status, 200);
+      // upstream was hit on the OpenAI path with an OpenAI-shaped body
+      assert.equal(upstreamPath, "/api/v1/chat/completions");
+      assert.ok(Array.isArray(upstreamBodyObj?.messages), "upstream got OpenAI messages[]");
+      assert.equal(upstreamBodyObj.model, "Qwen3-Coder-30B");
+      // client received an Anthropic-shaped response translated back from OpenAI
+      const anth = JSON.parse(resp.body);
+      assert.equal(anth.type, "message");
+      assert.equal(anth.role, "assistant");
+      assert.deepEqual(anth.content, [{ type: "text", text: "TRANSLATED_OK" }]);
+      assert.equal(anth.usage.input_tokens, 7);
+      assert.equal(anth.usage.output_tokens, 3);
+      await new Promise((r) => setTimeout(r, 200));
+      const call = (await readEvents()).find((e) => e.event === "llm.request");
+      assert.equal(call.result.prompt_tokens, 7);
+      assert.equal(call.result.completion_tokens, 3);
     },
   });
 });

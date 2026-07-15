@@ -35,8 +35,10 @@ import {
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  contentBlock,
 } from "./llm_events.js";
 import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
+import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 
 const cfg = {
   port: Number(process.env.LEMON_PROXY_PORT || 13399),
@@ -50,10 +52,39 @@ const cfg = {
   splunkSink: process.env.SPLUNK_SINK || null,
   splunkHecUrl: process.env.SPLUNK_HEC_URL || null,
   splunkHecToken: process.env.SPLUNK_HEC_TOKEN || "fake-token",
+  // Content capture (Cisco ask): also land the raw user prompt + LLM answer in
+  // the llm.request event. OFF by default — this ships potentially sensitive text
+  // to the audit index. Each side is truncated to captureMaxChars.
+  captureContent: process.env.LLM_CAPTURE_CONTENT === "on",
+  // Use an explicit > 0 guard: Number("0") is falsy so || 8192 would silently
+  // ignore LLM_CAPTURE_MAX_CHARS=0 (which means "truncate to nothing").
+  captureMaxChars: (Number(process.env.LLM_CAPTURE_MAX_CHARS) > 0
+    ? Number(process.env.LLM_CAPTURE_MAX_CHARS)
+    : 8192),
   // vLLM Semantic Router: consult the classify API per prompt, escalate hard
   // prompts to the frontier tier. Off by default (proxy stays a pure passthrough).
   routerEnabled: process.env.LEMON_ROUTER === "on",
   routerUrl: process.env.SEMANTIC_ROUTER_URL || "http://127.0.0.1:8088",
+  // Bypass the router and send EVERY call to the frontier tier (the A/B
+  // "frontier-only" baseline arm). Off by default. Opt-in: LEMON_FORCE_FRONTIER=1.
+  forceFrontier: process.env.LEMON_FORCE_FRONTIER === "1",
+  // Which text the router classifies: "full" (whole flattened prompt — default,
+  // preserves the original behavior) or "last_user" (just the final user turn,
+  // the task actually being asked). Classifying the full ~35KB agent harness
+  // drowns the difficulty signal; last_user is what anthropic.js documents as the
+  // intended classify input. Opt-in via LEMON_ROUTER_CLASSIFY_INPUT=last_user.
+  routerClassifyInput: process.env.LEMON_ROUTER_CLASSIFY_INPUT === "last_user" ? "last_user" : "full",
+  // Router classify timeout override (ms, 0 => library default 5s). CPU-only
+  // nodes need longer because the embedding classify shares cores with local
+  // inference. Set via ROUTER_CLASSIFY_TIMEOUT_MS.
+  routerClassifyTimeoutMs: Number(process.env.ROUTER_CLASSIFY_TIMEOUT_MS || 0) || undefined,
+  // Translate the LOCAL tier between the Anthropic Messages API and the OpenAI
+  // Chat Completions API (off by default). Needed where the local Lemonade build
+  // serves only OpenAI (CPU llama.cpp). The frontier tier is never translated.
+  // Opt-in via LEMON_TRANSLATE_LOCAL=1.
+  translateLocal: process.env.LEMON_TRANSLATE_LOCAL === "1",
+  lemonadeOpenAIPath: process.env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions",
+  localModel: process.env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF",
   // Frontier tier (configurable): default = AMD LLM Gateway (Anthropic-compatible,
   // like Lemonade). For Anthropic direct set FRONTIER_UPSTREAM=https://api.anthropic.com,
   // FRONTIER_AUTH_HEADER=x-api-key, FRONTIER_MODEL=claude-haiku-4-5-20251001.
@@ -90,6 +121,7 @@ const router = new SemanticRouterClient({
   enabled: cfg.routerEnabled,
   apiUrl: cfg.routerUrl,
   frontierModel: cfg.frontierModel,
+  timeoutMs: cfg.routerClassifyTimeoutMs,
 });
 // Frontier escalation is only possible when a frontier auth key is configured;
 // without it, a "frontier" decision still routes local (fail-safe) but is
@@ -146,6 +178,7 @@ async function handle(req, res) {
   await ensureStarted();
   const seq = identity.nextSeq();
   const started = Date.now();
+  const endpoint = url.split("?")[0];
 
   let reqInfo = { model: "unknown", stream: false, messages: 0, promptText: "" };
   let reqBody = null;
@@ -163,6 +196,8 @@ async function handle(req, res) {
   // 1. Prompt guardrail (observe/fail-open by default).
   const dcReq = await guard.inspectRequest({
     session: identity.session,
+    user: identity.user,
+    userSource: identity.userSource,
     model: reqInfo.model,
     content: reqInfo.promptText,
   });
@@ -176,7 +211,7 @@ async function handle(req, res) {
           identity,
           seq,
           model: reqInfo.model,
-          endpoint: url.split("?")[0],
+          endpoint,
           stream: reqInfo.stream,
           messages: reqInfo.messages,
           promptChars: reqInfo.promptText.length,
@@ -187,6 +222,11 @@ async function handle(req, res) {
           defenseclawResponse: null,
           trace,
           gpu: null,
+          content: contentBlock({
+            capture: cfg.captureContent,
+            maxChars: cfg.captureMaxChars,
+            promptText: reqInfo.promptText,
+          }),
         }),
       )
       .catch(() => {});
@@ -203,7 +243,15 @@ async function handle(req, res) {
   // 2. Routing decision (vLLM Semantic Router, consult-only). Escalate to the
   //    frontier tier only when the router says so AND a frontier key exists;
   //    otherwise the request stays on local Lemonade (byte-for-byte).
-  const routed = await router.route(reqInfo.promptText);
+  //    LEMON_FORCE_FRONTIER=1 bypasses the router entirely and sends every call
+  //    to the frontier tier (used by the "frontier-only" baseline arm).
+  let routed;
+  if (cfg.forceFrontier) {
+    routed = { enabled: false, reachable: false, tier: "frontier", decision: "forced-frontier", complexity: null, selectedModel: cfg.frontierModel, classifyMs: null };
+  } else {
+    const classifyText = cfg.routerClassifyInput === "last_user" ? reqInfo.lastUserText : reqInfo.promptText;
+    routed = await router.route(classifyText);
+  }
   const escalate = routed.tier === "frontier" && frontierReady;
   const upstreamBase = escalate ? cfg.frontierUpstream : cfg.upstream;
   routed.upstream = upstreamBase;
@@ -231,6 +279,24 @@ async function handle(req, res) {
     }
   }
 
+  // LOCAL-tier Anthropic->OpenAI translation (opt-in, LEMON_TRANSLATE_LOCAL=1).
+  // Only when NOT escalating: rewrite the Anthropic body to an OpenAI Chat
+  // Completions body aimed at the OpenAI path; the response is translated back
+  // below. Frontier calls stay Anthropic byte-for-byte (translate=false).
+  const translate = cfg.translateLocal && !escalate;
+  let targetUrl = `${upstreamBase}${url}`;
+  if (translate) {
+    targetUrl = `${upstreamBase}${cfg.lemonadeOpenAIPath}`;
+    fwdHeaders["content-type"] = "application/json";
+    if (reqBody) {
+      try {
+        fwdBody = Buffer.from(JSON.stringify(anthropicToOpenAI(reqBody, cfg.localModel)));
+      } catch {
+        /* fall back to the original body */
+      }
+    }
+  }
+
   // Surface the routing decision on the client response (additive headers; body
   // is never altered). These mirror a semantic router's x-vsr-* headers.
   const routeHeaders = {
@@ -243,7 +309,7 @@ async function handle(req, res) {
   // 3. Forward to the chosen upstream, streaming the response while accumulating.
   let upstream;
   try {
-    upstream = await fetch(`${upstreamBase}${url}`, {
+    upstream = await fetch(targetUrl, {
       method: req.method,
       headers: fwdHeaders,
       body: fwdBody,
@@ -257,7 +323,7 @@ async function handle(req, res) {
           seq,
           model: escalate ? cfg.frontierModel : reqInfo.model,
           requestedModel: reqInfo.model,
-          endpoint: url.split("?")[0],
+          endpoint,
           stream: reqInfo.stream,
           messages: reqInfo.messages,
           promptChars: reqInfo.promptText.length,
@@ -268,6 +334,11 @@ async function handle(req, res) {
           defenseclawResponse: null,
           trace,
           gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
+          content: contentBlock({
+            capture: cfg.captureContent,
+            maxChars: cfg.captureMaxChars,
+            promptText: reqInfo.promptText,
+          }),
         }),
       )
       .catch(() => {});
@@ -280,17 +351,46 @@ async function handle(req, res) {
   upstream.headers.forEach((v, k) => {
     if (!STRIP_RES.has(k.toLowerCase())) resHeaders[k] = v;
   });
-  res.writeHead(upstream.status, resHeaders);
 
-  const raw = await streamAndCollect(upstream, res);
-
-  // 3. Parse completion + usage from what we streamed.
-  const isSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
+  const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
+  let raw;
   let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null };
-  try {
-    parsed = isSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
-  } catch {
-    /* best-effort */
+
+  if (translate && upstream.ok) {
+    // Collect the OpenAI response fully, translate it back to the Anthropic shape
+    // the client expects, then send the translated body. (Buffered by design —
+    // Lemonade is the latency bottleneck, not this step.)
+    const oaiRaw = await upstream.text().catch(() => "");
+    let clientBody;
+    if (upstreamIsSSE) {
+      clientBody = openAISSEtoAnthropic(oaiRaw, reqInfo.model);
+      resHeaders["content-type"] = "text/event-stream";
+      parsed = parseAnthropicSSE(clientBody);
+    } else {
+      let oai = {};
+      try {
+        oai = JSON.parse(oaiRaw || "{}");
+      } catch {
+        /* best-effort */
+      }
+      const anth = openAIToAnthropic(oai, reqInfo.model);
+      clientBody = JSON.stringify(anth);
+      resHeaders["content-type"] = "application/json";
+      parsed = extractResponseJson(anth);
+    }
+    res.writeHead(upstream.status, resHeaders);
+    res.write(clientBody);
+    res.end();
+    raw = clientBody;
+  } else {
+    res.writeHead(upstream.status, resHeaders);
+    raw = await streamAndCollect(upstream, res);
+    // 3. Parse completion + usage from what we streamed.
+    try {
+      parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
+    } catch {
+      /* best-effort */
+    }
   }
 
   // 4. Completion guardrail (observe).
@@ -298,6 +398,8 @@ async function handle(req, res) {
   if (cfg.inspectResponse && parsed.completionText) {
     dcRes = await guard.inspectResponse({
       session: identity.session,
+      user: identity.user,
+      userSource: identity.userSource,
       model: reqInfo.model,
       content: parsed.completionText,
     });
@@ -334,6 +436,12 @@ async function handle(req, res) {
         defenseclawResponse: dcRes,
         trace,
         gpu,
+        content: contentBlock({
+          capture: cfg.captureContent,
+          maxChars: cfg.captureMaxChars,
+          promptText: reqInfo.promptText,
+          completionText: parsed.completionText,
+        }),
       }),
     )
     .catch(() => {});
@@ -414,7 +522,9 @@ if (process.argv[1] && process.argv[1].endsWith("server.js")) {
     process.stderr.write(
       `[lemonade-proxy] listening on http://127.0.0.1:${bound} -> ${cfg.upstream} ` +
         `(defenseclaw=${cfg.defenseclawMode}/${cfg.defenseclawFailOpen ? "fail-open" : "fail-closed"}, ` +
-        `router=${routerDesc}, session=${identity.session})\n`,
+        `router=${routerDesc}, force_frontier=${cfg.forceFrontier}, classify=${cfg.routerClassifyInput}, translate_local=${cfg.translateLocal}, ` +
+        `content-capture=${cfg.captureContent ? `on(<=${cfg.captureMaxChars})` : "off"}, ` +
+        `session=${identity.session})\n`,
     );
     process.stdout.write(`LEMON_PROXY_URL=http://127.0.0.1:${bound}\n`);
   });

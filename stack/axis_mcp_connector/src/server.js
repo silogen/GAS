@@ -100,6 +100,8 @@ server.tool(
     // 2. DefenseClaw admission.
     const verdict = await guard.admitToolCall({
       session: identity.session,
+      user: identity.user,
+      userSource: identity.userSource,
       tool: "run",
       argv,
       cwd: process.cwd(),
@@ -166,6 +168,8 @@ server.tool(
     if (cfg.inspectResult) {
       await guard.inspectToolResult({
         session: identity.session,
+        user: identity.user,
+        userSource: identity.userSource,
         tool: "run",
         content: `${result.stdout}\n${result.stderr}`.slice(0, 8192),
       });

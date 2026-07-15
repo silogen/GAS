@@ -8,12 +8,15 @@ import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { ProxyIdentity } from "../src/identity.js";
+import { userInfo } from "node:os";
+
+import { ProxyIdentity, resolveUser } from "../src/identity.js";
 import {
   LlmEventSink,
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  contentBlock,
 } from "../src/llm_events.js";
 
 function id() {
@@ -29,6 +32,19 @@ test("identity honors LLM_SESSION and falls back to AXIS_SESSION for correlation
   assert.equal(new ProxyIdentity({ LLM_SESSION: "a" }).session, "a");
   assert.equal(new ProxyIdentity({ AXIS_SESSION: "b" }).session, "b");
   assert.match(new ProxyIdentity({}).session, /^lp-/);
+});
+
+test("resolveUser: LLM_USER || AXIS_USER as source=env, else OS user as source=os", () => {
+  assert.deepEqual(resolveUser({ LLM_USER: "carol" }), { user: "carol", source: "env" });
+  assert.deepEqual(resolveUser({ AXIS_USER: "dave" }), { user: "dave", source: "env" });
+  assert.deepEqual(resolveUser({}), { user: userInfo().username, source: "os" });
+});
+
+test("identity block carries user + user_source, matching the tool plane shape", () => {
+  const blk = new ProxyIdentity({ LLM_USER: "amd" }).identityBlock();
+  assert.equal(blk.user, "amd");
+  assert.equal(blk.user_source, "env");
+  assert.ok("session" in blk && "tenant" in blk && "device_id" in blk);
 });
 
 test("session_start carries identity + inference policy provenance", () => {
@@ -162,6 +178,112 @@ test("llm.request with no result/verdicts has null fields", () => {
   assert.equal(e.result.status, null);
   assert.equal(e.defenseclaw_request, null);
   assert.equal(e.defenseclaw_response, null);
+});
+
+test("content is null by default (privacy: metadata-only build)", () => {
+  const e = buildLlmRequest({
+    identity: id(),
+    seq: 0,
+    model: "m",
+    endpoint: "/v1/messages",
+    stream: false,
+    messages: 1,
+    promptChars: 3,
+    decision: "allow",
+    result: null,
+    defenseclawRequest: null,
+    defenseclawResponse: null,
+  });
+  assert.equal(e.content, null);
+});
+
+test("contentBlock returns null unless capture is enabled", () => {
+  assert.equal(
+    contentBlock({ capture: false, maxChars: 100, promptText: "hi", completionText: "yo" }),
+    null,
+  );
+});
+
+test("contentBlock returns null when enabled but prompt is empty (no useful content to record)", () => {
+  // Only prompt absence causes null — an empty completion alone is still useful
+  // on the block path where there is no completion yet.
+  assert.equal(
+    contentBlock({ capture: true, maxChars: 100, promptText: "" }),
+    null,
+  );
+  assert.equal(
+    contentBlock({ capture: true, maxChars: 100, promptText: "", completionText: "" }),
+    null,
+  );
+});
+
+test("contentBlock captures prompt-only (block/502 path: no completion yet)", () => {
+  // On the DefenseClaw-block path the completion is absent. The block should
+  // still be emitted so the blocked prompt text lands in the audit event.
+  const b = contentBlock({ capture: true, maxChars: 100, promptText: "bad request" });
+  assert.ok(b, "block emitted even without completion");
+  assert.equal(b.prompt, "bad request");
+  assert.equal(b.completion, "");
+  assert.equal(b.completion_chars, 0);
+  assert.equal(b.completion_truncated, false);
+});
+
+test("contentBlock captures prompt + completion with original char counts", () => {
+  const b = contentBlock({
+    capture: true,
+    maxChars: 100,
+    promptText: "what is 2+2?",
+    completionText: "4",
+  });
+  assert.equal(b.captured, true);
+  assert.equal(b.max_chars, 100);
+  assert.equal(b.prompt, "what is 2+2?");
+  assert.equal(b.prompt_chars, 12);
+  assert.equal(b.prompt_truncated, false);
+  assert.equal(b.completion, "4");
+  assert.equal(b.completion_chars, 1);
+  assert.equal(b.completion_truncated, false);
+});
+
+test("contentBlock truncates each side to max_chars but reports the true length", () => {
+  const b = contentBlock({
+    capture: true,
+    maxChars: 5,
+    promptText: "abcdefghij", // 10 chars
+    completionText: "xyz",
+  });
+  assert.equal(b.prompt, "abcde");
+  assert.equal(b.prompt_chars, 10);
+  assert.equal(b.prompt_truncated, true);
+  assert.equal(b.completion, "xyz");
+  assert.equal(b.completion_chars, 3);
+  assert.equal(b.completion_truncated, false);
+});
+
+test("buildLlmRequest carries a content block when one is supplied", () => {
+  const content = contentBlock({
+    capture: true,
+    maxChars: 8192,
+    promptText: "prompt text",
+    completionText: "answer text",
+  });
+  const e = buildLlmRequest({
+    identity: id(),
+    seq: 0,
+    model: "m",
+    endpoint: "/v1/messages",
+    stream: false,
+    messages: 1,
+    promptChars: 11,
+    decision: "allow",
+    result: { status: 200, durationMs: 1, promptTokens: 1, completionTokens: 1, completionChars: 11, stopReason: "end_turn" },
+    defenseclawRequest: null,
+    defenseclawResponse: null,
+    content,
+  });
+  assert.equal(e.content.prompt, "prompt text");
+  assert.equal(e.content.completion, "answer text");
+  assert.equal(e.content.captured, true);
 });
 
 test("sink appends JSONL and posts HEC envelope with axis:llm sourcetype", async () => {

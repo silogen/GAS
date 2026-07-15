@@ -286,7 +286,7 @@ fallback-order change fails the unit test). See
 | `SPLUNK_HEC_TOKEN` | `fake-token` | HEC token |
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
 | `AXIS_TRACE_STATE` | `${TMPDIR}/axis-trace-<session>.json` | shared per-turn trace statefile (proxy writes, connector reads); export the same value to both planes |
-| `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields |
+| `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields. `AXIS_USER` unset ⇒ the resolved OS login user (`identity.user_source=os`); set ⇒ `user_source=env`. No auth yet, so `user` is asserted — `user_source` records the trust level. Passed into DefenseClaw for per-user policy. |
 
 ### Inference proxy (`lemonade_proxy/`)
 
@@ -306,6 +306,9 @@ fallback-order change fails the unit test). See
 | `FRONTIER_EXTRA_HEADERS` | `{}` | JSON of extra headers (e.g. `{"anthropic-version":"2023-06-01"}`) |
 | `GPU_TELEMETRY` | `on` | `off` disables the local-inference GPU sampling block on `llm.request` |
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
+| `LLM_CAPTURE_CONTENT` | `off` | `on` = also land the raw user prompt + LLM answer text in an `llm.request.content` block. **Ships potentially sensitive text to `index=axis`** — off by default |
+| `LLM_CAPTURE_MAX_CHARS` | `8192` | per-side truncation cap for captured prompt/completion text |
+| `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane |
 | `AXIS_TRACE_STATE` | `${TMPDIR}/axis-trace-<session>.json` | shared per-turn trace statefile (this plane is the trace authority; it writes, the connector reads) |
 | `SPLUNK_SINK` / `SPLUNK_HEC_URL` / `SPLUNK_HEC_TOKEN` | _(shared)_ | same audit sink as the tool plane |
 

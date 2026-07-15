@@ -29,7 +29,7 @@ examples taken from real runs on the reference node.
 > MCP hosts), except examples explicitly marked illustrative (schema-accurate, synthetic values).
 
 **Two planes, one index.** Both producers write to `index=axis` and share the same
-`identity{session,user,tenant,device_id}` block, so an agent session's tool calls (`axis.toolcall`,
+`identity{session,user,user_source,tenant,device_id}` block, so an agent session's tool calls (`axis.toolcall`,
 `sourcetype=axis:toolcall`) and its LLM calls (`llm.request`, `sourcetype=axis:llm`) correlate by
 `identity.session`.
 
@@ -109,9 +109,34 @@ a session is instead recoverable from `command.seq` (monotonic per session). See
 | `time` | number (epoch s) | `1782887146.175` | event creation time |
 | `identity` | object | see below | who/where the agent session is |
 | `identity.session` | string | `gaia-agent`, `cc-3f2a…` | session id; injected (`AXIS_SESSION`) or `cc-<uuid>` |
-| `identity.user` | string | `amd` | acting user (`unknown` if unset) |
+| `identity.user` | string | `amd` | acting user (see resolution + `user_source` below) |
+| `identity.user_source` | string enum | `os` | provenance of `user`: `env` \| `os` \| `sso` \| `unknown` |
 | `identity.tenant` | string | `client-deskside` | tenant / org unit |
 | `identity.device_id` | string | `node-1` | host/device (defaults to hostname) |
+
+**`identity.user` resolution & trust (`user_source`).** This is a deskside,
+single-machine, **no-auth** box, so whatever `user` we emit is **asserted, not
+verified** — `user_source` records the trust level so a consumer knows how much to
+lean on it. Both planes resolve identically:
+
+| `user_source` | Meaning | How it's set |
+|---------------|---------|--------------|
+| `env` | A launcher/harness asserted the user | `AXIS_USER` (tool plane) / `LLM_USER`\|`AXIS_USER` (inference plane) is set |
+| `os` | Resolved OS login user — the default on a deskside box | no env override; `os.userInfo().username` |
+| `sso` | Actually authenticated (reserved) | future SSO/kerberos-wrapped launcher |
+| `unknown` | Could not resolve | neither env nor OS user available |
+
+The `sso` value is the upgrade path: when real auth arrives the launcher injects
+an authenticated user and sets `user_source=sso`; the field itself is unchanged, so
+existing SPL keeps working. Both planes stamp the same `user`/`user_source` (locked
+by `cross_plane_session.test.js`), so a search on either returns both planes.
+
+**Identity flows *into* DefenseClaw, never *out* of it.** DefenseClaw does
+admission + guardrails; it has no notion of "who" and performs no authentication —
+it is a *consumer* of identity, not a producer. The connector therefore passes
+`user` + `user_source` into every DefenseClaw inspect request (tool plane
+`/api/v1/inspect/tool`; inference plane `/api/v1/inspect/request` and
+`/inspect/response`) so DefenseClaw can do per-user policy and logging on its side.
 
 `session_start` and `toolcall` additionally carry policy provenance:
 
@@ -135,6 +160,7 @@ Emitted once, when the session's first tool call arrives.
   "identity": {
     "session": "gaia-agent",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
@@ -156,6 +182,7 @@ connector's final `decision`, the AXIS execution result, and the DefenseClaw ver
   "identity": {
     "session": "gaia-agent",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
@@ -186,6 +213,7 @@ connector's final `decision`, the AXIS execution result, and the DefenseClaw ver
   "identity": {
     "session": "cc-swe-func",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
@@ -219,6 +247,7 @@ DefenseClaw returned a HIGH-severity finding in `action` mode, so AXIS never ran
   "identity": {
     "session": "cc-3f2a9b7c",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
@@ -267,6 +296,7 @@ Emitted once, on connector shutdown. No policy/command block.
   "identity": {
     "session": "gaia-agent",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   }
@@ -367,9 +397,15 @@ host → proxy → DefenseClaw(prompt) → router.classify (consult) → [local 
 **Envelope:** identical HEC envelope as §2, but `sourcetype = axis:llm` (into the same `index=axis`).
 
 **Privacy by default:** the proxy ships **metadata only** — model, timing, token counts, prompt/response
-**char counts**, and the DefenseClaw verdicts. It does **not** ship prompt or completion **text** (the
-inference-plane analogue of the tool plane shipping exit/duration, not stdout). DefenseClaw sees the
-content in order to scan it; Splunk sees only the verdict.
+**char counts**, and the DefenseClaw verdicts. By default it does **not** ship prompt or completion
+**text** (the inference-plane analogue of the tool plane shipping exit/duration, not stdout).
+DefenseClaw sees the content in order to scan it; Splunk sees only the verdict.
+
+**Content capture (opt-in, §7.5).** When explicitly enabled (`LLM_CAPTURE_CONTENT=on`), the proxy also
+lands the raw **user prompt** and **LLM answer** text in an additive `content` block on `llm.request`.
+This is **off by default** because it ships potentially sensitive text to the audit index; when on, each
+side is truncated to `LLM_CAPTURE_MAX_CHARS` (default 8192). On the default build `content` is `null`, so
+existing consumers are unaffected.
 
 **Guardrail policy:** the proxy runs DefenseClaw in **observe** mode and **fail-open** by default — a
 governance-sidecar hiccup must never take inference down, and DefenseClaw itself demotes prompt-surface
@@ -384,6 +420,7 @@ blocks to "alert". `would_block` is recorded so the ruleset can be tuned before 
   "identity": {
     "session": "cc-lemon",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
@@ -411,9 +448,13 @@ blocks to "alert". `would_block` is recorded so the ruleset can be tuned before 
   },
   "defenseclaw_response": {
     "action": "allow", "severity": "NONE", "findings": [], "would_block": false, "reachable": true
-  }
+  },
+  "content": null
 }
 ```
+
+`content` is `null` on the privacy-default build (metadata only). When capture is enabled it carries the
+prompt + completion text — see §7.5.
 
 `llm.session_start` / `llm.session_end` carry the same `event`/`time`/`identity` (+ `policy` on start)
 shape as their `axis.*` counterparts.
@@ -430,6 +471,7 @@ the `routing` block records the decision:
   "identity": {
     "session": "router-on",
     "user": "<your-user>",
+    "user_source": "<your-user-source>",
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
@@ -524,6 +566,21 @@ the router's **opinion**; `tier` is what the proxy actually did after also accou
 availability and fail-open. Report routing *decision* correctness on `selected_model`'s tier; report
 what actually served on `tier`.
 
+#### `content` (opt-in raw prompt/completion text; `null` unless capture is enabled)
+The prompt + LLM answer text (see §7.5, `LLM_CAPTURE_CONTENT=on`). `null` on the privacy-default build,
+or when capture is on but both sides are empty.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `captured` | boolean | always `true` when the block is present (marks a capture build) |
+| `max_chars` | integer | the truncation cap in force (`LLM_CAPTURE_MAX_CHARS`, default 8192) |
+| `prompt` | string | the flattened user prompt text, truncated to `max_chars` |
+| `prompt_chars` | integer | the **original** prompt length (matches `request.prompt_chars`), even if truncated |
+| `prompt_truncated` | boolean | true if `prompt` was clipped to `max_chars` |
+| `completion` | string | the LLM answer text, truncated to `max_chars` |
+| `completion_chars` | integer | the **original** completion length (matches `result.completion_chars`) |
+| `completion_truncated` | boolean | true if `completion` was clipped to `max_chars` |
+
 ### 7.3 Useful Splunk searches (inference plane)
 
 ```spl
@@ -569,6 +626,63 @@ a client/probe verify per-request routing without reading Splunk:
 | `x-lemon-tier` | `local` \| `frontier` | the tier that actually served |
 | `x-lemon-selected-model` | model name | the router's recommended model (present only when it reported one) |
 | `x-lemon-complexity` | e.g. `needs_reasoning:hard` | the matched complexity signal (present only when reported) |
+
+### 7.5 Prompt + completion text capture (opt-in `content` block)
+
+By default the inference plane ships **metadata only** (char counts + verdicts), never the prompt or
+completion **text**. Cisco asked to optionally land the raw user prompt and the LLM answer in the
+telemetry; this subsection is that feature. It is **off by default** — enabling it ships potentially
+sensitive text to `index=axis`, so it is a deliberate operator choice, not the default.
+
+**Enable it:**
+
+| Env var | Default | Effect |
+|---------|---------|--------|
+| `LLM_CAPTURE_CONTENT` | `off` | set to `on` to attach the `content` block to every `llm.request` |
+| `LLM_CAPTURE_MAX_CHARS` | `8192` | per-side truncation cap (prompt and completion each) |
+
+When on, `llm.request.content` carries the text (schema in §7.2). The captured `prompt` is the same
+flattened prompt the char count and DefenseClaw prompt scan use; the `completion` is the same answer
+text parsed from the (JSON or SSE) response. Each side is independently truncated to `max_chars`, but
+`prompt_chars`/`completion_chars` always report the **original** length, so a consumer can tell the text
+is partial. The block appears on the success path, the DefenseClaw-block path (prompt only, no
+completion), and the upstream-error path (prompt only).
+
+**Example — capture on (illustrative; schema-accurate):**
+
+```json
+{
+  "event": "llm.request",
+  "identity": { "session": "cc-lemon", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" },
+  "request": { "seq": 0, "model": "Qwen3-8B-GGUF", "endpoint": "/v1/messages", "stream": true, "messages": 1, "prompt_chars": 12 },
+  "decision": "allow",
+  "result": { "status": 200, "duration_ms": 842, "prompt_tokens": 6, "completion_tokens": 4, "completion_chars": 15, "stop_reason": "end_turn" },
+  "content": {
+    "captured": true,
+    "max_chars": 8192,
+    "prompt": "what is 2+2?",
+    "prompt_chars": 12,
+    "prompt_truncated": false,
+    "completion": "the answer is 4",
+    "completion_chars": 15,
+    "completion_truncated": false
+  }
+}
+```
+
+```spl
+# read back the prompt + answer text for a session (capture builds only)
+index=axis sourcetype=axis:llm event=llm.request content.captured=true identity.session=cc-lemon
+  | table time request.seq content.prompt content.completion
+
+# find turns where the captured text was truncated (raise LLM_CAPTURE_MAX_CHARS to see more)
+index=axis sourcetype=axis:llm event=llm.request content.prompt_truncated=true OR content.completion_truncated=true
+```
+
+> **Privacy note (AMD⇄Cisco).** `content` capture and per-user identity interact: a capture build lands
+> real user text tagged with `identity.user`. Because there is no auth yet, `user` is asserted
+> (`user_source` ≠ `sso`). Operators enabling `LLM_CAPTURE_CONTENT` on shared infrastructure should treat
+> `index=axis` as containing user content and scope access accordingly.
 
 ## 8. OTEL envelope + per-turn traces (v1.0, both planes)
 
