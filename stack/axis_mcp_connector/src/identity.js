@@ -27,7 +27,7 @@ export function resolveUser(env = process.env) {
 
 /** Holds the identity of one agent session and hands out tool-call sequence
  *  numbers. Pure/in-memory: emitting the actual lifecycle events is the
- *  splunk_events layer's job, driven by start()/nextSeq()/end() here. */
+ *  sqlite_events layer's job, driven by start()/nextSeq()/end() here. */
 export class SessionIdentity {
   constructor(env = process.env) {
     this.session = makeSessionId(env.AXIS_SESSION);

@@ -103,7 +103,7 @@ start_router(){
 
 # --- start proxy for an arm -------------------------------------------------
 start_proxy(){
-  local arm="$1" sess="$2" sink="$3"
+  local arm="$1" sess="$2" audit_db="$3"
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null; sleep 1
   local router_env=()
   if [ "$arm" = "A" ]; then
@@ -119,7 +119,7 @@ start_proxy(){
   FRONTIER_UPSTREAM="$FRONTIER_URL" FRONTIER_MODEL="$FRONTIER_MODEL" \
   FRONTIER_AUTH_HEADER="Ocp-Apim-Subscription-Key" FRONTIER_AUTH_KEY="$GATEWAY_KEY" \
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \
-  DEFENSECLAW_INFERENCE_FAIL_OPEN=1 SPLUNK_SINK="$sink" \
+  AUDIT_DB="$audit_db" \
     env "${router_env[@]}" node "$CSI/lemonade_proxy/src/server.js" \
     >"$ART/proxy_$arm.log" 2>&1 &
   PROXY_PID=$!; PIDS+=("$PROXY_PID")
@@ -166,13 +166,22 @@ curl -sf "http://127.0.0.1:$LEMONADE_PORT/api/v1/health" >/dev/null 2>&1 \
 
 for arm in $ARMS; do
   log "=== ARM $arm ($([ "$arm" = A ] && echo router-on || echo frontier-only)) ==="
-  sink="$ART/events_$arm.jsonl"; : > "$sink"
-  start_proxy "$arm" "tau-$arm" "$sink" || continue
+  audit_db="$ART/audit_$arm.db"; rm -f "$audit_db"
+  sink="$ART/events_$arm.jsonl"
+  start_proxy "$arm" "tau-$arm" "$audit_db" || continue
 
   run_env "$arm" "retail"  "$RETAIL_IDS"  "$ART/results_${arm}_retail"
   run_env "$arm" "airline" "$AIRLINE_IDS" "$ART/results_${arm}_airline"
 
   [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null; PROXY_PID=""; sleep 1
+  # Export the SQLite audit rows to newline-delimited JSON for analyze.py.
+  "$PY" -c "
+import sqlite3, sys
+db = sqlite3.connect('$audit_db')
+for (data,) in db.execute('SELECT data FROM events ORDER BY id'):
+    print(data)
+db.close()
+" > "$sink" 2>/dev/null || : > "$sink"
   n_events=$(grep -c '"event":"llm.request"' "$sink" 2>/dev/null || echo 0)
   log "ARM $arm done: $n_events llm.request events"
 done

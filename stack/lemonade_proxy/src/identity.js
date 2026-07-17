@@ -5,7 +5,7 @@
 // Inference-plane session identity for the Lemonade telemetry proxy.
 //
 // This mirrors the connector's identity.js so both planes land the SAME identity
-// block in Splunk and correlate by identity.session. One proxy process serves
+// block in the audit DB and correlate by identity.session. One proxy process serves
 // one logical agent session; the session id is injected via LLM_SESSION (set to
 // the same value the connector gets in AXIS_SESSION so the tool plane and the
 // inference plane line up), otherwise a fresh lp-<uuid> is minted.
@@ -19,7 +19,7 @@ export function makeSessionId(envSession) {
 /** Resolve the acting user + its provenance for the inference plane.
  *  Env keys: LLM_USER (plane-specific override) then AXIS_USER (shared seam);
  *  falls back to OS login user. Both planes produce the same user/user_source
- *  shape in Splunk so a search on either field returns both planes. */
+ *  shape in the audit DB so a query on either field returns both planes. */
 export function resolveUser(env = process.env) {
   return _resolveUser(["LLM_USER", "AXIS_USER"], env);
 }

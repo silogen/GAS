@@ -2,39 +2,26 @@
 //
 // SPDX-License-Identifier: MIT
 
-// End-to-end: spawn the real proxy in front of a fake Lemonade upstream and a
-// fake DefenseClaw, drive a /v1/messages call through it (both JSON and SSE),
-// and assert the streamed bytes are faithful AND an llm.request event lands in
-// the local sink with the DefenseClaw verdicts attached.
+// End-to-end: spawn the real proxy in front of a fake Lemonade upstream,
+// drive a /v1/messages call through it (both JSON and SSE), and assert the
+// streamed bytes are faithful AND an llm.request event lands in the local
+// SQLite audit DB.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(HERE, "..", "src", "server.js");
 
 function listen(server) {
   return new Promise((res) => server.listen(0, "127.0.0.1", () => res(server.address().port)));
-}
-
-function startFakeDefenseClaw() {
-  const seen = [];
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
-    req.on("end", () => {
-      seen.push({ path: req.url, body });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ action: "allow", severity: "NONE", findings: [], would_block: false }));
-    });
-  });
-  return { server, seen };
 }
 
 function startFakeUpstream(handler) {
@@ -82,29 +69,24 @@ function postJson(port, path, obj, headers = {}) {
   });
 }
 
-async function readEvents(path) {
-  const txt = await readFile(path, "utf8").catch(() => "");
-  return txt
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => JSON.parse(l));
+async function readEvents(dbPath) {
+  const db = new Database(dbPath);
+  const rows = db.prepare("SELECT data FROM events ORDER BY id").all();
+  db.close();
+  return rows.map((r) => JSON.parse(r.data));
 }
 
 async function withProxy({ upstreamHandler, routerHandler, frontierHandler, extraEnv = {}, run }) {
   const dir = await mkdtemp(join(tmpdir(), "proxy-e2e-"));
-  const sinkPath = join(dir, "events.jsonl");
-  const dc = startFakeDefenseClaw();
+  const sinkPath = join(dir, "audit.db");
   const up = startFakeUpstream(upstreamHandler);
-  const dcPort = await listen(dc.server);
   const upPort = await listen(up.server);
 
   const env = {
     ...process.env,
-    LEMON_PROXY_PORT: "0", // pick below via stdout? simpler: fixed free port
+    LEMON_PROXY_PORT: "0", // pick below via stdout
     LEMON_UPSTREAM: `http://127.0.0.1:${upPort}`,
-    DEFENSECLAW_URL: `http://127.0.0.1:${dcPort}`,
-    SPLUNK_SINK: sinkPath,
+    AUDIT_DB: sinkPath,
     LLM_SESSION: "cc-e2e",
     LLM_USER: "amd",
     // These e2e tests assert byte-for-byte local passthrough + routing; the
@@ -152,10 +134,9 @@ async function withProxy({ upstreamHandler, routerHandler, frontierHandler, extr
 
   await waitForPort(port);
   try {
-    return await run({ port, sinkPath, dc, up, rt, fr, readEvents: () => readEvents(sinkPath) });
+    return await run({ port, sinkPath, up, rt, fr, readEvents: () => readEvents(sinkPath) });
   } finally {
     proxy.kill("SIGTERM");
-    dc.server.close();
     up.server.close();
     if (rt) rt.server.close();
     if (fr) fr.server.close();
@@ -182,7 +163,7 @@ test("non-streaming: forwards body verbatim and emits llm.request(allow)", async
       assert.equal(resp.status, 200);
       assert.equal(resp.body, upstreamBody); // faithful passthrough
 
-      // Give the async emit a beat to flush.
+      // Give the sync emit a beat before reading.
       await new Promise((r) => setTimeout(r, 200));
       const events = await readEvents();
       const start = events.find((e) => e.event === "llm.session_start");
@@ -196,13 +177,14 @@ test("non-streaming: forwards body verbatim and emits llm.request(allow)", async
       assert.equal(call.result.status, 200);
       assert.equal(call.result.prompt_tokens, 12);
       assert.equal(call.result.completion_tokens, 3);
-      assert.equal(call.defenseclaw_request.action, "allow");
-      assert.equal(call.defenseclaw_response.action, "allow");
+      // No DC fields
+      assert.ok(!("defenseclaw_request" in call), "no defenseclaw_request");
+      assert.ok(!("defenseclaw_response" in call), "no defenseclaw_response");
     },
   });
 });
 
-test("default build: identity carries user_source and content is null", async () => {
+test("identity carries user_source; event records metadata only (no raw text)", async () => {
   const upstreamBody = JSON.stringify({
     content: [{ type: "text", text: "OK" }],
     usage: { input_tokens: 4, output_tokens: 1 },
@@ -223,67 +205,9 @@ test("default build: identity carries user_source and content is null", async ()
       // LLM_USER=amd is set in withProxy env -> asserted (source=env).
       assert.equal(call.identity.user, "amd");
       assert.equal(call.identity.user_source, "env");
-      // Content capture is OFF by default: no prompt/completion text shipped.
-      assert.equal(call.content, null);
-    },
-  });
-});
-
-test("LLM_CAPTURE_CONTENT=on: prompt + completion text land in the content block", async () => {
-  const upstreamBody = JSON.stringify({
-    content: [{ type: "text", text: "the answer is 4" }],
-    usage: { input_tokens: 6, output_tokens: 4 },
-    stop_reason: "end_turn",
-  });
-  await withProxy({
-    upstreamHandler: (req, res) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(upstreamBody);
-    },
-    extraEnv: { LLM_CAPTURE_CONTENT: "on" },
-    run: async ({ port, readEvents }) => {
-      await postJson(port, "/v1/messages", {
-        model: "Qwen3-8B-GGUF",
-        messages: [{ role: "user", content: "what is 2+2?" }],
-      });
-      await new Promise((r) => setTimeout(r, 200));
-      const call = (await readEvents()).find((e) => e.event === "llm.request");
-      assert.ok(call.content, "content block present when capture on");
-      assert.equal(call.content.captured, true);
-      assert.equal(call.content.prompt, "what is 2+2?");
-      assert.equal(call.content.completion, "the answer is 4");
-      assert.equal(call.content.prompt_truncated, false);
-      assert.equal(call.content.completion_truncated, false);
-    },
-  });
-});
-
-test("LLM_CAPTURE_CONTENT=on with a small cap truncates but reports true length", async () => {
-  const upstreamBody = JSON.stringify({
-    content: [{ type: "text", text: "0123456789" }],
-    usage: { input_tokens: 6, output_tokens: 4 },
-    stop_reason: "end_turn",
-  });
-  await withProxy({
-    upstreamHandler: (req, res) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(upstreamBody);
-    },
-    extraEnv: { LLM_CAPTURE_CONTENT: "on", LLM_CAPTURE_MAX_CHARS: "4" },
-    run: async ({ port, readEvents }) => {
-      await postJson(port, "/v1/messages", {
-        model: "Qwen3-8B-GGUF",
-        messages: [{ role: "user", content: "abcdefgh" }],
-      });
-      await new Promise((r) => setTimeout(r, 200));
-      const call = (await readEvents()).find((e) => e.event === "llm.request");
-      assert.equal(call.content.max_chars, 4);
-      assert.equal(call.content.prompt, "abcd");
-      assert.equal(call.content.prompt_chars, 8);
-      assert.equal(call.content.prompt_truncated, true);
-      assert.equal(call.content.completion, "0123");
-      assert.equal(call.content.completion_chars, 10);
-      assert.equal(call.content.completion_truncated, true);
+      // Raw prompt/completion text is never stored — metadata only.
+      assert.ok(!("content" in call), "event must not carry a content block");
+      assert.equal(typeof call.request.prompt_chars, "number");
     },
   });
 });

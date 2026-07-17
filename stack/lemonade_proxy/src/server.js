@@ -11,13 +11,10 @@
 // byte-for-byte to the upstream; the proxy never alters the data path. On the
 // side it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
-//   2. defenseclaw — POST the prompt to /api/v1/inspect/request (observe,
-//                    fail-open). In action mode a block short-circuits upstream.
-//   3. forward     — proxy method/path/headers/body to Lemonade, streaming the
+//   2. forward     — proxy method/path/headers/body to Lemonade, streaming the
 //                    response back to the client while tee-ing it for parsing.
-//   4. defenseclaw — POST the completion to /api/v1/inspect/response (observe).
-//   5. splunk      — build an llm.request HEC event (identity + model + timing +
-//                    token counts + verdicts) -> same index=axis as the tool plane.
+//   3. audit       — build an llm.request event (identity + model + timing +
+//                    token counts) -> written to a local SQLite DB.
 // On shutdown emit llm.session_end.
 //
 // Only message-generating endpoints (/v1/messages, /v1/chat/completions) produce
@@ -26,41 +23,24 @@
 import http from "node:http";
 
 import { ProxyIdentity } from "./identity.js";
-import { DefenseClawInferenceClient } from "./defenseclaw.js";
 import { SemanticRouterClient } from "./router.js";
 import { TraceState } from "./trace.js";
 import { sampleGpu, gpuBlock } from "./gpu.js";
 import {
-  LlmEventSink,
+  SqliteLlmEventSink,
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
-  contentBlock,
-} from "./llm_events.js";
+} from "./sqlite_events.js";
 import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 
 const cfg = {
   port: Number(process.env.LEMON_PROXY_PORT || 13399),
   upstream: (process.env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
-  defenseclawUrl: process.env.DEFENSECLAW_URL || "http://127.0.0.1:18970",
-  defenseclawToken: process.env.DEFENSECLAW_GATEWAY_TOKEN || "",
-  // Inference plane defaults: observe + fail-open (never take inference down).
-  defenseclawMode: process.env.DEFENSECLAW_INFERENCE_MODE || "observe",
-  defenseclawFailOpen: process.env.DEFENSECLAW_INFERENCE_FAIL_OPEN === "0" ? false : true,
-  inspectResponse: process.env.DEFENSECLAW_INSPECT_RESPONSE !== "0",
-  splunkSink: process.env.SPLUNK_SINK || null,
-  splunkHecUrl: process.env.SPLUNK_HEC_URL || null,
-  splunkHecToken: process.env.SPLUNK_HEC_TOKEN || "fake-token",
-  // Content capture (Cisco ask): also land the raw user prompt + LLM answer in
-  // the llm.request event. OFF by default — this ships potentially sensitive text
-  // to the audit index. Each side is truncated to captureMaxChars.
-  captureContent: process.env.LLM_CAPTURE_CONTENT === "on",
-  // Use an explicit > 0 guard: Number("0") is falsy so || 8192 would silently
-  // ignore LLM_CAPTURE_MAX_CHARS=0 (which means "truncate to nothing").
-  captureMaxChars: (Number(process.env.LLM_CAPTURE_MAX_CHARS) > 0
-    ? Number(process.env.LLM_CAPTURE_MAX_CHARS)
-    : 8192),
+  auditDb: process.env.AUDIT_DB || "./audit.db",
+  // Privacy: the inference plane records METADATA ONLY (model, timing, token +
+  // char counts, routing). It never stores raw prompt or completion text.
   // vLLM Semantic Router: consult the classify API per prompt, escalate hard
   // prompts to the frontier tier. Off by default (proxy stays a pure passthrough).
   routerEnabled: process.env.LEMON_ROUTER === "on",
@@ -111,12 +91,6 @@ const identity = new ProxyIdentity(process.env);
 // This plane is the trace authority: it sees the user prompt, so it detects a new
 // turn, mints a trace, and writes it to the shared statefile the tool plane reads.
 const traceState = new TraceState(identity.session, process.env);
-const guard = new DefenseClawInferenceClient({
-  baseUrl: cfg.defenseclawUrl,
-  token: cfg.defenseclawToken,
-  mode: cfg.defenseclawMode,
-  failOpen: cfg.defenseclawFailOpen,
-});
 const router = new SemanticRouterClient({
   enabled: cfg.routerEnabled,
   apiUrl: cfg.routerUrl,
@@ -127,11 +101,7 @@ const router = new SemanticRouterClient({
 // without it, a "frontier" decision still routes local (fail-safe) but is
 // recorded so the operator can see the missing credential.
 const frontierReady = Boolean(cfg.frontierAuthKey);
-const sink = new LlmEventSink({
-  sinkPath: cfg.splunkSink,
-  hecUrl: cfg.splunkHecUrl,
-  hecToken: cfg.splunkHecToken,
-});
+const sink = new SqliteLlmEventSink({ dbPath: cfg.auditDb });
 
 const MESSAGE_PATHS = ["/v1/messages", "/v1/chat/completions"];
 const isMessageEndpoint = (url) => MESSAGE_PATHS.some((p) => url.split("?")[0].endsWith(p));
@@ -161,7 +131,7 @@ function forwardReqHeaders(req) {
 
 async function ensureStarted() {
   if (identity.start()) {
-    await sink.emit(buildLlmSessionStart(identity)).catch(() => {});
+    sink.emit(buildLlmSessionStart(identity));
   }
 }
 
@@ -193,58 +163,11 @@ async function handle(req, res) {
   // starts a new trace; otherwise this call belongs to the current turn's trace.
   const trace = reqBody && isNewUserTurn(reqBody) ? traceState.startTurn() : traceState.ensure();
 
-  // 1. Prompt guardrail (observe/fail-open by default).
-  const dcReq = await guard.inspectRequest({
-    session: identity.session,
-    user: identity.user,
-    userSource: identity.userSource,
-    model: reqInfo.model,
-    content: reqInfo.promptText,
-  });
-
-  // In action mode a real block short-circuits upstream.
-  if (dcReq && dcReq.decision === "block") {
-    const durationMs = Date.now() - started;
-    await sink
-      .emit(
-        buildLlmRequest({
-          identity,
-          seq,
-          model: reqInfo.model,
-          endpoint,
-          stream: reqInfo.stream,
-          messages: reqInfo.messages,
-          promptChars: reqInfo.promptText.length,
-          decision: "block",
-          result: { status: 403, durationMs },
-          routing: null,
-          defenseclawRequest: dcReq,
-          defenseclawResponse: null,
-          trace,
-          gpu: null,
-          content: contentBlock({
-            capture: cfg.captureContent,
-            maxChars: cfg.captureMaxChars,
-            promptText: reqInfo.promptText,
-          }),
-        }),
-      )
-      .catch(() => {});
-    res.writeHead(403, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({
-        type: "error",
-        error: { type: "permission_error", message: "blocked by DefenseClaw prompt guardrail" },
-      }),
-    );
-    return;
-  }
-
-  // 2. Routing decision (vLLM Semantic Router, consult-only). Escalate to the
-  //    frontier tier only when the router says so AND a frontier key exists;
-  //    otherwise the request stays on local Lemonade (byte-for-byte).
-  //    LEMON_FORCE_FRONTIER=1 bypasses the router entirely and sends every call
-  //    to the frontier tier (used by the "frontier-only" baseline arm).
+  // Routing decision (vLLM Semantic Router, consult-only). Escalate to the
+  // frontier tier only when the router says so AND a frontier key exists;
+  // otherwise the request stays on local Lemonade (byte-for-byte).
+  // LEMON_FORCE_FRONTIER=1 bypasses the router entirely and sends every call
+  // to the frontier tier (used by the "frontier-only" baseline arm).
   let routed;
   if (cfg.forceFrontier) {
     routed = { enabled: false, reachable: false, tier: "frontier", decision: "forced-frontier", complexity: null, selectedModel: cfg.frontierModel, classifyMs: null };
@@ -306,7 +229,7 @@ async function handle(req, res) {
   if (routed.selectedModel) routeHeaders["x-lemon-selected-model"] = routed.selectedModel;
   if (routed.complexity) routeHeaders["x-lemon-complexity"] = routed.complexity;
 
-  // 3. Forward to the chosen upstream, streaming the response while accumulating.
+  // Forward to the chosen upstream, streaming the response while accumulating.
   let upstream;
   try {
     upstream = await fetch(targetUrl, {
@@ -316,32 +239,23 @@ async function handle(req, res) {
     });
   } catch (err) {
     const durationMs = Date.now() - started;
-    await sink
-      .emit(
-        buildLlmRequest({
-          identity,
-          seq,
-          model: escalate ? cfg.frontierModel : reqInfo.model,
-          requestedModel: reqInfo.model,
-          endpoint,
-          stream: reqInfo.stream,
-          messages: reqInfo.messages,
-          promptChars: reqInfo.promptText.length,
-          decision: "unknown",
-          result: { status: 502, durationMs },
-          routing: routed,
-          defenseclawRequest: dcReq,
-          defenseclawResponse: null,
-          trace,
-          gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
-          content: contentBlock({
-            capture: cfg.captureContent,
-            maxChars: cfg.captureMaxChars,
-            promptText: reqInfo.promptText,
-          }),
-        }),
-      )
-      .catch(() => {});
+    sink.emit(
+      buildLlmRequest({
+        identity,
+        seq,
+        model: escalate ? cfg.frontierModel : reqInfo.model,
+        requestedModel: reqInfo.model,
+        endpoint,
+        stream: reqInfo.stream,
+        messages: reqInfo.messages,
+        promptChars: reqInfo.promptText.length,
+        decision: "unknown",
+        result: { status: 502, durationMs },
+        routing: routed,
+        trace,
+        gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
+      }),
+    );
     res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
     res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
     return;
@@ -385,7 +299,7 @@ async function handle(req, res) {
   } else {
     res.writeHead(upstream.status, resHeaders);
     raw = await streamAndCollect(upstream, res);
-    // 3. Parse completion + usage from what we streamed.
+    // Parse completion + usage from what we streamed.
     try {
       parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
     } catch {
@@ -393,58 +307,36 @@ async function handle(req, res) {
     }
   }
 
-  // 4. Completion guardrail (observe).
-  let dcRes = null;
-  if (cfg.inspectResponse && parsed.completionText) {
-    dcRes = await guard.inspectResponse({
-      session: identity.session,
-      user: identity.user,
-      userSource: identity.userSource,
-      model: reqInfo.model,
-      content: parsed.completionText,
-    });
-  }
-
   const durationMs = Date.now() - started;
   const decision = upstream.status < 400 ? "allow" : "unknown";
   // Second GPU sample (local tier only) -> per-request gpu block with energy est.
   const gpu = gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs);
 
-  // 5. Emit the audit event. The recorded model is the frontier id when escalated.
-  await sink
-    .emit(
-      buildLlmRequest({
-        identity,
-        seq,
-        model: escalate ? cfg.frontierModel : reqInfo.model,
-        requestedModel: reqInfo.model,
-        endpoint: url.split("?")[0],
-        stream: reqInfo.stream,
-        messages: reqInfo.messages,
-        promptChars: reqInfo.promptText.length,
-        decision,
-        result: {
-          status: upstream.status,
-          durationMs,
-          promptTokens: parsed.promptTokens,
-          completionTokens: parsed.completionTokens,
-          completionChars: parsed.completionText.length,
-          stopReason: parsed.stopReason,
-        },
-        routing: routed,
-        defenseclawRequest: dcReq,
-        defenseclawResponse: dcRes,
-        trace,
-        gpu,
-        content: contentBlock({
-          capture: cfg.captureContent,
-          maxChars: cfg.captureMaxChars,
-          promptText: reqInfo.promptText,
-          completionText: parsed.completionText,
-        }),
-      }),
-    )
-    .catch(() => {});
+  // Emit the audit event. The recorded model is the frontier id when escalated.
+  sink.emit(
+    buildLlmRequest({
+      identity,
+      seq,
+      model: escalate ? cfg.frontierModel : reqInfo.model,
+      requestedModel: reqInfo.model,
+      endpoint: url.split("?")[0],
+      stream: reqInfo.stream,
+      messages: reqInfo.messages,
+      promptChars: reqInfo.promptText.length,
+      decision,
+      result: {
+        status: upstream.status,
+        durationMs,
+        promptTokens: parsed.promptTokens,
+        completionTokens: parsed.completionTokens,
+        completionChars: parsed.completionText.length,
+        stopReason: parsed.stopReason,
+      },
+      routing: routed,
+      trace,
+      gpu,
+    }),
+  );
 }
 
 /** Stream an upstream fetch Response body to the client response, returning the
@@ -502,8 +394,9 @@ const server = http.createServer((req, res) => {
 
 async function shutdown() {
   if (identity.end()) {
-    await sink.emit(buildLlmSessionEnd(identity)).catch(() => {});
+    sink.emit(buildLlmSessionEnd(identity));
   }
+  sink.close();
   server.close(() => process.exit(0));
   // Safety net if close hangs on keep-alive sockets.
   setTimeout(() => process.exit(0), 1000).unref();
@@ -521,9 +414,8 @@ if (process.argv[1] && process.argv[1].endsWith("server.js")) {
       : "off";
     process.stderr.write(
       `[lemonade-proxy] listening on http://127.0.0.1:${bound} -> ${cfg.upstream} ` +
-        `(defenseclaw=${cfg.defenseclawMode}/${cfg.defenseclawFailOpen ? "fail-open" : "fail-closed"}, ` +
+        `(audit_db=${cfg.auditDb}, ` +
         `router=${routerDesc}, force_frontier=${cfg.forceFrontier}, classify=${cfg.routerClassifyInput}, translate_local=${cfg.translateLocal}, ` +
-        `content-capture=${cfg.captureContent ? `on(<=${cfg.captureMaxChars})` : "off"}, ` +
         `session=${identity.session})\n`,
     );
     process.stdout.write(`LEMON_PROXY_URL=http://127.0.0.1:${bound}\n`);
