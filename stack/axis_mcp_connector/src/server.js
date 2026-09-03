@@ -59,6 +59,7 @@ async function ensureSessionStarted() {
       const extra = {};
       if (gating_attested !== undefined) extra.gating_attested = gating_attested;
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+      sink.ensureLease(identity.leaseRecord());
       sink.emit(buildSessionStart(identity, extra));
     } catch (e) {
       log("session_start emit failed:", e.message || e);

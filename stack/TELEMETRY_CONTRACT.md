@@ -22,7 +22,17 @@ CREATE TABLE IF NOT EXISTS events (
   time    REAL,
   event   TEXT,
   session TEXT,
-  data    TEXT   -- full event JSON
+  data    TEXT   -- full event JSON (includes prev_hash from schema 1.1)
+);
+CREATE TABLE IF NOT EXISTS leases (
+  lease_id        TEXT PRIMARY KEY,
+  parent_lease_id TEXT,
+  lease_epoch     INTEGER NOT NULL,
+  created_at      REAL NOT NULL,
+  scope           TEXT,   -- reserved, null on D1
+  budget          TEXT,   -- reserved
+  depth           TEXT,   -- reserved
+  expiry          TEXT    -- reserved; no REVOKED on D1
 );
 ```
 
@@ -66,7 +76,8 @@ axis.session_end     (once, on shutdown)
 | Field | Type | Example | Description |
 |-------|------|---------|-------------|
 | `event` | string | `axis.toolcall` | event type |
-| `time` | number (epoch s) | `1782887146.175` | event creation time |
+| `time` | number (epoch s) | `1782887146.175` | event creation time (the writeup's timestamp — one clock) |
+| `prev_hash` | string \| null | `sha256…` | SHA-256 of the previous row's `data`, stamped by the shared sink in the insert transaction. Genesis is `null`. Pointer only — not a signature. |
 | `identity.session` | string | `cc-3f2a…` | session id |
 | `identity.user` | string | `<your-user>` | acting user |
 | `identity.user_source` | string enum | `<your-user-source>` | `env` \| `os` \| `sso` \| `unknown` |
@@ -122,6 +133,13 @@ axis.session_end     (once, on shutdown)
   "time": 1782887161.858,
   "identity": { "session": "cc-3f2a…", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" },
   "policy": { "id": "coding-agent", "source": "local-control" },
+  "campaign_id": "<root-lease-id>",
+  "node_id": "<node-id>",
+  "parent_node_id": null,
+  "lease_id": "<root-lease-id>",
+  "lease_epoch": 1,
+  "actor": "<your-user>",
+  "principal": "<your-user>",
   "command": {
     "seq": 0,
     "argv_redacted": ["bash", "-c", "echo AGENT_OK && hostname"]
@@ -306,7 +324,7 @@ Every event carries an OTEL-shaped envelope (additive — SQLite is the source o
 | Field | Description |
 |-------|-------------|
 | `event_id` | uuid, globally unique |
-| `schema_version` | `"1.0"` |
+| `schema_version` | `"1.1"` |
 | `ingest_source` | `axis-mcp` \| `lemonade-proxy` |
 | `trace_id` | 32-hex per-turn trace id |
 | `span_id` | 16-hex this event's span |
@@ -349,7 +367,46 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 
 *Source: `stack/axis_mcp_connector/src/sqlite_events.js` (tool plane),
 `stack/lemonade_proxy/src/sqlite_events.js` (inference plane),
-`stack/shared/identity_utils.js` (identity).*
+`stack/shared/identity_utils.js` (identity),
+`stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash).*
+
+---
+
+## 10. Authority lineage (schema 1.1)
+
+D1 freezes **identity and authority references**, not evidence and not attestation.
+`admission.*`, `evidence[]`, `policy_digest`, `skill_digest`, Merkle/PCR/SNP quotes,
+signatures, and `REVOKED` are not in this revision.
+
+**On every `axis.toolcall`:** `campaign_id`, `node_id`, `parent_node_id` (null at a
+root), `lease_id`, `lease_epoch`, `actor`, `principal`. A 1.1 toolcall must not omit
+`lease_id` (including `mcp_probe`). D1 stamps `actor` and `principal` with the same
+value; they remain two fields. `campaign_id` equals the **root** `lease_id`.
+
+**Lease row** (`leases` table, same `AUDIT_DB`): `lease_id`, `parent_lease_id`,
+`lease_epoch`, `created_at`, reserved null `scope` / `budget` / `depth` / `expiry`.
+(`lease_id`, `lease_epoch`) is the authority snapshot later evidence and hardware
+attestation attach to — not the toolcall.
+
+**Three lineages**
+
+| Lineage | Fields | Answers |
+|---------|--------|---------|
+| Tracing (OTEL) | `trace_id`, `span_id`, `parent_span_id` | What operation caused this operation? |
+| Node | `node_id`, `parent_node_id` | Who delegated to whom? |
+| Lease | `lease_id`, `parent_lease_id` | Whose authority was used, and (from D3) why revocation cascades? |
+
+`identity.session` still only **joins** rows. It is not a capability.
+
+```sql
+-- this tree vs a sibling (D4 shape)
+WITH RECURSIVE tree(lease_id) AS (
+  SELECT lease_id FROM leases WHERE lease_id = :root
+  UNION ALL
+  SELECT l.lease_id FROM leases l JOIN tree t ON l.parent_lease_id = t.lease_id
+)
+SELECT * FROM tree;
+```
 
 ---
 

@@ -11,6 +11,7 @@
 // session_end (once).
 
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
+import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
 
 /** A stable per-process session id. Honors an injected id (e.g. set by a
  *  supervising harness via AXIS_SESSION) so a single logical agent run can be
@@ -38,9 +39,21 @@ export class SessionIdentity {
     this.deviceId = (env.AXIS_DEVICE_ID || "").trim() || hostnameSafe();
     this.policySource = (env.AXIS_POLICY_SOURCE || "").trim() || "local-control";
     this.policyId = (env.AXIS_POLICY_ID || "").trim() || "coding-agent";
+    this.lineage = resolveLineage(env, { user: this.user });
+    this.leaseCreatedAt = Date.now() / 1000;
     this.started = false;
     this.ended = false;
     this.seq = 0;
+  }
+
+  /** D1 references stamped on every axis.toolcall. */
+  lineageFields() {
+    return lineageEventFields(this.lineage);
+  }
+
+  /** D1 lease-store row (reserved columns null). */
+  leaseRecord() {
+    return leaseRecordFromLineage(this.lineage, this.leaseCreatedAt);
   }
 
   /** The identity block embedded in every event. */

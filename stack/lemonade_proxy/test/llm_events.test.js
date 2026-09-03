@@ -113,7 +113,7 @@ test("llm.request carries OTEL envelope + GenAI attributes + trace/gpu", () => {
   });
   // OTEL envelope
   assert.match(e.event_id, /^[0-9a-f-]{36}$/);
-  assert.equal(e.schema_version, "1.0");
+  assert.equal(e.schema_version, "1.1");
   assert.equal(e.ingest_source, "lemonade-proxy");
   assert.equal(e.trace_id, "a".repeat(32));
   assert.match(e.span_id, /^[0-9a-f]{16}$/);

@@ -13,6 +13,8 @@
 //                         policy{id, source},
 //                         gating_attested?, attestation.chokepoint? }
 //   axis.toolcall       { event, time, identity, policy,
+//                         campaign_id, node_id, parent_node_id, lease_id,
+//                         lease_epoch, actor, principal,
 //                         command{seq, argv_redacted},
 //                         decision, result{exit, duration_ms, timed_out} }
 //   axis.session_end    { event, time, identity }
@@ -26,6 +28,7 @@
 // sink. redactCommand() (axis.js) masks known secret shapes before persistence.
 
 import { SqliteSink } from "../../shared/sqlite_sink.js";
+import { lineageEventFields } from "../../shared/lineage.js";
 import { otelEnvelope } from "./otel.js";
 import { newSpanId } from "./trace.js";
 import { CHOKEPOINT } from "./chokepoint.js";
@@ -106,6 +109,9 @@ export function buildToolCall({
   trace,
 }) {
   const spanId = newSpanId();
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
   return {
     event: "axis.toolcall",
     time: nowEpoch(),
@@ -115,6 +121,7 @@ export function buildToolCall({
       spanId,
       parentSpanId: trace?.root_span_id ?? null,
     }),
+    ...lineage,
     attributes: {
       "axis.turn": trace?.turn ?? null,
       "tool.name": "run",

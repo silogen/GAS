@@ -14,7 +14,7 @@
 
 import { randomUUID } from "node:crypto";
 
-export const SCHEMA_VERSION = "1.0";
+export const SCHEMA_VERSION = "1.1";
 export const INGEST_SOURCE = "lemonade-proxy";
 export const SERVICE_NAME = "lemonade-proxy";
 

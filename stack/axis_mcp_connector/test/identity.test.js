@@ -77,3 +77,37 @@ test("end before start returns false", () => {
   const id = new SessionIdentity({});
   assert.equal(id.end(), false);
 });
+
+test("root lineage: campaign_id equals lease_id, actor equals principal", () => {
+  const id = new SessionIdentity({
+    AXIS_SESSION: "sess-1",
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: "lease-root",
+    AXIS_NODE_ID: "node-root",
+  });
+  assert.equal(id.lineage.lease_id, "lease-root");
+  assert.equal(id.lineage.campaign_id, "lease-root");
+  assert.equal(id.lineage.parent_lease_id, null);
+  assert.equal(id.lineage.parent_node_id, null);
+  assert.equal(id.lineage.lease_epoch, 1);
+  assert.equal(id.lineage.actor, "alice");
+  assert.equal(id.lineage.principal, "alice");
+  assert.equal(id.lineage.actor, id.lineage.principal);
+});
+
+test("child lineage requires campaign_id and keeps actor/principal distinct fields", () => {
+  const id = new SessionIdentity({
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: "lease-child",
+    AXIS_NODE_ID: "node-child",
+    AXIS_PARENT_LEASE_ID: "lease-root",
+    AXIS_PARENT_NODE_ID: "node-root",
+    AXIS_CAMPAIGN_ID: "lease-root",
+    AXIS_ACTOR: "worker",
+    AXIS_PRINCIPAL: "alice",
+  });
+  assert.equal(id.lineage.parent_lease_id, "lease-root");
+  assert.equal(id.lineage.campaign_id, "lease-root");
+  assert.equal(id.lineage.actor, "worker");
+  assert.equal(id.lineage.principal, "alice");
+});

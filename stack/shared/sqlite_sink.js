@@ -10,22 +10,36 @@
 // and a writer coexist, and the busy_timeout makes a concurrent writer wait for
 // the lock instead of throwing SQLITE_BUSY and silently dropping an audit event.
 //
+// prev_hash is computed in the same IMMEDIATE transaction as the insert so two
+// writers cannot fork the chain. Genesis is null. This is a pointer, not a
+// signature and not cannot-omit (the sink stays fail-soft).
+//
 // The constructor is fail-soft: if the DB can't be opened (bad path, read-only
 // dir, disk full) the sink degrades to a no-op that never throws, so an audit
 // misconfiguration can never crash the process that owns a request path. Whether
 // the sink is actually recording is exposed via ok() so callers can surface it.
 //
-// Schema (one table, shared by both planes):
+// Schema:
 //   events (id INTEGER PRIMARY KEY AUTOINCREMENT,
 //           time REAL, event TEXT, session TEXT, data TEXT)
+//   leases (lease_id TEXT PRIMARY KEY, parent_lease_id, lease_epoch, created_at,
+//           scope, budget, depth, expiry) — D1 identity only; no REVOKED.
 
+import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 
 const DEFAULT_DB = "./audit.db";
 
+export function hashEventData(data) {
+  return createHash("sha256").update(String(data), "utf8").digest("hex");
+}
+
 export class SqliteSink {
   #db = null;
   #insert = null;
+  #lastData = null;
+  #writeEvent = null;
+  #insertLease = null;
   #dbPath;
 
   constructor({ dbPath } = {}) {
@@ -42,34 +56,83 @@ export class SqliteSink {
           event   TEXT,
           session TEXT,
           data    TEXT
-        )
+        );
+        CREATE TABLE IF NOT EXISTS leases (
+          lease_id         TEXT PRIMARY KEY,
+          parent_lease_id  TEXT,
+          lease_epoch      INTEGER NOT NULL,
+          created_at       REAL NOT NULL,
+          scope            TEXT,
+          budget           TEXT,
+          depth            TEXT,
+          expiry           TEXT
+        );
       `);
       this.#insert = this.#db.prepare(
         "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
       );
-    } catch (e) {
-      // Fail-soft: degrade to a no-op sink; never crash the request path.
-      this.#db = null;
-      this.#insert = null;
-      console.error("[sqlite-sink] init failed:", e.message || e);
-    }
-  }
-
-  /** True if the sink actually opened its DB and can record events. */
-  ok() {
-    return this.#insert !== null;
-  }
-
-  /** Insert one event synchronously. Never throws. */
-  emit(event) {
-    try {
-      if (this.#insert) {
+      this.#lastData = this.#db.prepare(
+        "SELECT data FROM events ORDER BY id DESC LIMIT 1",
+      );
+      this.#insertLease = this.#db.prepare(`
+        INSERT OR IGNORE INTO leases (
+          lease_id, parent_lease_id, lease_epoch, created_at,
+          scope, budget, depth, expiry
+        ) VALUES (
+          @lease_id, @parent_lease_id, @lease_epoch, @created_at,
+          @scope, @budget, @depth, @expiry
+        )
+      `);
+      this.#writeEvent = this.#db.transaction((event) => {
+        const prev = this.#lastData.get();
+        event.prev_hash = prev ? hashEventData(prev.data) : null;
         this.#insert.run(
           event.time ?? Date.now() / 1000,
           event.event ?? "unknown",
           event.identity?.session ?? null,
           JSON.stringify(event),
         );
+      });
+    } catch (e) {
+      // Fail-soft: degrade to a no-op sink; never crash the request path.
+      this.#db = null;
+      this.#insert = null;
+      this.#lastData = null;
+      this.#writeEvent = null;
+      this.#insertLease = null;
+      console.error("[sqlite-sink] init failed:", e.message || e);
+    }
+  }
+
+  /** True if the sink actually opened its DB and can record events. */
+  ok() {
+    return this.#writeEvent !== null;
+  }
+
+  /** Persist a D1 lease identity row. Reserved columns stay null. Never throws. */
+  ensureLease(row) {
+    try {
+      if (!this.#insertLease || !row?.lease_id) return;
+      this.#insertLease.run({
+        lease_id: row.lease_id,
+        parent_lease_id: row.parent_lease_id ?? null,
+        lease_epoch: row.lease_epoch ?? 1,
+        created_at: row.created_at ?? Date.now() / 1000,
+        scope: row.scope ?? null,
+        budget: row.budget ?? null,
+        depth: row.depth ?? null,
+        expiry: row.expiry ?? null,
+      });
+    } catch (e) {
+      console.error("[sqlite-sink] ensureLease failed:", e.message || e);
+    }
+  }
+
+  /** Insert one event synchronously. Stamps prev_hash. Never throws. */
+  emit(event) {
+    try {
+      if (this.#writeEvent) {
+        this.#writeEvent.immediate(event);
       }
     } catch (e) {
       console.error("[sqlite-sink] emit failed:", e.message || e);
@@ -84,6 +147,9 @@ export class SqliteSink {
         this.#db.close();
         this.#db = null;
         this.#insert = null;
+        this.#lastData = null;
+        this.#writeEvent = null;
+        this.#insertLease = null;
       }
     } catch {
       /* best-effort */

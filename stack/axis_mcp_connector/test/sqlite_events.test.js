@@ -16,6 +16,7 @@ import {
   buildSessionEnd,
   buildToolCall,
 } from "../src/sqlite_events.js";
+import { hashEventData } from "../../shared/sqlite_sink.js";
 
 function id() {
   return new SessionIdentity({
@@ -215,11 +216,127 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
       .prepare("PRAGMA table_info(events)")
       .all()
       .map((r) => r.name);
+    const leaseCols = db
+      .prepare("PRAGMA table_info(leases)")
+      .all()
+      .map((r) => r.name);
     db.close();
 
     for (const col of ["id", "time", "event", "session", "data"]) {
       assert.ok(cols.includes(col), `column ${col} should exist`);
     }
+    for (const col of ["lease_id", "parent_lease_id", "lease_epoch", "created_at"]) {
+      assert.ok(leaseCols.includes(col), `leases.${col} should exist`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildToolCall carries D1 lineage and omits admission", () => {
+  const identity = id();
+  const e = buildToolCall({
+    identity,
+    seq: 0,
+    argvRedacted: ["bash", "-c", "echo hi"],
+    decision: "allow",
+    result: { code: 0, durationMs: 5, timedOut: false },
+  });
+  assert.equal(e.schema_version, "1.1");
+  assert.equal(e.lease_id, identity.lineage.lease_id);
+  assert.equal(e.campaign_id, identity.lineage.campaign_id);
+  assert.equal(e.node_id, identity.lineage.node_id);
+  assert.equal(e.lease_epoch, 1);
+  assert.equal(e.actor, e.principal);
+  assert.ok(!("admission" in e));
+  assert.ok(!("prev_hash" in e), "prev_hash is stamped by the sink on emit");
+});
+
+test("SqliteEventSink: prev_hash chains events; leases table walks two trees", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sqlite-lineage-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+
+    sink.ensureLease({
+      lease_id: "L-A",
+      parent_lease_id: null,
+      lease_epoch: 1,
+      created_at: 1,
+    });
+    sink.ensureLease({
+      lease_id: "L-A-child",
+      parent_lease_id: "L-A",
+      lease_epoch: 1,
+      created_at: 2,
+    });
+    sink.ensureLease({
+      lease_id: "L-B",
+      parent_lease_id: null,
+      lease_epoch: 1,
+      created_at: 3,
+    });
+
+    const a = new SessionIdentity({
+      AXIS_SESSION: "sess-a",
+      AXIS_USER: "alice",
+      AXIS_LEASE_ID: "L-A",
+      AXIS_NODE_ID: "N-A",
+    });
+    const b = new SessionIdentity({
+      AXIS_SESSION: "sess-b",
+      AXIS_USER: "bob",
+      AXIS_LEASE_ID: "L-B",
+      AXIS_NODE_ID: "N-B",
+    });
+
+    const first = sink.emit(buildSessionStart(a));
+    const second = sink.emit(
+      buildToolCall({
+        identity: a,
+        seq: 0,
+        argvRedacted: ["bash", "-c", "echo a"],
+        decision: "allow",
+        result: { code: 0, durationMs: 1, timedOut: false },
+      }),
+    );
+    sink.emit(
+      buildToolCall({
+        identity: b,
+        seq: 0,
+        argvRedacted: ["bash", "-c", "echo b"],
+        decision: "allow",
+        result: { code: 0, durationMs: 1, timedOut: false },
+      }),
+    );
+    sink.close();
+
+    assert.equal(first.prev_hash, null);
+    const db = new Database(dbPath, { readonly: true });
+    const rows = db.prepare("SELECT id, data FROM events ORDER BY id").all();
+    const e0 = JSON.parse(rows[0].data);
+    const e1 = JSON.parse(rows[1].data);
+    assert.equal(e0.prev_hash, null);
+    assert.equal(e1.prev_hash, hashEventData(rows[0].data));
+    assert.equal(e1.lease_id, "L-A");
+    assert.equal(JSON.parse(rows[2].data).lease_id, "L-B");
+
+    const walk = db.prepare(`
+      WITH RECURSIVE tree(lease_id) AS (
+        SELECT lease_id FROM leases WHERE lease_id = ?
+        UNION ALL
+        SELECT l.lease_id FROM leases l JOIN tree t ON l.parent_lease_id = t.lease_id
+      )
+      SELECT lease_id FROM tree ORDER BY lease_id
+    `);
+    const treeA = walk.all("L-A").map((r) => r.lease_id);
+    const treeB = walk.all("L-B").map((r) => r.lease_id);
+    db.close();
+
+    assert.deepEqual(treeA, ["L-A", "L-A-child"]);
+    assert.deepEqual(treeB, ["L-B"]);
+    assert.ok(!treeA.includes("L-B"));
+    assert.equal(second.lease_id, "L-A");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
