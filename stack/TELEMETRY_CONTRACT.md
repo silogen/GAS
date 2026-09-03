@@ -109,8 +109,8 @@ axis.session_end     (once, on shutdown)
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `gating_attested` | boolean \| omitted | Door check only (t=0). `true` after the door probe passed; `false` when that probe aborted the real task. **Omitted** when no probe ran (e.g. integration `mcp_probe`). |
-| `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. |
+| `gating_attested` | boolean \| omitted | Door check only (t=0). `true` after `attest_tool_gating.sh` passed; `false` when that probe aborted the real task. **Omitted** when no probe ran (e.g. integration `mcp_probe`). |
+| `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. Production sets `verified` via `attest_tool_gating.sh` — do not export it by hand. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. Whole-job proof that Bash stayed closed is `check_stream_json_gating.py` over the Claude stream-json (fail-closed parse). |
 
 ### 3.2 `axis.toolcall`
 

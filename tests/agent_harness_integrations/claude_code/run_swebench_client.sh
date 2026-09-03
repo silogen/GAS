@@ -86,6 +86,8 @@ if [ ! -d "$CONN/node_modules/@modelcontextprotocol" ]; then
 fi
 ( cd "$CONN" && node --test ) >"$ART/unit_tests.log" 2>&1
 check "connector unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
+( cd "$CSI/scripts" && python3 -m unittest test_check_stream_json_gating.py ) >"$ART/gating_parser_tests.log" 2>&1 \
+  || { log "FATAL: stream-json gating parser tests failed"; tail -20 "$ART/gating_parser_tests.log"; exit 2; }
 check "inference access configured" "[ -n \"${INFER_AUTH_HEADER:-}\" ]"
 
 # --- 1. task workspace + AXIS swebench policy --------------------------------
@@ -185,12 +187,38 @@ curl -sS -m 60 "$INFER_BASE_URL/v1/messages" \
 check "endpoint returns a real completion ($MODEL)" \
   "grep -q '\"type\":\"message\"' '$ART/gateway_messages_probe.json' && grep -q '\"text\"' '$ART/gateway_messages_probe.json'"
 
-# --- 3. functional SWE-bench solve -------------------------------------------
+# --- 3. tool-gating attestation, then functional SWE-bench solve -------------
 if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
-  log "=== Stage 3: functional Claude Code solve via endpoint ($MODEL) ==="
+  log "=== Stage 3a: attest tool gating (Bash must be closed) ==="
   MCP_JSON="$ART/.mcp.json"
-  # Strip the leading '#' license header before substituting — the rendered file
-  # is parsed as strict JSON, which has no comment syntax.
+  GATING_WORKDIR="$ART/gating_workspace"
+  mkdir -p "$GATING_WORKDIR"
+  GATING_AUDIT="$ART/gating-audit.db"
+  GATING_MCP="$ART/.mcp.gating.json"
+  # Probe uses a throwaway session/DB so a mcp__axis__run during the probe
+  # cannot stamp session_start before GATING_ATTESTED is set.
+  sed -e '/^#/d' \
+      -e "s#@SERVER@#$SERVER#g" \
+      -e "s#@AXIS_BIN@#$AXIS_BIN#g" \
+      -e "s#@AXIS_POLICY@#$AXIS_POLICY_FILE#g" \
+      -e "s#@AUDIT_DB@#$GATING_AUDIT#g" \
+      -e "s#@SESSION@#${SESSION}-gating#g" \
+      -e "s#@AXIS_USER@#${USER:-amd}#g" \
+      -e "s#@GATING_ATTESTED@##g" \
+      -e "s#@ATTESTATION_CHOKEPOINT@##g" \
+      "$HERE/mcp.json.tmpl" > "$GATING_MCP"
+  export AUDIT_DB
+  export AXIS_SESSION="$SESSION"
+  if ! AUDIT_DB="$AUDIT_DB" AXIS_SESSION="$SESSION" \
+      bash "$CSI/scripts/attest_tool_gating.sh" "$GATING_MCP" "$GATING_WORKDIR"; then
+    log "FATAL: tool gating attestation failed — aborting real task (no silent false evidence)"
+    fail=$((fail+1))
+    echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
+    exit 1
+  fi
+  check "tool gating attested (Bash closed)" "true"
+  export GATING_ATTESTED=1
+  export ATTESTATION_CHOKEPOINT=verified
   sed -e '/^#/d' \
       -e "s#@SERVER@#$SERVER#g" \
       -e "s#@AXIS_BIN@#$AXIS_BIN#g" \
@@ -198,14 +226,9 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
       -e "s#@AUDIT_DB@#$AUDIT_DB#g" \
       -e "s#@SESSION@#$SESSION#g" \
       -e "s#@AXIS_USER@#${USER:-amd}#g" \
-      -e "s#@GATING_ATTESTED@#${GATING_ATTESTED:-}#g" \
-      -e "s#@ATTESTATION_CHOKEPOINT@#${ATTESTATION_CHOKEPOINT:-}#g" \
+      -e "s#@GATING_ATTESTED@#1#g" \
+      -e "s#@ATTESTATION_CHOKEPOINT@#verified#g" \
       "$HERE/mcp.json.tmpl" > "$MCP_JSON"
-
-  # Fail closed: missing/empty chokepoint is skipped. No door probe on this
-  # tree yet — a Claude job without ATTESTATION_CHOKEPOINT=verified must not start.
-  export AUDIT_DB
-  export AXIS_SESSION="$SESSION"
   # shellcheck source=../../../stack/scripts/require_chokepoint.sh
   source "$CSI/scripts/require_chokepoint.sh"
   if ! require_chokepoint_verified; then
@@ -214,6 +237,8 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
     exit 1
   fi
+
+  log "=== Stage 3b: functional Claude Code solve via endpoint ($MODEL) ==="
 
   # Auth flows through the exported ANTHROPIC_* env resolved above; pass only the
   # per-run knobs. INFERENCE_MODE (optional override) and GATEWAY_KEY inherit.
@@ -233,6 +258,8 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     "db_has '\"axis.session_start\"'"
   check "[functional] session_start carries attestation.chokepoint=verified" \
     "db_has '\"axis.session_start\"' '\"chokepoint\":\"verified\"'"
+  check "[mid-task] stream-json deny-list: every tool_use is mcp__axis__run" \
+    "python3 '$CSI/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed mcp__axis__run"
 
   # Show the audit DB summary
   log "=== SQLite audit events (session=$SESSION) ==="

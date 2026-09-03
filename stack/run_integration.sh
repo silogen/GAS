@@ -81,6 +81,9 @@ fi
 # unit tests must be green before we trust the connector.
 ( cd "$CONN" && node --test ) >"$ART/unit_tests.log" 2>&1
 check "connector unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
+# Parser tests are a precondition, not a counted Halo check — keep RUN_CC=0 at 13/0.
+( cd "$HERE/scripts" && python3 -m unittest test_check_stream_json_gating.py ) >"$ART/gating_parser_tests.log" 2>&1 \
+  || { log "FATAL: stream-json gating parser tests failed"; tail -20 "$ART/gating_parser_tests.log"; exit 2; }
 
 # --- 1. audit sink (SQLite — always local, always reachable) ---------------
 log "=== Stage 1: SQLite audit sink ==="
@@ -211,38 +214,66 @@ fi
 # --- 6. functional (best-effort): real Claude Code via Lemonade -----------
 if [ "${RUN_CC:-1}" -eq 1 ] && [ "${LEMON_UP:-0}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
   log "=== Stage 6: functional Claude Code (best-effort, 7B CPU is slow) ==="
+  # shellcheck source=./scripts/tool_gating.env.sh
+  source "$HERE/scripts/tool_gating.env.sh"
   rm -f "$AUDIT_DB"
   export AUDIT_DB
   export AXIS_SESSION="${AXIS_SESSION:-cc-itest-functional}"
-  # shellcheck source=./scripts/require_chokepoint.sh
-  source "$HERE/scripts/require_chokepoint.sh"
-  if ! require_chokepoint_verified; then
-    log "FATAL: Stage 6 aborted — attestation.chokepoint not verified (no silent false evidence)"
-    fail=$((fail+1))
-  else
-  cat > "$ART/.mcp.json" <<EOF
+  GATING_WORKDIR="$ART/gating_workspace"
+  mkdir -p "$GATING_WORKDIR"
+  GATING_AUDIT="$ART/gating-audit.db"
+  cat > "$ART/.mcp.gating.json" <<EOF
 { "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
   "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
-    "AUDIT_DB": "$AUDIT_DB",
-    "ATTESTATION_CHOKEPOINT": "$ATTESTATION_CHOKEPOINT",
+    "AUDIT_DB": "$GATING_AUDIT", "AXIS_SESSION": "cc-itest-gating",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
 EOF
-  ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:$LEMONADE_PORT}" \
-  ANTHROPIC_AUTH_TOKEN="lemonade-local" \
-  ANTHROPIC_DEFAULT_OPUS_MODEL="$LEMON_MODEL" \
-  ANTHROPIC_DEFAULT_SONNET_MODEL="$LEMON_MODEL" \
-  ANTHROPIC_DEFAULT_HAIKU_MODEL="$LEMON_MODEL" \
-    timeout 1200 claude -p 'Use the run tool to execute exactly: uname -a && echo ROCM_OK. Then stop.' \
-      --mcp-config "$ART/.mcp.json" \
-      --allowedTools "mcp__axis__run" \
-      --disallowedTools "Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Task" \
-      --output-format stream-json --verbose > "$ART/claude_cc.out" 2>"$ART/claude_cc.err" || true
-  check "[functional] Claude Code got a real Lemonade response" "grep '\"type\":\"result\"' '$ART/claude_cc.out' 2>/dev/null | grep -q '\"is_error\":false'"
-  CC_TOOL=0
-  if grep -E '"type":"tool_use"' "$ART/claude_cc.out" 2>/dev/null | grep -q 'mcp__axis__run' \
-     && grep -q "$(hostname)" "$ART/claude_cc.out" 2>/dev/null; then CC_TOOL=1; fi
-  check "[functional] model emitted mcp__axis__run -> real sandbox output" "[ $CC_TOOL -ge 1 ]"
-  log "NOTE: functional tool emission depends on the 7B's tool-calling ability"
+  # Abort evidence lands on the functional AUDIT_DB / AXIS_SESSION, not the throwaway gating DB.
+  if ! AUDIT_DB="$AUDIT_DB" AXIS_SESSION="$AXIS_SESSION" \
+      ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:$LEMONADE_PORT}" \
+      ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-lemonade-local}" \
+      ANTHROPIC_DEFAULT_OPUS_MODEL="$LEMON_MODEL" \
+      ANTHROPIC_DEFAULT_SONNET_MODEL="$LEMON_MODEL" \
+      ANTHROPIC_DEFAULT_HAIKU_MODEL="$LEMON_MODEL" \
+      bash "$HERE/scripts/attest_tool_gating.sh" "$ART/.mcp.gating.json" "$GATING_WORKDIR"; then
+    log "FATAL: tool gating attestation failed — skipping functional Claude (no silent false evidence)"
+    fail=$((fail+1))
+  else
+    export GATING_ATTESTED=1
+    export ATTESTATION_CHOKEPOINT=verified
+    # shellcheck source=./scripts/require_chokepoint.sh
+    source "$HERE/scripts/require_chokepoint.sh"
+    if ! require_chokepoint_verified; then
+      log "FATAL: Stage 6 aborted — attestation.chokepoint not verified (no silent false evidence)"
+      fail=$((fail+1))
+    else
+      cat > "$ART/.mcp.json" <<EOF
+{ "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
+  "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
+    "AUDIT_DB": "$AUDIT_DB", "AXIS_SESSION": "$AXIS_SESSION",
+    "GATING_ATTESTED": "1",
+    "ATTESTATION_CHOKEPOINT": "verified",
+    "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
+EOF
+      ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:$LEMONADE_PORT}" \
+      ANTHROPIC_AUTH_TOKEN="lemonade-local" \
+      ANTHROPIC_DEFAULT_OPUS_MODEL="$LEMON_MODEL" \
+      ANTHROPIC_DEFAULT_SONNET_MODEL="$LEMON_MODEL" \
+      ANTHROPIC_DEFAULT_HAIKU_MODEL="$LEMON_MODEL" \
+        bash "$HERE/scripts/wrap_agent_axis.sh" timeout 1200 claude -p 'Use the run tool to execute exactly: uname -a && echo ROCM_OK. Then stop.' \
+          --mcp-config "$ART/.mcp.json" \
+          --allowedTools "$AXIS_ALLOWED_TOOLS" \
+          --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
+          --output-format stream-json --verbose > "$ART/claude_cc.out" 2>"$ART/claude_cc.err" || true
+      check "[functional] Claude Code got a real Lemonade response" "grep '\"type\":\"result\"' '$ART/claude_cc.out' 2>/dev/null | grep -q '\"is_error\":false'"
+      CC_TOOL=0
+      if grep -E '"type":"tool_use"' "$ART/claude_cc.out" 2>/dev/null | grep -q 'mcp__axis__run' \
+         && grep -q "$(hostname)" "$ART/claude_cc.out" 2>/dev/null; then CC_TOOL=1; fi
+      check "[functional] model emitted mcp__axis__run -> real sandbox output" "[ $CC_TOOL -ge 1 ]"
+      check "[mid-task] stream-json deny-list: every tool_use is mcp__axis__run" \
+        "python3 '$HERE/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed mcp__axis__run"
+      log "NOTE: functional tool emission depends on the 7B's tool-calling ability"
+    fi
   fi
 else
   log "SKIP Stage 6: RUN_CC=0, Lemonade down, or claude not installed"

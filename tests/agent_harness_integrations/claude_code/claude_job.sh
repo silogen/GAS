@@ -64,13 +64,15 @@ PROMPT="$(cat "$PROMPT_FILE")"
 _CC_SETTINGS="/tmp/cc-settings-$$.json"
 echo '{"apiKeyHelper":""}' > "$_CC_SETTINGS"
 
-# Allow ONLY the connector's run tool; disallow every built-in (especially
-# Task/Agent, which would spawn a subagent that bypasses the connector entirely).
+# Same allow/deny lists as the door probe (tool_gating.env.sh).
+# shellcheck source=../../../stack/scripts/tool_gating.env.sh
+source "$_HERE/../../../stack/scripts/tool_gating.env.sh"
+
 exec timeout "${CC_TIMEOUT:-900}" claude -p "$PROMPT" \
   --bare \
   --settings "$_CC_SETTINGS" \
   --mcp-config "$MCP_JSON" \
-  --allowedTools "mcp__axis__run" \
-  --disallowedTools "Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate" \
+  --allowedTools "$AXIS_ALLOWED_TOOLS" \
+  --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
   --max-turns "$MAXTURNS" \
   --output-format stream-json --verbose
