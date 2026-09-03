@@ -30,14 +30,26 @@ need() {
   fi
 }
 
-cd "$CONN"
-if [ ! -d node_modules ]; then
-  if [ -f package-lock.json ]; then
-    npm ci
-  else
-    npm install --no-audit --no-fund
+# stack/shared/sqlite_sink.js resolves better-sqlite3 from stack/node_modules
+# (Halo Stage 0 installs both trees). Connector npm ci alone is not enough.
+install_npm() {
+  local dir="$1"
+  if [ -d "$dir/node_modules" ]; then
+    return 0
   fi
-fi
+  (
+    cd "$dir"
+    if [ -f package-lock.json ]; then
+      npm ci
+    else
+      npm install --no-audit --no-fund
+    fi
+  )
+}
+
+install_npm "$STACK"
+install_npm "$CONN"
+cd "$CONN"
 npm test
 
 cd "$SCRIPTS"
