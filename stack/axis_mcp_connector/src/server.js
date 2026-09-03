@@ -35,6 +35,7 @@ import {
   buildSessionEnd,
   buildToolCall,
 } from "./sqlite_events.js";
+import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
@@ -53,7 +54,12 @@ const log = (...a) => console.error("[axis-mcp]", ...a);
 async function ensureSessionStarted() {
   if (identity.start()) {
     try {
-      sink.emit(buildSessionStart(identity));
+      const gating_attested = gatingAttestedFromEnv();
+      const chokepoint = resolveChokepoint();
+      const extra = {};
+      if (gating_attested !== undefined) extra.gating_attested = gating_attested;
+      if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+      sink.emit(buildSessionStart(identity, extra));
     } catch (e) {
       log("session_start emit failed:", e.message || e);
     }

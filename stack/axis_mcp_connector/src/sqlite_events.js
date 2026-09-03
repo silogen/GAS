@@ -10,7 +10,8 @@
 //
 // Event schema (stable):
 //   axis.session_start  { event, time, identity{session,user,tenant,device_id},
-//                         policy{id, source} }
+//                         policy{id, source},
+//                         gating_attested?, attestation.chokepoint? }
 //   axis.toolcall       { event, time, identity, policy,
 //                         command{seq, argv_redacted},
 //                         decision, result{exit, duration_ms, timed_out} }
@@ -27,6 +28,7 @@
 import { SqliteSink } from "../../shared/sqlite_sink.js";
 import { otelEnvelope } from "./otel.js";
 import { newSpanId } from "./trace.js";
+import { CHOKEPOINT } from "./chokepoint.js";
 
 // Re-export the shared sink under the tool-plane name.
 export { SqliteSink as SqliteEventSink };
@@ -39,15 +41,38 @@ function policyBlock(identity) {
   return { id: identity.policyId, source: identity.policySource };
 }
 
-/** session_start — emitted once per session. */
-export function buildSessionStart(identity) {
-  return {
+const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
+
+/** session_start — emitted once per session.
+ *  Optional `gating_attested`: true after a door probe passed;
+ *  false when that probe aborted the task (silent false-evidence prevention).
+ *  Optional `attestation.chokepoint`: verified | failed | skipped.
+ *  Production jobs never omit chokepoint (failed/skipped abort the task).
+ *  Omitted when the harness did not run a gating probe (e.g. mcp_probe). */
+export function buildSessionStart(identity, { gating_attested, chokepoint } = {}) {
+  const ev = {
     event: "axis.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
   };
+  if (gating_attested === true || gating_attested === false) {
+    ev.gating_attested = gating_attested;
+  }
+  if (chokepoint !== undefined && chokepoint !== null && chokepoint !== "") {
+    if (!CHOKEPOINTS.has(chokepoint)) {
+      throw new Error(
+        `attestation.chokepoint must be verified|failed|skipped, got ${chokepoint}`,
+      );
+    }
+    ev.attestation = { chokepoint };
+    if (gating_attested === undefined) {
+      if (chokepoint === CHOKEPOINT.verified) ev.gating_attested = true;
+      if (chokepoint === CHOKEPOINT.failed) ev.gating_attested = false;
+    }
+  }
+  return ev;
 }
 
 /** session_end — emitted once per session. */

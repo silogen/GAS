@@ -212,10 +212,19 @@ fi
 if [ "${RUN_CC:-1}" -eq 1 ] && [ "${LEMON_UP:-0}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
   log "=== Stage 6: functional Claude Code (best-effort, 7B CPU is slow) ==="
   rm -f "$AUDIT_DB"
+  export AUDIT_DB
+  export AXIS_SESSION="${AXIS_SESSION:-cc-itest-functional}"
+  # shellcheck source=./scripts/require_chokepoint.sh
+  source "$HERE/scripts/require_chokepoint.sh"
+  if ! require_chokepoint_verified; then
+    log "FATAL: Stage 6 aborted — attestation.chokepoint not verified (no silent false evidence)"
+    fail=$((fail+1))
+  else
   cat > "$ART/.mcp.json" <<EOF
 { "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
   "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
     "AUDIT_DB": "$AUDIT_DB",
+    "ATTESTATION_CHOKEPOINT": "$ATTESTATION_CHOKEPOINT",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
 EOF
   ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:$LEMONADE_PORT}" \
@@ -234,6 +243,7 @@ EOF
      && grep -q "$(hostname)" "$ART/claude_cc.out" 2>/dev/null; then CC_TOOL=1; fi
   check "[functional] model emitted mcp__axis__run -> real sandbox output" "[ $CC_TOOL -ge 1 ]"
   log "NOTE: functional tool emission depends on the 7B's tool-calling ability"
+  fi
 else
   log "SKIP Stage 6: RUN_CC=0, Lemonade down, or claude not installed"
 fi

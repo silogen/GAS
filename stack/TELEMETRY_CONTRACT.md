@@ -101,9 +101,16 @@ axis.session_end     (once, on shutdown)
     "tenant": "<your-tenant>",
     "device_id": "<device-hostname>"
   },
-  "policy": { "id": "coding-agent", "source": "local-control" }
+  "policy": { "id": "coding-agent", "source": "local-control" },
+  "gating_attested": true,
+  "attestation": { "chokepoint": "verified" }
 }
 ```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `gating_attested` | boolean \| omitted | Door check only (t=0). `true` after the door probe passed; `false` when that probe aborted the real task. **Omitted** when no probe ran (e.g. integration `mcp_probe`). |
+| `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. |
 
 ### 3.2 `axis.toolcall`
 

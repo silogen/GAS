@@ -40,6 +40,32 @@ test("buildSessionStart carries identity + policy", () => {
   assert.equal(e.policy.source, "local-control");
   assert.equal(e.policy.id, "coding-agent");
   assert.equal(typeof e.time, "number");
+  assert.ok(!("gating_attested" in e), "omit gating_attested when harness did not probe");
+  assert.ok(!("attestation" in e), "omit chokepoint when harness did not probe");
+});
+
+test("buildSessionStart carries gating_attested when provided", () => {
+  assert.equal(buildSessionStart(id(), { gating_attested: true }).gating_attested, true);
+  assert.equal(buildSessionStart(id(), { gating_attested: false }).gating_attested, false);
+});
+
+test("buildSessionStart carries attestation.chokepoint enum", () => {
+  const v = buildSessionStart(id(), { chokepoint: "verified" });
+  assert.equal(v.attestation.chokepoint, "verified");
+  assert.equal(v.gating_attested, true);
+  const f = buildSessionStart(id(), { chokepoint: "failed" });
+  assert.equal(f.attestation.chokepoint, "failed");
+  assert.equal(f.gating_attested, false);
+  const s = buildSessionStart(id(), { chokepoint: "skipped" });
+  assert.equal(s.attestation.chokepoint, "skipped");
+  assert.ok(!("gating_attested" in s));
+});
+
+test("buildSessionStart REJECTS an unknown chokepoint", () => {
+  assert.throws(
+    () => buildSessionStart(id(), { chokepoint: "maybe" }),
+    /verified\|failed\|skipped/,
+  );
 });
 
 test("buildSessionEnd carries identity", () => {

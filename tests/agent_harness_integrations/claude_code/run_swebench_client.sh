@@ -198,7 +198,22 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
       -e "s#@AUDIT_DB@#$AUDIT_DB#g" \
       -e "s#@SESSION@#$SESSION#g" \
       -e "s#@AXIS_USER@#${USER:-amd}#g" \
+      -e "s#@GATING_ATTESTED@#${GATING_ATTESTED:-}#g" \
+      -e "s#@ATTESTATION_CHOKEPOINT@#${ATTESTATION_CHOKEPOINT:-}#g" \
       "$HERE/mcp.json.tmpl" > "$MCP_JSON"
+
+  # Fail closed: missing/empty chokepoint is skipped. No door probe on this
+  # tree yet — a Claude job without ATTESTATION_CHOKEPOINT=verified must not start.
+  export AUDIT_DB
+  export AXIS_SESSION="$SESSION"
+  # shellcheck source=../../../stack/scripts/require_chokepoint.sh
+  source "$CSI/scripts/require_chokepoint.sh"
+  if ! require_chokepoint_verified; then
+    log "FATAL: production job aborted — attestation.chokepoint not verified (no silent false evidence)"
+    fail=$((fail+1))
+    echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
+    exit 1
+  fi
 
   # Auth flows through the exported ANTHROPIC_* env resolved above; pass only the
   # per-run knobs. INFERENCE_MODE (optional override) and GATEWAY_KEY inherit.
@@ -216,6 +231,8 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     "db_has '\"axis.toolcall\"' '\"decision\":\"allow\"'"
   check "[functional] session_start confirmed in SQLite audit DB" \
     "db_has '\"axis.session_start\"'"
+  check "[functional] session_start carries attestation.chokepoint=verified" \
+    "db_has '\"axis.session_start\"' '\"chokepoint\":\"verified\"'"
 
   # Show the audit DB summary
   log "=== SQLite audit events (session=$SESSION) ==="
@@ -230,7 +247,18 @@ for line in sys.stdin:
 " 2>/dev/null || true
 
 else
-  log "SKIP Stage 3: RUN_CC=0 or claude not installed"
+  if [ "${RUN_CC:-1}" -eq 1 ]; then
+    log "FATAL: production job skipped the door (claude missing) — treating as attestation.chokepoint=skipped"
+    export ATTESTATION_CHOKEPOINT=skipped
+    export AUDIT_DB
+    export AXIS_SESSION="$SESSION"
+    # shellcheck source=../../../stack/scripts/require_chokepoint.sh
+    source "$CSI/scripts/require_chokepoint.sh"
+    require_chokepoint_verified || true
+    fail=$((fail+1))
+  else
+    log "SKIP Stage 3: RUN_CC=0"
+  fi
 fi
 
 # --- 4. grade (soft, reported) -----------------------------------------------
