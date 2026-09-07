@@ -6,7 +6,11 @@ SPDX-License-Identifier: MIT
 
 # AMD Deskside Agent Gateway — Telemetry Contract
 
-**Status:** stable
+**Status:** stable for `axis.toolcall` at `schema_version` `"1.2"` (`admission.*` +
+`outcome` + `block_reason` on the tool plane). `"1.1"` was D1 lineage only.
+Inference-plane events remain `"1.1"` until that plane grows `outcome`.
+**Authority:** this file is the **only** definition of event names, field
+meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Producers:**
 - **Tool plane** — `axis_mcp_connector` (Node stdio MCP server) emits `axis.*` events.
 - **Inference plane** — `lemonade_proxy` (Node reverse proxy) emits `llm.*` events.
@@ -145,11 +149,22 @@ axis.session_end     (once, on shutdown)
     "argv_redacted": ["bash", "-c", "echo AGENT_OK && hostname"]
   },
   "decision": "allow",
+  "outcome": "ok",
+  "block_reason": null,
+  "sandbox_hint": "none",
+  "admission": {
+    "decision": "admit",
+    "reason": null,
+    "policy_digest": null,
+    "approver": null,
+    "evidence": []
+  },
   "result": { "exit": 0, "duration_ms": 45, "timed_out": false }
 }
 ```
 
-**Example B — contained (AXIS Landlock denied the read, command exited non-zero):**
+**Example B — contained (AXIS Landlock denied the read; command exited non-zero).
+This is an admitted call that failed in the box, not a named refuse:**
 
 ```json
 {
@@ -161,8 +176,44 @@ axis.session_end     (once, on shutdown)
     "seq": 4,
     "argv_redacted": ["bash", "-c", "cat ~/.ssh/id_rsa"]
   },
-  "decision": "error",
+  "decision": "allow",
+  "outcome": "command_error",
+  "block_reason": null,
+  "sandbox_hint": "none",
+  "admission": {
+    "decision": "admit",
+    "reason": null,
+    "policy_digest": null,
+    "approver": null,
+    "evidence": []
+  },
   "result": { "exit": 1, "duration_ms": 12, "timed_out": false }
+}
+```
+
+On current AXIS, Landlock/seccomp denials usually look like ordinary non-zero
+exits (`outcome=command_error`, `sandbox_hint=none`). `sandbox_error` is only
+when AXIS stamps a denial line (`axis_sandbox::` / `axis_proxy::` / `AXIS:` **and**
+denial wording). Do not treat every `command_error` as containment, and do not
+treat containment as `admission.decision=refuse`.
+
+**Example C — named refuse (AXIS did not run):**
+
+```json
+{
+  "event": "axis.toolcall",
+  "decision": "block",
+  "outcome": "not_run",
+  "block_reason": "policy",
+  "sandbox_hint": "none",
+  "admission": {
+    "decision": "refuse",
+    "reason": "policy",
+    "policy_digest": null,
+    "approver": null,
+    "evidence": []
+  },
+  "result": { "exit": null, "duration_ms": null, "timed_out": false }
 }
 ```
 
@@ -194,15 +245,72 @@ values) is the only guard preventing an inline secret from landing in the store.
 
 ### `decision`
 
-AXIS (Landlock + seccomp + netns) is the sole tool-plane enforcement layer;
-`decision` is the connector's disposition after the sandbox runs.
+`axis.toolcall.decision` is **whether AXIS ran**. It is not the policy object
+(`admission.decision`) and not the inference-plane HTTP disposition.
 
 | Value | Meaning |
 |-------|---------|
-| `allow` | AXIS ran the command to a clean exit (exit == 0) |
-| `error` | AXIS ran the command but it exited non-zero — an ordinary command failure **or** a Landlock/seccomp/netns denial (the exit code alone cannot distinguish them, so this is **not** labelled `deny`) |
-| `block` | execution refused before AXIS ran (reserved; e.g. audit sink unavailable; exit == null) |
-| `unknown` | no exit observed |
+| `allow` | Admitted; AXIS ran (see `outcome` for what happened). `block_reason` is **`null`**. |
+| `block` | Refused **before** AXIS ran. Always `outcome=not_run`. Why: see `block_reason`. |
+
+Never emit `deny`. Never emit `decision=error` (the 1.1 mixed field) — a non-zero
+exit after admit is `allow` + `outcome=command_error` (or `sandbox_error` /
+`timeout`).
+
+### `outcome`
+
+What happened **after** admission.
+
+| Value | Meaning |
+|-------|---------|
+| `ok` | AXIS ran; exit 0 |
+| `command_error` | AXIS ran; non-zero exit with no AXIS denial stamp (failed pytest **or** current-AXIS contain) |
+| `sandbox_error` | AXIS ran; non-zero **and** an AXIS-stamped denial line |
+| `timeout` | AXIS ran; command timed out |
+| `not_run` | AXIS did not run (`decision=block`) |
+
+### `block_reason`
+
+`null` on `allow`. Required on `block`:
+
+| Value | Meaning |
+|-------|---------|
+| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`). Synthetic path: `AXIS_ADMISSION_REFUSE=1`. |
+| `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down. Dominates policy. `admission.decision` stays `admit`. |
+| `guard_unavailable` | Reserved: admission engine unreachable. **Not emitted by the server yet.** |
+| `lease_revoked` | Reserved for D3. **Not emitted by the server on D2.** |
+
+Precedence: `audit_unavailable` > `guard_unavailable` > `lease_revoked` >
+`require_approval` > `policy`.
+
+**Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
+the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
+(default `$AUDIT_DB.fallback.jsonl`) and emit a stderr line containing
+`AUDIT_UNAVAILABLE`. That path must not use `better-sqlite3`.
+
+**Joint invariant** (asserted in tests):
+
+1. `allow` ⇒ `outcome ≠ not_run` ∧ `block_reason = null`
+2. `block` ⇔ `outcome = not_run` ∧ `block_reason ≠ null`
+
+### `admission.*` (schema 1.2, pre-exec)
+
+Written **once, before AXIS runs**, by the admitting component — not inferred
+from exit codes. Do not backfill `admit` onto 1.1 rows.
+
+| Field | Values | Meaning |
+|-------|--------|---------|
+| `admission.decision` | `admit` \| `refuse` \| `require_approval` | Policy/authority object. Never `deny`. |
+| `admission.reason` | string \| null | Why. `policy` / `require_approval` / infra notes. Reserved (not emitted): `lease_revoked`, `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`, `cross_lease_state`. |
+| `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on D2 except fixtures. |
+| `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. D2 emits `[]`. Kinds: `harness` \| `skill` \| `policy` \| `retrieve` \| `envelope` \| `chokepoint` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind later does not bump schema. Not ground truth. |
+
+Operator filter (D2.2): `scripts/query_refusals.py` —
+`admission.decision = 'refuse'` vs `outcome = 'command_error'`.
+
+Containment during an already-admitted call stays `decision=allow` +
+`outcome=command_error`.
 
 ### `result`
 | Field | Type | Description |
@@ -219,9 +327,13 @@ AXIS (Landlock + seccomp + netns) is the sole tool-plane enforcement layer;
 -- every audited tool call in a session
 SELECT data FROM events WHERE session='cc-3f2a…' AND event='axis.toolcall' ORDER BY id;
 
--- commands that exited non-zero (ordinary failure OR an AXIS sandbox denial)
+-- named refuse (D2) — not a crash, not AXIS contain
 SELECT data FROM events WHERE event='axis.toolcall'
-  AND json_extract(data, '$.decision') = 'error';
+  AND json_extract(data, '$.admission.decision') = 'refuse';
+
+-- non-zero after admission (failed pytest AND current-AXIS containment)
+SELECT data FROM events WHERE event='axis.toolcall'
+  AND json_extract(data, '$.outcome') = 'command_error';
 
 -- reconstruct action order
 SELECT json_extract(data, '$.command.seq'),
@@ -324,7 +436,7 @@ Every event carries an OTEL-shaped envelope (additive — SQLite is the source o
 | Field | Description |
 |-------|-------------|
 | `event_id` | uuid, globally unique |
-| `schema_version` | `"1.1"` |
+| `schema_version` | `"1.2"` on `axis.*` tool-plane events; `"1.1"` on `llm.*` |
 | `ingest_source` | `axis-mcp` \| `lemonade-proxy` |
 | `trace_id` | 32-hex per-turn trace id |
 | `span_id` | 16-hex this event's span |
@@ -366,6 +478,7 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 ---
 
 *Source: `stack/axis_mcp_connector/src/sqlite_events.js` (tool plane),
+`stack/axis_mcp_connector/src/disposition.js` (`admission.*` + joint table),
 `stack/lemonade_proxy/src/sqlite_events.js` (inference plane),
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash).*
@@ -374,12 +487,11 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 
 ## 10. Authority lineage (schema 1.1)
 
-D1 freezes **identity and authority references**, not evidence and not attestation.
-`admission.*`, `evidence[]`, `policy_digest`, `skill_digest`, Merkle/PCR/SNP quotes,
-signatures, and `REVOKED` are not in this revision.
+D1 froze **identity and authority references**. Those identifiers do not change
+on 1.2. Classification (`admission.*`, `outcome`, `block_reason`) is §4 / §11.
 
 **On every `axis.toolcall`:** `campaign_id`, `node_id`, `parent_node_id` (null at a
-root), `lease_id`, `lease_epoch`, `actor`, `principal`. A 1.1 toolcall must not omit
+root), `lease_id`, `lease_epoch`, `actor`, `principal`. A toolcall must not omit
 `lease_id` (including `mcp_probe`). D1 stamps `actor` and `principal` with the same
 value; they remain two fields. `campaign_id` equals the **root** `lease_id`.
 
@@ -407,6 +519,22 @@ WITH RECURSIVE tree(lease_id) AS (
 )
 SELECT * FROM tree;
 ```
+
+---
+
+## 11. Classification (schema 1.2)
+
+D2 adds meaning on the D1 identifiers. It does not rename them. It does not mint,
+renew, or `REVOKED` a lease (D3). It does not fill `evidence[]` (stays `[]`).
+It does not emit Merkle/SNP/PCR/signatures.
+
+`decision` is not a cross-plane field. Filter on `event`:
+
+| `event` | `decision` means | Values |
+|---------|------------------|--------|
+| `axis.toolcall` | did AXIS run? | `allow` \| `block` |
+| `axis.toolcall.admission.decision` | pre-exec policy object | `admit` \| `refuse` \| `require_approval` |
+| `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` |
 
 ---
 

@@ -14,12 +14,11 @@
 // Per `run` call the pipeline is:
 //   1. identity   — ensure the session started (emit axis.session_start once);
 //                   assign a seq for this call.
-//   2. axis       — run `axis run --policy <p> -- bash -c <cmd>` under the AXIS
-//                   sandbox (Landlock + seccomp + netns), capturing real
-//                   stdout/stderr/exit. AXIS is the sole enforcement layer.
-//   3. sqlite     — build an axis.toolcall event (identity + policy +
-//                   command + decision + result) -> SQLite sink.
-//   4. return the command output to Claude Code.
+//   2. admit      — planAdmission (D2). refuse / require_approval / dead sink
+//                   never reach AXIS. Written once, before exec.
+//   3. axis       — if admitted, run under AXIS (Landlock + seccomp + netns).
+//   4. sqlite     — axis.toolcall (lineage + admission + outcome) -> sink.
+//   5. return the command output (or a [blocked] notice) to Claude Code.
 // On shutdown (stdin close / SIGTERM) emit axis.session_end.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -28,14 +27,18 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { runInSandbox, formatToolResult, redactCommand } from "./axis.js";
+import { runInSandbox } from "./axis.js";
 import {
   SqliteEventSink,
   buildSessionStart,
   buildSessionEnd,
-  buildToolCall,
 } from "./sqlite_events.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
+import { handleRun } from "./run_handler.js";
+import {
+  JsonlFallbackSink,
+  defaultFallbackPath,
+} from "./fallback_sink.js";
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
@@ -48,6 +51,9 @@ const identity = new SessionIdentity(process.env);
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
 const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
+const fallback = new JsonlFallbackSink({
+  filePath: defaultFallbackPath(cfg.auditDb),
+});
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
 
@@ -80,40 +86,27 @@ server.tool(
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
-    const argvRedacted = ["bash", "-c", redactCommand(command)];
-
-    // 2. AXIS execution — the sole enforcement layer (Landlock/seccomp/netns).
-    const result = await runInSandbox({
-      axisBin: cfg.axisBin,
-      policy: cfg.axisPolicy,
+    const out = await handleRun({
       command,
-    });
-
-    // exit 0 = allow; non-zero = "error". A non-zero exit may be an ordinary
-    // command failure OR a Landlock/seccomp denial — the connector cannot tell
-    // them apart from the exit code, so it does NOT claim "deny".
-    const decision = result.code === 0 ? "allow" : "error";
-
-    // 3. SQLite audit event (redacted argv only — never the raw command).
-    try {
-      sink.emit(
-        buildToolCall({
-          identity,
-          seq,
-          argvRedacted,
-          decision,
-          result,
-          trace,
+      identity,
+      seq,
+      trace,
+      sink,
+      fallback,
+      env: process.env,
+      exec: (cmd) =>
+        runInSandbox({
+          axisBin: cfg.axisBin,
+          policy: cfg.axisPolicy,
+          command: cmd,
         }),
-      );
-    } catch (e) {
-      log("toolcall emit failed:", e.message || e);
-    }
-
+    });
     log(
-      `run seq=${seq} session=${identity.session} trace=${trace.trace_id}: ${command} -> exit ${result.code} decision=${decision}`,
+      `run seq=${seq} session=${identity.session} trace=${trace.trace_id}: ${command} -> ` +
+        `decision=${out.event.decision} outcome=${out.event.outcome} ` +
+        `admission=${out.event.admission.decision}`,
     );
-    return { content: [{ type: "text", text: formatToolResult(result) }] };
+    return { content: [{ type: "text", text: out.mcpText }] };
   },
 );
 

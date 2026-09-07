@@ -62,5 +62,7 @@ need "$SWE" "attest_tool_gating.sh"
 need "$SWE" "require_chokepoint.sh"
 need "$ITEST" "attest_tool_gating.sh"
 need "$ITEST" "require_chokepoint.sh"
+need "$SCRIPTS/query_refusals.py" "admission.decision"
+need "$SCRIPTS/query_refusals.py" "command_error"
 
 echo "[ci_door] PASS"

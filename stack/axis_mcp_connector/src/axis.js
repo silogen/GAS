@@ -57,10 +57,15 @@ export function runInSandbox(
       args,
       { cwd: cwd || process.cwd(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout, stderr) => {
+        const stdoutRaw = stdout || "";
+        const stderrRaw = stderr || "";
         resolve({
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
-          stdout: stripAxisLogs(stdout || ""),
-          stderr: stripAxisLogs(stderr || ""),
+          stdout: stripAxisLogs(stdoutRaw),
+          stderr: stripAxisLogs(stderrRaw),
+          // Unstripped streams — classifySandboxHint only. Not returned to the agent.
+          stdoutRaw,
+          stderrRaw,
           timedOut: Boolean(err && err.killed),
           durationMs: Date.now() - startedAt,
         });

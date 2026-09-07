@@ -1,0 +1,336 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Admission vs outcome for axis.toolcall (schema_version 1.2).
+//
+// axis.toolcall.decision  = did AXIS run (allow | block)
+// admission.decision      = pre-exec policy object (admit | refuse | require_approval)
+//                           a NEW field — never decision=deny on the execution record
+// block_reason            = null on allow; on block one of:
+//                           policy | audit_unavailable | guard_unavailable | lease_revoked
+// outcome                 = what happened in the box (not_run iff it never ran)
+//
+// Joint invariant (normative; asserted in tests):
+//   allow  ⇒  outcome ≠ not_run  ∧  block_reason = null
+//   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
+//
+// Precedence when more than one block cause is true:
+//   audit_unavailable > guard_unavailable > lease_revoked > require_approval > policy
+//   If the audit sink is down, any in-memory policy/guard/lease opinion is
+//   untrustworthy — label the bail, not the would-have-denied. admission.decision
+//   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
+//
+// Never emit decision=deny. Never emit decision=error (1.1 mixed field).
+// Skill load/promote (E8, not emitted) reuses admission.decision and
+// admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
+// lease_revoked / REVOKED enforcement is D3 — reserved here so precedence does
+// not reshuffle later. Server does not pass leaseRevoked on D2.
+// admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
+// used. D2 emits []. Not a third identity namespace. Not ground truth.
+
+export const BLOCK_REASON = {
+  policy: "policy",
+  audit_unavailable: "audit_unavailable",
+  guard_unavailable: "guard_unavailable",
+  lease_revoked: "lease_revoked",
+};
+
+export const ADMISSION_DECISION = {
+  admit: "admit",
+  refuse: "refuse",
+  require_approval: "require_approval",
+};
+
+/** Citations the gate actually used. Open set — add kinds, do not overload.
+ *  D2 emits []. Filling later does not bump schema. Not "ground truth". */
+export const EVIDENCE_KIND = {
+  harness: "harness",
+  skill: "skill",
+  policy: "policy",
+  retrieve: "retrieve",
+  envelope: "envelope",
+  chokepoint: "chokepoint",
+  parent_skill: "parent_skill",
+  attach: "attach",
+  base_model: "base_model",
+};
+
+const BLOCK_REASONS = new Set(Object.values(BLOCK_REASON));
+const ADMISSION_DECISIONS = new Set(Object.values(ADMISSION_DECISION));
+const EVIDENCE_KINDS = new Set(Object.values(EVIDENCE_KIND));
+const ALLOW_OUTCOMES = new Set([
+  "ok",
+  "command_error",
+  "sandbox_error",
+  "timeout",
+]);
+
+export function auditRequired(env = process.env) {
+  const v = env.AUDIT_REQUIRED;
+  return v === "1" || v === "true";
+}
+
+export function envFlag(env, key) {
+  const v = env?.[key];
+  return v === "1" || v === "true";
+}
+
+function normalizeEvidence(evidence) {
+  if (evidence == null) return [];
+  if (!Array.isArray(evidence)) {
+    throw new Error("admission.evidence must be an array");
+  }
+  return evidence.map((item, i) => {
+    if (!item || typeof item !== "object") {
+      throw new Error(`admission.evidence[${i}] must be {kind, digest}`);
+    }
+    const kind = item.kind;
+    const digest = item.digest ?? null;
+    if (!EVIDENCE_KINDS.has(kind)) {
+      throw new Error(
+        `admission.evidence.kind must be harness|skill|policy|retrieve|envelope|chokepoint|parent_skill|attach|base_model, got ${kind}`,
+      );
+    }
+    if (digest != null && typeof digest !== "string") {
+      throw new Error(`admission.evidence[${i}].digest must be string or null`);
+    }
+    return { kind, digest };
+  });
+}
+
+/**
+ * Pre-execution policy object. Written once, before AXIS runs, by the admitting
+ * component — not inferred from exit codes.
+ * `evidence` is the citation list for this gate (admit and refuse). D2 = [].
+ */
+export function buildPolicyAdmission({
+  decision,
+  reason = null,
+  policy_digest = null,
+  approver = null,
+  evidence = [],
+}) {
+  if (!ADMISSION_DECISIONS.has(decision)) {
+    throw new Error(
+      `admission.decision must be admit|refuse|require_approval, got ${decision}`,
+    );
+  }
+  return {
+    decision,
+    reason,
+    policy_digest,
+    approver,
+    evidence: normalizeEvidence(evidence),
+  };
+}
+
+function infraAdmission(reason) {
+  return buildPolicyAdmission({
+    decision: ADMISSION_DECISION.admit,
+    reason,
+    policy_digest: null,
+    approver: null,
+  });
+}
+
+/**
+ * Pre-exec execution admission (allow | block) plus the policy `admission` object.
+ * @param {{
+ *   sinkOk: boolean,
+ *   auditRequired: boolean,
+ *   policyWouldDeny?: boolean,
+ *   guardUnavailable?: boolean,
+ *   requireApproval?: boolean,
+ *   leaseRevoked?: boolean,
+ *   policyDigest?: string | null,
+ *   approver?: string | null,
+ * }} args
+ */
+export function planAdmission({
+  sinkOk,
+  auditRequired: required,
+  policyWouldDeny = false,
+  guardUnavailable = false,
+  requireApproval = false,
+  leaseRevoked = false,
+  policyDigest = null,
+  approver = null,
+}) {
+  // audit_unavailable dominates: nothing runs unrecorded, and a policy claim
+  // would not be durably witnessed. Do not stamp refuse.
+  if (required && !sinkOk) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.audit_unavailable,
+      policyAdmission: infraAdmission("audit_unavailable"),
+    };
+  }
+  if (guardUnavailable) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.guard_unavailable,
+      policyAdmission: infraAdmission("guard_unavailable"),
+    };
+  }
+  if (leaseRevoked) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.lease_revoked,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "lease_revoked",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  if (requireApproval) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.policy,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.require_approval,
+        reason: "require_approval",
+        policy_digest: policyDigest,
+        approver,
+      }),
+    };
+  }
+  if (policyWouldDeny) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.policy,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "policy",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  return {
+    run: true,
+    decision: "allow",
+    block_reason: null,
+    policyAdmission: buildPolicyAdmission({
+      decision: ADMISSION_DECISION.admit,
+      reason: null,
+      policy_digest: policyDigest,
+      approver: null,
+    }),
+  };
+}
+
+/**
+ * Hint from AXIS *denial* lines on unstripped stdout and stderr.
+ *
+ * Setup banners (`landlock: ABI version 8`, `seccomp: prepared default-deny
+ * mode`) print on every run and are not denials. A line counts only when it
+ * is AXIS-identified (`axis_sandbox::` / `axis_proxy::` / `AXIS:`) *and*
+ * carries denial wording. Use `denied`, not `deny` — otherwise
+ * `default-deny` re-opens the false positive.
+ *
+ * Generic `Permission denied` / EACCES without an AXIS stamp stays `none`.
+ */
+export function classifySandboxHint(stderrRaw = "", stdoutRaw = "") {
+  const denials = `${String(stderrRaw)}\n${String(stdoutRaw)}`
+    .split("\n")
+    .filter(
+      (l) =>
+        /axis_sandbox::|axis_proxy::|^AXIS:/.test(l) &&
+        /denied|denying|blocked|refus|rejected|violation|EPERM|EACCES/i.test(l),
+    )
+    .join("\n");
+  if (!denials) return "none";
+  if (/\blandlock\b/i.test(denials)) return "landlock";
+  if (/\bseccomp\b/i.test(denials)) return "seccomp";
+  if (/\bnetns\b|network/i.test(denials)) return "netns";
+  return "axis";
+}
+
+/**
+ * @param {{ decision: string, result: { code?: number, timedOut?: boolean } | null, sandboxHint?: string }} args
+ */
+export function classifyOutcome({ decision, result, sandboxHint = "none" }) {
+  if (decision === "block" || result == null) return "not_run";
+  if (result.timedOut) return "timeout";
+  if (result.code === 0) return "ok";
+  if (sandboxHint !== "none") return "sandbox_error";
+  return "command_error";
+}
+
+/**
+ * Throw if decision / outcome / block_reason cannot occur together.
+ * decision is authoritative for "did it run"; the pairing is fixed.
+ */
+export function assertJointDisposition({ decision, outcome, block_reason }) {
+  const reason = block_reason ?? null;
+  if (decision === "allow") {
+    if (outcome === "not_run" || !ALLOW_OUTCOMES.has(outcome)) {
+      throw new Error(`invariant: allow ⇒ outcome ≠ not_run, got ${outcome}`);
+    }
+    if (reason !== null) {
+      throw new Error(`invariant: allow ⇒ block_reason=null, got ${reason}`);
+    }
+    return;
+  }
+  if (decision === "block") {
+    if (outcome !== "not_run") {
+      throw new Error(`invariant: block ⇔ outcome=not_run, got ${outcome}`);
+    }
+    if (reason === null || !BLOCK_REASONS.has(reason)) {
+      throw new Error(
+        `invariant: block ⇔ block_reason ≠ null (open enum), got ${reason}`,
+      );
+    }
+    return;
+  }
+  throw new Error(
+    `invariant: decision must be allow|block, got ${decision}`,
+  );
+}
+
+/** Combine admission + AXIS result into the audit pair. */
+export function classifyToolCall({
+  admitted,
+  blockReason,
+  result,
+  stderrRaw = "",
+  stdoutRaw = "",
+}) {
+  if (!admitted) {
+    if (blockReason == null || !BLOCK_REASONS.has(blockReason)) {
+      throw new Error("block requires an explicit block_reason from planAdmission");
+    }
+    const d = {
+      decision: "block",
+      outcome: "not_run",
+      sandbox_hint: "none",
+      block_reason: blockReason,
+    };
+    assertJointDisposition(d);
+    return d;
+  }
+  const sandbox_hint = classifySandboxHint(stderrRaw, stdoutRaw);
+  const decision = "allow";
+  const outcome = classifyOutcome({ decision, result, sandboxHint: sandbox_hint });
+  const d = {
+    decision,
+    outcome,
+    sandbox_hint,
+    block_reason: null,
+  };
+  assertJointDisposition(d);
+  return d;
+}

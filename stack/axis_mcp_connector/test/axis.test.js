@@ -80,7 +80,22 @@ test("runInSandbox normalizes exit code and strips logs via injected execFile", 
   );
   assert.equal(res.code, 0);
   assert.equal(res.stdout, "clean-out");
+  assert.match(res.stdoutRaw, /axis_sandbox::noise/);
+  assert.equal(res.stderrRaw, "");
   assert.equal(typeof res.durationMs, "number");
+});
+
+test("runInSandbox returns unstripped stderrRaw as well as stdoutRaw", async () => {
+  const fakeExec = (bin, args, opts, cb) => {
+    cb(null, "clean-out", "axis_sandbox::noise-on-stderr\n");
+  };
+  const res = await runInSandbox(
+    { axisBin: "axis", policy: "/p.yaml", command: "echo x" },
+    fakeExec,
+  );
+  assert.equal(res.stdout, "clean-out");
+  assert.match(res.stderrRaw, /axis_sandbox::noise-on-stderr/);
+  assert.equal(res.stdoutRaw, "clean-out");
 });
 
 test("runInSandbox maps error.code to exit and detects timeout", async () => {

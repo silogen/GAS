@@ -21,7 +21,7 @@
 
 import { randomUUID } from "node:crypto";
 
-export const SCHEMA_VERSION = "1.1";
+export const SCHEMA_VERSION = "1.2";
 export const INGEST_SOURCE = "axis-mcp";
 export const SERVICE_NAME = "axis-mcp-connector";
 

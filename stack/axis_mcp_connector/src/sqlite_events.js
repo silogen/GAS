@@ -16,11 +16,13 @@
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
 //                         command{seq, argv_redacted},
-//                         decision, result{exit, duration_ms, timed_out} }
+//                         decision, outcome, block_reason, sandbox_hint,
+//                         admission{decision, reason, policy_digest, approver, evidence[]},
+//                         result{exit, duration_ms, timed_out} }
 //   axis.session_end    { event, time, identity }
 //
-// AXIS is the sole tool-plane enforcement layer (Landlock + seccomp + netns);
-// there is no separate admission gate in this deployment.
+// AXIS is the sole syscall enforcement layer (Landlock + seccomp + netns).
+// admission.* is the pre-exec policy object (D2). decision is whether AXIS ran.
 //
 // Privacy note: only the REDACTED argv is persisted. AXIS performs no command-
 // string inspection, so a command carrying an inline secret runs — but the audit
@@ -32,6 +34,10 @@ import { lineageEventFields } from "../../shared/lineage.js";
 import { otelEnvelope } from "./otel.js";
 import { newSpanId } from "./trace.js";
 import { CHOKEPOINT } from "./chokepoint.js";
+import {
+  assertJointDisposition,
+  buildPolicyAdmission,
+} from "./disposition.js";
 
 // Re-export the shared sink under the tool-plane name.
 export { SqliteSink as SqliteEventSink };
@@ -89,15 +95,16 @@ export function buildSessionEnd(identity) {
 }
 
 /** toolcall — one per tool call, carrying identity, policy provenance, the
- *  REDACTED command, the decision, and the AXIS sandbox result.
+ *  REDACTED command, execution admission (`decision`), policy `admission`,
+ *  D1 lineage, `outcome`, and the AXIS result.
  *
- *  decision values:
- *    allow   — AXIS ran the command to a clean exit (exit == 0)
- *    error   — AXIS ran the command but it exited non-zero (command failure OR a
- *              Landlock/seccomp denial — the connector cannot distinguish the two
- *              from the exit code alone, so this is NOT labelled "deny")
- *    block   — execution refused before AXIS ran (reserved; audit sink down)
- *    unknown — no exit observed
+ *  schema_version 1.2 — adds admission.* + outcome + block_reason.
+ *    allow   — AXIS was allowed to run (see outcome)
+ *    block   — refused before AXIS ran
+ *  Never emit deny. Never emit decision=error (use outcome=command_error).
+ *
+ *  Joint invariant: allow ⇒ outcome ≠ not_run ∧ block_reason=null;
+ *    block ⇔ outcome=not_run ∧ block_reason ≠ null.
  *
  *  Only `argv_redacted` is persisted — never the raw argv (see module header). */
 export function buildToolCall({
@@ -105,9 +112,19 @@ export function buildToolCall({
   seq,
   argvRedacted,
   decision,
+  outcome,
+  sandboxHint = "none",
+  blockReason = null,
   result,
   trace,
+  admission,
 }) {
+  assertJointDisposition({
+    decision,
+    outcome,
+    block_reason: blockReason,
+  });
+  const policyAdmission = buildPolicyAdmission(admission);
   const spanId = newSpanId();
   const lineage = identity.lineageFields
     ? identity.lineageFields()
@@ -133,6 +150,10 @@ export function buildToolCall({
       argv_redacted: argvRedacted,
     },
     decision,
+    outcome,
+    block_reason: blockReason,
+    sandbox_hint: sandboxHint,
+    admission: policyAdmission,
     result: result
       ? {
           exit: result.code,

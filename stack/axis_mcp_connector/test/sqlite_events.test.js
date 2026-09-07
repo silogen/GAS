@@ -18,6 +18,14 @@ import {
 } from "../src/sqlite_events.js";
 import { hashEventData } from "../../shared/sqlite_sink.js";
 
+const ADMIT = {
+  decision: "admit",
+  reason: null,
+  policy_digest: null,
+  approver: null,
+  evidence: [],
+};
+
 function id() {
   return new SessionIdentity({
     AXIS_SESSION: "sess-sqlite-1",
@@ -29,9 +37,23 @@ function id() {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Event builder shape tests (no DB needed)
-// ---------------------------------------------------------------------------
+function toolCall(extra = {}) {
+  return buildToolCall({
+    identity: extra.identity || id(),
+    seq: extra.seq ?? 3,
+    argvRedacted: extra.argvRedacted || ["bash", "-c", "echo hello"],
+    decision: extra.decision ?? "allow",
+    outcome: extra.outcome ?? "ok",
+    sandboxHint: extra.sandboxHint ?? "none",
+    blockReason: extra.blockReason ?? null,
+    result:
+      extra.result === undefined
+        ? { code: 0, durationMs: 10, timedOut: false }
+        : extra.result,
+    trace: extra.trace,
+    admission: extra.admission || ADMIT,
+  });
+}
 
 test("buildSessionStart carries identity + policy", () => {
   const e = buildSessionStart(id());
@@ -75,58 +97,176 @@ test("buildSessionEnd carries identity", () => {
   assert.equal(e.identity.session, "sess-sqlite-1");
 });
 
-test("buildToolCall has no admission/defenseclaw block and never persists raw argv", () => {
-  const e = buildToolCall({
-    identity: id(),
-    seq: 3,
-    argvRedacted: ["bash", "-c", "echo hello"],
-    decision: "allow",
-    result: { code: 0, durationMs: 10, timedOut: false },
-  });
+test("buildToolCall carries admission.* and D1 lineage; never persists raw argv", () => {
+  const identity = id();
+  const e = toolCall({ identity });
   assert.equal(e.event, "axis.toolcall");
   assert.equal(e.command.seq, 3);
   assert.equal(e.decision, "allow");
-  assert.equal(e.result.exit, 0);
+  assert.equal(e.outcome, "ok");
+  assert.equal(e.block_reason, null);
+  assert.equal(e.schema_version, "1.2");
   assert.equal(e.result.duration_ms, 10);
-  // No pre-execution gate blocks remain — AXIS is the sole enforcement layer.
-  assert.ok(!("admission" in e), "event must not have admission block");
+  assert.equal(e.admission.decision, "admit");
+  assert.deepEqual(e.admission.evidence, []);
+  assert.equal(e.lease_id, identity.lineage.lease_id);
+  assert.equal(e.actor, e.principal);
   assert.ok(!("defenseclaw" in e), "event must not have defenseclaw block");
-  // Only the redacted argv is persisted — never the raw command.
   assert.deepEqual(e.command.argv_redacted, ["bash", "-c", "echo hello"]);
   assert.ok(!("argv" in e.command), "event must not persist raw argv");
 });
 
-test("buildToolCall error shape: non-zero exit recorded as 'error', not 'deny'", () => {
-  const e = buildToolCall({
-    identity: id(),
+test("buildToolCall admission.evidence cites reserved kinds on admit, not only refuse", () => {
+  const e = toolCall({
+    admission: {
+      decision: "admit",
+      reason: null,
+      policy_digest: null,
+      approver: null,
+      evidence: [
+        { kind: "harness", digest: "sha256:m5" },
+        { kind: "retrieve", digest: "sha256:ctx" },
+      ],
+    },
+  });
+  assert.equal(e.admission.decision, "admit");
+  assert.equal(e.admission.evidence.length, 2);
+  assert.equal(e.admission.evidence[0].kind, "harness");
+});
+
+test("buildToolCall: contained sandbox is allow + sandbox_error, never deny/error", () => {
+  const e = toolCall({
     seq: 0,
     argvRedacted: ["bash", "-c", "cat ~/.ssh/id_rsa"],
-    decision: "error",
+    decision: "allow",
+    outcome: "sandbox_error",
+    sandboxHint: "landlock",
     result: { code: 1, durationMs: 12, timedOut: false },
   });
-  assert.equal(e.decision, "error");
+  assert.equal(e.decision, "allow");
+  assert.equal(e.outcome, "sandbox_error");
+  assert.equal(e.block_reason, null);
+  assert.equal(e.sandbox_hint, "landlock");
   assert.equal(e.result.exit, 1);
+  assert.equal(e.admission.decision, "admit");
+  assert.notEqual(e.decision, "deny");
+  assert.notEqual(e.decision, "error");
 });
 
 test("buildToolCall block shape: null result → null exit", () => {
-  const e = buildToolCall({
-    identity: id(),
+  const e = toolCall({
     seq: 1,
     argvRedacted: ["bash", "-c", "ls"],
     decision: "block",
+    outcome: "not_run",
+    blockReason: "audit_unavailable",
     result: null,
   });
   assert.equal(e.decision, "block");
+  assert.equal(e.outcome, "not_run");
+  assert.equal(e.block_reason, "audit_unavailable");
   assert.equal(e.result.exit, null);
+});
+
+test("buildToolCall refuse is a named admission field, not decision=deny", () => {
+  const e = toolCall({
+    seq: 2,
+    argvRedacted: ["bash", "-c", "echo x"],
+    decision: "block",
+    outcome: "not_run",
+    blockReason: "policy",
+    result: null,
+    admission: {
+      decision: "refuse",
+      reason: "policy",
+      policy_digest: "sha256:4b1e",
+      approver: null,
+    },
+  });
+  assert.equal(e.admission.decision, "refuse");
+  assert.equal(e.decision, "block");
+  assert.notEqual(e.decision, "deny");
+  assert.notEqual(e.admission.decision, "deny");
+});
+
+test("buildToolCall REJECTS hand-built allow + not_run", () => {
+  assert.throws(
+    () =>
+      toolCall({
+        seq: 0,
+        argvRedacted: ["bash", "-c", "x"],
+        decision: "allow",
+        outcome: "not_run",
+        result: null,
+      }),
+    /allow ⇒ outcome ≠ not_run/,
+  );
+});
+
+test("buildToolCall REJECTS I2a {decision:block, outcome:ok}", () => {
+  assert.throws(
+    () =>
+      toolCall({
+        seq: 0,
+        argvRedacted: ["bash", "-c", "x"],
+        decision: "block",
+        outcome: "ok",
+        blockReason: "audit_unavailable",
+        result: { code: 0, durationMs: 1, timedOut: false },
+      }),
+    /block ⇔ outcome=not_run/,
+  );
+});
+
+test("buildToolCall REJECTS I2b {decision:block, block_reason:null}", () => {
+  assert.throws(
+    () =>
+      toolCall({
+        seq: 0,
+        argvRedacted: ["bash", "-c", "x"],
+        decision: "block",
+        outcome: "not_run",
+        blockReason: null,
+        result: null,
+      }),
+    /block ⇔ block_reason ≠ null/,
+  );
+});
+
+test("buildToolCall REJECTS the old mixed field decision=error", () => {
+  assert.throws(
+    () =>
+      toolCall({
+        seq: 0,
+        argvRedacted: ["bash", "-c", "cat ~/.ssh/id_rsa"],
+        decision: "error",
+        outcome: "sandbox_error",
+        result: { code: 1, durationMs: 12, timedOut: false },
+      }),
+    /decision must be allow\|block/,
+  );
+});
+
+test("buildToolCall REJECTS decision=deny", () => {
+  assert.throws(
+    () =>
+      toolCall({
+        decision: "deny",
+        outcome: "not_run",
+        blockReason: "policy",
+        result: null,
+      }),
+    /decision must be allow\|block/,
+  );
 });
 
 test("buildToolCall carries OTEL envelope fields", () => {
   const trace = { trace_id: "a".repeat(32), root_span_id: "b".repeat(16), turn: 1 };
-  const e = buildToolCall({
-    identity: id(),
+  const e = toolCall({
     seq: 1,
     argvRedacted: ["bash", "-c", "echo hi"],
     decision: "allow",
+    outcome: "ok",
     result: { code: 0, durationMs: 5, timedOut: false },
     trace,
   });
@@ -137,10 +277,6 @@ test("buildToolCall carries OTEL envelope fields", () => {
   assert.equal(e.attributes["axis.turn"], 1);
   assert.equal(e.attributes["tool.name"], "run");
 });
-
-// ---------------------------------------------------------------------------
-// SqliteEventSink integration tests (real DB, temp file)
-// ---------------------------------------------------------------------------
 
 test("SqliteEventSink: ok() is true for a writable DB", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sqlite-audit-"));
@@ -161,19 +297,10 @@ test("SqliteEventSink: events are written to the DB", async () => {
     const sink = new SqliteEventSink({ dbPath });
     const identity = id();
     sink.emit(buildSessionStart(identity));
-    sink.emit(
-      buildToolCall({
-        identity,
-        seq: 0,
-        argvRedacted: ["bash", "-c", "echo hi"],
-        decision: "allow",
-        result: { code: 0, durationMs: 7, timedOut: false },
-      }),
-    );
+    sink.emit(toolCall({ identity, seq: 0, argvRedacted: ["bash", "-c", "echo hi"] }));
     sink.emit(buildSessionEnd(identity));
     sink.close();
 
-    // Read back via a fresh DB connection to verify durability.
     const db = new Database(dbPath, { readonly: true });
     const rows = db.prepare("SELECT * FROM events ORDER BY id").all();
     db.close();
@@ -183,7 +310,6 @@ test("SqliteEventSink: events are written to the DB", async () => {
     assert.equal(JSON.parse(rows[1].data).event, "axis.toolcall");
     assert.equal(JSON.parse(rows[2].data).event, "axis.session_end");
 
-    // Verify columns populated correctly.
     assert.equal(rows[1].event, "axis.toolcall");
     assert.equal(rows[1].session, "sess-sqlite-1");
     assert.equal(typeof rows[1].time, "number");
@@ -193,10 +319,8 @@ test("SqliteEventSink: events are written to the DB", async () => {
 });
 
 test("SqliteEventSink: emit degrades to a no-op (ok()=false) on an invalid path", () => {
-  // A path whose directory component does not exist can't be opened.
   const sink = new SqliteEventSink({ dbPath: "/nonexistent/path/audit.db" });
   assert.equal(sink.ok(), false);
-  // Should not throw; the sink degrades gracefully.
   assert.doesNotThrow(() => {
     sink.emit({ event: "axis.session_start", time: Date.now() / 1000 });
   });
@@ -207,7 +331,6 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sqlite-audit-"));
   const dbPath = join(dir, "audit.db");
   try {
-    // Instantiate sink to trigger schema creation.
     const sink = new SqliteEventSink({ dbPath });
     sink.close();
 
@@ -233,22 +356,21 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
   }
 });
 
-test("buildToolCall carries D1 lineage and omits admission", () => {
+test("buildToolCall carries D1 lineage and D2 admission (schema 1.2)", () => {
   const identity = id();
-  const e = buildToolCall({
+  const e = toolCall({
     identity,
     seq: 0,
     argvRedacted: ["bash", "-c", "echo hi"],
-    decision: "allow",
-    result: { code: 0, durationMs: 5, timedOut: false },
   });
-  assert.equal(e.schema_version, "1.1");
+  assert.equal(e.schema_version, "1.2");
   assert.equal(e.lease_id, identity.lineage.lease_id);
   assert.equal(e.campaign_id, identity.lineage.campaign_id);
   assert.equal(e.node_id, identity.lineage.node_id);
   assert.equal(e.lease_epoch, 1);
   assert.equal(e.actor, e.principal);
-  assert.ok(!("admission" in e));
+  assert.equal(e.admission.decision, "admit");
+  assert.deepEqual(e.admission.evidence, []);
   assert.ok(!("prev_hash" in e), "prev_hash is stamped by the sink on emit");
 });
 
@@ -292,21 +414,17 @@ test("SqliteEventSink: prev_hash chains events; leases table walks two trees", a
 
     const first = sink.emit(buildSessionStart(a));
     const second = sink.emit(
-      buildToolCall({
+      toolCall({
         identity: a,
         seq: 0,
         argvRedacted: ["bash", "-c", "echo a"],
-        decision: "allow",
-        result: { code: 0, durationMs: 1, timedOut: false },
       }),
     );
     sink.emit(
-      buildToolCall({
+      toolCall({
         identity: b,
         seq: 0,
         argvRedacted: ["bash", "-c", "echo b"],
-        decision: "allow",
-        result: { code: 0, durationMs: 1, timedOut: false },
       }),
     );
     sink.close();
@@ -337,6 +455,63 @@ test("SqliteEventSink: prev_hash chains events; leases table walks two trees", a
     assert.deepEqual(treeB, ["L-B"]);
     assert.ok(!treeA.includes("L-B"));
     assert.equal(second.lease_id, "L-A");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("operator filter: refuse vs command_error are distinct SQL predicates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sqlite-filter-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    const identity = id();
+    sink.emit(
+      toolCall({
+        identity,
+        seq: 0,
+        argvRedacted: ["bash", "-c", "pytest"],
+        decision: "allow",
+        outcome: "command_error",
+        result: { code: 1, durationMs: 8, timedOut: false },
+      }),
+    );
+    sink.emit(
+      toolCall({
+        identity,
+        seq: 1,
+        argvRedacted: ["bash", "-c", "echo drained"],
+        decision: "block",
+        outcome: "not_run",
+        blockReason: "policy",
+        result: null,
+        admission: {
+          decision: "refuse",
+          reason: "policy",
+          policy_digest: null,
+          approver: null,
+        },
+      }),
+    );
+    sink.close();
+
+    const db = new Database(dbPath, { readonly: true });
+    const refuses = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM events WHERE event='axis.toolcall'
+         AND json_extract(data,'$.admission.decision')='refuse'`,
+      )
+      .get();
+    const errors = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM events WHERE event='axis.toolcall'
+         AND json_extract(data,'$.outcome')='command_error'`,
+      )
+      .get();
+    db.close();
+
+    assert.equal(refuses.n, 1);
+    assert.equal(errors.n, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

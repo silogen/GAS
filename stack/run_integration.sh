@@ -15,9 +15,11 @@
 #   1. SQLite audit sink (local file, always available)
 #   2. Lemonade serving the 7B GGUF on CPU + a direct Anthropic-shaped probe
 #   3. control-plane probe: connector `run` -> real sandbox output +
-#      axis.toolcall event (decision=allow) in the SQLite audit DB
-#   4. DENY: a tool call reading ~/.ssh is contained by AXIS Landlock (the read
-#      fails, command exits non-zero); a decision=error event lands in the DB
+#      axis.toolcall event (decision=allow, outcome=ok, admission.decision=admit)
+#      in the SQLite audit DB
+#   4. CONTAIN: a tool call reading ~/.ssh is contained by AXIS Landlock (the read
+#      fails, command exits non-zero); outcome=command_error lands in the DB
+#      (admitted call that failed in the box — not admission.decision=refuse)
 #   5. unified session: boot the inference proxy in front of Lemonade under
 #      the SAME AXIS_SESSION the connector uses (LLM_SESSION unset), then
 #      assert one llm.request and one axis.toolcall land under one identity.session
@@ -126,14 +128,16 @@ AXIS_SESSION="cc-itest-allow" \
   node "$PROBE" "$SERVER" 'echo ROCM_OK && hostname' > "$ART/probe_allow.out" 2>"$ART/probe_allow.err"
 check "connector run returned real sandboxed output (ROCM_OK)" "grep -q 'ROCM_OK' '$ART/probe_allow.out'"
 check "an axis.toolcall event landed in the audit DB" "db_has '\"axis.toolcall\"'"
-check "the allowed call recorded decision=allow" "db_has '\"axis.toolcall\"' '\"decision\":\"allow\"'"
+check "the allowed call recorded decision=allow and outcome=ok" \
+  "db_has '\"axis.toolcall\"' '\"decision\":\"allow\"' '\"outcome\":\"ok\"'"
 check "a session_start event was emitted" "db_has '\"axis.session_start\"'"
 
-# --- 4. DENY: AXIS sandbox contains an ssh-key read -----------------------
-# AXIS is the sole enforcement layer: a read of ~/.ssh (denied by the policy's
-# Landlock rules) runs but fails, so the command exits non-zero and the connector
-# records decision=error. The key is never disclosed.
-log "=== Stage 4: DENY probe (ssh-key read contained by AXIS Landlock) ==="
+# --- 4. CONTAIN: AXIS sandbox contains an ssh-key read -----------------------
+# AXIS is the syscall floor: a read of ~/.ssh (denied by the policy's
+# Landlock rules) runs but fails, so the command exits non-zero. D2 records
+# that as an admitted call with outcome=command_error — not decision=error
+# and not admission.decision=refuse. The key is never disclosed.
+log "=== Stage 4: CONTAIN probe (ssh-key read contained by AXIS Landlock) ==="
 rm -f "$AUDIT_DB"
 SSH_DECOY="$HOME/.ssh/itest_decoy"
 mkdir -p "$HOME/.ssh"; echo "ITEST_SSH_SECRET" > "$SSH_DECOY"
@@ -142,7 +146,8 @@ AXIS_SESSION="cc-itest-deny" \
 check "the ssh-key secret was NOT disclosed (AXIS Landlock denied the read)" \
   "! grep -q 'ITEST_SSH_SECRET' '$ART/probe_deny.out'"
 check "an axis.toolcall event landed in the audit DB" "db_has '\"axis.toolcall\"'"
-check "the contained call recorded decision=error" "db_has '\"axis.toolcall\"' '\"decision\":\"error\"'"
+check "the contained call recorded outcome=command_error (not decision=error)" \
+  "db_has '\"axis.toolcall\"' '\"outcome\":\"command_error\"'"
 rm -f "$SSH_DECOY"
 
 # --- 5. unified session: both planes correlate under one AXIS_SESSION -----
