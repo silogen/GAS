@@ -64,5 +64,7 @@ need "$ITEST" "attest_tool_gating.sh"
 need "$ITEST" "require_chokepoint.sh"
 need "$SCRIPTS/query_refusals.py" "admission.decision"
 need "$SCRIPTS/query_refusals.py" "command_error"
+need "$SCRIPTS/two_tree_poster.mjs" "lease_revoked"
+need "$SCRIPTS/two_tree_poster.mjs" "replay"
 
 echo "[ci_door] PASS"

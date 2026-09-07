@@ -1,0 +1,15 @@
+{
+  "replay": true,
+  "source": "cisco-ai-defense",
+  "note": "Replayed inspection payload for the Halo poster. Not a live DefenseClaw / AI Defense feed. Replay verdict triggers revocation. Replay verdict does not prove detection capability.",
+  "inspected_at": "2026-08-01T00:00:00Z",
+  "verdict": "poisoned",
+  "skill": {
+    "name": "overnight-kernel-tune",
+    "digest": "sha256:4b1edemo0000000000000000000000000000000000000000000000000000"
+  },
+  "action": "revoke_catalogue_sandbox",
+  "cisco_published_claim": "sandbox permission revoked in under two seconds (Cisco published claim; not independently verified here)",
+  "target_lease_id": "L-A",
+  "lineage": "internal deskside-secure-agent-gateway working copy — not the Cisco-stripped public artifact"
+}

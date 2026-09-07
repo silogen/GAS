@@ -306,7 +306,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 |-------|--------|---------|
 | `admission.decision` | `admit` \| `refuse` \| `require_approval` | Policy/authority object. Never `deny`. |
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`, `cross_lease_state`. |
-| `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on D2 except fixtures. |
+| `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. D2 emits `[]`. Kinds: `harness` \| `skill` \| `policy` \| `retrieve` \| `envelope` \| `chokepoint` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind later does not bump schema. Not ground truth. |
 
@@ -486,7 +486,8 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 `stack/lemonade_proxy/src/sqlite_events.js` (inference plane),
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
-`stack/shared/lease_authority.js` (D3 lease graph).*
+`stack/shared/lease_authority.js` (D3 lease graph),
+`stack/scripts/two_tree_poster.mjs` (D4 poster harness).*
 
 ---
 
@@ -566,8 +567,10 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
 - D2 `leases` rows with no command log are adopted as `mint:<lease_id>` so the
   first D3 renew replays instead of treating the row as a mint conflict.
 
-TTL, saga compensation, M3, evidence, attestation, and the two-tree poster are
-not D3.
+TTL, saga compensation, M3, evidence, and attestation are not D3. The two-tree
+poster is D4 (`scripts/two_tree_poster.mjs`): a labelled replay file keys
+`revoke` on one root; it is not a live DefenseClaw feed and does not prove
+Cisco detection. Schema stays 1.2. `evidence[]` stays `[]`.
 
 ```sql
 -- D4-shaped walk: four snapshot fields, no clocks
