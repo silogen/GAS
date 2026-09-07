@@ -1,0 +1,359 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// D3 runtime authority graph. Same AUDIT_DB as events. Not a TTL.
+//
+// Snapshot (source of authority): lease_id, parent_lease_id, lease_epoch, state.
+// States: ACTIVE → DRAINING → REVOKED. EXPIRED is not implemented.
+// Commands: mint | renew | authority_change | revoke | complete_drain.
+// Replay: command_id apply-once. Payload mismatch on the same id is fail-closed.
+// Fencing: renew and authority_change CAS on expected_epoch.
+// authority_change bumps lease_epoch. revoke does not.
+// Node / OTEL are not written here.
+
+export const LEASE_STATE = {
+  ACTIVE: "ACTIVE",
+  DRAINING: "DRAINING",
+  REVOKED: "REVOKED",
+};
+
+export const LEASE_OP = {
+  mint: "mint",
+  renew: "renew",
+  authority_change: "authority_change",
+  revoke: "revoke",
+  complete_drain: "complete_drain",
+};
+
+export const LEASE_CODE = {
+  store_unavailable: "store_unavailable",
+  conflict: "conflict",
+  not_found: "not_found",
+  epoch_mismatch: "epoch_mismatch",
+  parent_not_active: "parent_not_active",
+  not_active: "not_active",
+  invalid_op: "invalid_op",
+  invalid_state: "invalid_state",
+};
+
+const OPS = new Set(Object.values(LEASE_OP));
+
+function nowEpoch() {
+  return Date.now() / 1000;
+}
+
+function payloadOf(cmd) {
+  return {
+    op: cmd.op,
+    lease_id: cmd.lease_id ?? null,
+    parent_lease_id: cmd.parent_lease_id ?? null,
+    expected_epoch: cmd.expected_epoch ?? null,
+  };
+}
+
+function snapshot(row) {
+  if (!row) return null;
+  return {
+    lease_id: row.lease_id,
+    parent_lease_id: row.parent_lease_id ?? null,
+    lease_epoch: row.lease_epoch,
+    state: row.state,
+  };
+}
+
+function fail(code, extra = {}) {
+  return {
+    ok: false,
+    replay: extra.replay === true,
+    code,
+    lease: extra.lease ?? null,
+    error: extra.error ?? code,
+  };
+}
+
+function okResult(lease, { replay = false } = {}) {
+  return { ok: true, replay, code: replay ? "replay" : "ok", lease, error: null };
+}
+
+export function migrateLeaseAuthority(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS leases (
+      lease_id         TEXT PRIMARY KEY,
+      parent_lease_id  TEXT,
+      lease_epoch      INTEGER NOT NULL,
+      created_at       REAL NOT NULL,
+      scope            TEXT,
+      budget           TEXT,
+      depth            TEXT,
+      expiry           TEXT,
+      state            TEXT NOT NULL DEFAULT 'ACTIVE'
+    );
+    CREATE TABLE IF NOT EXISTS lease_commands (
+      command_id       TEXT PRIMARY KEY,
+      op               TEXT NOT NULL,
+      lease_id         TEXT NOT NULL,
+      payload          TEXT NOT NULL,
+      resulting_epoch  INTEGER,
+      resulting_state  TEXT,
+      ok               INTEGER NOT NULL,
+      code             TEXT NOT NULL,
+      created_at       REAL NOT NULL
+    );
+  `);
+  const cols = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
+  if (!cols.includes("state")) {
+    db.exec("ALTER TABLE leases ADD COLUMN state TEXT NOT NULL DEFAULT 'ACTIVE'");
+  }
+  // D2 rows have no lease_commands. Adopt them as mint:<lease_id> so the first
+  // D3 renew-or-die replays instead of conflicting on "already exists".
+  const adopt = db.prepare(`
+    INSERT OR IGNORE INTO lease_commands (
+      command_id, op, lease_id, payload, resulting_epoch, resulting_state, ok, code, created_at
+    ) VALUES (
+      @command_id, @op, @lease_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
+    )
+  `);
+  const orphans = db
+    .prepare(
+      `SELECT lease_id, parent_lease_id, lease_epoch, state, created_at FROM leases
+       WHERE NOT EXISTS (
+         SELECT 1 FROM lease_commands c WHERE c.command_id = 'mint:' || leases.lease_id
+       )`,
+    )
+    .all();
+  const adoptAll = db.transaction((rows) => {
+    for (const row of rows) {
+      adopt.run({
+        command_id: `mint:${row.lease_id}`,
+        op: LEASE_OP.mint,
+        lease_id: row.lease_id,
+        payload: JSON.stringify(
+          payloadOf({
+            op: LEASE_OP.mint,
+            lease_id: row.lease_id,
+            parent_lease_id: row.parent_lease_id ?? null,
+          }),
+        ),
+        resulting_epoch: row.lease_epoch,
+        resulting_state: row.state || LEASE_STATE.ACTIVE,
+        ok: 1,
+        code: "ok",
+        created_at: row.created_at ?? nowEpoch(),
+      });
+    }
+  });
+  adoptAll(orphans);
+}
+
+export class LeaseAuthority {
+  #db;
+  #getLease;
+  #insertLease;
+  #updateLease;
+  #getCommand;
+  #insertCommand;
+  #tx;
+
+  constructor(db) {
+    if (!db) {
+      throw new Error("LeaseAuthority requires a sqlite handle");
+    }
+    migrateLeaseAuthority(db);
+    this.#db = db;
+    this.#getLease = db.prepare(
+      "SELECT lease_id, parent_lease_id, lease_epoch, state FROM leases WHERE lease_id = ?",
+    );
+    this.#insertLease = db.prepare(`
+      INSERT INTO leases (
+        lease_id, parent_lease_id, lease_epoch, created_at, state
+      ) VALUES (
+        @lease_id, @parent_lease_id, @lease_epoch, @created_at, @state
+      )
+    `);
+    this.#updateLease = db.prepare(`
+      UPDATE leases SET lease_epoch = @lease_epoch, state = @state WHERE lease_id = @lease_id
+    `);
+    this.#getCommand = db.prepare(
+      "SELECT command_id, op, lease_id, payload, resulting_epoch, resulting_state, ok, code FROM lease_commands WHERE command_id = ?",
+    );
+    this.#insertCommand = db.prepare(`
+      INSERT INTO lease_commands (
+        command_id, op, lease_id, payload, resulting_epoch, resulting_state, ok, code, created_at
+      ) VALUES (
+        @command_id, @op, @lease_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
+      )
+    `);
+    this.#tx = db.transaction((cmd) => this.#applyInner(cmd));
+  }
+
+  get(lease_id) {
+    if (!lease_id) return null;
+    return snapshot(this.#getLease.get(lease_id));
+  }
+
+  apply(cmd) {
+    if (!this.#db) return fail(LEASE_CODE.store_unavailable);
+    try {
+      return this.#tx.immediate(cmd);
+    } catch (e) {
+      return fail(LEASE_CODE.store_unavailable, { error: e.message || String(e) });
+    }
+  }
+
+  #record(cmd, result) {
+    this.#insertCommand.run({
+      command_id: cmd.command_id,
+      op: cmd.op,
+      lease_id: cmd.lease_id || "",
+      payload: JSON.stringify(payloadOf(cmd)),
+      resulting_epoch: result.lease?.lease_epoch ?? null,
+      resulting_state: result.lease?.state ?? null,
+      ok: result.ok ? 1 : 0,
+      code: result.code,
+      created_at: nowEpoch(),
+    });
+    return result;
+  }
+
+  #replayOrConflict(cmd) {
+    const prev = this.#getCommand.get(cmd.command_id);
+    if (!prev) return null;
+    const same = prev.payload === JSON.stringify(payloadOf(cmd));
+    if (!same) {
+      return fail(LEASE_CODE.conflict, { error: "command_id payload mismatch" });
+    }
+    const lease = this.get(prev.lease_id);
+    if (prev.ok) return okResult(lease, { replay: true });
+    return fail(prev.code, { lease, error: prev.code, replay: true });
+  }
+
+  #applyInner(cmd) {
+    if (!cmd?.command_id || !cmd.op) {
+      return fail(LEASE_CODE.invalid_op, { error: "command_id and op required" });
+    }
+    if (!OPS.has(cmd.op)) {
+      return fail(LEASE_CODE.invalid_op, { error: `unknown op ${cmd.op}` });
+    }
+    const replay = this.#replayOrConflict(cmd);
+    if (replay) return replay;
+
+    switch (cmd.op) {
+      case LEASE_OP.mint:
+        return this.#record(cmd, this.#mint(cmd));
+      case LEASE_OP.renew:
+        return this.#record(cmd, this.#renew(cmd));
+      case LEASE_OP.authority_change:
+        return this.#record(cmd, this.#authorityChange(cmd));
+      case LEASE_OP.revoke:
+        return this.#record(cmd, this.#revoke(cmd));
+      case LEASE_OP.complete_drain:
+        return this.#record(cmd, this.#completeDrain(cmd));
+      default:
+        return fail(LEASE_CODE.invalid_op);
+    }
+  }
+
+  #mint(cmd) {
+    const lease_id = cmd.lease_id;
+    if (!lease_id) return fail(LEASE_CODE.invalid_op, { error: "mint requires lease_id" });
+    const parent_lease_id = cmd.parent_lease_id ?? null;
+    const existing = this.get(lease_id);
+    if (existing) {
+      return fail(LEASE_CODE.conflict, {
+        lease: existing,
+        error: "lease_id already exists; mint is not INSERT OR IGNORE",
+      });
+    }
+    if (parent_lease_id) {
+      const parent = this.get(parent_lease_id);
+      if (!parent) return fail(LEASE_CODE.not_found, { error: "parent lease not found" });
+      if (parent.state !== LEASE_STATE.ACTIVE) {
+        return fail(LEASE_CODE.parent_not_active, { lease: parent });
+      }
+    }
+    this.#insertLease.run({
+      lease_id,
+      parent_lease_id,
+      lease_epoch: 1,
+      created_at: nowEpoch(),
+      state: LEASE_STATE.ACTIVE,
+    });
+    return okResult(this.get(lease_id));
+  }
+
+  #casActive(cmd) {
+    const row = this.get(cmd.lease_id);
+    if (!row) return { row: null, err: fail(LEASE_CODE.not_found) };
+    if (cmd.expected_epoch == null || cmd.expected_epoch !== row.lease_epoch) {
+      return { row, err: fail(LEASE_CODE.epoch_mismatch, { lease: row }) };
+    }
+    if (row.state !== LEASE_STATE.ACTIVE) {
+      return { row, err: fail(LEASE_CODE.not_active, { lease: row }) };
+    }
+    if (row.parent_lease_id) {
+      const parent = this.get(row.parent_lease_id);
+      if (!parent) return { row, err: fail(LEASE_CODE.not_found, { error: "parent lease not found" }) };
+      if (parent.state !== LEASE_STATE.ACTIVE) {
+        return { row, err: fail(LEASE_CODE.parent_not_active, { lease: row }) };
+      }
+    }
+    return { row, err: null };
+  }
+
+  #renew(cmd) {
+    if (!cmd.lease_id) return fail(LEASE_CODE.invalid_op, { error: "renew requires lease_id" });
+    const { row, err } = this.#casActive(cmd);
+    if (err) return err;
+    return okResult(row);
+  }
+
+  #authorityChange(cmd) {
+    if (!cmd.lease_id) {
+      return fail(LEASE_CODE.invalid_op, { error: "authority_change requires lease_id" });
+    }
+    const { row, err } = this.#casActive(cmd);
+    if (err) return err;
+    const next = {
+      lease_id: row.lease_id,
+      parent_lease_id: row.parent_lease_id,
+      lease_epoch: row.lease_epoch + 1,
+      state: LEASE_STATE.ACTIVE,
+    };
+    this.#updateLease.run(next);
+    return okResult(this.get(row.lease_id));
+  }
+
+  #revoke(cmd) {
+    if (!cmd.lease_id) return fail(LEASE_CODE.invalid_op, { error: "revoke requires lease_id" });
+    const row = this.get(cmd.lease_id);
+    if (!row) return fail(LEASE_CODE.not_found);
+    if (row.state === LEASE_STATE.ACTIVE) {
+      this.#updateLease.run({
+        lease_id: row.lease_id,
+        lease_epoch: row.lease_epoch,
+        state: LEASE_STATE.DRAINING,
+      });
+    }
+    return okResult(this.get(cmd.lease_id));
+  }
+
+  #completeDrain(cmd) {
+    if (!cmd.lease_id) {
+      return fail(LEASE_CODE.invalid_op, { error: "complete_drain requires lease_id" });
+    }
+    const row = this.get(cmd.lease_id);
+    if (!row) return fail(LEASE_CODE.not_found);
+    if (row.state === LEASE_STATE.ACTIVE) {
+      return fail(LEASE_CODE.invalid_state, { lease: row, error: "complete_drain requires DRAINING" });
+    }
+    if (row.state === LEASE_STATE.DRAINING) {
+      this.#updateLease.run({
+        lease_id: row.lease_id,
+        lease_epoch: row.lease_epoch,
+        state: LEASE_STATE.REVOKED,
+      });
+    }
+    return okResult(this.get(cmd.lease_id));
+  }
+}

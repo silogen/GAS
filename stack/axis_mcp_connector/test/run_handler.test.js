@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Prove stdoutRaw survives the run_handler → classifyToolCall hop, and that
-// a synthetic D2 refuse never reaches exec. No lease mint/renew (D3).
+// Prove stdoutRaw survives the run_handler → classifyToolCall hop, that a
+// synthetic D2 refuse never reaches exec, and that D3 drain refuses L3 while
+// sibling L4 still runs. memSink has no applyLeaseCommand (D2 tests skip the fence).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -185,6 +186,111 @@ test("handleRun: require_approval is a legal admission.decision (no UI)", async 
     assert.equal(out.event.admission.decision, "require_approval");
     assert.equal(out.event.decision, "block");
     assert.match(out.mcpText, /requires approval/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: revoke(L2) refuses L3 next renew; sibling L4 still runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-run-handler-drain-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const { SqliteEventSink } = await import("../src/sqlite_events.js");
+    const { LEASE_OP } = await import("../../shared/lease_authority.js");
+    const sink = new SqliteEventSink({ dbPath });
+    const auth = sink.leases();
+    auth.apply({ command_id: "mint:L1", op: LEASE_OP.mint, lease_id: "L1" });
+    auth.apply({
+      command_id: "mint:L2",
+      op: LEASE_OP.mint,
+      lease_id: "L2",
+      parent_lease_id: "L1",
+    });
+    auth.apply({
+      command_id: "mint:L3",
+      op: LEASE_OP.mint,
+      lease_id: "L3",
+      parent_lease_id: "L2",
+    });
+    auth.apply({
+      command_id: "mint:L4",
+      op: LEASE_OP.mint,
+      lease_id: "L4",
+      parent_lease_id: "L1",
+    });
+    auth.apply({ command_id: "revoke-L2", op: LEASE_OP.revoke, lease_id: "L2" });
+
+    const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+    const idL3 = new SessionIdentity({
+      AXIS_SESSION: "tree-l3",
+      AXIS_USER: "alice",
+      AXIS_LEASE_ID: "L3",
+      AXIS_PARENT_LEASE_ID: "L2",
+      AXIS_CAMPAIGN_ID: "L1",
+      AXIS_NODE_ID: "N3",
+    });
+    const idL4 = new SessionIdentity({
+      AXIS_SESSION: "tree-l4",
+      AXIS_USER: "alice",
+      AXIS_LEASE_ID: "L4",
+      AXIS_PARENT_LEASE_ID: "L1",
+      AXIS_CAMPAIGN_ID: "L1",
+      AXIS_NODE_ID: "N4",
+    });
+    let l3exec = 0;
+    let l4exec = 0;
+    const okExec = async () => ({
+      code: 0,
+      stdout: "ok",
+      stderr: "",
+      stderrRaw: "",
+      timedOut: false,
+      durationMs: 1,
+    });
+    const drained = await handleRun({
+      command: "echo L3",
+      identity: idL3,
+      seq: 0,
+      trace: null,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      exec: async () => {
+        l3exec += 1;
+        return okExec();
+      },
+    });
+    const sibling = await handleRun({
+      command: "echo L4",
+      identity: idL4,
+      seq: 0,
+      trace: null,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      exec: async () => {
+        l4exec += 1;
+        return okExec();
+      },
+    });
+
+    assert.equal(l3exec, 0);
+    assert.equal(drained.ran, false);
+    assert.equal(drained.event.admission.decision, "refuse");
+    assert.equal(drained.event.admission.reason, "lease_revoked");
+    assert.equal(drained.event.decision, "block");
+    assert.equal(drained.event.outcome, "not_run");
+    assert.equal(drained.event.block_reason, "lease_revoked");
+    assert.equal(drained.event.lease_id, "L3");
+    assert.equal(l4exec, 1);
+    assert.equal(sibling.ran, true);
+    assert.equal(sibling.event.admission.decision, "admit");
+    assert.equal(sibling.event.decision, "allow");
+    assert.equal(sibling.event.lease_id, "L4");
+    assert.equal(auth.get("L3").state, "ACTIVE");
+    assert.equal(auth.get("L2").state, "DRAINING");
+    assert.equal(auth.get("L4").state, "ACTIVE");
+    sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

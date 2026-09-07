@@ -23,10 +23,12 @@
 //   events (id INTEGER PRIMARY KEY AUTOINCREMENT,
 //           time REAL, event TEXT, session TEXT, data TEXT)
 //   leases (lease_id TEXT PRIMARY KEY, parent_lease_id, lease_epoch, created_at,
-//           scope, budget, depth, expiry) — D1 identity only; no REVOKED.
+//           scope, budget, depth, expiry, state) — D3 authority snapshot.
+//   lease_commands (command_id PRIMARY KEY) — apply-once replay log, not on toolcalls.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
+import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
 
 const DEFAULT_DB = "./audit.db";
 
@@ -39,8 +41,8 @@ export class SqliteSink {
   #insert = null;
   #lastData = null;
   #writeEvent = null;
-  #insertLease = null;
   #dbPath;
+  #leases = null;
 
   constructor({ dbPath } = {}) {
     this.#dbPath = dbPath || process.env.AUDIT_DB || DEFAULT_DB;
@@ -57,32 +59,14 @@ export class SqliteSink {
           session TEXT,
           data    TEXT
         );
-        CREATE TABLE IF NOT EXISTS leases (
-          lease_id         TEXT PRIMARY KEY,
-          parent_lease_id  TEXT,
-          lease_epoch      INTEGER NOT NULL,
-          created_at       REAL NOT NULL,
-          scope            TEXT,
-          budget           TEXT,
-          depth            TEXT,
-          expiry           TEXT
-        );
       `);
+      this.#leases = new LeaseAuthority(this.#db);
       this.#insert = this.#db.prepare(
         "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
       );
       this.#lastData = this.#db.prepare(
         "SELECT data FROM events ORDER BY id DESC LIMIT 1",
       );
-      this.#insertLease = this.#db.prepare(`
-        INSERT OR IGNORE INTO leases (
-          lease_id, parent_lease_id, lease_epoch, created_at,
-          scope, budget, depth, expiry
-        ) VALUES (
-          @lease_id, @parent_lease_id, @lease_epoch, @created_at,
-          @scope, @budget, @depth, @expiry
-        )
-      `);
       this.#writeEvent = this.#db.transaction((event) => {
         const prev = this.#lastData.get();
         event.prev_hash = prev ? hashEventData(prev.data) : null;
@@ -99,7 +83,7 @@ export class SqliteSink {
       this.#insert = null;
       this.#lastData = null;
       this.#writeEvent = null;
-      this.#insertLease = null;
+      this.#leases = null;
       console.error("[sqlite-sink] init failed:", e.message || e);
     }
   }
@@ -109,19 +93,37 @@ export class SqliteSink {
     return this.#writeEvent !== null;
   }
 
-  /** Persist a D1 lease identity row. Reserved columns stay null. Never throws. */
+  /** D3 authority graph on this AUDIT_DB. Null when the sink is down. */
+  leases() {
+    return this.#leases;
+  }
+
+  /**
+   * Apply one lease command. Store down → store_unavailable (never local continue).
+   * Never throws.
+   */
+  applyLeaseCommand(cmd) {
+    if (!this.#leases) {
+      return {
+        ok: false,
+        replay: false,
+        code: LEASE_CODE.store_unavailable,
+        lease: null,
+        error: "authority store unavailable",
+      };
+    }
+    return this.#leases.apply(cmd);
+  }
+
+  /** Bootstrap mint for a D1 identity row. Not INSERT OR IGNORE. Never throws. */
   ensureLease(row) {
     try {
-      if (!this.#insertLease || !row?.lease_id) return;
-      this.#insertLease.run({
+      if (!this.#leases || !row?.lease_id) return;
+      this.#leases.apply({
+        command_id: `mint:${row.lease_id}`,
+        op: LEASE_OP.mint,
         lease_id: row.lease_id,
         parent_lease_id: row.parent_lease_id ?? null,
-        lease_epoch: row.lease_epoch ?? 1,
-        created_at: row.created_at ?? Date.now() / 1000,
-        scope: row.scope ?? null,
-        budget: row.budget ?? null,
-        depth: row.depth ?? null,
-        expiry: row.expiry ?? null,
       });
     } catch (e) {
       console.error("[sqlite-sink] ensureLease failed:", e.message || e);
@@ -149,7 +151,7 @@ export class SqliteSink {
         this.#insert = null;
         this.#lastData = null;
         this.#writeEvent = null;
-        this.#insertLease = null;
+        this.#leases = null;
       }
     } catch {
       /* best-effort */

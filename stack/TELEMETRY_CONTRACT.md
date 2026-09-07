@@ -33,10 +33,14 @@ CREATE TABLE IF NOT EXISTS leases (
   parent_lease_id TEXT,
   lease_epoch     INTEGER NOT NULL,
   created_at      REAL NOT NULL,
-  scope           TEXT,   -- reserved, null on D1
+  scope           TEXT,   -- reserved
   budget          TEXT,   -- reserved
   depth           TEXT,   -- reserved
-  expiry          TEXT    -- reserved; no REVOKED on D1
+  expiry          TEXT,   -- reserved; EXPIRED is not implemented
+  state           TEXT NOT NULL DEFAULT 'ACTIVE'  -- ACTIVE | DRAINING | REVOKED
+);
+CREATE TABLE IF NOT EXISTS lease_commands (
+  command_id TEXT PRIMARY KEY  -- apply-once replay log; not on axis.toolcall
 );
 ```
 
@@ -278,7 +282,7 @@ What happened **after** admission.
 | `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`). Synthetic path: `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down. Dominates policy. `admission.decision` stays `admit`. |
 | `guard_unavailable` | Reserved: admission engine unreachable. **Not emitted by the server yet.** |
-| `lease_revoked` | Reserved for D3. **Not emitted by the server on D2.** |
+| `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 
 Precedence: `audit_unavailable` > `guard_unavailable` > `lease_revoked` >
 `require_approval` > `policy`.
@@ -301,7 +305,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | Field | Values | Meaning |
 |-------|--------|---------|
 | `admission.decision` | `admit` \| `refuse` \| `require_approval` | Policy/authority object. Never `deny`. |
-| `admission.reason` | string \| null | Why. `policy` / `require_approval` / infra notes. Reserved (not emitted): `lease_revoked`, `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`, `cross_lease_state`. |
+| `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`, `cross_lease_state`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on D2 except fixtures. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. D2 emits `[]`. Kinds: `harness` \| `skill` \| `policy` \| `retrieve` \| `envelope` \| `chokepoint` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind later does not bump schema. Not ground truth. |
@@ -481,7 +485,8 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 `stack/axis_mcp_connector/src/disposition.js` (`admission.*` + joint table),
 `stack/lemonade_proxy/src/sqlite_events.js` (inference plane),
 `stack/shared/identity_utils.js` (identity),
-`stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash).*
+`stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
+`stack/shared/lease_authority.js` (D3 lease graph).*
 
 ---
 
@@ -496,9 +501,11 @@ root), `lease_id`, `lease_epoch`, `actor`, `principal`. A toolcall must not omit
 value; they remain two fields. `campaign_id` equals the **root** `lease_id`.
 
 **Lease row** (`leases` table, same `AUDIT_DB`): `lease_id`, `parent_lease_id`,
-`lease_epoch`, `created_at`, reserved null `scope` / `budget` / `depth` / `expiry`.
+`lease_epoch`, `state` (`ACTIVE` \| `DRAINING` \| `REVOKED`). Reserved null
+`scope` / `budget` / `depth` / `expiry`. `EXPIRED` is not implemented.
 (`lease_id`, `lease_epoch`) is the authority snapshot later evidence and hardware
-attestation attach to — not the toolcall.
+attestation attach to — not the toolcall. `state` lives on the lease row, not on
+every `axis.toolcall`.
 
 **Three lineages**
 
@@ -524,9 +531,9 @@ SELECT * FROM tree;
 
 ## 11. Classification (schema 1.2)
 
-D2 adds meaning on the D1 identifiers. It does not rename them. It does not mint,
-renew, or `REVOKED` a lease (D3). It does not fill `evidence[]` (stays `[]`).
-It does not emit Merkle/SNP/PCR/signatures.
+D2 adds meaning on the D1 identifiers. It does not rename them. It does not fill
+`evidence[]` (stays `[]`). It does not emit Merkle/SNP/PCR/signatures. Lease
+lifecycle is §12.
 
 `decision` is not a cross-plane field. Filter on `event`:
 
@@ -535,6 +542,37 @@ It does not emit Merkle/SNP/PCR/signatures.
 | `axis.toolcall` | did AXIS run? | `allow` \| `block` |
 | `axis.toolcall.admission.decision` | pre-exec policy object | `admit` \| `refuse` \| `require_approval` |
 | `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` |
+
+---
+
+## 12. Lease lifecycle (D3)
+
+The lease row is the runtime authority graph. D3 does not reshape `admission.*`.
+A failed renew uses the existing refuse: `admission.decision=refuse`,
+`reason=lease_revoked`. Store unreachable uses `audit_unavailable`, never
+`lease_revoked`.
+
+**Commands** (apply-once on `lease_commands.command_id`; not on `axis.toolcall`):
+`mint`, `renew`, `authority_change`, `revoke`, `complete_drain`.
+
+- `renew` / `authority_change` CAS on `expected_epoch`.
+- `authority_change` bumps `lease_epoch`. `revoke` does not.
+- Child renew succeeds only if the parent is `ACTIVE`.
+- `revoke(L2)` → L2 `DRAINING`; L3 next renew refuses; new mint under L2 refuses;
+  sibling L4 continues; in-flight AXIS call N is not killed.
+- `complete_drain` is explicit `DRAINING` → `REVOKED`. D3 does not infer AXIS exit.
+- Same `command_id` returns the first result. Same `command_id`, different parent
+  → fail-closed. Same `lease_id`, different `command_id` is not mint idempotency.
+- D2 `leases` rows with no command log are adopted as `mint:<lease_id>` so the
+  first D3 renew replays instead of treating the row as a mint conflict.
+
+TTL, saga compensation, M3, evidence, attestation, and the two-tree poster are
+not D3.
+
+```sql
+-- D4-shaped walk: four snapshot fields, no clocks
+SELECT lease_id, parent_lease_id, lease_epoch, state FROM leases;
+```
 
 ---
 

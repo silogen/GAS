@@ -110,12 +110,65 @@ test("red-team: dead audit DB does not run the command and records audit_unavail
     assert.equal(recorded.decision, "block");
     assert.equal(recorded.outcome, "not_run");
     assert.equal(recorded.block_reason, "audit_unavailable");
+    assert.notEqual(recorded.block_reason, "lease_revoked");
     assert.match(logs.join("\n"), /AUDIT_UNAVAILABLE/);
     assert.equal(
       existsSync(sqlitePath),
       false,
       "fail-closed event must not have been written through the dead SQLite path",
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("authority store_unavailable is audit_unavailable, never lease_revoked", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-store-down-"));
+  try {
+    const sink = {
+      ok: () => true,
+      applyLeaseCommand() {
+        return {
+          ok: false,
+          replay: false,
+          code: "store_unavailable",
+          lease: null,
+          error: "down",
+        };
+      },
+      emit() {},
+      close() {},
+    };
+    let execCalls = 0;
+    const out = await handleRun({
+      command: "echo should-not-run",
+      identity: new SessionIdentity({
+        AXIS_SESSION: "sess-store-down",
+        AXIS_USER: "alice",
+      }),
+      seq: 0,
+      trace: null,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") }),
+      env: { AUDIT_REQUIRED: "1" },
+      policyWouldDeny: true,
+      exec: async () => {
+        execCalls += 1;
+        return {
+          code: 0,
+          stdout: "no",
+          stderr: "",
+          stderrRaw: "",
+          timedOut: false,
+          durationMs: 1,
+        };
+      },
+    });
+    assert.equal(execCalls, 0);
+    assert.equal(out.event.block_reason, BLOCK_REASON.audit_unavailable);
+    assert.notEqual(out.event.block_reason, BLOCK_REASON.lease_revoked);
+    assert.equal(out.event.admission.decision, "admit");
+    assert.notEqual(out.event.admission.reason, "lease_revoked");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

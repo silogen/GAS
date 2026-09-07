@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// D1 authority references. Identity only — no admission, evidence, or REVOKED.
+// D1 authority references. Identity only — no admission or evidence.
+// Lease state (ACTIVE / DRAINING / REVOKED) lives on the lease row, not here.
 //
 // campaign_id defaults to the root lease_id so D4 can name two campaigns
 // without a fourth object. actor and principal are distinct fields; D1 stamps

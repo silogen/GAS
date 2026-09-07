@@ -343,13 +343,20 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
       .prepare("PRAGMA table_info(leases)")
       .all()
       .map((r) => r.name);
+    const cmdCols = db
+      .prepare("PRAGMA table_info(lease_commands)")
+      .all()
+      .map((r) => r.name);
     db.close();
 
     for (const col of ["id", "time", "event", "session", "data"]) {
       assert.ok(cols.includes(col), `column ${col} should exist`);
     }
-    for (const col of ["lease_id", "parent_lease_id", "lease_epoch", "created_at"]) {
+    for (const col of ["lease_id", "parent_lease_id", "lease_epoch", "created_at", "state"]) {
       assert.ok(leaseCols.includes(col), `leases.${col} should exist`);
+    }
+    for (const col of ["command_id", "op", "lease_id", "payload", "ok", "code"]) {
+      assert.ok(cmdCols.includes(col), `lease_commands.${col} should exist`);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

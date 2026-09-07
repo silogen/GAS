@@ -5,8 +5,8 @@
 // One `run` tool call: admit, maybe exec, emit. Extracted from server.js so
 // tests can inject a fake exec and prove AUDIT_REQUIRED never reaches AXIS.
 //
-// D2 classification only. No lease mint/renew/REVOKED (that is D3). Lineage
-// ids come from SessionIdentity (D1).
+// D2 classification + D3 renew-or-die on the lease graph. Lineage ids come
+// from SessionIdentity (D1). admission.* is not reshaped here.
 
 import { redactCommand, formatToolResult } from "./axis.js";
 import { buildToolCall } from "./sqlite_events.js";
@@ -17,6 +17,7 @@ import {
   classifyToolCall,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
+import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -32,6 +33,49 @@ function blockedText(blockReason, admissionDecision) {
     return BLOCKED_POLICY;
   }
   return BLOCKED_AUDIT;
+}
+
+function applyLease(sink, cmd) {
+  if (typeof sink?.applyLeaseCommand !== "function") return null;
+  return sink.applyLeaseCommand(cmd);
+}
+
+function storeDown(result) {
+  return result && result.ok === false && result.code === LEASE_CODE.store_unavailable;
+}
+
+function renewOrDie({ sink, identity, seq, env }) {
+  const lease_id = identity.lineage.lease_id;
+  const parent_lease_id = identity.lineage.parent_lease_id ?? null;
+  const mint = applyLease(sink, {
+    command_id: env.AXIS_LEASE_MINT_COMMAND_ID || `mint:${lease_id}`,
+    op: LEASE_OP.mint,
+    lease_id,
+    parent_lease_id,
+  });
+  if (mint === null) {
+    return { authorityStoreOk: true, leaseRevoked: false };
+  }
+  if (storeDown(mint)) {
+    return { authorityStoreOk: false, leaseRevoked: false };
+  }
+  if (!mint.ok) {
+    return { authorityStoreOk: true, leaseRevoked: true };
+  }
+  const renew = applyLease(sink, {
+    command_id: env.AXIS_LEASE_RENEW_COMMAND_ID || `renew:${identity.session}:${seq}`,
+    op: LEASE_OP.renew,
+    lease_id,
+    expected_epoch: identity.lineage.lease_epoch,
+  });
+  if (storeDown(renew)) {
+    return { authorityStoreOk: false, leaseRevoked: false };
+  }
+  if (!renew.ok) {
+    return { authorityStoreOk: true, leaseRevoked: true };
+  }
+  identity.lineage.lease_epoch = renew.lease.lease_epoch;
+  return { authorityStoreOk: true, leaseRevoked: false };
 }
 
 /**
@@ -67,13 +111,18 @@ export async function handleRun({
   approver = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
+  const sinkOk = Boolean(sink?.ok?.());
+  const { authorityStoreOk, leaseRevoked } = sinkOk
+    ? renewOrDie({ sink, identity, seq, env })
+    : { authorityStoreOk: false, leaseRevoked: false };
   const admission = planAdmission({
-    sinkOk: Boolean(sink?.ok?.()),
+    sinkOk: sinkOk && authorityStoreOk,
     auditRequired: auditRequired(env),
     policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
     guardUnavailable,
     requireApproval:
       requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+    leaseRevoked,
     policyDigest,
     approver,
   });

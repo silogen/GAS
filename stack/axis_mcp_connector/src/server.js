@@ -14,8 +14,8 @@
 // Per `run` call the pipeline is:
 //   1. identity   — ensure the session started (emit axis.session_start once);
 //                   assign a seq for this call.
-//   2. admit      — planAdmission (D2). refuse / require_approval / dead sink
-//                   never reach AXIS. Written once, before exec.
+//   2. admit      — renew-or-die (D3) then planAdmission (D2). refuse /
+//                   require_approval / dead sink / drained parent never reach AXIS.
 //   3. axis       — if admitted, run under AXIS (Landlock + seccomp + netns).
 //   4. sqlite     — axis.toolcall (lineage + admission + outcome) -> sink.
 //   5. return the command output (or a [blocked] notice) to Claude Code.

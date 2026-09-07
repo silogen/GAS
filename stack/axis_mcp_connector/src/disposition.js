@@ -24,8 +24,8 @@
 // Never emit decision=deny. Never emit decision=error (1.1 mixed field).
 // Skill load/promote (E8, not emitted) reuses admission.decision and
 // admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
-// lease_revoked / REVOKED enforcement is D3 — reserved here so precedence does
-// not reshuffle later. Server does not pass leaseRevoked on D2.
+// lease_revoked is D3: next renew refused. Server passes it when the lease
+// graph says so. Store down is never lease_revoked.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. D2 emits []. Not a third identity namespace. Not ground truth.
 
