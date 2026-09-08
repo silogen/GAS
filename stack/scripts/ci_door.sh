@@ -66,5 +66,7 @@ need "$SCRIPTS/query_refusals.py" "admission.decision"
 need "$SCRIPTS/query_refusals.py" "command_error"
 need "$SCRIPTS/two_tree_poster.mjs" "lease_revoked"
 need "$SCRIPTS/two_tree_poster.mjs" "replay"
+need "$SCRIPTS/state_isolation_demo.mjs" "cross_lease_state"
+need "$SCRIPTS/state_isolation_demo.mjs" "can this state be shared"
 
 echo "[ci_door] PASS"

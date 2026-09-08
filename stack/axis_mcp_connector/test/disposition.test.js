@@ -17,13 +17,15 @@ import {
   buildPolicyAdmission,
 } from "../src/disposition.js";
 
-test("BLOCK_REASON enum reserves guard_unavailable and lease_revoked", () => {
+test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, cross_lease_state", () => {
   assert.equal(BLOCK_REASON.policy, "policy");
   assert.equal(BLOCK_REASON.audit_unavailable, "audit_unavailable");
   assert.equal(BLOCK_REASON.guard_unavailable, "guard_unavailable");
   assert.equal(BLOCK_REASON.lease_revoked, "lease_revoked");
+  assert.equal(BLOCK_REASON.cross_lease_state, "cross_lease_state");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
+    "cross_lease_state",
     "guard_unavailable",
     "lease_revoked",
     "policy",
@@ -114,6 +116,37 @@ test("planAdmission: lease_revoked is refuse, not audit_unavailable", () => {
   assert.equal(blocked.block_reason, BLOCK_REASON.lease_revoked);
   assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
   assert.equal(blocked.policyAdmission.policy_digest, "sha256:cisco-replay");
+});
+
+test("planAdmission: cross_lease_state is refuse, not lease_revoked", () => {
+  const blocked = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    crossLeaseState: true,
+    policyWouldDeny: true,
+  });
+  assert.equal(blocked.run, false);
+  assert.equal(blocked.block_reason, BLOCK_REASON.cross_lease_state);
+  assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
+  assert.equal(blocked.policyAdmission.reason, "cross_lease_state");
+});
+
+test("planAdmission: lease_revoked beats cross_lease_state; audit beats both", () => {
+  const drained = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseRevoked: true,
+    crossLeaseState: true,
+  });
+  assert.equal(drained.block_reason, BLOCK_REASON.lease_revoked);
+  const audit = planAdmission({
+    sinkOk: false,
+    auditRequired: true,
+    leaseRevoked: true,
+    crossLeaseState: true,
+  });
+  assert.equal(audit.block_reason, BLOCK_REASON.audit_unavailable);
+  assert.equal(audit.policyAdmission.decision, ADMISSION_DECISION.admit);
 });
 
 test("buildPolicyAdmission REJECTS decision=deny", () => {
@@ -358,6 +391,11 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.lease_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.cross_lease_state,
     },
   ];
   for (const row of legal) {

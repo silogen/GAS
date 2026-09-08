@@ -192,6 +192,22 @@ export class LeaseAuthority {
     return snapshot(this.#getLease.get(lease_id));
   }
 
+  /** Writer + descendants. Used by M1 envelopes; not a new id namespace. */
+  cone(lease_id) {
+    if (!lease_id) return [];
+    return this.#db
+      .prepare(
+        `WITH RECURSIVE tree(lease_id) AS (
+           SELECT lease_id FROM leases WHERE lease_id = ?
+           UNION ALL
+           SELECT l.lease_id FROM leases l JOIN tree t ON l.parent_lease_id = t.lease_id
+         )
+         SELECT lease_id FROM tree`,
+      )
+      .all(lease_id)
+      .map((r) => r.lease_id);
+  }
+
   apply(cmd) {
     if (!this.#db) return fail(LEASE_CODE.store_unavailable);
     try {

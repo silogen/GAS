@@ -295,3 +295,88 @@ test("handleRun: revoke(L2) refuses L3 next renew; sibling L4 still runs", async
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("handleRun: sibling envelope declare is refuse cross_lease_state and does not exec", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-run-handler-m1-"));
+  const dbPath = join(dir, "audit.db");
+  const stateRoot = join(dir, "state");
+  try {
+    const { SqliteEventSink } = await import("../src/sqlite_events.js");
+    const { writeFile } = await import("node:fs/promises");
+    const { mkdir } = await import("node:fs/promises");
+    const sink = new SqliteEventSink({ dbPath });
+    const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+    const idA = new SessionIdentity({
+      AXIS_SESSION: "m1-a",
+      AXIS_USER: "alice",
+      AXIS_LEASE_ID: "L-A",
+      AXIS_CAMPAIGN_ID: "L-A",
+      AXIS_NODE_ID: "N-A",
+    });
+    const idB = new SessionIdentity({
+      AXIS_SESSION: "m1-b",
+      AXIS_USER: "alice",
+      AXIS_LEASE_ID: "L-B",
+      AXIS_CAMPAIGN_ID: "L-B",
+      AXIS_NODE_ID: "N-B",
+    });
+    const okExec = async () => ({
+      code: 0,
+      stdout: "ok",
+      stderr: "",
+      stderrRaw: "",
+      timedOut: false,
+      durationMs: 1,
+    });
+    await handleRun({
+      command: "echo A",
+      identity: idA,
+      seq: 0,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      stateRoot,
+      exec: async (_cmd, ctx) => {
+        await mkdir(ctx.cwd, { recursive: true });
+        await writeFile(join(ctx.cwd, "memory.db"), "A-SECRET");
+        return okExec();
+      },
+    });
+    await handleRun({
+      command: "echo B",
+      identity: idB,
+      seq: 0,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      stateRoot,
+      exec: okExec,
+    });
+    let shareExec = 0;
+    const share = await handleRun({
+      command: "echo SHARE_TO_SIBLING",
+      identity: idA,
+      seq: 1,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      stateRoot,
+      shareRequest: { name: "memory.db", audience: ["L-B"] },
+      exec: async () => {
+        shareExec += 1;
+        return okExec();
+      },
+    });
+    assert.equal(shareExec, 0);
+    assert.equal(share.ran, false);
+    assert.equal(share.event.admission.decision, "refuse");
+    assert.equal(share.event.admission.reason, "cross_lease_state");
+    assert.equal(share.event.block_reason, "cross_lease_state");
+    assert.equal(share.event.decision, "block");
+    assert.equal(share.event.outcome, "not_run");
+    assert.deepEqual(share.event.admission.evidence, []);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

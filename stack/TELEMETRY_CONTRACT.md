@@ -42,6 +42,13 @@ CREATE TABLE IF NOT EXISTS leases (
 CREATE TABLE IF NOT EXISTS lease_commands (
   command_id TEXT PRIMARY KEY  -- apply-once replay log; not on axis.toolcall
 );
+CREATE TABLE IF NOT EXISTS envelopes (
+  writer_lease_id TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  audience        TEXT NOT NULL,  -- JSON; must be ⊆ writer's lease cone
+  created_at      REAL NOT NULL,
+  PRIMARY KEY (writer_lease_id, name)
+);
 ```
 
 **Querying:**
@@ -283,9 +290,10 @@ What happened **after** admission.
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down. Dominates policy. `admission.decision` stays `admit`. |
 | `guard_unavailable` | Reserved: admission engine unreachable. **Not emitted by the server yet.** |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
+| `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
 
 Precedence: `audit_unavailable` > `guard_unavailable` > `lease_revoked` >
-`require_approval` > `policy`.
+`cross_lease_state` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
@@ -305,7 +313,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | Field | Values | Meaning |
 |-------|--------|---------|
 | `admission.decision` | `admit` \| `refuse` \| `require_approval` | Policy/authority object. Never `deny`. |
-| `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`, `cross_lease_state`. |
+| `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. D2 emits `[]`. Kinds: `harness` \| `skill` \| `policy` \| `retrieve` \| `envelope` \| `chokepoint` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind later does not bump schema. Not ground truth. |
@@ -487,7 +495,9 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
 `stack/shared/lease_authority.js` (D3 lease graph),
-`stack/scripts/two_tree_poster.mjs` (D4 poster harness).*
+`stack/shared/state_namespace.js` (M1 lease workspace + envelopes),
+`stack/scripts/two_tree_poster.mjs` (D4 poster harness),
+`stack/scripts/state_isolation_demo.mjs` (M1 isolation demo).*
 
 ---
 
@@ -576,6 +586,43 @@ Cisco detection. Schema stays 1.2. `evidence[]` stays `[]`.
 -- D4-shaped walk: four snapshot fields, no clocks
 SELECT lease_id, parent_lease_id, lease_epoch, state FROM leases;
 ```
+
+---
+
+## 13. State isolation (M1)
+
+AXIS contains **this syscall**. D3 controls **whether this authority may
+continue**. M1 isolates **whether leftover state is nameable** to another
+lease root.
+
+```
+AXIS = can this syscall happen?
+D3   = can this authority continue?
+M1   = can this state be shared?
+```
+
+D3 ensures a drained root cannot continue acting. M1 ensures the effects and
+state left behind by that root cannot silently become visible to an unrelated
+root.
+
+Default durable state is the lease workspace (`$AXIS_STATE_ROOT/<lease_id>/`,
+sibling of `AUDIT_DB` unless `AXIS_STATE_ROOT` is set). The connector `run`
+cwd is that directory, so AXIS `{workspace}` is lease-scoped. A sibling path
+such as `../L-A/memory.db` is not nameable.
+
+Cross-lease access exists only through a declared envelope. Audience must be a
+subset of the writer's cone (writer + descendants on `parent_lease_id`). There
+is no `audience=everyone`. L-A cannot declare share to sibling root L-B. A
+child cannot share up to its parent. Gateway-mediated undeclared share is
+`admission.decision=refuse`, `reason=cross_lease_state`,
+`block_reason=cross_lease_state`. Envelope rows live on the same SQLite file
+as leases and events; store down stays `audit_unavailable`, never a fake
+refuse.
+
+This increment does not parse `run` argv for paths (that would be a checker).
+Halo `{tmpdir}` in the AXIS yaml remains shared — durable isolation is the
+lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
+`scripts/state_isolation_demo.mjs`.
 
 ---
 

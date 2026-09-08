@@ -8,7 +8,8 @@
 // admission.decision      = pre-exec policy object (admit | refuse | require_approval)
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
-//                           policy | audit_unavailable | guard_unavailable | lease_revoked
+//                           policy | audit_unavailable | guard_unavailable |
+//                           lease_revoked | cross_lease_state
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -16,7 +17,8 @@
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > guard_unavailable > lease_revoked > require_approval > policy
+//   audit_unavailable > guard_unavailable > lease_revoked > cross_lease_state >
+//   require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
@@ -26,6 +28,8 @@
 // admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
 // lease_revoked is D3: next renew refused. Server passes it when the lease
 // graph says so. Store down is never lease_revoked.
+// cross_lease_state is M1: gateway-mediated undeclared share. AXIS Landlock
+// making a path unopenable stays allow + command_error/sandbox_error.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. D2 emits []. Not a third identity namespace. Not ground truth.
 
@@ -34,6 +38,7 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   guard_unavailable: "guard_unavailable",
   lease_revoked: "lease_revoked",
+  cross_lease_state: "cross_lease_state",
 };
 
 export const ADMISSION_DECISION = {
@@ -143,6 +148,7 @@ function infraAdmission(reason) {
  *   guardUnavailable?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   crossLeaseState?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
  * }} args
@@ -154,6 +160,7 @@ export function planAdmission({
   guardUnavailable = false,
   requireApproval = false,
   leaseRevoked = false,
+  crossLeaseState = false,
   policyDigest = null,
   approver = null,
 }) {
@@ -186,6 +193,20 @@ export function planAdmission({
       policyAdmission: buildPolicyAdmission({
         decision: ADMISSION_DECISION.refuse,
         reason: "lease_revoked",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  if (crossLeaseState) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.cross_lease_state,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "cross_lease_state",
         policy_digest: policyDigest,
         approver: null,
       }),

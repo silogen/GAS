@@ -112,3 +112,15 @@ test("runInSandbox maps error.code to exit and detects timeout", async () => {
   assert.equal(res.code, 7);
   assert.equal(res.timedOut, true);
 });
+
+test("runInSandbox passes cwd through to execFile", async () => {
+  const fakeExec = (bin, args, opts, cb) => {
+    assert.equal(opts.cwd, "/lease/L-A");
+    cb(null, "ok", "");
+  };
+  const res = await runInSandbox(
+    { axisBin: "axis", policy: "/p.yaml", command: "pwd", cwd: "/lease/L-A" },
+    fakeExec,
+  );
+  assert.equal(res.code, 0);
+});

@@ -3,14 +3,15 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""P0 operator query surface: named refuse vs command_error, plus a tree walk.
+"""P0/P1 operator query surface: named refuse vs command_error, plus a tree walk.
 
 Usage:
   query_refusals.py <audit.db>
   query_refusals.py <audit.db> --lease LEASE_ID
 
 No SOC console. D2.2 answerability is this filter. Walks the D1 leases table
-(parent_lease_id), not a parent field on the toolcall.
+(parent_lease_id), not a parent field on the toolcall. M1 refuses use
+reason=cross_lease_state; D3 drain uses reason=lease_revoked.
 """
 
 from __future__ import annotations

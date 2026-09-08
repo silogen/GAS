@@ -46,16 +46,22 @@ export function buildAxisArgv({ axisBin, policy, command, env }) {
  *  injectable for tests; defaults to node's execFile. Both streams are run
  *  through stripAxisLogs to leave only the command's real output. */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, timeoutMs = 120_000 },
   execFileImpl = execFile,
 ) {
-  const [bin, ...args] = buildAxisArgv({ axisBin, policy, command });
+  const [bin, ...args] = buildAxisArgv({ axisBin, policy, command, env });
   const startedAt = Date.now();
   return new Promise((resolve) => {
+    const opts = {
+      cwd: cwd || process.cwd(),
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    };
+    if (env) opts.env = env;
     execFileImpl(
       bin,
       args,
-      { cwd: cwd || process.cwd(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      opts,
       (err, stdout, stderr) => {
         const stdoutRaw = stdout || "";
         const stderrRaw = stderr || "";

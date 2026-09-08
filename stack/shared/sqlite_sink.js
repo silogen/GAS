@@ -25,10 +25,16 @@
 //   leases (lease_id TEXT PRIMARY KEY, parent_lease_id, lease_epoch, created_at,
 //           scope, budget, depth, expiry, state) — D3 authority snapshot.
 //   lease_commands (command_id PRIMARY KEY) — apply-once replay log, not on toolcalls.
+//   envelopes (writer_lease_id, name) — M1 declared share; audience ⊆ writer cone.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
+import {
+  declareEnvelope as declareEnvelopeNs,
+  ENVELOPE_CODE,
+  migrateEnvelopes,
+} from "./state_namespace.js";
 
 const DEFAULT_DB = "./audit.db";
 
@@ -61,6 +67,7 @@ export class SqliteSink {
         );
       `);
       this.#leases = new LeaseAuthority(this.#db);
+      migrateEnvelopes(this.#db);
       this.#insert = this.#db.prepare(
         "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
       );
@@ -113,6 +120,35 @@ export class SqliteSink {
       };
     }
     return this.#leases.apply(cmd);
+  }
+
+  /**
+   * M1 declared share. Store down → store_unavailable (never a fake refuse).
+   * Audience outside the writer's cone → cross_lease_state. Never throws.
+   */
+  declareEnvelope(args) {
+    if (!this.#db || !this.#leases) {
+      return {
+        ok: false,
+        replay: false,
+        code: ENVELOPE_CODE.store_unavailable,
+        error: "authority store unavailable",
+      };
+    }
+    try {
+      return declareEnvelopeNs({
+        ...args,
+        db: this.#db,
+        cone: this.#leases.cone(args?.writer_lease_id),
+      });
+    } catch (e) {
+      return {
+        ok: false,
+        replay: false,
+        code: ENVELOPE_CODE.store_unavailable,
+        error: e.message || String(e),
+      };
+    }
   }
 
   /** Bootstrap mint for a D1 identity row. Not INSERT OR IGNORE. Never throws. */

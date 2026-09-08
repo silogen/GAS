@@ -198,6 +198,17 @@ test("revoke(L2): L2 DRAINING, L3 renew fails, L4 sibling renews, epoch unchange
     assert.equal(walk.L4.state, LEASE_STATE.ACTIVE);
     assert.equal(walk.L1.state, LEASE_STATE.ACTIVE);
     assert.equal(walk.L3.lease_epoch, 1);
+
+    const coneL2 = new Set(store.cone("L2"));
+    assert.ok(coneL2.has("L2"));
+    assert.ok(coneL2.has("L3"));
+    assert.equal(coneL2.has("L1"), false);
+    assert.equal(coneL2.has("L4"), false);
+    const coneL1 = new Set(store.cone("L1"));
+    assert.ok(coneL1.has("L1"));
+    assert.ok(coneL1.has("L2"));
+    assert.ok(coneL1.has("L4"));
+    assert.ok(coneL1.has("L3"));
   });
 });
 

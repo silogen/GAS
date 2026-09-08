@@ -15,8 +15,9 @@
 //   1. identity   — ensure the session started (emit axis.session_start once);
 //                   assign a seq for this call.
 //   2. admit      — renew-or-die (D3) then planAdmission (D2). refuse /
-//                   require_approval / dead sink / drained parent never reach AXIS.
-//   3. axis       — if admitted, run under AXIS (Landlock + seccomp + netns).
+//                   require_approval / dead sink / drained parent / undeclared
+//                   cross-lease share never reach AXIS.
+//   3. axis       — if admitted, run under AXIS in the lease workspace (M1).
 //   4. sqlite     — axis.toolcall (lineage + admission + outcome) -> sink.
 //   5. return the command output (or a [blocked] notice) to Claude Code.
 // On shutdown (stdin close / SIGTERM) emit axis.session_end.
@@ -39,12 +40,17 @@ import {
   JsonlFallbackSink,
   defaultFallbackPath,
 } from "./fallback_sink.js";
+import {
+  stateRootFromAuditDb,
+  tmpPath,
+} from "../../shared/state_namespace.js";
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
   axisPolicy: process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
   auditDb: process.env.AUDIT_DB || "./audit.db",
 };
+const stateRoot = stateRootFromAuditDb(cfg.auditDb);
 
 const identity = new SessionIdentity(process.env);
 // Reads the per-turn trace the inference proxy writes to the shared statefile so
@@ -86,6 +92,7 @@ server.tool(
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
+    const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
     const out = await handleRun({
       command,
       identity,
@@ -94,11 +101,16 @@ server.tool(
       sink,
       fallback,
       env: process.env,
-      exec: (cmd) =>
+      stateRoot,
+      exec: (cmd, ctx = {}) =>
         runInSandbox({
           axisBin: cfg.axisBin,
           policy: cfg.axisPolicy,
           command: cmd,
+          cwd: ctx.cwd,
+          env: leaseTmp
+            ? { ...process.env, TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp }
+            : undefined,
         }),
     });
     log(

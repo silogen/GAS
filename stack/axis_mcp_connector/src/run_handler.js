@@ -5,8 +5,9 @@
 // One `run` tool call: admit, maybe exec, emit. Extracted from server.js so
 // tests can inject a fake exec and prove AUDIT_REQUIRED never reaches AXIS.
 //
-// D2 classification + D3 renew-or-die on the lease graph. Lineage ids come
-// from SessionIdentity (D1). admission.* is not reshaped here.
+// D2 classification + D3 renew-or-die on the lease graph. M1 lease workspace
+// (cwd) and declared envelopes. Lineage ids come from SessionIdentity (D1).
+// admission.* is not reshaped here.
 
 import { redactCommand, formatToolResult } from "./axis.js";
 import { buildToolCall } from "./sqlite_events.js";
@@ -18,6 +19,10 @@ import {
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import {
+  ENVELOPE_CODE,
+  ensureLeaseWorkspace,
+} from "../../shared/state_namespace.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -29,7 +34,11 @@ function blockedText(blockReason, admissionDecision) {
   if (blockReason === "policy" && admissionDecision === "require_approval") {
     return BLOCKED_APPROVAL;
   }
-  if (blockReason === "policy" || blockReason === "lease_revoked") {
+  if (
+    blockReason === "policy" ||
+    blockReason === "lease_revoked" ||
+    blockReason === "cross_lease_state"
+  ) {
     return BLOCKED_POLICY;
   }
   return BLOCKED_AUDIT;
@@ -86,13 +95,15 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   trace?: object | null,
  *   sink: { ok: () => boolean, emit?: Function },
  *   fallback: object,
- *   exec: (command: string) => Promise<object>,
+ *   exec: (command: string, ctx?: { cwd?: string }) => Promise<object>,
  *   env?: NodeJS.ProcessEnv,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
  *   requireApproval?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
+ *   stateRoot?: string | null,
+ *   shareRequest?: { name: string, audience: string[], sourceRelPath?: string } | null,
  * }} args
  */
 export async function handleRun({
@@ -109,12 +120,40 @@ export async function handleRun({
   requireApproval = false,
   policyDigest = null,
   approver = null,
+  stateRoot = null,
+  shareRequest = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const sinkOk = Boolean(sink?.ok?.());
-  const { authorityStoreOk, leaseRevoked } = sinkOk
+  let { authorityStoreOk, leaseRevoked } = sinkOk
     ? renewOrDie({ sink, identity, seq, env })
     : { authorityStoreOk: false, leaseRevoked: false };
+
+  const cwd =
+    stateRoot && identity?.lineage?.lease_id
+      ? ensureLeaseWorkspace(stateRoot, identity.lineage.lease_id)
+      : null;
+
+  let crossLeaseState = false;
+  if (shareRequest && sinkOk && authorityStoreOk && !leaseRevoked) {
+    if (typeof sink?.declareEnvelope !== "function") {
+      authorityStoreOk = false;
+    } else {
+      const declared = sink.declareEnvelope({
+        writer_lease_id: identity.lineage.lease_id,
+        name: shareRequest.name,
+        audience: shareRequest.audience,
+        sourceRelPath: shareRequest.sourceRelPath,
+        stateRoot,
+      });
+      if (declared.code === ENVELOPE_CODE.store_unavailable) {
+        authorityStoreOk = false;
+      } else if (!declared.ok) {
+        crossLeaseState = true;
+      }
+    }
+  }
+
   const admission = planAdmission({
     sinkOk: sinkOk && authorityStoreOk,
     auditRequired: auditRequired(env),
@@ -123,6 +162,7 @@ export async function handleRun({
     requireApproval:
       requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked,
+    crossLeaseState,
     policyDigest,
     approver,
   });
@@ -166,7 +206,7 @@ export async function handleRun({
     return emitBlocked(classified);
   }
 
-  const result = await exec(command);
+  const result = await exec(command, cwd ? { cwd } : {});
   const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
     admitted: true,
     result,

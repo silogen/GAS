@@ -167,8 +167,10 @@ test("authority store_unavailable is audit_unavailable, never lease_revoked", as
     assert.equal(execCalls, 0);
     assert.equal(out.event.block_reason, BLOCK_REASON.audit_unavailable);
     assert.notEqual(out.event.block_reason, BLOCK_REASON.lease_revoked);
+    assert.notEqual(out.event.block_reason, BLOCK_REASON.cross_lease_state);
     assert.equal(out.event.admission.decision, "admit");
     assert.notEqual(out.event.admission.reason, "lease_revoked");
+    assert.notEqual(out.event.admission.reason, "cross_lease_state");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
