@@ -11,8 +11,10 @@ D0 is the Bash-closed door. H0 is a different question: did this box load the
 
 The TPM quote (Halo fTPM, PCR **16**, not PCR 0–7) is hardware-signed proof of
 that same digest. Extend is `HASH(old || digest)` — the PCR value is **not**
-equal to the file hash. Software still aborts. The chip does not mint
-`lease_id` and does not set `ATTESTATION_CHOKEPOINT=verified`.
+equal to the file hash. The quoting key is an owner-hierarchy restricted
+signer (not `tpm2_createak` under a generic primary — that hits EK policy
+`0x99D`). Software still aborts. The chip does not mint `lease_id` and does
+not set `ATTESTATION_CHOKEPOINT=verified`.
 
 ## Controls
 
