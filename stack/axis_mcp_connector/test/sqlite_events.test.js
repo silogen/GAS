@@ -91,6 +91,30 @@ test("buildSessionStart REJECTS an unknown chokepoint", () => {
   );
 });
 
+test("buildSessionStart H0 policy digest does not set chokepoint verified", () => {
+  const e = buildSessionStart(id(), {
+    policy_digest: "sha256:" + "a".repeat(64),
+    expected_policy_digest: "sha256:" + "b".repeat(64),
+    policy_digest_match: false,
+    policy_digest_reason: "mismatch",
+  });
+  assert.equal(e.attestation.policy_digest_match, false);
+  assert.equal(e.attestation.policy_digest_reason, "mismatch");
+  assert.ok(!("chokepoint" in e.attestation));
+  assert.ok(!("gating_attested" in e));
+});
+
+test("buildSessionStart can be D0 verified and H0 mismatch", () => {
+  const e = buildSessionStart(id(), {
+    chokepoint: "verified",
+    policy_digest_match: false,
+    policy_digest_reason: "mismatch",
+  });
+  assert.equal(e.attestation.chokepoint, "verified");
+  assert.equal(e.gating_attested, true);
+  assert.equal(e.attestation.policy_digest_match, false);
+});
+
 test("buildSessionEnd carries identity", () => {
   const e = buildSessionEnd(id());
   assert.equal(e.event, "axis.session_end");

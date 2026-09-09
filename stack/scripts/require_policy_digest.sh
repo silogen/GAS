@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# H0.1: refuse to start if the loaded policy/gateway file is not the agreed digest.
+# Does not replace D0. Does not set ATTESTATION_CHOKEPOINT=verified.
+# The TPM quote (PCR 16) is optional proof of the same digest; the chip does
+# not mint a lease.
+#
+# Usage: source require_policy_digest.sh
+#    or: bash require_policy_digest.sh
+#
+# Env:
+#   AXIS_POLICY / POLICY_FILE     file to hash (required when POLICY_DIGEST_REQUIRED=1)
+#   EXPECTED_POLICY_DIGEST        sha256:<hex> that was agreed
+#   POLICY_DIGEST_REQUIRED        1 → missing expected is abort (skipped)
+#   REQUIRE_TPM_QUOTE             1 → tpm2_quote must succeed (Halo)
+#   AUDIT_DB                      stamp session_start on abort
+
+require_policy_digest_agreed() {
+  local here policy actual expected required
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  policy="${POLICY_FILE:-${AXIS_POLICY:-}}"
+  required="${POLICY_DIGEST_REQUIRED:-0}"
+  expected="${EXPECTED_POLICY_DIGEST:-}"
+
+  if [ -z "$expected" ]; then
+    if [ "$required" = "1" ] || [ "$required" = "true" ]; then
+      echo "[policy-digest] FATAL: EXPECTED_POLICY_DIGEST missing — abort (skipped is false evidence)" >&2
+      if [ -n "${AUDIT_DB:-}" ]; then
+        node "$here/emit_policy_digest_session_start.mjs" skipped >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
+    echo "[policy-digest] SKIP: EXPECTED_POLICY_DIGEST unset" >&2
+    return 0
+  fi
+
+  if [ -z "$policy" ] || [ ! -f "$policy" ]; then
+    echo "[policy-digest] FATAL: policy file not found (${policy:-unset})" >&2
+    return 1
+  fi
+
+  actual="$(node "$here/hash_policy.mjs" --check "$policy" "$expected")" || {
+    echo "[policy-digest] FATAL: digest mismatch actual=${actual:-unset} expected=$expected — do not start" >&2
+    if [ -n "${AUDIT_DB:-}" ]; then
+      POLICY_DIGEST_ACTUAL="${actual:-}" EXPECTED_POLICY_DIGEST="$expected" \
+        node "$here/emit_policy_digest_session_start.mjs" mismatch >/dev/null 2>&1 || true
+    fi
+    return 1
+  }
+  export POLICY_DIGEST_ACTUAL="$actual"
+
+  echo "[policy-digest] OK actual=$actual" >&2
+
+  # Quote only when asked. Do not extend PCR 16 during unit tests on this shared box.
+  if [ "${REQUIRE_TPM_QUOTE:-0}" = "1" ] || [ "${REQUIRE_TPM_QUOTE:-}" = "true" ]; then
+    # shellcheck source=./tpm_policy_quote.sh
+    source "$here/tpm_policy_quote.sh"
+    if ! tpm_quote_policy_digest "$actual"; then
+      echo "[policy-digest] FATAL: TPM quote failed — do not start" >&2
+      if [ -n "${AUDIT_DB:-}" ]; then
+        node "$here/emit_policy_digest_session_start.mjs" tpm_unavailable >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
+  fi
+  return 0
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  require_policy_digest_agreed || exit 1
+fi

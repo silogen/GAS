@@ -136,7 +136,11 @@ axis.session_end     (once, on shutdown)
 | Field | Type | Description |
 |-------|------|-------------|
 | `gating_attested` | boolean \| omitted | Door check only (t=0). `true` after `attest_tool_gating.sh` passed; `false` when that probe aborted the real task. **Omitted** when no probe ran (e.g. integration `mcp_probe`). |
-| `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. Production sets `verified` via `attest_tool_gating.sh` — do not export it by hand. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. Whole-job proof that Bash stayed closed is `check_stream_json_gating.py` over the Claude stream-json (fail-closed parse). |
+| `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. Production sets `verified` via `attest_tool_gating.sh` — do not export it by hand. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. Whole-job proof that Bash stayed closed is `check_stream_json_gating.py` over the Claude stream-json (fail-closed parse). D0 is this Bash door. |
+| `attestation.policy_digest` | `sha256:<hex>` \| omitted | **H0.1.** SHA-256 of the policy/gateway file actually loaded. Software compare vs `EXPECTED_POLICY_DIGEST`. Mismatch aborts even if `chokepoint=verified`. Does not set `verified`. The TPM quote (Halo fTPM, PCR **16**, not 0–7) is hardware-signed proof of the same digest; quote blobs stay on disk, not in this event. The chip does not mint `lease_id`. |
+| `attestation.expected_policy_digest` | `sha256:<hex>` \| omitted | Pin the operator agreed. Missing + `POLICY_DIGEST_REQUIRED=1` is a skipped abort. |
+| `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable`). |
+| `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable`. |
 
 ### 3.2 `axis.toolcall`
 
@@ -497,7 +501,8 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 `stack/shared/lease_authority.js` (D3 lease graph),
 `stack/shared/state_namespace.js` (M1 lease workspace + envelopes),
 `stack/scripts/two_tree_poster.mjs` (D4 poster harness),
-`stack/scripts/state_isolation_demo.mjs` (M1 isolation demo).*
+`stack/scripts/state_isolation_demo.mjs` (M1 isolation demo),
+`stack/scripts/policy_digest_demo.mjs` (H0.1 agreed-digest door).*
 
 ---
 
@@ -543,8 +548,9 @@ SELECT * FROM tree;
 ## 11. Classification (schema 1.2)
 
 D2 adds meaning on the D1 identifiers. It does not rename them. It does not fill
-`evidence[]` (stays `[]`). It does not emit Merkle/SNP/PCR/signatures. Lease
-lifecycle is §12.
+`evidence[]` (stays `[]`). It does not emit Merkle/SNP/PCR/signatures. H0.1 may
+put a software `policy_digest` on `session_start`; that is not a PCR quote and
+does not bump schema. Lease lifecycle is §12.
 
 `decision` is not a cross-plane field. Filter on `event`:
 

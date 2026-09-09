@@ -237,6 +237,17 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
     exit 1
   fi
+  # H0.1: agreed policy digest (opt-in). Unset EXPECTED_POLICY_DIGEST skips.
+  # Does not set ATTESTATION_CHOKEPOINT=verified. Chip does not mint a lease.
+  # shellcheck source=../../../stack/scripts/require_policy_digest.sh
+  source "$CSI/scripts/require_policy_digest.sh"
+  export POLICY_FILE="${POLICY_FILE:-$AXIS_POLICY}"
+  if ! require_policy_digest_agreed; then
+    log "FATAL: policy digest not agreed — aborting (H0; D0 may still be verified)"
+    fail=$((fail+1))
+    echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
+    exit 1
+  fi
 
   log "=== Stage 3b: functional Claude Code solve via endpoint ($MODEL) ==="
 

@@ -1,0 +1,60 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// H0.1: agreed policy/gateway digest vs the files we actually load.
+// Not D0 (Bash door). Not M5 merkle. Not SNP. Hardware may later quote
+// this same digest into PCR 16; the chip does not mint lease_id.
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+export const POLICY_DIGEST_PCR = 16;
+
+export function digestFile(path) {
+  const buf = readFileSync(path);
+  return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
+}
+
+export function normalizeDigest(value) {
+  const s = String(value || "").trim().toLowerCase();
+  if (!s) return "";
+  if (s.startsWith("sha256:")) return s;
+  if (/^[0-9a-f]{64}$/.test(s)) return `sha256:${s}`;
+  return s;
+}
+
+export function digestsMatch(actual, expected) {
+  const a = normalizeDigest(actual);
+  const b = normalizeDigest(expected);
+  return Boolean(a) && Boolean(b) && a === b;
+}
+
+/**
+ * Production: missing expected digest is skipped (silent hole), same shape as D0.
+ * Mismatch aborts even if ATTESTATION_CHOKEPOINT=verified.
+ */
+export function productionAbortIfDigestMismatch({
+  actualDigest,
+  expectedDigest,
+  required = false,
+}) {
+  const expected = normalizeDigest(expectedDigest);
+  const actual = normalizeDigest(actualDigest);
+  if (!expected) {
+    return {
+      abort: required,
+      match: false,
+      reason: "skipped",
+      actual,
+      expected: "",
+    };
+  }
+  if (!actual) {
+    return { abort: true, match: false, reason: "unavailable", actual: "", expected };
+  }
+  if (actual !== expected) {
+    return { abort: true, match: false, reason: "mismatch", actual, expected };
+  }
+  return { abort: false, match: true, reason: "ok", actual, expected };
+}

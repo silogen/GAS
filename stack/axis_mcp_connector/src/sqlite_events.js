@@ -11,7 +11,8 @@
 // Event schema (stable):
 //   axis.session_start  { event, time, identity{session,user,tenant,device_id},
 //                         policy{id, source},
-//                         gating_attested?, attestation.chokepoint? }
+//                         gating_attested?, attestation.chokepoint?,
+//                         attestation.policy_digest*? (H0 abort; not verified) }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -58,7 +59,14 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  Optional `attestation.chokepoint`: verified | failed | skipped.
  *  Production jobs never omit chokepoint (failed/skipped abort the task).
  *  Omitted when the harness did not run a gating probe (e.g. mcp_probe). */
-export function buildSessionStart(identity, { gating_attested, chokepoint } = {}) {
+export function buildSessionStart(identity, {
+  gating_attested,
+  chokepoint,
+  policy_digest,
+  expected_policy_digest,
+  policy_digest_match,
+  policy_digest_reason,
+} = {}) {
   const ev = {
     event: "axis.session_start",
     time: nowEpoch(),
@@ -80,6 +88,15 @@ export function buildSessionStart(identity, { gating_attested, chokepoint } = {}
       if (chokepoint === CHOKEPOINT.verified) ev.gating_attested = true;
       if (chokepoint === CHOKEPOINT.failed) ev.gating_attested = false;
     }
+  }
+  if (policy_digest || expected_policy_digest || policy_digest_match === true || policy_digest_match === false) {
+    ev.attestation = ev.attestation || {};
+    if (policy_digest) ev.attestation.policy_digest = policy_digest;
+    if (expected_policy_digest) ev.attestation.expected_policy_digest = expected_policy_digest;
+    if (policy_digest_match === true || policy_digest_match === false) {
+      ev.attestation.policy_digest_match = policy_digest_match;
+    }
+    if (policy_digest_reason) ev.attestation.policy_digest_reason = policy_digest_reason;
   }
   return ev;
 }
