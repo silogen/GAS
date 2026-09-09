@@ -11,10 +11,42 @@ D0 is the Bash-closed door. H0 is a different question: did this box load the
 
 The TPM quote (Halo fTPM, PCR **16**, not PCR 0–7) is hardware-signed proof of
 that same digest. Extend is `HASH(old || digest)` — the PCR value is **not**
-equal to the file hash. The quoting key is an owner-hierarchy restricted
-signer (not `tpm2_createak` under a generic primary — that hits EK policy
-`0x99D`). Software still aborts. The chip does not mint `lease_id` and does
-not set `ATTESTATION_CHOKEPOINT=verified`.
+equal to the file hash. Software still aborts. The chip does not mint
+`lease_id` and does not set `ATTESTATION_CHOKEPOINT=verified`.
+
+## Three levels of evidence
+
+H0 is evidence, not authority. D0 is the Bash-closed door (may this run
+start?). The TPM does not mint `lease_id`, set `verified`, or grant a lease.
+
+**Level 1 — software digest (always on when pinned).** Load the policy file →
+SHA-256 → compare to `EXPECTED_POLICY_DIGEST`. This proves “this process
+hashed the file I expected,” because local software said so. Weakest. Still
+the abort: mismatch does not start.
+
+**Level 2 — PCR 16 + TPM-resident quote (Halo H0.1).** Extend the digest into
+PCR 16, then `tpm2_quote` with a nonce, signed by a key created **inside**
+the TPM (`fixedtpm|restricted|sign`, owner hierarchy). This proves “the TPM
+observed PCR 16 in this state and signed it.” The quoting key is
+non-exportable (`fixedtpm`). It is **not** an endorsement-rooted AK.
+Cryptographically medium. The gap from Level 1 is the one H0 is trying to
+close.
+
+**Level 3 — EK → AK → quote.** Classic TPM attestation: `tpm2_createek`, then
+`tpm2_createak`, then quote. The verifier can say the quote key is rooted in
+the TPM’s endorsement hierarchy. Strongest TPM-native story. **Not this
+increment.** A first attempt called `tpm2_createak` under a generic
+`createprimary -C e` (not an EK). The fTPM returned `0x99D` (policy check
+failed). That is not a verdict on AMD fTPM EK; it is the wrong recipe.
+Possible causes include firmware policy, EH authorization, or EK template
+requirements — we did not dump the TPM policy, so we do not claim which.
+After the fix, Halo succeeded at Level 2 (`owner/ecc`) and did not reach the
+`createek`+`createak` fallback. Level 3 remains future work, not a silent
+pass.
+
+Question for Level 2: can the verifier prove the quote key is TPM-resident
+and non-exportable? Yes — `fixedtpm|restricted|sign` on a TPM-created object,
+not a host software key signing a PCR value.
 
 ## Controls
 

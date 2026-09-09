@@ -8,8 +8,13 @@
 # Extend is HASH(old || digest); the PCR value is not equal to the file hash.
 # Hardware signs the measurement; software still decides abort vs start.
 #
+# Evidence levels (H0 is evidence, not authority):
+#   1. software digest compare (always, when pinned)
+#   2. PCR 16 + TPM-resident restricted signer (Halo path: owner/ecc)
+#   3. EK → AK → quote (not this increment)
 # Do not call tpm2_createak under a generic createprimary. createak assumes an
 # EK template; a plain EH primary fails with TPM_RC_POLICY_FAIL (0x99D).
+# That is not a verdict that this fTPM cannot do Level 3.
 
 tpm_load_restricted_signer() {
   local hier="$1" alg="$2" spec="$3"
