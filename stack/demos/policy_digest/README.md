@@ -35,14 +35,15 @@ close.
 **Level 3 — EK → AK → quote.** Classic TPM attestation: `tpm2_createek`, then
 `tpm2_createak`, then quote. The verifier can say the quote key is rooted in
 the TPM’s endorsement hierarchy. Strongest TPM-native story. **Not this
-increment.** A first attempt called `tpm2_createak` under a generic
-`createprimary -C e` (not an EK). The fTPM returned `0x99D` (policy check
-failed). That is not a verdict on AMD fTPM EK; it is the wrong recipe.
-Possible causes include firmware policy, EH authorization, or EK template
-requirements — we did not dump the TPM policy, so we do not claim which.
-After the fix, Halo succeeded at Level 2 (`owner/ecc`) and did not reach the
-`createek`+`createak` fallback. Level 3 remains future work, not a silent
-pass.
+increment.** We tried to create an attestation key (`tpm2_createak`) toward
+that chain. It returned `0x99D` (policy check failed). That attempt did not
+create an Endorsement Key first, so it never established EK → AK on this
+box. We did not collect enough TPM policy evidence to name the cause, and
+we do not attribute the failure to the fTPM. H0 does not require Level 3.
+We shipped Level 2, which still gives TPM-resident, non-exportable,
+hardware-signed evidence of PCR 16 and meets the H0 objective. After that
+fix, Halo quoted as `owner/ecc` and did not reach the `createek`+`createak`
+fallback. Level 3 remains future work, not a silent pass.
 
 Question for Level 2: can the verifier prove the quote key is TPM-resident
 and non-exportable? Yes — `fixedtpm|restricted|sign` on a TPM-created object,
