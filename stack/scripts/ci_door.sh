@@ -24,7 +24,7 @@ need() {
     echo "[ci_door] FAIL: missing $f" >&2
     exit 1
   fi
-  if ! grep -qF "$s" "$f"; then
+  if ! grep -qF -- "$s" "$f"; then
     echo "[ci_door] FAIL: $f does not contain: $s" >&2
     exit 1
   fi
