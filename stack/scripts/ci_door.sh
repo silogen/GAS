@@ -74,6 +74,6 @@ need "$SCRIPTS/require_policy_digest.sh" "emit_policy_digest_session_start.mjs"
 need "$SCRIPTS/tpm_policy_quote.sh" "pcrextend"
 need "$SCRIPTS/hash_policy.mjs" "--check"
 need "$SWE" "require_policy_digest.sh"
-need "$SCRIPTS/policy_digest_demo.mjs" "do not start"
+need "$SCRIPTS/policy_digest_demo.mjs" "must not start"
 
 echo "[ci_door] PASS"
