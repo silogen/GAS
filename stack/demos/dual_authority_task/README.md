@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Dual-authority task (Act I / D4)
 
 One prompt, two jobs, two leases. The runner does not invent L-A and L-B
