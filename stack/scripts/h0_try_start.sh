@@ -29,8 +29,23 @@ fi
 
 export POLICY_DIGEST_REQUIRED=1
 export REQUIRE_TPM_QUOTE="${REQUIRE_TPM_QUOTE:-0}"
-export AUDIT_DB="${AUDIT_DB:-$STACK/artifacts/h0/audit.db}"
+# H0 keeps its own audit DB. platforms/halo/env.sh already exported the shared
+# one, so ${AUDIT_DB:-...} would never pick this up and a stale lease graph in
+# the shared DB refuses the probe. H0_AUDIT_DB overrides.
+export AUDIT_DB="${H0_AUDIT_DB:-$STACK/artifacts/h0/audit.db}"
 mkdir -p "$(dirname "$AUDIT_DB")"
+
+# H0 proves the digest gate, not lease authority. Leftover D3/D4 lease ids or a
+# synthetic refuse flag in the operator's shell would block the probe and look
+# like an H0 failure, so this run mints its own lease.
+for leftover in AXIS_LEASE_ID AXIS_LEASE_EPOCH AXIS_PARENT_LEASE_ID \
+  AXIS_PARENT_NODE_ID AXIS_CAMPAIGN_ID AXIS_NODE_ID \
+  AXIS_ADMISSION_REFUSE AXIS_ADMISSION_REQUIRE_APPROVAL; do
+  if [ -n "${!leftover:-}" ]; then
+    echo "[h0] ignoring inherited $leftover for this probe"
+    unset "$leftover"
+  fi
+done
 
 if [ -z "${EXPECTED_POLICY_DIGEST:-}" ]; then
   echo "[h0] FATAL: EXPECTED_POLICY_DIGEST missing (need platforms/halo/axis-policy-native.digest)" >&2
