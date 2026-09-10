@@ -60,6 +60,70 @@ not a host software key signing a PCR value.
 
 M5 merkle, SEV-SNP, L4, and sealed skills are not this increment.
 
+## Level 1 vs Level 2 (`REQUIRE_TPM_QUOTE`)
+
+`REQUIRE_TPM_QUOTE=0` (default, or unset) is **not** “H0 off.” It is Level 1
+only. H0 is off only when the pin is missing and `POLICY_DIGEST_REQUIRED` is
+not 1 (`RUN_CC=0` 13/0). Production Claude jobs pin and require Level 1.
+
+### Level 1 — TPM quote off (default)
+
+```
+REQUIRE_TPM_QUOTE=0   # or leave unset
+```
+
+```
+Load pin (.digest)
+        ↓
+Hash the selected policy file
+        ↓
+Compare to expected digest
+        ↓
+Match    → START
+Mismatch → ABORT
+```
+
+No TPM commands run. The box may have no TPM. Digest match is H0 pass;
+mismatch is H0 fail.
+
+### Level 2 — TPM quote on
+
+```
+REQUIRE_TPM_QUOTE=1
+```
+
+```
+Load pin (.digest)
+        ↓
+Hash the selected policy file
+        ↓
+Compare to expected digest
+        ↓
+Mismatch → ABORT (never reaches the TPM)
+Match
+        ↓
+Extend digest into PCR 16   (tpm2_pcrextend; PCR = HASH(old || digest),
+                             not equal to the file hash)
+        ↓
+Quote PCR 16                (tpm2_quote, TPM-resident restricted signer)
+        ↓
+Quote succeeds → START
+Quote fails    → ABORT
+```
+
+Quote failure is not cosmetic. `require_policy_digest.sh` returns 1 and does
+not start. Software still decides abort vs start. The chip does not mint
+`lease_id` and does not set `ATTESTATION_CHOKEPOINT=verified`.
+
+**Needs:** `tpm2-tools` on PATH (`tpm2_pcrextend`, `tpm2_quote`,
+`tpm2_createprimary`, `tpm2_create`, `tpm2_load`, `tpm2_getrandom`) and a
+readable `/dev/tpmrm0` or `/dev/tpm0` (discrete TPM or fTPM). Halo used
+owner/ecc. EK→AK is Level 3, not this increment.
+
+**What the quote proves:** the digest was measured into PCR 16 and the TPM
+signed that PCR state. It is hardware-backed evidence of the same
+measurement Level 1 already compared.
+
 ## Run
 
 ```bash
