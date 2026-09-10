@@ -40,6 +40,7 @@ mkdir -p "$(dirname "$AUDIT_DB")"
 # like an H0 failure, so this run mints its own lease.
 for leftover in AXIS_LEASE_ID AXIS_LEASE_EPOCH AXIS_PARENT_LEASE_ID \
   AXIS_PARENT_NODE_ID AXIS_CAMPAIGN_ID AXIS_NODE_ID \
+  AXIS_LEASE_MINT_COMMAND_ID AXIS_LEASE_RENEW_COMMAND_ID AXIS_SESSION \
   AXIS_ADMISSION_REFUSE AXIS_ADMISSION_REQUIRE_APPROVAL; do
   if [ -n "${!leftover:-}" ]; then
     echo "[h0] ignoring inherited $leftover for this probe"
@@ -81,5 +82,12 @@ if ! require_policy_digest_agreed; then
 fi
 
 echo "H0 matched — starting a real AXIS run"
-export AXIS_SESSION="${AXIS_SESSION:-h0-start}"
-node "$STACK/mcp_probe.mjs" "$STACK/axis_mcp_connector/src/server.js" 'echo H0_JOB_RAN'
+# A stable session id reuses renew:<session>:0 in this DB. A prior H0 probe
+# (or the AUDIT_DB workaround) then payload-mismatches and looks like a revoke.
+export AXIS_SESSION="h0-start-$$-$(date +%s)"
+probe_out="$(node "$STACK/mcp_probe.mjs" "$STACK/axis_mcp_connector/src/server.js" 'echo H0_JOB_RAN')"
+printf '%s\n' "$probe_out"
+if ! printf '%s\n' "$probe_out" | grep -q 'H0_JOB_RAN'; then
+  echo "JOB DID NOT START (H0 matched; AXIS admission refused the probe)"
+  exit 1
+fi
