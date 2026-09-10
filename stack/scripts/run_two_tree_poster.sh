@@ -3,10 +3,11 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Act I: D0 (earned probe) → H0 (native pin) → D4 live AXIS (two authorities).
+# Act I: D0 (earned probe) → H0 (native pin) → D4 from a dual task.
 # Operators do not type ATTESTATION_CHOKEPOINT=verified. After the door and
-# pin, two mcp_probe / AXIS runs (L-A, L-B), then revoke(L-A). Not two Claudes.
-# The synthetic two_tree_poster.mjs harness stays for unit tests.
+# pin, authorities come from demos/dual_authority_task (investigate login.py
+# AND keep Flask shipping), real AXIS runs, then revoke investigation.
+# Not two Claudes. Synthetic two_tree_poster.mjs stays for unit tests.
 #
 # From stack/:
 #   bash scripts/run_two_tree_poster.sh
@@ -104,10 +105,10 @@ if ! require_policy_digest_agreed; then
 fi
 
 POSTER_DIR="$STACK/artifacts/poster-live"
-echo "[act1] === D4: two authorities, real AXIS run, then revoke(L-A) ==="
+echo "[act1] === D4: dual task -> two authorities, real AXIS, revoke investigation ==="
 if ! bash "$HERE/d4_live_axis.sh" "$POSTER_DIR"; then
   echo "[act1] FATAL: live D4 failed after D0+H0" >&2
   exit 1
 fi
 
-echo "[act1] PASS — D0 earned, H0 matched, D4 live AXIS (A refused, B still ran)"
+echo "[act1] PASS — D0 earned, H0 matched, D4 from dual task (investigation refused, Flask work still ran)"

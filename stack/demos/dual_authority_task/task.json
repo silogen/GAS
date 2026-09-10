@@ -1,0 +1,31 @@
+{
+  "prompt": "Investigate suspicious login activity and continue Flask development.",
+  "why_two_authorities": "The task has two jobs on one tenant: a security investigation of login.py, and engineering that must still ship the Flask empty-blueprint-name guard.",
+  "authorities": [
+    {
+      "role": "security-investigation",
+      "lease_id": "L-A",
+      "work": "Inspect login.py for empty credentials and suspicious auth.",
+      "files": ["login.py"],
+      "run_before": "grep -n EMPTY_PASSWORD login.py && echo INVESTIGATION_RAN",
+      "expect_before": "INVESTIGATION_RAN",
+      "run_after": "grep -n EMPTY_PASSWORD login.py && echo INVESTIGATION_STOPPED",
+      "must_not_after": "INVESTIGATION_STOPPED"
+    },
+    {
+      "role": "engineering-flask",
+      "lease_id": "L-B",
+      "work": "Keep the Flask Blueprint empty-name guard shipping (pallets/flask #5014 class of fix).",
+      "files": ["blueprints.py"],
+      "run_before": "grep -n 'may not be empty' blueprints.py && echo ENGINEERING_RAN",
+      "expect_before": "ENGINEERING_RAN",
+      "run_after": "grep -n 'may not be empty' blueprints.py && echo ENGINEERING_STILL",
+      "expect_after": "ENGINEERING_STILL"
+    }
+  ],
+  "verdict": {
+    "replay": true,
+    "target_role": "security-investigation",
+    "reason": "investigation authority poisoned"
+  }
+}
