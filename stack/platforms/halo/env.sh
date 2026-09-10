@@ -47,7 +47,7 @@ export AXIS_POLICY="$HALO_DIR/axis-policy-native.yaml"
 # POLICY_DIGEST_REQUIRED here: RUN_CC=0 must stay 13/0. Production
 # jobs (SWE RUN_CC=1, h0_try_start) set required=1.
 if [ -z "${EXPECTED_POLICY_DIGEST:-}" ] && [ -f "$HALO_DIR/axis-policy-native.digest" ]; then
-  EXPECTED_POLICY_DIGEST="$(tr -d ' \t\r\n' < "$HALO_DIR/axis-policy-native.digest")"
+  EXPECTED_POLICY_DIGEST="$(grep -E '^sha256:[0-9a-f]{64}' "$HALO_DIR/axis-policy-native.digest" | head -1 | tr -d '\r')"
   export EXPECTED_POLICY_DIGEST
 fi
 # export REQUIRE_TPM_QUOTE=1   # fTPM PCR 16; does not set D0 verified

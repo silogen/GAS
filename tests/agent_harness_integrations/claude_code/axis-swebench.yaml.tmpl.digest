@@ -1,1 +1,6 @@
-sha256:4d68ab467b91c6e311c2dc699f8536eca2ee686c5eb91b4a641540cfab4a4346
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# H0.1 agreed pin for axis-swebench.yaml.tmpl (canonical LF).
+sha256:2ec4207d35ebdf65e30140ad014244c71e86674d974d2aff61b51e2e83560a30

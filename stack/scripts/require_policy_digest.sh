@@ -35,7 +35,7 @@ require_policy_digest_agreed() {
       pin="${pin%.yml}.digest"
     fi
     if [ -n "$pin" ] && [ -f "$pin" ]; then
-      expected="$(tr -d ' \t\r\n' < "$pin")"
+      expected="$(grep -E '^sha256:[0-9a-f]{64}' "$pin" | head -1 | tr -d '\r')"
       export EXPECTED_POLICY_DIGEST="$expected"
     fi
   fi

@@ -101,7 +101,7 @@ need "$SCRIPTS/policy_digest_demo.mjs" "must not start"
 PIN="$STACK/platforms/halo/axis-policy-native.digest"
 YAML="$STACK/platforms/halo/axis-policy-native.yaml"
 actual="$(node "$SCRIPTS/hash_policy.mjs" "$YAML" | tr -d '\r\n')"
-expected="$(tr -d ' \t\r\n' < "$PIN")"
+expected="$(grep -E '^sha256:[0-9a-f]{64}' "$PIN" | head -1 | tr -d '\r')"
 if [ "$actual" != "$expected" ]; then
   echo "[ci_door] FAIL: pin $expected != hashed $YAML $actual" >&2
   exit 1
@@ -112,7 +112,7 @@ SWE_TMPL="$SWE_DIR/axis-swebench.yaml.tmpl"
 SWE_PIN="$SWE_DIR/axis-swebench.yaml.tmpl.digest"
 need "$SWE_PIN" "sha256:"
 swe_actual="$(node "$SCRIPTS/hash_policy.mjs" "$SWE_TMPL" | tr -d '\r\n')"
-swe_expected="$(tr -d ' \t\r\n' < "$SWE_PIN")"
+swe_expected="$(grep -E '^sha256:[0-9a-f]{64}' "$SWE_PIN" | head -1 | tr -d '\r')"
 if [ "$swe_actual" != "$swe_expected" ]; then
   echo "[ci_door] FAIL: pin $swe_expected != hashed $SWE_TMPL $swe_actual" >&2
   exit 1
