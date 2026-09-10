@@ -63,6 +63,9 @@ M5 merkle, SEV-SNP, L4, and sealed skills are not this increment.
 export ATTESTATION_CHOKEPOINT=verified
 node scripts/policy_digest_demo.mjs ./artifacts/policy-digest
 
+# Halo live start (asks which policy to load; mismatch does not start):
+bash scripts/h0_try_start.sh
+
 # Halo live quote (after tpm2-tools + tss):
 export REQUIRE_TPM_QUOTE=1
 export POLICY_FILE=platforms/halo/axis-policy-native.yaml
