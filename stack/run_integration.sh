@@ -252,6 +252,14 @@ EOF
       log "FATAL: Stage 6 aborted — attestation.chokepoint not verified (no silent false evidence)"
       fail=$((fail+1))
     else
+      export POLICY_DIGEST_REQUIRED=1
+      # shellcheck source=./scripts/require_policy_digest.sh
+      source "$HERE/scripts/require_policy_digest.sh"
+      export POLICY_FILE="${POLICY_FILE:-$AXIS_POLICY}"
+      if ! require_policy_digest_agreed; then
+        log "FATAL: Stage 6 aborted — policy digest not agreed (H0)"
+        fail=$((fail+1))
+      else
       cat > "$ART/.mcp.json" <<EOF
 { "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
   "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
@@ -278,6 +286,7 @@ EOF
       check "[mid-task] stream-json deny-list: every tool_use is mcp__axis__run" \
         "python3 '$HERE/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed mcp__axis__run"
       log "NOTE: functional tool emission depends on the 7B's tool-calling ability"
+      fi
     fi
   fi
 else

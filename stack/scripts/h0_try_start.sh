@@ -4,9 +4,10 @@
 # SPDX-License-Identifier: MIT
 
 # H0 start gate: ask which policy to load, hash that file, compare to the
-# digest already agreed. Mismatch → do not start. Match → real AXIS run.
-# Same gate as run_swebench_client.sh. Does not run Flask.
-# Does not set D0 verified via TPM. Chip does not mint a lease.
+# agreed pin (sibling .digest, not a hash of the live yaml). Mismatch →
+# do not start. Match → real AXIS run. Same gate as run_swebench_client.sh
+# when RUN_CC=1. Does not run Flask. Does not set D0 verified. Chip does
+# not mint a lease.
 #
 # From stack/:
 #   bash scripts/h0_try_start.sh
@@ -26,16 +27,15 @@ if [ -z "${AXIS_POLICY:-}" ] || [ ! -f "$AXIS_POLICY" ]; then
   exit 2
 fi
 
-export ATTESTATION_CHOKEPOINT=verified
 export POLICY_DIGEST_REQUIRED=1
 export REQUIRE_TPM_QUOTE="${REQUIRE_TPM_QUOTE:-0}"
-# Agreed digest is pinned BEFORE we ask. The file you name is what we measure.
-if [ -z "${EXPECTED_POLICY_DIGEST:-}" ]; then
-  EXPECTED_POLICY_DIGEST="$(node "$STACK/scripts/hash_policy.mjs" "$AXIS_POLICY")"
-  export EXPECTED_POLICY_DIGEST
-fi
 export AUDIT_DB="${AUDIT_DB:-$STACK/artifacts/h0/audit.db}"
 mkdir -p "$(dirname "$AUDIT_DB")"
+
+if [ -z "${EXPECTED_POLICY_DIGEST:-}" ]; then
+  echo "[h0] FATAL: EXPECTED_POLICY_DIGEST missing (need platforms/halo/axis-policy-native.digest)" >&2
+  exit 2
+fi
 
 echo "[h0] agreed file:   $AXIS_POLICY"
 echo "[h0] agreed digest: $EXPECTED_POLICY_DIGEST"

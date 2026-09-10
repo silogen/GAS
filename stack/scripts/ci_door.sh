@@ -30,6 +30,18 @@ need() {
   fi
 }
 
+must_not() {
+  local f="$1" s="$2"
+  if [ ! -f "$f" ]; then
+    echo "[ci_door] FAIL: missing $f" >&2
+    exit 1
+  fi
+  if grep -qF -- "$s" "$f"; then
+    echo "[ci_door] FAIL: $f must not contain: $s" >&2
+    exit 1
+  fi
+}
+
 # stack/shared/sqlite_sink.js resolves better-sqlite3 from stack/node_modules
 # (Halo Stage 0 installs both trees). Connector npm ci alone is not enough.
 install_npm() {
@@ -71,13 +83,39 @@ need "$SCRIPTS/state_isolation_demo.mjs" "can this state be shared"
 need "$SCRIPTS/require_policy_digest.sh" "EXPECTED_POLICY_DIGEST"
 need "$SCRIPTS/require_policy_digest.sh" "tpm_policy_quote.sh"
 need "$SCRIPTS/require_policy_digest.sh" "emit_policy_digest_session_start.mjs"
+need "$SCRIPTS/require_policy_digest.sh" ".digest"
+need "$STACK/platforms/halo/axis-policy-native.digest" "sha256:"
 need "$SCRIPTS/h0_try_start.sh" "require_policy_digest.sh"
 need "$SCRIPTS/h0_try_start.sh" "mcp_probe.mjs"
 need "$SCRIPTS/h0_try_start.sh" "JOB DID NOT START (H0 abort)"
 need "$SCRIPTS/h0_try_start.sh" "Policy file to start with"
+must_not "$SCRIPTS/h0_try_start.sh" "export ATTESTATION_CHOKEPOINT=verified"
 need "$SCRIPTS/tpm_policy_quote.sh" "pcrextend"
 need "$SCRIPTS/hash_policy.mjs" "--check"
 need "$SWE" "require_policy_digest.sh"
+need "$SWE" "POLICY_DIGEST_REQUIRED=1"
+need "$SWE" "axis-swebench.yaml.tmpl"
+need "$ITEST" "require_policy_digest.sh"
 need "$SCRIPTS/policy_digest_demo.mjs" "must not start"
+
+PIN="$STACK/platforms/halo/axis-policy-native.digest"
+YAML="$STACK/platforms/halo/axis-policy-native.yaml"
+actual="$(node "$SCRIPTS/hash_policy.mjs" "$YAML" | tr -d '\r\n')"
+expected="$(tr -d ' \t\r\n' < "$PIN")"
+if [ "$actual" != "$expected" ]; then
+  echo "[ci_door] FAIL: pin $expected != hashed $YAML $actual" >&2
+  exit 1
+fi
+
+SWE_DIR="$(dirname "$SWE")"
+SWE_TMPL="$SWE_DIR/axis-swebench.yaml.tmpl"
+SWE_PIN="$SWE_DIR/axis-swebench.yaml.tmpl.digest"
+need "$SWE_PIN" "sha256:"
+swe_actual="$(node "$SCRIPTS/hash_policy.mjs" "$SWE_TMPL" | tr -d '\r\n')"
+swe_expected="$(tr -d ' \t\r\n' < "$SWE_PIN")"
+if [ "$swe_actual" != "$swe_expected" ]; then
+  echo "[ci_door] FAIL: pin $swe_expected != hashed $SWE_TMPL $swe_actual" >&2
+  exit 1
+fi
 
 echo "[ci_door] PASS"

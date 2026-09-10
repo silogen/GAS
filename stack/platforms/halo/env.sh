@@ -42,9 +42,14 @@ mkdir -p "$TMPDIR" 2>/dev/null || true
 # AXIS: the unprivileged native policy that ships with the repo (Halo target).
 export AXIS_BIN="axis"
 export AXIS_POLICY="$HALO_DIR/axis-policy-native.yaml"
-# H0.1 (opt-in). Unset = skip, so RUN_CC=0 13/0 is unchanged.
-# export POLICY_DIGEST_REQUIRED=1
-# export EXPECTED_POLICY_DIGEST=sha256:<hex of $AXIS_POLICY>
+# H0.1 pin is the sibling .digest file, not a hash of the live yaml
+# (hashing at start would accept a swapped policy). Do not set
+# POLICY_DIGEST_REQUIRED here: RUN_CC=0 must stay 13/0. Production
+# jobs (SWE RUN_CC=1, h0_try_start) set required=1.
+if [ -z "${EXPECTED_POLICY_DIGEST:-}" ] && [ -f "$HALO_DIR/axis-policy-native.digest" ]; then
+  EXPECTED_POLICY_DIGEST="$(tr -d ' \t\r\n' < "$HALO_DIR/axis-policy-native.digest")"
+  export EXPECTED_POLICY_DIGEST
+fi
 # export REQUIRE_TPM_QUOTE=1   # fTPM PCR 16; does not set D0 verified
 
 # Deskside hardening: fail-closed audit is on by default on the real deskside;

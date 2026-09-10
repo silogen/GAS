@@ -25,6 +25,21 @@ require_policy_digest_agreed() {
   required="${POLICY_DIGEST_REQUIRED:-0}"
   expected="${EXPECTED_POLICY_DIGEST:-}"
 
+  # Agreed pin is a sibling .digest file, not a hash of the live policy.
+  # Hashing AXIS_POLICY at start would accept a swapped file.
+  if [ -z "$expected" ]; then
+    local pin=""
+    pin="${POLICY_DIGEST_PIN:-}"
+    if [ -z "$pin" ] && [ -n "${AXIS_POLICY:-}" ]; then
+      pin="${AXIS_POLICY%.yaml}"
+      pin="${pin%.yml}.digest"
+    fi
+    if [ -n "$pin" ] && [ -f "$pin" ]; then
+      expected="$(tr -d ' \t\r\n' < "$pin")"
+      export EXPECTED_POLICY_DIGEST="$expected"
+    fi
+  fi
+
   if [ -z "$expected" ]; then
     if [ "$required" = "1" ] || [ "$required" = "true" ]; then
       echo "[policy-digest] FATAL: EXPECTED_POLICY_DIGEST missing — abort (skipped is false evidence)" >&2

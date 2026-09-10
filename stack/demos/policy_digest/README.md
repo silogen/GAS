@@ -19,10 +19,13 @@ equal to the file hash. Software still aborts. The chip does not mint
 H0 is evidence, not authority. D0 is the Bash-closed door (may this run
 start?). The TPM does not mint `lease_id`, set `verified`, or grant a lease.
 
-**Level 1 — software digest (always on when pinned).** Load the policy file →
-SHA-256 → compare to `EXPECTED_POLICY_DIGEST`. This proves “this process
-hashed the file I expected,” because local software said so. Weakest. Still
-the abort: mismatch does not start.
+**Level 1 — software digest (required on production Claude jobs).** Load the
+policy file → SHA-256 (canonical LF) → compare to the pin in
+`axis-policy-native.digest`. Do **not** hash the live file to create the
+expected value — that would accept a swapped policy. This proves “this
+process hashed the file I expected,” because local software said so.
+Weakest. Still the abort: mismatch does not start. `RUN_CC=0` does not
+require the pin (Halo 13/0).
 
 **Level 2 — PCR 16 + TPM-resident quote (Halo H0.1).** Extend the digest into
 PCR 16, then `tpm2_quote` with a nonce, signed by a key created **inside**
@@ -63,13 +66,12 @@ M5 merkle, SEV-SNP, L4, and sealed skills are not this increment.
 export ATTESTATION_CHOKEPOINT=verified
 node scripts/policy_digest_demo.mjs ./artifacts/policy-digest
 
-# Halo live start (asks which policy to load; mismatch does not start):
+# Halo live start (asks which policy to load; pin is axis-policy-native.digest):
 bash scripts/h0_try_start.sh
 
 # Halo live quote (after tpm2-tools + tss):
 export REQUIRE_TPM_QUOTE=1
 export POLICY_FILE=platforms/halo/axis-policy-native.yaml
-export EXPECTED_POLICY_DIGEST="$(node scripts/hash_policy.mjs "$POLICY_FILE")"
 bash scripts/require_policy_digest.sh
 ```
 

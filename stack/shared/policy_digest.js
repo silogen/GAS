@@ -11,8 +11,12 @@ import { readFileSync } from "node:fs";
 
 export const POLICY_DIGEST_PCR = 16;
 
+export function canonicalPolicyBytes(buf) {
+  return Buffer.from(Buffer.from(buf).toString("utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
+}
+
 export function digestFile(path) {
-  const buf = readFileSync(path);
+  const buf = canonicalPolicyBytes(readFileSync(path));
   return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
 }
 

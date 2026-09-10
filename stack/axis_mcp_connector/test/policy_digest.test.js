@@ -38,6 +38,9 @@ test("digestFile is stable sha256 and mismatch is abort", async () => {
     });
     assert.equal(skip.abort, false);
     assert.equal(skip.reason, "skipped");
+    const crlf = join(dir, "crlf.yaml");
+    await writeFile(crlf, "version: 12\r\n");
+    assert.equal(digestFile(crlf), d);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

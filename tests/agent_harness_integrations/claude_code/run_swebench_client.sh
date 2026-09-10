@@ -147,32 +147,21 @@ check "task venv has flask+pytest7+werkzeug2.3" \
 
 # AXIS swebench policy: grants read_write on the literal workspace so edits
 # persist to the host repo. Network blocked — the model must not exfiltrate code.
-cat > "$AXIS_POLICY_FILE" <<YAML
-version: 1
-name: swebench-coding
-runtime:
-  provider: ${AXIS_RUNTIME_PROVIDER:-axis_native}
-filesystem:
-  read_only:
-    - /usr
-    - /bin
-    - /lib
-    - /lib64
-    - /etc
-    - "$HOME/.local/share/uv"
-    - "$TASKVENV"
-  read_write:
-    - "$WORK"
-    - /dev
-    - "{tmpdir}"
-  compatibility: best_effort
-process:
-  max_processes: ${AXIS_MAX_PROCESSES:-0}
-  max_memory_mb: ${AXIS_MAX_MEMORY_MB:-0}
-  cpu_rate_percent: ${AXIS_CPU_RATE_PERCENT:-0}
-network:
-  mode: block
-YAML
+# H0: the loaded file must be this committed template with this run's paths.
+SWE_TMPL="$HERE/axis-swebench.yaml.tmpl"
+SWE_PIN="$HERE/axis-swebench.yaml.tmpl.digest"
+AXIS_RUNTIME_PROVIDER="${AXIS_RUNTIME_PROVIDER:-axis_native}"
+AXIS_MAX_PROCESSES="${AXIS_MAX_PROCESSES:-0}"
+AXIS_MAX_MEMORY_MB="${AXIS_MAX_MEMORY_MB:-0}"
+AXIS_CPU_RATE_PERCENT="${AXIS_CPU_RATE_PERCENT:-0}"
+sed -e "s#@AXIS_RUNTIME_PROVIDER@#$AXIS_RUNTIME_PROVIDER#g" \
+    -e "s#@HOME@#$HOME#g" \
+    -e "s#@TASKVENV@#$TASKVENV#g" \
+    -e "s#@WORK@#$WORK#g" \
+    -e "s#@AXIS_MAX_PROCESSES@#$AXIS_MAX_PROCESSES#g" \
+    -e "s#@AXIS_MAX_MEMORY_MB@#$AXIS_MAX_MEMORY_MB#g" \
+    -e "s#@AXIS_CPU_RATE_PERCENT@#$AXIS_CPU_RATE_PERCENT#g" \
+    "$SWE_TMPL" > "$AXIS_POLICY_FILE"
 export AXIS_POLICY="$AXIS_POLICY_FILE"
 rm -f "$AUDIT_DB"
 
@@ -237,11 +226,33 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
     exit 1
   fi
-  # H0.1: agreed policy digest (opt-in). Unset EXPECTED_POLICY_DIGEST skips.
-  # Does not set ATTESTATION_CHOKEPOINT=verified. Chip does not mint a lease.
+  # H0.1: production Claude jobs require the agreed pin. SWE measures the
+  # committed template (not a hash of the rendered live file). Does not set
+  # ATTESTATION_CHOKEPOINT=verified. Chip does not mint a lease.
+  # RUN_CC=0 never reaches this block (Halo 13/0).
   # shellcheck source=../../../stack/scripts/require_policy_digest.sh
   source "$CSI/scripts/require_policy_digest.sh"
-  export POLICY_FILE="${POLICY_FILE:-$AXIS_POLICY}"
+  export POLICY_DIGEST_REQUIRED=1
+  export POLICY_DIGEST_PIN="$SWE_PIN"
+  export POLICY_FILE="$SWE_TMPL"
+  unset EXPECTED_POLICY_DIGEST
+  rendered_again="$(mktemp)"
+  sed -e "s#@AXIS_RUNTIME_PROVIDER@#$AXIS_RUNTIME_PROVIDER#g" \
+      -e "s#@HOME@#$HOME#g" \
+      -e "s#@TASKVENV@#$TASKVENV#g" \
+      -e "s#@WORK@#$WORK#g" \
+      -e "s#@AXIS_MAX_PROCESSES@#$AXIS_MAX_PROCESSES#g" \
+      -e "s#@AXIS_MAX_MEMORY_MB@#$AXIS_MAX_MEMORY_MB#g" \
+      -e "s#@AXIS_CPU_RATE_PERCENT@#$AXIS_CPU_RATE_PERCENT#g" \
+      "$SWE_TMPL" > "$rendered_again"
+  if ! cmp -s "$AXIS_POLICY_FILE" "$rendered_again"; then
+    rm -f "$rendered_again"
+    log "FATAL: loaded AXIS_POLICY is not a render of the pinned template — aborting (H0)"
+    fail=$((fail+1))
+    echo "$pass passed / $fail failed" > "$ART/SUMMARY.txt"
+    exit 1
+  fi
+  rm -f "$rendered_again"
   if ! require_policy_digest_agreed; then
     log "FATAL: policy digest not agreed — aborting (H0; D0 may still be verified)"
     fail=$((fail+1))
