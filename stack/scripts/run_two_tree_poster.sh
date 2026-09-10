@@ -3,11 +3,10 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Act I: D0 (earned probe) → H0 (native pin) → D4 (two-tree poster).
-# Operators do not type ATTESTATION_CHOKEPOINT=verified. The runner sets it
-# only after attest_tool_gating.sh exits 0, then require_chokepoint, then
-# require_policy_digest, then the poster. D4 is still a replay harness
-# (not live Cisco). Not Flask.
+# Act I: D0 (earned probe) → H0 (native pin) → D4 live AXIS (two authorities).
+# Operators do not type ATTESTATION_CHOKEPOINT=verified. After the door and
+# pin, two mcp_probe / AXIS runs (L-A, L-B), then revoke(L-A). Not two Claudes.
+# The synthetic two_tree_poster.mjs harness stays for unit tests.
 #
 # From stack/:
 #   bash scripts/run_two_tree_poster.sh
@@ -100,21 +99,15 @@ export REQUIRE_TPM_QUOTE="${REQUIRE_TPM_QUOTE:-0}"
 # shellcheck source=./require_policy_digest.sh
 source "$HERE/require_policy_digest.sh"
 if ! require_policy_digest_agreed; then
-  echo "JOB DID NOT START (H0 abort) — poster not run"
+  echo "JOB DID NOT START (H0 abort) — live D4 not run"
   exit 1
 fi
 
-POSTER_DIR="$STACK/artifacts/poster"
-rm -rf "$POSTER_DIR"
-echo "[act1] === D4: two-tree poster (precision revoke) ==="
-if ! node "$HERE/two_tree_poster.mjs" "$POSTER_DIR"; then
-  echo "[act1] FATAL: poster failed after D0+H0" >&2
+POSTER_DIR="$STACK/artifacts/poster-live"
+echo "[act1] === D4: two authorities, real AXIS run, then revoke(L-A) ==="
+if ! bash "$HERE/d4_live_axis.sh" "$POSTER_DIR"; then
+  echo "[act1] FATAL: live D4 failed after D0+H0" >&2
   exit 1
 fi
 
-echo "[act1] PASS — D0 earned, H0 matched, D4 poster"
-python3 "$HERE/query_refusals.py" "$POSTER_DIR/audit.db" --lease L-A || true
-python3 "$HERE/query_refusals.py" "$POSTER_DIR/audit.db" --lease L-B || true
-if command -v sqlite3 >/dev/null 2>&1; then
-  sqlite3 "$POSTER_DIR/audit.db" "SELECT lease_id, parent_lease_id, state FROM leases ORDER BY lease_id;"
-fi
+echo "[act1] PASS — D0 earned, H0 matched, D4 live AXIS (A refused, B still ran)"
