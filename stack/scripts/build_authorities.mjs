@@ -11,7 +11,7 @@
 // Jobs become sibling roots (parent_lease_id null, shared campaign) unless a
 // job names parent. Lease mint still happens later, on the first AXIS run.
 //
-//   work request -> jobs -> authorities[] -> lease mint -> AXIS
+//   work request -> jobs[] -> authorities[] -> lease mint -> AXIS
 //
 // Usage:
 //   node scripts/build_authorities.mjs <work_request.json>
