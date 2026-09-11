@@ -3,8 +3,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Load demos/dual_authority_task/task.json, print why two authorities exist,
-// seed each lease workspace with that authority's files, write derived.json.
+// Work request (jobs[]) -> authority builder -> authorities[] + verdict.
+// Then seed each lease workspace. Act I harness still requires exactly two.
+// The builder itself is N-job. AXIS mint is unchanged.
 
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -14,6 +15,7 @@ import {
   ensureLeaseWorkspace,
   stateRootFromAuditDb,
 } from "../shared/state_namespace.js";
+import { buildAuthorityRecord } from "./build_authorities.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STACK = join(HERE, "..");
@@ -28,21 +30,29 @@ if (!outDir || !dbPath) {
   process.exit(2);
 }
 
-const task = JSON.parse(readFileSync(TASK_PATH, "utf8"));
-if (!task.prompt || !Array.isArray(task.authorities) || task.authorities.length !== 2) {
-  console.error("[d4-task] FATAL: task.json must have prompt and exactly two authorities");
+const request = JSON.parse(readFileSync(TASK_PATH, "utf8"));
+let record;
+try {
+  record = buildAuthorityRecord(request);
+} catch (e) {
+  console.error(`[d4-task] FATAL: ${e.message}`);
   process.exit(1);
 }
 
-const byRole = Object.fromEntries(task.authorities.map((a) => [a.role, a]));
-const targetRole = task.verdict?.target_role;
+if (!record.prompt || record.authorities.length !== 2) {
+  console.error("[d4-task] FATAL: Act I harness expects prompt and exactly two authorities");
+  process.exit(1);
+}
+
+const byRole = Object.fromEntries(record.authorities.map((a) => [a.role, a]));
+const targetRole = record.verdict?.target_role;
 const target = byRole[targetRole];
 if (!target?.lease_id) {
   console.error(`[d4-task] FATAL: verdict.target_role ${targetRole} missing from authorities`);
   process.exit(1);
 }
 
-const sibling = task.authorities.find((a) => a.role !== targetRole);
+const sibling = record.authorities.find((a) => a.role !== targetRole);
 if (!sibling) {
   console.error("[d4-task] FATAL: need a sibling authority besides the verdict target");
   process.exit(1);
@@ -50,7 +60,7 @@ if (!sibling) {
 
 mkdirSync(outDir, { recursive: true });
 const stateRoot = stateRootFromAuditDb(dbPath);
-for (const auth of task.authorities) {
+for (const auth of record.authorities) {
   const cwd = ensureLeaseWorkspace(stateRoot, auth.lease_id);
   if (!cwd) {
     console.error(`[d4-task] FATAL: cannot seed workspace for ${auth.lease_id}`);
@@ -62,20 +72,28 @@ for (const auth of task.authorities) {
 }
 
 const derived = {
-  prompt: task.prompt,
-  why: task.why_two_authorities,
-  verdict_reason: task.verdict.reason,
+  prompt: record.prompt,
+  campaign_id: record.campaign_id,
+  why: record.why,
+  producer: record.producer,
+  verdict_reason: record.verdict.reason,
   revoke_lease_id: target.lease_id,
+  review: target,
   investigation: target,
   engineering: sibling,
 };
 writeFileSync(join(outDir, "derived.json"), JSON.stringify(derived, null, 2));
 
-console.log("[d4-task] task prompt:");
-console.log(`  ${task.prompt}`);
-console.log("[d4-task] authorities derived from that task (not invented by the harness):");
-for (const auth of task.authorities) {
-  console.log(`  ${auth.lease_id}  ${auth.role}`);
+console.log("[d4-task] work request:");
+console.log(`  ${record.prompt}`);
+console.log(`[d4-task] authority builder: jobs[] -> authorities[] producer=${record.producer}`);
+console.log(`[d4-task] campaign ${record.campaign_id} (sibling roots unless a job names parent)`);
+console.log("[d4-task] derived authorities:");
+for (const auth of record.authorities) {
+  const parent = auth.parent_lease_id ? ` parent=${auth.parent_lease_id}` : " parent=NULL";
+  console.log(`  ${auth.lease_id}  ${auth.role}${parent}`);
   console.log(`    ${auth.work}`);
 }
-console.log(`[d4-task] verdict: ${task.verdict.reason} -> revoke(${target.lease_id})`);
+console.log(`[d4-task] ${record.verdict.reason}`);
+console.log(`[d4-task] -> revoke(${target.lease_id})`);
+console.log("[d4-task] Review authority removed. Engineering authority remains valid.");

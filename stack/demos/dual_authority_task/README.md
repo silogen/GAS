@@ -6,16 +6,22 @@ SPDX-License-Identifier: MIT
 
 # Dual-authority task (Act I / D4)
 
-One prompt, two jobs, two leases. The runner does not invent L-A and L-B
-for their own sake — `task.json` is the task.
+The lease graph is the product. Authority generation is a plug-in.
 
-Prompt: investigate suspicious login.py **and** keep Flask shipping.
+Work request (`task.json`) lists **jobs**, not leases. `scripts/build_authorities.mjs`
+turns `jobs[]` into the runtime record `{ authorities[], verdict }`. Sibling
+roots share `campaign_id`. A job may name `parent` to mint a child; AXIS
+already stores `parent_lease_id`. The Act I harness still requires exactly
+two authorities.
 
-- **L-A** `security-investigation` — inspect `login.py` (empty password).
-- **L-B** `engineering-flask` — Blueprint empty-name guard (`may not be empty`).
+Prompt: review a suspicious authentication change in `login.py` **while**
+continuing the Flask Blueprint name-validation fix.
 
-Replay verdict: investigation poisoned → `revoke(L-A)`. Next investigation
-`run` is refused. Engineering `run` still executes under AXIS.
+- **L-A** `security-review` — review authentication behavior and produce findings.
+- **L-B** `engineering-flask` — continue Blueprint validation work.
 
-Not two Claudes. Not live Cisco. Workspace files are seeded into each
-lease cwd because native AXIS only writes `{workspace}`.
+Replay verdict: security findings later judged unreliable → `revoke(L-A)`.
+Review authority is removed. Engineering authority remains valid. The
+task survives. We did not kill an agent.
+
+Not two Claudes. Not a KG. Not an LLM planner. Not live Cisco.

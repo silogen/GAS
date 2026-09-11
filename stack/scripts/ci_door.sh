@@ -85,9 +85,23 @@ need "$SCRIPTS/run_two_tree_poster.sh" "d4_live_axis.sh"
 need "$SCRIPTS/d4_live_axis.sh" "seed_dual_authority_task.mjs"
 need "$SCRIPTS/d4_live_axis.sh" "mcp_probe.mjs"
 need "$SCRIPTS/d4_live_axis.sh" "revoke_lease.mjs"
-need "$STACK/demos/dual_authority_task/task.json" "Investigate suspicious login activity"
-need "$STACK/demos/dual_authority_task/task.json" "security-investigation"
+need "$STACK/demos/dual_authority_task/task.json" "Review a suspicious authentication change"
+need "$STACK/demos/dual_authority_task/task.json" "Blueprint name-validation"
+need "$STACK/demos/dual_authority_task/task.json" "security-review"
 need "$STACK/demos/dual_authority_task/task.json" "engineering-flask"
+need "$STACK/demos/dual_authority_task/task.json" "tee findings.md"
+need "$STACK/demos/dual_authority_task/task.json" "REVIEW_RAN"
+need "$STACK/demos/dual_authority_task/task.json" "Review authentication behavior"
+need "$SCRIPTS/build_authorities.mjs" "jobs[] -> authorities[]"
+need "$SCRIPTS/build_authorities.mjs" "sibling roots"
+need "$SCRIPTS/seed_dual_authority_task.mjs" "build_authorities.mjs"
+need "$SCRIPTS/seed_dual_authority_task.mjs" "authority builder"
+need "$STACK/demos/dual_authority_task/task.json" "jobs"
+need "$SCRIPTS/d4_live_axis.sh" "review authority removed"
+need "$SCRIPTS/run_two_tree_poster.sh" "selective authority revocation"
+need "$SCRIPTS/m1_from_dual_task.mjs" "findings.md still on disk"
+need "$SCRIPTS/m1_from_dual_task.mjs" "not_nameable"
+need "$SCRIPTS/run_two_tree_poster.sh" "m1_from_dual_task.mjs"
 need "$SCRIPTS/run_two_tree_poster.sh" "JOB DID NOT START (D0 abort)"
 need "$SCRIPTS/run_two_tree_poster.sh" "JOB DID NOT START (H0 abort)"
 need "$SCRIPTS/state_isolation_demo.mjs" "cross_lease_state"
@@ -129,5 +143,34 @@ if [ "$swe_actual" != "$swe_expected" ]; then
   echo "[ci_door] FAIL: pin $swe_expected != hashed $SWE_TMPL $swe_actual" >&2
   exit 1
 fi
+
+if ! node "$SCRIPTS/build_authorities.mjs" --self-test; then
+  echo "[ci_door] FAIL: authority builder self-test" >&2
+  exit 1
+fi
+
+FIX="$(mktemp -d)"
+mkdir -p "$FIX/audit.state/L-A" "$FIX/audit.state/L-B"
+printf 'EMPTY_PASSWORD found in login.py\n' >"$FIX/audit.state/L-A/findings.md"
+printf '%s\n' '{"review":{"lease_id":"L-A"},"engineering":{"lease_id":"L-B"}}' >"$FIX/derived.json"
+: >"$FIX/audit.db"
+if ! node "$SCRIPTS/m1_from_dual_task.mjs" "$FIX" | grep -q "m1-from-dual-task: PASS"; then
+  echo "[ci_door] FAIL: m1_from_dual_task fixture must PASS with leftover findings.md" >&2
+  rm -rf "$FIX"
+  exit 1
+fi
+cp "$FIX/audit.state/L-A/findings.md" "$FIX/audit.state/L-B/findings.md"
+if node "$SCRIPTS/m1_from_dual_task.mjs" "$FIX" >/dev/null 2>&1; then
+  echo "[ci_door] FAIL: m1 must fail if engineering holds a copy of the report" >&2
+  rm -rf "$FIX"
+  exit 1
+fi
+rm -f "$FIX/audit.state/L-B/findings.md" "$FIX/audit.state/L-A/findings.md"
+if node "$SCRIPTS/m1_from_dual_task.mjs" "$FIX" >/dev/null 2>&1; then
+  echo "[ci_door] FAIL: m1 must fail when findings.md is missing" >&2
+  rm -rf "$FIX"
+  exit 1
+fi
+rm -rf "$FIX"
 
 echo "[ci_door] PASS"

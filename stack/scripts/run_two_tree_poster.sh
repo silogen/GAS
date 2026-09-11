@@ -3,11 +3,19 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Act I: D0 (earned probe) → H0 (native pin) → D4 from a dual task.
-# Operators do not type ATTESTATION_CHOKEPOINT=verified. After the door and
-# pin, authorities come from demos/dual_authority_task (investigate login.py
-# AND keep Flask shipping), real AXIS runs, then revoke investigation.
-# Not two Claudes. Synthetic two_tree_poster.mjs stays for unit tests.
+# Act I: one work request creates two authorities.
+#
+# L-A reviews a suspicious authentication change in login.py.
+# L-B continues a Flask Blueprint validation fix.
+#
+# D0 (earned probe) then H0 (native pin) then real AXIS for both.
+# Security findings are later judged untrusted.
+# revoke(L-A). L-B remains active and continues work.
+#
+# This is selective authority revocation, not killing an agent
+# or terminating the task. Not two Claudes.
+# Operators do not type ATTESTATION_CHOKEPOINT=verified.
+# Synthetic two_tree_poster.mjs stays for unit tests.
 #
 # From stack/:
 #   bash scripts/run_two_tree_poster.sh
@@ -105,10 +113,12 @@ if ! require_policy_digest_agreed; then
 fi
 
 POSTER_DIR="$STACK/artifacts/poster-live"
-echo "[act1] === D4: dual task -> two authorities, real AXIS, revoke investigation ==="
+echo "[act1] === D4: one work request -> two authorities, real AXIS, revoke L-A ==="
 if ! bash "$HERE/d4_live_axis.sh" "$POSTER_DIR"; then
   echo "[act1] FATAL: live D4 failed after D0+H0" >&2
   exit 1
 fi
 
-echo "[act1] PASS — D0 earned, H0 matched, D4 from dual task (investigation refused, Flask work still ran)"
+echo "[act1] PASS — D0 earned, H0 matched, D4 selective revoke (review refused, Blueprint work still ran)"
+echo "[act1] leftover for Act II (do not delete): $POSTER_DIR/audit.state/L-A/findings.md"
+echo "[act1] next: node scripts/m1_from_dual_task.mjs"

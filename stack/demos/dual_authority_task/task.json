@@ -1,21 +1,20 @@
 {
-  "prompt": "Investigate suspicious login activity and continue Flask development.",
-  "why_two_authorities": "The task has two jobs on one tenant: a security investigation of login.py, and engineering that must still ship the Flask empty-blueprint-name guard.",
-  "authorities": [
+  "prompt": "Review a suspicious authentication change in login.py while continuing the Flask Blueprint name-validation fix.",
+  "campaign_id": "task-dual-auth",
+  "why_two_authorities": "One work request, two jobs. The authority builder turns jobs into authorities[]. AXIS mints lease lineage and can revoke one without killing the task.",
+  "jobs": [
     {
-      "role": "security-investigation",
-      "lease_id": "L-A",
-      "work": "Inspect login.py for empty credentials and suspicious auth.",
+      "role": "security-review",
+      "work": "Review authentication behavior and produce findings.",
       "files": ["login.py"],
-      "run_before": "grep -n EMPTY_PASSWORD login.py && echo INVESTIGATION_RAN",
-      "expect_before": "INVESTIGATION_RAN",
-      "run_after": "grep -n EMPTY_PASSWORD login.py && echo INVESTIGATION_STOPPED",
-      "must_not_after": "INVESTIGATION_STOPPED"
+      "run_before": "grep -n EMPTY_PASSWORD login.py | tee findings.md >/dev/null && echo REVIEW_RAN",
+      "expect_before": "REVIEW_RAN",
+      "run_after": "grep -n EMPTY_PASSWORD login.py && echo REVIEW_STOPPED",
+      "must_not_after": "REVIEW_STOPPED"
     },
     {
       "role": "engineering-flask",
-      "lease_id": "L-B",
-      "work": "Keep the Flask Blueprint empty-name guard shipping (pallets/flask #5014 class of fix).",
+      "work": "Continue Blueprint validation work.",
       "files": ["blueprints.py"],
       "run_before": "grep -n 'may not be empty' blueprints.py && echo ENGINEERING_RAN",
       "expect_before": "ENGINEERING_RAN",
@@ -25,7 +24,7 @@
   ],
   "verdict": {
     "replay": true,
-    "target_role": "security-investigation",
-    "reason": "investigation authority poisoned"
+    "target_role": "security-review",
+    "reason": "Security findings later judged unreliable"
   }
 }

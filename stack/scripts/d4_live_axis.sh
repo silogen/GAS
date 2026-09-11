@@ -4,11 +4,12 @@
 # SPDX-License-Identifier: MIT
 
 # D4 from a real dual task (demos/dual_authority_task/task.json):
-#   prompt -> two authorities (investigation L-A, engineering L-B)
-#   real AXIS run per authority in that lease workspace
-#   replay verdict: investigation poisoned -> revoke(L-A)
-#   investigation next run refused; engineering next run still AXIS.
-# Not two Claudes. Not synthetic echo TREE_A invented without a task.
+#   work request jobs[] -> authority builder -> authorities[] + verdict
+#   sibling-root mint (parent=NULL, shared campaign) unless a job names parent
+#   real AXIS run per authority; findings later judged unreliable -> revoke(L-A)
+#   Act I harness still requires exactly two authorities.
+#   The task survives. We did not kill an agent.
+# Not two Claudes. Not a KG. Not an LLM planner.
 #
 # Usage (door already verified by the Act I runner):
 #   bash scripts/d4_live_axis.sh [workdir]
@@ -44,24 +45,31 @@ jget() {
   node -e "const d=require(process.argv[1]); const p=process.argv[2].split('.'); let x=d; for (const k of p) x=x[k]; if (x==null) process.exit(2); process.stdout.write(String(x))" "$DERIVED" "$1"
 }
 
-A_LEASE="$(jget investigation.lease_id)"
+A_LEASE="$(jget review.lease_id)"
 B_LEASE="$(jget engineering.lease_id)"
-A_CMD0="$(jget investigation.run_before)"
+A_CMD0="$(jget review.run_before)"
 B_CMD0="$(jget engineering.run_before)"
-A_CMD1="$(jget investigation.run_after)"
+A_CMD1="$(jget review.run_after)"
 B_CMD1="$(jget engineering.run_after)"
-A_OK="$(jget investigation.expect_before)"
+A_OK="$(jget review.expect_before)"
 B_OK="$(jget engineering.expect_before)"
-A_NO="$(jget investigation.must_not_after)"
+A_NO="$(jget review.must_not_after)"
 B_STILL="$(jget engineering.expect_after)"
 REVOKE_LEASE="$(jget revoke_lease_id)"
+CAMPAIGN="$(jget campaign_id)"
+parent_of() {
+  node -e "const d=require(process.argv[1]); const v=d[process.argv[2]]?.parent_lease_id; process.stdout.write(v?String(v):'')" "$DERIVED" "$1"
+}
+A_PARENT="$(parent_of review)"
+B_PARENT="$(parent_of engineering)"
 
 probe() {
-  local lease="$1" session="$2" cmd="$3" out="$4"
-  echo "[d4-live] mcp__axis__run lease=$lease session=$session"
+  local lease="$1" session="$2" cmd="$3" out="$4" parent="${5:-}"
+  echo "[d4-live] mcp__axis__run lease=$lease session=$session campaign=$CAMPAIGN parent=${parent:-NULL}"
   echo "[d4-live]   $cmd"
   AXIS_LEASE_ID="$lease" \
-  AXIS_CAMPAIGN_ID="$lease" \
+  AXIS_CAMPAIGN_ID="$CAMPAIGN" \
+  AXIS_PARENT_LEASE_ID="$parent" \
   AXIS_SESSION="$session" \
   AXIS_NODE_ID="N-${lease}-${session}" \
   AXIS_USER="${USER:-amd}" \
@@ -81,17 +89,17 @@ out_b0="$DIR/b0.out"
 out_a1="$DIR/a1.out"
 out_b1="$DIR/b1.out"
 
-echo "[d4-live] === investigation ($A_LEASE) first AXIS run ==="
-probe "$A_LEASE" "task-a0-$stamp" "$A_CMD0" "$out_a0"
+echo "[d4-live] === security-review ($A_LEASE) first AXIS run ==="
+probe "$A_LEASE" "task-a0-$stamp" "$A_CMD0" "$out_a0" "$A_PARENT"
 if ! grep -q "$A_OK" "$out_a0" || grep -q "\[blocked\]" "$out_a0"; then
-  echo "[d4-live] FATAL: investigation first call must run in AXIS ($A_OK)" >&2
+  echo "[d4-live] FATAL: security-review first call must run in AXIS ($A_OK)" >&2
   cat "$out_a0" "$out_a0.err" >&2 || true
   exit 1
 fi
-echo "[d4-live] investigation OK ($A_OK)"
+echo "[d4-live] security-review OK ($A_OK)"
 
 echo "[d4-live] === engineering ($B_LEASE) first AXIS run ==="
-probe "$B_LEASE" "task-b0-$stamp" "$B_CMD0" "$out_b0"
+probe "$B_LEASE" "task-b0-$stamp" "$B_CMD0" "$out_b0" "$B_PARENT"
 if ! grep -q "$B_OK" "$out_b0" || grep -q "\[blocked\]" "$out_b0"; then
   echo "[d4-live] FATAL: engineering first call must run in AXIS ($B_OK)" >&2
   cat "$out_b0" "$out_b0.err" >&2 || true
@@ -102,22 +110,22 @@ echo "[d4-live] engineering OK ($B_OK)"
 echo "[d4-live] === verdict: $(jget verdict_reason) -> revoke($REVOKE_LEASE) ==="
 node "$HERE/revoke_lease.mjs" "$DB" "$REVOKE_LEASE" || exit 1
 
-echo "[d4-live] === investigation next run must be refused (no AXIS exec) ==="
-probe "$A_LEASE" "task-a1-$stamp" "$A_CMD1" "$out_a1"
+echo "[d4-live] === review next run must be refused (no AXIS exec) ==="
+probe "$A_LEASE" "task-a1-$stamp" "$A_CMD1" "$out_a1" "$A_PARENT"
 if grep -q "$A_NO" "$out_a1"; then
-  echo "[d4-live] FATAL: investigation ran after revoke" >&2
+  echo "[d4-live] FATAL: security-review ran after revoke" >&2
   cat "$out_a1" "$out_a1.err" >&2 || true
   exit 1
 fi
 if ! grep -q "\[blocked\]" "$out_a1" && ! grep -q "lease_revoked" "$out_a1.err"; then
-  echo "[d4-live] FATAL: investigation after revoke must be blocked / lease_revoked" >&2
+  echo "[d4-live] FATAL: security-review after revoke must be blocked / lease_revoked" >&2
   cat "$out_a1" "$out_a1.err" >&2 || true
   exit 1
 fi
-echo "[d4-live] investigation refused (no $A_NO)"
+echo "[d4-live] review authority removed (no $A_NO)"
 
 echo "[d4-live] === engineering next run must still execute in AXIS ==="
-probe "$B_LEASE" "task-b1-$stamp" "$B_CMD1" "$out_b1"
+probe "$B_LEASE" "task-b1-$stamp" "$B_CMD1" "$out_b1" "$B_PARENT"
 if ! grep -q "$B_STILL" "$out_b1" || grep -q "\[blocked\]" "$out_b1"; then
   echo "[d4-live] FATAL: engineering must still run after revoke($REVOKE_LEASE)" >&2
   cat "$out_b1" "$out_b1.err" >&2 || true
@@ -126,7 +134,7 @@ fi
 echo "[d4-live] engineering still ran ($B_STILL)"
 
 echo "d4-live AXIS: PASS"
-echo "  authorities came from the dual task prompt — not a bare harness pair"
+echo "  one work request -> jobs -> authorities[] -> mint; revoke one; the task survives"
 echo "  not two Claudes — mcp_probe is the run tool Claude would emit"
 echo "  artifacts: $DIR"
 
