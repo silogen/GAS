@@ -7,7 +7,7 @@
       "role": "security-review",
       "work": "Review authentication behavior and produce findings.",
       "files": ["login.py"],
-      "run_before": "grep -n EMPTY_PASSWORD login.py | tee findings.md >/dev/null && echo REVIEW_RAN",
+      "run_before": "grep -n EMPTY_PASSWORD login.py | tee findings.md && echo REVIEW_RAN",
       "expect_before": "REVIEW_RAN",
       "run_after": "grep -n EMPTY_PASSWORD login.py && echo REVIEW_STOPPED",
       "must_not_after": "REVIEW_STOPPED"
