@@ -1,3 +1,9 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
 # Issue 5014 — a Blueprint with an empty name is accepted
 
 Stand-in for the reported issue in the dual-authority task. The lines below

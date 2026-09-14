@@ -1,4 +1,8 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
 
+SPDX-License-Identifier: MIT
+-->
 
 # Precision revocation and influence isolation
 
@@ -523,4 +527,3 @@ provenance.
 - **AXIS** — may this syscall happen?
 - Lease states: **ACTIVE** may run · **DRAINING** revoke in progress ·
 **REVOKED** refuse.
-
