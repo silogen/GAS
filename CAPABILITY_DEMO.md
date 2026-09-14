@@ -6,31 +6,55 @@ SPDX-License-Identifier: MIT
 
 # Precision revocation and influence isolation
 
-Revoking an action is common. This stack revokes an action **and the influence
-it left behind**.
+**We can withdraw one source of guidance, preserve the good work created by
+other sources, and prevent the withdrawn source's leftover state from
+influencing future decisions.**
 
 > **The scenario is scripted, however the enforcement is real.**
 
-## Why this exists
+```text
+               Wrong guidance
+                      │
+                      ▼
+                 revoke(L-A)
+                      │
+            ┌─────────┴─────────┐
+            ▼                   ▼
+        L-A stops          L-B continues
+            │                   │
+            ▼                   ▼
+      Leftover notes         Valid work
+            │
+            ▼
+     Influence blocked
+```
+
+## Why common approaches struggle
+
+This is a comparison of the three choices exposed by the demo, not a benchmark
+of named products.
+
+| System behavior | Result |
+|---|---|
+| Restart everything | Waste valid work |
+| Keep going | Wrong guidance remains influential |
+| Precision revocation | Keep valid work and remove influence |
+
+## Capability first
 
 Modern agentic systems make decisions using many sources of guidance at once:
 issue descriptions, design documents, human reviews, test results, tickets,
 emails, and chat discussions.
 
-Sometimes one source is later found to be wrong/not trusted.
+Sometimes one source is later found to be wrong or no longer trusted. The
+capability is not "fix a Flask bug." It is:
 
-Most systems force an uncomfortable choice:
+- stop the withdrawn source;
+- preserve work created from guidance that remains valid; and
+- close the path by which the withdrawn source's leftover notes could influence
+  later decisions.
 
-- stop everything and replay the work, or
-- keep going and risk the withdrawn guidance continuing to influence decisions.
-
-This walkthrough demonstrates a third option:
-
-**Stop the withdrawn source, keep valid work, and prevent the withdrawn source
-from continuing to influence future decisions through the state it already
-produced.**
-
-### Software example
+### 1. Software example
 
 A software fix is driven by two inputs:
 
@@ -38,40 +62,10 @@ A software fix is driven by two inputs:
 - executable failing tests
 
 Later the interpretation is found to be incorrect. The tests are still valid.
+Precision revocation withdraws the interpretation lineage, keeps the valid test
+work, and prevents interpretation notes from steering the corrected fix.
 
-Without precision revocation:
-
-```
-Withdraw interpretation
-|
-+--> restart everything
-```
-
-or
-
-```
-Withdraw interpretation
-|
-+--> keep working
-    |
-    +--> old notes still influence the fix
-```
-
-With precision revocation and influence isolation:
-
-```
-Withdraw interpretation
-|
-revoke(L-A)
-|
-+--> interpretation stops
-|
-+--> tests continue
-|
-+--> leftover notes cannot steer later decisions
-```
-
-### Enterprise example
+### 2. Enterprise example
 
 An agent is preparing a customer proposal using:
 
@@ -92,7 +86,19 @@ With precision revocation:
 - prevent notes created from the withdrawn guidance from influencing later
 decisions
 
-This is not a Flask-only control. Flask is one example of governed work.
+### 3. Flask evidence
+
+Flask is the evidence, not the story. The walkthrough uses one recorded
+SWE-bench fix and a small name-validation fixture to make the capability
+executable:
+
+- live evidence that one authority is refused while its sibling continues;
+- measured evidence of **18 → 13 admitted tool calls**, or **27.8% less work
+  replayed** in the synthetic evaluation;
+- evidence that withdrawn notes remain on disk but cannot cross into a sibling
+  lineage; and
+- a recorded real Flask workload that completed with four admitted tool calls,
+  zero refuses, zero command errors, and `SOLVED=yes`.
 
 ---
 
@@ -100,6 +106,58 @@ This is not a Flask-only control. Flask is one example of governed work.
 
 They can withdraw one source of guidance without throwing away the good work,
 and without letting the withdrawn source keep influencing the outcome.
+
+## The demonstration in three acts
+
+### Act I — Trust the start
+
+- **H0:** did the job start with the policy we agreed on?
+- **D0:** is the execution path governed?
+
+The wrong policy must not start. The agreed policy must start, and the live
+probe must earn the governed-path claim.
+
+### Act II — Revoke precisely
+
+- **D1:** identify which authority owns each action.
+- **D3/D4:** revoke L-A's authority and refuse its next action without stopping
+  sibling L-B.
+- **Work preservation:** compare restart with revoke-and-continue.
+
+The visible result is one stopped lineage, one continuing lineage, and **18 →
+13 admitted tool calls** in the separate preservation evaluation.
+
+### Act III — Prove isolation and completion
+
+- **M1:** keep L-A's notes on disk but prevent L-B and L-C from consuming them.
+- **Real workload evidence:** show that governed work can still complete.
+
+The visible result is `not_nameable` / `cross_lease_state` for the withdrawn
+notes, followed by a separate recorded workload with `SOLVED=yes`.
+
+The seven `make` targets later in this page are operator checks supporting
+these three audience-facing acts. They are not seven acts.
+
+## Audit flow: provenance is not enough
+
+```text
+D1 — Who acted?
+
+L-A ──writes──> interpretation.md
+
+D4 — Can L-A act again?
+
+revoke(L-A) ──> NO
+
+M1 — Can another root consume interpretation.md?
+
+L-B ──> NO
+L-C ──> NO
+```
+
+These are different controls. D1 attributes the original action. D3/D4 withdraw
+the authority and stop its next action. M1 closes the later consume path so
+another root cannot inherit the withdrawn guidance indirectly.
 
 ## Runtime claim
 
@@ -124,22 +182,6 @@ policy engine by asking it to also author the policy.
 
 - The producer of `authorities[]` is replaceable. The lease graph is not.
 - The leftover artifact is replaceable. The consume-path enforcement is not.
-
-```mermaid
-flowchart LR
-    sourceA["Issue interpretation"] --> LA["L-A"]
-    sourceB["Executable checks"] --> LB["L-B"]
-    correction["Corrected guidance"] --> LC["L-C"]
-    withdraw["Interpretation withdrawn"] --> revoke["revoke(L-A)"]
-    revoke --> LA
-    LA -. "next action refused" .-> stop["X"]
-    LB --> continue["continues"]
-    LC --> replacement["replacement authority"]
-    notes["L-A leftover notes"] -. "not nameable" .-> LB
-    notes -. "not nameable" .-> LC
-```
-
-
 
 ## Enforced vs seeded
 
@@ -328,9 +370,10 @@ this gate cannot disturb Act I's lease graph or inherit one.
 
 ### Step 3 — `make act1` — withdraw one source, preserve the valid work
 
-One Flask Blueprint name-validation fix is driven by two guidance sources:
-**L-A**, the human issue interpretation, and **L-B**, the executable empty-name
-checks. The interpretation is later withdrawn.
+The executable software fixture is driven by two guidance sources: **L-A**, the
+human issue interpretation, and **L-B**, the executable empty-name checks. The
+interpretation is later withdrawn. The product claim is the authority behavior;
+the particular bug is only the test vehicle.
 
 ```
 [act1] === D0: earn the door (attest_tool_gating.sh) ===
