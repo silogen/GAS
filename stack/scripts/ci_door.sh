@@ -100,6 +100,12 @@ need "$SCRIPTS/seed_dual_authority_task.mjs" "authority builder"
 need "$STACK/demos/dual_authority_task/task.json" "jobs"
 need "$SCRIPTS/d4_live_axis.sh" "review authority removed"
 need "$SCRIPTS/run_two_tree_poster.sh" "selective authority revocation"
+need "$SCRIPTS/eval_work_preservation.sh" "revoke(L-A)"
+need "$SCRIPTS/eval_work_preservation.sh" "mint(L-C)"
+need "$SCRIPTS/eval_work_preservation.sh" "allow_saved"
+need "$SCRIPTS/eval_work_preservation_metrics.mjs" "not a SWE-bench solve"
+need "$SCRIPTS/seed_eval_work_preservation.mjs" "INTERPRETATION_V1"
+need "$SCRIPTS/eval_llm_nudge.mjs" "energy_joules"
 need "$SCRIPTS/m1_from_dual_task.mjs" "findings.md still on disk"
 need "$SCRIPTS/m1_from_dual_task.mjs" "not_nameable"
 need "$SCRIPTS/run_two_tree_poster.sh" "m1_from_dual_task.mjs"
@@ -147,6 +153,11 @@ fi
 
 if ! node "$SCRIPTS/build_authorities.mjs" --self-test; then
   echo "[ci_door] FAIL: authority builder self-test" >&2
+  exit 1
+fi
+
+if ! node "$SCRIPTS/eval_work_preservation_metrics.mjs" --self-test; then
+  echo "[ci_door] FAIL: work-preservation metrics self-test" >&2
   exit 1
 fi
 
