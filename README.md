@@ -34,6 +34,7 @@ Validated on **AMD Strix Halo** (Ryzen AI Max+ 395), unprivileged.
 
 | Path | What it is |
 |------|------------|
+| [`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md) | Walk-up proof of selective revocation, influence isolation, and work preservation, with explicit real/scripted/later boundaries. |
 | [`stack/`](./stack/) | The gateway itself — the MCP connector, the inference proxy, Lemonade + SQLite wiring, and the Strix Halo bring-up. Start here. |
 | [`tests/agent_harness_integrations/`](./tests/agent_harness_integrations/) | End-to-end demos of the gateway driving real agents (Claude Code, gaia) on real tasks. |
 | [`tests/router_test/`](./tests/router_test/), [`tests/lemonade_test/`](./tests/lemonade_test/) | Inference-plane A/B and telemetry verification suites. |
