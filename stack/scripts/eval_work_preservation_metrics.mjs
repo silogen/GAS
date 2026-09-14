@@ -123,7 +123,9 @@ function compare(restart, axis) {
   const allow_saved = restart.allow - axis.allow;
   const wall_saved = restart.wall_ms - axis.wall_ms;
   const tokens_saved = restart.tokens - axis.tokens;
-  return { allow_saved, wall_saved, tokens_saved };
+  const replay_pct =
+    restart.allow > 0 ? (allow_saved / restart.allow) * 100 : 0;
+  return { allow_saved, wall_saved, tokens_saved, replay_pct };
 }
 
 function selfTest() {
@@ -174,6 +176,7 @@ function selfTest() {
   if (axis.allow !== 13 || axis.refuse !== 1) fail("self-test axis counts");
   const d = compare(restart, axis);
   if (d.allow_saved !== 5) fail(`self-test allow_saved ${d.allow_saved}`);
+  if (d.replay_pct.toFixed(1) !== "27.8") fail(`self-test replay_pct ${d.replay_pct}`);
   rmSync(tmp, { recursive: true, force: true });
   console.log("eval_work_preservation_metrics: PASS");
   console.log("  fixture: restart allow 18 vs AXIS allow 13 refuse 1 (5 allows preserved)");
@@ -200,6 +203,10 @@ if (isMain) {
     printArm("AXIS (revoke L-A, L-B continues, mint L-C)", axis);
     console.log("delta (restart - AXIS); positive means AXIS preserved work:");
     console.log(`  allow_toolcalls_saved=${d.allow_saved}`);
+    console.log(`  replay ${restart.allow} -> ${axis.allow}`);
+    console.log(
+      `  replay_reduction=${d.replay_pct.toFixed(1)}% less work replayed`,
+    );
     console.log(`  wall_ms_saved=${d.wall_saved}`);
     console.log(`  tokens_saved=${d.tokens_saved}`);
     console.log("honest:");
