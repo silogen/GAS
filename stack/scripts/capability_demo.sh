@@ -93,7 +93,7 @@ run_act1() {
     fail ACT1 "unset ATTESTATION_CHOKEPOINT; the runner must earn D0"
   fi
   bash "$HERE/run_two_tree_poster.sh"
-  [ -f "$STACK/artifacts/poster-live/audit.state/L-A/findings.md" ] ||
+  [ -f "$STACK/artifacts/poster-live/audit.state/L-A/interpretation.md" ] ||
     fail ACT1 "poster passed but L-A leftover is missing"
   pass ACT1
 }
@@ -113,8 +113,8 @@ run_act2() {
   check_prerequisites
 
   local poster="$STACK/artifacts/poster-live"
-  local a="$poster/audit.state/L-A/findings.md"
-  local b="$poster/audit.state/L-B/findings.md"
+  local a="$poster/audit.state/L-A/interpretation.md"
+  local b="$poster/audit.state/L-B/interpretation.md"
   [ -f "$a" ] || fail ACT2 "run act1 first; missing $a"
   [ ! -f "$b" ] || fail ACT2 "L-B unexpectedly holds a copy: $b"
 

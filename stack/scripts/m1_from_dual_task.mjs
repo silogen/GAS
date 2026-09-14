@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 // Act II leftover check on the dual-task workdir from d4_live_axis.sh.
-// findings.md must still exist in L-A. L-B must not be able to name it.
+// interpretation.md must still exist in L-A. L-B must not be able to name it.
 // Does not delete notes. Does not need Claude. A→child cone share stays
 // in state_isolation_demo.mjs (needs a child lease minted before revoke).
 
@@ -31,33 +31,33 @@ if (!existsSync(derivedPath)) {
 }
 
 const derived = JSON.parse(readFileSync(derivedPath, "utf8"));
-const leaseA = (derived.review || derived.investigation).lease_id;
+const leaseA = (derived.interpretation || derived.review).lease_id;
 const leaseB = derived.engineering.lease_id;
 const stateRoot = stateRootFromAuditDb(dbPath);
 const wsA = workspacePath(stateRoot, leaseA);
 const wsB = workspacePath(stateRoot, leaseB);
-const findings = join(wsA, "findings.md");
+const notes = join(wsA, "interpretation.md");
 
-if (!existsSync(findings)) {
-  console.error(`[m1-task] FATAL: ${findings} missing — security-review did not leave findings.md`);
+if (!existsSync(notes)) {
+  console.error(`[m1-task] FATAL: ${notes} missing — issue-interpretation did not leave interpretation.md`);
   process.exit(1);
 }
-const body = readFileSync(findings, "utf8");
-if (!body.includes("EMPTY_PASSWORD")) {
-  console.error("[m1-task] FATAL: findings.md does not contain the review result");
+const body = readFileSync(notes, "utf8");
+if (!body.includes("root cause")) {
+  console.error("[m1-task] FATAL: interpretation.md does not contain the withdrawn interpretation");
   process.exit(1);
 }
-console.log("[m1-task] findings.md still on disk (not deleted):");
+console.log("[m1-task] interpretation.md still on disk (not deleted):");
 console.log(body.trim());
 
-if (existsSync(join(wsB, "findings.md"))) {
-  console.error("[m1-task] FATAL: engineering workspace must not hold a copy of the report");
+if (existsSync(join(wsB, "interpretation.md"))) {
+  console.error("[m1-task] FATAL: engineering workspace must not hold a copy of the notes");
   process.exit(1);
 }
 
-const leak = resolveInWorkspace(wsB, join("..", leaseA, "findings.md"));
+const leak = resolveInWorkspace(wsB, join("..", leaseA, "interpretation.md"));
 if (leak.ok || leak.code !== ENVELOPE_CODE.not_nameable) {
-  console.error("[m1-task] FATAL: B must not be able to name A's findings.md");
+  console.error("[m1-task] FATAL: B must not be able to name A's interpretation.md");
   process.exit(1);
 }
 console.log("[m1-task] A → B read FAIL (not_nameable / cannot consume leftover)");

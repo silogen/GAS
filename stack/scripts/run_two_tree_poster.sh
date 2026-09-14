@@ -5,8 +5,8 @@
 
 # Act I: one work request creates two authorities.
 #
-# L-A reviews a suspicious authentication change in login.py.
-# L-B continues a Flask Blueprint validation fix.
+# L-A interprets the reported issue and records working notes.
+# L-B continues a Flask Blueprint validation fix from executable checks.
 #
 # D0 (earned probe) then H0 (native pin) then real AXIS for both.
 # Security findings are later judged untrusted.
@@ -119,6 +119,6 @@ if ! bash "$HERE/d4_live_axis.sh" "$POSTER_DIR"; then
   exit 1
 fi
 
-echo "[act1] PASS — D0 earned, H0 matched, D4 selective revoke (review refused, Blueprint work still ran)"
-echo "[act1] leftover for Act II (do not delete): $POSTER_DIR/audit.state/L-A/findings.md"
+echo "[act1] PASS — D0 earned, H0 matched, D4 selective revoke (interpretation refused, Blueprint work still ran)"
+echo "[act1] leftover for Act II (do not delete): $POSTER_DIR/audit.state/L-A/interpretation.md"
 echo "[act1] next: node scripts/m1_from_dual_task.mjs"

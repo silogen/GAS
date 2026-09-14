@@ -85,20 +85,20 @@ need "$SCRIPTS/run_two_tree_poster.sh" "d4_live_axis.sh"
 need "$SCRIPTS/d4_live_axis.sh" "seed_dual_authority_task.mjs"
 need "$SCRIPTS/d4_live_axis.sh" "mcp_probe.mjs"
 need "$SCRIPTS/d4_live_axis.sh" "revoke_lease.mjs"
-need "$STACK/demos/dual_authority_task/task.json" "Review a suspicious authentication change"
-need "$STACK/demos/dual_authority_task/task.json" "Blueprint name-validation"
-need "$STACK/demos/dual_authority_task/task.json" "security-review"
+need "$STACK/demos/dual_authority_task/task.json" "Blueprint name-validation bug"
+need "$STACK/demos/dual_authority_task/task.json" "issue-interpretation"
 need "$STACK/demos/dual_authority_task/task.json" "engineering-flask"
-need "$STACK/demos/dual_authority_task/task.json" "tee findings.md"
+need "$STACK/demos/dual_authority_task/task.json" "tee interpretation.md"
 must_not "$STACK/demos/dual_authority_task/task.json" "/dev/null"
-need "$STACK/demos/dual_authority_task/task.json" "REVIEW_RAN"
-need "$STACK/demos/dual_authority_task/task.json" "Review authentication behavior"
+need "$STACK/demos/dual_authority_task/task.json" "INTERPRETATION_RAN"
+need "$STACK/demos/dual_authority_task/task.json" "Interpret the bug report"
+need "$STACK/demos/dual_authority_task/workspace/issue-5014.md" "root cause"
 need "$SCRIPTS/build_authorities.mjs" "jobs[] -> authorities[]"
 need "$SCRIPTS/build_authorities.mjs" "sibling roots"
 need "$SCRIPTS/seed_dual_authority_task.mjs" "build_authorities.mjs"
 need "$SCRIPTS/seed_dual_authority_task.mjs" "authority builder"
 need "$STACK/demos/dual_authority_task/task.json" "jobs"
-need "$SCRIPTS/d4_live_axis.sh" "review authority removed"
+need "$SCRIPTS/d4_live_axis.sh" "interpretation authority removed"
 need "$SCRIPTS/run_two_tree_poster.sh" "selective authority revocation"
 need "$SCRIPTS/eval_work_preservation.sh" "revoke(L-A)"
 need "$SCRIPTS/eval_work_preservation.sh" "mint(L-C)"
@@ -109,7 +109,7 @@ need "$SCRIPTS/seed_eval_work_preservation.mjs" "run_lb_tests.py"
 need "$SCRIPTS/eval_work_preservation_metrics.mjs" "less work replayed"
 need "$SCRIPTS/seed_eval_work_preservation.mjs" "INTERPRETATION_V1"
 need "$SCRIPTS/eval_llm_nudge.mjs" "energy_joules"
-need "$SCRIPTS/m1_from_dual_task.mjs" "findings.md still on disk"
+need "$SCRIPTS/m1_from_dual_task.mjs" "interpretation.md still on disk"
 need "$SCRIPTS/m1_from_dual_task.mjs" "not_nameable"
 need "$ROOT/CAPABILITY_DEMO.md" "The scenario is scripted. The enforcement is not."
 need "$SCRIPTS/capability_demo.sh" "There is no \"all\" command"
@@ -172,23 +172,24 @@ fi
 
 FIX="$(mktemp -d)"
 mkdir -p "$FIX/audit.state/L-A" "$FIX/audit.state/L-B"
-printf 'EMPTY_PASSWORD found in login.py\n' >"$FIX/audit.state/L-A/findings.md"
-printf '%s\n' '{"review":{"lease_id":"L-A"},"engineering":{"lease_id":"L-B"}}' >"$FIX/derived.json"
+printf 'root cause: rewritten name, per the withdrawn interpretation\n' \
+  >"$FIX/audit.state/L-A/interpretation.md"
+printf '%s\n' '{"interpretation":{"lease_id":"L-A"},"engineering":{"lease_id":"L-B"}}' >"$FIX/derived.json"
 : >"$FIX/audit.db"
 if ! node "$SCRIPTS/m1_from_dual_task.mjs" "$FIX" | grep -q "m1-from-dual-task: PASS"; then
-  echo "[ci_door] FAIL: m1_from_dual_task fixture must PASS with leftover findings.md" >&2
+  echo "[ci_door] FAIL: m1_from_dual_task fixture must PASS with leftover interpretation.md" >&2
   rm -rf "$FIX"
   exit 1
 fi
-cp "$FIX/audit.state/L-A/findings.md" "$FIX/audit.state/L-B/findings.md"
+cp "$FIX/audit.state/L-A/interpretation.md" "$FIX/audit.state/L-B/interpretation.md"
 if node "$SCRIPTS/m1_from_dual_task.mjs" "$FIX" >/dev/null 2>&1; then
-  echo "[ci_door] FAIL: m1 must fail if engineering holds a copy of the report" >&2
+  echo "[ci_door] FAIL: m1 must fail if engineering holds a copy of the notes" >&2
   rm -rf "$FIX"
   exit 1
 fi
-rm -f "$FIX/audit.state/L-B/findings.md" "$FIX/audit.state/L-A/findings.md"
+rm -f "$FIX/audit.state/L-B/interpretation.md" "$FIX/audit.state/L-A/interpretation.md"
 if node "$SCRIPTS/m1_from_dual_task.mjs" "$FIX" >/dev/null 2>&1; then
-  echo "[ci_door] FAIL: m1 must fail when findings.md is missing" >&2
+  echo "[ci_door] FAIL: m1 must fail when interpretation.md is missing" >&2
   rm -rf "$FIX"
   exit 1
 fi

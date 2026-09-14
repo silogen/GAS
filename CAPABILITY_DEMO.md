@@ -1,8 +1,4 @@
-<!--
-Copyright © Advanced Micro Devices, Inc., or its affiliates.
 
-SPDX-License-Identifier: MIT
--->
 
 # Precision revocation and influence isolation
 
@@ -17,7 +13,7 @@ Modern agentic systems make decisions using many sources of guidance at once:
 issue descriptions, design documents, human reviews, test results, tickets,
 emails, and chat discussions.
 
-Sometimes one source is later found to be wrong.
+Sometimes one source is later found to be wrong/not trusted.
 
 Most systems force an uncomfortable choice:
 
@@ -90,7 +86,7 @@ With precision revocation:
 - revoke the incorrect guidance lineage
 - preserve valid pricing and customer-requirements work
 - prevent notes created from the withdrawn guidance from influencing later
-  decisions
+decisions
 
 This is not a Flask-only control. Flask is one example of governed work.
 
@@ -111,10 +107,12 @@ replaying work that remains valid.
 The runtime consumes an authority decomposition and enforces it. It does not
 discover authorities on its own.
 
-| Layer | Who owns it | State today |
-|---|---|---|
-| Deciding the sources of guidance, and when one loses trust | The caller — planner, issue tracker, reviewer, workflow engine | Seeded by `task.json` |
-| Enforcing that decision: mint, lineage, admission, revoke, refusal, consume-path | This runtime | Real |
+
+| Layer                                                                            | Who owns it                                                    | State today           |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------- |
+| Deciding the sources of guidance, and when one loses trust                       | The caller — planner, issue tracker, reviewer, workflow engine | Seeded by `task.json` |
+| Enforcing that decision: mint, lineage, admission, revoke, refusal, consume-path | This runtime                                                   | Real                  |
+
 
 `task.json` is the integration point, not a shortcut. Swap in a planner or a
 ticket system and the enforcement path below it is unchanged. Nobody evaluates a
@@ -137,33 +135,37 @@ flowchart LR
     notes -. "not nameable" .-> LC
 ```
 
+
+
 ## Enforced vs seeded
 
-| Capability | Enforced by the runtime | Seeded by the harness |
-|---|---|---|
-| H0 start gate | Named file hashed against a committed pin; mismatch aborts | Which policy is "agreed" |
-| D0 governed path | Earned by a live tool-gating probe | — |
-| Lease mint, lineage, admission | Toolcalls carry `lease_id` / parent / epoch | — |
-| Selective revoke | `revoke(L-A)` refuses L-A; L-B continues | Task, `authorities[]`, withdraw decision |
-| Leftover influence closure | File stays on disk; sibling cannot name it | Which file is leftover, and its contents |
-| Work preservation | Avoided re-execution is measured | Workload shape and step counts |
-| Governed work completes | Recorded run: earned D0, AXIS-only, `SOLVED=yes` | Replay of a recorded audit DB by default |
+
+| Capability                     | Enforced by the runtime                                    | Seeded by the harness                    |
+| ------------------------------ | ---------------------------------------------------------- | ---------------------------------------- |
+| H0 start gate                  | Named file hashed against a committed pin; mismatch aborts | Which policy is "agreed"                 |
+| D0 governed path               | Earned by a live tool-gating probe                         | —                                        |
+| Lease mint, lineage, admission | Toolcalls carry `lease_id` / parent / epoch                | —                                        |
+| Selective revoke               | `revoke(L-A)` refuses L-A; L-B continues                   | Task, `authorities[]`, withdraw decision |
+| Leftover influence closure     | File stays on disk; sibling cannot name it                 | Which file is leftover, and its contents |
+| Work preservation              | Avoided re-execution is measured                           | Workload shape and step counts           |
+| Governed work completes        | Recorded run: earned D0, AXIS-only, `SOLVED=yes`           | Replay of a recorded audit DB by default |
+
 
 ## What this does not prove
 
 - Automatic source discovery, automatic trust-loss detection, or automatic
-  revoke / mint decisions.
+revoke / mint decisions.
 - That the pinned policy is a *good* policy. H0 proves you loaded the file you
-  agreed on. It says nothing about its contents.
+agreed on. It says nothing about its contents.
 - That the pin file itself could not be replaced. Trust in the pin is trust in
-  the repo and its review.
+the repo and its review.
 - That the machine is trustworthy unless `REQUIRE_TPM_QUOTE=1`. The TPM does
-  not mint the lease and does not set `verified`.
+not mint the lease and does not set `verified`.
 - Token, GPU, energy, or SWE-bench savings. `EVAL_LLM=0`. Zeros mean not
-  measured, not a measured saving of zero.
+measured, not a measured saving of zero.
 - One end-to-end campaign combining poster, evaluation, isolation, and Flask.
 - Act III is a **replay** by default. The recorded run skipped H0; a live
-  `RUN_CC=1` job must pin.
+`RUN_CC=1` job must pin.
 
 Exporting `ATTESTATION_CHOKEPOINT=verified` is a human typing a claim. It does
 not prove Bash is blocked. The live Act I runner refuses if that variable is
@@ -184,9 +186,9 @@ repo (`platforms/halo/axis-policy-native.digest`). At start, the runner hashes
 the file it was actually asked to load and compares it to that pin.
 
 - **Mismatch:** the job does not start. Nothing executes, so there is no
-  toolcall and no audit row that could be mistaken for governed work.
+toolcall and no audit row that could be mistaken for governed work.
 - **Match:** the run proceeds, and the digest is recorded in
-  `axis.session_start`.
+`axis.session_start`.
 
 **H0 is not D0.** D0 asks whether the execution path is governed at all, and is
 earned by a live probe. H0 asks whether that governed path was configured with
@@ -331,15 +333,20 @@ checks. The interpretation is later withdrawn.
 [gating] PASS: door check — no UNGATED marker, stream-json tools allowed or refused
 [act1] === H0: agreed native policy pin ===
 [policy-digest] OK actual=sha256:7d021e26...
+[d4-task] work request:
+  Fix the Flask Blueprint name-validation bug using the reported issue
+  interpretation and the executable empty-name checks.
 [d4-task] derived authorities:
-  L-A  security-review   parent=NULL
+  L-A  issue-interpretation parent=NULL
+    Interpret the bug report and record working notes.
   L-B  engineering-flask parent=NULL
-[d4-task] Security findings later judged unreliable
+    Run the executable empty-name checks and continue the fix.
+[d4-task] Issue interpretation later found incorrect
 [d4-task] -> revoke(L-A)
-[d4-live] security-review OK (REVIEW_RAN)
+[d4-live] issue-interpretation OK (INTERPRETATION_RAN)
 [d4-live] engineering OK (ENGINEERING_RAN)
 [revoke] OK L-A -> DRAINING
-[d4-live] review authority removed (no REVIEW_STOPPED)
+[d4-live] interpretation authority removed (no INTERPRETATION_STOPPED)
 [d4-live] engineering still ran (ENGINEERING_STILL)
 refuse (admission.decision): 1
   seq=0 lease=L-A reason=lease_revoked block_reason=lease_revoked
@@ -351,20 +358,21 @@ CAPABILITY DEMO ACT1: PASS
 **What it means, line by line:**
 
 - **D0 was earned, not declared.** A live probe tried to run an ungated `Bash`
-  command and could not.
-- **Both authorities really ran** through AXIS first (`REVIEW_RAN`,
-  `ENGINEERING_RAN`), so this is not a demo that refuses everything.
+command and could not.
+- **Both authorities really ran** through AXIS first (`INTERPRETATION_RAN`,
+`ENGINEERING_RAN`), so this is not a demo that refuses everything.
 - **`revoke(L-A)` moved only L-A to `DRAINING`.** L-A's next action was refused
-  with the named reason `lease_revoked`; the marker `REVIEW_STOPPED` never
-  prints because that command never executed.
+with the named reason `lease_revoked`; the marker `INTERPRETATION_STOPPED`
+never prints because that command never executed.
 - **L-B stayed `ACTIVE` and continued** (`ENGINEERING_STILL`). The task was not
-  killed. One authority inside it was.
+killed. One authority inside it was.
 
-The terminal prints `security-review` / `engineering-flask`. Those are the two
-authorities this page calls L-A and L-B.
+The terminal prints the role names `issue-interpretation` / `engineering-flask`.
+Those are the two authorities this page calls L-A and L-B.
 
-Act I deliberately leaves `artifacts/poster-live/audit.state/L-A/findings.md` on
-disk. Step 5 needs it. Do not delete it.
+Act I deliberately leaves
+`artifacts/poster-live/audit.state/L-A/interpretation.md` on disk. Step 5 needs
+it. Do not delete it.
 
 ### Step 4 — `make eval` — how much work was preserved
 
@@ -402,8 +410,8 @@ Stopping L-A from acting is not enough if its leftover notes can still steer
 L-B or L-C.
 
 ```
-[m1-task] findings.md still on disk (not deleted):
-8:EMPTY_PASSWORD = ""
+[m1-task] interpretation.md still on disk (not deleted):
+8:root cause: the registration path rewrites the name, so an empty value is
 [m1-task] A → B read FAIL (not_nameable / cannot consume leftover)
 m1-from-dual-task: PASS
 state isolation: PASS
@@ -416,11 +424,11 @@ CAPABILITY DEMO ACT2: PASS
 **What it means:**
 
 - The withdrawn authority's notes are **still on disk**. Nothing was deleted, so
-  this is not sleight of hand.
+this is not sleight of hand.
 - L-B holds no copy and **cannot even name the path** (`not_nameable`).
 - A sibling asking for that state is refused with `cross_lease_state`.
 - A declared share to a **child inside L-A's own cone** still succeeds. That is
-  the same lineage, not an escape.
+the same lineage, not an escape.
 
 M1 closes the **sibling** consume path. D1 answers who performed an action. M1
 answers whether anyone else can consume what was left behind.
@@ -450,15 +458,16 @@ Act I. It does not prove D4 or M1, and the recorded run predates H0. A live
 ### If a step fails
 
 - `$'\r': command not found` — the script was copied from Windows. Fix it with
-  `sed -i 's/\r$//' scripts/<script>.sh`.
+`sed -i 's/\r$//' scripts/<script>.sh`.
 - A live step refuses because `ATTESTATION_CHOKEPOINT` is already set — unset
-  it. Those steps earn the door themselves.
+it. Those steps earn the door themselves.
 - `make act2` cannot find the leftover — rerun `make act1`. Act II reads Act I's
-  state.
+state.
 - Anything else: the failing step exits non-zero and names the missing file,
-  digest, or database. No step falls back to another step's data.
+digest, or database. No step falls back to another step's data.
 
 ## Evidence map
+
 
 | Claim                       | Executable evidence                  | State                      |
 | --------------------------- | ------------------------------------ | -------------------------- |
@@ -467,6 +476,7 @@ Act I. It does not prove D4 or M1, and the recorded run predates H0. A live
 | Leftover cannot cross roots | `scripts/m1_from_dual_task.mjs`      | Act I poster state         |
 | Envelope cone enforcement   | `scripts/state_isolation_demo.mjs`   | isolated temporary state   |
 | Real Flask completion       | SWE client log + `swe-demo-audit.db` | separate recorded run      |
+
 
 These databases are intentionally separate today. Do not combine counts across
 them.
@@ -492,13 +502,14 @@ Until then, use this page as the walk-up narrative and
 
 - D0 wiring prints `Python FAIL:` lines. Those are expected negative fixtures.
 - A D0 7B run can end `15 passed / 1 failed`. The failure is `tools=[]`, a
-  model tool-calling limitation, not a door failure. Do not claim `uname` or
-  `ROCM_OK` from that run.
-- Act I prints `security-review` / `engineering-flask`, not `L-A` / `L-B`.
+model tool-calling limitation, not a door failure. Do not claim `uname` or
+`ROCM_OK` from that run.
+- Act I prints role names (`issue-interpretation` / `engineering-flask`) rather
+than `L-A` / `L-B`. The lease ids appear next to them.
 - `mcp_probe` is grep. The work-preservation count is real AXIS allows, not a
-  model loop.
+model loop.
 - Act III sqlite shows empty `command.name`. The ledger stores `argv_redacted`.
-  `mcp__axis__run` and `SOLVED=yes` live in the original SWE client log.
+`mcp__axis__run` and `SOLVED=yes` live in the original SWE client log.
 
 ## Glossary
 
@@ -506,9 +517,10 @@ Until then, use this page as the walk-up narrative and
 - **D0** — is the execution path governed? Earned by probe, not by claim.
 - **D1** — which authority performed this action?
 - **D3** — may this authority continue (mint / renew / drain)? Not report
-  provenance.
+provenance.
 - **D4** — stop one authority's next action without stopping a sibling.
 - **M1** — can leftover state be consumed by another root?
 - **AXIS** — may this syscall happen?
 - Lease states: **ACTIVE** may run · **DRAINING** revoke in progress ·
-  **REVOKED** refuse.
+**REVOKED** refuse.
+

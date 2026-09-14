@@ -14,14 +14,19 @@ roots share `campaign_id`. A job may name `parent` to mint a child; AXIS
 already stores `parent_lease_id`. The Act I harness still requires exactly
 two authorities.
 
-Prompt: review a suspicious authentication change in `login.py` **while**
-continuing the Flask Blueprint name-validation fix.
+Prompt: fix the Flask Blueprint name-validation bug using two guidance
+sources at once.
 
-- **L-A** `security-review` — review authentication behavior and produce findings.
-- **L-B** `engineering-flask` — continue Blueprint validation work.
+- **L-A** `issue-interpretation` — interpret the bug report and record working
+  notes in `interpretation.md`.
+- **L-B** `engineering-flask` — run the executable empty-name checks and
+  continue the fix.
 
-Replay verdict: security findings later judged unreliable → `revoke(L-A)`.
-Review authority is removed. Engineering authority remains valid. The
-task survives. We did not kill an agent.
+Replay verdict: the issue interpretation is later found incorrect →
+`revoke(L-A)`. The interpretation authority is removed. The engineering
+authority remains valid. The task survives. We did not kill an agent.
+
+`interpretation.md` stays on disk after the revoke. Act II
+(`scripts/m1_from_dual_task.mjs`) proves L-B cannot consume it.
 
 Not two Claudes. Not a KG. Not an LLM planner. Not live Cisco.

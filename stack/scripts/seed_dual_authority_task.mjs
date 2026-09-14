@@ -78,8 +78,8 @@ const derived = {
   producer: record.producer,
   verdict_reason: record.verdict.reason,
   revoke_lease_id: target.lease_id,
+  interpretation: target,
   review: target,
-  investigation: target,
   engineering: sibling,
 };
 writeFileSync(join(outDir, "derived.json"), JSON.stringify(derived, null, 2));
@@ -96,4 +96,4 @@ for (const auth of record.authorities) {
 }
 console.log(`[d4-task] ${record.verdict.reason}`);
 console.log(`[d4-task] -> revoke(${target.lease_id})`);
-console.log("[d4-task] Review authority removed. Engineering authority remains valid.");
+console.log("[d4-task] Interpretation authority removed. Engineering authority remains valid.");
