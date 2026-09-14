@@ -9,6 +9,8 @@
 # After the interpretation is withdrawn:
 #   restart arm — redo test work + new interpretation (throw away L-B)
 #   AXIS arm    — revoke(L-A), L-B continues, mint(L-C)
+# L-B work is python3 run_lb_tests.py (empty-name guard for TEST_SEC, default 1s),
+# not grep. Issue interpretation stays a cheap grep.
 #
 # Measures AXIS allow toolcalls and wall-clock. Optional Lemonade nudges
 # for tokens. GPU joules stay unmeasured unless llm.request.gpu is present.
@@ -111,9 +113,10 @@ fi
 
 ISSUE_N="${ISSUE_N:-3}"
 TEST_N="${TEST_N:-6}"
+export TEST_SEC="${TEST_SEC:-1.0}"
 CAMPAIGN="eval-preserve"
 ISSUE_CMD='grep -n INTERPRETATION interpretation.txt && echo ISSUE_STEP'
-TEST_CMD="grep -n 'may not be empty' blueprints.py && echo TEST_STEP"
+TEST_CMD='python3 run_lb_tests.py'
 ROOT="$STACK/artifacts/eval-preserve"
 STAMP="$$-$(date +%s)"
 
@@ -230,7 +233,7 @@ run_axis() {
   echo "[eval-preserve] AXIS arm done wall_ms=$(cat "$arm/wall_ms.txt")"
 }
 
-echo "[eval-preserve] ISSUE_N=$ISSUE_N TEST_N=$TEST_N expected allow_saved=$((TEST_N - 1))"
+echo "[eval-preserve] ISSUE_N=$ISSUE_N TEST_N=$TEST_N TEST_SEC=$TEST_SEC expected allow_saved=$((TEST_N - 1))"
 run_restart || exit 1
 run_axis || exit 1
 node "$HERE/eval_work_preservation_metrics.mjs" "$ROOT/restart" "$ROOT/axis"

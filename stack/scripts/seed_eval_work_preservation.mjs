@@ -20,6 +20,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STACK = join(HERE, "..");
 const BP = join(STACK, "demos", "dual_authority_task", "workspace", "blueprints.py");
+const LB = join(STACK, "demos", "eval_work_preservation", "run_lb_tests.py");
 
 const outDir = process.argv[2];
 const dbPath = process.argv[3];
@@ -43,7 +44,10 @@ for (const [id, spec] of Object.entries(leases)) {
     process.exit(1);
   }
   if (spec.note) writeFileSync(join(cwd, "interpretation.txt"), spec.note);
-  if (spec.code) copyFileSync(BP, join(cwd, "blueprints.py"));
+  if (spec.code) {
+    copyFileSync(BP, join(cwd, "blueprints.py"));
+    copyFileSync(LB, join(cwd, "run_lb_tests.py"));
+  }
 }
 
 console.log(`[eval-preserve] seeded ${stateRoot} leases L-A L-B L-C L-Br`);
