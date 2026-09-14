@@ -415,7 +415,7 @@ L-B or L-C.
 
 ```
 [m1-task] interpretation.md still on disk (not deleted):
-8:root cause: the registration path rewrites the name, so an empty value is
+14:root cause: the registration path rewrites the name, so an empty value is
 [m1-task] A → B read FAIL (not_nameable / cannot consume leftover)
 m1-from-dual-task: PASS
 state isolation: PASS
