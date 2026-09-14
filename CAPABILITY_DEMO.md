@@ -9,7 +9,7 @@ SPDX-License-Identifier: MIT
 Revoking an action is common. This stack revokes an action **and the influence
 it left behind**.
 
-> **The scenario is scripted. The enforcement is not.**
+> **The scenario is scripted, however the enforcement is real.**
 
 ## Why this exists
 
