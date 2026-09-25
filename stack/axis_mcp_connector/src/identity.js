@@ -64,6 +64,7 @@ export class SessionIdentity {
     this.started = false;
     this.ended = false;
     this.seq = 0;
+    this.catalogAdmit = null;
   }
 
   /** D1 references stamped on every axis.toolcall. */

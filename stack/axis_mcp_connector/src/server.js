@@ -12,7 +12,7 @@
 // audit coverage.
 //
 // Per `run` call the pipeline is:
-//   1. identity   — session_start once; seq for this call.
+//   1. identity   — session_start once; catalog admit if AXIS_TASK; seq.
 //   2. broker     — commit STATE + authority chain + EVENTS intent; receipt.
 //   3. axis       — only after receipt, in the lease workspace (M1).
 //   4. sqlite     — axis.toolcall outcome (same command_id) -> EVENTS chain.
@@ -33,6 +33,7 @@ import {
 } from "./sqlite_events.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
+import { runCatalogAdmit } from "./catalog_session.js";
 import {
   JsonlFallbackSink,
   defaultFallbackPath,
@@ -70,6 +71,22 @@ async function ensureSessionStarted() {
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
       sink.ensureLease(identity.leaseRecord());
       sink.emit(buildSessionStart(identity, extra));
+      identity.catalogAdmit = await runCatalogAdmit({
+        sink,
+        identity,
+        env: process.env,
+      });
+      if (identity.catalogAdmit?.error) {
+        log("catalog admit failed:", identity.catalogAdmit.error);
+      } else if (!identity.catalogAdmit?.skipped) {
+        log(
+          "catalog admit",
+          identity.catalogAdmit?.jev_source || "unknown",
+          (identity.catalogAdmit?.authorities || [])
+            .map((a) => `${a.label}:${a.action}:${a.lease_id || "none"}`)
+            .join(",") || "none",
+        );
+      }
     } catch (e) {
       log("session_start emit failed:", e.message || e);
     }
@@ -121,15 +138,17 @@ server.tool(
 
 server.tool(
   "session_info",
-  "Report this agent session's identity (session id, user, tenant, device) and " +
+  "Report this agent session's identity, catalog admit (if AXIS_TASK), and " +
     "the number of tool calls recorded so far.",
   {},
   async () => {
+    await ensureSessionStarted();
     const body = {
       ...identity.identityBlock(),
       policy: { id: identity.policyId, source: identity.policySource },
       tool_calls: identity.seq,
       audit_db: cfg.auditDb,
+      catalog: identity.catalogAdmit,
     };
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
   },

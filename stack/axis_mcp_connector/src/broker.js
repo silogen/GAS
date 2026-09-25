@@ -7,11 +7,11 @@
 // authority-chain extend + EVENTS intent, then returns a receipt.
 // No receipt → handleRun must not call AXIS.
 //
-// Wallet is a gateway disk pointer, not this writer. Catalog + Jev decide
-// labels outside this module; this writer still only mints the presented
-// lease_id. Not in this module: handle_id mint, epoch fence as a new refuse,
-// L3 quote.
+// Wallet is a gateway disk pointer, not this writer. Catalog + Jev select
+// labels; commitCatalogChildren is the only mint of those child leases.
+// Not in this module: handle_id mint, epoch fence as a new refuse, L3 quote.
 
+import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import {
@@ -210,5 +210,45 @@ export function commitRunAdmit(sink, args) {
       },
       admission,
     };
+  });
+}
+
+/**
+ * Apply catalog mint decisions. Selector scores are not a grant.
+ * require_approval and fold never get a lease_id. Broker allocates ids.
+ */
+export function commitCatalogChildren(sink, {
+  parent_lease_id,
+  decisions,
+  leaseIdFor = null,
+} = {}) {
+  if (!parent_lease_id || !Array.isArray(decisions)) return [];
+  const apply = typeof sink?.applyLeaseCommand === "function"
+    ? (cmd) => sink.applyLeaseCommand(cmd)
+    : null;
+  return decisions.map((d) => {
+    if (!d?.mint) {
+      return { ...d, lease_id: null };
+    }
+    if (!apply) {
+      return { ...d, lease_id: null, reason: d.reason || "store_unavailable" };
+    }
+    const lease_id = (typeof leaseIdFor === "function" && leaseIdFor(d.label))
+      || randomUUID();
+    const mint = apply({
+      command_id: `mint:${lease_id}`,
+      op: LEASE_OP.mint,
+      lease_id,
+      parent_lease_id,
+    });
+    if (!mint?.ok) {
+      return {
+        ...d,
+        mint: false,
+        lease_id: null,
+        reason: mint?.code || "mint_failed",
+      };
+    }
+    return { ...d, lease_id, parent: parent_lease_id };
   });
 }

@@ -104,7 +104,7 @@ Then a reopen check: unset `AXIS_LEASE_ID`, new connector process, same `AUDIT_D
 
 ---
 
-## PR 3 — `deskside/catalog-jev` (this branch)
+## PR 3 — `deskside/catalog-jev`
 
 Tiny authored catalog. Simple Jev / labelled replay selects labels only.
 
@@ -142,7 +142,31 @@ Act I stays scripted on this PR. Catalog/Jev is the poster, not a replacement fo
 
 ---
 
+## PR 4 — `deskside/jev-in-connector` (this branch)
+
+Jev is wired into the connector. Trusted prompt is `AXIS_TASK`. No `AXIS_TASK` → skip (Act I / SWE-bench unchanged).
+
+### A. Node (no network)
+
+Same `npm test`. Extra: `catalog_session.test.js`.
+
+Replay through the real server path is the unit test (session start + `axis.catalog.admit`). Expect Investigation+Testing minted, Remediation held (no lease row).
+
+Optional live (network):
+
+```bash
+export AXIS_TASK="Investigate a production regression and propose a fix. Reproduce locally if you can."
+export JEV_LIVE=1
+# then start the connector / session_info
+```
+
+### B. Halo (when you have it)
+
+`make act1` must still PASS with **no** `AXIS_TASK`. Then one job with `AXIS_TASK` + replay (or live) and check `session_info` / `axis.catalog.admit`.
+
+---
+
 ## Later (not these PRs)
 
-4. SWE-bench one-lease (`flask-5014`)  
-5. `handle_id`, epoch fence, L4 signatures
+5. SWE-bench one-lease (`flask-5014`)  
+6. `handle_id`, epoch fence, L4 signatures

@@ -21,6 +21,7 @@
 //                         admission{decision, reason, policy_digest, approver, evidence[]},
 //                         result{exit, duration_ms, timed_out} }
 //   axis.session_end    { event, time, identity }
+//   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //
 // AXIS is the sole syscall enforcement layer (Landlock + seccomp + netns).
 // admission.* is the pre-exec policy object (D2). decision is whether AXIS ran.

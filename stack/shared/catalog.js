@@ -5,7 +5,19 @@
 // Authored catalog. Governance fields stay here. The proposer sees
 // label names and descriptions only.
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 const APPROVALS = new Set(["allow", "require_approval"]);
+
+export function defaultCatalogPath() {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
+}
+
+export function loadCatalogFile(path) {
+  return assertCatalog(JSON.parse(readFileSync(path, "utf8")));
+}
 
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {

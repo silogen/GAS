@@ -33,4 +33,6 @@ node scripts/jev_broker_poster.mjs
 node scripts/jev_broker_poster.mjs --live ./artifacts/jev-live
 ```
 
-Not D4. Not Act I. Act I stays scripted until Halo re-runs it on this branch.
+Not D4. Not Act I. The connector now runs the same admit when `AXIS_TASK` is set
+(`deskside/jev-in-connector`). This poster still shows revoke(Testing) while
+Investigation continues.
