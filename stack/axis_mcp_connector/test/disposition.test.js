@@ -17,11 +17,12 @@ import {
   buildPolicyAdmission,
 } from "../src/disposition.js";
 
-test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, cross_lease_state", () => {
+test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, stale_epoch, cross_lease_state", () => {
   assert.equal(BLOCK_REASON.policy, "policy");
   assert.equal(BLOCK_REASON.audit_unavailable, "audit_unavailable");
   assert.equal(BLOCK_REASON.guard_unavailable, "guard_unavailable");
   assert.equal(BLOCK_REASON.lease_revoked, "lease_revoked");
+  assert.equal(BLOCK_REASON.stale_epoch, "stale_epoch");
   assert.equal(BLOCK_REASON.cross_lease_state, "cross_lease_state");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
@@ -29,6 +30,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, cross_lease_s
     "guard_unavailable",
     "lease_revoked",
     "policy",
+    "stale_epoch",
   ]);
 });
 
@@ -116,6 +118,35 @@ test("planAdmission: lease_revoked is refuse, not audit_unavailable", () => {
   assert.equal(blocked.block_reason, BLOCK_REASON.lease_revoked);
   assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
   assert.equal(blocked.policyAdmission.policy_digest, "sha256:cisco-replay");
+});
+
+test("planAdmission: stale_epoch is refuse, not lease_revoked", () => {
+  const blocked = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    staleEpoch: true,
+  });
+  assert.equal(blocked.run, false);
+  assert.equal(blocked.block_reason, BLOCK_REASON.stale_epoch);
+  assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
+  assert.equal(blocked.policyAdmission.reason, "stale_epoch");
+});
+
+test("planAdmission: lease_revoked beats stale_epoch; stale_epoch beats cross_lease_state", () => {
+  const revoked = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseRevoked: true,
+    staleEpoch: true,
+  });
+  assert.equal(revoked.block_reason, BLOCK_REASON.lease_revoked);
+  const stale = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    staleEpoch: true,
+    crossLeaseState: true,
+  });
+  assert.equal(stale.block_reason, BLOCK_REASON.stale_epoch);
 });
 
 test("planAdmission: cross_lease_state is refuse, not lease_revoked", () => {
@@ -391,6 +422,11 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.lease_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.stale_epoch,
     },
     {
       decision: "block",

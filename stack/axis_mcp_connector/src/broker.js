@@ -9,7 +9,8 @@
 //
 // Wallet is a gateway disk pointer, not this writer. Catalog + Jev select
 // labels; commitCatalogChildren is the only mint of those child leases.
-// Not in this module: handle_id mint, epoch fence as a new refuse, L3 quote.
+// Broker allocates handle_id. expected_epoch is last granted, not a GET echo.
+// Not in this module: L3 quote. Gateway-chosen AXIS_HANDLE_ID is ignored.
 
 import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
@@ -39,6 +40,7 @@ function blockedAdmit(env, extra = {}) {
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
+    staleEpoch: extra.staleEpoch === true,
     crossLeaseState: extra.crossLeaseState === true,
     policyDigest: extra.policyDigest ?? null,
     approver: extra.approver ?? null,
@@ -121,12 +123,18 @@ export function commitRunAdmit(sink, args) {
       };
     }
     if (!renew.ok) {
+      const stale = renew.code === LEASE_CODE.epoch_mismatch;
       return {
         authorityStoreOk: true,
-        leaseRevoked: true,
+        leaseRevoked: !stale,
+        staleEpoch: stale,
         crossLeaseState: false,
         receipt: null,
-        admission: blockedAdmit(env, { ...flags, leaseRevoked: true }),
+        admission: blockedAdmit(env, {
+          ...flags,
+          leaseRevoked: !stale,
+          staleEpoch: stale,
+        }),
       };
     }
     identity.lineage.lease_epoch = renew.lease.lease_epoch;
@@ -179,16 +187,43 @@ export function commitRunAdmit(sink, args) {
       return {
         authorityStoreOk: true,
         leaseRevoked: false,
+        staleEpoch: false,
         crossLeaseState,
         receipt: null,
         admission,
       };
     }
 
+    if (!lease_id) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: true,
+        staleEpoch: false,
+        crossLeaseState,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, leaseRevoked: true }),
+      };
+    }
+
+    if (typeof sink.insertHandleNested !== "function") {
+      throw new Error("handle store unavailable");
+    }
+    const handle_id = sink.insertHandleNested({
+      handle_id: randomUUID(),
+      lease_id,
+      tenant: identity.tenant,
+      fingerprint: command_id,
+      harness_id:
+        String(env.AXIS_HARNESS_ID || "").trim() || identity.policyId || null,
+      command_id,
+      lease_epoch: identity.lineage.lease_epoch,
+    });
+
     sink.insertEvent({
       event: "axis.toolcall.intent",
       time: Date.now() / 1000,
       command_id,
+      handle_id,
       seq,
       lease_id,
       lease_epoch: identity.lineage.lease_epoch,
@@ -201,9 +236,11 @@ export function commitRunAdmit(sink, args) {
     return {
       authorityStoreOk: true,
       leaseRevoked: false,
+      staleEpoch: false,
       crossLeaseState,
       receipt: {
         command_id,
+        handle_id,
         lease_id,
         lease_epoch: identity.lineage.lease_epoch,
         seq,

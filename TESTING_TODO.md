@@ -142,7 +142,7 @@ Act I stays scripted on this PR. Catalog/Jev is the poster, not a replacement fo
 
 ---
 
-## PR 4 — `deskside/jev-in-connector` (this branch)
+## PR 4 — `deskside/jev-in-connector`
 
 Jev is wired into the connector. Trusted prompt is `AXIS_TASK`. No `AXIS_TASK` → skip (Act I / SWE-bench unchanged).
 
@@ -166,7 +166,21 @@ export JEV_LIVE=1
 
 ---
 
+## PR 5 — `deskside/handle-epoch-fence` (this branch)
+
+Broker-allocated `handle_id` per accepted run. Epoch fence: last-granted `expected_epoch` vs ledger. Mismatch is `stale_epoch`, not `lease_revoked`. Revoke is still `lease_revoked`. Gateway `AXIS_HANDLE_ID` is ignored.
+
+### A. Node
+
+Same `npm test`. Extra: `handle_epoch.test.js`.
+
+### B. Halo (when you have it)
+
+`make act1` still PASS. After a toolcall, `handles` has a row; `axis.toolcall` carries `handle_id`. An `authority_change` bump then a retry with the old epoch must refuse `stale_epoch` and must not exec.
+
+---
+
 ## Later (not these PRs)
 
-5. SWE-bench one-lease (`flask-5014`)  
-6. `handle_id`, epoch fence, L4 signatures
+6. SWE-bench one-lease (`flask-5014`)  
+7. L4 signatures

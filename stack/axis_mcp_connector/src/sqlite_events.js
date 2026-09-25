@@ -22,6 +22,7 @@
 //                         result{exit, duration_ms, timed_out} }
 //   axis.session_end    { event, time, identity }
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
+//   handle_id on intent/outcome once the broker allocates a run handle
 //
 // AXIS is the sole syscall enforcement layer (Landlock + seccomp + netns).
 // admission.* is the pre-exec policy object (D2). decision is whether AXIS ran.
@@ -137,6 +138,7 @@ export function buildToolCall({
   trace,
   admission,
   commandId = null,
+  handleId = null,
 }) {
   assertJointDisposition({
     decision,
@@ -182,5 +184,6 @@ export function buildToolCall({
       : { exit: null, duration_ms: null, timed_out: false },
   };
   if (commandId) ev.command_id = commandId;
+  if (handleId) ev.handle_id = handleId;
   return ev;
 }

@@ -29,6 +29,7 @@
 //   lease_commands (command_id PRIMARY KEY) — apply-once, not a chain
 //   authority_history — authority chain; own prev_hash; not toolcalls
 //   envelopes (writer_lease_id, name) — M1 declared share; audience ⊆ writer cone.
+//   handles — one accepted run; broker-allocated handle_id; not a lease.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
@@ -45,6 +46,22 @@ export function hashEventData(data) {
   return createHash("sha256").update(String(data), "utf8").digest("hex");
 }
 
+function migrateHandles(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS handles (
+      handle_id TEXT PRIMARY KEY,
+      lease_id TEXT NOT NULL,
+      tenant TEXT,
+      fingerprint TEXT,
+      harness_id TEXT,
+      command_id TEXT UNIQUE,
+      lease_epoch INTEGER,
+      created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS handles_by_lease ON handles(lease_id);
+  `);
+}
+
 export class SqliteSink {
   #db = null;
   #insert = null;
@@ -53,6 +70,8 @@ export class SqliteSink {
   #writeTx = null;
   #dbPath;
   #leases = null;
+  #insertHandle = null;
+  #handleByCommand = null;
 
   constructor({ dbPath } = {}) {
     this.#dbPath = dbPath || process.env.AUDIT_DB || DEFAULT_DB;
@@ -72,11 +91,19 @@ export class SqliteSink {
       `);
       this.#leases = new LeaseAuthority(this.#db);
       migrateEnvelopes(this.#db);
+      migrateHandles(this.#db);
       this.#insert = this.#db.prepare(
         "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
       );
       this.#lastData = this.#db.prepare(
         "SELECT data FROM events ORDER BY id DESC LIMIT 1",
+      );
+      this.#insertHandle = this.#db.prepare(
+        `INSERT INTO handles (handle_id, lease_id, tenant, fingerprint, harness_id, command_id, lease_epoch, created_at)
+         VALUES (@handle_id, @lease_id, @tenant, @fingerprint, @harness_id, @command_id, @lease_epoch, @created_at)`,
+      );
+      this.#handleByCommand = this.#db.prepare(
+        "SELECT handle_id FROM handles WHERE command_id = ?",
       );
       this.#writeEvent = this.#db.transaction((event) => {
         this.#insertEventInner(event);
@@ -90,6 +117,8 @@ export class SqliteSink {
       this.#writeEvent = null;
       this.#writeTx = null;
       this.#leases = null;
+      this.#insertHandle = null;
+      this.#handleByCommand = null;
       console.error("[sqlite-sink] init failed:", e.message || e);
     }
   }
@@ -223,6 +252,40 @@ export class SqliteSink {
     }
   }
 
+  /**
+   * Broker-allocated handle for one accepted run. handle_id without lease_id fails.
+   * Same command_id reuses the handle (submit idempotency). Must run in write tx.
+   */
+  insertHandleNested(row) {
+    if (!this.#insertHandle) {
+      throw new Error("handle store unavailable");
+    }
+    const lease_id = String(row?.lease_id || "").trim();
+    if (!lease_id) {
+      throw new Error("handle_id without lease_id");
+    }
+    const command_id = row.command_id ? String(row.command_id) : null;
+    if (command_id && this.#handleByCommand) {
+      const existing = this.#handleByCommand.get(command_id);
+      if (existing?.handle_id) return existing.handle_id;
+    }
+    const handle_id = String(row.handle_id || "").trim();
+    if (!handle_id) {
+      throw new Error("handle_id required");
+    }
+    this.#insertHandle.run({
+      handle_id,
+      lease_id,
+      tenant: row.tenant ? String(row.tenant) : null,
+      fingerprint: row.fingerprint ? String(row.fingerprint) : command_id,
+      harness_id: row.harness_id ? String(row.harness_id) : null,
+      command_id,
+      lease_epoch: row.lease_epoch ?? null,
+      created_at: row.created_at ?? Date.now() / 1000,
+    });
+    return handle_id;
+  }
+
   /** Insert one event synchronously. Stamps prev_hash. Never throws. */
   emit(event) {
     try {
@@ -246,6 +309,8 @@ export class SqliteSink {
         this.#writeEvent = null;
         this.#writeTx = null;
         this.#leases = null;
+        this.#insertHandle = null;
+        this.#handleByCommand = null;
       }
     } catch {
       /* best-effort */

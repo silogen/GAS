@@ -38,6 +38,7 @@ function blockedText(blockReason, admissionDecision) {
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
+    blockReason === "stale_epoch" ||
     blockReason === "cross_lease_state"
   ) {
     return BLOCKED_POLICY;
@@ -129,6 +130,7 @@ export async function handleRun({
   let receipt = null;
   let authorityStoreOk;
   let leaseRevoked;
+  let staleEpoch = false;
   let crossLeaseState = false;
   let admission = null;
 
@@ -152,6 +154,7 @@ export async function handleRun({
   if (brokered) {
     authorityStoreOk = brokered.authorityStoreOk;
     leaseRevoked = brokered.leaseRevoked;
+    staleEpoch = brokered.staleEpoch === true;
     crossLeaseState = brokered.crossLeaseState;
     receipt = brokered.receipt;
     admission = brokered.admission;
@@ -194,6 +197,7 @@ export async function handleRun({
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       leaseRevoked,
+      staleEpoch,
       crossLeaseState,
       policyDigest,
       approver,
@@ -272,6 +276,7 @@ export async function handleRun({
     trace,
     admission: admission.policyAdmission,
     commandId: receipt?.command_id,
+    handleId: receipt?.handle_id,
   });
   const durable = emitDurable({
     sqliteSink: sink,

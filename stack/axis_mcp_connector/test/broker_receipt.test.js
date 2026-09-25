@@ -69,8 +69,11 @@ test("broker: receipt before AXIS; intent then outcome on events chain", async (
     assert.equal(execCalls, 1);
     assert.equal(out.ran, true);
     assert.ok(out.receipt?.command_id);
+    assert.ok(out.receipt.handle_id);
+    assert.notEqual(out.receipt.handle_id, out.receipt.lease_id);
     assert.equal(out.receipt.lease_id, "L101");
     assert.equal(out.event.command_id, out.receipt.command_id);
+    assert.equal(out.event.handle_id, out.receipt.handle_id);
 
     const db = new Database(dbPath, { readonly: true });
     const rows = db.prepare("SELECT id, event, data FROM events ORDER BY id").all();
@@ -83,7 +86,14 @@ test("broker: receipt before AXIS; intent then outcome on events chain", async (
     const outcomeBody = JSON.parse(outcome.data);
     assert.equal(intentBody.command_id, out.receipt.command_id);
     assert.equal(outcomeBody.command_id, out.receipt.command_id);
+    assert.equal(intentBody.handle_id, out.receipt.handle_id);
+    assert.equal(outcomeBody.handle_id, out.receipt.handle_id);
     assert.equal(outcomeBody.prev_hash, hashEventData(intent.data));
+
+    const handle = db
+      .prepare("SELECT lease_id, handle_id FROM handles WHERE handle_id = ?")
+      .get(out.receipt.handle_id);
+    assert.equal(handle.lease_id, "L101");
 
     const auth = db
       .prepare("SELECT id, op, data FROM authority_history ORDER BY id")
