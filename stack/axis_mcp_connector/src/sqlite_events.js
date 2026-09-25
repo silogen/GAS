@@ -135,6 +135,7 @@ export function buildToolCall({
   result,
   trace,
   admission,
+  commandId = null,
 }) {
   assertJointDisposition({
     decision,
@@ -146,7 +147,7 @@ export function buildToolCall({
   const lineage = identity.lineageFields
     ? identity.lineageFields()
     : lineageEventFields(identity.lineage);
-  return {
+  const ev = {
     event: "axis.toolcall",
     time: nowEpoch(),
     ...otelEnvelope({
@@ -179,4 +180,6 @@ export function buildToolCall({
         }
       : { exit: null, duration_ms: null, timed_out: false },
   };
+  if (commandId) ev.command_id = commandId;
+  return ev;
 }

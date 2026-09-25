@@ -1,0 +1,212 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Desk broker: the only authority writer for AUDIT_DB.
+// Gateway presents identity + command_id. This module commits STATE +
+// authority-chain extend + EVENTS intent, then returns a receipt.
+// No receipt → handleRun must not call AXIS.
+//
+// Not in this PR: wallet, handle_id mint, epoch fence as a new refuse,
+// L3 quote, Jev, caller-allocated UUID removal.
+
+import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
+import {
+  auditRequired,
+  envFlag,
+  planAdmission,
+} from "./disposition.js";
+
+export function runCommandId(session, seq) {
+  return `run:${session}:${seq}`;
+}
+
+function storeDown(result) {
+  return (
+    result && result.ok === false && result.code === LEASE_CODE.store_unavailable
+  );
+}
+
+function blockedAdmit(env, extra = {}) {
+  return planAdmission({
+    sinkOk: extra.sinkOk !== false,
+    auditRequired: auditRequired(env),
+    policyWouldDeny: extra.policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+    guardUnavailable: extra.guardUnavailable === true,
+    requireApproval:
+      extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+    leaseRevoked: extra.leaseRevoked === true,
+    crossLeaseState: extra.crossLeaseState === true,
+    policyDigest: extra.policyDigest ?? null,
+    approver: extra.approver ?? null,
+  });
+}
+
+/**
+ * One SQLite write: mint/renew (STATE + authority_history + lease_commands),
+ * optional M1 envelope, then EVENTS intent when the call may run.
+ * Returns null when the sink is not a ledger (unit-test memSink).
+ */
+export function commitRunAdmit(sink, args) {
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
+    return null;
+  }
+  const {
+    identity,
+    seq,
+    env = {},
+    argvRedacted,
+    trace = null,
+    shareRequest = null,
+    stateRoot = null,
+    policyWouldDeny = false,
+    guardUnavailable = false,
+    requireApproval = false,
+    policyDigest = null,
+    approver = null,
+  } = args;
+  const command_id = runCommandId(identity.session, seq);
+  const lease_id = identity.lineage.lease_id;
+  const parent_lease_id = identity.lineage.parent_lease_id ?? null;
+  const flags = {
+    policyWouldDeny,
+    guardUnavailable,
+    requireApproval,
+    policyDigest,
+    approver,
+  };
+
+  return sink.runInWriteTx(() => {
+    const mint = sink.applyLeaseNested({
+      command_id: env.AXIS_LEASE_MINT_COMMAND_ID || `mint:${lease_id}`,
+      op: LEASE_OP.mint,
+      lease_id,
+      parent_lease_id,
+    });
+    if (storeDown(mint)) {
+      return {
+        authorityStoreOk: false,
+        leaseRevoked: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+      };
+    }
+    if (!mint.ok) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: true,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, leaseRevoked: true }),
+      };
+    }
+    const renew = sink.applyLeaseNested({
+      command_id:
+        env.AXIS_LEASE_RENEW_COMMAND_ID || `renew:${identity.session}:${seq}`,
+      op: LEASE_OP.renew,
+      lease_id,
+      expected_epoch: identity.lineage.lease_epoch,
+    });
+    if (storeDown(renew)) {
+      return {
+        authorityStoreOk: false,
+        leaseRevoked: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+      };
+    }
+    if (!renew.ok) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: true,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, leaseRevoked: true }),
+      };
+    }
+    identity.lineage.lease_epoch = renew.lease.lease_epoch;
+
+    let crossLeaseState = false;
+    if (shareRequest) {
+      if (typeof sink.declareEnvelope !== "function") {
+        return {
+          authorityStoreOk: false,
+          leaseRevoked: false,
+          crossLeaseState: false,
+          receipt: null,
+          admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+        };
+      }
+      const declared = sink.declareEnvelope({
+        writer_lease_id: identity.lineage.lease_id,
+        name: shareRequest.name,
+        audience: shareRequest.audience,
+        sourceRelPath: shareRequest.sourceRelPath,
+        stateRoot,
+      });
+      if (declared.code === ENVELOPE_CODE.store_unavailable) {
+        return {
+          authorityStoreOk: false,
+          leaseRevoked: false,
+          crossLeaseState: false,
+          receipt: null,
+          admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+        };
+      }
+      if (!declared.ok) crossLeaseState = true;
+    }
+
+    const admission = planAdmission({
+      sinkOk: true,
+      auditRequired: auditRequired(env),
+      policyWouldDeny:
+        policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      leaseRevoked: false,
+      crossLeaseState,
+      policyDigest,
+      approver,
+    });
+
+    if (!admission.run) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: false,
+        crossLeaseState,
+        receipt: null,
+        admission,
+      };
+    }
+
+    sink.insertEvent({
+      event: "axis.toolcall.intent",
+      time: Date.now() / 1000,
+      command_id,
+      seq,
+      lease_id,
+      lease_epoch: identity.lineage.lease_epoch,
+      identity: identity.identityBlock(),
+      command: { seq, argv_redacted: argvRedacted },
+      admission: admission.policyAdmission,
+      trace_id: trace?.trace_id ?? null,
+    });
+
+    return {
+      authorityStoreOk: true,
+      leaseRevoked: false,
+      crossLeaseState,
+      receipt: {
+        command_id,
+        lease_id,
+        lease_epoch: identity.lineage.lease_epoch,
+        seq,
+      },
+      admission,
+    };
+  });
+}

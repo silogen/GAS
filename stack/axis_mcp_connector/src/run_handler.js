@@ -5,9 +5,9 @@
 // One `run` tool call: admit, maybe exec, emit. Extracted from server.js so
 // tests can inject a fake exec and prove AUDIT_REQUIRED never reaches AXIS.
 //
-// D2 classification + D3 renew-or-die on the lease graph. M1 lease workspace
-// (cwd) and declared envelopes. Lineage ids come from SessionIdentity (D1).
-// admission.* is not reshaped here.
+// Broker commits STATE + authority chain + EVENTS intent, then returns a
+// receipt. No receipt, no AXIS. Outcome axis.toolcall is a second EVENTS row
+// joined by command_id. memSink tests without a ledger keep the old skip path.
 
 import { redactCommand, formatToolResult } from "./axis.js";
 import { buildToolCall } from "./sqlite_events.js";
@@ -18,6 +18,7 @@ import {
   classifyToolCall,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
+import { commitRunAdmit } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import {
   ENVELOPE_CODE,
@@ -125,47 +126,79 @@ export async function handleRun({
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const sinkOk = Boolean(sink?.ok?.());
-  let { authorityStoreOk, leaseRevoked } = sinkOk
-    ? renewOrDie({ sink, identity, seq, env })
-    : { authorityStoreOk: false, leaseRevoked: false };
+  let receipt = null;
+  let authorityStoreOk;
+  let leaseRevoked;
+  let crossLeaseState = false;
+  let admission = null;
+
+  const brokered = sinkOk
+    ? commitRunAdmit(sink, {
+        identity,
+        seq,
+        env,
+        argvRedacted,
+        trace,
+        shareRequest,
+        stateRoot,
+        policyWouldDeny,
+        guardUnavailable,
+        requireApproval,
+        policyDigest,
+        approver,
+      })
+    : null;
+
+  if (brokered) {
+    authorityStoreOk = brokered.authorityStoreOk;
+    leaseRevoked = brokered.leaseRevoked;
+    crossLeaseState = brokered.crossLeaseState;
+    receipt = brokered.receipt;
+    admission = brokered.admission;
+  } else {
+    ({ authorityStoreOk, leaseRevoked } = sinkOk
+      ? renewOrDie({ sink, identity, seq, env })
+      : { authorityStoreOk: false, leaseRevoked: false });
+
+    if (shareRequest && sinkOk && authorityStoreOk && !leaseRevoked) {
+      if (typeof sink?.declareEnvelope !== "function") {
+        authorityStoreOk = false;
+      } else {
+        const declared = sink.declareEnvelope({
+          writer_lease_id: identity.lineage.lease_id,
+          name: shareRequest.name,
+          audience: shareRequest.audience,
+          sourceRelPath: shareRequest.sourceRelPath,
+          stateRoot,
+        });
+        if (declared.code === ENVELOPE_CODE.store_unavailable) {
+          authorityStoreOk = false;
+        } else if (!declared.ok) {
+          crossLeaseState = true;
+        }
+      }
+    }
+  }
 
   const cwd =
     stateRoot && identity?.lineage?.lease_id
       ? ensureLeaseWorkspace(stateRoot, identity.lineage.lease_id)
       : null;
 
-  let crossLeaseState = false;
-  if (shareRequest && sinkOk && authorityStoreOk && !leaseRevoked) {
-    if (typeof sink?.declareEnvelope !== "function") {
-      authorityStoreOk = false;
-    } else {
-      const declared = sink.declareEnvelope({
-        writer_lease_id: identity.lineage.lease_id,
-        name: shareRequest.name,
-        audience: shareRequest.audience,
-        sourceRelPath: shareRequest.sourceRelPath,
-        stateRoot,
-      });
-      if (declared.code === ENVELOPE_CODE.store_unavailable) {
-        authorityStoreOk = false;
-      } else if (!declared.ok) {
-        crossLeaseState = true;
-      }
-    }
+  if (!admission) {
+    admission = planAdmission({
+      sinkOk: sinkOk && authorityStoreOk,
+      auditRequired: auditRequired(env),
+      policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      leaseRevoked,
+      crossLeaseState,
+      policyDigest,
+      approver,
+    });
   }
-
-  const admission = planAdmission({
-    sinkOk: sinkOk && authorityStoreOk,
-    auditRequired: auditRequired(env),
-    policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
-    guardUnavailable,
-    requireApproval:
-      requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
-    leaseRevoked,
-    crossLeaseState,
-    policyDigest,
-    approver,
-  });
 
   const emitBlocked = (classified) => {
     const event = buildToolCall({
@@ -190,6 +223,7 @@ export async function handleRun({
       admission,
       event,
       durable,
+      receipt: null,
       mcpText: blockedText(
         classified.block_reason,
         admission.policyAdmission.decision,
@@ -201,6 +235,15 @@ export async function handleRun({
     const classified = classifyToolCall({
       admitted: false,
       blockReason: admission.block_reason,
+      result: null,
+    });
+    return emitBlocked(classified);
+  }
+
+  if (brokered && !receipt) {
+    const classified = classifyToolCall({
+      admitted: false,
+      blockReason: admission.block_reason || "audit_unavailable",
       result: null,
     });
     return emitBlocked(classified);
@@ -224,6 +267,7 @@ export async function handleRun({
     result,
     trace,
     admission: admission.policyAdmission,
+    commandId: receipt?.command_id,
   });
   const durable = emitDurable({
     sqliteSink: sink,
@@ -236,6 +280,7 @@ export async function handleRun({
     event,
     result,
     durable,
+    receipt,
     mcpText: formatToolResult(result),
   };
 }

@@ -10,7 +10,13 @@
 // Replay: command_id apply-once. Payload mismatch on the same id is fail-closed.
 // Fencing: renew and authority_change CAS on expected_epoch.
 // authority_change bumps lease_epoch. revoke does not.
+// Successful non-replay commands also append authority_history (own hash chain).
 // Node / OTEL are not written here.
+
+import {
+  bindAuthorityChain,
+  migrateAuthorityChain,
+} from "./authority_chain.js";
 
 export const LEASE_STATE = {
   ACTIVE: "ACTIVE",
@@ -101,6 +107,7 @@ export function migrateLeaseAuthority(db) {
       created_at       REAL NOT NULL
     );
   `);
+  migrateAuthorityChain(db);
   const cols = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   if (!cols.includes("state")) {
     db.exec("ALTER TABLE leases ADD COLUMN state TEXT NOT NULL DEFAULT 'ACTIVE'");
@@ -153,6 +160,7 @@ export class LeaseAuthority {
   #updateLease;
   #getCommand;
   #insertCommand;
+  #authority;
   #tx;
 
   constructor(db) {
@@ -184,6 +192,7 @@ export class LeaseAuthority {
         @command_id, @op, @lease_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
       )
     `);
+    this.#authority = bindAuthorityChain(db);
     this.#tx = db.transaction((cmd) => this.#applyInner(cmd));
   }
 
@@ -217,6 +226,16 @@ export class LeaseAuthority {
     }
   }
 
+  /** Same as apply, but must run inside an outer IMMEDIATE transaction. */
+  applyNested(cmd) {
+    if (!this.#db) return fail(LEASE_CODE.store_unavailable);
+    try {
+      return this.#applyInner(cmd);
+    } catch (e) {
+      return fail(LEASE_CODE.store_unavailable, { error: e.message || String(e) });
+    }
+  }
+
   #record(cmd, result) {
     this.#insertCommand.run({
       command_id: cmd.command_id,
@@ -229,6 +248,16 @@ export class LeaseAuthority {
       code: result.code,
       created_at: nowEpoch(),
     });
+    if (result.ok) {
+      this.#authority.append({
+        op: cmd.op,
+        lease_id: cmd.lease_id || "",
+        command_id: cmd.command_id,
+        lease_epoch: result.lease?.lease_epoch ?? null,
+        state: result.lease?.state ?? null,
+        code: result.code,
+      });
+    }
     return result;
   }
 

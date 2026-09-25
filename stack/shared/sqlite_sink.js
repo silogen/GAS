@@ -2,17 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Shared SQLite audit sink used by both the tool plane (axis_mcp_connector) and
-// the inference plane (lemonade_proxy).
+// Shared SQLite ledger used by both the tool plane (axis_mcp_connector) and
+// the inference plane (lemonade_proxy). Freeze: this file is the ledger;
+// the broker is the only authority writer.
 //
 // Both planes write to the SAME database file (AUDIT_DB) from separate processes,
 // so the sink opens in WAL journal mode with a busy_timeout — WAL lets a reader
 // and a writer coexist, and the busy_timeout makes a concurrent writer wait for
 // the lock instead of throwing SQLITE_BUSY and silently dropping an audit event.
 //
-// prev_hash is computed in the same IMMEDIATE transaction as the insert so two
-// writers cannot fork the chain. Genesis is null. This is a pointer, not a
-// signature and not cannot-omit (the sink stays fail-soft).
+// EVENTS prev_hash is computed in the same IMMEDIATE transaction as the insert so
+// two writers cannot fork the chain. Genesis is null. This is a pointer, not a
+// signature and not cannot-omit (the sink stays fail-soft for session_start).
+// mcp__run uses commitRunAdmit: no receipt, no AXIS.
 //
 // The constructor is fail-soft: if the DB can't be opened (bad path, read-only
 // dir, disk full) the sink degrades to a no-op that never throws, so an audit
@@ -22,9 +24,10 @@
 // Schema:
 //   events (id INTEGER PRIMARY KEY AUTOINCREMENT,
 //           time REAL, event TEXT, session TEXT, data TEXT)
-//   leases (lease_id TEXT PRIMARY KEY, parent_lease_id, lease_epoch, created_at,
-//           scope, budget, depth, expiry, state) — D3 authority snapshot.
-//   lease_commands (command_id PRIMARY KEY) — apply-once replay log, not on toolcalls.
+//           — EVENTS chain; prev_hash inside data
+//   leases — STATE snapshot (D3)
+//   lease_commands (command_id PRIMARY KEY) — apply-once, not a chain
+//   authority_history — authority chain; own prev_hash; not toolcalls
 //   envelopes (writer_lease_id, name) — M1 declared share; audience ⊆ writer cone.
 
 import { createHash } from "node:crypto";
@@ -47,6 +50,7 @@ export class SqliteSink {
   #insert = null;
   #lastData = null;
   #writeEvent = null;
+  #writeTx = null;
   #dbPath;
   #leases = null;
 
@@ -75,21 +79,16 @@ export class SqliteSink {
         "SELECT data FROM events ORDER BY id DESC LIMIT 1",
       );
       this.#writeEvent = this.#db.transaction((event) => {
-        const prev = this.#lastData.get();
-        event.prev_hash = prev ? hashEventData(prev.data) : null;
-        this.#insert.run(
-          event.time ?? Date.now() / 1000,
-          event.event ?? "unknown",
-          event.identity?.session ?? null,
-          JSON.stringify(event),
-        );
+        this.#insertEventInner(event);
       });
+      this.#writeTx = this.#db.transaction((fn) => fn());
     } catch (e) {
       // Fail-soft: degrade to a no-op sink; never crash the request path.
       this.#db = null;
       this.#insert = null;
       this.#lastData = null;
       this.#writeEvent = null;
+      this.#writeTx = null;
       this.#leases = null;
       console.error("[sqlite-sink] init failed:", e.message || e);
     }
@@ -120,6 +119,64 @@ export class SqliteSink {
       };
     }
     return this.#leases.apply(cmd);
+  }
+
+  /** Lease apply inside an outer runInWriteTx. */
+  applyLeaseNested(cmd) {
+    if (!this.#leases) {
+      return {
+        ok: false,
+        replay: false,
+        code: LEASE_CODE.store_unavailable,
+        lease: null,
+        error: "authority store unavailable",
+      };
+    }
+    return this.#leases.applyNested(cmd);
+  }
+
+  #insertEventInner(event) {
+    const prev = this.#lastData.get();
+    event.prev_hash = prev ? hashEventData(prev.data) : null;
+    this.#insert.run(
+      event.time ?? Date.now() / 1000,
+      event.event ?? "unknown",
+      event.identity?.session ?? null,
+      JSON.stringify(event),
+    );
+  }
+
+  /** Append one EVENTS row. Must run inside runInWriteTx (or emit's tx). */
+  insertEvent(event) {
+    this.#insertEventInner(event);
+  }
+
+  /**
+   * One IMMEDIATE write for broker admit (STATE + authority chain + intent).
+   * fn return value is returned to the caller.
+   */
+  runInWriteTx(fn) {
+    if (!this.#writeTx) {
+      return {
+        authorityStoreOk: false,
+        leaseRevoked: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: null,
+      };
+    }
+    try {
+      return this.#writeTx.immediate(fn);
+    } catch (e) {
+      console.error("[sqlite-sink] write tx failed:", e.message || e);
+      return {
+        authorityStoreOk: false,
+        leaseRevoked: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: null,
+      };
+    }
   }
 
   /**
@@ -187,6 +244,7 @@ export class SqliteSink {
         this.#insert = null;
         this.#lastData = null;
         this.#writeEvent = null;
+        this.#writeTx = null;
         this.#leases = null;
       }
     } catch {

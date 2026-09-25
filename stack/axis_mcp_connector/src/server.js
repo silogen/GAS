@@ -12,13 +12,10 @@
 // audit coverage.
 //
 // Per `run` call the pipeline is:
-//   1. identity   — ensure the session started (emit axis.session_start once);
-//                   assign a seq for this call.
-//   2. admit      — renew-or-die (D3) then planAdmission (D2). refuse /
-//                   require_approval / dead sink / drained parent / undeclared
-//                   cross-lease share never reach AXIS.
-//   3. axis       — if admitted, run under AXIS in the lease workspace (M1).
-//   4. sqlite     — axis.toolcall (lineage + admission + outcome) -> sink.
+//   1. identity   — session_start once; seq for this call.
+//   2. broker     — commit STATE + authority chain + EVENTS intent; receipt.
+//   3. axis       — only after receipt, in the lease workspace (M1).
+//   4. sqlite     — axis.toolcall outcome (same command_id) -> EVENTS chain.
 //   5. return the command output (or a [blocked] notice) to Claude Code.
 // On shutdown (stdin close / SIGTERM) emit axis.session_end.
 
