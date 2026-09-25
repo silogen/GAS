@@ -12,6 +12,12 @@
 
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
+import {
+  lookup as walletLookup,
+  remember as walletRemember,
+  walletKey,
+  walletPathFromAuditDb,
+} from "../../shared/wallet.js";
 
 /** A stable per-process session id. Honors an injected id (e.g. set by a
  *  supervising harness via AXIS_SESSION) so a single logical agent run can be
@@ -39,7 +45,21 @@ export class SessionIdentity {
     this.deviceId = (env.AXIS_DEVICE_ID || "").trim() || hostnameSafe();
     this.policySource = (env.AXIS_POLICY_SOURCE || "").trim() || "local-control";
     this.policyId = (env.AXIS_POLICY_ID || "").trim() || "coding-agent";
-    this.lineage = resolveLineage(env, { user: this.user });
+    this.walletPath =
+      String(env.AXIS_WALLET || "").trim() ||
+      walletPathFromAuditDb(env.AUDIT_DB);
+    this.workspace = String(env.AXIS_WORKSPACE || "").trim() || process.cwd();
+    this.walletKey = walletKey({
+      user: this.user,
+      tenant: this.tenant,
+      workspace: this.workspace,
+    });
+    const envLease = String(env.AXIS_LEASE_ID || "").trim();
+    const wallet = envLease
+      ? null
+      : walletLookup(this.walletPath, this.walletKey);
+    this.walletHit = Boolean(wallet);
+    this.lineage = resolveLineage(env, { user: this.user, wallet });
     this.leaseCreatedAt = Date.now() / 1000;
     this.started = false;
     this.ended = false;
@@ -65,6 +85,16 @@ export class SessionIdentity {
       tenant: this.tenant,
       device_id: this.deviceId,
     };
+  }
+
+  /** Persist last-used root. Not a grant. */
+  rememberWallet(receipt) {
+    const lease_id = receipt?.lease_id || this.lineage?.lease_id;
+    if (!lease_id) return false;
+    return walletRemember(this.walletPath, this.walletKey, {
+      lease_id,
+      campaign_id: this.lineage.campaign_id,
+    });
   }
 
   /** Mark the session started exactly once. Returns true the first time so the

@@ -32,3 +32,29 @@ test("resolveLineage child without AXIS_CAMPAIGN_ID is rejected", () => {
 test("lineageEventFields rejects a missing lease_id", () => {
   assert.throws(() => lineageEventFields({}), /lease_id/);
 });
+
+test("resolveLineage re-presents wallet root when AXIS_LEASE_ID is unset", () => {
+  const L = resolveLineage(
+    { AXIS_NODE_ID: "N1" },
+    { user: "alice", wallet: { lease_id: "L101", campaign_id: "L101" } },
+  );
+  assert.equal(L.lease_id, "L101");
+  assert.equal(L.campaign_id, "L101");
+});
+
+test("resolveLineage: AXIS_LEASE_ID wins over wallet", () => {
+  const L = resolveLineage(
+    { AXIS_LEASE_ID: "L202", AXIS_NODE_ID: "N1" },
+    { user: "alice", wallet: { lease_id: "L101", campaign_id: "L101" } },
+  );
+  assert.equal(L.lease_id, "L202");
+});
+
+test("resolveLineage child may take campaign_id from wallet", () => {
+  const L = resolveLineage(
+    { AXIS_LEASE_ID: "Lc", AXIS_PARENT_LEASE_ID: "Lr", AXIS_NODE_ID: "Nc" },
+    { user: "alice", wallet: { lease_id: "Lc", campaign_id: "Lr" } },
+  );
+  assert.equal(L.campaign_id, "Lr");
+  assert.equal(L.parent_lease_id, "Lr");
+});

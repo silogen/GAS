@@ -7,8 +7,8 @@
 // authority-chain extend + EVENTS intent, then returns a receipt.
 // No receipt → handleRun must not call AXIS.
 //
-// Not in this PR: wallet, handle_id mint, epoch fence as a new refuse,
-// L3 quote, Jev, caller-allocated UUID removal.
+// Wallet is a gateway disk pointer, not this writer. Not in this module:
+// handle_id mint, epoch fence as a new refuse, L3 quote, Jev.
 
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";

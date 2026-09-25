@@ -249,6 +249,10 @@ export async function handleRun({
     return emitBlocked(classified);
   }
 
+  if (receipt && typeof identity.rememberWallet === "function") {
+    identity.rememberWallet(receipt);
+  }
+
   const result = await exec(command, cwd ? { cwd } : {});
   const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
     admitted: true,

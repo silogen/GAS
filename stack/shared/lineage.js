@@ -22,17 +22,20 @@ function parseEpoch(raw) {
   return Number.isFinite(n) && n >= 1 ? n : 1;
 }
 
-/** Resolve lineage from env. Mints root ids when unset. */
-export function resolveLineage(env = {}, { user } = {}) {
+/** Resolve lineage from env. Wallet may re-present a root; it does not mint. */
+export function resolveLineage(env = {}, { user, wallet } = {}) {
   const parent_lease_id = trimOrNull(env.AXIS_PARENT_LEASE_ID);
   const parent_node_id = trimOrNull(env.AXIS_PARENT_NODE_ID);
-  const lease_id = trimOrNull(env.AXIS_LEASE_ID) || randomUUID();
+  const fromEnv = trimOrNull(env.AXIS_LEASE_ID);
+  const fromWallet = trimOrNull(wallet?.lease_id);
+  const lease_id = fromEnv || fromWallet || randomUUID();
   const node_id = trimOrNull(env.AXIS_NODE_ID) || randomUUID();
   const campaignEnv = trimOrNull(env.AXIS_CAMPAIGN_ID);
-  if (parent_lease_id && !campaignEnv) {
+  if (parent_lease_id && !campaignEnv && !trimOrNull(wallet?.campaign_id)) {
     throw new Error("child lease requires AXIS_CAMPAIGN_ID (root lease_id)");
   }
-  const campaign_id = campaignEnv || lease_id;
+  const campaign_id =
+    campaignEnv || trimOrNull(wallet?.campaign_id) || lease_id;
   const lease_epoch = parseEpoch(env.AXIS_LEASE_EPOCH);
   const actor = trimOrNull(env.AXIS_ACTOR) || user || "unknown";
   const principal = trimOrNull(env.AXIS_PRINCIPAL) || actor;

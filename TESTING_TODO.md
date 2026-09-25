@@ -1,0 +1,111 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Testing todo (Node + Halo)
+
+Do this in order when you have access. Do not export `ATTESTATION_CHOKEPOINT=verified`.
+
+Repo: `blueprints-fail-closed-door` (silogen/blueprints).  
+PRs are local only until you say to push.
+
+Start every Halo session:
+
+```bash
+cd platform-blueprints/deskside-secure-agent-gateway/stack
+source platforms/halo/env.sh
+nvm use 22
+export LEMONADE_PORT=23305
+```
+
+---
+
+## PR 1 — `deskside/broker-ledger-receipt` (`18f2b58`)
+
+Ledger + only writer + receipt. No wallet yet.
+
+### A. Node (any box with Node 22)
+
+```bash
+cd platform-blueprints/deskside-secure-agent-gateway/stack
+nvm use 22
+npm install --prefix . --no-audit --no-fund
+npm install --prefix axis_mcp_connector --no-audit --no-fund
+cd axis_mcp_connector
+npm test
+```
+
+Expect `broker_receipt.test.js` pass: intent row exists before exec; outcome `prev_hash` follows intent; `authority_history` genesis `prev_hash` is null; revoke does not exec.
+
+```bash
+cd ..
+bash scripts/ci_door.sh
+```
+
+Expect `[ci_door] PASS`.
+
+### B. Halo — wiring, then existing demos
+
+```bash
+make check-env
+make wiring
+make h0
+make act1
+```
+
+Expect `CAPABILITY DEMO ACT1: PASS` — L-A refused, L-B continues.
+
+Optional same branch:
+
+```bash
+make eval
+make act2
+make act3
+```
+
+Gaia (second host, same ledger file):
+
+```bash
+cd ../tests/agent_harness_integrations/gaia
+RUN_CC=0 bash run_gaia_integration.sh
+```
+
+SQLite checks after a `mcp__run`:
+
+```bash
+sqlite3 "$AUDIT_DB" "SELECT event FROM events ORDER BY id;"
+sqlite3 "$AUDIT_DB" "SELECT op, json_extract(data,'$.prev_hash') FROM authority_history ORDER BY id;"
+```
+
+You want `axis.toolcall.intent` before `axis.toolcall`, and authority ops `mint` / `renew` / `revoke` — not toolcalls.
+
+If Act I / 13/0 is green, this PR is ready to push.
+
+---
+
+## PR 2 — `deskside/gateway-wallet` (this branch)
+
+Wallet beside `AUDIT_DB`. Pointer only. Not a grant.
+
+### A. Node
+
+Same `npm test` as PR 1. Extra: `wallet.test.js` — second process with unset `AXIS_LEASE_ID` reuses the stored root; revoked wallet hit still refuses (no remint).
+
+### B. Halo
+
+```bash
+make wiring
+make act1
+```
+
+Then a reopen check: unset `AXIS_LEASE_ID`, new connector process, same `AUDIT_DB` + same user/tenant/workspace → same `lease_id` in the next `axis.toolcall`. Wallet file sits next to the db (`*.wallet.json`).
+
+---
+
+## Later (not these PRs)
+
+3. Tiny catalog + Simple Jev → `authorities[]`  
+4. SWE-bench one-lease (`flask-5014`)  
+5. `handle_id`, epoch fence, L4 signatures

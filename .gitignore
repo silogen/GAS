@@ -14,6 +14,9 @@ artifacts/
 # Node deps
 node_modules/
 
+# Gateway wallet: last-used root beside AUDIT_DB. Pointer, not a grant.
+*.wallet.json
+
 # The repo-root .gitignore has a Python-template `lib/` rule that also matches
 # tests/lib/, so re-include them.
 !tests/lib/
