@@ -17,11 +17,12 @@ import {
   buildPolicyAdmission,
 } from "../src/disposition.js";
 
-test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, stale_epoch, cross_lease_state", () => {
+test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease, stale_epoch, cross_lease_state", () => {
   assert.equal(BLOCK_REASON.policy, "policy");
   assert.equal(BLOCK_REASON.audit_unavailable, "audit_unavailable");
   assert.equal(BLOCK_REASON.guard_unavailable, "guard_unavailable");
   assert.equal(BLOCK_REASON.lease_revoked, "lease_revoked");
+  assert.equal(BLOCK_REASON.unknown_lease, "unknown_lease");
   assert.equal(BLOCK_REASON.stale_epoch, "stale_epoch");
   assert.equal(BLOCK_REASON.cross_lease_state, "cross_lease_state");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
@@ -31,6 +32,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, stale_epoch, 
     "lease_revoked",
     "policy",
     "stale_epoch",
+    "unknown_lease",
   ]);
 });
 
@@ -118,6 +120,36 @@ test("planAdmission: lease_revoked is refuse, not audit_unavailable", () => {
   assert.equal(blocked.block_reason, BLOCK_REASON.lease_revoked);
   assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
   assert.equal(blocked.policyAdmission.policy_digest, "sha256:cisco-replay");
+});
+
+test("planAdmission: unknown_lease is refuse, not lease_revoked", () => {
+  const blocked = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    unknownLease: true,
+  });
+  assert.equal(blocked.run, false);
+  assert.equal(blocked.block_reason, BLOCK_REASON.unknown_lease);
+  assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
+  assert.equal(blocked.policyAdmission.reason, "unknown_lease");
+  assert.notEqual(blocked.block_reason, BLOCK_REASON.lease_revoked);
+});
+
+test("planAdmission: lease_revoked beats unknown_lease; unknown_lease beats stale_epoch", () => {
+  const revoked = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseRevoked: true,
+    unknownLease: true,
+  });
+  assert.equal(revoked.block_reason, BLOCK_REASON.lease_revoked);
+  const unknown = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    unknownLease: true,
+    staleEpoch: true,
+  });
+  assert.equal(unknown.block_reason, BLOCK_REASON.unknown_lease);
 });
 
 test("planAdmission: stale_epoch is refuse, not lease_revoked", () => {
@@ -422,6 +454,11 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.lease_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.unknown_lease,
     },
     {
       decision: "block",

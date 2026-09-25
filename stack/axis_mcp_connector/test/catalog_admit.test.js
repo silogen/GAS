@@ -15,6 +15,7 @@ import { SessionIdentity } from "../src/identity.js";
 import { JsonlFallbackSink } from "../src/fallback_sink.js";
 import { handleRun } from "../src/run_handler.js";
 import { SqliteEventSink } from "../src/sqlite_events.js";
+import { LEASE_OP } from "../../shared/lease_authority.js";
 import { proposerView, questionsFromCatalog } from "../../shared/catalog.js";
 import {
   decideBroker,
@@ -105,6 +106,17 @@ test("held Remediation never gets a lease row; Investigation runs", async () => 
   const dbPath = join(dir, "audit.db");
   try {
     const sink = new SqliteEventSink({ dbPath });
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    sink.applyLeaseCommand({
+      command_id: "mint:L102",
+      op: LEASE_OP.mint,
+      lease_id: "L102",
+      parent_lease_id: "L101",
+    });
     const fallback = new JsonlFallbackSink({
       filePath: join(dir, "fallback.jsonl"),
     });

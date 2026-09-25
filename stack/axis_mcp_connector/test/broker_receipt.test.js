@@ -42,7 +42,7 @@ test("broker: receipt before AXIS; intent then outcome on events chain", async (
   try {
     const sink = new SqliteEventSink({ dbPath });
     const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
-    const id = identity("sess-receipt", { AXIS_LEASE_ID: "L101" });
+    const id = identity("sess-receipt", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir });
     let execCalls = 0;
     const out = await handleRun({
       command: "echo ok",
@@ -71,7 +71,8 @@ test("broker: receipt before AXIS; intent then outcome on events chain", async (
     assert.ok(out.receipt?.command_id);
     assert.ok(out.receipt.handle_id);
     assert.notEqual(out.receipt.handle_id, out.receipt.lease_id);
-    assert.equal(out.receipt.lease_id, "L101");
+    assert.equal(out.receipt.lease_id, id.lineage.lease_id);
+    assert.match(out.receipt.lease_id, /^[0-9a-f-]{36}$/);
     assert.equal(out.event.command_id, out.receipt.command_id);
     assert.equal(out.event.handle_id, out.receipt.handle_id);
 
@@ -93,7 +94,7 @@ test("broker: receipt before AXIS; intent then outcome on events chain", async (
     const handle = db
       .prepare("SELECT lease_id, handle_id FROM handles WHERE handle_id = ?")
       .get(out.receipt.handle_id);
-    assert.equal(handle.lease_id, "L101");
+    assert.equal(handle.lease_id, out.receipt.lease_id);
 
     const auth = db
       .prepare("SELECT id, op, data FROM authority_history ORDER BY id")

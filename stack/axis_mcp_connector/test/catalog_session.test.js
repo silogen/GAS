@@ -13,6 +13,7 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../src/identity.js";
 import { SqliteEventSink } from "../src/sqlite_events.js";
 import { runCatalogAdmit } from "../src/catalog_session.js";
+import { LEASE_OP } from "../../shared/lease_authority.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const JEV_REPLAY = join(HERE, "../../demos/jev_broker_poster/jev.replay.json");
@@ -38,7 +39,11 @@ test("AXIS_TASK unset skips Jev", async () => {
     const dbPath = join(dir, "audit.db");
     const sink = new SqliteEventSink({ dbPath });
     const id = identity(dir);
-    sink.ensureLease(id.leaseRecord());
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
     const out = await runCatalogAdmit({ sink, identity: id, env: {} });
     assert.equal(out.skipped, true);
     assert.equal(out.reason, "no_AXIS_TASK");
@@ -58,7 +63,11 @@ test("AXIS_TASK without replay or live returns error, mints nothing extra", asyn
     const dbPath = join(dir, "audit.db");
     const sink = new SqliteEventSink({ dbPath });
     const id = identity(dir);
-    sink.ensureLease(id.leaseRecord());
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
     const out = await runCatalogAdmit({
       sink,
       identity: id,
@@ -82,7 +91,11 @@ test("replay on session start: mint Investigation+Testing; hold Remediation", as
     const dbPath = join(dir, "audit.db");
     const sink = new SqliteEventSink({ dbPath });
     const id = identity(dir);
-    sink.ensureLease(id.leaseRecord());
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
     const out = await runCatalogAdmit({
       sink,
       identity: id,
@@ -125,7 +138,11 @@ test("consult veto on AXIS_TASK mints no children", async () => {
     const dbPath = join(dir, "audit.db");
     const sink = new SqliteEventSink({ dbPath });
     const id = identity(dir);
-    sink.ensureLease(id.leaseRecord());
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
     const out = await runCatalogAdmit({
       sink,
       identity: id,

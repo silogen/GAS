@@ -58,6 +58,7 @@ test("red-team: dead audit DB does not run the command and records audit_unavail
       AXIS_USER: "alice",
       AXIS_TENANT: "t",
       AXIS_DEVICE_ID: "d",
+      AXIS_LEASE_ID: "fail-closed-stamp",
     });
     const fallback = new JsonlFallbackSink({
       filePath: fallbackPath,
@@ -145,6 +146,7 @@ test("authority store_unavailable is audit_unavailable, never lease_revoked", as
       identity: new SessionIdentity({
         AXIS_SESSION: "sess-store-down",
         AXIS_USER: "alice",
+        AXIS_LEASE_ID: "store-down-stamp",
       }),
       seq: 0,
       trace: null,

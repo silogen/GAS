@@ -41,7 +41,8 @@ test("broker ignores AXIS_HANDLE_ID; handle_id is unique per run", async () => {
     const sink = new SqliteEventSink({ dbPath });
     const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
     const id = identity("sess-h", {
-      AXIS_LEASE_ID: "L101",
+      AUDIT_DB: dbPath,
+      AXIS_WORKSPACE: dir,
       AXIS_HANDLE_ID: "client-forged-H1",
     });
     const first = await handleRun({
@@ -79,7 +80,7 @@ test("stale_epoch is not lease_revoked; no new handle; re-grant then run", async
   try {
     const sink = new SqliteEventSink({ dbPath });
     const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
-    const id = identity("sess-stale", { AXIS_LEASE_ID: "L101" });
+    const id = identity("sess-stale", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir });
     const first = await handleRun({
       command: "echo ok",
       identity: id,
@@ -91,11 +92,12 @@ test("stale_epoch is not lease_revoked; no new handle; re-grant then run", async
     });
     assert.equal(first.ran, true);
     assert.equal(id.lineage.lease_epoch, 1);
+    const leaseId = first.receipt.lease_id;
 
     const bumped = sink.applyLeaseCommand({
-      command_id: "bump-L101",
+      command_id: "bump-root",
       op: LEASE_OP.authority_change,
-      lease_id: "L101",
+      lease_id: leaseId,
       expected_epoch: 1,
     });
     assert.equal(bumped.ok, true);
@@ -125,7 +127,7 @@ test("stale_epoch is not lease_revoked; no new handle; re-grant then run", async
     const db = new Database(dbPath, { readonly: true });
     const nHandles = db.prepare("SELECT COUNT(*) AS n FROM handles").get().n;
     assert.equal(nHandles, 1);
-    const live = sink.leases().get("L101");
+    const live = sink.leases().get(leaseId);
     assert.equal(live.lease_epoch, 2);
     db.close();
 

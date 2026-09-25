@@ -22,13 +22,14 @@ function parseEpoch(raw) {
   return Number.isFinite(n) && n >= 1 ? n : 1;
 }
 
-/** Resolve lineage from env. Wallet may re-present a root; it does not mint. */
+/** Resolve lineage from env. Wallet may re-present a root; it does not mint.
+ *  Omitted lease_id stays null until the broker allocates. */
 export function resolveLineage(env = {}, { user, wallet } = {}) {
   const parent_lease_id = trimOrNull(env.AXIS_PARENT_LEASE_ID);
   const parent_node_id = trimOrNull(env.AXIS_PARENT_NODE_ID);
   const fromEnv = trimOrNull(env.AXIS_LEASE_ID);
   const fromWallet = trimOrNull(wallet?.lease_id);
-  const lease_id = fromEnv || fromWallet || randomUUID();
+  const lease_id = fromEnv || fromWallet || null;
   const node_id = trimOrNull(env.AXIS_NODE_ID) || randomUUID();
   const campaignEnv = trimOrNull(env.AXIS_CAMPAIGN_ID);
   if (parent_lease_id && !campaignEnv && !trimOrNull(wallet?.campaign_id)) {

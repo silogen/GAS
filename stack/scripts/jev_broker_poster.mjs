@@ -171,6 +171,23 @@ async function main() {
 
   const Database = require("better-sqlite3");
   const sink = new SqliteEventSink({ dbPath });
+  sink.applyLeaseCommand({
+    command_id: "mint:L101",
+    op: LEASE_OP.mint,
+    lease_id: "L101",
+  });
+  sink.applyLeaseCommand({
+    command_id: "mint:L102",
+    op: LEASE_OP.mint,
+    lease_id: "L102",
+    parent_lease_id: "L101",
+  });
+  sink.applyLeaseCommand({
+    command_id: "mint:L103",
+    op: LEASE_OP.mint,
+    lease_id: "L103",
+    parent_lease_id: "L101",
+  });
   const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
 
   const root = await step({

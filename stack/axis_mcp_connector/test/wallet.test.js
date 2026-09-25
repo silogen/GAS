@@ -82,10 +82,7 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
     };
     const first = await handleRun({
       command: "echo ok",
-      identity: identity("sess-1", {
-        ...envBase,
-        AXIS_LEASE_ID: "L101",
-      }),
+      identity: identity("sess-1", envBase),
       seq: 0,
       sink,
       fallback,
@@ -93,7 +90,8 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
       exec: okExec,
     });
     assert.equal(first.ran, true);
-    assert.equal(first.receipt.lease_id, "L101");
+    const root = first.receipt.lease_id;
+    assert.ok(root);
 
     const walletPath = walletPathFromAuditDb(dbPath);
     const raw = JSON.parse(await readFile(walletPath, "utf8"));
@@ -101,11 +99,11 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
       user: "alice",
       tenant: "t",
       workspace: dir,
-    })].lease_id, "L101");
+    })].lease_id, root);
 
     const secondId = identity("sess-2", envBase);
     assert.equal(secondId.walletHit, true);
-    assert.equal(secondId.lineage.lease_id, "L101");
+    assert.equal(secondId.lineage.lease_id, root);
 
     const second = await handleRun({
       command: "echo again",
@@ -117,7 +115,7 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
       exec: okExec,
     });
     assert.equal(second.ran, true);
-    assert.equal(second.receipt.lease_id, "L101");
+    assert.equal(second.receipt.lease_id, root);
 
     const db = new Database(dbPath, { readonly: true });
     const rows = db
@@ -126,7 +124,7 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
       )
       .all();
     assert.ok(rows.length >= 4);
-    for (const r of rows) assert.equal(r.lease_id, "L101");
+    for (const r of rows) assert.equal(r.lease_id, root);
     db.close();
     sink.close();
   } finally {

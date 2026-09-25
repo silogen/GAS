@@ -97,9 +97,16 @@ export async function runTwoTreePoster({ workdir, env = process.env } = {}) {
   if (!sink.ok()) {
     throw new Error("sqlite sink failed to open");
   }
-  const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
   const auth = sink.leases();
-
+  auth.apply({ command_id: `mint:${ROOT_A}`, op: LEASE_OP.mint, lease_id: ROOT_A });
+  auth.apply({
+    command_id: `mint:${CHILD_A}`,
+    op: LEASE_OP.mint,
+    lease_id: CHILD_A,
+    parent_lease_id: ROOT_A,
+  });
+  auth.apply({ command_id: `mint:${ROOT_B}`, op: LEASE_OP.mint, lease_id: ROOT_B });
+  const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
   const idA = new SessionIdentity({
     AXIS_SESSION: "tree-a",
     AXIS_USER: "alice",

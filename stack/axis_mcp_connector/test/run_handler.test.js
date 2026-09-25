@@ -34,6 +34,7 @@ function identity(session) {
     AXIS_USER: "alice",
     AXIS_TENANT: "t",
     AXIS_DEVICE_ID: "d",
+    AXIS_LEASE_ID: "mem-stamp",
   });
 }
 
@@ -306,6 +307,9 @@ test("handleRun: sibling envelope declare is refuse cross_lease_state and does n
     const { mkdir } = await import("node:fs/promises");
     const sink = new SqliteEventSink({ dbPath });
     const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+    const { LEASE_OP } = await import("../../shared/lease_authority.js");
+    sink.applyLeaseCommand({ command_id: "mint:L-A", op: LEASE_OP.mint, lease_id: "L-A" });
+    sink.applyLeaseCommand({ command_id: "mint:L-B", op: LEASE_OP.mint, lease_id: "L-B" });
     const idA = new SessionIdentity({
       AXIS_SESSION: "m1-a",
       AXIS_USER: "alice",

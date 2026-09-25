@@ -34,6 +34,7 @@ import {
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
+import { commitLineageStart } from "./broker.js";
 import {
   JsonlFallbackSink,
   defaultFallbackPath,
@@ -69,13 +70,28 @@ async function ensureSessionStarted() {
       const extra = {};
       if (gating_attested !== undefined) extra.gating_attested = gating_attested;
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
-      sink.ensureLease(identity.leaseRecord());
-      sink.emit(buildSessionStart(identity, extra));
-      identity.catalogAdmit = await runCatalogAdmit({
-        sink,
+      const started = commitLineageStart(sink, {
         identity,
         env: process.env,
       });
+      if (started && !started.ok) {
+        log("lineage start failed:", started.code);
+        identity.catalogAdmit = {
+          skipped: true,
+          reason: started.code || "unknown_lease",
+          authorities: [],
+        };
+      } else if (started?.ok && typeof identity.rememberWallet === "function") {
+        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+      }
+      sink.emit(buildSessionStart(identity, extra));
+      if (!identity.catalogAdmit) {
+        identity.catalogAdmit = await runCatalogAdmit({
+          sink,
+          identity,
+          env: process.env,
+        });
+      }
       if (identity.catalogAdmit?.error) {
         log("catalog admit failed:", identity.catalogAdmit.error);
       } else if (!identity.catalogAdmit?.skipped) {

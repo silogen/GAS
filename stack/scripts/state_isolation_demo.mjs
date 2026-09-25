@@ -115,6 +115,14 @@ export async function runStateIsolationDemo({ workdir, env = process.env } = {})
   if (!sink.ok()) {
     throw new Error("sqlite sink failed to open");
   }
+  sink.applyLeaseCommand({ command_id: `mint:${ROOT_A}`, op: LEASE_OP.mint, lease_id: ROOT_A });
+  sink.applyLeaseCommand({
+    command_id: `mint:${CHILD_A}`,
+    op: LEASE_OP.mint,
+    lease_id: CHILD_A,
+    parent_lease_id: ROOT_A,
+  });
+  sink.applyLeaseCommand({ command_id: `mint:${ROOT_B}`, op: LEASE_OP.mint, lease_id: ROOT_B });
   const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
 
   const idA = new SessionIdentity({

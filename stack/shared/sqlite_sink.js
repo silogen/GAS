@@ -14,7 +14,7 @@
 // EVENTS prev_hash is computed in the same IMMEDIATE transaction as the insert so
 // two writers cannot fork the chain. Genesis is null. This is a pointer, not a
 // signature and not cannot-omit (the sink stays fail-soft for session_start).
-// mcp__run uses commitRunAdmit: no receipt, no AXIS.
+// mcp__run uses commitRunAdmit: no receipt, no AXIS. Root mint is commitLineageStart.
 //
 // The constructor is fail-soft: if the DB can't be opened (bad path, read-only
 // dir, disk full) the sink degrades to a no-op that never throws, so an audit
@@ -33,7 +33,7 @@
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
+import { LeaseAuthority, LEASE_CODE } from "./lease_authority.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -234,21 +234,6 @@ export class SqliteSink {
         code: ENVELOPE_CODE.store_unavailable,
         error: e.message || String(e),
       };
-    }
-  }
-
-  /** Bootstrap mint for a D1 identity row. Not INSERT OR IGNORE. Never throws. */
-  ensureLease(row) {
-    try {
-      if (!this.#leases || !row?.lease_id) return;
-      this.#leases.apply({
-        command_id: `mint:${row.lease_id}`,
-        op: LEASE_OP.mint,
-        lease_id: row.lease_id,
-        parent_lease_id: row.parent_lease_id ?? null,
-      });
-    } catch (e) {
-      console.error("[sqlite-sink] ensureLease failed:", e.message || e);
     }
   }
 

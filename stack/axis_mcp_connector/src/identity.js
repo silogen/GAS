@@ -60,11 +60,26 @@ export class SessionIdentity {
       : walletLookup(this.walletPath, this.walletKey);
     this.walletHit = Boolean(wallet);
     this.lineage = resolveLineage(env, { user: this.user, wallet });
+    this.lineageBound = false;
     this.leaseCreatedAt = Date.now() / 1000;
     this.started = false;
     this.ended = false;
     this.seq = 0;
     this.catalogAdmit = null;
+  }
+
+  /** Bind a broker start/lookup return. Does not mint. */
+  bindLease(lease) {
+    if (!lease?.lease_id) {
+      throw new Error("bindLease requires lease_id");
+    }
+    this.lineage.lease_id = lease.lease_id;
+    this.lineage.parent_lease_id = lease.parent_lease_id ?? null;
+    this.lineage.lease_epoch = lease.lease_epoch;
+    if (!this.lineage.campaign_id) {
+      this.lineage.campaign_id = lease.parent_lease_id ?? lease.lease_id;
+    }
+    this.lineageBound = true;
   }
 
   /** D1 references stamped on every axis.toolcall. */

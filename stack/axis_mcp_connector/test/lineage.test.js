@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { lineageEventFields, resolveLineage } from "../../shared/lineage.js";
 
-test("resolveLineage mints a root: campaign_id is lease_id, parents null", () => {
+test("resolveLineage presents an env root: campaign_id is lease_id, parents null", () => {
   const L = resolveLineage({ AXIS_LEASE_ID: "L1", AXIS_NODE_ID: "N1" }, { user: "alice" });
   assert.equal(L.lease_id, "L1");
   assert.equal(L.campaign_id, "L1");
@@ -31,6 +31,12 @@ test("resolveLineage child without AXIS_CAMPAIGN_ID is rejected", () => {
 
 test("lineageEventFields rejects a missing lease_id", () => {
   assert.throws(() => lineageEventFields({}), /lease_id/);
+});
+
+test("resolveLineage does not mint when env and wallet are empty", () => {
+  const L = resolveLineage({ AXIS_NODE_ID: "N1" }, { user: "alice" });
+  assert.equal(L.lease_id, null);
+  assert.equal(L.campaign_id, null);
 });
 
 test("resolveLineage re-presents wallet root when AXIS_LEASE_ID is unset", () => {

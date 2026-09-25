@@ -17,6 +17,7 @@ import {
   buildToolCall,
 } from "../src/sqlite_events.js";
 import { hashEventData } from "../../shared/sqlite_sink.js";
+import { LEASE_OP } from "../../shared/lease_authority.js";
 
 const ADMIT = {
   decision: "admit",
@@ -34,6 +35,8 @@ function id() {
     AXIS_DEVICE_ID: "dev-7",
     AXIS_POLICY_SOURCE: "local-control",
     AXIS_POLICY_ID: "coding-agent",
+    AXIS_LEASE_ID: "lease-stamp",
+    AXIS_NODE_ID: "node-stamp",
   });
 }
 
@@ -425,23 +428,21 @@ test("SqliteEventSink: prev_hash chains events; leases table walks two trees", a
   try {
     const sink = new SqliteEventSink({ dbPath });
 
-    sink.ensureLease({
+    sink.applyLeaseCommand({
+      command_id: "mint:L-A",
+      op: LEASE_OP.mint,
       lease_id: "L-A",
-      parent_lease_id: null,
-      lease_epoch: 1,
-      created_at: 1,
     });
-    sink.ensureLease({
+    sink.applyLeaseCommand({
+      command_id: "mint:L-A-child",
+      op: LEASE_OP.mint,
       lease_id: "L-A-child",
       parent_lease_id: "L-A",
-      lease_epoch: 1,
-      created_at: 2,
     });
-    sink.ensureLease({
+    sink.applyLeaseCommand({
+      command_id: "mint:L-B",
+      op: LEASE_OP.mint,
       lease_id: "L-B",
-      parent_lease_id: null,
-      lease_epoch: 1,
-      created_at: 3,
     });
 
     const a = new SessionIdentity({

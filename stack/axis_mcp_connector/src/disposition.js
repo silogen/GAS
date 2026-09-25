@@ -9,7 +9,8 @@
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
-//                           lease_revoked | stale_epoch | cross_lease_state
+//                           lease_revoked | unknown_lease | stale_epoch |
+//                           cross_lease_state
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -17,8 +18,8 @@
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > guard_unavailable > lease_revoked > stale_epoch >
-//   cross_lease_state > require_approval > policy
+//   audit_unavailable > guard_unavailable > lease_revoked > unknown_lease >
+//   stale_epoch > cross_lease_state > require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
@@ -28,6 +29,8 @@
 // admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
 // lease_revoked is D3: next renew refused. Server passes it when the lease
 // graph says so. Store down is never lease_revoked.
+// unknown_lease is start/lookup miss: presented id is not in STATE. Not a mint.
+// Never upsert. Never honor a caller UUID as new work.
 // stale_epoch is G2 fencing: last-granted expected_epoch ≠ this node's ledger
 // epoch. Parent revoke is lease_revoked, not stale_epoch.
 // cross_lease_state is M1: gateway-mediated undeclared share. AXIS Landlock
@@ -40,6 +43,7 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   guard_unavailable: "guard_unavailable",
   lease_revoked: "lease_revoked",
+  unknown_lease: "unknown_lease",
   stale_epoch: "stale_epoch",
   cross_lease_state: "cross_lease_state",
 };
@@ -151,6 +155,7 @@ function infraAdmission(reason) {
  *   guardUnavailable?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   unknownLease?: boolean,
  *   staleEpoch?: boolean,
  *   crossLeaseState?: boolean,
  *   policyDigest?: string | null,
@@ -164,6 +169,7 @@ export function planAdmission({
   guardUnavailable = false,
   requireApproval = false,
   leaseRevoked = false,
+  unknownLease = false,
   staleEpoch = false,
   crossLeaseState = false,
   policyDigest = null,
@@ -198,6 +204,20 @@ export function planAdmission({
       policyAdmission: buildPolicyAdmission({
         decision: ADMISSION_DECISION.refuse,
         reason: "lease_revoked",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  if (unknownLease) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.unknown_lease,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "unknown_lease",
         policy_digest: policyDigest,
         approver: null,
       }),

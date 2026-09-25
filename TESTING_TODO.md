@@ -166,7 +166,7 @@ export JEV_LIVE=1
 
 ---
 
-## PR 5 — `deskside/handle-epoch-fence` (this branch)
+## PR 5 — `deskside/handle-epoch-fence`
 
 Broker-allocated `handle_id` per accepted run. Epoch fence: last-granted `expected_epoch` vs ledger. Mismatch is `stale_epoch`, not `lease_revoked`. Revoke is still `lease_revoked`. Gateway `AXIS_HANDLE_ID` is ignored.
 
@@ -180,7 +180,21 @@ Same `npm test`. Extra: `handle_epoch.test.js`.
 
 ---
 
+## PR 6 — `deskside/broker-root-mint` (this branch)
+
+Broker allocates the genesis `lease_id`. Gateway/connector/wallet do not mint. Presented id is lookup. Missing presented id is `unknown_lease` (not `lease_revoked`, not upsert).
+
+### A. Node
+
+Same `npm test`. Extra: `broker_root.test.js`.
+
+### B. Halo (when you have it)
+
+`make act1` still PASS (scripted L-A/L-B are seeded, then looked up). Unset `AXIS_LEASE_ID` + empty wallet → new UUID in `leases` and the receipt. Present a never-seen id → `unknown_lease`, no new row.
+
+---
+
 ## Later (not these PRs)
 
-6. SWE-bench one-lease (`flask-5014`)  
-7. L4 signatures
+7. SWE-bench one-lease (`flask-5014`)  
+8. L4 signatures

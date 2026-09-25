@@ -78,6 +78,16 @@ test("end before start returns false", () => {
   assert.equal(id.end(), false);
 });
 
+test("omitted AXIS_LEASE_ID leaves lease_id null until broker start", () => {
+  const id = new SessionIdentity({
+    AXIS_SESSION: "sess-1",
+    AXIS_USER: "alice",
+    AXIS_NODE_ID: "node-root",
+  });
+  assert.equal(id.lineage.lease_id, null);
+  assert.equal(id.lineageBound, false);
+});
+
 test("root lineage: campaign_id equals lease_id, actor equals principal", () => {
   const id = new SessionIdentity({
     AXIS_SESSION: "sess-1",

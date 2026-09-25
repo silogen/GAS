@@ -18,7 +18,7 @@ import {
   classifyToolCall,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
-import { commitRunAdmit } from "./broker.js";
+import { commitLineageStart, commitRunAdmit } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import {
   ENVELOPE_CODE,
@@ -38,6 +38,7 @@ function blockedText(blockReason, admissionDecision) {
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
+    blockReason === "unknown_lease" ||
     blockReason === "stale_epoch" ||
     blockReason === "cross_lease_state"
   ) {
@@ -57,21 +58,8 @@ function storeDown(result) {
 
 function renewOrDie({ sink, identity, seq, env }) {
   const lease_id = identity.lineage.lease_id;
-  const parent_lease_id = identity.lineage.parent_lease_id ?? null;
-  const mint = applyLease(sink, {
-    command_id: env.AXIS_LEASE_MINT_COMMAND_ID || `mint:${lease_id}`,
-    op: LEASE_OP.mint,
-    lease_id,
-    parent_lease_id,
-  });
-  if (mint === null) {
-    return { authorityStoreOk: true, leaseRevoked: false };
-  }
-  if (storeDown(mint)) {
-    return { authorityStoreOk: false, leaseRevoked: false };
-  }
-  if (!mint.ok) {
-    return { authorityStoreOk: true, leaseRevoked: true };
+  if (!lease_id) {
+    return { authorityStoreOk: true, leaseRevoked: false, unknownLease: true };
   }
   const renew = applyLease(sink, {
     command_id: env.AXIS_LEASE_RENEW_COMMAND_ID || `renew:${identity.session}:${seq}`,
@@ -79,14 +67,22 @@ function renewOrDie({ sink, identity, seq, env }) {
     lease_id,
     expected_epoch: identity.lineage.lease_epoch,
   });
+  if (renew === null) {
+    return { authorityStoreOk: true, leaseRevoked: false, unknownLease: false };
+  }
   if (storeDown(renew)) {
-    return { authorityStoreOk: false, leaseRevoked: false };
+    return { authorityStoreOk: false, leaseRevoked: false, unknownLease: false };
   }
   if (!renew.ok) {
-    return { authorityStoreOk: true, leaseRevoked: true };
+    const missing = renew.code === LEASE_CODE.not_found;
+    return {
+      authorityStoreOk: true,
+      leaseRevoked: !missing && renew.code !== LEASE_CODE.epoch_mismatch,
+      unknownLease: missing,
+    };
   }
   identity.lineage.lease_epoch = renew.lease.lease_epoch;
-  return { authorityStoreOk: true, leaseRevoked: false };
+  return { authorityStoreOk: true, leaseRevoked: false, unknownLease: false };
 }
 
 /**
@@ -130,11 +126,47 @@ export async function handleRun({
   let receipt = null;
   let authorityStoreOk;
   let leaseRevoked;
+  let unknownLease = false;
   let staleEpoch = false;
   let crossLeaseState = false;
   let admission = null;
 
-  const brokered = sinkOk
+  const started = sinkOk ? commitLineageStart(sink, { identity, env }) : null;
+  if (started && !started.ok) {
+    if (started.code === LEASE_CODE.store_unavailable) {
+      authorityStoreOk = false;
+      leaseRevoked = false;
+      admission = planAdmission({
+        sinkOk: false,
+        auditRequired: auditRequired(env),
+        policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+        guardUnavailable,
+        requireApproval:
+          requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+        policyDigest,
+        approver,
+      });
+    } else {
+      unknownLease = true;
+      authorityStoreOk = true;
+      leaseRevoked = false;
+      admission = planAdmission({
+        sinkOk: true,
+        auditRequired: auditRequired(env),
+        unknownLease: true,
+        policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+        guardUnavailable,
+        requireApproval:
+          requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+        policyDigest,
+        approver,
+      });
+    }
+  } else if (started?.ok && typeof identity.rememberWallet === "function") {
+    identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+  }
+
+  const brokered = sinkOk && !unknownLease && !(started && !started.ok)
     ? commitRunAdmit(sink, {
         identity,
         seq,
@@ -154,14 +186,15 @@ export async function handleRun({
   if (brokered) {
     authorityStoreOk = brokered.authorityStoreOk;
     leaseRevoked = brokered.leaseRevoked;
+    unknownLease = brokered.unknownLease === true;
     staleEpoch = brokered.staleEpoch === true;
     crossLeaseState = brokered.crossLeaseState;
     receipt = brokered.receipt;
     admission = brokered.admission;
-  } else {
-    ({ authorityStoreOk, leaseRevoked } = sinkOk
+  } else if (!admission) {
+    ({ authorityStoreOk, leaseRevoked, unknownLease = false } = sinkOk
       ? renewOrDie({ sink, identity, seq, env })
-      : { authorityStoreOk: false, leaseRevoked: false });
+      : { authorityStoreOk: false, leaseRevoked: false, unknownLease: false });
 
     if (shareRequest && sinkOk && authorityStoreOk && !leaseRevoked) {
       if (typeof sink?.declareEnvelope !== "function") {
@@ -197,6 +230,7 @@ export async function handleRun({
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       leaseRevoked,
+      unknownLease,
       staleEpoch,
       crossLeaseState,
       policyDigest,
