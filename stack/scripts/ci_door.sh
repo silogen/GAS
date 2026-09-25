@@ -148,6 +148,11 @@ need "$STACK/axis_mcp_connector/src/identity.js" "walletLookup"
 need "$STACK/axis_mcp_connector/src/run_handler.js" "rememberWallet"
 need "$CONN/test/wallet.test.js" "revoked wallet hit still refuses"
 need "$ROOT/TESTING_TODO.md" "nvm use 22"
+need "$STACK/catalog/deskside.catalog.json" "authority_boundary"
+need "$STACK/shared/catalog.js" "label names and descriptions only"
+need "$STACK/shared/catalog_admit.js" "catalog_require_approval"
+need "$STACK/axis_mcp_connector/test/catalog_admit.test.js" "selector does not mint"
+need "$SCRIPTS/jev_broker_poster.mjs" "Remediation must never mint"
 
 PIN="$STACK/platforms/halo/axis-policy-native.digest"
 YAML="$STACK/platforms/halo/axis-policy-native.yaml"
@@ -176,6 +181,11 @@ fi
 
 if ! node "$SCRIPTS/eval_work_preservation_metrics.mjs" --self-test; then
   echo "[ci_door] FAIL: work-preservation metrics self-test" >&2
+  exit 1
+fi
+
+if ! node "$SCRIPTS/jev_broker_poster.mjs"; then
+  echo "[ci_door] FAIL: jev_broker_poster replay" >&2
   exit 1
 fi
 

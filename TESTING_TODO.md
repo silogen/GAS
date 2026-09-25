@@ -85,7 +85,7 @@ If Act I / 13/0 is green, this PR is ready to push.
 
 ---
 
-## PR 2 — `deskside/gateway-wallet` (this branch)
+## PR 2 — `deskside/gateway-wallet`
 
 Wallet beside `AUDIT_DB`. Pointer only. Not a grant.
 
@@ -104,8 +104,45 @@ Then a reopen check: unset `AXIS_LEASE_ID`, new connector process, same `AUDIT_D
 
 ---
 
+## PR 3 — `deskside/catalog-jev` (this branch)
+
+Tiny authored catalog. Simple Jev / labelled replay selects labels only.
+
+### A. Node (no network)
+
+Same `npm test` as PR 2. Extra: `catalog_admit.test.js` — proposer never sees envelopes; Remediation never mints.
+
+```bash
+cd platform-blueprints/deskside-secure-agent-gateway/stack
+node scripts/jev_broker_poster.mjs
+```
+
+Expect `jev-broker poster: PASS` — mint Investigation+Testing, hold Remediation, fold Research, then revoke Testing while Investigation continues.
+
+```bash
+bash scripts/ci_door.sh
+```
+
+### B. Optional live selector (network)
+
+```bash
+node scripts/jev_broker_poster.mjs --live ./artifacts/jev-live
+```
+
+Simple Jev if no TypeSafe key. Not calibrated Jev weights. Invariants still hold (Remediation never mints). Live scores may skip a label; that is not a broker bug.
+
+### C. Halo (when you have it)
+
+```bash
+make wiring
+make act1
+```
+
+Act I stays scripted on this PR. Catalog/Jev is the poster, not a replacement for `make act1`.
+
+---
+
 ## Later (not these PRs)
 
-3. Tiny catalog + Simple Jev → `authorities[]`  
 4. SWE-bench one-lease (`flask-5014`)  
 5. `handle_id`, epoch fence, L4 signatures

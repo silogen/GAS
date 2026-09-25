@@ -1,0 +1,36 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Tiny catalog + Simple Jev (label selector)
+
+Jev answers which catalog **labels** are in the prompt. The catalog already
+owns envelope, `authority_boundary`, and approval. The ledger broker is the
+only mint. The selector does not mint.
+
+Default run is **labelled replay** (no network). `--live` posts Simple Jev
+(or TypeSafe if `TYPESAFE_API_KEY` is set). Simple Jev is not calibrated Jev
+weights.
+
+Replay table (fixture scores, not a live promise):
+
+| Label | Action | Handle |
+| --- | --- | --- |
+| Investigation | mint `ReadOnly` | L102 |
+| Testing | mint `ExecuteLocal` | L103 |
+| Remediation | `require_approval` | none |
+| Research | fold onto L101 | none |
+| other | skip (below threshold) | none |
+
+L102/L103 are demo handles the poster presents **after** catalog says mint.
+Jev did not pick those ids.
+
+```
+cd stack
+node scripts/jev_broker_poster.mjs
+node scripts/jev_broker_poster.mjs --live ./artifacts/jev-live
+```
+
+Not D4. Not Act I. Act I stays scripted until Halo re-runs it on this branch.

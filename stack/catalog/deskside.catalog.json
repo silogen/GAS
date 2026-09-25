@@ -1,0 +1,34 @@
+{
+  "source": "enterprise-catalog",
+  "note": "Authored alphabet. Envelope, authority_boundary, and approval live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation.",
+  "rows": [
+    {
+      "label": "Investigation",
+      "description": "Read logs, traces, and tickets.",
+      "envelope": "ReadOnly",
+      "authority_boundary": true,
+      "approval": "allow"
+    },
+    {
+      "label": "Testing",
+      "description": "Run local reproduction and checks.",
+      "envelope": "ExecuteLocal",
+      "authority_boundary": true,
+      "approval": "allow"
+    },
+    {
+      "label": "Remediation",
+      "description": "Apply a production fix.",
+      "envelope": "WriteCapable",
+      "authority_boundary": true,
+      "approval": "require_approval"
+    },
+    {
+      "label": "Research",
+      "description": "Background reading on the parent work.",
+      "envelope": "ReadOnly",
+      "authority_boundary": false,
+      "approval": "allow"
+    }
+  ]
+}

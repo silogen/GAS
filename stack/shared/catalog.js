@@ -1,0 +1,73 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Authored catalog. Governance fields stay here. The proposer sees
+// label names and descriptions only.
+
+const APPROVALS = new Set(["allow", "require_approval"]);
+
+export function assertCatalog(catalog) {
+  if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
+    throw new Error("catalog.rows required");
+  }
+  const seen = new Set();
+  for (const row of catalog.rows) {
+    if (!row?.label || !row.description) {
+      throw new Error("catalog row needs label and description");
+    }
+    if (seen.has(row.label)) {
+      throw new Error(`duplicate catalog label ${row.label}`);
+    }
+    seen.add(row.label);
+    if (!row.envelope) {
+      throw new Error(`catalog ${row.label} needs envelope`);
+    }
+    if (typeof row.authority_boundary !== "boolean") {
+      throw new Error(`catalog ${row.label} needs authority_boundary`);
+    }
+    if (!APPROVALS.has(row.approval)) {
+      throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
+    }
+  }
+  return catalog;
+}
+
+/** What Jev may see. No envelope, no authority_boundary, no approval. */
+export function proposerView(catalog) {
+  assertCatalog(catalog);
+  return catalog.rows.map((row) => ({
+    label: row.label,
+    description: row.description,
+  }));
+}
+
+export function questionsFromCatalog(catalog) {
+  const view = proposerView(catalog);
+  const questions = {};
+  const names = view.map((row) => row.label);
+  for (const row of view) {
+    questions[row.label] = {
+      type: "noul",
+      instructions: `Is this prompt asking for ${row.label} work? ${row.label} means: ${row.description}`,
+      criteria: {
+        true: `${row.label} work is present in the prompt`,
+        false: `${row.label} work is not present`,
+      },
+    };
+  }
+  questions.other = {
+    type: "noul",
+    instructions: `Is there a distinct kind of work in this prompt that is not one of: ${names.join(", ")}?`,
+    criteria: {
+      true: "There is governed work outside those named types",
+      false: "Every kind of work in the prompt is one of the named types, or there is no extra type",
+    },
+  };
+  return questions;
+}
+
+export function catalogByLabel(catalog) {
+  assertCatalog(catalog);
+  return new Map(catalog.rows.map((row) => [row.label, row]));
+}
