@@ -4,7 +4,7 @@
 
 // One catalog admit per connector session. Trusted prompt is AXIS_TASK.
 // Jev / Simple Jev selects labels only. Broker is the only mint.
-// No AXIS_TASK → skip (Act I / SWE-bench keep their injected leases).
+// No AXIS_TASK → skip (Act I stays scripted; SWE-bench is one lease).
 
 import { readFileSync } from "node:fs";
 

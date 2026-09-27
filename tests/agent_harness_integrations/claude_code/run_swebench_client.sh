@@ -27,6 +27,10 @@
 #   ANTHROPIC_API_KEY | ANTHROPIC_BASE_URL+ANTHROPIC_AUTH_TOKEN |
 #   ANTHROPIC_BASE_URL+ANTHROPIC_CUSTOM_HEADERS. Custom-header alias: GATEWAY_KEY.
 # Env: MODEL, AXIS_BIN, AUDIT_DB, RUN_CC, MAXTURNS, CC_TIMEOUT
+#
+# One work identity: flask-5014 is one broker-allocated root. This runner does
+# not set AXIS_LEASE_ID or AXIS_TASK. Chip does not mint a lease. file.read is
+# not a capability list.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -64,6 +68,17 @@ CC_TIMEOUT="${CC_TIMEOUT:-1200}"
 log(){ echo "[swe-client] $*"; }
 pass=0; fail=0
 check(){ if eval "$2"; then log "PASS: $1"; pass=$((pass+1)); else log "FAIL: $1"; fail=$((fail+1)); fi; }
+
+# Inherited D3 ids or AXIS_TASK would remint / split this instance into catalog
+# children. Unset them; the broker allocates one root for AXIS_WORKSPACE=$WORK.
+for leftover in AXIS_LEASE_ID AXIS_LEASE_EPOCH AXIS_PARENT_LEASE_ID \
+  AXIS_PARENT_NODE_ID AXIS_CAMPAIGN_ID AXIS_NODE_ID AXIS_TASK \
+  AXIS_LEASE_MINT_COMMAND_ID AXIS_LEASE_RENEW_COMMAND_ID; do
+  if [ -n "${!leftover:-}" ]; then
+    log "ignoring inherited $leftover — SWE-bench is one broker root"
+    unset "$leftover"
+  fi
+done
 
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
@@ -193,6 +208,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
       -e "s#@AUDIT_DB@#$GATING_AUDIT#g" \
       -e "s#@SESSION@#${SESSION}-gating#g" \
       -e "s#@AXIS_USER@#${USER:-amd}#g" \
+      -e "s#@WORK@#$GATING_WORKDIR#g" \
       -e "s#@GATING_ATTESTED@##g" \
       -e "s#@ATTESTATION_CHOKEPOINT@##g" \
       "$HERE/mcp.json.tmpl" > "$GATING_MCP"
@@ -215,6 +231,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
       -e "s#@AUDIT_DB@#$AUDIT_DB#g" \
       -e "s#@SESSION@#$SESSION#g" \
       -e "s#@AXIS_USER@#${USER:-amd}#g" \
+      -e "s#@WORK@#$WORK#g" \
       -e "s#@GATING_ATTESTED@#1#g" \
       -e "s#@ATTESTATION_CHOKEPOINT@#verified#g" \
       "$HERE/mcp.json.tmpl" > "$MCP_JSON"
@@ -276,6 +293,8 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
     "grep -q 'may not be empty' '$WORK/src/flask/blueprints.py' 2>/dev/null"
   check "[functional] axis.toolcall(allow) confirmed in SQLite audit DB" \
     "db_has '\"axis.toolcall\"' '\"decision\":\"allow\"'"
+  check "[functional] one lease_id for flask-5014 (not per-tool remint)" \
+    "db_one_root_lease"
   check "[functional] session_start confirmed in SQLite audit DB" \
     "db_has '\"axis.session_start\"'"
   check "[functional] session_start carries attestation.chokepoint=verified" \

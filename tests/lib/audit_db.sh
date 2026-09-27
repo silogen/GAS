@@ -48,6 +48,30 @@ db_wait_line() { # pat1 [pat2 ...]
   return 1
 }
 
+# True when the job used exactly one root lease (SWE-bench one-lease).
+# SIGPIPE-safe: python exits 0/1; no mid-pipeline grep.
+db_one_root_lease() {
+  AUDIT_DB="$AUDIT_DB" python3 - <<'PY'
+import os, sqlite3, sys
+db = sqlite3.connect(os.environ.get("AUDIT_DB", ""))
+rows = list(db.execute("SELECT lease_id, parent_lease_id FROM leases"))
+if len(rows) != 1 or rows[0][1] is not None:
+    sys.exit(1)
+root = rows[0][0]
+ids = set()
+for (data,) in db.execute(
+    "SELECT data FROM events WHERE event IN ('axis.toolcall','axis.toolcall.intent')"
+):
+    import json
+    lid = json.loads(data).get("lease_id")
+    if lid:
+        ids.add(lid)
+if ids != {root}:
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
 # Backward-compatible single-pattern poll (count-based; grep -c drains the pipe
 # so it is not SIGPIPE-vulnerable). Kept for callers that just wait on presence.
 db_wait() { # pattern min_count

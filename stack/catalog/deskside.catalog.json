@@ -1,6 +1,6 @@
 {
   "source": "enterprise-catalog",
-  "note": "Authored alphabet. Envelope, authority_boundary, and approval live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation.",
+  "note": "Authored alphabet. Envelope, authority_boundary, and approval live here. Jev never sees them. Act I names map later: interpretation→Investigation, repro/tests→Testing, patch→Remediation. SWE-bench flask-5014 is one lease, not these labels.",
   "rows": [
     {
       "label": "Investigation",

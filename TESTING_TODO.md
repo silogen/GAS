@@ -180,7 +180,7 @@ Same `npm test`. Extra: `handle_epoch.test.js`.
 
 ---
 
-## PR 6 — `deskside/broker-root-mint` (this branch)
+## PR 6 — `deskside/broker-root-mint`
 
 Broker allocates the genesis `lease_id`. Gateway/connector/wallet do not mint. Presented id is lookup. Missing presented id is `unknown_lease` (not `lease_revoked`, not upsert).
 
@@ -194,7 +194,31 @@ Same `npm test`. Extra: `broker_root.test.js`.
 
 ---
 
+## PR 7 — `deskside/swebench-one-lease` (this branch)
+
+`pallets__flask-5014` is one broker root. No `AXIS_TASK`. No `file.read` mint. Does not run the bench.
+
+### A. Node (no Claude, no Halo)
+
+Same `npm test`. Extra: `swebench_one_lease.test.js`.
+
+```bash
+cd platform-blueprints/deskside-secure-agent-gateway/stack
+node scripts/swebench_one_lease_poster.mjs
+```
+
+Expect `swebench one-lease poster: PASS`.
+
+```bash
+bash scripts/ci_door.sh
+```
+
+### B. Halo (when you have it)
+
+`make act1` still PASS. Optional later: `RUN_CC=1` SWE job — after `mcp__run`, `leases` has one root and every `axis.toolcall` shares that `lease_id`.
+
+---
+
 ## Later (not these PRs)
 
-7. SWE-bench one-lease (`flask-5014`)  
 8. L4 signatures

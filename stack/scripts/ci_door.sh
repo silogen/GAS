@@ -165,6 +165,15 @@ need "$STACK/axis_mcp_connector/src/broker.js" "commitLineageStart"
 need "$STACK/axis_mcp_connector/src/broker.js" "presented id is lookup, not mint"
 need "$STACK/shared/lineage.js" "Omitted lease_id stays null"
 need "$STACK/axis_mcp_connector/test/broker_root.test.js" "unknown_lease is not lease_revoked"
+need "$STACK/shared/swebench_lease.js" "Does not mint file.read"
+need "$STACK/axis_mcp_connector/test/swebench_one_lease.test.js" "one broker root"
+need "$SCRIPTS/swebench_one_lease_poster.mjs" "file.read is not minted"
+need "$SWE" "db_one_root_lease"
+need "$SWE" "SWE-bench is one broker root"
+need "$ROOT/tests/agent_harness_integrations/claude_code/mcp.json.tmpl" "AXIS_WORKSPACE"
+must_not "$ROOT/tests/agent_harness_integrations/claude_code/mcp.json.tmpl" "AXIS_LEASE_ID"
+must_not "$ROOT/tests/agent_harness_integrations/claude_code/mcp.json.tmpl" "AXIS_TASK"
+must_not "$ROOT/tests/agent_harness_integrations/claude_code/mcp.json.tmpl" "file.read"
 
 PIN="$STACK/platforms/halo/axis-policy-native.digest"
 YAML="$STACK/platforms/halo/axis-policy-native.yaml"
@@ -198,6 +207,11 @@ fi
 
 if ! node "$SCRIPTS/jev_broker_poster.mjs"; then
   echo "[ci_door] FAIL: jev_broker_poster replay" >&2
+  exit 1
+fi
+
+if ! node "$SCRIPTS/swebench_one_lease_poster.mjs"; then
+  echo "[ci_door] FAIL: swebench_one_lease_poster" >&2
   exit 1
 fi
 
