@@ -106,6 +106,6 @@ Then a reopen check: unset `AXIS_LEASE_ID`, new connector process, same `AUDIT_D
 
 ## Later (not these PRs)
 
-3. Tiny catalog + Simple Jev → `authorities[]`  
-4. SWE-bench one-lease (`flask-5014`)  
+3. Tiny catalog + Simple Jev → `authorities[]`
+4. SWE-bench one-lease (`flask-5014`)
 5. `handle_id`, epoch fence, L4 signatures
