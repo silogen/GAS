@@ -100,7 +100,11 @@ test("presented lease_id missing is unknown_lease; not mint; not lease_revoked",
     assert.equal(out.receipt, null);
     assert.equal(out.event.admission.reason, "unknown_lease");
     assert.equal(out.event.block_reason, "unknown_lease");
-    assert.notEqual(out.event.admission.reason, "lease_revoked");
+    assert.notEqual(
+      out.event.admission.reason,
+      "lease_revoked",
+      "unknown_lease is not lease_revoked",
+    );
     const db = new Database(dbPath, { readonly: true });
     const n = db.prepare("SELECT COUNT(*) AS n FROM leases").get().n;
     assert.equal(n, 0);
