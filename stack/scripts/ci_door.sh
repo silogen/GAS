@@ -153,6 +153,8 @@ need "$STACK/shared/catalog.js" "label names and descriptions only"
 need "$STACK/shared/catalog_admit.js" "catalog_require_approval"
 need "$STACK/axis_mcp_connector/test/catalog_admit.test.js" "selector does not mint"
 need "$SCRIPTS/jev_broker_poster.mjs" "Remediation must never mint"
+need "$STACK/demos/jev_broker_poster/consult.replay.json" "/api/v1/inspect/tool"
+must_not "$STACK/demos/jev_broker_poster/consult.replay.json" "target_lease_id"
 
 PIN="$STACK/platforms/halo/axis-policy-native.digest"
 YAML="$STACK/platforms/halo/axis-policy-native.yaml"

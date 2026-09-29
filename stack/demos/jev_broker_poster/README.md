@@ -10,6 +10,11 @@ Jev answers which catalog **labels** are in the prompt. The catalog already
 owns envelope, `authority_boundary`, and approval. The ledger broker is the
 only mint. The selector does not mint.
 
+DefenseClaw is a third seat (consult-policy). We POST tool/prompt content to
+`POST /api/v1/inspect/tool`. They return `ToolInspectVerdict`. They do not
+return `lease_id`. A clean scan does not admit. This demo is labelled replay
+(`consult.replay.json`), not a live gateway.
+
 Default run is **labelled replay** (no network). `--live` posts Simple Jev
 (or TypeSafe if `TYPESAFE_API_KEY` is set). Simple Jev is not calibrated Jev
 weights.
