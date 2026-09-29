@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 Do this in order when you have access. Do not export `ATTESTATION_CHOKEPOINT=verified`.
 
-Repo: `blueprints-fail-closed-door` (silogen/blueprints).  
+Repo: `blueprints-fail-closed-door` (silogen/blueprints).
 PRs are local only until you say to push.
 
 Start every Halo session:

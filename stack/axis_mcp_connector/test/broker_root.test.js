@@ -100,7 +100,11 @@ test("presented lease_id missing is unknown_lease; not mint; not lease_revoked",
     assert.equal(out.receipt, null);
     assert.equal(out.event.admission.reason, "unknown_lease");
     assert.equal(out.event.block_reason, "unknown_lease");
-    assert.notEqual(out.event.admission.reason, "lease_revoked");
+    assert.notEqual(
+      out.event.admission.reason,
+      "lease_revoked",
+      "unknown_lease is not lease_revoked",
+    );
     const db = new Database(dbPath, { readonly: true });
     const n = db.prepare("SELECT COUNT(*) AS n FROM leases").get().n;
     assert.equal(n, 0);
@@ -153,7 +157,10 @@ test("commitLineageStart does not echo epoch on a later call", async () => {
   const dbPath = join(dir, "audit.db");
   try {
     const sink = new SqliteEventSink({ dbPath });
-    const id = identity("sess-bound");
+    const id = identity("sess-bound", {
+      AUDIT_DB: dbPath,
+      AXIS_WORKSPACE: dir,
+    });
     const first = commitLineageStart(sink, { identity: id });
     assert.equal(first.ok, true);
     assert.equal(first.minted, true);

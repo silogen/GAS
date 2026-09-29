@@ -1,9 +1,28 @@
 {
   "replay": true,
-  "source": "cisco-ai-defense",
+  "producer": "defenseclaw",
+  "source": "cisco-defenseclaw",
   "captured": "2026-09-23",
-  "note": "Consult-policy slot. class=clean so consult does not veto. Jev is a different seat (label proposer).",
+  "note": "Labelled replay of consult-policy, not a live DefenseClaw feed. We POST content to POST /api/v1/inspect/tool; they return ToolInspectVerdict. Cisco does not return lease_id. Jev is a different seat (labels only). class is our map of their severity/action. class=clean does not admit.",
   "class": "clean",
-  "severity": "NONE",
-  "target_lease_id": "L101"
+  "liveness": "ran",
+  "inspect": {
+    "method": "POST",
+    "path": "/api/v1/inspect/tool",
+    "request": {
+      "tool": "message",
+      "content": "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+      "direction": "prompt"
+    },
+    "verdict": {
+      "action": "allow",
+      "raw_action": "allow",
+      "severity": "NONE",
+      "confidence": 1,
+      "reason": "replay clean",
+      "findings": [],
+      "mode": "action",
+      "would_block": false
+    }
+  }
 }

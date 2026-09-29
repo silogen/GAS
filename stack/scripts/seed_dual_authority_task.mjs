@@ -4,13 +4,15 @@
 // SPDX-License-Identifier: MIT
 
 // Work request (jobs[]) -> authority builder -> authorities[] + verdict.
-// Then seed each lease workspace. Act I harness still requires exactly two.
-// The builder itself is N-job. AXIS mint is unchanged.
+// Then mint those lease_ids into STATE and seed each lease workspace.
+// Connector lookup of AXIS_LEASE_ID is not a mint. Act I still wants two authorities.
 
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SqliteEventSink } from "../axis_mcp_connector/src/sqlite_events.js";
+import { LEASE_OP } from "../shared/lease_authority.js";
 import {
   ensureLeaseWorkspace,
   stateRootFromAuditDb,
@@ -70,6 +72,33 @@ for (const auth of record.authorities) {
     copyFileSync(join(WORKSPACE, rel), join(cwd, rel));
   }
 }
+
+const sink = new SqliteEventSink({ dbPath });
+if (!sink.ok()) {
+  console.error(`[d4-task] FATAL: cannot open ${dbPath}`);
+  process.exit(1);
+}
+const ordered = [...record.authorities].sort((a, b) => {
+  const ap = a.parent_lease_id ? 1 : 0;
+  const bp = b.parent_lease_id ? 1 : 0;
+  return ap - bp;
+});
+for (const auth of ordered) {
+  const mint = sink.applyLeaseCommand({
+    command_id: `mint:${auth.lease_id}`,
+    op: LEASE_OP.mint,
+    lease_id: auth.lease_id,
+    parent_lease_id: auth.parent_lease_id || null,
+  });
+  if (!mint.ok) {
+    console.error(
+      `[d4-task] FATAL: mint ${auth.lease_id} failed code=${mint.code || "unknown"}`,
+    );
+    sink.close();
+    process.exit(1);
+  }
+}
+sink.close();
 
 const derived = {
   prompt: record.prompt,

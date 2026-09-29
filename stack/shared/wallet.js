@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 // Gateway wallet: last-used lineage root for (user × tenant × workspace).
-// Freeze: pointer only. Not STATE, not a grant, not epoch, not a handle.
+// Freeze: pointer only. Not STATE, Not a grant, not epoch, not a handle.
 // Lives beside AUDIT_DB. Broker lookup still decides if the root may act.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
