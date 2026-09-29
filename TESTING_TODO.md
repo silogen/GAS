@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 Do this in order when you have access. Do not export `ATTESTATION_CHOKEPOINT=verified`.
 
-Repo: `blueprints-fail-closed-door` (silogen/blueprints).  
+Repo: `blueprints-fail-closed-door` (silogen/blueprints).
 PRs are local only until you say to push.
 
 Start every Halo session:
@@ -144,5 +144,6 @@ Act I stays scripted on this PR. Catalog/Jev is the poster, not a replacement fo
 
 ## Later (not these PRs)
 
-4. SWE-bench one-lease (`flask-5014`)  
-5. `handle_id`, epoch fence, L4 signatures
+4. Wire Jev into the connector (`AXIS_TASK`)
+5. SWE-bench one-lease (`flask-5014`)
+6. `handle_id`, epoch fence, L4 signatures
