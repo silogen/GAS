@@ -45,9 +45,12 @@ export class SessionIdentity {
     this.deviceId = (env.AXIS_DEVICE_ID || "").trim() || hostnameSafe();
     this.policySource = (env.AXIS_POLICY_SOURCE || "").trim() || "local-control";
     this.policyId = (env.AXIS_POLICY_ID || "").trim() || "coding-agent";
+    const walletExplicit = String(env.AXIS_WALLET || "").trim();
+    const auditDb = env.AUDIT_DB;
+    // Wallet lives beside AUDIT_DB. No db and no AXIS_WALLET → no pointer
+    // (do not fall back to ./audit.wallet.json in cwd; that poisons unit tests).
     this.walletPath =
-      String(env.AXIS_WALLET || "").trim() ||
-      walletPathFromAuditDb(env.AUDIT_DB);
+      walletExplicit || (auditDb ? walletPathFromAuditDb(auditDb) : "");
     this.workspace = String(env.AXIS_WORKSPACE || "").trim() || process.cwd();
     this.walletKey = walletKey({
       user: this.user,
@@ -55,9 +58,10 @@ export class SessionIdentity {
       workspace: this.workspace,
     });
     const envLease = String(env.AXIS_LEASE_ID || "").trim();
-    const wallet = envLease
-      ? null
-      : walletLookup(this.walletPath, this.walletKey);
+    const wallet =
+      envLease || !this.walletPath
+        ? null
+        : walletLookup(this.walletPath, this.walletKey);
     this.walletHit = Boolean(wallet);
     this.lineage = resolveLineage(env, { user: this.user, wallet });
     this.lineageBound = false;

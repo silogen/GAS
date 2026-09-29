@@ -153,7 +153,10 @@ test("commitLineageStart does not echo epoch on a later call", async () => {
   const dbPath = join(dir, "audit.db");
   try {
     const sink = new SqliteEventSink({ dbPath });
-    const id = identity("sess-bound");
+    const id = identity("sess-bound", {
+      AUDIT_DB: dbPath,
+      AXIS_WORKSPACE: dir,
+    });
     const first = commitLineageStart(sink, { identity: id });
     assert.equal(first.ok, true);
     assert.equal(first.minted, true);
