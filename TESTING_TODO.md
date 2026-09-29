@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 Do this in order when you have access. Do not export `ATTESTATION_CHOKEPOINT=verified`.
 
-Repo: `blueprints-fail-closed-door` (silogen/blueprints).  
+Repo: `blueprints-fail-closed-door` (silogen/blueprints).
 PRs are local only until you say to push.
 
 Start every Halo session:
@@ -182,5 +182,6 @@ Same `npm test`. Extra: `handle_epoch.test.js`.
 
 ## Later (not these PRs)
 
-6. SWE-bench one-lease (`flask-5014`)  
-7. L4 signatures
+6. Broker allocates genesis `lease_id`
+7. SWE-bench one-lease (`flask-5014`)
+8. L4 signatures
