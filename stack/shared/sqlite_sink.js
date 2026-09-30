@@ -72,6 +72,10 @@ export class SqliteSink {
   #leases = null;
   #insertHandle = null;
   #handleByCommand = null;
+  #openError = null;
+  #dropped = 0;
+  #lastError = null;
+  #closed = false;
 
   constructor({ dbPath } = {}) {
     this.#dbPath = dbPath || process.env.AUDIT_DB || DEFAULT_DB;
@@ -119,13 +123,21 @@ export class SqliteSink {
       this.#leases = null;
       this.#insertHandle = null;
       this.#handleByCommand = null;
-      console.error("[sqlite-sink] init failed:", e.message || e);
+      this.#openError = e.message || String(e);
+      this.#lastError = this.#openError;
+      console.error("[sqlite-sink] init failed:", this.#openError);
     }
   }
 
-  /** True if the sink actually opened its DB and can record events. */
+  /** Is the record complete? False if the DB did not open or an event was
+   *  lost since; sticky (sink_contract.js). The connector's audit gate reads
+   *  this before every call, so a lost write refuses every later call. */
   ok() {
-    return this.#writeEvent !== null;
+    return this.#openError === null && this.#dropped === 0;
+  }
+
+  health() {
+    return { ok: this.ok(), target: this.#dbPath, dropped: this.#dropped, lastError: this.#lastError };
   }
 
   /** D3 authority graph on this AUDIT_DB. Null when the sink is down. */
@@ -301,20 +313,29 @@ export class SqliteSink {
     }
   }
 
-  /** Insert one event synchronously. Stamps prev_hash. Never throws. */
+  /** Insert one event synchronously, stamping prev_hash on it. Never throws:
+   *  an event that is not recorded is counted as dropped. */
   emit(event) {
     try {
-      if (this.#writeEvent) {
-        this.#writeEvent.immediate(event);
-      }
+      if (this.#closed) throw new Error("sink is closed");
+      if (!this.#writeEvent) throw new Error(this.#openError ?? "sink is not open");
+      this.#writeEvent.immediate(event);
     } catch (e) {
-      console.error("[sqlite-sink] emit failed:", e.message || e);
+      this.#dropped += 1;
+      this.#lastError = e.message || String(e);
+      console.error("[sqlite-sink] emit failed:", this.#lastError);
     }
     return event;
   }
 
-  /** Close the DB handle (checkpoints WAL). Safe to call multiple times. */
+  /** Every accepted event is already committed. */
+  flush() {
+    return Promise.resolve();
+  }
+
+  /** Close the DB handle (checkpoints WAL). Idempotent; later emits are drops. */
   close() {
+    this.#closed = true;
     try {
       if (this.#db) {
         this.#db.close();
@@ -330,5 +351,6 @@ export class SqliteSink {
     } catch {
       /* best-effort */
     }
+    return Promise.resolve();
   }
 }

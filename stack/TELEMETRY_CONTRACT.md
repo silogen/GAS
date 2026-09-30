@@ -322,7 +322,7 @@ What happened **after** admission.
 | Value | Meaning |
 |-------|---------|
 | `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`). Synthetic path: `AXIS_ADMISSION_REFUSE=1`. |
-| `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down. Dominates policy. `admission.decision` stays `admit`. |
+| `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `guard_unavailable` | Reserved: admission engine unreachable. **Not emitted by the server yet.** |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |

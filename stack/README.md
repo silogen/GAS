@@ -145,6 +145,7 @@ stack/
       test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
+    sink_contract.js        the sink interface every audit sink implements (the SQLite ledger, the JSONL fallback)
   isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU

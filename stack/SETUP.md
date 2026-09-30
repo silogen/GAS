@@ -19,7 +19,7 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 |--------|-----------------------|
 | AXIS backend | **`platforms/halo/axis-policy-native.yaml`** — `axis_native` (Landlock + seccomp + netns block); no privileged lxc-exec needed |
 | Process limits | no writable cgroups → **userspace `ulimit -u`** cap (`AXIS_ULIMIT_NPROC`), sized above the live thread baseline |
-| Audit | **fail-closed** (`AUDIT_REQUIRED=1`) by default — a tool call is refused if the SQLite audit DB is unwritable |
+| Audit | **fail-closed** (`AUDIT_REQUIRED=1`) by default — a tool call is refused if the SQLite audit DB is unwritable, or once a write to it has failed (until the connector restarts) |
 | Toolchain | Go/Rust/AXIS built into `$HALO_TOOLS`, not committed |
 
 ## 0. Prerequisites (fresh Halo node)
