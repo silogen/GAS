@@ -68,6 +68,25 @@ test("redactCommand masks inline secrets, keeps the rest", () => {
   assert.match(redactCommand("AWS_SECRET_ACCESS_KEY=zzz aws s3 ls"), /AWS_SECRET_ACCESS_KEY=<redacted>/);
 });
 
+test("redactCommand masks credentials in HTTP headers, -u and URLs", () => {
+  assert.equal(
+    redactCommand("curl -H 'Authorization: Bearer abc.def-1' https://x"),
+    "curl -H 'Authorization: Bearer <redacted>' https://x",
+  );
+  assert.equal(redactCommand('curl -H "authorization: s3cr3t" https://x'), 'curl -H "authorization: <redacted>" https://x');
+  assert.equal(redactCommand('curl -H "X-Api-Key: k123" https://x'), 'curl -H "X-Api-Key: <redacted>" https://x');
+  assert.equal(redactCommand("curl -u admin:pw https://x"), "curl -u admin:<redacted> https://x");
+  assert.equal(redactCommand("curl --user 'admin:pw' https://x"), "curl --user 'admin:<redacted>' https://x");
+  assert.equal(
+    redactCommand("git clone https://bob:pw@example.com/r.git"),
+    "git clone https://bob:<redacted>@example.com/r.git",
+  );
+  // Look-alikes that carry no secret stay as they are.
+  assert.equal(redactCommand("git clone git@github.com:org/r.git"), "git clone git@github.com:org/r.git");
+  assert.equal(redactCommand("curl http://localhost:8080/x"), "curl http://localhost:8080/x");
+  assert.equal(redactCommand("tar -uf a.tar b"), "tar -uf a.tar b");
+});
+
 test("runInSandbox normalizes exit code and strips logs via injected execFile", async () => {
   const fakeExec = (bin, args, opts, cb) => {
     assert.equal(bin, "axis");

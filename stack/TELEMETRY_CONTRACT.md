@@ -287,9 +287,11 @@ from the helper's handle, not from the guest.
 
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`
-(masking known key shapes: `AKIA…`, `ghp_…`, `sk-ant-…`, `sk-…`, `xox[b-s]-…`,
-and `--password/--token/--secret/--api-key` / `*_TOKEN=`/`*_SECRET=`/`*_KEY=`
-values) is the only guard preventing an inline secret from landing in the store.
+(masking known key shapes: `AKIA…`, `ghp_…`, `sk-ant-…`, `sk-…`, `xox[b-s]-…`;
+`--password/--token/--secret/--api-key` / `*_TOKEN=`/`*_SECRET=`/`*_KEY=`
+values; credential headers such as `Authorization:`, `Proxy-Authorization:` and
+`X-Api-Key:`; `-u`/`--user`/`--proxy-user` values; and `user:pass@` in URLs) is
+the only guard preventing an inline secret from landing in the store.
 
 ### `decision`
 
