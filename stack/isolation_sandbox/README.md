@@ -53,9 +53,12 @@ Firecracker on Halo (Ryzen AI Max+ 395, 2 vCPU / 1 GiB, AXIS 0.3.5 enforcing):
 | import / sync_back | a lease's first call, new envelope / session end | ≈3 ms each for a small tree |
 | destroy | once | ≈55 ms |
 
-A fresh VM per call costs ≈410 ms on the same box. These numbers were
-measured with one VM per lease; measurements of the per-session layout will
-follow in a separate change.
+A fresh VM per call costs ≈410 ms on the same box. With one VM per session
+and several leases in it (`experiments/latency_bench/session-bench.sh`): the
+session sandbox is ready in ≈62 ms from the snapshot (≈178 ms cold), a lease
+joining it pays ≈20 ms on its first call, a warm call is ≈20 ms, and releasing
+a lease (sync-back, VM stays up) ≈3 ms. Details in
+[`../../experiments/latency_bench/RESULTS.md`](../../experiments/latency_bench/RESULTS.md#per-session-microvm).
 
 **Snapshot template** (on by default; `"snapshot_template": false` boots
 every sandbox instead). At startup the helper boots one template VM, waits for
@@ -88,10 +91,11 @@ They differ in what sits between a tool and the host kernel:
 Every sandbox handle carries `backend` and `assurance`, and the gateway
 records both in the ledger (`axis.toolcall.sandbox`, `axis.sandbox_release`).
 
-On Halo, on SWE-bench session shapes (measured with one VM per lease, before
-the switch to one per session): Firecracker restored from a snapshot launches in 57 ms, +0.1 ms per
-call vs host AXIS, 0/11 hostile probes exposed; the oci backend launches in
-167 ms, +2.8 ms per call, 1/11 exposed (the shared kernel).
+On Halo, on SWE-bench session shapes, one sandbox per session: Firecracker
+restored from a snapshot launches in 57 ms, −0.1 ms per call vs host AXIS,
+0/13 hostile probes exposed; the oci backend launches in 154 ms, +3.3 ms per
+call, 1/13 exposed (the shared kernel). See
+[`../../experiments/session_replay/REPORT.md`](../../experiments/session_replay/REPORT.md).
 
 **Profiles.** `"profile"` in the helper config:
 - `high_assurance` (the default): only `firecracker`. A config naming another
