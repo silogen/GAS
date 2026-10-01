@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Per-turn live e2e with a REAL Claude Code agent, every tool call in a
+# per-session Firecracker microVM (SANDBOX_SOCKET, SANDBOX_PROFILE=high_assurance).
+# Two governed prompts share one session; each turn gets its own child lease
+# at the classified envelope, its own directory in the VM and its own policy.
+# Proves, from the ledger and the host state root:
+#   - the calls ran in the microVM (toolcall.sandbox, firecracker / high);
+#   - the ReadOnly turn's write was contained, the ExecuteLocal turn's write
+#     made it to the host only through sync-back at session end;
+#   - each lease's release is an axis.sandbox_release row; no VM is left.
+#
+#   ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> [PLANE=unified|stdio] \
+#     [GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS>] \
+#     bash scripts/halo_claude_session_microvm_e2e.sh
+#
+# PLANE=unified (default): the unified gateway, one microVM for the session.
+# PLANE=stdio: the inference proxy plus the stdio tool plane; every `claude -p`
+# starts its own tool-plane process, so each turn gets its own microVM.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOTDIR="$(cd "$HERE/.." && pwd)"
+SANDBOX="$ROOTDIR/isolation_sandbox"
+PLANE="${PLANE:-unified}"
+ARTIFACTS="${ARTIFACTS:?set ARTIFACTS to the dir with firecracker, vmlinux, rootfs.ext4}"
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
+[ -n "${GW_ENV:-}" ] && source "$GW_ENV"
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvm not accessible" >&2; exit 1; }
+
+cargo build -q --release --manifest-path "$SANDBOX/Cargo.toml" --bin sandbox-helper </dev/null || exit 1
+BIN="$(cargo metadata --manifest-path "$SANDBOX/Cargo.toml" --format-version 1 --no-deps \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
+
+D=$(mktemp -d)
+export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
+export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
+export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml
+export AUDIT_DB=$D/audit.db
+export AXIS_STATE_ROOT=$D/state
+export AXIS_TRACE_STATE=$D/trace.json
+export AXIS_SESSION=session-microvm-sess
+export AXIS_USER=test AXIS_TENANT=t
+export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
+mkdir -p "$AXIS_STATE_ROOT" "$D/helper"
+
+# --- the session-sandbox helper (Firecracker, AXIS enforcing in the guest) ---
+cat > "$D/helper/helper.json" <<EOF
+{
+  "control_socket": "$D/helper/helper.sock",
+  "state_dir": "$D/helper/state",
+  "export_root": "$D/helper/export",
+  "workspace_roots": ["$AXIS_STATE_ROOT"],
+  "require_enforcement": true,
+  "backend": {
+    "kind": "firecracker",
+    "firecracker_bin": "$ARTIFACTS/firecracker",
+    "kernel": "$ARTIFACTS/vmlinux",
+    "rootfs": "$ARTIFACTS/rootfs.ext4",
+    "snapshot_template": true
+  }
+}
+EOF
+RUST_LOG=info "$BIN/sandbox-helper" --config "$D/helper/helper.json" 2>"$D/helper.log" </dev/null &
+HELPER_PID=$!
+for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; done
+[ -S "$D/helper/helper.sock" ] || { cat "$D/helper.log"; exit 1; }
+export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
+echo "sandbox-helper pid=$HELPER_PID (firecracker, snapshot template)"
+
+GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
+FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
+FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
+FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
+FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" LEMON_FORCE_FRONTIER=1
+  FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
+  FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY"
+  FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
+
+if [ "$PLANE" = unified ]; then
+  MCP_TOKEN="tok-$(date +%s)-$$"
+  env "${FRONT_ENV[@]}" GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT=13400 \
+    node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
+  GW_PID=$!
+  sleep 2
+  echo "unified gateway pid=$GW_PID on 127.0.0.1:13400"
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:13400"
+  cat > "$D/.mcp.json" <<JSON
+{"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:13400/mcp","headers":{"Authorization":"Bearer $MCP_TOKEN"}}}}
+JSON
+else
+  env "${FRONT_ENV[@]}" LEMON_PROXY_PORT=13399 node "$ROOTDIR/gateway/inference_plane/server.js" > "$D/gw.log" 2>&1 &
+  GW_PID=$!
+  sleep 2
+  echo "inference proxy pid=$GW_PID on :13399; stdio tool plane per claude process"
+  node -e '
+import("'"$ROOTDIR"'/gateway/tool_plane/sqlite_events.js").then(async(m)=>{
+  const {SessionIdentity}=await import("'"$ROOTDIR"'/gateway/tool_plane/identity.js");
+  const b=await import("'"$ROOTDIR"'/gateway/tool_plane/broker.js");
+  const s=new m.SqliteEventSink({dbPath:process.env.AUDIT_DB});
+  const id=new SessionIdentity(process.env); b.commitLineageStart(s,{identity:id,env:process.env});
+  if (typeof id.rememberWallet==="function") id.rememberWallet({lease_id:id.lineage.lease_id});
+  s.close();
+});'
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:13399"
+  cat > "$D/.mcp.json" <<JSON
+{"mcpServers":{"axis":{"command":"node","args":["$ROOTDIR/gateway/tool_plane/server.js"]}}}
+JSON
+fi
+unset ANTHROPIC_CUSTOM_HEADERS
+
+run_turn() {
+  timeout 200 claude -p "$1" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
+    --allowedTools "mcp__axis__run" --disallowedTools "$GATE" \
+    --mcp-config "$D/.mcp.json" 2>&1 | tail -4
+}
+
+echo "=== Turn 1 (investigation -> ReadOnly): write must be CONTAINED ==="
+run_turn "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
+
+echo "=== Turn 2 (testing -> ExecuteLocal): write must SUCCEED ==="
+run_turn "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt."
+
+# Before session end: in unified mode the VM still holds results.txt.
+BEFORE=$(find "$AXIS_STATE_ROOT" -name results.txt | head -1)
+echo "=== session end (stop the gateway: sync-back, destroy) ==="
+kill -TERM "$GW_PID" 2>/dev/null
+for _ in $(seq 1 100); do kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; done
+LIVE=$(node -e '
+import("'"$ROOTDIR"'/isolation_sandbox/client/isolation_sandbox.js").then(async(m)=>{
+  const b=await m.controlRequest(process.env.SANDBOX_SOCKET,{operation:"list"});
+  process.stdout.write(String(b.handles.length));
+});')
+
+echo "=== VERIFY ==="
+PLANE="$PLANE" E2E_RESULTS_BEFORE_END="${BEFORE:+present}" E2E_LIVE_SANDBOXES="$LIVE" \
+  node "$ROOTDIR/scripts/verify_claude_session_microvm.mjs"
+rc=$?
+echo "--- gateway log (sandbox lines) ---"; grep -iE "sandbox|released" "$D/gw.log" | tail -8 || true
+kill "$HELPER_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null
+if [ $rc -ne 0 ]; then
+  cp -r "$D" "${TMPDIR:-/tmp}/session_microvm_fail" 2>/dev/null
+  echo "(kept state in ${TMPDIR:-/tmp}/session_microvm_fail)"
+fi
+rm -rf "$D"
+exit $rc
