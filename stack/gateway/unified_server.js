@@ -212,8 +212,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           command: cmd,
           cwd: ctx.cwd,
           lease: identity.lineage,
-          // Unset AXIS_POLICY on a root lease: the sandbox's baked policy.
-          policyPath: actingEnvelope || env.AXIS_POLICY ? leasePolicy : null,
+          policyPath: leasePolicy,
           host: () =>
             runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
         }));

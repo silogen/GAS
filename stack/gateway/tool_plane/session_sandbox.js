@@ -12,7 +12,9 @@
 // has its own directory, `<lease_id>/`, the same name as on the host:
 //   * a lease's first call imports its host directory; every call of the
 //     lease runs there (so it is AXIS's {workspace}) under the lease's
-//     policy, sent as text;
+//     policy, sent as text. Every call carries a policy: one that cannot be
+//     read is replaced by the ReadOnly policy, and with neither the call is
+//     refused. The sandbox's baked policy grants writes, so it is never used;
 //   * inbox/ (envelopes land there on the host) is pushed again before a
 //     call whenever it changed;
 //   * the lease directory is synced back to the host when the lease is
@@ -36,6 +38,7 @@ import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
+import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
   createSessionSandbox,
   SandboxError,
@@ -101,6 +104,12 @@ function errorKind(e) {
   return e instanceof SandboxError ? e.kind : "internal";
 }
 
+/** The pinned ReadOnly envelope policy, or null when it does not verify. */
+function readOnlyPolicyPath(env) {
+  const v = verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env);
+  return v.ok ? v.policyPath : null;
+}
+
 /** SANDBOX_SOCKET / SANDBOX_PROFILE / SANDBOX_SYNC wiring shared by the stdio
  *  connector and the unified gateway. The helper's workspace_roots must
  *  include the state root. */
@@ -118,6 +127,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         sessionId,
         stateRoot,
         syncEach: env.SANDBOX_SYNC === "each",
+        floorPolicyPath: readOnlyPolicyPath(env),
         requireAssurance: profile.requireAssurance,
         log,
         onRelease,
@@ -152,6 +162,7 @@ export class SessionSandboxExecutor {
     sessionId,
     stateRoot,
     syncEach = false,
+    floorPolicyPath = null,
     create = createSessionSandbox,
     readPolicy = (path) => readFileSync(path, "utf8"),
     log = () => {},
@@ -162,6 +173,7 @@ export class SessionSandboxExecutor {
     this.sessionId = sessionId;
     this.stateRoot = resolve(stateRoot);
     this.syncEach = syncEach;
+    this.floorPolicyPath = floorPolicyPath;
     this.create = create;
     this.readPolicy = readPolicy;
     this.log = log;
@@ -178,7 +190,7 @@ export class SessionSandboxExecutor {
   /**
    * Runs one admitted command for `lease` in the session sandbox, in the
    * lease's directory (`workspace`, its host path below the state root), under
-   * the policy file `policyPath` (null: the sandbox's baked policy). Same
+   * the policy file `policyPath` (unreadable or null: the ReadOnly floor). Same
    * result shape as runInSandbox.
    */
   exec({ command, workspace, lease, policyPath = null, timeoutMs = 120_000, env = process.env }) {
@@ -189,18 +201,30 @@ export class SessionSandboxExecutor {
       );
     }
     if (this.closing) return Promise.resolve(refusedResult("closing", "the session is ending"));
-    let policy = null;
-    if (policyPath) {
-      try {
-        policy = this.readPolicy(policyPath);
-      } catch (e) {
-        return Promise.resolve(refusedResult("policy_unavailable", e.message));
-      }
+    const policy = this.#policyText(policyPath);
+    if (policy === null) {
+      return Promise.resolve(
+        refusedResult("policy_unavailable", `no readable AXIS policy (${policyPath ?? "none"}, ReadOnly floor)`),
+      );
     }
     const startedAt = Date.now();
     return this.#serial(() =>
       this.#run({ leaseId: lease.lease_id, dir, command, policy, timeoutMs, env, startedAt }),
     );
+  }
+
+  /** The lease's policy text, else the ReadOnly floor's, else null. */
+  #policyText(policyPath) {
+    for (const path of [policyPath, this.floorPolicyPath]) {
+      if (!path) continue;
+      try {
+        const text = this.readPolicy(path);
+        if (text) return text;
+      } catch (e) {
+        this.log(`cannot read AXIS policy ${path}: ${e.message}`);
+      }
+    }
+    return null;
   }
 
   async #run({ leaseId, dir, command, policy, timeoutMs, env, startedAt }) {

@@ -224,8 +224,7 @@ server.tool(
           command: cmd,
           cwd: ctx.cwd,
           lease: identity.lineage,
-          // Unset AXIS_POLICY on a root lease: the sandbox's baked policy.
-          policyPath: actingEnvelope || process.env.AXIS_POLICY ? leasePolicy : null,
+          policyPath: leasePolicy,
           host: () =>
             runInSandbox({
               axisBin: cfg.axisBin,

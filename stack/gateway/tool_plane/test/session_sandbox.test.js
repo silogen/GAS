@@ -68,6 +68,7 @@ function executor(root, opts = {}, fake = fakeFactory(opts)) {
     stateRoot: root,
     create: fake.create,
     readPolicy: (p) => `policy of ${path.basename(p)}`,
+    floorPolicyPath: "/p/floor.yaml",
     onRelease: (r) => released.push(r),
     ...opts,
   });
@@ -99,7 +100,7 @@ test("one sandbox per session; each lease imported once and run in its own dir u
       ["L2", "policy of readonly.yaml"],
       ["L2", "policy of readonly.yaml"],
       ["L3", "policy of execlocal.yaml"],
-      ["L3", null],
+      ["L3", "policy of floor.yaml"],
     ],
   );
   assert.equal(calls.maxRunning, 1);
@@ -188,17 +189,32 @@ test("a call outside the lease's own state dir, or without a lease, is refused b
   assert.equal(calls.length, 0);
 });
 
-test("a policy file that cannot be read fails the call closed", async () => {
+test("a lease policy that cannot be read runs under the ReadOnly floor, never the baked policy", async () => {
   const root = stateRoot();
   const { ex, calls } = executor(root, {
-    readPolicy: () => {
-      throw new Error("ENOENT");
+    readPolicy: (p) => {
+      if (p === "/missing") throw new Error("ENOENT");
+      return `policy of ${path.basename(p)}`;
     },
   });
   const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, policyPath: "/missing", env: {} });
-  assert.equal(r.code, SANDBOX_REFUSED_CODE);
-  assert.match(r.stderr, /policy_unavailable/);
-  assert.equal(calls.length, 0);
+  assert.equal(r.code, 0);
+  assert.deepEqual(only(calls, "exec").map((c) => c[4]), ["policy of floor.yaml"]);
+});
+
+test("without a readable lease policy or floor the call is refused", async () => {
+  const root = stateRoot();
+  for (const opts of [
+    { readPolicy: () => { throw new Error("ENOENT"); } },
+    { floorPolicyPath: null },
+  ]) {
+    const { ex, calls } = executor(root, opts);
+    const policyPath = opts.floorPolicyPath === null ? null : "/missing";
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, policyPath, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, /policy_unavailable/);
+    assert.equal(calls.length, 0);
+  }
 });
 
 test("a sandbox that cannot start fails closed as sandbox_error and is retried", async () => {
