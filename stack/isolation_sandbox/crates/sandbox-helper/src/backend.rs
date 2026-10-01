@@ -1,0 +1,1003 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Isolation backends. A backend only boots something that runs
+//! `sandbox-runner` and hands back the runner's (not yet authenticated)
+//! stream. Authentication, ownership, and lifecycle live in `helper`.
+
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use sandbox_protocol::{
+    read_json_line, ImageRef, RunnerTemplateReady, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
+};
+use serde_json::json;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+use crate::{
+    config::{BackendConfig, FirecrackerConfig, LocalDevConfig, OciConfig, Profile},
+    oci, sha256_file, HelperError,
+};
+
+/// Guest path of the session workspace for microVM backends.
+pub const GUEST_WORKSPACE: &str = "/work/session";
+const GUEST_CID: u32 = 3;
+const TOKEN_DRIVE_BYTES: usize = 4096;
+/// Swept like a sandbox, so a template left by a crashed helper is rebuilt.
+const TEMPLATE_DIR: &str = "sbx-template";
+/// 519 is X86_FEATURE_SHSTK (CPUID 7.0 ECX bit 7). KVM exposes CET to guests
+/// since Linux 6.18, but Firecracker 1.13 snapshots do not carry its state: a
+/// clone whose kernel enabled shadow stacks faults on its first XRSTORS.
+const TEMPLATE_BOOT_ARGS: &str = "sandbox.snapshot=template clearcpuid=519";
+// Firecracker opens these relative to its working directory, the sandbox's
+// own dir; that is what points each clone restored from the template's
+// snapshot at its own drives and vsock socket.
+const WORKSPACE_DRIVE: &str = "workspace.ext4";
+const TOKEN_DRIVE: &str = "token.img";
+const VSOCK_SOCKET: &str = "vsock.sock";
+const API_TIMEOUT: Duration = Duration::from_secs(60);
+// Where a jailed Firecracker sees its files (see `firecracker_command`).
+const JAIL_FIRECRACKER: &str = "/firecracker";
+const JAIL_KERNEL: &str = "/vmlinux";
+const JAIL_ROOTFS: &str = "/rootfs.ext4";
+const JAIL_SANDBOX: &str = "/sandbox";
+const JAIL_TEMPLATE: &str = "/template";
+
+/// Full snapshot of a VM whose runner has probed AXIS and waits for restore.
+pub struct Template {
+    snapshot: PathBuf,
+    memory: PathBuf,
+}
+
+pub struct LaunchRequest<'a> {
+    pub sandbox_id: &'a str,
+    /// Private 0700 directory owned by this sandbox.
+    pub dir: &'a Path,
+    pub token: &'a str,
+    pub workspace_source: Option<&'a Path>,
+    pub boot_timeout: Duration,
+}
+
+pub struct Launched {
+    pub process: Child,
+    pub stream: UnixStream,
+}
+
+pub enum Backend {
+    Firecracker {
+        config: FirecrackerConfig,
+        image: ImageRef,
+        template: Option<Template>,
+    },
+    Oci {
+        config: OciConfig,
+        image: ImageRef,
+        /// Marks this helper's containers, so a restart removes only its own.
+        label: String,
+    },
+    LocalDev {
+        config: LocalDevConfig,
+    },
+}
+
+impl Backend {
+    /// Resolves artifacts and verifies pinned digests once at startup, and
+    /// builds the snapshot template when configured. `auto` takes the first
+    /// candidate that gets that far; under `high_assurance` only Firecracker
+    /// candidates are tried.
+    pub async fn new(
+        config: &BackendConfig,
+        profile: Profile,
+        state_dir: &Path,
+        boot_timeout: Duration,
+    ) -> Result<Self, HelperError> {
+        match config {
+            BackendConfig::Auto(auto) => {
+                let mut failed = Vec::new();
+                for candidate in &auto.prefer {
+                    let kind = candidate.kind();
+                    if profile == Profile::HighAssurance
+                        && !matches!(candidate, BackendConfig::Firecracker(_))
+                    {
+                        tracing::info!(backend = kind, "skipped: profile high_assurance");
+                        continue;
+                    }
+                    match Box::pin(Self::new(candidate, profile, state_dir, boot_timeout)).await {
+                        Ok(backend) => {
+                            tracing::info!(
+                                backend = backend.name(),
+                                assurance = backend.assurance(),
+                                "backend selected"
+                            );
+                            return Ok(backend);
+                        }
+                        Err(error) => {
+                            tracing::warn!(backend = kind, %error, "backend unusable");
+                            failed.push(format!("{kind}: {error}"));
+                        }
+                    }
+                }
+                Err(HelperError::Config(format!(
+                    "no usable backend ({})",
+                    failed.join("; ")
+                )))
+            }
+            BackendConfig::Oci(config) => {
+                let (image, label) = oci::prepare(config, state_dir).await?;
+                Ok(Self::Oci {
+                    config: config.clone(),
+                    image,
+                    label,
+                })
+            }
+            BackendConfig::Firecracker(fc) => {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/kvm")
+                    .map_err(|error| HelperError::Config(format!("/dev/kvm: {error}")))?;
+                let mut fc = fc.clone();
+                for (name, path) in [("kernel", &mut fc.kernel), ("rootfs", &mut fc.rootfs)] {
+                    *path = fs::canonicalize(&*path).map_err(|error| {
+                        HelperError::Config(format!("{name} {}: {error}", path.display()))
+                    })?;
+                }
+                let kernel =
+                    verify_digest("kernel", &fc.kernel, fc.kernel_sha256.as_deref()).await?;
+                let rootfs =
+                    verify_digest("rootfs", &fc.rootfs, fc.rootfs_sha256.as_deref()).await?;
+                let bwrap = fc.jail.enabled.then(|| fc.jail.bwrap.clone());
+                if !fc.jail.enabled {
+                    tracing::warn!("firecracker jail disabled: each VMM runs with the desk user's full view of the host");
+                }
+                for (name, path) in [
+                    ("firecracker_bin", Some(&fc.firecracker_bin)),
+                    ("mkfs_ext4", Some(&fc.mkfs_ext4)),
+                    ("jail.bwrap", bwrap.as_ref()),
+                ]
+                .into_iter()
+                .filter_map(|(name, path)| path.map(|path| (name, path)))
+                {
+                    if !path.is_file() {
+                        let hint = if name == "jail.bwrap" {
+                            " (install bubblewrap, or set \"jail\": {\"enabled\": false})"
+                        } else {
+                            ""
+                        };
+                        return Err(HelperError::Config(format!(
+                            "{name} {} not found{hint}",
+                            path.display()
+                        )));
+                    }
+                }
+                let template = if fc.snapshot_template {
+                    Some(build_template(&fc, &state_dir.join(TEMPLATE_DIR), boot_timeout).await?)
+                } else {
+                    None
+                };
+                Ok(Self::Firecracker {
+                    config: fc,
+                    image: ImageRef {
+                        kernel_sha256: Some(kernel),
+                        rootfs_sha256: Some(rootfs),
+                    },
+                    template,
+                })
+            }
+            BackendConfig::LocalDev(local) => {
+                tracing::warn!("local_dev backend: sandboxes are NOT isolated (tests only)");
+                Ok(Self::LocalDev {
+                    config: local.clone(),
+                })
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Firecracker { .. } => "firecracker",
+            Self::Oci { .. } => "container",
+            Self::LocalDev { .. } => "local_dev",
+        }
+    }
+
+    /// What stands between a tool and the host kernel: `high` a guest kernel
+    /// in a microVM, `low` the host kernel itself (a container), `none` not
+    /// even that.
+    #[must_use]
+    pub fn assurance(&self) -> &'static str {
+        match self.name() {
+            "firecracker" => "high",
+            "container" => "low",
+            _ => "none",
+        }
+    }
+
+    #[must_use]
+    pub fn image(&self) -> ImageRef {
+        match self {
+            Self::Firecracker { image, .. } | Self::Oci { image, .. } => image.clone(),
+            Self::LocalDev { .. } => ImageRef::default(),
+        }
+    }
+
+    /// Workspace path as seen by the runner.
+    #[must_use]
+    pub fn workspace_path(&self, dir: &Path) -> String {
+        match self {
+            Self::Firecracker { .. } | Self::Oci { .. } => GUEST_WORKSPACE.into(),
+            Self::LocalDev { .. } => dir.join("workspace").to_string_lossy().into_owned(),
+        }
+    }
+
+    pub async fn launch(&self, request: &LaunchRequest<'_>) -> Result<Launched, HelperError> {
+        match self {
+            Self::Firecracker {
+                config,
+                template: Some(template),
+                ..
+            } => restore_firecracker(config, template, request).await,
+            Self::Firecracker { config, .. } => launch_firecracker(config, request).await,
+            Self::Oci { config, label, .. } => oci::launch(config, label, request).await,
+            Self::LocalDev { config } => launch_local(config, request).await,
+        }
+    }
+
+    /// Removes what outlives the sandbox's process. A container keeps running
+    /// when the engine client that started it is killed.
+    pub async fn cleanup(&self, sandbox_id: &str) {
+        if let Self::Oci { config, .. } = self {
+            oci::remove(config, sandbox_id).await;
+        }
+    }
+}
+
+impl BackendConfig {
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Firecracker(_) => "firecracker",
+            Self::Oci(_) => "oci",
+            Self::Auto(_) => "auto",
+            Self::LocalDev(_) => "local_dev",
+        }
+    }
+}
+
+async fn verify_digest(
+    name: &str,
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<String, HelperError> {
+    let actual = sha256_file(path)
+        .await
+        .map_err(|error| HelperError::Config(format!("{name} {}: {error}", path.display())))?;
+    if let Some(expected) = expected {
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(HelperError::Config(format!(
+                "{name} digest mismatch: expected {expected}, found {actual}"
+            )));
+        }
+    }
+    Ok(actual)
+}
+
+async fn launch_firecracker(
+    config: &FirecrackerConfig,
+    request: &LaunchRequest<'_>,
+) -> Result<Launched, HelperError> {
+    boot_firecracker(
+        config,
+        request.dir,
+        request.sandbox_id,
+        &vm_config(config, false),
+        request,
+    )
+    .await
+}
+
+async fn boot_firecracker(
+    config: &FirecrackerConfig,
+    dir: &Path,
+    id: &str,
+    vm_config: &serde_json::Value,
+    request: &LaunchRequest<'_>,
+) -> Result<Launched, HelperError> {
+    prepare_drives(config, request).await?;
+    write_private(
+        &dir.join("vm.json"),
+        &serde_json::to_vec_pretty(vm_config).map_err(internal)?,
+    )?;
+    let (listener, listener_path) = runner_listener(dir)?;
+    let mut command = firecracker_command(config, dir, id, None)?;
+    command.arg("--config-file").arg("vm.json");
+    let process = command
+        .spawn()
+        .map_err(|error| HelperError::Unavailable(format!("spawn firecracker: {error}")))?;
+    accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await
+}
+
+/// Restores a fresh VM from the template's snapshot. Its memory is mapped
+/// copy-on-write from the template's memory file, so pages load on first
+/// touch and nothing one clone writes is visible to another.
+async fn restore_firecracker(
+    config: &FirecrackerConfig,
+    template: &Template,
+    request: &LaunchRequest<'_>,
+) -> Result<Launched, HelperError> {
+    let started = Instant::now();
+    let dir = request.dir;
+    prepare_drives(config, request).await?;
+    let (listener, listener_path) = runner_listener(dir)?;
+    let template_dir = template.snapshot.parent().unwrap_or(Path::new("/"));
+    let mut process = firecracker_command(config, dir, request.sandbox_id, Some(template_dir))?
+        .spawn()
+        .map_err(|error| HelperError::Unavailable(format!("spawn firecracker: {error}")))?;
+    let (snapshot, memory) = if config.jail.enabled {
+        let inside =
+            |file: &Path| Path::new(JAIL_TEMPLATE).join(file.file_name().unwrap_or_default());
+        (inside(&template.snapshot), inside(&template.memory))
+    } else {
+        (template.snapshot.clone(), template.memory.clone())
+    };
+    let load = json!({
+        "snapshot_path": snapshot,
+        "mem_backend": {"backend_type": "File", "backend_path": memory},
+        "resume_vm": true,
+    });
+    let api = dir.join("api.sock");
+    let loaded = async {
+        wait_for_api(&api, &mut process, request.boot_timeout).await?;
+        api_call(&api, "PUT", "/snapshot/load", &load).await
+    }
+    .await;
+    if let Err(error) = loaded {
+        let _ = process.kill().await;
+        return Err(error);
+    }
+    let remaining = request
+        .boot_timeout
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_secs(1));
+    accept_runner(listener, &listener_path, process, remaining, dir).await
+}
+
+/// Boots the template VM, waits for its runner to finish the AXIS probe, and
+/// takes a full snapshot of it. The template never receives a token or a
+/// workspace; its drives exist only so the snapshot has devices for them.
+async fn build_template(
+    config: &FirecrackerConfig,
+    dir: &Path,
+    boot_timeout: Duration,
+) -> Result<Template, HelperError> {
+    let started = Instant::now();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(|error| HelperError::Config(format!("template dir: {error}")))?;
+    let request = LaunchRequest {
+        sandbox_id: TEMPLATE_DIR,
+        dir,
+        token: "template",
+        workspace_source: None,
+        boot_timeout,
+    };
+    let failed = |error: HelperError| {
+        HelperError::Config(format!(
+            "snapshot template: {error}; see {}",
+            dir.join("console.log").display()
+        ))
+    };
+    let Launched {
+        mut process,
+        stream,
+    } = boot_firecracker(
+        config,
+        dir,
+        TEMPLATE_DIR,
+        &vm_config(config, true),
+        &request,
+    )
+    .await
+    .map_err(failed)?;
+    if let Some(pid) = process.id() {
+        let _ = write_private(&dir.join("pid"), format!("{pid}\n").as_bytes());
+    }
+    let mut stream = BufReader::new(stream);
+    let snapshot = dir.join("vm.snap");
+    let memory = dir.join("vm.mem");
+    let api = dir.join("api.sock");
+    let taken = async {
+        let line = timeout(boot_timeout, read_json_line(&mut stream, 4096))
+            .await
+            .map_err(|_| HelperError::Unavailable("template runner never reported ready".into()))?
+            .map_err(|error| HelperError::Unavailable(format!("template runner: {error}")))?;
+        let ready: RunnerTemplateReady = serde_json::from_slice(&line)
+            .map_err(|error| HelperError::Unavailable(format!("template runner: {error}")))?;
+        if ready.version != RUNNER_PROTOCOL_VERSION || !ready.template_ready {
+            return Err(HelperError::Unavailable(format!(
+                "template runner: {ready:?}"
+            )));
+        }
+        api_call(&api, "PATCH", "/vm", &json!({"state": "Paused"})).await?;
+        api_call(
+            &api,
+            "PUT",
+            "/snapshot/create",
+            // Relative to the template dir, which is Firecracker's cwd jailed or not.
+            &json!({"snapshot_type": "Full", "snapshot_path": "vm.snap", "mem_file_path": "vm.mem"}),
+        )
+        .await
+    }
+    .await;
+    let _ = process.kill().await;
+    drop(stream);
+    taken.map_err(failed)?;
+    for name in [
+        WORKSPACE_DRIVE,
+        TOKEN_DRIVE,
+        "pid",
+        "api.sock",
+        VSOCK_SOCKET,
+    ] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    tracing::info!(
+        template = %dir.display(),
+        build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "snapshot template ready"
+    );
+    Ok(Template { snapshot, memory })
+}
+
+async fn prepare_drives(
+    config: &FirecrackerConfig,
+    request: &LaunchRequest<'_>,
+) -> Result<(), HelperError> {
+    build_workspace_image(
+        config,
+        &request.dir.join(WORKSPACE_DRIVE),
+        request.workspace_source,
+    )
+    .await?;
+    // The token travels on its own root-only block device rather than the
+    // kernel command line, which every guest process can read. The host
+    // time rides along: a clone's clock otherwise resumes at the moment the
+    // template was snapshotted.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(internal)?;
+    write_private(
+        &request.dir.join(TOKEN_DRIVE),
+        &token_drive(request.token, now),
+    )
+}
+
+/// Guest connects to host CID 2 port P; Firecracker forwards it to `<uds>_<P>`.
+fn runner_listener(dir: &Path) -> Result<(UnixListener, PathBuf), HelperError> {
+    let path = dir.join(format!("{VSOCK_SOCKET}_{RUNNER_VSOCK_PORT}"));
+    Ok((bind_private(&path)?, path))
+}
+
+/// Runs Firecracker in the sandbox dir. Jailed (the default), bubblewrap first gives
+/// it fresh user, mount, pid, network, ipc, uts and cgroup namespaces, no
+/// capabilities and no environment, and a read-only root holding only its
+/// binary, kernel, rootfs and `/dev/kvm`, plus the sandbox dir (and, for a
+/// clone, the template read-only). A guest that escapes into the VMM then
+/// reaches nothing of the desk user's but this sandbox's own files.
+fn firecracker_command(
+    config: &FirecrackerConfig,
+    dir: &Path,
+    id: &str,
+    template_dir: Option<&Path>,
+) -> Result<Command, HelperError> {
+    let console = console_log(dir)?;
+    let mut command = if config.jail.enabled {
+        let mut command = Command::new(&config.jail.bwrap);
+        command.args(jail_args(config, dir, template_dir));
+        command
+    } else {
+        let mut command = Command::new(&config.firecracker_bin);
+        command.current_dir(dir);
+        command
+    };
+    command
+        .arg("--api-sock")
+        .arg("api.sock")
+        .arg("--id")
+        .arg(id)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(console.try_clone().map_err(internal)?)
+        .stderr(console)
+        .kill_on_drop(true);
+    Ok(command)
+}
+
+fn jail_args(
+    config: &FirecrackerConfig,
+    dir: &Path,
+    template_dir: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        // --unshare-all only tries the user and cgroup namespaces.
+        "--unshare-all",
+        "--unshare-user",
+        "--unshare-cgroup",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--cap-drop",
+        "ALL",
+        "--dev",
+        "/dev",
+        "--dev-bind",
+        "/dev/kvm",
+        "/dev/kvm",
+        "--proc",
+        "/proc",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    let mut bind = |flag: &str, from: &Path, to: &str| {
+        args.extend([flag.into(), from.into(), to.into()]);
+    };
+    bind("--ro-bind", &config.firecracker_bin, JAIL_FIRECRACKER);
+    bind("--ro-bind", &config.kernel, JAIL_KERNEL);
+    bind("--ro-bind", &config.rootfs, JAIL_ROOTFS);
+    bind("--bind", dir, JAIL_SANDBOX);
+    if let Some(template) = template_dir {
+        bind("--ro-bind", template, JAIL_TEMPLATE);
+    }
+    args.extend([
+        "--remount-ro".into(),
+        "/".into(),
+        "--chdir".into(),
+        JAIL_SANDBOX.into(),
+    ]);
+    args.extend(["--".into(), JAIL_FIRECRACKER.into()]);
+    args
+}
+
+async fn wait_for_api(api: &Path, process: &mut Child, limit: Duration) -> Result<(), HelperError> {
+    let deadline = Instant::now() + limit;
+    while !api.exists() {
+        if let Some(status) = process.try_wait().map_err(internal)? {
+            return Err(HelperError::Unavailable(format!(
+                "firecracker exited before its API was up ({status})"
+            )));
+        }
+        if Instant::now() >= deadline {
+            return Err(HelperError::Unavailable(
+                "firecracker API never came up".into(),
+            ));
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+/// One request on Firecracker's API socket; any 2xx is success.
+async fn api_call(
+    api: &Path,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<(), HelperError> {
+    let body = serde_json::to_vec(body).map_err(internal)?;
+    let exchange = async {
+        let mut stream = UnixStream::connect(api).await?;
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Accept: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        let status: u16 = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let mut length = 0_usize;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 || line.trim_end().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut reply = vec![0_u8; length.min(64 * 1024)];
+        reader.read_exact(&mut reply).await?;
+        Ok::<_, std::io::Error>((status, reply))
+    };
+    let (status, reply) = timeout(API_TIMEOUT, exchange)
+        .await
+        .map_err(|_| HelperError::Unavailable(format!("firecracker {method} {path} timed out")))?
+        .map_err(|error| {
+            HelperError::Unavailable(format!("firecracker {method} {path}: {error}"))
+        })?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(HelperError::Unavailable(format!(
+            "firecracker {method} {path}: HTTP {status} {}",
+            String::from_utf8_lossy(&reply).trim()
+        )))
+    }
+}
+
+/// Firecracker `--config-file` body. No network interface is configured: the
+/// only channel out of the guest is the vsock to this helper. Drive and vsock
+/// paths are relative to the sandbox dir (see [`WORKSPACE_DRIVE`]).
+fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
+    let template_arg = if template { TEMPLATE_BOOT_ARGS } else { "" };
+    let (kernel, rootfs) = if config.jail.enabled {
+        (PathBuf::from(JAIL_KERNEL), PathBuf::from(JAIL_ROOTFS))
+    } else {
+        (config.kernel.clone(), config.rootfs.clone())
+    };
+    json!({
+        "boot-source": {
+            "kernel_image_path": kernel,
+            // Setting boot_args replaces Firecracker's default command line, so
+            // its i8042 flags are repeated here: without them the guest spends
+            // ~450 ms probing the keyboard controller Firecracker emulates only
+            // for the reboot=k reset. panic=-1: a failed init exits the VMM at
+            // once instead of after a 1 s delay.
+            "boot_args": format!(
+                "console=ttyS0 reboot=k panic=-1 pci=off quiet ro \
+                 i8042.noaux i8042.nomux i8042.dumbkbd \
+                 init=/sbin/sandbox-init {template_arg} {}",
+                config.boot_args_extra
+            ).split_whitespace().collect::<Vec<_>>().join(" "),
+        },
+        "drives": [
+            {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true},
+            {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
+            {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
+        ],
+        "machine-config": {"vcpu_count": config.vcpus, "mem_size_mib": config.mem_mib, "smt": false},
+        "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
+    })
+}
+
+async fn build_workspace_image(
+    config: &FirecrackerConfig,
+    image: &Path,
+    source: Option<&Path>,
+) -> Result<(), HelperError> {
+    let size = config
+        .workspace_size_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| HelperError::Config("workspace_size_mib too large".into()))?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(image)
+        .map_err(internal)?;
+    file.set_len(size).map_err(internal)?;
+    drop(file);
+    let mut command = Command::new(&config.mkfs_ext4);
+    command.args([
+        "-q",
+        "-F",
+        "-L",
+        "workspace",
+        // Disposable per-session disk: no journal keeps creation fast and sparse.
+        "-O",
+        "^has_journal",
+        "-E",
+        "root_owner=10001:10001,nodiscard",
+    ]);
+    if let Some(source) = source {
+        command.arg("-d").arg(source);
+    }
+    let output = command
+        .arg(image)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| HelperError::Unavailable(format!("mkfs.ext4: {error}")))?;
+    if !output.status.success() {
+        return Err(HelperError::Unavailable(format!(
+            "mkfs.ext4 failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// `<token>\n<unix seconds>.<nanoseconds>\n`, zero-padded to one block.
+fn token_drive(token: &str, now: Duration) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(TOKEN_DRIVE_BYTES);
+    bytes.extend_from_slice(token.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(format!("{}.{:09}\n", now.as_secs(), now.subsec_nanos()).as_bytes());
+    bytes.resize(TOKEN_DRIVE_BYTES, 0);
+    bytes
+}
+
+async fn launch_local(
+    config: &LocalDevConfig,
+    request: &LaunchRequest<'_>,
+) -> Result<Launched, HelperError> {
+    let dir = request.dir;
+    let workspace = dir.join("workspace");
+    fs::create_dir(&workspace).map_err(internal)?;
+    if let Some(source) = request.workspace_source {
+        let status = Command::new("cp")
+            .arg("-a")
+            .arg("--no-dereference")
+            .arg(format!("{}/.", source.display()))
+            .arg(&workspace)
+            .status()
+            .await
+            .map_err(internal)?;
+        if !status.success() {
+            return Err(HelperError::Unavailable("copy workspace failed".into()));
+        }
+    }
+    let token_path = dir.join("token");
+    write_private(&token_path, request.token.as_bytes())?;
+    let listener_path = dir.join("runner.sock");
+    let listener = bind_private(&listener_path)?;
+    let console = console_log(dir)?;
+    let mut command = Command::new(&config.runner_bin);
+    command
+        .arg0(format!("sandbox-runner@{}", request.sandbox_id))
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "SANDBOX_RUNNER_TRANSPORT",
+            format!("unix:{}", listener_path.display()),
+        )
+        .env("SANDBOX_RUNNER_TOKEN_FILE", &token_path)
+        .env("SANDBOX_RUNNER_WORKSPACE", &workspace)
+        .env("SANDBOX_RUNNER_AXIS", &config.axis)
+        .env("SANDBOX_RUNNER_POLICY", &config.policy)
+        .env("SANDBOX_RUNNER_CALL_POLICY_DIR", dir.join("call-policy"))
+        .stdin(Stdio::null())
+        .stdout(console.try_clone().map_err(internal)?)
+        .stderr(console)
+        .kill_on_drop(true);
+    if let Some(canary) = &config.canary {
+        command.env("SANDBOX_RUNNER_CANARY", canary);
+    }
+    let process = command
+        .spawn()
+        .map_err(|error| HelperError::Unavailable(format!("spawn runner: {error}")))?;
+    accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await
+}
+
+/// Accepts exactly one connection, then removes the listener so nothing else
+/// can ever reach this sandbox's channel.
+pub(crate) async fn accept_runner(
+    listener: UnixListener,
+    listener_path: &Path,
+    mut process: Child,
+    boot_timeout: Duration,
+    dir: &Path,
+) -> Result<Launched, HelperError> {
+    let accepted = timeout(boot_timeout, async {
+        tokio::select! {
+            accepted = listener.accept() => accepted.map(|(stream, _)| stream).map_err(internal),
+            status = process.wait() => Err(HelperError::Unavailable(format!(
+                "sandbox exited during boot ({}); see {}",
+                status.map_or_else(|error| error.to_string(), |status| status.to_string()),
+                dir.join("console.log").display()
+            ))),
+        }
+    })
+    .await;
+    drop(listener);
+    let _ = fs::remove_file(listener_path);
+    match accepted {
+        Ok(Ok(stream)) => Ok(Launched { process, stream }),
+        Ok(Err(error)) => {
+            let _ = process.kill().await;
+            Err(error)
+        }
+        Err(_) => {
+            let _ = process.kill().await;
+            Err(HelperError::Unavailable(format!(
+                "runner did not connect within {} ms; see {}",
+                boot_timeout.as_millis(),
+                dir.join("console.log").display()
+            )))
+        }
+    }
+}
+
+pub(crate) fn bind_private(path: &PathBuf) -> Result<UnixListener, HelperError> {
+    let _ = fs::remove_file(path);
+    UnixListener::bind(path).map_err(internal)
+}
+
+pub(crate) fn console_log(dir: &Path) -> Result<std::fs::File, HelperError> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join("console.log"))
+        .map_err(internal)
+}
+
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), HelperError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(internal)?;
+    file.write_all(bytes).map_err(internal)
+}
+
+pub(crate) fn internal(error: impl std::fmt::Display) -> HelperError {
+    HelperError::Internal(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fc_config() -> FirecrackerConfig {
+        FirecrackerConfig {
+            firecracker_bin: "/opt/fc/firecracker".into(),
+            kernel: "/opt/fc/vmlinux".into(),
+            kernel_sha256: None,
+            rootfs: "/opt/fc/rootfs.ext4".into(),
+            rootfs_sha256: None,
+            vcpus: 2,
+            mem_mib: 512,
+            workspace_size_mib: 64,
+            mkfs_ext4: "/usr/sbin/mkfs.ext4".into(),
+            boot_args_extra: String::new(),
+            snapshot_template: false,
+            jail: crate::config::JailConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn vm_has_readonly_root_token_drive_vsock_and_no_network() {
+        let vm = vm_config(&fc_config(), false);
+        assert!(vm.get("network-interfaces").is_none());
+        let drives = vm["drives"].as_array().unwrap();
+        let ids: Vec<&str> = drives
+            .iter()
+            .map(|d| d["drive_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["rootfs", "workspace", "token"],
+            "sandbox-init relies on vda/vdb/vdc"
+        );
+        assert_eq!(drives[0]["is_read_only"], true);
+        assert_eq!(drives[1]["is_read_only"], false);
+        assert_eq!(drives[2]["is_read_only"], true);
+        assert_eq!(
+            [
+                &drives[1]["path_on_host"],
+                &drives[2]["path_on_host"],
+                &vm["vsock"]["uds_path"]
+            ],
+            ["workspace.ext4", "token.img", "vsock.sock"],
+            "relative to the sandbox dir, so snapshot clones open their own"
+        );
+        let boot_args = vm["boot-source"]["boot_args"].as_str().unwrap();
+        assert!(boot_args.contains("init=/sbin/sandbox-init"));
+        assert!(!boot_args.contains("token"));
+        assert!(!boot_args.contains("sandbox.snapshot"));
+        let template = vm_config(&fc_config(), true);
+        assert!(template["boot-source"]["boot_args"]
+            .as_str()
+            .unwrap()
+            .ends_with(TEMPLATE_BOOT_ARGS));
+    }
+
+    #[test]
+    fn jail_shows_the_vmm_only_its_own_files() {
+        let mut config = fc_config();
+        config.jail.enabled = true;
+        let args = jail_args(
+            &config,
+            Path::new("/state/sbx-1"),
+            Some(Path::new("/state/sbx-template")),
+        );
+        let line = args
+            .iter()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(line.starts_with(
+            "--unshare-all --unshare-user --unshare-cgroup --die-with-parent --new-session --clearenv --cap-drop ALL"
+        ));
+        let binds: Vec<String> = args
+            .windows(3)
+            .filter(|w| w[0] == "--bind" || w[0] == "--ro-bind" || w[0] == "--dev-bind")
+            .map(|w| {
+                format!(
+                    "{} {} {}",
+                    w[0].to_string_lossy(),
+                    w[1].to_string_lossy(),
+                    w[2].to_string_lossy()
+                )
+            })
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                "--dev-bind /dev/kvm /dev/kvm",
+                "--ro-bind /opt/fc/firecracker /firecracker",
+                "--ro-bind /opt/fc/vmlinux /vmlinux",
+                "--ro-bind /opt/fc/rootfs.ext4 /rootfs.ext4",
+                "--bind /state/sbx-1 /sandbox",
+                "--ro-bind /state/sbx-template /template",
+            ]
+        );
+        assert!(line.ends_with("--remount-ro / --chdir /sandbox -- /firecracker"));
+        let vm = vm_config(&config, false);
+        assert_eq!(vm["boot-source"]["kernel_image_path"], "/vmlinux");
+        assert_eq!(vm["drives"][0]["path_on_host"], "/rootfs.ext4");
+    }
+
+    #[tokio::test]
+    async fn workspace_image_contains_the_source_tree() {
+        let mkfs = Path::new("/usr/sbin/mkfs.ext4");
+        let debugfs = Path::new("/usr/sbin/debugfs");
+        if !mkfs.exists() || !debugfs.exists() {
+            eprintln!("skipping: e2fsprogs not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sbx-wsimg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/pkg")).unwrap();
+        fs::write(dir.join("src/pkg/lib.py"), "print('hi')\n").unwrap();
+        let image = dir.join("workspace.ext4");
+        build_workspace_image(&fc_config(), &image, Some(&dir.join("src")))
+            .await
+            .unwrap();
+        let listing = std::process::Command::new(debugfs)
+            .args(["-R", "cat /pkg/lib.py"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listing.stdout), "print('hi')\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_drive_is_one_padded_block() {
+        let drive = token_drive("abc", Duration::new(1_759_240_000, 5));
+        assert_eq!(drive.len(), TOKEN_DRIVE_BYTES);
+        let text = b"abc\n1759240000.000000005\n";
+        assert_eq!(&drive[..text.len()], text);
+        assert!(drive[text.len()..].iter().all(|&byte| byte == 0));
+    }
+}
