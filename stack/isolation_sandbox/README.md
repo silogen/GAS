@@ -55,6 +55,11 @@ A fresh VM per call costs ≈410 ms on the same box. Full comparison:
 per-session containers on real session shapes, with a hostile-call probe:
 `../../experiments/session_replay/REPORT.md`.
 
+Demos (`../demos/lease_sandbox/`): revoking L103 destroys its microVM while
+L101/L102 keep theirs; the same hostile calls through host AXIS and through
+L103's microVM, and what reached the host; the broker admitting a test run
+whose untrusted test file plants markers, with both ledgers read back.
+
 **Snapshot template** (on by default; `"snapshot_template": false` boots
 every sandbox instead). At startup the helper boots one template VM, waits for
 its AXIS probe, and takes a full snapshot (≈1 s, once); if that fails, the
