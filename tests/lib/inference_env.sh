@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+# shellcheck shell=bash
+
 # inference_env.sh — resolve how the client talks to an Anthropic-compatible
 # inference endpoint, from standard Claude Code env vars. Bring your own access:
 # there is NO built-in default endpoint. Source this and call
