@@ -44,6 +44,8 @@ esac
 ip link set lo up 2>/dev/null || true
 hostname session-sandbox
 
+# The port is RUNNER_VSOCK_PORT and the user GUEST_TOOL_UID:GUEST_TOOL_GID in
+# sandbox-protocol; the helper listens on and formats the workspace for them.
 export SANDBOX_RUNNER_TRANSPORT=vsock:2:10240
 export SANDBOX_RUNNER_TOOL_USER=10001:10001
 export SANDBOX_RUNNER_CANARY=/var/lib/session-sandbox/canary

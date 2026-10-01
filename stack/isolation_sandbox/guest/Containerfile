@@ -29,6 +29,7 @@ COPY --from=axis axis-seccomp-launcher axis-netns-helper /usr/libexec/axis/
 COPY guest/axis-policy.yaml /etc/axis/policy.yaml
 COPY guest/sandbox-init guest/sandbox-attach /sbin/
 COPY --from=runner-build /src/target/release/sandbox-runner /usr/local/bin/sandbox-runner
+# 10001 is GUEST_TOOL_UID / GUEST_TOOL_GID in sandbox-protocol; keep them equal.
 RUN groupadd --gid 10001 session \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
       --shell /usr/sbin/nologin session \

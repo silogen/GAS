@@ -14,8 +14,15 @@ use serde::{Deserialize, Serialize};
 
 pub const RUNNER_PROTOCOL_VERSION: u16 = 1;
 
-/// Guest port the runner dials on the host (vsock CID 2).
+/// Guest port the runner dials on the host (vsock CID 2). `guest/sandbox-init`
+/// passes the same port to the runner.
 pub const RUNNER_VSOCK_PORT: u32 = 10_240;
+
+/// The unprivileged uid and gid tools run as in the guest; they own the
+/// workspace. `guest/Containerfile`, `guest/sandbox-init` and
+/// `guest/sandbox-attach` use the same ids.
+pub const GUEST_TOOL_UID: u32 = 10_001;
+pub const GUEST_TOOL_GID: u32 = 10_001;
 
 /// What the runner measured about AXIS before accepting any work.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use sandbox_protocol::ImageRef;
+use sandbox_protocol::{ImageRef, GUEST_TOOL_GID, GUEST_TOOL_UID};
 use tokio::{process::Command, time::timeout};
 
 use crate::{
@@ -31,13 +31,17 @@ const LABEL: &str = "io.amd.session-sandbox.state";
 /// Denied to tools by the guest AXIS policy, as in the microVM.
 const RUN_DIR: &str = "/run/session-sandbox";
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(60);
-const TOOL_USER: &str = "10001:10001";
+
 /// PID 1 of the container: unpack the workspace (if any) from stdin, hand it
 /// to the tool user, and become the runner.
-const INIT: &str = "set -eu\n\
-    if [ \"${SANDBOX_SEED:-0}\" = 1 ]; then tar -x -f - -C /work/session --no-same-owner; fi\n\
-    chown -R -h 10001:10001 /work/session\n\
-    exec /usr/local/bin/sandbox-runner </dev/null";
+fn init_script() -> String {
+    format!(
+        "set -eu\n\
+        if [ \"${{SANDBOX_SEED:-0}}\" = 1 ]; then tar -x -f - -C {GUEST_WORKSPACE} --no-same-owner; fi\n\
+        chown -R -h {GUEST_TOOL_UID}:{GUEST_TOOL_GID} {GUEST_WORKSPACE}\n\
+        exec /usr/local/bin/sandbox-runner </dev/null"
+    )
+}
 
 fn is_docker(config: &OciConfig) -> bool {
     config
@@ -246,7 +250,10 @@ fn run_args(
             format!("unix:{RUN_DIR}/runner.sock"),
         ),
         ("SANDBOX_RUNNER_TOKEN_FILE", format!("{RUN_DIR}/token")),
-        ("SANDBOX_RUNNER_TOOL_USER", TOOL_USER.into()),
+        (
+            "SANDBOX_RUNNER_TOOL_USER",
+            format!("{GUEST_TOOL_UID}:{GUEST_TOOL_GID}"),
+        ),
         // The root filesystem is read-only; the runner makes this before any tool runs.
         ("SANDBOX_RUNNER_CALL_POLICY_DIR", "/tmp/axis-call-policy".into()),
         (
@@ -263,7 +270,7 @@ fn run_args(
         "/bin/sh".into(),
         config.image.clone().into(),
         "-c".into(),
-        INIT.into(),
+        init_script().into(),
     ]);
     args
 }

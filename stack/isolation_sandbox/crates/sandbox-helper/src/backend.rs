@@ -16,7 +16,8 @@ use std::{
 };
 
 use sandbox_protocol::{
-    read_json_line, ImageRef, RunnerTemplateReady, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
+    read_json_line, ImageRef, RunnerTemplateReady, GUEST_TOOL_GID, GUEST_TOOL_UID,
+    RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
 use serde_json::json;
 use tokio::{
@@ -710,7 +711,7 @@ async fn build_workspace_image(
         "-O",
         "^has_journal",
         "-E",
-        "root_owner=10001:10001,nodiscard",
+        &format!("root_owner={GUEST_TOOL_UID}:{GUEST_TOOL_GID},nodiscard"),
     ]);
     if let Some(source) = source {
         command.arg("-d").arg(source);
