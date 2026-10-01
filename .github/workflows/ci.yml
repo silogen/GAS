@@ -1,0 +1,150 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+# Hermetic tests only: everything here runs on a GitHub-hosted x86 Linux runner
+# with no GPU, no AXIS binary, no Lemonade server, no Splunk and no API keys.
+# The harnesses under tests/agent_harness_integrations/ and tests/lemonade_test/
+# need real hardware or real inference access and are deliberately out of scope.
+#
+# There is no `paths:` filter anywhere in this file on purpose. A workflow
+# skipped by a path filter leaves its required status check Pending forever and
+# blocks the merge, whereas a *job* skipped by `if:` correctly reports success.
+
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # better-sqlite3 9.6.0 publishes linux-x64 prebuilds for ABI 108/115/120
+  # only (Node 18/20/21). Node 22+ has no prebuild and falls back to a
+  # node-gyp source build, so Node 20 is pinned deliberately here.
+  node:
+    name: node (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [axis_mcp_connector, lemonade_proxy]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            stack/package-lock.json
+            stack/${{ matrix.dir }}/package-lock.json
+
+      # Both leaf packages import ../../shared/*.js, and stack/shared has no
+      # package.json of its own. Node therefore resolves those imports by
+      # walking up to stack/node_modules, never sideways into the leaf's own
+      # node_modules — so the stack root has to be installed too. Without this,
+      # shared/sqlite_sink.js fails with ERR_MODULE_NOT_FOUND on better-sqlite3.
+      - name: Install shared stack dependencies
+        run: npm ci
+        working-directory: stack
+
+      - run: npm ci
+        working-directory: stack/${{ matrix.dir }}
+      - run: npm test
+        working-directory: stack/${{ matrix.dir }}
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+
+      # Both suites import a sibling module by bare name, so each has to run
+      # from its own directory rather than from the repo root.
+      - run: python -m pytest -q test_check_stream_json_gating.py
+        working-directory: stack/scripts
+
+      - run: python -m pytest -q test_router_ab_probe.py
+        working-directory: tests/router_test
+
+  # Two tiers. The blocking tier is deliberately narrow — only rules that flag
+  # code which is broken, never code that is merely unidiomatic — so it is at
+  # zero today and any red genuinely means someone shipped a bug. The advisory
+  # tier runs the full default rule sets and writes counts to the job summary;
+  # it cannot fail the build. The advisory backlog here is small (1 ruff
+  # finding, ~25 shellcheck warnings), so promoting either default set to
+  # blocking is an easy follow-up whenever the owners want it.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Both linters are version-pinned. An unpinned linter turns CI red on
+      # someone else's release day, with no change on our side.
+      - run: pip install ruff==0.15.11
+      - name: Install shellcheck
+        run: |
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
+            | sudo tar -xJ --strip-components=1 -C /usr/local/bin shellcheck-v0.11.0/shellcheck
+          shellcheck --version
+
+      # Scripts without a .sh extension are picked up by their shebang so new
+      # ones are covered without touching this list.
+      - name: Collect shell scripts
+        run: |
+          git ls-files -- '*.sh' '*.bash' > shell-files.txt
+          git ls-files -- ':!*.sh' ':!*.bash' | while read -r f; do
+            IFS= read -r first < "$f" 2>/dev/null || continue
+            case "$first" in '#!'*sh) printf '%s\n' "$f" ;; esac
+          done >> shell-files.txt
+          echo "$(wc -l < shell-files.txt) shell scripts"
+
+      - name: ruff (blocking)
+        run: ruff check --select E9,F63,F7,F82 --output-format github .
+
+      - name: shellcheck (blocking)
+        run: xargs -a shell-files.txt shellcheck --severity error --format gcc
+
+      - name: Advisory report
+        if: always()
+        run: |
+          ruff check --statistics . > ruff-advisory.txt || true
+          { xargs -a shell-files.txt shellcheck --severity warning --format gcc || true; } \
+            | sed -E 's/.*\[(SC[0-9]+)\]/\1/' | sort | uniq -c | sort -rn > shellcheck-advisory.txt
+          {
+            echo '## Advisory lint (does not block the merge)'
+            echo '### ruff, default rule set'
+            echo '```'; cat ruff-advisory.txt; echo '```'
+            echo '### shellcheck, warning severity and above'
+            echo '```'; cat shellcheck-advisory.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The single required status check. Add THIS to the branch ruleset, not the
+  # individual jobs above: a job that is skipped reports success to the
+  # aggregate, so the gate stays accurate as jobs come and go.
+  ci-gate:
+    if: always()
+    needs: [node, python, lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if any upstream job did not succeed
+        run: |
+          echo '${{ toJSON(needs) }}' \
+            | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
