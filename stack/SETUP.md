@@ -79,6 +79,8 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 
 **Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
 to record its verdicts first and `enforce` once its false positives are known.
+Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
+([`demos/admission/`](./demos/admission/README.md)).
 
 **DefenseClaw.** The DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) needs a gateway with

@@ -159,6 +159,7 @@ stack/
   run_integration.sh        functional runner: does the governed loop work end-to-end?
   scripts/                  posters, e2e runners, policy-digest + gating attestation gates
     audit_read.mjs          read events back from SQLite or Splunk with the same filters
+    admission_demo.sh       admission with real AXIS (demos/admission/)
   artifacts/                test outputs
 ```
 
@@ -188,8 +189,8 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
 4. return stdout/stderr/exit to Claude Code.
 
 With `ADMISSION_ENGINE=amd`, the AMD rules judge each call before the broker
-commits it; in enforce mode a refused call gets no receipt and never reaches
-AXIS.
+commits it; in enforce mode a refused call never reaches AXIS. The rules and a
+demo: [`demos/admission/`](./demos/admission/README.md).
 
 On shutdown (stdin close / SIGTERM): emit `axis.session_end`.
 
