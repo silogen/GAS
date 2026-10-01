@@ -1,0 +1,45 @@
+{
+  "run": {
+    "claude": "2.1.283",
+    "sessions": "2",
+    "modes": "async",
+    "delay_ms": "1000"
+  },
+  "report": {
+    "async": {
+      "sessions": 2,
+      "failed_sessions": 0,
+      "tool_calls": 20,
+      "decisions": {
+        "allow": 12,
+        "block": 8
+      },
+      "session_ms_median": 12113,
+      "call_ms": {
+        "median": 49,
+        "p95": 97,
+        "max": 97,
+        "n": 20
+      },
+      "hook_ms": {
+        "median": 6120,
+        "p95": 6132,
+        "max": 6132,
+        "n": 10
+      },
+      "hook_records": 20,
+      "calls_with_hook_record": 20,
+      "orphan_hook_records": 0,
+      "unjoinable_hook_records": 0,
+      "cut_short": 10,
+      "sent_by_hook": 10,
+      "sent_after_drain": 20,
+      "in_splunk": null,
+      "amd_vs_defenseclaw": {
+        "admit / unreachable": 12,
+        "refuse / unreachable": 6,
+        "require_approval / unreachable": 2
+      }
+    }
+  }
+}

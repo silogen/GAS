@@ -14,8 +14,9 @@
 // the same millisecond by different planes.
 //
 // Nothing on a request path reads the record; this exists for the evidence
-// side: conformance tests reading back what a sink wrote, and checks that
-// assert against what a store really holds.
+// side: conformance tests reading back what a sink wrote, checks that assert
+// against what a store really holds, and comparing the Claude Code hook index
+// with the canonical record.
 
 import Database from "better-sqlite3";
 

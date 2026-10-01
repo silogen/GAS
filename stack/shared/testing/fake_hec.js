@@ -21,6 +21,7 @@
 //   ... hec.url, hec.events("axis"), hec.failWith(503), hec.close()
 
 import { createServer } from "node:http";
+import { appendFileSync } from "node:fs";
 
 /** Split a HEC request body into its JSON objects. HEC accepts objects
  *  concatenated with or without whitespace between them, so this tracks
@@ -118,9 +119,11 @@ const json = (res, status, body) => {
  *   tokens?: Record<string, { indexes: string[], ack?: boolean }>,
  *   searchToken?: string,
  *   port?: number,
- * }} opts
+ *   dumpPath?: string,
+ * }} opts  dumpPath: append every accepted envelope to this file, for a fake
+ *          running in a process of its own.
  */
-export async function startFakeHec({ tokens = {}, searchToken = null, port = 0 } = {}) {
+export async function startFakeHec({ tokens = {}, searchToken = null, port = 0, dumpPath = null } = {}) {
   const tokenTable = new Map(
     Object.entries(tokens).map(([t, v]) => [t, { indexes: [...(v.indexes ?? [])], ack: Boolean(v.ack) }]),
   );
@@ -188,7 +191,10 @@ export async function startFakeHec({ tokens = {}, searchToken = null, port = 0 }
         return json(res, 400, { text: "Incorrect index", code: 7, "invalid-event-number": i });
       }
     }
-    for (const envelope of batch) received.push({ token, envelope });
+    for (const envelope of batch) {
+      received.push({ token, envelope });
+      if (dumpPath) appendFileSync(dumpPath, `${JSON.stringify(envelope)}\n`);
+    }
     if (!entry.ack) return json(res, 200, { text: "Success", code: 0 });
     const channel = req.headers["x-splunk-request-channel"];
     if (!channel) return json(res, 400, { text: "Data channel is missing", code: 10 });

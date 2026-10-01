@@ -1,0 +1,222 @@
+[
+  {
+    "mode": "bare",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 0,
+    "user_hook": 0,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [],
+    "system_prompt_chars": 250,
+    "system_prompt_sha": "da7d26891e76438e",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 0,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "bare_plugin",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 0,
+    "user_hook": 0,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [],
+    "system_prompt_chars": 257,
+    "system_prompt_sha": "da7d26891e76438e",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 0,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "default",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 2,
+    "user_hook": 2,
+    "project_hook": 2,
+    "local_hook": 2,
+    "rogue_mcp_started": true,
+    "mcp_servers": [
+      "rogue:failed",
+      "axis:connected"
+    ],
+    "claude_md_reached_model": true,
+    "bash_ran": false,
+    "builtins_offered": [
+      "ListAgents",
+      "ReportFindings"
+    ],
+    "system_prompt_chars": 5749,
+    "system_prompt_sha": "24c821ea269fa36e",
+    "first_message_sha": "27f256bb545e902a",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 2,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "strict",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 2,
+    "user_hook": 2,
+    "project_hook": 2,
+    "local_hook": 2,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": true,
+    "bash_ran": false,
+    "builtins_offered": [
+      "ListAgents",
+      "ReportFindings"
+    ],
+    "system_prompt_chars": 5747,
+    "system_prompt_sha": "ddfb6a8867fdc2db",
+    "first_message_sha": "27f256bb545e902a",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 2,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "user_strict",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 2,
+    "user_hook": 2,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [
+      "ListAgents",
+      "ReportFindings"
+    ],
+    "system_prompt_chars": 5757,
+    "system_prompt_sha": "945948c96366a38b",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 2,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "none_strict",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 2,
+    "user_hook": 0,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [
+      "ListAgents",
+      "ReportFindings"
+    ],
+    "system_prompt_chars": 5757,
+    "system_prompt_sha": "115740cea00347a6",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 2,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "no_tools",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 2,
+    "user_hook": 0,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [],
+    "system_prompt_chars": 5751,
+    "system_prompt_sha": "b5e83e6a6171abac",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 2,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "simple_env",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 0,
+    "user_hook": 0,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [],
+    "system_prompt_chars": 256,
+    "system_prompt_sha": "da7d26891e76438e",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 0,
+    "client_version": "2.1.283"
+  },
+  {
+    "mode": "hook_on",
+    "exit": 0,
+    "result": "success",
+    "our_hook": 2,
+    "user_hook": 0,
+    "project_hook": 0,
+    "local_hook": 0,
+    "rogue_mcp_started": false,
+    "mcp_servers": [
+      "axis:connected"
+    ],
+    "claude_md_reached_model": false,
+    "bash_ran": false,
+    "builtins_offered": [],
+    "system_prompt_chars": 253,
+    "system_prompt_sha": "da7d26891e76438e",
+    "first_message_sha": "42b50005d5135b49",
+    "toolcalls": 2,
+    "toolcalls_with_tool_use_id": 2,
+    "hook_ids_joined": 2,
+    "client_version": "2.1.283"
+  }
+]

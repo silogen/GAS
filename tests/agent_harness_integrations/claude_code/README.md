@@ -73,6 +73,8 @@ claude_code/
   claude_job.sh            launches Claude Code against the endpoint (run-tool-only, cwd=workspace)
   prompt.txt               the task prompt (uses mcp__axis__run)
   mcp.json.tmpl            .mcp.json template (connector env incl. AUDIT_DB + swebench policy)
+  HOOK_EVALUATION.md       the optional PreToolUse hook: what it costs and records
+  hook_eval/               the scripts and results behind it
   artifacts/               outputs (SUMMARY.txt, audit.db, claude_cc.out, …)
 ```
 
@@ -151,7 +153,8 @@ DEFENSECLAW_URL=http://127.0.0.1:18970 DEFENSECLAW_TOKEN_FILE=<the gateway's tok
 by flag instead (`axis_isolation_flags` in `stack/scripts/tool_gating.env.sh`),
 and the door probe launches the same way. The hook's spool is
 `artifacts/claude_hook.spool.jsonl`; what the hook could not send is sent after
-Claude exits.
+Claude exits. See [`HOOK_EVALUATION.md`](./HOOK_EVALUATION.md) for what it costs
+and records, and why it is off by default.
 
 ### Troubleshooting
 

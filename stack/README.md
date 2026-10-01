@@ -367,7 +367,8 @@ This two-process seam is locked at the code level by
 - **The Claude Code hook is optional and only logs.** It writes to its own index
   with its own token and is never the record: Claude Code runs the tool anyway
   when a hook fails, times out or is missing, and the hook runs in the agent's
-  own process tree.
+  own process tree. See
+  [`HOOK_EVALUATION.md`](../tests/agent_harness_integrations/claude_code/HOOK_EVALUATION.md).
 - **The admission engine is a gate of its own.** The broker checks the
   caller's authority and AXIS contains what a command can touch; only the
   engine reads what the command does. A refused command never runs and its

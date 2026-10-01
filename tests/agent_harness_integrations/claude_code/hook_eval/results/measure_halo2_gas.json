@@ -1,0 +1,71 @@
+{
+  "run": {
+    "claude": "2.1.121",
+    "sessions": "2",
+    "modes": "off,async",
+    "delay_ms": "0"
+  },
+  "report": {
+    "async": {
+      "sessions": 2,
+      "failed_sessions": 0,
+      "tool_calls": 20,
+      "decisions": {
+        "allow": 12,
+        "block": 8
+      },
+      "session_ms_median": 774,
+      "call_ms": {
+        "median": 29,
+        "p95": 53,
+        "max": 53,
+        "n": 20
+      },
+      "hook_ms": {
+        "median": 60,
+        "p95": 72,
+        "max": 72,
+        "n": 20
+      },
+      "hook_records": 20,
+      "calls_with_hook_record": 20,
+      "orphan_hook_records": 0,
+      "unjoinable_hook_records": 0,
+      "cut_short": 0,
+      "sent_by_hook": 20,
+      "sent_after_drain": 20,
+      "in_splunk": 20,
+      "amd_vs_defenseclaw": {
+        "admit / admit": 12,
+        "refuse / refuse": 6,
+        "require_approval / admit": 2
+      }
+    },
+    "off": {
+      "sessions": 2,
+      "failed_sessions": 0,
+      "tool_calls": 20,
+      "decisions": {
+        "allow": 12,
+        "block": 8
+      },
+      "session_ms_median": 762,
+      "call_ms": {
+        "median": 29,
+        "p95": 44,
+        "max": 44,
+        "n": 20
+      },
+      "hook_ms": null,
+      "hook_records": 0,
+      "calls_with_hook_record": 0,
+      "orphan_hook_records": 0,
+      "unjoinable_hook_records": 0,
+      "cut_short": 0,
+      "sent_by_hook": 0,
+      "sent_after_drain": 0,
+      "in_splunk": 0,
+      "amd_vs_defenseclaw": null
+    }
+  }
+}
