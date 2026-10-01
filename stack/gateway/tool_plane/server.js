@@ -30,7 +30,9 @@ import {
   SqliteEventSink,
   buildSessionStart,
   buildSessionEnd,
+  buildSandboxRelease,
 } from "./sqlite_events.js";
+import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
@@ -39,6 +41,7 @@ import { mintTurnChild } from "./turn_lease.js";
 import {
   JsonlFallbackSink,
   defaultFallbackPath,
+  emitDurable,
 } from "./fallback_sink.js";
 import {
   stateRootFromAuditDb,
@@ -68,6 +71,17 @@ const fallback = new JsonlFallbackSink({
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
 
+// SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
+// session-sandbox helper instead of host AXIS, each lease in its own
+// directory under its own policy.
+const sandboxing = sessionSandboxFromEnv(process.env, {
+  sessionId: identity.session,
+  stateRoot,
+  log,
+  onRelease: (released) =>
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+});
+
 async function ensureSessionStarted() {
   if (identity.start()) {
     try {
@@ -91,6 +105,10 @@ async function ensureSessionStarted() {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
       sink.emit(buildSessionStart(identity, extra));
+      if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
+        // Boot while the model thinks about its first tool call.
+        void sandboxing.executor.warm();
+      }
       if (!identity.catalogAdmit) {
         identity.catalogAdmit = await runCatalogAdmit({
           sink,
@@ -202,14 +220,27 @@ server.tool(
       env: process.env,
       stateRoot,
       exec: (cmd, ctx = {}) =>
-        runInSandbox({
-          axisBin: cfg.axisBin,
-          policy: leasePolicy,
+        routeExec(sandboxing, {
           command: cmd,
           cwd: ctx.cwd,
-          env: sandboxEnv,
+          lease: identity.lineage,
+          // Unset AXIS_POLICY on a root lease: the sandbox's baked policy.
+          policyPath: actingEnvelope || process.env.AXIS_POLICY ? leasePolicy : null,
+          host: () =>
+            runInSandbox({
+              axisBin: cfg.axisBin,
+              policy: leasePolicy,
+              command: cmd,
+              cwd: ctx.cwd,
+              env: sandboxEnv,
+            }),
         }),
     });
+    if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
+      await sandboxing.executor.release(identity.lineage.lease_id, {
+        reason: out.event.block_reason,
+      });
+    }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
         `lease=${identity.lineage.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
@@ -250,6 +281,9 @@ async function main() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (sandboxing.executor) {
+      await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
+    }
     if (identity.end()) {
       try {
         sink.emit(buildSessionEnd(identity));
