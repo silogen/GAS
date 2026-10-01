@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # Client-Side gaia Test: the axis MCP connector driven by **gaia** (a 2nd MCP host) + **SQLite audit DB**
 
-Proves the **same** client-side `axis_mcp_connector` that Claude Code uses also works when the MCP
+Proves the **same** client-side `gateway/tool_plane` that Claude Code uses also works when the MCP
 host is [**gaia**](https://github.com/amd/gaia) (AMD's agent framework) — every gaia-driven tool
 call flows through the AXIS sandbox (sole enforcement) → the local SQLite audit DB, which ends up
 holding events from **both** a gaia session and a Claude-Code session, demonstrating one connector
@@ -56,7 +56,7 @@ not from an in-memory sink.
 
 ## Reuse (no duplication)
 
-- `../../../stack/axis_mcp_connector/` — connector + the connector unit tests (unchanged)
+- `../../../stack/gateway/tool_plane/` — connector + the connector unit tests (unchanged)
 - `../../lib/audit_db.sh` — shared SQLite audit-DB read-back helpers
 - `../claude_code/claude_job.sh` — the cross-host Claude-Code launcher (gateway)
 

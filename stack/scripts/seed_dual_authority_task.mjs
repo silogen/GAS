@@ -11,7 +11,7 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { SqliteEventSink } from "../axis_mcp_connector/src/sqlite_events.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import {
   ensureLeaseWorkspace,

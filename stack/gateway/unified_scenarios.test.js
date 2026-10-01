@@ -1,0 +1,135 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Scenario suite for the UNIFIED gateway (option 3) — the same per-turn,
+// revocation, envelope, and escalation behaviors the two-process connector is
+// tested for (test/scenarios.test.js), but driven through the daemon's real
+// entry points: classifyRequest (inference plane) + runTool (tool plane), with
+// the in-memory turn seam. AXIS is faked (an injected exec) so these verify the
+// ORCHESTRATION; real-AXIS enforcement is covered by the Halo e2e.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+
+import { createUnifiedGateway } from "./unified_server.js";
+import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
+
+const okExec = async () => ({
+  code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
+});
+const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
+
+async function withGateway(fn) {
+  const dir = await mkdtemp(join(tmpdir(), "uni-scn-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "uni-scn",
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    await fn({ gw, env, dir });
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// ── per-turn: a new user prompt gets its own lease + envelope + policy ──
+test("unified: two prompts -> two child leases with two distinct policies", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));
+    const a = await gw.runTool("ls -la");
+    assert.equal(a.event.envelope, "ReadOnly");
+    const leaseA = a.event.lease_id;
+    assert.equal(a.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+
+    await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+    const b = await gw.runTool("pytest -q");
+    assert.equal(b.event.envelope, "ExecuteLocal");
+    assert.notEqual(b.event.lease_id, leaseA);
+    assert.equal(b.event.policy_digest, verifyEnvelopePolicyDigest("ExecuteLocal", env).actual);
+    assert.notEqual(a.event.policy_digest, b.event.policy_digest);
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL").get();
+    const kids = db.prepare("SELECT envelope FROM leases WHERE parent_lease_id = ?").all(root.lease_id);
+    assert.deepEqual(kids.map((k) => k.envelope).sort(), ["ExecuteLocal", "ReadOnly"]);
+    db.close();
+  });
+});
+
+test("unified: multiple tool calls in one turn reuse the SAME child (mint once per turn)", async () => {
+  await withGateway(async ({ gw }) => {
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    const a = await gw.runTool("ls");
+    const b = await gw.runTool("cat file");
+    assert.equal(a.event.lease_id, b.event.lease_id);
+    assert.equal(a.event.envelope, "ReadOnly");
+  });
+});
+
+// ── revocation cascade ──
+test("unified: revoking the root refuses the next governed tool call (lease_revoked)", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("run the build"));
+    const ok = await gw.runTool("echo before");
+    assert.equal(ok.ran, true);
+    const root = gw.identity.lineage.campaign_id;
+    const rev = gw.sink.applyLeaseCommand({ command_id: "rev", op: LEASE_OP.revoke, lease_id: root });
+    assert.equal(rev.lease.state, LEASE_STATE.DRAINING);
+    // next turn under the revoked root: the child mint is held, call refused
+    await gw.classifyRequest(newTurn("run another build"));
+    const blocked = await gw.runTool("echo after");
+    assert.equal(blocked.ran, false);
+    assert.equal(blocked.event.decision, "block");
+    assert.equal(blocked.event.admission.reason, "lease_revoked");
+  });
+});
+
+// ── escalation: require_approval is held (runs narrowest), not auto-granted ──
+test("unified: a Remediation turn is HELD (ReadOnly), no WriteCapable child auto-minted", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    const out = await gw.runTool("echo attempt");
+    // held -> acts under the narrowest (ReadOnly) policy, not WriteCapable
+    assert.equal(out.event.envelope, "ReadOnly");
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const wc = db.prepare("SELECT COUNT(*) n FROM leases WHERE envelope='WriteCapable'").get();
+    assert.equal(wc.n, 0);
+    db.close();
+  });
+});
+
+// ── classification recorded on the ledger for audit (even though read is in-memory) ──
+test("unified: each classified turn is also written as an llm.turn_classified audit row", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    await gw.runTool("ls");
+    await gw.classifyRequest(newTurn("run the tests"));
+    await gw.runTool("pytest");
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db.prepare("SELECT json_extract(data,'$.envelope') e FROM events WHERE event='llm.turn_classified' ORDER BY id").all();
+    db.close();
+    assert.deepEqual(rows.map((r) => r.e), ["ReadOnly", "ExecuteLocal"]);
+  });
+});
+
+// ── legacy / no classification: tool call stays on the root (backward compatible) ──
+test("unified: a tool call with no classified turn stays on the root (no envelope)", async () => {
+  await withGateway(async ({ gw }) => {
+    const out = await gw.runTool("echo hi");
+    assert.equal(out.ran, true);
+    assert.equal(out.event.envelope, undefined);
+  });
+});

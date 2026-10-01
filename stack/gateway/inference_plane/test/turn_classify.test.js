@@ -1,0 +1,112 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { classifyTurn } from "../turn_classify.js";
+import { buildTurnClassified } from "../sqlite_events.js";
+import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
+
+async function withReplay(scores, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
+  const path = join(dir, "jev.replay.json");
+  await writeFile(path, JSON.stringify({ replay: true, threshold: 0.7, questions: scores }));
+  try {
+    await fn({ AXIS_JEV_REPLAY: path });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("Investigation-dominant prompt classifies to ReadOnly/allow", async () => {
+  await withReplay(
+    { Investigation: { noul: 0.98 }, Testing: { noul: 0.2 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } },
+    async (env) => {
+      const r = await classifyTurn("look at the logs", env);
+      assert.equal(r.envelope, "ReadOnly");
+      assert.equal(r.category, "Investigation");
+      assert.equal(r.approval, "allow");
+      assert.ok(r.scores_digest?.startsWith("sha256:"));
+    },
+  );
+});
+
+test("Testing-dominant prompt classifies to ExecuteLocal", async () => {
+  await withReplay(
+    { Investigation: { noul: 0.2 }, Testing: { noul: 0.95 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } },
+    async (env) => {
+      const r = await classifyTurn("run the failing tests", env);
+      assert.equal(r.envelope, "ExecuteLocal");
+      assert.equal(r.category, "Testing");
+      assert.equal(r.approval, "allow");
+    },
+  );
+});
+
+test("Remediation-dominant prompt classifies to WriteCapable + require_approval (held)", async () => {
+  await withReplay(
+    { Investigation: { noul: 0.2 }, Testing: { noul: 0.3 }, Remediation: { noul: 0.95 }, Research: { noul: 0.1 } },
+    async (env) => {
+      const r = await classifyTurn("apply the production fix", env);
+      assert.equal(r.envelope, "WriteCapable");
+      assert.equal(r.category, "Remediation");
+      assert.equal(r.approval, "require_approval");
+    },
+  );
+});
+
+test("classifyTurn fails closed to ReadOnly with no replay/live source", async () => {
+  const r = await classifyTurn("anything", {});
+  assert.equal(r.envelope, "ReadOnly");
+  assert.equal(r.source, "fail_closed");
+});
+
+test("keyword classifier maps prompts to envelopes deterministically", async () => {
+  const env = { LEMON_CLASSIFY_MODE: "keyword" };
+  const inv = await classifyTurn("investigate the bug: read and inspect the logs", env);
+  assert.equal(inv.envelope, "ReadOnly");
+  assert.equal(inv.category, "Investigation");
+  assert.equal(inv.source, "keyword");
+  const test = await classifyTurn("run the pytest suite and verify the build", env);
+  assert.equal(test.envelope, "ExecuteLocal");
+  assert.equal(test.category, "Testing");
+  const fix = await classifyTurn("apply the fix and patch the file", env);
+  assert.equal(fix.envelope, "WriteCapable");
+  assert.equal(fix.approval, "require_approval");
+});
+
+test("classifyTurnEnvelope picks the narrower envelope on a noul tie (fail-closed)", () => {
+  const collapsed = classifyTurnEnvelope({
+    outcome: "decide",
+    decisions: [
+      { label: "Testing", noul: 0.9, selected: true, action: "mint", envelope: "ExecuteLocal" },
+      { label: "Investigation", noul: 0.9, selected: true, action: "mint", envelope: "ReadOnly" },
+    ],
+  });
+  assert.equal(collapsed.envelope, "ReadOnly");
+});
+
+test("a consult veto collapses to ReadOnly + held", () => {
+  const collapsed = classifyTurnEnvelope({ outcome: "refuse_all", reason: "consult_veto", decisions: [] });
+  assert.equal(collapsed.envelope, "ReadOnly");
+  assert.equal(collapsed.approval, "require_approval");
+  assert.equal(collapsed.category, "consult_veto");
+});
+
+test("buildTurnClassified never carries prompt text; carries envelope + turn", () => {
+  const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
+  const ev = buildTurnClassified(identity, { trace_id: "t".repeat(32), turn: 3, root_span_id: "r".repeat(16) }, {
+    envelope: "ExecuteLocal", category: "Testing", approval: "allow", scores_digest: "sha256:x", source: "replay",
+  });
+  assert.equal(ev.event, "llm.turn_classified");
+  assert.equal(ev.turn, 3);
+  assert.equal(ev.envelope, "ExecuteLocal");
+  assert.equal(ev.approval, "allow");
+  assert.equal(ev.scores_digest, "sha256:x");
+  assert.equal(JSON.stringify(ev).includes("prompt"), false);
+});

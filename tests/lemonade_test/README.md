@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 # Client-Side Lemonade Test: **inference-plane** telemetry to the SQLite audit DB
 
 Proves the client-side governance story extends from the **tool plane** (the
-`axis_mcp_connector` → AXIS → SQLite `axis.toolcall` events) to the
+`gateway/tool_plane` → AXIS → SQLite `axis.toolcall` events) to the
 **inference plane**: every LLM request made by the agent host is audited to the
 **same local SQLite audit DB** as an `llm.request` event.
 
@@ -19,7 +19,7 @@ Lemonade server. No Lemonade source is modified — the agent host just points i
    Claude Code (or any Anthropic client)
      │ ANTHROPIC_BASE_URL -> proxy
      ▼
-   lemonade_proxy (Node, stack/lemonade_proxy)
+   gateway/inference_plane (Node, stack/gateway/inference_plane)
      │  1. forward /v1/messages  BYTE-FOR-BYTE  ─────────────►  Lemonade :13305
      │  2. emit llm.request ──────────────────►  SQLite audit DB (AUDIT_DB)   (Qwen3-8B, CPU)
      ▼
@@ -30,8 +30,8 @@ Lemonade server. No Lemonade source is modified — the agent host just points i
 
 | Plane | Producer | Event |
 |-------|----------|-------|
-| tool  | `axis_mcp_connector` | `axis.toolcall` |
-| inference | `lemonade_proxy` | `llm.request` |
+| tool  | `gateway/tool_plane` | `axis.toolcall` |
+| inference | `gateway/inference_plane` | `llm.request` |
 
 Both carry the same `identity{session,user,tenant,device_id}` block and write to the
 same SQLite `AUDIT_DB` (WAL mode, so the two writers coexist), so a single agent
@@ -66,7 +66,7 @@ the proxy only observes and records.
 
 ## Reuse (no duplication)
 
-- `../../stack/lemonade_proxy/` — the proxy + its unit tests (new).
+- `../../stack/gateway/inference_plane/` — the proxy + its unit tests (new).
 - `../../stack/lemonade/run_lemonade.sh` — local Lemonade on CPU.
 - `../lib/audit_db.sh` — shared SQLite audit-DB read-back helpers.
 
@@ -108,7 +108,7 @@ Stages (pass/fail → `artifacts/SUMMARY.txt`):
 0. **preconditions** — node; run the proxy's unit tests.
 3. **Lemonade** — reuse-or-boot `Qwen3-8B-GGUF` on CPU via
    `../../stack/lemonade/run_lemonade.sh`; Anthropic endpoint healthy.
-4. **proxy** — start `lemonade_proxy` in front of Lemonade (session `lemon-probe`).
+4. **proxy** — start `gateway/inference_plane` in front of Lemonade (session `lemon-probe`).
 5. **deterministic probe (HARD)** — `curl` a real `/v1/messages` through the proxy; assert a real
    completion + `llm.request(decision=allow)` for session `lemon-probe` **confirmed in the SQLite
    audit DB** by reading it back with SQL.

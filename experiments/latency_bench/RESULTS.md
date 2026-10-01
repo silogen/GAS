@@ -13,7 +13,7 @@ back-to-back in one sitting so the ladder is internally consistent.
 Methodology: per-job **startup + run + teardown**, N iters, p50/p95/p99, with the
 AXIS arm invoking the **exact command the MCP connector runs** —
 `axis run --policy <halo-native> -- bash -c "<cmd>"` (see
-`../../stack/axis_mcp_connector/src/axis.js`). The question: **what per-tool-call
+`../../stack/gateway/tool_plane/axis.js`). The question: **what per-tool-call
 latency does each isolation mechanism cost on a deskside?**
 
 ## Tiers

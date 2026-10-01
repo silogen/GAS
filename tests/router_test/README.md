@@ -25,7 +25,7 @@ and without sitting in the data path**.
    Claude Code (or any Anthropic client)
      │ ANTHROPIC_BASE_URL -> proxy
      ▼
-   lemonade_proxy  (LEMON_ROUTER=on)
+   gateway/inference_plane  (LEMON_ROUTER=on)
      │  1. router.route(prompt):
      │       POST semantic-router /api/v1/classify/intent {text}      (NO inference)
      │       -> recommended_model, routing_decision, matched_signals.complexity
@@ -96,7 +96,7 @@ Every `llm.request` now carries (metadata only, no prompt/completion text):
 
 ## Reuse (no duplication)
 
-- `../../stack/lemonade_proxy/` — the proxy (now with `src/router.js`) + unit tests.
+- `../../stack/gateway/inference_plane/` — the proxy (now with `src/router.js`) + unit tests.
 - `../../stack/lemonade/run_lemonade.sh` — local Lemonade (local tier).
 - the semantic-router build — provides `~/repos/semantic-router/bin/router` + models (reused here).
 - `../lib/audit_db.sh` — shared SQLite audit-DB read-back helpers.

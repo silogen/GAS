@@ -2,7 +2,7 @@
   "mcpServers": {
     "axis": {
       "command": "node",
-      "args": ["./axis_mcp_connector/src/server.js"],
+      "args": ["./gateway/tool_plane/server.js"],
       "env": {
         "AXIS_BIN": "axis",
         "AXIS_POLICY": "/etc/axis/coding-agent.yaml",

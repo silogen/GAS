@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 
 The **deskside secure agent gateway** governs a coding agent entirely on **one
 machine** — no orchestrator, no rack control plane. The optional **LLM router**
-runs locally as a *consult-only* step inside the inference proxy (see below).
+runs locally as a *consult-only* step inside the inference plane (see below).
 
 > This is the architecture reference. For the project overview and copy-paste
 > quick-starts, start at the [top-level README](../README.md).
@@ -19,27 +19,73 @@ runs locally as a *consult-only* step inside the inference proxy (see below).
 unprivileged). Reproduce from [`platforms/halo/`](./platforms/halo/); setup in
 [`SETUP.md`](./SETUP.md); results in [`RESULTS.md`](./RESULTS.md).
 
-A coding agent (**Claude Code**) is governed on **both planes**:
+A coding agent (**Claude Code**) is governed on **both planes** by **one unified
+gateway** ([`gateway/unified_server.js`](./gateway/unified_server.js)):
 
-- **Tool / audit plane** — every side-effecting action goes through a **new MCP
-  connector** that (1) wraps each tool call in an **AXIS** sandbox
+- **Tool / audit plane** — every side-effecting action goes through an **MCP
+  `run` tool** that (1) wraps each tool call in an **AXIS** sandbox
   (Landlock + seccomp + netns) and runs it locally, and (2) builds audit events
   + manages **agent session identity**, writing them to a local **SQLite**
-  database.
-- **Inference plane** — completions flow through a transparent **Lemonade
-  telemetry proxy** ([`lemonade_proxy/`](./lemonade_proxy/)) that forwards each
-  request byte-for-byte to the local Lemonade server while, on the side,
-  optionally **consulting the vLLM Semantic Router** for a per-prompt tier
-  decision (`LEMON_ROUTER=on`), and emitting an `llm.request` audit event (with
-  a `routing` block) to the same SQLite database.
+  database. The tool-plane modules live under
+  [`gateway/tool_plane/`](./gateway/tool_plane/).
+- **Inference plane** — completions flow through a transparent **telemetry
+  pipeline** ([`gateway/inference_plane/`](./gateway/inference_plane/)) that
+  forwards each request byte-for-byte to the local Lemonade server while, on the
+  side, optionally **consulting the vLLM Semantic Router** for a per-prompt tier
+  decision (`LEMON_ROUTER=on`), and emitting an `llm.request` audit event (with a
+  `routing` block) to the same SQLite database.
+
+## Architecture: one unified gateway
+
+The unified gateway is the **default and only deployment** for the integrated
+deskside product. **One daemon** ([`gateway/run_unified.sh`](./gateway/run_unified.sh))
+serves inference over HTTP *and* the `run` tool over **MCP-over-HTTP** (`/mcp`),
+sharing one audit ledger, one work-root lease, one wallet/identity, and an
+**in-memory per-turn envelope seam** — the daemon classifies each user turn and
+mints that turn's child lease in the same process, with no cross-process
+correlation. Point `ANTHROPIC_BASE_URL` and `--mcp-config gateway/mcp.json` at
+the one port. One broker owns the job's whole authority.
+
+```
+Claude Code ──ANTHROPIC_BASE_URL──▶ :13400  (inference: POST /v1/messages)
+            ──--mcp-config─────────▶ :13400  (tool: POST /mcp, MCP-over-HTTP)
+                                         │
+                                 gateway/unified_server.js
+                                  ├─ inference plane (router + frontier + Lemonade)
+                                  ├─ tool plane (AXIS sandbox + broker + leases)
+                                  └─ one SQLite audit ledger + one wallet
+```
+
+The `/mcp` tool endpoint is **hardened** (it is a network listener, unlike a
+stdio pipe): loopback bind + bearer token + Origin validation (DNS-rebinding
+guard). See [`gateway/run_unified.sh`](./gateway/run_unified.sh) for the config.
+
+### Reusing a single plane standalone (two-process)
+
+The plane modules are plain libraries, so each plane also ships a standalone
+entrypoint for the case where **another MCP host** must drive the tool plane
+independently of inference (e.g. the [gaia demo](../tests/agent_harness_integrations/gaia/),
+which speaks stdio MCP):
+
+- [`gateway/tool_plane/server.js`](./gateway/tool_plane/server.js) — the tool
+  plane as a **stdio MCP server** (registers `run` + `session_info`).
+- [`gateway/inference_plane/server.js`](./gateway/inference_plane/server.js) —
+  the inference plane as a **standalone HTTP proxy**.
+
+Run that way, the two processes correlate through the shared SQLite ledger (the
+proxy proposes the turn envelope via an `llm.turn_classified` row the connector
+reads) instead of the in-process seam. For stdio MCP hosts talking to the unified
+daemon, [`gateway/mcp_stdio_bridge.js`](./gateway/mcp_stdio_bridge.js) adapts
+stdio ⇄ the daemon's HTTP `/mcp`. Both paths enforce the same per-lease envelope
+policies through AXIS. The rest of this document describes the planes; it applies
+to either the in-process daemon or the standalone entrypoints.
 
 ## The two-plane model
 
-
-![Client-Side Integration: two-plane governance model](./assets/architecture.png)
+![Unified gateway: both planes in one daemon](./assets/architecture.png)
 
 - **Inference plane** — Claude Code points `ANTHROPIC_BASE_URL` at the
-  **lemonade_proxy**, not directly at Lemonade. The proxy forwards each request
+  **gateway**, not directly at Lemonade. The gateway forwards each request
   byte-for-byte to Lemonade's Anthropic-compatible API (a quantized Qwen3 model
   served locally on the APU), and on the side emits an `llm.request` event. With
   `LEMON_ROUTER=on` it also **consults** the vLLM Semantic Router per prompt: a
@@ -50,7 +96,7 @@ A coding agent (**Claude Code**) is governed on **both planes**:
   in [`../tests/router_test/`](../tests/router_test/).
 - **Tool / audit plane** — Claude Code is launched with `Bash`, `Read`,
   `Write`, `Edit`, … **disallowed**, so the *only* way the model can act on the
-  machine is the connector's `run` tool. That gives **complete audit coverage**:
+  machine is the gateway's `run` tool. That gives **complete audit coverage**:
   every action flows through AXIS + the SQLite audit event builder.
 
 **AXIS = isolation/enforcement layer. The SQLite events = the audit record.**
@@ -65,35 +111,47 @@ stack/
   README.md                 this file
   SETUP.md                  step-by-step bring-up on a Strix Halo deskside
   RESULTS.md                verified run results
-  package.json              root npm package (for mcp_probe.mjs)
-  axis_mcp_connector/       the NEW MCP connector (Node, @modelcontextprotocol/sdk)
-    src/
-      server.js             MCP stdio server; registers `run` + `session_info`
-      identity.js           agent session identity (session/user/tenant/device, seq)
+  package.json              root npm package (deps for the whole stack)
+  gateway/                  the UNIFIED gateway — THE architecture
+    unified_server.js       one daemon: inference (HTTP) + `run` tool (MCP-over-HTTP)
+    run_unified.sh          launcher (verifies envelope policy pins, then serves)
+    mcp.json                example .mcp.json (HTTP transport) for the daemon
+    mcp_stdio_bridge.js     adapts a stdio MCP host to the daemon's HTTP /mcp
+    tool_plane/             tool/audit-plane modules (AXIS + broker + leases + SQLite)
+      server.js             standalone stdio MCP server (for other MCP hosts, e.g. gaia)
+      identity.js           agent session identity (session/user/tenant/device, seq) + wallet
+      broker.js             sole lease-authority writer: mints work-root + per-turn children
+      turn_lease.js         per-turn child-lease mint from the classified envelope
       axis.js               AXIS argv build + sandboxed exec + log stripping
+      run_handler.js        the `run` admission + exec + audit pipeline
+      catalog_session.js    catalog/JEV/LAYA admission for session-start
+      chokepoint.js         D0 gating attestation (verification chokepoint)
       sqlite_events.js      SQLite audit event builder + local DB sink
-      trace.js              per-turn trace reader (reads the proxy's trace statefile)
+      trace.js              per-turn trace reader (two-process seam; reads the proxy statefile)
       otel.js               OTEL envelope (event_id, schema_version, resource, ...)
-    test/                   node --test unit tests
-  lemonade_proxy/           the INFERENCE-plane telemetry proxy (Node)
-    src/
-      server.js             transparent reverse proxy; router + llm.request
+      test/                 node --test unit tests
+    inference_plane/        inference-plane modules (router + frontier + Lemonade + telemetry)
+      server.js             standalone transparent reverse proxy; createInferenceProxy factory
       router.js             SemanticRouterClient (consult-only classify, fail-open)
+      turn_classify.js      per-turn envelope classifier (keyword / JEV / LAYA / replay)
       identity.js           per-session identity for llm.* events
       anthropic.js          request/response + SSE parsing (Anthropic + OpenAI shapes)
       sqlite_events.js      llm.request/session builder (+ routing/gpu/otel blocks) + SQLite sink
-      trace.js              per-turn trace authority (mints trace on a new user turn, writes statefile)
+      trace.js              per-turn trace authority (two-process seam; writes the statefile)
+      translate.js          Anthropic ⇄ OpenAI body translation for mixed upstreams
       otel.js               OTEL envelope + GenAI (gen_ai.*) span attributes
       gpu.js                amdgpu-sysfs GPU sampling for local inference (busy/mem/power/energy)
-    test/                   node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
+      test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
+  shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
+                            policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
-  mcp.json                  example .mcp.json registering the `axis` connector
+  platforms/                per-machine bring-up profiles (NOT stack components)
+    halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies + pins
+  mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
   run_integration.sh        functional runner: does the governed loop work end-to-end?
-  scripts/group_by_trace.py render a capture as a per-turn trace view (by_trace.md)
-  platforms/                per-machine bring-up profiles (NOT stack components)
-    halo/                   Strix Halo deskside: env/setup/run + native AXIS policy
+  scripts/                  posters, e2e runners, policy-digest + gating attestation gates
   artifacts/                test outputs
 ```
 
@@ -104,18 +162,22 @@ an allowed command runs sandboxed, a dangerous command is *contained* by AXIS (a
 denied syscall makes it exit non-zero, recorded as `decision=deny`), and both
 planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
 
-## The connector pipeline (per `run` call)
+## The tool-plane pipeline (per `run` call)
 
 1. **identity** — ensure the session is started (emit `axis.session_start`
    once); assign a `seq`. Session id from `AXIS_SESSION` or a minted `cc-<uuid>`;
-   carries `user` / `tenant` / `device_id`.
+   carries `user` / `tenant` / `device_id`. The broker mints the durable
+   work-root lease (wallet-remembered) and, per user turn, a child lease carrying
+   that turn's envelope → its own digest-pinned AXIS policy.
 2. **AXIS exec** — `axis run --policy <p> -- bash -c "<cmd>"`, capturing
-   stdout/stderr/exit, with AXIS's own banners stripped. A dangerous command is
-   *contained* here: the offending syscall is denied, so it exits non-zero and
-   is recorded with `decision=deny`.
+   stdout/stderr/exit, with AXIS's own banners stripped. The policy is the one
+   selected for the acting lease's envelope (ReadOnly / ExecuteLocal /
+   WriteCapable). A dangerous command is *contained* here: the offending syscall
+   is denied, so it exits non-zero and is recorded with `decision=deny`.
 3. **SQLite event** — build an `axis.toolcall` event (identity + policy +
-   redacted command + `decision` + result exit/duration) and write it to the
-   local SQLite audit DB.
+   redacted command + `decision` + result exit/duration + the acting
+   `lease_id`/`envelope`/`policy_digest`) and write it to the local SQLite audit
+   DB.
 4. return stdout/stderr/exit to Claude Code.
 
 On shutdown (stdin close / SIGTERM): emit `axis.session_end`.
@@ -125,11 +187,11 @@ The event schema is stable across both planes
 `policy.source`, `command.argv_redacted`, `decision`, `result.exit`) so they
 land the same shape in SQLite.
 
-## The inference-proxy pipeline (per completion, `lemonade_proxy/`)
+## The inference-plane pipeline (per completion)
 
-The proxy is a transparent reverse proxy: non-message paths (health, model list)
-are forwarded silently; only `POST /v1/messages` and `/v1/chat/completions`
-produce telemetry. Per audited request:
+The inference plane is a transparent reverse proxy: non-message paths (health,
+model list) are forwarded silently; only `POST /v1/messages` and
+`/v1/chat/completions` produce telemetry. Per audited request:
 
 1. **identity** — emit `llm.session_start` once; assign a `seq`.
 2. **routing decision** (only if `LEMON_ROUTER=on`) — `router.route(prompt)`
@@ -139,7 +201,7 @@ produce telemetry. Per audited request:
    error/timeout ⇒ `local` (fail-open).
 3. **forward** — to the local Lemonade upstream **byte-for-byte**; only on a
    *honored* frontier escalation (router says frontier **and** a frontier key is
-   set) does the proxy swap the upstream base, attach the frontier auth header,
+   set) does the gateway swap the upstream base, attach the frontier auth header,
    and rewrite the body `model`. A frontier decision without a key is **recorded
    but served local** (fail-safe).
 4. **additive response headers** — `x-lemon-router`, `x-lemon-tier`,
@@ -158,30 +220,34 @@ On shutdown: emit `llm.session_end`. The two tiers:
 
 ## One session id across both planes
 
-The two planes run as **separate processes** with **independent lifecycles**
-(each mints its own `*.session_start`/`*.session_end`, and `seq` counts per
-plane). They only line up in SQLite if they stamp the **same**
-`identity.session` — so a single query returns an agent's LLM calls *and* its
-tool calls for one logical run. Getting that shared id is a small env-var
-contract.
+In the **unified daemon** both planes run in-process and share the same
+`identity.session` and wallet by construction — the per-turn envelope seam is an
+in-memory hand-off, so correlation is automatic.
+
+When the planes run as **separate processes** (the standalone entrypoints), they
+have **independent lifecycles** (each mints its own
+`*.session_start`/`*.session_end`, and `seq` counts per plane). They only line up
+in SQLite if they stamp the **same** `identity.session` — so a single query
+returns an agent's LLM calls *and* its tool calls for one logical run. Getting
+that shared id is a small env-var contract.
 
 **How each plane resolves `identity.session`:**
 
 | Plane | Source of truth | Resolution order | Minted fallback |
 |-------|-----------------|------------------|-----------------|
-| Tool / audit (`axis_mcp_connector`) | `AXIS_SESSION` | `AXIS_SESSION` | `cc-<uuid>` |
-| Inference (`lemonade_proxy`) | `AXIS_SESSION` (with an `LLM_SESSION` override) | `LLM_SESSION` → `AXIS_SESSION` | `lp-<uuid>` |
+| Tool / audit (`gateway/tool_plane`) | `AXIS_SESSION` | `AXIS_SESSION` | `cc-<uuid>` |
+| Inference (`gateway/inference_plane`) | `AXIS_SESSION` (with an `LLM_SESSION` override) | `LLM_SESSION` → `AXIS_SESSION` | `lp-<uuid>` |
 
 **The contract: export one `AXIS_SESSION` and leave `LLM_SESSION` unset.**
 Whatever launches Claude Code sets `AXIS_SESSION`; both planes inherit it (the
-connector uses it directly, the proxy falls back to it because `LLM_SESSION` is
-unset), so both emit under the same id:
+tool plane uses it directly, the inference plane falls back to it because
+`LLM_SESSION` is unset), so both emit under the same id:
 
 ```bash
 # launcher sets ONE session id; both planes inherit it (LLM_SESSION stays unset)
 export AXIS_SESSION="cc-$(uuidgen)"      # e.g. cc-9f31…
-#   tool plane   -> identity.session = $AXIS_SESSION   (connector)
-#   inference    -> identity.session = $AXIS_SESSION   (proxy, LLM_SESSION unset)
+#   tool plane   -> identity.session = $AXIS_SESSION
+#   inference    -> identity.session = $AXIS_SESSION   (LLM_SESSION unset)
 ```
 
 The result in the SQLite audit DB — six events, two planes, **one id**:
@@ -201,35 +267,38 @@ SELECT * FROM events WHERE json_extract(body, '$.identity.session') = 'cc-9f31�
 ```
 
 **Footgun:** setting a per-plane `LLM_SESSION` (or a different `AXIS_SESSION` per
-process) makes the proxy stamp a *different* id and **breaks** correlation —
-`LLM_SESSION` exists only as a deliberate per-plane override. With nothing
-injected at all, each plane mints its own prefixed id (`cc-…` vs `lp-…`) so
-unrelated runs never collide by accident.
+process) makes the inference plane stamp a *different* id and **breaks**
+correlation — `LLM_SESSION` exists only as a deliberate per-plane override. With
+nothing injected at all, each plane mints its own prefixed id (`cc-…` vs `lp-…`)
+so unrelated runs never collide by accident.
 
-This is proven end-to-end by `run_integration.sh` **stage 5** (boots the proxy
-under the connector's `AXIS_SESSION` and asserts both planes emit one
-`identity.session`) and locked at the code level by
-`lemonade_proxy/test/cross_plane_session.test.js` (a future env-var rename or
-fallback-order change fails the unit test). See
+This two-process seam is locked at the code level by
+[`gateway/inference_plane/test/cross_plane_session.test.js`](./gateway/inference_plane/test/cross_plane_session.test.js)
+(a future env-var rename or fallback-order change fails the unit test). See
 [`TELEMETRY_CONTRACT.md`](./TELEMETRY_CONTRACT.md) "the correlation seam".
 
 ## Configuration (env)
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `AXIS_BIN` | `axis` | AXIS binary |
-| `AXIS_POLICY` | `/etc/axis/coding-agent.yaml` | AXIS policy file |
-| `AUDIT_DB` | `$HOME/axis-audit.db` | SQLite audit DB path (written by both planes) |
+| `GATEWAY_PORT` | `13400` | unified daemon listen port (inference + `/mcp`) |
+| `GATEWAY_BIND` | `127.0.0.1` | bind host (loopback-only by default) |
+| `GATEWAY_MCP_TOKEN` | _(minted)_ | bearer token required on `/mcp`; printed at startup if unset |
+| `AXIS_BIN` | `axis` | AXIS binary (needs the `workspace_read_only` patch for ReadOnly) |
+| `AXIS_POLICY_DIR` | `platforms/halo` | dir holding the 3 envelope policies + pins |
+| `AXIS_POLICY` | `<policy_dir>/axis-policy-readonly.yaml` | root/fallback policy (narrowest) |
+| `AXIS_CATALOG` | `catalog/deskside.catalog.json` | capability catalog |
+| `AUDIT_DB` | `./audit.db` | SQLite audit DB path (shared ledger) |
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
-| `AXIS_TRACE_STATE` | `${TMPDIR}/axis-trace-<session>.json` | shared per-turn trace statefile (proxy writes, connector reads); export the same value to both planes |
 | `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields. `AXIS_USER` unset ⇒ the resolved OS login user (`identity.user_source=os`); set ⇒ `user_source=env`. No auth yet, so `user` is asserted — `user_source` records the trust level. |
 
-### Inference proxy (`lemonade_proxy/`)
+### Inference plane
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `LEMON_PROXY_PORT` | `13399` | proxy listen port |
 | `LEMON_UPSTREAM` | `http://127.0.0.1:13305` | local Lemonade upstream |
+| `LEMON_CLASSIFY` | `on` | per-turn envelope classification |
+| `LEMON_CLASSIFY_MODE` | _(JEV)_ | `keyword` for the deterministic local classifier; `laya` for the open-source LAYA selector |
 | `LEMON_ROUTER` | `off` | `on` = consult the semantic router per prompt |
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |
 | `FRONTIER_UPSTREAM` | `https://<llm-gateway>/Anthropic` | frontier tier base (Anthropic-compatible) |
@@ -240,24 +309,22 @@ fallback-order change fails the unit test). See
 | `GPU_TELEMETRY` | `on` | `off` disables the local-inference GPU sampling block on `llm.request` |
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
 | `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane |
-| `AXIS_TRACE_STATE` | `${TMPDIR}/axis-trace-<session>.json` | shared per-turn trace statefile (this plane is the trace authority; it writes, the connector reads) |
-| `AUDIT_DB` | _(shared)_ | same SQLite audit DB as the tool plane |
 
 ## Quick start
 
-See [SETUP.md](./SETUP.md). The fastest validation is the **control-plane
-probe** (model-independent):
+See [SETUP.md](./SETUP.md). The fastest validation is the **unit suite** plus the
+**control-plane probe** (model-independent):
 
 ```bash
 cd stack
-npm install && (cd axis_mcp_connector && npm install)
-(cd axis_mcp_connector && node --test)     # connector unit tests (tool plane)
-(cd lemonade_proxy && node --test)         # proxy unit tests (routing + cross-plane + OTEL + trace + GPU)
-bash run_integration.sh                    # full end-to-end on one machine
+npm install                                # one install at the root for the whole stack
+node --test 'gateway/**/*.test.js'         # all unit tests (tool plane + inference plane + gateway)
+bash gateway/run_unified.sh                # launch the unified daemon
+bash run_integration.sh                    # full governed loop end-to-end on one machine
 ```
 
-The **inference proxy + semantic router A/B** (baseline vs `LEMON_ROUTER=on`,
-with the routing block verified in the audit DB) has its own end-to-end runner in
+The **inference + semantic router A/B** (baseline vs `LEMON_ROUTER=on`, with the
+routing block verified in the audit DB) has its own end-to-end runner in
 [`../tests/router_test/`](../tests/router_test/).
 
 ---

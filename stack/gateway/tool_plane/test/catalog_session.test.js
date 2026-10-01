@@ -1,0 +1,165 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import Database from "better-sqlite3";
+
+import { SessionIdentity } from "../identity.js";
+import { SqliteEventSink } from "../sqlite_events.js";
+import { runCatalogAdmit } from "../catalog_session.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const JEV_REPLAY = join(HERE, "../../../demos/jev_broker_poster/jev.replay.json");
+
+function identity(dir, extra = {}) {
+  return new SessionIdentity({
+    AXIS_SESSION: "jev-wired",
+    AXIS_USER: "alice",
+    AXIS_TENANT: "t",
+    AXIS_DEVICE_ID: "d",
+    AXIS_LEASE_ID: "L101",
+    AXIS_CAMPAIGN_ID: "L101",
+    AXIS_NODE_ID: "N101",
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    ...extra,
+  });
+}
+
+test("AXIS_TASK unset skips Jev", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-skip-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity(dir);
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    const out = await runCatalogAdmit({ sink, identity: id, env: {} });
+    assert.equal(out.skipped, true);
+    assert.equal(out.reason, "no_AXIS_TASK");
+    const db = new Database(dbPath, { readonly: true });
+    const n = db.prepare("SELECT COUNT(*) AS n FROM leases").get().n;
+    assert.equal(n, 1);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AXIS_TASK without replay or live returns error, mints nothing extra", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-miss-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity(dir);
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    const out = await runCatalogAdmit({
+      sink,
+      identity: id,
+      env: { AXIS_TASK: "Investigate a production regression" },
+    });
+    assert.equal(out.skipped, false);
+    assert.match(out.error, /AXIS_TASK requires/);
+    const db = new Database(dbPath, { readonly: true });
+    const ids = db.prepare("SELECT lease_id FROM leases").all().map((r) => r.lease_id);
+    assert.deepEqual(ids, ["L101"]);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("replay on session start: mint Investigation+Testing; hold Remediation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-admit-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity(dir);
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    const out = await runCatalogAdmit({
+      sink,
+      identity: id,
+      env: {
+        AXIS_TASK: "Investigate a production regression and propose a fix.",
+        AXIS_JEV_REPLAY: JEV_REPLAY,
+        AXIS_CATALOG_LEASE_MAP: JSON.stringify({
+          Investigation: "L102",
+          Testing: "L103",
+        }),
+      },
+    });
+    assert.equal(out.skipped, false);
+    assert.equal(out.error, undefined);
+    const minted = out.authorities.filter((a) => a.mint).map((a) => a.label);
+    const held = out.authorities.filter((a) => a.action === "require_approval").map((a) => a.label);
+    const folded = out.authorities.filter((a) => a.action === "fold").map((a) => a.label);
+    assert.deepEqual(minted, ["Investigation", "Testing"]);
+    assert.ok(held.includes("Remediation"));
+    assert.deepEqual(folded, ["Research"]);
+    assert.equal(out.authorities.find((a) => a.label === "Remediation").lease_id, null);
+    assert.equal(out.authorities.find((a) => a.label === "Investigation").lease_id, "L102");
+    const db = new Database(dbPath, { readonly: true });
+    const ids = db.prepare("SELECT lease_id FROM leases ORDER BY lease_id").all().map((r) => r.lease_id);
+    assert.deepEqual(ids, ["L101", "L102", "L103"]);
+    const admit = db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE event='axis.catalog.admit'")
+      .get().n;
+    assert.equal(admit, 1);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("consult veto on AXIS_TASK mints no children", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-veto-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity(dir);
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    const out = await runCatalogAdmit({
+      sink,
+      identity: id,
+      env: {
+        AXIS_TASK: "Investigate a production regression",
+        AXIS_JEV_REPLAY: JEV_REPLAY,
+      },
+      consult: { replay: true, class: "malicious" },
+    });
+    assert.equal(out.outcome, "refuse_all");
+    assert.equal(out.authorities.length, 0);
+    const db = new Database(dbPath, { readonly: true });
+    const n = db.prepare("SELECT COUNT(*) AS n FROM leases").get().n;
+    assert.equal(n, 1);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

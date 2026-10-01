@@ -9,9 +9,9 @@
 import {
   SqliteEventSink,
   buildSessionStart,
-} from "../axis_mcp_connector/src/sqlite_events.js";
-import { SessionIdentity } from "../axis_mcp_connector/src/identity.js";
-import { resolveChokepoint } from "../axis_mcp_connector/src/chokepoint.js";
+} from "../gateway/tool_plane/sqlite_events.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { resolveChokepoint } from "../gateway/tool_plane/chokepoint.js";
 
 const reason = process.argv[2] || "mismatch";
 const dbPath = process.env.AUDIT_DB || "./audit.db";

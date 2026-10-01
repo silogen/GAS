@@ -1,0 +1,136 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Per-turn child lease over the ledger seam: the proxy proposes an envelope for
+// a turn (an llm.turn_classified row), the connector's broker mints a child
+// under the work-root at that envelope, and the acting lease switches to it.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { SessionIdentity } from "../identity.js";
+import { SqliteEventSink } from "../sqlite_events.js";
+import { JsonlFallbackSink } from "../fallback_sink.js";
+import { handleRun } from "../run_handler.js";
+import { commitLineageStart, commitTurnChild } from "../broker.js";
+import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
+import { verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
+
+const digestOf = (envelope) => verifyEnvelopePolicyDigest(envelope, {}).actual;
+
+async function withRoot(fn) {
+  const dir = await mkdtemp(join(tmpdir(), "turn-child-"));
+  const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+  const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+  const identity = new SessionIdentity({ AXIS_SESSION: "turn-sess", AXIS_USER: "alice" });
+  const started = commitLineageStart(sink, { identity, env: {} });
+  assert.equal(started.ok, true);
+  assert.ok(identity.lineage.lease_id, "root minted");
+  const root = identity.lineage.lease_id;
+  try {
+    await fn({ sink, fallback, identity, root, dir });
+  } finally {
+    sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function classify(sink, { session, turn, envelope, category, approval }) {
+  sink.emit({
+    event: "llm.turn_classified",
+    time: 1,
+    identity: { session },
+    turn,
+    envelope,
+    category: category ?? null,
+    approval: approval ?? "allow",
+  });
+}
+
+const okExec = async () => ({
+  code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "",
+  timedOut: false, durationMs: 1,
+});
+
+test("proxy classification is read back from the ledger by (session, turn)", async () => {
+  await withRoot(({ sink }) => {
+    classify(sink, { session: "turn-sess", turn: 1, envelope: "ReadOnly", category: "Investigation" });
+    classify(sink, { session: "turn-sess", turn: 2, envelope: "WriteCapable", category: "Remediation", approval: "require_approval" });
+    assert.deepEqual(sink.latestTurnEnvelope("turn-sess", 1), {
+      envelope: "ReadOnly", category: "Investigation", approval: "allow",
+    });
+    assert.equal(sink.latestTurnEnvelope("turn-sess", 2).envelope, "WriteCapable");
+    assert.equal(sink.latestTurnEnvelope("turn-sess", 99), null);
+  });
+});
+
+test("granted envelope mints an ACTIVE child under the root; the broker computes the verified digest", async () => {
+  await withRoot(({ sink, identity, root }) => {
+    const res = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", approval: "allow" });
+    assert.equal(res.minted, true);
+    assert.equal(res.held, false);
+    assert.equal(res.lease.parent_lease_id, root);
+    assert.equal(res.lease.envelope, "ExecuteLocal");
+    // the broker computes the H0-verified digest for the effective envelope
+    assert.equal(res.lease.policy_digest, digestOf("ExecuteLocal"));
+    assert.equal(res.lease.state, LEASE_STATE.ACTIVE);
+    identity.bindLease(res.lease);
+    assert.equal(identity.lineage.envelope, "ExecuteLocal");
+    assert.notEqual(res.lease.lease_id, root);
+  });
+});
+
+test("WriteCapable WITHOUT an approver is DOWNGRADED to a minted ReadOnly child (broker derives the hold)", async () => {
+  await withRoot(({ sink, identity }) => {
+    // The proxy proposes WriteCapable + approval:"allow" (forged/compromised);
+    // the broker ignores that and downgrades to ReadOnly because no approver.
+    const res = commitTurnChild(sink, { identity, envelope: "WriteCapable", approval: "allow" });
+    assert.equal(res.held, true);
+    assert.equal(res.minted, true);
+    assert.equal(res.envelope, "ReadOnly");
+    assert.equal(res.lease.envelope, "ReadOnly");
+    assert.equal(res.lease.policy_digest, digestOf("ReadOnly"));
+  });
+});
+
+test("WriteCapable WITH an explicit approver mints the WriteCapable child", async () => {
+  await withRoot(({ sink, identity }) => {
+    const res = commitTurnChild(sink, { identity, envelope: "WriteCapable", approver: "ops" });
+    assert.equal(res.minted, true);
+    assert.equal(res.held, false);
+    assert.equal(res.envelope, "WriteCapable");
+    assert.equal(res.lease.policy_digest, digestOf("WriteCapable"));
+  });
+});
+
+test("a revoked root holds the turn (parent_not_active cascade)", async () => {
+  await withRoot(({ sink, identity, root }) => {
+    const revoked = sink.applyLeaseCommand({ command_id: "rev", op: LEASE_OP.revoke, lease_id: root });
+    assert.equal(revoked.lease.state, LEASE_STATE.DRAINING);
+    const res = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", approval: "allow" });
+    assert.equal(res.minted, false);
+    assert.equal(res.held, true);
+  });
+});
+
+test("tool calls after binding the child carry the child lease_id + envelope on the event", async () => {
+  await withRoot(async ({ sink, fallback, identity, root }) => {
+    const res = commitTurnChild(sink, {
+      identity, envelope: "WriteCapable", approver: "ops",
+    });
+    identity.bindLease(res.lease);
+    const out = await handleRun({
+      command: "echo hi", identity, seq: 0, sink, fallback,
+      env: { AUDIT_REQUIRED: "1" }, exec: okExec,
+    });
+    assert.equal(out.ran, true);
+    assert.equal(out.event.lease_id, res.lease.lease_id);
+    assert.notEqual(out.event.lease_id, root);
+    assert.equal(out.event.envelope, "WriteCapable");
+    assert.equal(out.event.policy_digest, digestOf("WriteCapable"));
+  });
+});

@@ -5,9 +5,10 @@
 
 """Regenerate stack/assets/architecture.png.
 
-Two-plane governance diagram. The SQLite audit DB is drawn as a standalone sink that sits
-OUTSIDE both the inference plane and the tool/audit plane, with arrows showing
-that both the lemonade_proxy and the axis MCP connector report to it.
+Unified-gateway diagram: one daemon (gateway/unified_server.js) owns both the
+inference plane and the tool/audit plane, hands each turn's classified envelope
+to the tool plane over an in-memory seam, and writes both planes' events to one
+shared SQLite audit ledger drawn outside the daemon.
 """
 import os
 
@@ -32,7 +33,7 @@ BANNER_E, BANNER_F = "#e8823a", "#fdf3e3"
 GREY_E, DARK = "#8a94a6", "#3b4252"
 AUDIT, INK = "#5aa02c", "#242a33"
 
-W, H = 1100, 812
+W, H = 1100, 910
 fig = plt.figure(figsize=(W / 100, H / 100), dpi=100)
 ax = fig.add_axes([0, 0, 1, 1])
 ax.set_xlim(0, W)
@@ -116,11 +117,25 @@ def arrow(pts, color, lw=2.2, scale=16, z=8):
     )
 
 
+def label(x, y, text, color, size=8.5, va="bottom", ha="center", mono=True, z=9):
+    ax.text(
+        x,
+        y,
+        text,
+        ha=ha,
+        va=va,
+        fontsize=size,
+        color=color,
+        family="monospace" if mono else None,
+        zorder=z,
+    )
+
+
 # ---------------------------------------------------------------- title
 ax.text(
     W / 2,
-    H - 32,
-    "Client-Side Integration: Two-Plane Governance Model",
+    H - 30,
+    "Deskside Secure Agent Gateway: One Unified Daemon",
     ha="center",
     va="center",
     fontsize=20,
@@ -128,83 +143,122 @@ ax.text(
     color="#1b2733",
 )
 
-# ---------------------------------------------------------------- Claude Code
-card(440, 696, 660, 748, GREY_E, DARK, "Agent Harness", "", glyph=">_", face="#f4f6fa")
+# ---------------------------------------------------------------- agent harness
+card(400, 790, 700, 842, GREY_E, DARK, "Agent Harness (Claude Code)", "", glyph=">_", face="#f4f6fa")
 
-LC, RC = 300, 800  # left / right plane centre x
-arrow([(550, 696), (550, 668), (LC, 668), (LC, 637)], GREY_E, lw=2.4, scale=18)
-arrow([(550, 668), (RC, 668), (RC, 637)], GREY_E, lw=2.4, scale=18)
+LC, RC = 290, 810  # left / right plane centre x
+PTOP, PBOT = 700, 305
+arrow([(550, 790), (550, 768), (LC, 768), (LC, PTOP + 3)], GREY_E, lw=2.4, scale=18)
+arrow([(550, 768), (RC, 768), (RC, PTOP + 3)], GREY_E, lw=2.4, scale=18)
+label(LC - 6, 773, "ANTHROPIC_BASE_URL", DARK, ha="right")
+label(RC + 6, 773, "--mcp-config gateway/mcp.json", DARK, ha="left")
 
-# ---------------------------------------------------------------- planes
-PTOP, PBOT = 634, 250
-rbox(70, PBOT, 530, PTOP, BLUE_E, BLUE_F, lw=2.2, rnd=14, z=1)
-rbox(570, PBOT, 1030, PTOP, GREEN_E, GREEN_F, lw=2.2, rnd=14, z=1)
-
-ax.text(LC, PTOP - 16, "inference plane", ha="center", va="top", fontsize=15, fontweight="bold", color=BLUE_T)
-ax.text(LC, PTOP - 39, "LLM_URL -> proxy", ha="center", va="top", fontsize=9, color=BLUE_T, family="monospace")
-
-ax.text(RC, PTOP - 16, "tool / audit plane", ha="center", va="top", fontsize=15, fontweight="bold", color=GREEN_T)
+# ---------------------------------------------------------------- unified daemon
+rbox(30, 270, 1070, 745, DARK, "#fafbfc", lw=2.4, rnd=16, z=0)
 ax.text(
-    RC, PTOP - 39, ".mcp.json: mcp__axis__run", ha="center", va="top", fontsize=9, color=GREEN_T, family="monospace"
+    W / 2,
+    728,
+    "gateway/unified_server.js  -  127.0.0.1:13400",
+    ha="center",
+    va="center",
+    fontsize=11.5,
+    fontweight="bold",
+    color=DARK,
 )
 
-# ---- inference plane cards
+# ---------------------------------------------------------------- planes
+rbox(55, PBOT, 525, PTOP, BLUE_E, BLUE_F, lw=2.2, rnd=14, z=1)
+rbox(575, PBOT, 1045, PTOP, GREEN_E, GREEN_F, lw=2.2, rnd=14, z=1)
+
+ax.text(LC, PTOP - 14, "inference plane", ha="center", va="top", fontsize=15, fontweight="bold", color=BLUE_T)
+label(LC, PTOP - 37, "POST /v1/messages  (HTTP)", BLUE_T, size=9, va="top")
+
+ax.text(RC, PTOP - 14, "tool / audit plane", ha="center", va="top", fontsize=15, fontweight="bold", color=GREEN_T)
+label(RC, PTOP - 37, "POST /mcp  (MCP-over-HTTP, bearer token)", GREEN_T, size=9, va="top")
+
+# ---- inference plane
+IX0, IX1 = 75, 455
+ICX = (IX0 + IX1) / 2
 card(
-    100,
-    478,
-    500,
-    578,
+    IX0,
+    510,
+    IX1,
+    640,
     BLUE_E,
     BLUE_T,
-    "lemonade_proxy (Node)",
-    "transparent telemetry proxy\n" "identity + metadata\n" "semantic router (consult)",
+    "gateway/inference_plane",
+    "transparent telemetry proxy\n"
+    "turn classifier (keyword/JEV/LAYA)\n"
+    "semantic router (consult, fail-open)\n"
+    "GPU + llm.request telemetry",
     glyph="oo",
 )
 
-arrow([(LC, 478), (LC, 464), (185, 464), (185, 434)], BLUE_E, lw=2.0, scale=14)
-arrow([(LC, 464), (415, 464), (415, 434)], BLUE_E, lw=2.0, scale=14)
-ax.text(120, 460, "local", ha="center", va="top", fontsize=8, color=BLUE_T, family="monospace", linespacing=1.3)
-ax.text(460, 456, "frontier tier", ha="center", va="top", fontsize=8.5, color=BLUE_T)
+arrow([(ICX, 510), (ICX, 490), (160, 490), (160, 452)], BLUE_E, lw=2.0, scale=14)
+arrow([(ICX, 490), (357, 490), (357, 452)], BLUE_E, lw=2.0, scale=14)
+label(113, 486, "local", BLUE_T, size=8, va="top")
+ax.text(412, 486, "frontier tier", ha="center", va="top", fontsize=8.5, color=BLUE_T)
 
-card(90, 340, 290, 432, BLUE_E, BLUE_T, "Lemonade", "LLM (CPU)\nfree", glyph="L")
-card(310, 340, 510, 432, BLUE_E, BLUE_T, "Frontier LLM API", "paid API", glyph="A")
+card(75, 340, 245, 450, BLUE_E, BLUE_T, "Lemonade", "local GGUF model\nfree", glyph="L")
+card(260, 340, 455, 450, BLUE_E, BLUE_T, "Frontier API", "paid, opt-in\nno key -> local", glyph="A")
 
-# ---- tool / audit plane cards
+# ---- tool / audit plane
+TX0, TX1 = 645, 1025
+TCX = (TX0 + TX1) / 2
 card(
-    600,
-    478,
-    1000,
-    578,
+    TX0,
+    510,
+    TX1,
+    640,
     GREEN_E,
     GREEN_T,
-    "axis MCP connector (Node)",
-    "identity + redacted argv\n" "AXIS -> SQLite audit event",
+    "gateway/tool_plane",
+    "`run` tool + session identity\n"
+    "broker: work-root + per-turn lease\n"
+    "envelope -> pinned AXIS policy\n"
+    "(fail-closed -> ReadOnly)",
     glyph="<>",
 )
 
-arrow([(RC, 478), (RC, 364)], GREEN_E, lw=2.0, scale=14)
+arrow([(TCX, 510), (TCX, 452)], GREEN_E, lw=2.0, scale=14)
 
 card(
-    695,
-    274,
-    905,
-    362,
+    TCX - 145,
+    340,
+    TCX + 145,
+    450,
     PURPLE_E,
     PURPLE_E,
     "AXIS sandbox",
-    "seccomp + landlock + netns\n(sole enforcement layer)",
+    "seccomp + landlock + netns\n(sole enforcement layer)\nReadOnly|ExecLocal|WriteCap",
     glyph="#",
     face=PURPLE_F,
 )
 
-# ------------------------------------------------- SQLite audit DB (OUTSIDE both planes)
-SX0, SY0, SX1, SY1 = 410, 158, 690, 232
+# ---- in-memory per-turn envelope seam (straddles both planes)
+arrow([(IX1, 560), (TX0, 560)], ORANGE_E, lw=2.4, scale=18, z=8)
+rbox(470, 576, 630, 624, ORANGE_E, ORANGE_F, lw=1.8, rnd=10, z=8)
+ax.text(
+    550,
+    600,
+    "per-turn envelope\n(in-memory seam)",
+    ha="center",
+    va="center",
+    fontsize=8.5,
+    color="#8a4a12",
+    fontweight="bold",
+    linespacing=1.3,
+    zorder=9,
+)
+
+# ------------------------------------------------- SQLite audit ledger (shared, outside the daemon)
+SX0, SY0, SX1, SY1 = 410, 150, 690, 225
 SYM = (SY0 + SY1) / 2
-card(SX0, SY0, SX1, SY1, AUDIT, AUDIT, "SQLite audit DB", "audit.db (local)", glyph=">", face="#f3f8ee")
+card(SX0, SY0, SX1, SY1, AUDIT, AUDIT, "SQLite audit DB", "audit.db  +  wallet (local)", glyph=">", face="#f3f8ee")
 ax.text(
     (SX0 + SX1) / 2,
     SY0 - 11,
-    "shared telemetry  -  outside both planes",
+    "one ledger, one identity.session for both planes",
     ha="center",
     va="center",
     fontsize=8.5,
@@ -212,26 +266,21 @@ ax.text(
     color=AUDIT,
 )
 
-# reporting arrows: proxy -> audit DB (left) and connector -> audit DB (right)
-arrow([(100, 528), (40, 528), (40, SYM), (SX0, SYM)], AUDIT, lw=2.4, scale=18)
-arrow([(1000, 528), (1060, 528), (1060, SYM), (SX1, SYM)], AUDIT, lw=2.4, scale=18)
-ax.text(
-    230, SYM + 8, "reports: llm.request event", ha="center", va="bottom", fontsize=9, color=AUDIT, family="monospace"
-)
-ax.text(
-    870, SYM + 8, "reports: axis.toolcall event", ha="center", va="bottom", fontsize=9, color=AUDIT, family="monospace"
-)
+arrow([(IX0, 575), (42, 575), (42, SYM), (SX0, SYM)], AUDIT, lw=2.4, scale=18)
+arrow([(TX1, 575), (1058, 575), (1058, SYM), (SX1, SYM)], AUDIT, lw=2.4, scale=18)
+label(226, SYM + 8, "llm.request / llm.turn_classified", AUDIT, size=9)
+label(874, SYM + 8, "axis.toolcall / lease events", AUDIT, size=9)
 
 # ---------------------------------------------------------------- banner
-rbox(70, 48, 1030, 108, BANNER_E, BANNER_F, lw=2.0, rnd=12, z=1)
-icon(104, 78, ORANGE_E, "!")
+rbox(70, 40, 1030, 100, BANNER_E, BANNER_F, lw=2.0, rnd=12, z=1)
+icon(104, 70, ORANGE_E, "!")
 ax.text(
     128,
-    78,
-    "tool plane -> AXIS sandbox;  both planes -> SQLite audit DB",
+    70,
+    "one daemon, one session, one ledger;  every tool call runs under AXIS at its turn's envelope",
     ha="left",
     va="center",
-    fontsize=12,
+    fontsize=11.5,
     color="#5b4636",
 )
 

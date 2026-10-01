@@ -85,7 +85,7 @@ echo "H0 matched — starting a real AXIS run"
 # A stable session id reuses renew:<session>:0 in this DB. A prior H0 probe
 # (or the AUDIT_DB workaround) then payload-mismatches and looks like a revoke.
 export AXIS_SESSION="h0-start-$$-$(date +%s)"
-probe_out="$(node "$STACK/mcp_probe.mjs" "$STACK/axis_mcp_connector/src/server.js" 'echo H0_JOB_RAN')"
+probe_out="$(node "$STACK/mcp_probe.mjs" "$STACK/gateway/tool_plane/server.js" 'echo H0_JOB_RAN')"
 printf '%s\n' "$probe_out"
 if ! printf '%s\n' "$probe_out" | grep -q 'H0_JOB_RAN'; then
   echo "JOB DID NOT START (H0 matched; AXIS admission refused the probe)"

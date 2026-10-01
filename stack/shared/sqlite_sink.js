@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Shared SQLite ledger used by both the tool plane (axis_mcp_connector) and
-// the inference plane (lemonade_proxy). Freeze: this file is the ledger;
+// Shared SQLite ledger used by both the tool plane (gateway/tool_plane) and
+// the inference plane (gateway/inference_plane). Freeze: this file is the ledger;
 // the broker is the only authority writer.
 //
 // Both planes write to the SAME database file (AUDIT_DB) from separate processes,
@@ -269,6 +269,36 @@ export class SqliteSink {
       created_at: row.created_at ?? Date.now() / 1000,
     });
     return handle_id;
+  }
+
+  /**
+   * Read the latest per-turn classification the inference proxy proposed for
+   * (session, turn) — the ledger seam that carries the turn's envelope from the
+   * plane that sees the prompt to the plane that admits tool calls. Returns
+   * { envelope, category, approval } or null when no proposal exists (the
+   * connector then fails closed to the narrowest policy). Never throws.
+   */
+  latestTurnEnvelope(session, turn) {
+    if (!this.#db || !session) return null;
+    try {
+      const row = this.#db
+        .prepare(
+          `SELECT data FROM events
+             WHERE session = ? AND event = 'llm.turn_classified'
+               AND json_extract(data, '$.turn') = ?
+             ORDER BY id DESC LIMIT 1`,
+        )
+        .get(session, turn);
+      if (!row) return null;
+      const parsed = JSON.parse(row.data);
+      return {
+        envelope: parsed.envelope ?? null,
+        category: parsed.category ?? null,
+        approval: parsed.approval ?? null,
+      };
+    } catch {
+      return null;
+    }
   }
 
   /** Insert one event synchronously. Stamps prev_hash. Never throws. */

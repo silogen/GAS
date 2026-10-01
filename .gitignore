@@ -8,11 +8,22 @@ artifacts/
 # Python venvs created by test runners
 *-venv/
 
+# Python bytecode from test scripts
+__pycache__/
+*.pyc
+
+# Local SQLite audit DBs (session data; never commit)
+audit.db
+audit.db-*
+
 # Temp Claude Code settings files written by claude_job.sh
 /tmp/cc-settings-*.json
 
 # Node deps
 node_modules/
+
+# Design/working docs — kept locally, not committed
+docs/
 
 # Gateway wallet: last-used root beside AUDIT_DB. Pointer, not a grant.
 *.wallet.json

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Shared identity utilities used by both the tool plane (axis_mcp_connector)
-// and the inference plane (lemonade_proxy).
+// Shared identity utilities used by both the tool plane (gateway/tool_plane)
+// and the inference plane (gateway/inference_plane).
 //
 // Kept here so security-adjacent fallback logic — OS user resolution, hostname
 // sanitisation, session-id minting — lives in exactly one place. Each plane
