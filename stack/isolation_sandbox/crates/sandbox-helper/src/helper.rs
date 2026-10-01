@@ -1,0 +1,801 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Session registry and the four operations. Ownership is the kernel uid of
+//! the caller that created a sandbox; a different uid gets `not_found`.
+
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    fs::{self, DirBuilder},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use sandbox_protocol::{
+    read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
+    ExportResult, ImportResult, LeaseRef, RunnerHello, RunnerRequest, RunnerResponse,
+    SandboxHandle, RUNNER_PROTOCOL_VERSION,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    process::Child,
+    sync::Mutex,
+    time::timeout,
+};
+
+use crate::{
+    backend::{write_private, Backend, LaunchRequest},
+    config::HelperConfig,
+    export::{
+        extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
+        swap_in_archive,
+    },
+    HelperError,
+};
+
+const MAX_RUNNER_FRAME: usize = 64 * 1024 * 1024;
+const MAX_ID_BYTES: usize = 128;
+const RESPONSE_GRACE: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+struct RunnerChannel {
+    stream: BufReader<UnixStream>,
+    next_request: u64,
+    broken: bool,
+}
+
+struct Session {
+    handle: SandboxHandle,
+    dir: PathBuf,
+    workspace_path: String,
+    channel: Mutex<RunnerChannel>,
+    process: Mutex<Child>,
+    last_used_ms: AtomicU64,
+    /// Held across a whole sync-back or import, which touch the host tree.
+    host_tree: Mutex<()>,
+}
+
+pub struct Helper {
+    config: HelperConfig,
+    backend: Backend,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Creates between the `max_sessions` check and their insert.
+    booting: AtomicUsize,
+    started: Instant,
+}
+
+/// Releases a `booting` slot however `create` returns.
+struct BootSlot<'a>(&'a AtomicUsize);
+
+impl Drop for BootSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Helper {
+    pub async fn new(config: HelperConfig) -> Result<Self, HelperError> {
+        for dir in [&config.state_dir, &config.export_root] {
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)
+                .map_err(|error| HelperError::Config(format!("{}: {error}", dir.display())))?;
+        }
+        sweep_orphans(&config.state_dir);
+        let backend = Backend::new(
+            &config.backend,
+            config.profile,
+            &config.state_dir,
+            Duration::from_millis(config.boot_timeout_ms),
+        )
+        .await?;
+        Ok(Self {
+            config,
+            backend,
+            sessions: Mutex::new(HashMap::new()),
+            booting: AtomicUsize::new(0),
+            started: Instant::now(),
+        })
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &HelperConfig {
+        &self.config
+    }
+
+    pub async fn create(
+        &self,
+        caller: u32,
+        spec: CreateSpec,
+    ) -> Result<SandboxHandle, HelperError> {
+        validate_id("session_id", &spec.session_id)?;
+        if let Some(lease) = &spec.lease {
+            validate_lease(lease)?;
+        }
+        let workspace_source = spec
+            .workspace_source
+            .as_deref()
+            .map(|source| self.resolve_workspace(caller, source))
+            .transpose()?;
+        let _slot = {
+            let sessions = self.sessions.lock().await;
+            if sessions.len() + self.booting.load(Ordering::SeqCst) >= self.config.max_sessions {
+                return Err(HelperError::Rejected(format!(
+                    "max_sessions {} reached",
+                    self.config.max_sessions
+                )));
+            }
+            self.booting.fetch_add(1, Ordering::SeqCst);
+            BootSlot(&self.booting)
+        };
+
+        let sandbox_id = format!("sbx-{}", random_hex(8)?);
+        let token = random_hex(32)?;
+        let dir = self.config.state_dir.join(&sandbox_id);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|error| HelperError::Internal(format!("state dir: {error}")))?;
+
+        let boot_started = Instant::now();
+        let launched = self
+            .backend
+            .launch(&LaunchRequest {
+                sandbox_id: &sandbox_id,
+                dir: &dir,
+                token: &token,
+                workspace_source: workspace_source.as_deref(),
+                boot_timeout: Duration::from_millis(self.config.boot_timeout_ms),
+            })
+            .await;
+        let launched = match launched {
+            Ok(launched) => launched,
+            Err(error) => {
+                remove_dir_keep_console(&dir);
+                return Err(error);
+            }
+        };
+        if let Some(pid) = launched.process.id() {
+            let _ = write_private(&dir.join("pid"), format!("{pid}\n").as_bytes());
+        }
+        let mut process = launched.process;
+        let mut stream = BufReader::new(launched.stream);
+        let remaining = Duration::from_millis(self.config.boot_timeout_ms)
+            .saturating_sub(boot_started.elapsed())
+            .max(Duration::from_secs(1));
+        let hello = match timeout(remaining, read_hello(&mut stream)).await {
+            Ok(Ok(hello)) => hello,
+            Ok(Err(error)) => {
+                abort(&self.backend, &sandbox_id, &mut process, &dir).await;
+                return Err(error);
+            }
+            Err(_) => {
+                abort(&self.backend, &sandbox_id, &mut process, &dir).await;
+                return Err(HelperError::Unavailable("runner hello timed out".into()));
+            }
+        };
+        if hello.version != RUNNER_PROTOCOL_VERSION || !constant_time_eq(&hello.token, &token) {
+            abort(&self.backend, &sandbox_id, &mut process, &dir).await;
+            return Err(HelperError::Rejected("runner failed authentication".into()));
+        }
+        if self.config.require_enforcement && !hello.enforcement.enforcing() {
+            abort(&self.backend, &sandbox_id, &mut process, &dir).await;
+            return Err(HelperError::NotEnforcing(format!(
+                "AXIS enforcement not proven: {:?}",
+                hello.enforcement
+            )));
+        }
+        let boot_ms = millis(boot_started.elapsed());
+
+        let handle = SandboxHandle {
+            sandbox_id: sandbox_id.clone(),
+            session_id: spec.session_id,
+            backend: self.backend.name().into(),
+            assurance: self.backend.assurance().into(),
+            owner_uid: caller,
+            created_at_ms: unix_ms(),
+            boot_ms,
+            image: self.backend.image(),
+            enforcement: hello.enforcement,
+            lease: spec.lease,
+            workspace_source: workspace_source.map(|path| path.to_string_lossy().into_owned()),
+        };
+        let session = Arc::new(Session {
+            handle: handle.clone(),
+            workspace_path: self.backend.workspace_path(&dir),
+            dir,
+            channel: Mutex::new(RunnerChannel {
+                stream,
+                next_request: 1,
+                broken: false,
+            }),
+            process: Mutex::new(process),
+            last_used_ms: AtomicU64::new(self.now_ms()),
+            host_tree: Mutex::new(()),
+        });
+        self.sessions.lock().await.insert(sandbox_id, session);
+        tracing::info!(sandbox = %handle.sandbox_id, session = %handle.session_id, boot_ms, "sandbox ready");
+        Ok(handle)
+    }
+
+    pub async fn exec(&self, caller: u32, spec: ExecSpec) -> Result<ExecResult, HelperError> {
+        let session = self.owned(caller, &spec.sandbox_id).await?;
+        if spec.timeout_ms == 0 || spec.timeout_ms > self.config.max_timeout_ms {
+            return Err(HelperError::InvalidRequest(format!(
+                "timeout_ms must be 1..={}",
+                self.config.max_timeout_ms
+            )));
+        }
+        let started = Instant::now();
+        let mut channel = session.channel.lock().await;
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let request_id = next_request_id(&mut channel);
+        let request = RunnerRequest::Exec {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            argv: spec.argv,
+            cwd: spec.cwd.unwrap_or_else(|| session.workspace_path.clone()),
+            env: spec.env,
+            timeout_ms: spec.timeout_ms,
+            policy: spec.policy,
+        };
+        let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
+        let response = match round_trip(&mut channel, &request, deadline).await {
+            Ok(response) => response,
+            Err(error) => return Err(self.channel_failed(&session, channel, error).await),
+        };
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let duration_ms = millis(started.elapsed());
+        match response {
+            RunnerResponse::Executed {
+                request_id: got,
+                exit_code,
+                stdout,
+                stderr,
+                degraded,
+                ..
+            } if got == request_id => Ok(ExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                timed_out: false,
+                degraded,
+                duration_ms,
+                reported_by: "sandbox".into(),
+            }),
+            RunnerResponse::Error {
+                request_id: got,
+                error,
+                ..
+            } if got == request_id => match error.kind {
+                sandbox_protocol::RunnerErrorKind::TimedOut => Ok(ExecResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: error.message,
+                    timed_out: true,
+                    degraded: Vec::new(),
+                    duration_ms,
+                    reported_by: "sandbox".into(),
+                }),
+                sandbox_protocol::RunnerErrorKind::InvalidRequest => {
+                    Err(HelperError::InvalidRequest(error.message))
+                }
+                // The call's own doing, not a lost sandbox.
+                sandbox_protocol::RunnerErrorKind::OutputTooLarge
+                | sandbox_protocol::RunnerErrorKind::SpawnFailed => {
+                    Err(HelperError::Rejected(error.message))
+                }
+                _ => Err(HelperError::Unavailable(error.message)),
+            },
+            other => Err(self
+                .poison(&session, format!("unexpected runner response {other:?}"))
+                .await),
+        }
+    }
+
+    pub async fn export(&self, caller: u32, sandbox_id: &str) -> Result<ExportResult, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let archive = self.fetch_archive(&session).await?;
+        let dest = fresh_export_dir(
+            &self.config.export_root,
+            &session.handle.session_id,
+            sandbox_id,
+        )
+        .map_err(|error| HelperError::Internal(format!("export dir: {error}")))?;
+        tokio::task::spawn_blocking(move || extract_untrusted(&archive, &dest))
+            .await
+            .map_err(|error| HelperError::Internal(error.to_string()))?
+            .map_err(|error| HelperError::Internal(format!("extract: {error}")))
+    }
+
+    /// Replaces the workspace source with the sandbox workspace (see
+    /// `ControlOperation::SyncBack`).
+    pub async fn sync_back(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        keep: Vec<String>,
+    ) -> Result<ExportResult, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let source = workspace_source(&session)?;
+        for name in &keep {
+            validate_top_level(name)?;
+        }
+        let _host_tree = session.host_tree.lock().await;
+        let archive = self.fetch_archive(&session).await?;
+        tokio::task::spawn_blocking(move || swap_in_archive(&archive, &source, &keep))
+            .await
+            .map_err(|error| HelperError::Internal(error.to_string()))?
+    }
+
+    /// Copies `<workspace_source>/<path>` into the sandbox (see
+    /// `ControlOperation::Import`).
+    pub async fn import(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        path: &str,
+    ) -> Result<ImportResult, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let relative = relative_normal(Path::new(path))
+            .filter(|relative| !relative.as_os_str().is_empty() && !is_refused_path(relative))
+            .ok_or_else(|| HelperError::InvalidRequest(format!("invalid import path {path:?}")))?;
+        let source = workspace_source(&session)?.join(&relative);
+        let limit = self.config.max_export_bytes;
+        let _host_tree = session.host_tree.lock().await;
+        let (archive, result) = tokio::task::spawn_blocking(move || pack_tree(&source, limit))
+            .await
+            .map_err(|error| HelperError::Internal(error.to_string()))??;
+        let mut channel = session.channel.lock().await;
+        let request_id = next_request_id(&mut channel);
+        let request = RunnerRequest::Import {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            dest: relative.to_string_lossy().into_owned(),
+            bytes: archive.len() as u64,
+        };
+        let deadline = Duration::from_secs(300);
+        if channel.broken {
+            return Err(HelperError::Unavailable("runner channel is broken".into()));
+        }
+        let sent = timeout(deadline, async {
+            write_json_line(&mut channel.stream, &request).await?;
+            channel.stream.get_mut().write_all(&archive).await?;
+            read_json_line(&mut channel.stream, MAX_RUNNER_FRAME).await
+        })
+        .await;
+        let Ok(Ok(line)) = sent else {
+            channel.broken = true;
+            let error = HelperError::Unavailable("import stream failed".into());
+            return Err(self.channel_failed(&session, channel, error).await);
+        };
+        let response = match serde_json::from_slice::<RunnerResponse>(&line) {
+            Ok(response) => response,
+            Err(error) => {
+                channel.broken = true;
+                let error = HelperError::Unavailable(format!("runner response: {error}"));
+                return Err(self.channel_failed(&session, channel, error).await);
+            }
+        };
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        match response {
+            RunnerResponse::Imported {
+                request_id: got, ..
+            } if got == request_id => Ok(result),
+            RunnerResponse::Error { error, .. } => Err(HelperError::Unavailable(error.message)),
+            other => Err(self
+                .poison(&session, format!("unexpected import response {other:?}"))
+                .await),
+        }
+    }
+
+    async fn fetch_archive(&self, session: &Arc<Session>) -> Result<Vec<u8>, HelperError> {
+        let mut channel = session.channel.lock().await;
+        let request_id = next_request_id(&mut channel);
+        let request = RunnerRequest::Export {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            max_bytes: self.config.max_export_bytes,
+        };
+        let deadline = Duration::from_secs(300);
+        let header = match round_trip(&mut channel, &request, deadline).await {
+            Ok(header) => header,
+            Err(error) => return Err(self.channel_failed(session, channel, error).await),
+        };
+        let bytes = match header {
+            RunnerResponse::ExportReady {
+                request_id: got,
+                bytes,
+                ..
+            } if got == request_id && bytes <= self.config.max_export_bytes => bytes,
+            RunnerResponse::Error { error, .. } => {
+                return Err(HelperError::Unavailable(error.message));
+            }
+            other => {
+                drop(channel);
+                return Err(self
+                    .poison(session, format!("bad export header {other:?}"))
+                    .await);
+            }
+        };
+        let mut archive = vec![
+            0_u8;
+            usize::try_from(bytes)
+                .map_err(|_| HelperError::Internal("export too large".into()))?
+        ];
+        let read = timeout(deadline, channel.stream.read_exact(&mut archive)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            channel.broken = true;
+            let error = HelperError::Unavailable("export stream failed".into());
+            return Err(self.channel_failed(session, channel, error).await);
+        }
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        Ok(archive)
+    }
+
+    pub async fn destroy(&self, caller: u32, sandbox_id: &str) -> Result<(), HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        self.sessions.lock().await.remove(sandbox_id);
+        teardown(&self.backend, &session).await;
+        tracing::info!(sandbox = %sandbox_id, "sandbox destroyed");
+        Ok(())
+    }
+
+    pub async fn list(&self, caller: u32) -> Vec<SandboxHandle> {
+        self.sessions
+            .lock()
+            .await
+            .values()
+            .filter(|session| session.handle.owner_uid == caller)
+            .map(|session| session.handle.clone())
+            .collect()
+    }
+
+    /// Destroys sandboxes idle longer than `idle_timeout_ms`, so a crashed
+    /// connector cannot leave VMs running forever.
+    pub async fn reap_idle(&self) {
+        if self.config.idle_timeout_ms == 0 {
+            return;
+        }
+        let now = self.now_ms();
+        let idle: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().await;
+            let expired: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| {
+                    now.saturating_sub(session.last_used_ms.load(Ordering::Relaxed))
+                        > self.config.idle_timeout_ms
+                        && session.channel.try_lock().is_ok()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            expired
+                .iter()
+                .filter_map(|id| sessions.remove(id))
+                .collect()
+        };
+        for session in idle {
+            tracing::info!(sandbox = %session.handle.sandbox_id, "reaping idle sandbox");
+            teardown(&self.backend, &session).await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let sessions: Vec<Arc<Session>> =
+            self.sessions.lock().await.drain().map(|(_, s)| s).collect();
+        for session in sessions {
+            teardown(&self.backend, &session).await;
+        }
+    }
+
+    async fn owned(&self, caller: u32, sandbox_id: &str) -> Result<Arc<Session>, HelperError> {
+        self.sessions
+            .lock()
+            .await
+            .get(sandbox_id)
+            .filter(|session| session.handle.owner_uid == caller)
+            .cloned()
+            .ok_or_else(|| HelperError::NotFound(format!("sandbox {sandbox_id:?}")))
+    }
+
+    /// A runner channel that broke (timeout, I/O, garbage) cannot be used
+    /// again: destroy the sandbox now instead of at the idle reap.
+    async fn channel_failed(
+        &self,
+        session: &Arc<Session>,
+        channel: tokio::sync::MutexGuard<'_, RunnerChannel>,
+        error: HelperError,
+    ) -> HelperError {
+        let broken = channel.broken;
+        drop(channel);
+        if broken {
+            self.poison(session, error.to_string()).await
+        } else {
+            error
+        }
+    }
+
+    async fn poison(&self, session: &Arc<Session>, message: String) -> HelperError {
+        tracing::warn!(sandbox = %session.handle.sandbox_id, %message, "runner protocol violation; destroying");
+        self.sessions
+            .lock()
+            .await
+            .remove(&session.handle.sandbox_id);
+        teardown(&self.backend, session).await;
+        HelperError::Unavailable(message)
+    }
+
+    fn resolve_workspace(&self, caller: u32, source: &str) -> Result<PathBuf, HelperError> {
+        let canonical = fs::canonicalize(source)
+            .map_err(|error| HelperError::InvalidRequest(format!("workspace_source: {error}")))?;
+        let allowed = self
+            .config
+            .workspace_roots
+            .iter()
+            .any(|root| fs::canonicalize(root).is_ok_and(|root| canonical.starts_with(root)));
+        if !allowed {
+            return Err(HelperError::Rejected(
+                "workspace_source is outside the configured workspace_roots".into(),
+            ));
+        }
+        let metadata = fs::metadata(&canonical)
+            .map_err(|error| HelperError::InvalidRequest(format!("workspace_source: {error}")))?;
+        if !metadata.is_dir() {
+            return Err(HelperError::InvalidRequest(
+                "workspace_source is not a directory".into(),
+            ));
+        }
+        if metadata.uid() != caller {
+            return Err(HelperError::Rejected(
+                "workspace_source is not owned by the caller".into(),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    fn now_ms(&self) -> u64 {
+        millis(self.started.elapsed())
+    }
+}
+
+/// Kills leftovers from a previous helper run (sandboxes and the snapshot
+/// template, which is rebuilt) and removes their state.
+fn sweep_orphans(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("sbx-") {
+            continue;
+        }
+        let dir = entry.path();
+        if let Some(pid) = fs::read_to_string(dir.join("pid"))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if String::from_utf8_lossy(&cmdline).contains(&name) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                tracing::warn!(sandbox = %name, pid, "killed orphaned sandbox");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+async fn read_hello(stream: &mut BufReader<UnixStream>) -> Result<RunnerHello, HelperError> {
+    let line = read_json_line(stream, 64 * 1024)
+        .await
+        .map_err(|error| HelperError::Unavailable(format!("runner hello: {error}")))?;
+    serde_json::from_slice(&line)
+        .map_err(|error| HelperError::Rejected(format!("runner hello: {error}")))
+}
+
+async fn round_trip(
+    channel: &mut RunnerChannel,
+    request: &RunnerRequest,
+    deadline: Duration,
+) -> Result<RunnerResponse, HelperError> {
+    if channel.broken {
+        return Err(HelperError::Unavailable("runner channel is broken".into()));
+    }
+    let result = timeout(deadline, async {
+        write_json_line(&mut channel.stream, request).await?;
+        read_json_line(&mut channel.stream, MAX_RUNNER_FRAME).await
+    })
+    .await;
+    let line = match result {
+        Ok(Ok(line)) => line,
+        Ok(Err(error)) => {
+            channel.broken = true;
+            return Err(HelperError::Unavailable(format!("runner channel: {error}")));
+        }
+        Err(_) => {
+            channel.broken = true;
+            return Err(HelperError::Unavailable(
+                "runner did not answer in time".into(),
+            ));
+        }
+    };
+    serde_json::from_slice(&line).map_err(|error| {
+        channel.broken = true;
+        HelperError::Unavailable(format!("runner response: {error}"))
+    })
+}
+
+fn next_request_id(channel: &mut RunnerChannel) -> String {
+    let id = channel.next_request;
+    channel.next_request += 1;
+    format!("r{id}")
+}
+
+async fn teardown(backend: &Backend, session: &Session) {
+    // A call still running holds the channel: do not wait for it (a tool can
+    // run for max_timeout_ms), kill the sandbox under it.
+    if let Ok(mut channel) = session.channel.try_lock() {
+        if !channel.broken {
+            let request = RunnerRequest::Shutdown {
+                version: RUNNER_PROTOCOL_VERSION,
+                request_id: next_request_id(&mut channel),
+            };
+            let _ = round_trip(&mut channel, &request, SHUTDOWN_GRACE).await;
+        }
+    }
+    // Nothing in the sandbox outlives it (the workspace disk is deleted
+    // below), so once the runner has stopped its tools the VMM is killed
+    // rather than waiting for the guest's reboot path.
+    let mut process = session.process.lock().await;
+    let _ = process.kill().await;
+    drop(process);
+    backend.cleanup(&session.handle.sandbox_id).await;
+    let _ = fs::remove_dir_all(&session.dir);
+}
+
+async fn abort(backend: &Backend, sandbox_id: &str, process: &mut Child, dir: &Path) {
+    let _ = process.kill().await;
+    backend.cleanup(sandbox_id).await;
+    remove_dir_keep_console(dir);
+}
+
+/// Keeps only the console log of a failed boot for debugging.
+fn remove_dir_keep_console(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() != "console.log" {
+            let path = entry.path();
+            let _ = if path.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            };
+        }
+    }
+    tracing::warn!(dir = %dir.display(), "sandbox failed to start; console.log kept");
+}
+
+fn validate_id(name: &str, value: &str) -> Result<(), HelperError> {
+    if value.is_empty()
+        || value.len() > MAX_ID_BYTES
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        || value.starts_with('.')
+    {
+        return Err(HelperError::InvalidRequest(format!(
+            "{name} must be 1..={MAX_ID_BYTES} of [A-Za-z0-9._:-]"
+        )));
+    }
+    Ok(())
+}
+
+fn workspace_source(session: &Session) -> Result<PathBuf, HelperError> {
+    session
+        .handle
+        .workspace_source
+        .as_deref()
+        .map(PathBuf::from)
+        .ok_or_else(|| HelperError::InvalidRequest("sandbox has no workspace_source".into()))
+}
+
+fn validate_top_level(name: &str) -> Result<(), HelperError> {
+    let ok = relative_normal(Path::new(name))
+        .is_some_and(|path| path.components().count() == 1 && !is_refused_path(&path));
+    if ok {
+        Ok(())
+    } else {
+        Err(HelperError::InvalidRequest(format!(
+            "keep entry {name:?} must be one top-level name"
+        )))
+    }
+}
+
+fn validate_lease(lease: &LeaseRef) -> Result<(), HelperError> {
+    validate_id("lease_id", &lease.lease_id)?;
+    if let Some(campaign) = &lease.campaign_id {
+        validate_id("campaign_id", campaign)?;
+    }
+    Ok(())
+}
+
+fn random_hex(bytes: usize) -> Result<String, HelperError> {
+    let mut buffer = vec![0_u8; bytes];
+    getrandom::getrandom(&mut buffer)
+        .map_err(|error| HelperError::Internal(format!("getrandom: {error}")))?;
+    Ok(buffer.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    }))
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, millis)
+}
+
+impl HelperError {
+    #[must_use]
+    pub const fn kind(&self) -> ControlErrorKind {
+        match self {
+            Self::InvalidRequest(_) => ControlErrorKind::InvalidRequest,
+            Self::NotFound(_) => ControlErrorKind::NotFound,
+            Self::Rejected(_) => ControlErrorKind::Rejected,
+            Self::Unavailable(_) => ControlErrorKind::Unavailable,
+            Self::NotEnforcing(_) => ControlErrorKind::NotEnforcing,
+            Self::Config(_) | Self::Internal(_) => ControlErrorKind::Internal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_restricted() {
+        for bad in ["", "../x", "a/b", ".hidden", "a b", &"x".repeat(129)] {
+            assert!(validate_id("id", bad).is_err(), "{bad}");
+        }
+        for good in ["cc-2f1e", "session_1", "L1:epoch.3"] {
+            assert!(validate_id("id", good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn token_compare_is_exact() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
+}

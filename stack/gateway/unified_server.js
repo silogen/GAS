@@ -23,6 +23,7 @@
 // alternative; this is the integrated default.
 
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -34,7 +35,8 @@ import {
   buildSessionStart,
   buildSessionEnd,
 } from "./tool_plane/sqlite_events.js";
-import { runInSandbox } from "./tool_plane/axis.js";
+import { runInSandbox, ulimitPrefix } from "./tool_plane/axis.js";
+import { SessionSandboxManager, sandboxProfile } from "./tool_plane/session_sandbox.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
@@ -60,7 +62,7 @@ import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
  * Build a unified gateway over shared state. Returns handles for embedding and
  * testing. `exec` is injectable so tests can prove the flow without real AXIS.
  */
-export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
+export function createUnifiedGateway({ env = process.env, exec = null, sandboxCreate = null } = {}) {
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
     axisPolicy: env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
@@ -80,6 +82,36 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+
+  // Per-SESSION isolation (opt-in via SANDBOX_SOCKET): ONE microVM/container per
+  // session, booted once from the session work-root, reused for every tool call.
+  // The acting lease's AXIS policy is enforced INSIDE it per call (policy content
+  // shipped per exec). Unset → tool calls run under host AXIS (unchanged default).
+  const sandboxSocket = String(env.SANDBOX_SOCKET || "").trim();
+  const sessionSandbox = sandboxSocket
+    ? new SessionSandboxManager({
+        socketPath: sandboxSocket,
+        sessionId: identity.session,
+        workspaceSource: stateRoot,
+        log,
+        requireAssurance: sandboxProfile(env).requireAssurance,
+        ...(sandboxCreate ? { create: sandboxCreate } : {}),
+      })
+    : null;
+  // Cache per-lease policy file content (same bytes for every call of a lease).
+  const policyContentCache = new Map();
+  function leasePolicyContent(policyPath) {
+    if (!policyPath) return null;
+    if (policyContentCache.has(policyPath)) return policyContentCache.get(policyPath);
+    let content = null;
+    try {
+      content = readFileSync(policyPath, "utf8");
+    } catch (e) {
+      log(`cannot read lease policy ${policyPath}: ${e.message} — sandbox uses its baked default`);
+    }
+    policyContentCache.set(policyPath, content);
+    return content;
+  }
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -191,8 +223,21 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
       ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
       ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
     };
+    // Per-SESSION sandbox: run the acting lease's AXIS policy INSIDE the one
+    // session microVM/container (policy shipped as content per call). Falls back
+    // to host AXIS when SANDBOX_SOCKET is unset. The broker already selected
+    // leasePolicy per lease above — the sandbox just enforces it.
+    const sessionExec = sessionSandbox
+      ? (cmd) =>
+          sessionSandbox.exec({
+            command: ulimitPrefix(sandboxEnv) + cmd,
+            policyContent: leasePolicyContent(leasePolicy),
+            timeoutMs: 120_000,
+          })
+      : null;
     const runExec =
       execImpl ||
+      sessionExec ||
       ((cmd, ctx = {}) =>
         runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }));
     return handleRun({ command, identity, seq, trace, sink, fallback, env, stateRoot, exec: runExec });
@@ -275,11 +320,13 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
 
   function close() {
     try { infProxy.shutdown(); } catch { /* best-effort */ }
+    // Destroy the ONE session sandbox at session end (per-session lifecycle).
+    if (sessionSandbox) void sessionSandbox.close().catch(() => {});
     try { if (sessionStart && identity.end?.()) sink.emit(buildSessionEnd(identity)); } catch { /* best-effort */ }
     sink.close();
   }
 
-  return { httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, getTurn: () => currentTurn };
+  return { httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, sessionSandbox, getTurn: () => currentTurn };
 }
 
 function invokedAsMain() {

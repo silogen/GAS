@@ -1,0 +1,269 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Client <-> `sandbox-helper` control protocol: one JSON line request and one
+//! JSON line response per Unix socket connection. The helper identifies the
+//! caller by kernel peer credentials, never by a field in the request.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::EnforcementReport;
+
+pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+
+/// Lease lineage supplied by the connector. The helper records it on the
+/// handle for audit correlation only; it never evaluates it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRef {
+    pub lease_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSpec {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<LeaseRef>,
+    /// Host directory copied into the sandbox workspace at creation. Must be
+    /// below a configured workspace root and owned by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_source: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecSpec {
+    pub sandbox_id: String,
+    pub argv: Vec<String>,
+    /// Absolute path inside the sandbox; defaults to the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    /// Per-call AXIS policy CONTENT (YAML). When present, the in-guest runner
+    /// writes it to a temp file and runs `axis run --policy <tmpfile>` for this
+    /// exec only; when absent, the runner uses its baked `config.policy_path`.
+    /// This is what lets ONE session sandbox enforce the acting lease's policy
+    /// (ReadOnly / ExecuteLocal / WriteCapable) — the caller (broker) selects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlOperation {
+    Create {
+        spec: CreateSpec,
+    },
+    Exec {
+        spec: ExecSpec,
+    },
+    /// Copy the sandbox workspace to a fresh host directory. Never writes into
+    /// the original workspace source.
+    Export {
+        sandbox_id: String,
+    },
+    /// Copy `<workspace_source>/<path>` (a directory) into the same relative
+    /// path of the sandbox workspace, e.g. the lease inbox after an envelope
+    /// was delivered on the host.
+    Import {
+        sandbox_id: String,
+        path: String,
+    },
+    /// Replace the workspace source with the sandbox workspace. Entries named
+    /// in `keep` (top-level, host-authoritative, e.g. `inbox`) stay as they are
+    /// on the host. The swap is two renames, so readers never see a partial
+    /// tree.
+    SyncBack {
+        sandbox_id: String,
+        #[serde(default)]
+        keep: Vec<String>,
+    },
+    Destroy {
+        sandbox_id: String,
+    },
+    /// Handles owned by the caller.
+    List,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlRequest {
+    pub version: u16,
+    pub op: ControlOperation,
+}
+
+/// Content digests of what booted, so audit can prove which sandbox ran.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxHandle {
+    pub sandbox_id: String,
+    pub session_id: String,
+    pub backend: String,
+    /// `high` (microVM), `low` (container), `none`.
+    #[serde(default)]
+    pub assurance: String,
+    pub owner_uid: u32,
+    pub created_at_ms: u64,
+    pub boot_ms: u64,
+    pub image: ImageRef,
+    pub enforcement: EnforcementReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<LeaseRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_source: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub degraded: Vec<String>,
+    /// Wall time measured by the helper, including the runner round trip.
+    pub duration_ms: u64,
+    /// Exit code and output come from inside the untrusted sandbox.
+    pub reported_by: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportResult {
+    pub path: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// Entries refused on export (links, devices, hook files, bad paths).
+    pub skipped: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportResult {
+    pub files: u64,
+    pub bytes: u64,
+    /// Host entries not sent (links, devices).
+    pub skipped: Vec<String>,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlResult {
+    Created { handle: SandboxHandle },
+    Executed { result: ExecResult },
+    Exported { export: ExportResult },
+    Imported { import: ImportResult },
+    Synced { export: ExportResult },
+    Destroyed,
+    Listed { handles: Vec<SandboxHandle> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlErrorKind {
+    InvalidRequest,
+    UnsupportedVersion,
+    NotFound,
+    Rejected,
+    Unavailable,
+    NotEnforcing,
+    Internal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlError {
+    pub kind: ControlErrorKind,
+    pub message: String,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlResponse {
+    Ok { version: u16, body: ControlResult },
+    Error { version: u16, error: ControlError },
+}
+
+impl ControlResponse {
+    #[must_use]
+    pub const fn ok(body: ControlResult) -> Self {
+        Self::Ok {
+            version: CONTROL_PROTOCOL_VERSION,
+            body,
+        }
+    }
+
+    #[must_use]
+    pub fn error(kind: ControlErrorKind, message: impl Into<String>) -> Self {
+        Self::Error {
+            version: CONTROL_PROTOCOL_VERSION,
+            error: ControlError {
+                kind,
+                message: message.into(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_accepts_lease_lineage() {
+        let request = r#"{"version":1,"op":{"operation":"create","spec":{
+            "session_id":"s1","workspace_source":"/home/dev/project",
+            "lease":{"lease_id":"L101","campaign_id":"L1","lease_epoch":3}}}}"#;
+        let request: ControlRequest = serde_json::from_str(request).unwrap();
+        let ControlOperation::Create { spec } = request.op else {
+            panic!("expected create");
+        };
+        let lease = spec.lease.unwrap();
+        assert_eq!(lease.campaign_id.as_deref(), Some("L1"));
+        assert_eq!(lease.lease_epoch, Some(3));
+    }
+
+    #[test]
+    fn create_rejects_caller_chosen_image_or_owner() {
+        for extra in [r#""image":"evil:latest""#, r#""owner_uid":0"#] {
+            let request = format!(
+                r#"{{"version":1,"op":{{"operation":"create","spec":{{"session_id":"s1",{extra}}}}}}}"#
+            );
+            assert!(
+                serde_json::from_str::<ControlRequest>(&request).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_round_trips() {
+        let response = ControlResponse::ok(ControlResult::Destroyed);
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&encoded).unwrap(),
+            response
+        );
+    }
+}
