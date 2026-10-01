@@ -26,10 +26,12 @@ import { z } from "zod";
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
 import { runInSandbox } from "./axis.js";
+import { LeaseSandboxPool, RELEASE_ON, refusedResult, sandboxProfile } from "./lease_sandbox.js";
 import {
   SqliteEventSink,
   buildSessionStart,
   buildSessionEnd,
+  buildSandboxRelease,
 } from "./sqlite_events.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
@@ -38,8 +40,10 @@ import { commitLineageStart } from "./broker.js";
 import {
   JsonlFallbackSink,
   defaultFallbackPath,
+  emitDurable,
 } from "./fallback_sink.js";
 import {
+  ensureLeaseWorkspace,
   stateRootFromAuditDb,
   tmpPath,
 } from "../../shared/state_namespace.js";
@@ -62,6 +66,28 @@ const fallback = new JsonlFallbackSink({
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
 
+// SANDBOX_SOCKET: run admitted commands in a per-lease sandbox behind the
+// session-sandbox helper instead of host AXIS. The helper's workspace_roots
+// must include the state root. SANDBOX_PROFILE=high_assurance accepts only
+// microVM sandboxes and refuses every call when there is no helper.
+const profile = sandboxProfile(process.env);
+if (profile.requested && profile.requested !== "high_assurance") {
+  log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
+}
+if (!profile.hostFallback && !process.env.SANDBOX_SOCKET) {
+  log("SANDBOX_PROFILE=high_assurance without SANDBOX_SOCKET: every run is refused");
+}
+const leaseSandboxes = process.env.SANDBOX_SOCKET
+  ? new LeaseSandboxPool({
+      socketPath: process.env.SANDBOX_SOCKET,
+      sessionId: identity.session,
+      syncEach: process.env.SANDBOX_SYNC === "each",
+      requireAssurance: profile.requireAssurance,
+      log,
+      onRelease: (released) =>
+        emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+    })
+  : null;
 async function ensureSessionStarted() {
   if (identity.start()) {
     try {
@@ -85,6 +111,18 @@ async function ensureSessionStarted() {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
       sink.emit(buildSessionStart(identity, extra));
+      if (leaseSandboxes && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
+        // Boot while the model thinks about its first tool call; the lease
+        // is live, but no call has been admitted yet.
+        try {
+          void leaseSandboxes.warm({
+            lease: identity.lineage,
+            workspace: ensureLeaseWorkspace(stateRoot, identity.lineage.lease_id),
+          });
+        } catch (e) {
+          log("sandbox prewarm:", e.message || e);
+        }
+      }
       if (!identity.catalogAdmit) {
         identity.catalogAdmit = await runCatalogAdmit({
           sink,
@@ -133,16 +171,31 @@ server.tool(
       env: process.env,
       stateRoot,
       exec: (cmd, ctx = {}) =>
-        runInSandbox({
-          axisBin: cfg.axisBin,
-          policy: cfg.axisPolicy,
-          command: cmd,
-          cwd: ctx.cwd,
-          env: leaseTmp
-            ? { ...process.env, TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp }
-            : undefined,
-        }),
+        leaseSandboxes
+          ? leaseSandboxes.exec({
+              command: cmd,
+              workspace: ctx.cwd,
+              lease: identity.lineage,
+            })
+          : !profile.hostFallback
+            ? Promise.resolve(
+                refusedResult("no_sandbox", "SANDBOX_PROFILE=high_assurance needs SANDBOX_SOCKET"),
+              )
+            : runInSandbox({
+                axisBin: cfg.axisBin,
+                policy: cfg.axisPolicy,
+                command: cmd,
+                cwd: ctx.cwd,
+                env: leaseTmp
+                  ? { ...process.env, TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp }
+                  : undefined,
+              }),
     });
+    if (leaseSandboxes && RELEASE_ON.has(out.event.block_reason)) {
+      await leaseSandboxes.release(identity.lineage.lease_id, {
+        reason: out.event.block_reason,
+      });
+    }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id}: ${command} -> ` +
         `decision=${out.event.decision} outcome=${out.event.outcome} ` +
@@ -182,6 +235,9 @@ async function main() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (leaseSandboxes) {
+      await leaseSandboxes.closeAll().catch((e) => log("sandbox shutdown:", e.message || e));
+    }
     if (identity.end()) {
       try {
         sink.emit(buildSessionEnd(identity));

@@ -242,6 +242,34 @@ treat containment as `admission.decision=refuse`.
 }
 ```
 
+### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
+
+Emitted when a lease's session sandbox is synced back and destroyed.
+`reason` is `session_end`, a `RELEASE_ON` refusal (`lease_revoked`,
+`stale_epoch`, `unknown_lease`), or `sandbox_lost` (the helper no longer
+has it or cannot be reached; sync-back is still tried). `sync_back` is
+measured by the host helper, not reported by the guest; `skipped` lists the
+workspace entries it refused to copy to the host (links, devices, `.git`
+entries other than objects/refs/logs/index/HEAD, a `.git` file, `.envrc`,
+`.mise.toml`, `.devcontainer/`, agent configs such as `.claude/`, `.cursor/`,
+`.mcp.json`, and conflicting entries). `null` when sync-back failed. Carries the §10 lineage fields. When a call ran in a session
+sandbox, its `axis.toolcall` also carries
+`sandbox: { id, backend, assurance, reported_by: "sandbox" }`.
+
+`backend` is `firecracker` or `container`; `assurance` is `high` or `low`
+respectively (what sits between the tool and the host kernel). Both come
+from the helper's handle, not from the guest.
+
+```json
+{
+  "event": "axis.sandbox_release",
+  "lease_id": "L103",
+  "sandbox": { "id": "sbx-3806373a0525278e", "backend": "firecracker", "assurance": "high" },
+  "reason": "session_end",
+  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"] }
+}
+```
+
 ---
 
 ## 4. Field reference — `axis.toolcall`

@@ -223,6 +223,10 @@ fallback-order change fails the unit test). See
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
 | `AXIS_TRACE_STATE` | `${TMPDIR}/axis-trace-<session>.json` | shared per-turn trace statefile (proxy writes, connector reads); export the same value to both planes |
 | `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields. `AXIS_USER` unset ⇒ the resolved OS login user (`identity.user_source=os`); set ⇒ `user_source=env`. No auth yet, so `user` is asserted — `user_source` records the trust level. |
+| `SANDBOX_SOCKET` | _(unset)_ | set ⇒ admitted `run` commands execute in a **per-lease microVM** behind the [`isolation_sandbox/`](./isolation_sandbox/) helper (AXIS enforcing inside the guest) instead of host AXIS. One VM per `lease_id`, booted on its first `run`, destroyed on the next call after `lease_revoked` / `stale_epoch` / `unknown_lease` and at session end. A VM that cannot start or is not enforcing fails the call closed (`outcome=sandbox_error`). The helper's `workspace_roots` must contain the state root (`<AUDIT_DB>.state/`). |
+| `SANDBOX_PROFILE` | `standard` | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. |
+| `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the lease's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
+| `SANDBOX_SYNC` | _(release)_ | when the lease workspace is copied back to the host: at release (default) or `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
 
 ### Inference proxy (`lemonade_proxy/`)
 
