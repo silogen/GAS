@@ -11,8 +11,9 @@
 # drives real calls for ~2 minutes then stops and checks telemetry.
 set -uo pipefail
 
-ROOTDIR=~/balatoth-perlease/stack
-export NVM_DIR=$HOME/.nvm; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOTDIR="$(cd "$HERE/.." && pwd)"
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
 
 D=$(mktemp -d)
 export AUDIT_DB=$D/audit.db

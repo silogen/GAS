@@ -9,14 +9,15 @@
 # gaia.MCPClient -> bridge (stdio) -> unified gateway (/mcp) -> real AXIS -> audit DB.
 set -uo pipefail
 
-ROOTDIR=~/balatoth-perlease/stack
-GAIA_PY=~/gaia-venv/bin/python
-PROBE=~/balatoth-perlease/tests/agent_harness_integrations/gaia/gaia_mcp_probe.py
-export NVM_DIR=$HOME/.nvm; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
-source ~/gw_env.sh 2>/dev/null || true
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOTDIR="$(cd "$HERE/.." && pwd)"
+GAIA_PY="${GAIA_PY:-python3}"
+PROBE="$ROOTDIR/../tests/agent_harness_integrations/gaia/gaia_mcp_probe.py"
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
+[ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 
 D=$(mktemp -d)
-export AXIS_BIN=$HOME/repos/axis/target/release/axis
+export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
 export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-execlocal.yaml
 export AUDIT_DB=$D/audit.db

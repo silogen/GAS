@@ -12,15 +12,17 @@
 #     ExecuteLocal write succeeds);
 #   - both children hang off one durable root, with distinct policy digests.
 #
-# Requires: patched axis, Node 22, claude CLI, ~/gw_env.sh (AMD gateway).
+# Requires: patched axis (AXIS_BIN or on PATH), Node 22, claude CLI, and the
+# gateway env (ANTHROPIC_BASE_URL etc.) exported or in a file named by GW_ENV.
 set -uo pipefail
 
-ROOTDIR=~/balatoth-perlease/stack
-export NVM_DIR=$HOME/.nvm; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
-source ~/gw_env.sh
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOTDIR="$(cd "$HERE/.." && pwd)"
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
+[ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 
 D=$(mktemp -d)
-export AXIS_BIN=$HOME/repos/axis/target/release/axis
+export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
 export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-execlocal.yaml   # root/fallback
 export AUDIT_DB=$D/audit.db

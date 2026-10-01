@@ -11,12 +11,13 @@
 # lease + envelope + signed policy, enforced by real AXIS.
 set -uo pipefail
 
-ROOTDIR=~/balatoth-perlease/stack
-export NVM_DIR=$HOME/.nvm; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
-source ~/gw_env.sh
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOTDIR="$(cd "$HERE/.." && pwd)"
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
+[ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 
 D=$(mktemp -d)
-export AXIS_BIN=$HOME/repos/axis/target/release/axis
+export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
 export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml   # root fallback = narrowest
 export AUDIT_DB=$D/audit.db
