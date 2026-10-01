@@ -26,14 +26,15 @@ GO_VERSION="${GO_VERSION:-1.26.4}"
 # tracks a moving branch. Override with AXIS_REF/AXIS_REPO.
 #
 # IMPORTANT: the ReadOnly envelope policy requires the `workspace_read_only`
-# FilesystemPolicy flag, which stock ROCm/axis (<=0.3.5, incl. the commit below)
-# does NOT have — it always grants the cwd read-write and rejects a read-only
-# {workspace}. That patch is not yet merged upstream; until it is, point this at
-# the fork that adds the flag:
-#     AXIS_REPO=<your-axis-fork-url> AXIS_REF=<branch-or-commit> bash setup.sh
-# Building from stock upstream makes ReadOnly turns silently run read-write.
-AXIS_REPO="${AXIS_REPO:-https://github.com/ROCm/axis.git}"
-AXIS_REF="${AXIS_REF:-0224ab0268c09ad862cf73e1bec66e44a0979195}"
+# FilesystemPolicy flag, which stock ROCm/axis (<=0.3.5) does NOT have — it always
+# grants the cwd read-write and rejects a read-only {workspace}. The flag is added
+# by the fork below (ROCm/axis PR #40, not yet merged upstream). We default to that
+# fork + its head commit so ReadOnly containment works out of the box. Once PR #40
+# merges, switch AXIS_REPO back to https://github.com/ROCm/axis.git and bump AXIS_REF.
+#     PR:     https://github.com/ROCm/axis/pull/40
+#     branch: feature/workspace-read-only
+AXIS_REPO="${AXIS_REPO:-https://github.com/amd-balatoth/axis.git}"
+AXIS_REF="${AXIS_REF:-b121cf7bf6cbeabdf88208285ab4032b9dd31acc}"
 say(){ printf '\n\033[1;36m[halo-setup]\033[0m %s\n' "$*"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 

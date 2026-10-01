@@ -55,10 +55,12 @@ You need on the box first:
   **Use the patched fork**, not stock upstream: the ReadOnly envelope needs the
   `workspace_read_only` `FilesystemPolicy` flag, which stock `ROCm/axis` (≤0.3.5)
   lacks — it always grants the cwd read-write and rejects a read-only `{workspace}`
-  as overlapping the implicit workspace. The fix is not yet merged upstream, so
-  point the build at the fork that adds the flag:
-  `AXIS_REPO=<your-axis-fork-url> AXIS_REF=<branch-or-commit> bash stack/platforms/halo/setup.sh`.
-  Without it, ReadOnly turns silently run read-write (the containment the gateway relies on is lost).
+  as overlapping the implicit workspace. The fix is **[ROCm/axis PR #40](https://github.com/ROCm/axis/pull/40)**,
+  not yet merged upstream, so `setup.sh` defaults the build to the fork that adds it
+  (`amd-balatoth/axis`, branch `feature/workspace-read-only`, commit `b121cf7`).
+  Override with `AXIS_REPO` / `AXIS_REF` if needed. Without this patch, ReadOnly turns
+  silently run read-write (the containment the gateway relies on is lost). Once PR #40
+  merges, point `AXIS_REPO` back at `ROCm/axis` and bump `AXIS_REF`.
 - A local **Lemonade** server *or* a frontier LLM key (e.g. an Anthropic-compatible
   gateway) for the inference plane.
 - **SQLite** — ships with Python and is used automatically; no install needed.
