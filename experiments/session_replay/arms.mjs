@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// arms.mjs — the execution paths compared by replay.mjs and probe.mjs.
+// arms.mjs — the execution paths compared by replay.mjs.
 // Each arm runs one session; start/exec/stop take a ctx holding the
 // session's state root and id. exec(command, ctx, lease) runs a call for one
 // lease of the session, in that lease's host directory (or its copy).

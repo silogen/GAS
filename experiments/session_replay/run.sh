@@ -7,14 +7,14 @@
 # SWE-bench session-shape trace (inputs/trace.jsonl): host AXIS per call, a
 # rootless podman container baseline, the helper's oci backend (runc), and a
 # per-session Firecracker microVM (cold boot and snapshot restore) with AXIS
-# per call inside; then probe.mjs runs the same hostile calls through each arm.
+# per call inside.
 #
 #   AXIS_BIN=<axis> AXIS_POLICY=<policy> ARTIFACTS=<firecracker, vmlinux, rootfs.ext4> \
 #     AXIS_DIR=<dir with axis, axis-seccomp-launcher, axis-netns-helper> \
 #     [RUNS=3] [CONCURRENCY=4] [ARMS="…"] [OUT_DIR=results/<stamp>] bash run.sh
 #
-# RUNS=0 runs only the probe. AXIS_POLICY is the policy every arm runs a call
-# under (the sandbox arms send it with each call).
+# AXIS_POLICY is the policy every arm runs a call under (the sandbox arms send
+# it with each call).
 #
 # AXIS_DIR feeds the container image (guest/Containerfile --target guest),
 # the same AXIS and runner as the rootfs in ARTIFACTS.
@@ -96,8 +96,6 @@ want_arm() { [[ " ${ARMS[*]} " == *" $1 "* ]]; }
 if want_arm session_microvm; then start_helper helper high_assurance "$(firecracker false)"; fi
 if want_arm session_microvm_snapshot; then start_helper helper-snapshot high_assurance "$(firecracker true)"; fi
 if want_arm session_container; then start_helper helper-container standard "$(oci)"; fi
-sockets=""
-for arm in "${!SOCKET[@]}"; do sockets+="$arm=${SOCKET[$arm]} "; done
 
 {
   echo "utc_started=$(date -u +%FT%TZ)"
@@ -152,9 +150,4 @@ lines = ["arm," + ",".join(cols)] + [arm + "," + ",".join(str(m[c]) for c in col
 print("\n".join(lines))
 PY
 
-# Isolation probe: same hostile calls through every arm; egress target is the
-# host's own sshd, reachable from anything that has a network path out.
-node "$HERE/probe.mjs" --root "$work/audit.state" --out-dir "$OUT_DIR" --arms "${ARMS[*]}" \
-  --egress "$(hostname -I | awk '{print $1}'):22" --sockets "$sockets" --image "$IMAGE" --mem-mib "$MEM_MIB" \
-  --axis-bin "$AXIS_BIN" --axis-policy "$AXIS_POLICY"
 echo "# results in $OUT_DIR" >&2

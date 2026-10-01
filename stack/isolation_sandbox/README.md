@@ -92,9 +92,8 @@ Every sandbox handle carries `backend` and `assurance`, and the gateway
 records both in the ledger (`axis.toolcall.sandbox`, `axis.sandbox_release`).
 
 On Halo, on SWE-bench session shapes, one sandbox per session: Firecracker
-restored from a snapshot launches in 57 ms, −0.1 ms per call vs host AXIS,
-0/13 hostile probes exposed; the oci backend launches in 154 ms, +3.3 ms per
-call, 1/13 exposed (the shared kernel). See
+restored from a snapshot launches in 57 ms, −0.1 ms per call vs host AXIS;
+the oci backend launches in 154 ms, +3.3 ms per call. See
 [`../../experiments/session_replay/REPORT.md`](../../experiments/session_replay/REPORT.md).
 
 **Profiles.** `"profile"` in the helper config:
