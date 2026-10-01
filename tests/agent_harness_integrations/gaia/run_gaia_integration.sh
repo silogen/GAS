@@ -127,7 +127,7 @@ if [ ! -x "$GAIA_VENV/bin/python" ] || ! "$GAIA_VENV/bin/python" -c 'import gaia
   # system pip and leaves gaia unimportable.
   VPIP=("$GAIA_VENV/bin/python" -m pip)
   "${VPIP[@]}" install --upgrade pip setuptools wheel >>"$ART/gaia_install.log" 2>&1 || true
-  "${VPIP[@]}" install "$GAIA_REPO[mcp]" >>"$ART/gaia_install.log" 2>&1 \
+  "${VPIP[@]}" install "${GAIA_REPO}[mcp]" >>"$ART/gaia_install.log" 2>&1 \
     || "${VPIP[@]}" install "amd-gaia[mcp]" >>"$ART/gaia_install.log" 2>&1 || true
 fi
 GPY="$GAIA_VENV/bin/python"

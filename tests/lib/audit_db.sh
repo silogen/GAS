@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+# shellcheck shell=bash
+
 # Shared audit-DB helpers for the integration test scripts.
 #
 # Source this after setting AUDIT_DB:

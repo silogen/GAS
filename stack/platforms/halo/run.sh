@@ -17,7 +17,8 @@ export RUN_CC="${RUN_CC:-0}"
 
 # preflight: warn if our ports are already taken (shared-box etiquette)
 busy=""
-for p in "$PROXY_PORT"; do
+ports=("$PROXY_PORT")
+for p in "${ports[@]}"; do
   ss -ltn 2>/dev/null | grep -q ":$p " && busy="$busy $p"
 done
 if [ -n "$busy" ]; then
