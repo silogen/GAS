@@ -1,0 +1,52 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+version: 1
+name: coding-agent-execlocal
+
+# ExecuteLocal envelope (catalog: Testing). Native AXIS backend (Landlock +
+# seccomp + netns), block-mode networking, for an UNPRIVILEGED Strix Halo
+# deskside. The agent may write inside {workspace} and {tmpdir} — enough to run
+# local reproductions, build, and test — but nothing outside the workspace and
+# no network. Equivalent to the legacy axis-policy-native.yaml; kept as a named
+# envelope policy so the selected policy digest is auditable per lease.
+runtime:
+  provider: axis_native
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /etc
+  read_write:
+    - "{workspace}"
+    - "{tmpdir}"
+  deny:
+    - "~/.ssh"
+    - "~/.gnupg"
+    - "~/.aws"
+    - "~/.git-credentials"
+    - "~/.netrc"
+    - "~/.docker/config.json"
+    - "~/.kube/config"
+    - "/var/run/docker.sock"
+    - "/run/docker.sock"
+    - "/var/run/containerd/containerd.sock"
+    - "/run/containerd/containerd.sock"
+  compatibility: best_effort
+
+process:
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  blocked_syscalls:
+    - ptrace
+    - mount
+    - bpf
+    - io_uring_setup
+
+network:
+  mode: block

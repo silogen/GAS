@@ -55,6 +55,10 @@ function payloadOf(cmd) {
     lease_id: cmd.lease_id ?? null,
     parent_lease_id: cmd.parent_lease_id ?? null,
     expected_epoch: cmd.expected_epoch ?? null,
+    // envelope is authority-relevant: the same mint command_id must not be
+    // replayed with a different capability class. policy_digest is a derived
+    // verification artifact and deliberately stays out of the replay key.
+    envelope: cmd.envelope ?? null,
   };
 }
 
@@ -65,6 +69,8 @@ function snapshot(row) {
     parent_lease_id: row.parent_lease_id ?? null,
     lease_epoch: row.lease_epoch,
     state: row.state,
+    envelope: row.envelope ?? null,
+    policy_digest: row.policy_digest ?? null,
   };
 }
 
@@ -93,7 +99,9 @@ export function migrateLeaseAuthority(db) {
       budget           TEXT,
       depth            TEXT,
       expiry           TEXT,
-      state            TEXT NOT NULL DEFAULT 'ACTIVE'
+      state            TEXT NOT NULL DEFAULT 'ACTIVE',
+      envelope         TEXT,
+      policy_digest    TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -111,6 +119,15 @@ export function migrateLeaseAuthority(db) {
   const cols = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   if (!cols.includes("state")) {
     db.exec("ALTER TABLE leases ADD COLUMN state TEXT NOT NULL DEFAULT 'ACTIVE'");
+  }
+  // Envelope (catalog capability class) and the digest of the AXIS policy the
+  // lease runs under. Nullable: pre-existing leases and the work-root carry the
+  // fail-closed default at selection time, not on the row.
+  if (!cols.includes("envelope")) {
+    db.exec("ALTER TABLE leases ADD COLUMN envelope TEXT");
+  }
+  if (!cols.includes("policy_digest")) {
+    db.exec("ALTER TABLE leases ADD COLUMN policy_digest TEXT");
   }
   // D2 rows have no lease_commands. Adopt them as mint:<lease_id> so the first
   // D3 renew-or-die replays instead of conflicting on "already exists".
@@ -170,13 +187,13 @@ export class LeaseAuthority {
     migrateLeaseAuthority(db);
     this.#db = db;
     this.#getLease = db.prepare(
-      "SELECT lease_id, parent_lease_id, lease_epoch, state FROM leases WHERE lease_id = ?",
+      "SELECT lease_id, parent_lease_id, lease_epoch, state, envelope, policy_digest FROM leases WHERE lease_id = ?",
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
-        lease_id, parent_lease_id, lease_epoch, created_at, state
+        lease_id, parent_lease_id, lease_epoch, created_at, state, envelope, policy_digest
       ) VALUES (
-        @lease_id, @parent_lease_id, @lease_epoch, @created_at, @state
+        @lease_id, @parent_lease_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest
       )
     `);
     this.#updateLease = db.prepare(`
@@ -323,6 +340,8 @@ export class LeaseAuthority {
       lease_epoch: 1,
       created_at: nowEpoch(),
       state: LEASE_STATE.ACTIVE,
+      envelope: cmd.envelope ?? null,
+      policy_digest: cmd.policy_digest ?? null,
     });
     return okResult(this.get(lease_id));
   }

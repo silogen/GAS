@@ -121,6 +121,42 @@ export function decideBroker({ catalog, jev, consult = null }) {
   };
 }
 
+const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
+
+/**
+ * Collapse a decideBroker result into ONE envelope for a user turn. A turn gets
+ * a single lease, so the per-label decisions must reduce to a single capability
+ * class. Rule: the highest-noul selected decision wins; on a tie the NARROWER
+ * envelope wins (fail-closed — the agent re-admits if it needs more). A consult
+ * veto or no selection both collapse to the narrowest envelope. A dominant
+ * require_approval decision is surfaced so the connector holds the turn.
+ *
+ * @returns {{ envelope: string, category: string|null, approval: "allow"|"require_approval" }}
+ */
+export function classifyTurnEnvelope(result, { defaultEnvelope = "ReadOnly" } = {}) {
+  if (!result || result.outcome === "refuse_all") {
+    return {
+      envelope: defaultEnvelope,
+      category: result?.reason === "consult_veto" ? "consult_veto" : null,
+      approval: "require_approval",
+    };
+  }
+  const candidates = (result.decisions || []).filter((d) => d.selected && d.envelope);
+  if (candidates.length === 0) {
+    return { envelope: defaultEnvelope, category: null, approval: "allow" };
+  }
+  candidates.sort((a, b) => {
+    if (b.noul !== a.noul) return b.noul - a.noul;
+    return (ENVELOPE_RANK[a.envelope] ?? 0) - (ENVELOPE_RANK[b.envelope] ?? 0);
+  });
+  const top = candidates[0];
+  return {
+    envelope: top.envelope,
+    category: top.label,
+    approval: top.action === "require_approval" ? "require_approval" : "allow",
+  };
+}
+
 export function mintedLabels(result) {
   return result.decisions.filter((d) => d.action === "mint").map((d) => d.label);
 }

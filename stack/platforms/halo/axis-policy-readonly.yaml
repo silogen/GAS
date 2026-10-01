@@ -1,0 +1,60 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+version: 1
+name: coding-agent-readonly
+
+# ReadOnly envelope (catalog: Investigation / Research). Native AXIS backend
+# (Landlock + seccomp + netns), block-mode networking, for an UNPRIVILEGED Strix
+# Halo deskside. This is the narrowest of the three envelope policies: the agent
+# may read the workspace and system dirs and scratch in {tmpdir}, but CANNOT
+# modify {workspace}. Selected by the connector for a lease whose envelope is
+# ReadOnly (and for the fail-closed default when classification is unavailable).
+#
+# `workspace_read_only: true` grants the cwd READ-ONLY. Stock AXIS 0.3.5 forbids
+# this (it always grants the cwd read-write and rejects a read-only {workspace}
+# as overlapping the implicit workspace); it requires the AXIS patch that adds
+# this flag (ROCm/axis, FilesystemPolicy.workspace_read_only). The nested
+# {tmpdir} stays writable because Landlock unions the more-specific grant.
+runtime:
+  provider: axis_native
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /etc
+  read_write:
+    - "{tmpdir}"
+  workspace_read_only: true
+  # Named denies belt-and-braces over Landlock default-deny: credential stores
+  # an agent must never read.
+  deny:
+    - "~/.ssh"
+    - "~/.gnupg"
+    - "~/.aws"
+    - "~/.git-credentials"
+    - "~/.netrc"
+    - "~/.docker/config.json"
+    - "~/.kube/config"
+    - "/var/run/docker.sock"
+    - "/run/docker.sock"
+    - "/var/run/containerd/containerd.sock"
+    - "/run/containerd/containerd.sock"
+  compatibility: best_effort
+
+process:
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  blocked_syscalls:
+    - ptrace
+    - mount
+    - bpf
+    - io_uring_setup
+
+network:
+  mode: block
