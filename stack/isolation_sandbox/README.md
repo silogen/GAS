@@ -28,8 +28,8 @@ host (trusted)                                    microVM per session (untrusted
 └──────────────────────────────┘
 ```
 
-The connector decides, the helper executes, the runner and AXIS contain.
-Neither the helper nor the runner evaluates a lease or a policy: the connector
+The gateway decides, the helper executes, the runner and AXIS contain.
+Neither the helper nor the runner evaluates a lease or a policy: the gateway
 sends the policy text with each call, and the runner only writes it where the
 tool cannot change it.
 
@@ -37,7 +37,7 @@ tool cannot change it.
 
 | Component | Runs | Does | Does not |
 |---|---|---|---|
-| `client/isolation_sandbox.js` | in the connector | `createSessionSandbox`, `exec`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the connector does) |
+| `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
 | `sandbox-helper` | host, as the desk user | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards calls; reaps idle and orphaned VMs; verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says |
 | `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), kills every tool process when the call ends, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
 | `guest/` | build time | rootfs (runner, AXIS, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
@@ -53,10 +53,9 @@ Firecracker on Halo (Ryzen AI Max+ 395, 2 vCPU / 1 GiB, AXIS 0.3.5 enforcing):
 | import / sync_back | a lease's first call, new envelope / session end | ≈3 ms each for a small tree |
 | destroy | once | ≈55 ms |
 
-A fresh VM per call costs ≈410 ms on the same box. Full comparison:
-`../../experiments/latency_bench/RESULTS.md`. Against host AXIS and
-per-session containers on real session shapes, with a hostile-call probe:
-`../../experiments/session_replay/REPORT.md`.
+A fresh VM per call costs ≈410 ms on the same box. These numbers were
+measured with one VM per lease; measurements of the per-session layout will
+follow in a separate change.
 
 **Snapshot template** (on by default; `"snapshot_template": false` boots
 every sandbox instead). At startup the helper boots one template VM, waits for
@@ -86,14 +85,13 @@ They differ in what sits between a tool and the host kernel:
 | `firecracker` | `"kind": "firecracker"` | a guest kernel in a microVM | `high` |
 | `container` | `"kind": "oci"` (runc or crun) | nothing: the host kernel, namespaces, cgroups | `low` |
 
-Every sandbox handle carries `backend` and `assurance`, and the connector
+Every sandbox handle carries `backend` and `assurance`, and the gateway
 records both in the ledger (`axis.toolcall.sandbox`, `axis.sandbox_release`).
 
 On Halo, on SWE-bench session shapes (measured with one VM per lease, before
 the switch to one per session): Firecracker restored from a snapshot launches in 57 ms, +0.1 ms per
 call vs host AXIS, 0/11 hostile probes exposed; the oci backend launches in
 167 ms, +2.8 ms per call, 1/11 exposed (the shared kernel).
-[`../../experiments/session_replay/REPORT.md`](../../experiments/session_replay/REPORT.md).
 
 **Profiles.** `"profile"` in the helper config:
 - `high_assurance` (the default): only `firecracker`. A config naming another
@@ -103,7 +101,7 @@ call vs host AXIS, 0/11 hostile probes exposed; the oci backend launches in
   `prefer` that starts on this host. The recommended order is Firecracker,
   then container: [`helper.standard.example.json`](helper.standard.example.json).
 
-The connector has its own profile. With `SANDBOX_PROFILE=high_assurance` it
+The gateway has its own profile. With `SANDBOX_PROFILE=high_assurance` it
 refuses a sandbox whose `assurance` is not `high`, and refuses every call when
 `SANDBOX_SOCKET` is unset instead of running it with host AXIS. Unset means
 `standard`. Any value it does not understand means `high_assurance`.
@@ -189,7 +187,7 @@ read-only). A guest that escapes into the VMM then sees no desk-user files
 but that sandbox's own, and has only a loopback interface. Checked on Halo from
 the host side (`/proc/<pid>/{ns,root,status,net/dev}`). It costs nothing
 measurable: launch 150 ms cold and 59 ms from a snapshot, the same as without
-the jail (`../../experiments/session_replay/REPORT.md`).
+the jail.
 
 **Known limits.**
 - The VMM jail is not Firecracker's jailer: seen from the host, Firecracker
@@ -233,7 +231,7 @@ If the probe reports `not_enforcing`, its `detail` carries AXIS's own error.
 AXIS 0.3.5 needs Landlock ABI >= 3 (kernel >= 6.2); the Firecracker CI
 kernels have no Landlock at all.
 
-## Connector integration
+## Gateway integration
 
 Opt-in with `SANDBOX_SOCKET=<helper control socket>`
 (`../gateway/tool_plane/session_sandbox.js`). The broker still admits every
@@ -250,9 +248,11 @@ command runs changes.
   `{workspace}`, and under the lease's envelope policy, sent as text. A
   ReadOnly turn and an ExecuteLocal turn of one session therefore run in the
   same VM under different policies, and neither policy grants the other
-  leases' directories.
+  leases' directories. Every call carries a policy: if the lease's cannot be
+  read, the pinned ReadOnly policy is sent, and with neither the call is
+  refused. The guest's baked policy grants workspace writes and is never used.
 - **Envelopes.** The broker delivers envelopes into the host `inbox/`. Before a
-  call, the connector pushes the lease's `inbox/` into the VM if it changed
+  call, the gateway pushes the lease's `inbox/` into the VM if it changed
   (`import`: regular files only; planted links in the VM are replaced, not
   followed).
 - **Back to the host.** `sync_back` with `path: <lease_id>` replaces only that

@@ -6,11 +6,11 @@
 //
 // One sandbox per agent session: create it when the session starts, send
 // every tool call to it, close it when the session ends. `exec` returns the
-// same shape as axis_mcp_connector's runInSandbox ({ code, stdout, stderr,
-// timedOut, durationMs }) so the connector can swap one for the other.
+// same shape as gateway/tool_plane/axis.js's runInSandbox ({ code, stdout, stderr,
+// timedOut, durationMs }) so the gateway can swap one for the other.
 //
 // The helper identifies this process by its kernel uid; nothing here is an
-// identity claim. Lease and admission decisions stay in the connector.
+// identity claim. Lease and admission decisions stay in the gateway.
 
 import net from "node:net";
 
@@ -73,7 +73,7 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000 } = {}) {
   });
 }
 
-/** Same filter as axis_mcp_connector's stripAxisLogs: AXIS logs its own
+/** Same filter as gateway/tool_plane/axis.js's stripAxisLogs: AXIS logs its own
  *  tracing and banners to the tool's stdout/stderr. */
 export function stripAxisLogs(text) {
   // eslint-disable-next-line no-control-regex
@@ -208,7 +208,7 @@ export class SessionSandbox {
   }
 }
 
-/** Boots a sandbox for `sessionId`. `lease` uses the connector's lineage fields.
+/** Boots a sandbox for `sessionId`. `lease` uses the gateway's lineage fields.
  *  With `emptyWorkspace`, nothing is copied at boot: `workspaceSource` is only
  *  where `importPath` reads and `syncBack` writes. */
 export async function createSessionSandbox({

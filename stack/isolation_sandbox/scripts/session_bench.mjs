@@ -7,7 +7,7 @@
 //
 //   node session_bench.mjs --socket <helper.sock> [--n 50] [--workspace <dir>]
 //
-// Measures what the connector would pay: sandbox create (boot, once per
+// Measures what the gateway would pay: sandbox create (boot, once per
 // session), per-call exec p50/p95/p99 inside the warm sandbox, export, and
 // destroy. Also asserts the security behaviour that must hold on every backend.
 
@@ -78,7 +78,7 @@ for (let i = 0; i < n; i += 1) {
 samples.sort((a, b) => a - b);
 
 if (args.workspace) {
-  // The connector's per-lease flow: envelopes land in the host inbox/, the
+  // The gateway's per-lease flow: envelopes land in the host inbox/, the
   // workspace goes back to the host, the host inbox/ stays authoritative.
   fs.mkdirSync(path.join(args.workspace, "inbox"), { recursive: true });
   fs.writeFileSync(path.join(args.workspace, "inbox", "env-1.json"), '{"from":"L1"}\n');
