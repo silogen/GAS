@@ -21,6 +21,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -769,10 +770,51 @@ pub fn build_tool_command(
 /// Max bytes of a per-call policy; a lease policy is a small YAML file.
 const MAX_POLICY_BYTES: usize = 256 * 1024;
 
+/// A writable, root-owned, tool-TRAVERSABLE scratch dir for per-call policy
+/// files, resolved once per runner process. The guest roots are read-only
+/// (`/etc/axis` can't be written), so the policy file goes on a writable tmpfs.
+/// The dir is mode 0755 (the sandboxed tool, which runs as a different uid, can
+/// traverse + read the policy but cannot write it); it is NOT nested under a
+/// 0700 dir, so AXIS can read the file after setpriv drops to the tool user.
+/// `None` → no writable base found (caller falls back to the baked policy).
+fn policy_scratch_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if let Some(v) = std::env::var_os("SANDBOX_RUNNER_POLICY_DIR") {
+            bases.push(PathBuf::from(v));
+        }
+        bases.push(PathBuf::from("/run")); // guest tmpfs, 0755 root
+        bases.push(std::env::temp_dir()); // /tmp
+        bases.push(PathBuf::from("/dev/shm"));
+        for base in bases {
+            if !base.is_dir() {
+                continue;
+            }
+            let dir = base.join(format!("axis-policy.{}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o755);
+            let made = builder.create(&dir).is_ok() || dir.is_dir();
+            if !made {
+                continue;
+            }
+            // Confirm the runner can actually write here.
+            let probe = dir.join(".w");
+            if std::fs::write(&probe, b"x").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return Some(dir);
+            }
+        }
+        None
+    })
+    .as_deref()
+}
+
 /// Resolve the `--policy` path for one exec. `None` → the baked
-/// `config.policy_path`. `Some(content)` → write the YAML to a content-addressed,
-/// root-owned file (0644) beside the baked policy and return it. Dedup by hash so
-/// repeated calls of a lease reuse one file; the tool can read it, not write it.
+/// `config.policy_path`. `Some(content)` → write the YAML to a content-addressed
+/// file (0644) in the root-owned scratch dir and return it. The runner (root)
+/// overwrites it immediately before AXIS reads it, and calls are serialized, so
+/// the sandboxed tool cannot swap the policy it runs under.
 fn resolve_policy_path(config: &RunnerConfig, policy: Option<String>) -> Result<PathBuf, RunnerError> {
     let Some(content) = policy else {
         return Ok(config.policy_path.clone());
@@ -782,31 +824,27 @@ fn resolve_policy_path(config: &RunnerConfig, policy: Option<String>) -> Result<
             "per-call policy is empty or too large".into(),
         ));
     }
+    let Some(dir) = policy_scratch_dir() else {
+        return Err(RunnerError::InvalidRequest(
+            "no writable dir for the per-call policy".into(),
+        ));
+    };
     let hash = sha256_hex(content.as_bytes());
-    let dir = config
-        .policy_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/etc/axis"));
     let path = dir.join(format!("axis-policy-call-{hash}.yaml"));
-    if !path.exists() {
-        // Write atomically: tmp in the same (root-owned) dir, then rename.
-        let tmp = dir.join(format!(".axis-policy-call-{hash}.tmp"));
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o644)
-                .open(&tmp)
-                .map_err(|e| RunnerError::InvalidRequest(format!("write policy: {e}")))?;
-            use std::io::Write as _;
-            file.write_all(content.as_bytes())
-                .map_err(|e| RunnerError::InvalidRequest(format!("write policy: {e}")))?;
-        }
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| RunnerError::InvalidRequest(format!("install policy: {e}")))?;
+    let tmp = dir.join(format!(".axis-policy-call-{hash}.{}.tmp", std::process::id()));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&tmp)
+            .map_err(|e| RunnerError::InvalidRequest(format!("write policy: {e}")))?;
+        use std::io::Write as _;
+        file.write_all(content.as_bytes())
+            .map_err(|e| RunnerError::InvalidRequest(format!("write policy: {e}")))?;
     }
+    std::fs::rename(&tmp, &path).map_err(|e| RunnerError::InvalidRequest(format!("install policy: {e}")))?;
     Ok(path)
 }
 
@@ -889,6 +927,7 @@ pub async fn probe_enforcement(config: &RunnerConfig) -> EnforcementReport {
         vec!["/bin/true".into()],
         config.workspace_path.clone(),
         BTreeMap::new(),
+        &config.policy_path,
     );
     match run_tool(config, &control, 64 * 1024, PROBE_TIMEOUT_MS).await {
         Ok(output) if output.exit_code == 0 => {}
@@ -911,6 +950,7 @@ pub async fn probe_enforcement(config: &RunnerConfig) -> EnforcementReport {
         vec!["/bin/cat".into(), canary.to_string_lossy().into_owned()],
         config.workspace_path.clone(),
         BTreeMap::new(),
+        &config.policy_path,
     );
     report.probed = true;
     match run_tool(config, &spec, 64 * 1024, PROBE_TIMEOUT_MS).await {
@@ -1494,11 +1534,11 @@ mod tests {
             Some(content.to_owned()),
         )
         .unwrap();
-        // --policy points at a content-addressed file in the policy dir, NOT the baked one.
+        // --policy points at a content-addressed file holding the supplied YAML,
+        // written to a writable scratch dir (NOT the read-only baked location).
         let p = command.args.iter().position(|a| a == "--policy").unwrap();
         let used = PathBuf::from(&command.args[p + 1]);
         assert_ne!(used, baked);
-        assert_eq!(used.parent().unwrap(), dir);
         assert_eq!(std::fs::read_to_string(&used).unwrap(), content);
         // None → the baked policy path (fail-closed default).
         let (command2, _) = build_tool_command(
