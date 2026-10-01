@@ -1,0 +1,14 @@
+{
+  "name": "isolation-sandbox-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Node client for the per-lease isolation sandbox helper (create / exec / export / destroy).",
+  "main": "isolation_sandbox.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

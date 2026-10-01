@@ -1,0 +1,214 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Node client for the host sandbox-helper.
+//
+// One sandbox per agent session: create it when the session starts, send
+// every tool call to it, close it when the session ends. `exec` returns the
+// same shape as axis_mcp_connector's runInSandbox ({ code, stdout, stderr,
+// timedOut, durationMs }) so the connector can swap one for the other.
+//
+// The helper identifies this process by its kernel uid; nothing here is an
+// identity claim. Lease and admission decisions stay in the connector.
+
+import net from "node:net";
+
+export const CONTROL_PROTOCOL_VERSION = 1;
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+export class SandboxError extends Error {
+  constructor(kind, message) {
+    super(`${kind}: ${message}`);
+    this.name = "SandboxError";
+    this.kind = kind;
+  }
+}
+
+/** Sends one control request and resolves with the response `body`. */
+export function controlRequest(socketPath, op, { timeoutMs = 60_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)),
+      timeoutMs,
+    );
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+    });
+    socket.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_RESPONSE_BYTES) {
+        finish(reject, new SandboxError("protocol", "helper response too large"));
+        return;
+      }
+      chunks.push(chunk);
+      const text = Buffer.concat(chunks).toString("utf8");
+      const newline = text.indexOf("\n");
+      if (newline === -1) return;
+      let response;
+      try {
+        response = JSON.parse(text.slice(0, newline));
+      } catch (e) {
+        finish(reject, new SandboxError("protocol", `bad helper response: ${e.message}`));
+        return;
+      }
+      if (response.status === "ok") finish(resolve, response.body);
+      else finish(reject, new SandboxError(response.error?.kind || "unknown", response.error?.message || ""));
+    });
+    socket.on("error", (e) => finish(reject, new SandboxError("unavailable", e.message)));
+    socket.on("end", () =>
+      finish(reject, new SandboxError("protocol", "helper closed the connection without a response")),
+    );
+  });
+}
+
+/** Same filter as axis_mcp_connector's stripAxisLogs: AXIS logs its own
+ *  tracing and banners to the tool's stdout/stderr. */
+export function stripAxisLogs(text) {
+  // eslint-disable-next-line no-control-regex
+  return String(text ?? "")
+    .replace(/\x1B\[[0-9;]*m/g, "")
+    .split("\n")
+    .filter(
+      (l) =>
+        !/axis_sandbox::|axis_proxy::/.test(l) &&
+        !/^AXIS:/.test(l) &&
+        !/sandbox will run without network isolation/.test(l) &&
+        !/bash: .*\.bashrc: Permission denied/.test(l),
+    )
+    .join("\n")
+    .trim();
+}
+
+export class SessionSandbox {
+  constructor(socketPath, handle) {
+    this.socketPath = socketPath;
+    this.handle = handle;
+    this.closed = false;
+  }
+
+  /** Runs `command` via `bash -c` inside this session's sandbox, under AXIS. */
+  async exec({ command, cwd, timeoutMs = 120_000, env = {} }) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const startedAt = Date.now();
+    const body = await controlRequest(
+      this.socketPath,
+      {
+        operation: "exec",
+        spec: {
+          sandbox_id: this.handle.sandbox_id,
+          argv: ["bash", "-c", command],
+          ...(cwd ? { cwd } : {}),
+          env,
+          timeout_ms: timeoutMs,
+        },
+      },
+      { timeoutMs: timeoutMs + 15_000 },
+    );
+    const r = body.result;
+    return {
+      code: r.exit_code,
+      stdout: stripAxisLogs(r.stdout),
+      stderr: stripAxisLogs(r.stderr),
+      stdoutRaw: r.stdout,
+      stderrRaw: r.stderr,
+      timedOut: r.timed_out,
+      durationMs: Date.now() - startedAt,
+      degraded: r.degraded,
+      reportedBy: r.reported_by,
+    };
+  }
+
+  /** What this session is bound to, for the audit record. */
+  bindInfo() {
+    const h = this.handle;
+    return {
+      sandbox_id: h.sandbox_id,
+      session_id: h.session_id,
+      backend: h.backend,
+      assurance: h.assurance ?? null,
+      kernel_sha256: h.image.kernel_sha256 ?? null,
+      rootfs_sha256: h.image.rootfs_sha256 ?? null,
+      axis_sha256: h.enforcement.axis_sha256,
+      policy_sha256: h.enforcement.policy_sha256,
+      enforcing: Boolean(
+        h.enforcement.probed && h.enforcement.canary_blocked && h.enforcement.degraded.length === 0,
+      ),
+      boot_ms: h.boot_ms,
+      lease: h.lease ?? null,
+    };
+  }
+
+  /** Copies the workspace to a fresh host directory; returns its path and what was refused. */
+  async exportWorkspace() {
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "export", sandbox_id: this.handle.sandbox_id },
+      { timeoutMs: 330_000 },
+    );
+    return body.export;
+  }
+
+  /** Copies `<workspaceSource>/<path>` (a directory) into the sandbox. */
+  async importPath(path) {
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "import", sandbox_id: this.handle.sandbox_id, path },
+      { timeoutMs: 330_000 },
+    );
+    return body.import;
+  }
+
+  /** Replaces the host workspaceSource with the sandbox workspace; `keep`
+   *  top-level entries stay as they are on the host. */
+  async syncBack({ keep = [] } = {}) {
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "sync_back", sandbox_id: this.handle.sandbox_id, keep },
+      { timeoutMs: 330_000 },
+    );
+    return body.export;
+  }
+
+  /** Destroys the sandbox, optionally exporting the workspace first. */
+  async close({ exportWorkspace = false } = {}) {
+    if (this.closed) return null;
+    let exported = null;
+    try {
+      if (exportWorkspace) exported = await this.exportWorkspace();
+    } finally {
+      this.closed = true;
+      try {
+        await controlRequest(this.socketPath, {
+          operation: "destroy",
+          sandbox_id: this.handle.sandbox_id,
+        });
+      } catch (e) {
+        // Still running as far as we know: let a later close() retry.
+        if (e.kind !== "not_found") this.closed = false;
+        throw e;
+      }
+    }
+    return exported;
+  }
+}
+
+/** Boots a sandbox for `sessionId`. `lease` uses the connector's lineage fields. */
+export async function createSessionSandbox({ socketPath, sessionId, lease, workspaceSource, timeoutMs = 60_000 }) {
+  const spec = { session_id: sessionId };
+  if (lease) spec.lease = lease;
+  if (workspaceSource) spec.workspace_source = workspaceSource;
+  const body = await controlRequest(socketPath, { operation: "create", spec }, { timeoutMs });
+  return new SessionSandbox(socketPath, body.handle);
+}

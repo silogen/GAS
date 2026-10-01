@@ -1,0 +1,50 @@
+#!/bin/sh
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# PID 1 of the session microVM. Mounts the minimum, attaches the workspace
+# and token drives (sandbox-attach), then becomes the runner. Any failure
+# exits PID 1, which panics the guest; with panic=-1 and reboot=k Firecracker
+# exits, so a half-initialised sandbox never serves work.
+#
+# Booted with sandbox.snapshot=template, the drives are left alone: the helper
+# snapshots this VM once the runner reports ready, and the runner of each
+# restored clone runs sandbox-attach itself.
+#
+# Drives (order fixed by sandbox-helper): vda rootfs (ro), vdb workspace, vdc token.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+# Kernels built with CONFIG_DEVTMPFS_MOUNT have already mounted /dev.
+mountpoint -q /dev || mount -t devtmpfs -o nosuid,noexec devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o nosuid,noexec devpts /dev/pts
+mount -t tmpfs -o nosuid,nodev,noexec tmpfs /dev/shm
+mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
+mkdir -m 0700 /run/session-sandbox
+
+case " $(cat /proc/cmdline) " in
+    *" sandbox.snapshot=template "*)
+        # Scratch workspace for the runner's AXIS probe; sandbox-attach
+        # replaces it with the clone's own disk.
+        mount -t tmpfs -o nosuid,nodev,size=16m,mode=0700,uid=10001,gid=10001 tmpfs /work/session
+        export SANDBOX_RUNNER_RESTORE_HOOK=/sbin/sandbox-attach
+        # A restored serial port stops raising transmit interrupts, so
+        # user-space writes to the console stall in a clone; kernel messages
+        # are polled out and keep working.
+        exec 1>/dev/kmsg 2>&1 ;;
+    *)
+        /sbin/sandbox-attach ;;
+esac
+
+ip link set lo up 2>/dev/null || true
+hostname session-sandbox
+
+export SANDBOX_RUNNER_TRANSPORT=vsock:2:10240
+export SANDBOX_RUNNER_TOOL_USER=10001:10001
+export SANDBOX_RUNNER_CANARY=/var/lib/session-sandbox/canary
+exec /usr/local/bin/sandbox-runner

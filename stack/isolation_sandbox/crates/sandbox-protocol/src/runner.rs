@@ -1,0 +1,212 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Helper <-> in-sandbox runner protocol.
+//!
+//! The runner dials the helper, sends [`RunnerHello`] once, then serves
+//! [`RunnerRequest`]s sequentially. [`RunnerResponse::ExportReady`] is followed
+//! by `bytes` of a tar archive, and so is [`RunnerRequest::Import`].
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub const RUNNER_PROTOCOL_VERSION: u16 = 1;
+
+/// Guest port the runner dials on the host (vsock CID 2).
+pub const RUNNER_VSOCK_PORT: u32 = 10_240;
+
+/// What the runner measured about AXIS before accepting any work.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnforcementReport {
+    /// A canary probe was configured and executed.
+    pub probed: bool,
+    /// The probe could not read the canary through AXIS.
+    pub canary_blocked: bool,
+    /// AXIS degradation markers seen during the probe (e.g. skipped Landlock
+    /// rules under `compatibility: best-effort`).
+    pub degraded: Vec<String>,
+    pub axis_sha256: String,
+    pub policy_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl EnforcementReport {
+    #[must_use]
+    pub fn enforcing(&self) -> bool {
+        self.probed && self.canary_blocked && self.degraded.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerHello {
+    pub version: u16,
+    pub token: String,
+    pub enforcement: EnforcementReport,
+}
+
+/// Sent instead of [`RunnerHello`] by the runner of a snapshot template once
+/// its AXIS probe is done; the helper snapshots the VM on receipt. Each
+/// restored clone sees this connection reset, attaches its own drives, and
+/// dials again with a [`RunnerHello`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerTemplateReady {
+    pub version: u16,
+    pub template_ready: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunnerRequest {
+    Exec {
+        version: u16,
+        request_id: String,
+        argv: Vec<String>,
+        cwd: String,
+        env: BTreeMap<String, String>,
+        timeout_ms: u64,
+    },
+    /// Stream the workspace back as a tar archive of at most `max_bytes`.
+    Export {
+        version: u16,
+        request_id: String,
+        max_bytes: u64,
+    },
+    /// Unpack the `bytes` of tar that follow this frame into `dest`, a
+    /// relative directory of the workspace. Regular files and directories
+    /// only; existing entries are replaced, never written through.
+    Import {
+        version: u16,
+        request_id: String,
+        dest: String,
+        bytes: u64,
+    },
+    Shutdown {
+        version: u16,
+        request_id: String,
+    },
+}
+
+impl RunnerRequest {
+    #[must_use]
+    pub const fn version(&self) -> u16 {
+        match self {
+            Self::Exec { version, .. }
+            | Self::Export { version, .. }
+            | Self::Import { version, .. }
+            | Self::Shutdown { version, .. } => *version,
+        }
+    }
+
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Exec { request_id, .. }
+            | Self::Export { request_id, .. }
+            | Self::Import { request_id, .. }
+            | Self::Shutdown { request_id, .. } => request_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerErrorKind {
+    InvalidRequest,
+    UnsupportedVersion,
+    SpawnFailed,
+    Io,
+    TimedOut,
+    OutputTooLarge,
+    Internal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerProtocolError {
+    pub kind: RunnerErrorKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunnerResponse {
+    Executed {
+        version: u16,
+        request_id: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        degraded: Vec<String>,
+        duration_ms: u64,
+    },
+    ExportReady {
+        version: u16,
+        request_id: String,
+        bytes: u64,
+    },
+    Imported {
+        version: u16,
+        request_id: String,
+        files: u64,
+    },
+    Shutdown {
+        version: u16,
+        request_id: String,
+    },
+    Error {
+        version: u16,
+        request_id: String,
+        error: RunnerProtocolError,
+    },
+}
+
+impl RunnerResponse {
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Executed { request_id, .. }
+            | Self::ExportReady { request_id, .. }
+            | Self::Imported { request_id, .. }
+            | Self::Shutdown { request_id, .. }
+            | Self::Error { request_id, .. } => request_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let unknown = r#"{"operation":"shutdown","version":1,"request_id":"r1","extra":true}"#;
+        let image = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,"image":"latest"}"#;
+        assert!(serde_json::from_str::<RunnerRequest>(unknown).is_err());
+        assert!(serde_json::from_str::<RunnerRequest>(image).is_err());
+    }
+
+    #[test]
+    fn hello_rejects_unknown_fields() {
+        let hello = r#"{"version":1,"token":"t","enforcement":{"probed":true,"canary_blocked":true,"degraded":[],"axis_sha256":"a","policy_sha256":"p"},"sandbox":"x"}"#;
+        assert!(serde_json::from_str::<RunnerHello>(hello).is_err());
+    }
+
+    #[test]
+    fn enforcing_requires_probe_block_and_no_degradation() {
+        let mut report = EnforcementReport {
+            probed: true,
+            canary_blocked: true,
+            ..EnforcementReport::default()
+        };
+        assert!(report.enforcing());
+        report.degraded.push("landlock_path_skipped".into());
+        assert!(!report.enforcing());
+        assert!(!EnforcementReport::default().enforcing());
+    }
+}
