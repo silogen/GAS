@@ -36,7 +36,7 @@ import {
   buildSessionEnd,
 } from "./tool_plane/sqlite_events.js";
 import { runInSandbox, ulimitPrefix } from "./tool_plane/axis.js";
-import { SessionSandboxManager, sandboxProfile } from "./tool_plane/session_sandbox.js";
+import { SessionSandboxManager, sandboxProfile, refusedResult } from "./tool_plane/session_sandbox.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
@@ -107,10 +107,26 @@ export function createUnifiedGateway({ env = process.env, exec = null, sandboxCr
     try {
       content = readFileSync(policyPath, "utf8");
     } catch (e) {
-      log(`cannot read lease policy ${policyPath}: ${e.message} — sandbox uses its baked default`);
+      log(`cannot read lease policy ${policyPath}: ${e.message} — falling back to the ReadOnly floor`);
     }
-    policyContentCache.set(policyPath, content);
+    // Only memoize a successful read; a transient failure must not pin this lease
+    // to the ReadOnly floor for the rest of the session.
+    if (content !== null) policyContentCache.set(policyPath, content);
     return content;
+  }
+  // Fail-closed FLOOR for the per-session sandbox: the ReadOnly policy content.
+  // We must NEVER send a null policy into the sandbox — the in-guest runner would
+  // then use its BAKED policy, which is workspace-writable (ExecuteLocal-like), so
+  // a ReadOnly (or envelope-less root) lease would run fail-OPEN. Any lease whose
+  // own policy can't be read enforces ReadOnly instead; if even ReadOnly can't be
+  // read, the call is refused.
+  let readonlyFloor; // undefined=uncomputed, null=unreadable, string=content
+  function readonlyFloorContent() {
+    if (readonlyFloor === undefined) {
+      const sel = selectPolicyForEnvelope(ENVELOPE.ReadOnly, env, { defaultPolicy: cfg.axisPolicy });
+      readonlyFloor = sel.policy ? leasePolicyContent(sel.policy) : null;
+    }
+    return readonlyFloor;
   }
 
   let currentTurn = 0;
@@ -227,13 +243,24 @@ export function createUnifiedGateway({ env = process.env, exec = null, sandboxCr
     // session microVM/container (policy shipped as content per call). Falls back
     // to host AXIS when SANDBOX_SOCKET is unset. The broker already selected
     // leasePolicy per lease above — the sandbox just enforces it.
+    // In the session sandbox the command runs in ONE persistent workspace (the
+    // guest /work/session), so we deliberately do not forward the host-side lease
+    // cwd (it does not exist in the guest); AXIS's {workspace} is the guest
+    // workspace root. The host-AXIS fallback below still honors ctx.cwd.
     const sessionExec = sessionSandbox
-      ? (cmd) =>
-          sessionSandbox.exec({
+      ? (cmd) => {
+          // Fail-closed: never null (→ baked workspace-writable policy). Fall back
+          // to the ReadOnly floor; refuse if even that is unreadable.
+          const policyContent = leasePolicyContent(leasePolicy) ?? readonlyFloorContent();
+          if (!policyContent) {
+            return Promise.resolve(refusedResult("no_policy", "no readable AXIS policy to enforce"));
+          }
+          return sessionSandbox.exec({
             command: ulimitPrefix(sandboxEnv) + cmd,
-            policyContent: leasePolicyContent(leasePolicy),
+            policyContent,
             timeoutMs: 120_000,
-          })
+          });
+        }
       : null;
     const runExec =
       execImpl ||

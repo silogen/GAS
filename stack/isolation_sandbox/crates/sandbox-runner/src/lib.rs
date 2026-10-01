@@ -21,7 +21,10 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -784,25 +787,29 @@ fn policy_scratch_dir() -> Option<&'static Path> {
         if let Some(v) = std::env::var_os("SANDBOX_RUNNER_POLICY_DIR") {
             bases.push(PathBuf::from(v));
         }
-        bases.push(PathBuf::from("/run")); // guest tmpfs, 0755 root
-        bases.push(std::env::temp_dir()); // /tmp
+        bases.push(PathBuf::from("/run")); // guest tmpfs, 0755 root-only
+        bases.push(std::env::temp_dir()); // /tmp (sticky 1777)
         bases.push(PathBuf::from("/dev/shm"));
         for base in bases {
-            if !base.is_dir() {
-                continue;
+            // The base must be a real directory, not a symlink we could be lured
+            // through, and must already exist.
+            match std::fs::symlink_metadata(&base) {
+                Ok(m) if m.file_type().is_dir() => {}
+                _ => continue,
             }
-            let dir = base.join(format!("axis-policy.{}", std::process::id()));
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true).mode(0o755);
-            let made = builder.create(&dir).is_ok() || dir.is_dir();
-            if !made {
-                continue;
-            }
-            // Confirm the runner can actually write here.
-            let probe = dir.join(".w");
-            if std::fs::write(&probe, b"x").is_ok() {
-                let _ = std::fs::remove_file(&probe);
-                return Some(dir);
+            // Create a FRESH, exclusively-owned 0755 subdir. A non-recursive create
+            // fails with AlreadyExists if anything is already at the path, so on a
+            // world-writable base (/tmp) an attacker who pre-created our dir cannot
+            // trick us into reusing it — we just move to the next name. Once we own
+            // the dir, 0755 keeps every other uid OUT for writes (they may traverse
+            // + read the policy, which is what AXIS needs after setpriv).
+            for n in 0..64u32 {
+                let dir = base.join(format!("axis-policy.{}.{n}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o755).create(&dir) {
+                    Ok(()) => return Some(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break, // base not writable by us; try the next base
+                }
             }
         }
         None
@@ -831,12 +838,18 @@ fn resolve_policy_path(config: &RunnerConfig, policy: Option<String>) -> Result<
     };
     let hash = sha256_hex(content.as_bytes());
     let path = dir.join(format!("axis-policy-call-{hash}.yaml"));
-    let tmp = dir.join(format!(".axis-policy-call-{hash}.{}.tmp", std::process::id()));
+    // Unique tmp name per write; O_EXCL (create_new) + O_NOFOLLOW so that even
+    // inside our own 0755 dir we never follow a planted symlink or reuse a planted
+    // file. The content-addressed target lives in the same exclusively-owned dir,
+    // so the atomic rename cannot be redirected either.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".axis-policy-call.{}.{seq}.tmp", std::process::id()));
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
             .mode(0o644)
             .open(&tmp)
             .map_err(|e| RunnerError::InvalidRequest(format!("write policy: {e}")))?;

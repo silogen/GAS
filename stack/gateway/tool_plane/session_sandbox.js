@@ -111,18 +111,6 @@ export class SessionSandboxManager {
     return sandbox;
   }
 
-  /** Boot ahead of the first call; returns bindInfo or null (fail-closed). */
-  async warm() {
-    if (this.closing) return null;
-    try {
-      return safeBind(await this.ensure());
-    } catch (e) {
-      this.readyPromise = null;
-      this.log(`session sandbox prewarm failed: ${e.message}`);
-      return null;
-    }
-  }
-
   /** Runs one admitted command in the session sandbox under the acting lease's
    *  policy. Same result shape as the host runInSandbox, plus sandbox* fields. */
   async exec({ command, policyContent = null, cwd = null, timeoutMs = 120_000 }) {
@@ -176,9 +164,12 @@ export class SessionSandboxManager {
     return this.sandbox ? safeBind(this.sandbox) : null;
   }
 
-  /** Destroy the session sandbox at session end. */
+  /** Destroy the session sandbox at session end. Waits for any in-flight call to
+   *  finish first, so a close racing an exec doesn't tear the sandbox out from
+   *  under a running command. */
   async close({ exportWorkspace = false } = {}) {
     this.closing = true;
+    await this.turn.catch(() => {});
     const sandbox = this.sandbox;
     this.sandbox = null;
     if (!sandbox) return null;

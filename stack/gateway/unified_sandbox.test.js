@@ -93,3 +93,31 @@ test("unified gateway routes tool calls through ONE session sandbox with per-lea
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("fail-closed: an envelope-less call ships the ReadOnly floor, never a null (baked) policy", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-fc-"));
+  const helper = fakeHelper();
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "uni-sbx-fc",
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    SANDBOX_SOCKET: "/tmp/fake.sock",
+  };
+  const gw = createUnifiedGateway({ env, sandboxCreate: helper.create });
+  try {
+    // No classifyRequest → the turn has no envelope → the root lease is acting
+    // (envelope null), so the selected policy path is the host default, which is
+    // unreadable here. The sandbox MUST still get the ReadOnly floor, not null
+    // (null → the runner's workspace-writable baked policy = fail-open).
+    await gw.runTool("ls");
+    assert.equal(helper.execs.length, 1);
+    assert.notEqual(helper.execs[0].policyContent, null, "never ship a null policy to the sandbox");
+    assert.match(helper.execs[0].policyContent, /coding-agent-readonly/, "fail-closed to the ReadOnly floor");
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
