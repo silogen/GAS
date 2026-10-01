@@ -33,6 +33,11 @@ Env knobs: `N`, `WARMUP`, `TIERS`, `WORKLOAD` (`true`|`realistic`), `IMG`,
 - `fc-run.sh` — Firecracker per-job runner (boots CI vmlinux, runs the command as
   init, clean VMM exit on guest reboot). Needs `/dev/kvm` + kernel/rootfs under
   `$HOME/halo-toolchain/tmp/fc`.
+- `lease-bench.sh` + `lease_bench.mjs` — the per-lease microVM tier: one
+  Firecracker VM per lease behind the `../../stack/isolation_sandbox/` helper,
+  timed through the connector's `LeaseSandboxPool` (first call, warm calls,
+  release, amortised per call). Needs `/dev/kvm`, cargo, node and
+  `ARTIFACTS=<firecracker, vmlinux, rootfs.ext4>`.
 - `results/` — CSV output (git-ignored).
 - [`RESULTS.md`](./RESULTS.md) — the verified run + verdict.
 

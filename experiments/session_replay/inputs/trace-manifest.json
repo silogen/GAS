@@ -1,0 +1,202 @@
+{
+  "source_description": "Claude Code SWE-bench session traces; normalized executable payloads",
+  "source_archive_location": "external; not committed",
+  "selection": "20 sessions evenly spaced by executable tool-call count",
+  "trace_sha256": "0f9b7b5a35936ce69a09e00fb3a7d7cdaf300c1dbce23dfd6cfed6ec320708a5",
+  "normalization": {
+    "llm": "mocked; no model calls",
+    "gap_ms": 0,
+    "network": "not used",
+    "payloads": "deterministic local file operations"
+  },
+  "sessions": [
+    {
+      "session_id": "django__django-14376",
+      "repo": "django/django",
+      "tool_calls": 2,
+      "normalized_tool_mix": {
+        "bash": 1,
+        "read": 1
+      }
+    },
+    {
+      "session_id": "astropy__astropy-7336",
+      "repo": "astropy/astropy",
+      "tool_calls": 3,
+      "normalized_tool_mix": {
+        "bash": 2,
+        "read": 1
+      }
+    },
+    {
+      "session_id": "django__django-14672",
+      "repo": "django/django",
+      "tool_calls": 3,
+      "normalized_tool_mix": {
+        "bash": 2,
+        "read": 1
+      }
+    },
+    {
+      "session_id": "django__django-11179",
+      "repo": "django/django",
+      "tool_calls": 4,
+      "normalized_tool_mix": {
+        "bash": 1,
+        "read": 3
+      }
+    },
+    {
+      "session_id": "django__django-11206",
+      "repo": "django/django",
+      "tool_calls": 5,
+      "normalized_tool_mix": {
+        "bash": 4,
+        "read": 1
+      }
+    },
+    {
+      "session_id": "django__django-13551",
+      "repo": "django/django",
+      "tool_calls": 6,
+      "normalized_tool_mix": {
+        "bash": 4,
+        "read": 2
+      }
+    },
+    {
+      "session_id": "django__django-14608",
+      "repo": "django/django",
+      "tool_calls": 8,
+      "normalized_tool_mix": {
+        "bash": 6,
+        "read": 2
+      }
+    },
+    {
+      "session_id": "scikit-learn__scikit-learn-14053",
+      "repo": "scikit-learn/scikit-learn",
+      "tool_calls": 10,
+      "normalized_tool_mix": {
+        "bash": 7,
+        "read": 3
+      }
+    },
+    {
+      "session_id": "django__django-15863",
+      "repo": "django/django",
+      "tool_calls": 12,
+      "normalized_tool_mix": {
+        "bash": 9,
+        "read": 3
+      }
+    },
+    {
+      "session_id": "pytest-dev__pytest-7571",
+      "repo": "pytest-dev/pytest",
+      "tool_calls": 14,
+      "normalized_tool_mix": {
+        "bash": 12,
+        "read": 2
+      }
+    },
+    {
+      "session_id": "django__django-10097",
+      "repo": "django/django",
+      "tool_calls": 16,
+      "normalized_tool_mix": {
+        "bash": 15,
+        "read": 1
+      }
+    },
+    {
+      "session_id": "django__django-11265",
+      "repo": "django/django",
+      "tool_calls": 18,
+      "normalized_tool_mix": {
+        "bash": 14,
+        "read": 4
+      }
+    },
+    {
+      "session_id": "django__django-11815",
+      "repo": "django/django",
+      "tool_calls": 20,
+      "normalized_tool_mix": {
+        "bash": 18,
+        "read": 2
+      }
+    },
+    {
+      "session_id": "pydata__xarray-3305",
+      "repo": "pydata/xarray",
+      "tool_calls": 22,
+      "normalized_tool_mix": {
+        "bash": 16,
+        "read": 6
+      }
+    },
+    {
+      "session_id": "django__django-11820",
+      "repo": "django/django",
+      "tool_calls": 25,
+      "normalized_tool_mix": {
+        "bash": 22,
+        "read": 3
+      }
+    },
+    {
+      "session_id": "sphinx-doc__sphinx-8593",
+      "repo": "sphinx-doc/sphinx",
+      "tool_calls": 28,
+      "normalized_tool_mix": {
+        "bash": 19,
+        "read": 9
+      }
+    },
+    {
+      "session_id": "sphinx-doc__sphinx-11445",
+      "repo": "sphinx-doc/sphinx",
+      "tool_calls": 33,
+      "normalized_tool_mix": {
+        "bash": 27,
+        "read": 6
+      }
+    },
+    {
+      "session_id": "astropy__astropy-13398",
+      "repo": "astropy/astropy",
+      "tool_calls": 41,
+      "normalized_tool_mix": {
+        "bash": 29,
+        "read": 12
+      }
+    },
+    {
+      "session_id": "django__django-15563",
+      "repo": "django/django",
+      "tool_calls": 50,
+      "normalized_tool_mix": {
+        "bash": 39,
+        "read": 11
+      }
+    },
+    {
+      "session_id": "django__django-15973",
+      "repo": "django/django",
+      "tool_calls": 68,
+      "normalized_tool_mix": {
+        "bash": 32,
+        "read": 36
+      }
+    }
+  ],
+  "aggregate": {
+    "sessions": 20,
+    "tool_calls": 388,
+    "normalized_tool_mix": {
+      "bash": 279,
+      "read": 109
+    }
+  }
+}
