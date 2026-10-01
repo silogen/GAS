@@ -46,6 +46,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      # statusCheckRollup needs checks:read, the workflowRun field inside it
+      # needs actions:read, and creating the labels on first run needs
+      # issues:write — PR labels are issue labels.
+      checks: read
+      actions: read
+      issues: write
       pull-requests: write
     concurrency:
       group: pr-state-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
@@ -67,6 +73,12 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      # statusCheckRollup needs checks:read, the workflowRun field inside it
+      # needs actions:read, and creating the labels on first run needs
+      # issues:write — PR labels are issue labels.
+      checks: read
+      actions: read
+      issues: write
       pull-requests: write
     concurrency:
       group: pr-state-sweep
