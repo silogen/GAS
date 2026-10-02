@@ -53,6 +53,23 @@ jobs:
         run: node --test
         working-directory: stack/isolation_sandbox/client
 
+  # The session-sandbox crates. Rust is pinned to the version
+  # isolation_sandbox/guest/Containerfile builds the runner with, so a new
+  # clippy release cannot turn this red with no change on our side.
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+    defaults:
+      run:
+        working-directory: stack/isolation_sandbox
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -132,7 +149,7 @@ jobs:
   # aggregate, so the gate stays accurate as jobs come and go.
   ci-gate:
     if: always()
-    needs: [node, python, lint]
+    needs: [node, rust, python, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
