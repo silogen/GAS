@@ -26,6 +26,7 @@ import { z } from "zod";
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
 import { runInSandbox } from "./axis.js";
+import { connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
   buildSessionStart,
@@ -81,6 +82,14 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
   onRelease: (released) =>
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
 });
+
+let admission;
+try {
+  admission = connectorAdmission(process.env);
+} catch (e) {
+  log(e.message || e);
+  process.exit(2);
+}
 
 async function ensureSessionStarted() {
   if (identity.start()) {
@@ -219,6 +228,7 @@ server.tool(
       fallback,
       env: process.env,
       stateRoot,
+      ...(await admission.judge({ command, identity, trace })),
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,
@@ -273,7 +283,7 @@ async function main() {
   await server.connect(transport);
   log(
     `connected; session=${identity.session} axis=${cfg.axisBin} policy=${cfg.axisPolicy} ` +
-      `audit_db=${cfg.auditDb}`,
+      `audit_db=${cfg.auditDb} admission=${admission.label}`,
   );
 
   let shuttingDown = false;

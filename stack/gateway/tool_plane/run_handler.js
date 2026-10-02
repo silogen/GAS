@@ -30,11 +30,21 @@ const BLOCKED_AUDIT =
 const BLOCKED_POLICY = "[blocked] admission refused; command was not run";
 const BLOCKED_APPROVAL =
   "[blocked] admission requires approval; command was not run";
+const BLOCKED_GUARD =
+  "[blocked] admission guard unavailable; command was not run";
 
-function blockedText(blockReason, admissionDecision) {
+function blockedText(blockReason, admissionDecision, engine = null) {
+  // An enforcing admission engine says which rule stopped the call, so the
+  // agent is told why rather than only that.
+  if (blockReason === "policy" && engine?.mode === "enforce" && engine.would_block && engine.reason) {
+    return admissionDecision === "require_approval"
+      ? `[blocked] admission requires approval (${engine.reason}); command was not run`
+      : `[blocked] admission refused (${engine.reason}); command was not run`;
+  }
   if (blockReason === "policy" && admissionDecision === "require_approval") {
     return BLOCKED_APPROVAL;
   }
+  if (blockReason === "guard_unavailable") return BLOCKED_GUARD;
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
@@ -104,7 +114,12 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   approver?: string | null,
  *   stateRoot?: string | null,
  *   shareRequest?: { name: string, audience: string[], sourceRelPath?: string } | null,
+ *   admissionEngine?: object | null,
  * }} args
+ *   admissionEngine is the admission engine's record of this call
+ *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
+ *   has already been turned into policyWouldDeny / requireApproval /
+ *   guardUnavailable by the caller, so it reaches the broker before any receipt.
  */
 export async function handleRun({
   command,
@@ -122,6 +137,7 @@ export async function handleRun({
   approver = null,
   stateRoot = null,
   shareRequest = null,
+  admissionEngine = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const sinkOk = Boolean(sink?.ok?.());
@@ -240,6 +256,10 @@ export async function handleRun({
     });
   }
 
+  if (admissionEngine) {
+    admission = { ...admission, policyAdmission: { ...admission.policyAdmission, engine: admissionEngine } };
+  }
+
   const emitBlocked = (classified) => {
     const event = buildToolCall({
       identity,
@@ -267,6 +287,7 @@ export async function handleRun({
       mcpText: blockedText(
         classified.block_reason,
         admission.policyAdmission.decision,
+        admission.policyAdmission.engine,
       ),
     };
   };

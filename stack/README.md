@@ -124,6 +124,7 @@ stack/
       turn_lease.js         per-turn child-lease mint from the classified envelope
       axis.js               AXIS argv build + sandboxed exec + log stripping
       run_handler.js        the `run` admission + exec + audit pipeline
+      admission.js          the admission engine both servers ask before the broker commits a call
       session_sandbox.js    SANDBOX_SOCKET: run admitted commands in the session's microVM
       catalog_session.js    catalog/JEV/LAYA admission for session-start
       chokepoint.js         D0 gating attestation (verification chokepoint)
@@ -147,6 +148,7 @@ stack/
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
     splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
+    admission/              admission engines: the contract, AMD rules, a DefenseClaw client
   isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
@@ -184,6 +186,10 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
    `lease_id`/`envelope`/`policy_digest`) and write it to the local SQLite audit
    DB.
 4. return stdout/stderr/exit to Claude Code.
+
+With `ADMISSION_ENGINE=amd`, the AMD rules judge each call before the broker
+commits it; in enforce mode a refused call gets no receipt and never reaches
+AXIS.
 
 On shutdown (stdin close / SIGTERM): emit `axis.session_end`.
 
@@ -300,6 +306,9 @@ This two-process seam is locked at the code level by
 | `SANDBOX_PROFILE` | `standard` | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. |
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
+| `ADMISSION_ENGINE` | `none` | `amd`: the AMD rules judge each call before the broker commits it. `none` leaves the broker and AXIS as the gates |
+| `ADMISSION_MODE` | `observe` | `observe` records the verdict (`admission.engine`); `enforce` acts on it |
+| `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 
 ### Splunk (`scripts/audit_read.mjs`, optional)
 
@@ -326,6 +335,15 @@ This two-process seam is locked at the code level by
 | `GPU_TELEMETRY` | `on` | `off` disables the local-inference GPU sampling block on `llm.request` |
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
 | `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane |
+
+## Decisions
+
+- **The admission engine is a gate of its own.** The broker checks the
+  caller's authority and AXIS contains what a command can touch; only the
+  engine reads what the command does. A refused command never runs and its
+  record names the rule. It is off by default.
+- **DefenseClaw is not a connector engine.** Its client serves only the
+  optional Claude Code hook, which logs its verdicts.
 
 ## Quick start
 

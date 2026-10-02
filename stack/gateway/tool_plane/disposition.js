@@ -115,6 +115,8 @@ function normalizeEvidence(evidence) {
  * Pre-execution policy object. Written once, before AXIS runs, by the admitting
  * component — not inferred from exit codes.
  * `evidence` is the citation list for this gate (admit and refuse). D2 = [].
+ * `engine` is the admission engine's own record when one judged the call
+ * (shared/admission/contract.js engineBlock); absent when none is configured.
  */
 export function buildPolicyAdmission({
   decision,
@@ -122,19 +124,30 @@ export function buildPolicyAdmission({
   policy_digest = null,
   approver = null,
   evidence = [],
+  engine,
 }) {
   if (!ADMISSION_DECISIONS.has(decision)) {
     throw new Error(
       `admission.decision must be admit|refuse|require_approval, got ${decision}`,
     );
   }
-  return {
+  const admission = {
     decision,
     reason,
     policy_digest,
     approver,
     evidence: normalizeEvidence(evidence),
   };
+  if (engine !== undefined) {
+    if (!engine || typeof engine !== "object" || typeof engine.name !== "string") {
+      throw new Error("admission.engine must be an object naming the engine");
+    }
+    if (!ADMISSION_DECISIONS.has(engine.verdict)) {
+      throw new Error(`admission.engine.verdict must be admit|refuse|require_approval, got ${engine.verdict}`);
+    }
+    admission.engine = engine;
+  }
+  return admission;
 }
 
 function infraAdmission(reason) {

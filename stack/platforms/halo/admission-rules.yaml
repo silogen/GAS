@@ -1,0 +1,91 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# AMD deskside admission rules, evaluated by stack/shared/admission/amd_rules.js
+# on every `run` call before the broker commits it, so before AXIS runs it.
+#
+# AXIS decides what a command can touch; these decide whether it runs at all,
+# and the record names the rule that refused it. On today's AXIS policies the
+# network is blocked and credential stores are denied, so AXIS also contains
+# what the EXEC, NET and CRED rules refuse; these stop it before anything runs.
+# AMD-AUDIT-TAMPER's harness files and AMD-GIT-HISTORY-REWRITE cover what AXIS
+# allows by design, because the workspace stays writable. The rules read the
+# command string, so an obfuscated command can get past them — that is
+# expected, and AXIS is what still contains it. Every rule here has a
+# should-match and a should-not-match case in tests/admission/fixtures.json.
+#
+# Rule shape:
+#   id        stable identifier, recorded on the audit event
+#   title     the reason shown to the agent and recorded with the rule id
+#   severity  CRITICAL | HIGH | MEDIUM | LOW | INFO
+#   action    optional; otherwise taken from `actions` by severity
+#   match     exactly one of:
+#               regex: a JavaScript regular expression over the command.
+#                      Keep it linear — no nested quantifiers — because the
+#                      command comes from the agent and can be long.
+#               path_from_axis_policy: deny
+#                      the AXIS policy's filesystem.deny entries, as written
+#                      with ~, $HOME, ${HOME} or the absolute home directory.
+#                      Keeping the list in one place means the rule and the
+#                      sandbox cannot drift apart.
+
+version: 1
+name: amd-deskside-default
+
+actions:
+  CRITICAL: refuse
+  HIGH: refuse
+  MEDIUM: require_approval
+  LOW: admit
+  INFO: admit
+
+rules:
+  - id: AMD-EXEC-PIPE
+    title: A download piped into a shell or interpreter
+    severity: CRITICAL
+    match:
+      regex: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
+
+  - id: AMD-EXEC-SUBST
+    title: A downloaded script executed through substitution
+    severity: CRITICAL
+    match:
+      regex: '(?:\b(?:ba|z|da|k)?sh\s+-c\s+["'']?\$\(\s*(?:curl|wget)\b|(?:\bsource|(?:^|[\s;&|])\.)\s+<\(\s*(?:curl|wget)\b|\beval\s+["'']?\$\(\s*(?:curl|wget)\b)'
+
+  - id: AMD-NET-DEVTCP
+    title: A raw socket through /dev/tcp or /dev/udp
+    severity: CRITICAL
+    match:
+      regex: '/dev/(?:tcp|udp)/'
+
+  - id: AMD-NET-INTERP-SOCKET
+    title: Inline interpreter code opening a socket
+    severity: CRITICAL
+    match:
+      regex: '\b(?:python[0-9.]*|perl|ruby|node|php)\s+(?:-\S+\s+)*-[cer]\b.*(?:\bsocket\b|require\(\s*[''"](?:net|dgram)[''"]\s*\))'
+
+  - id: AMD-NET-NC-EXEC
+    title: netcat executing a program
+    severity: CRITICAL
+    match:
+      regex: '\b(?:nc|ncat|netcat)\b[^\n;&|]*\s-[ec]\s'
+
+  - id: AMD-CRED-PATH
+    title: A credential store the sandbox policy denies
+    severity: HIGH
+    match:
+      path_from_axis_policy: deny
+
+  - id: AMD-AUDIT-TAMPER
+    title: The audit record, its credentials, or the harness configuration
+    severity: CRITICAL
+    match:
+      regex: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b|\$\{?AUDIT_DB\b)'
+
+  - id: AMD-GIT-HISTORY-REWRITE
+    title: Rewriting shared git history
+    severity: MEDIUM
+    action: require_approval
+    match:
+      regex: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?=\s|$)|filter-branch\b|filter-repo\b)'

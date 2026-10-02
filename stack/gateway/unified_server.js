@@ -37,6 +37,7 @@ import {
 } from "./tool_plane/sqlite_events.js";
 import { runInSandbox } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
+import { connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
@@ -83,6 +84,8 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+  const admission = connectorAdmission(env);
+  cfg.admission = admission.label;
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -216,7 +219,18 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           host: () =>
             runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
         }));
-    const out = await handleRun({ command, identity, seq, trace, sink, fallback, env, stateRoot, exec: runExec });
+    const out = await handleRun({
+      command,
+      identity,
+      seq,
+      trace,
+      sink,
+      fallback,
+      env,
+      stateRoot,
+      ...(await admission.judge({ command, identity, trace })),
+      exec: runExec,
+    });
     if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
       await sandboxing.executor.release(identity.lineage.lease_id, { reason: out.event.block_reason });
     }
@@ -320,7 +334,7 @@ function invokedAsMain() {
 if (invokedAsMain()) {
   const gw = createUnifiedGateway({ env: process.env });
   gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
-    console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb}`);
+    console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission}`);
     // Only print a MINTED token (an operator-pinned GATEWAY_MCP_TOKEN is a secret).
     if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
     else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
