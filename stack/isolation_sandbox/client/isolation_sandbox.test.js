@@ -1,0 +1,171 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+
+import { createSessionSandbox, controlRequest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+
+test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
+  const raw =
+    "\x1b[2m2026-09-30T12:11:30Z\x1b[0m \x1b[32m INFO\x1b[0m axis_sandbox::linux::landlock: landlock: ABI version 7\n" +
+    "AXIS: sandbox running (pid=634), Ctrl+C to stop\n" +
+    "hello\n";
+  assert.equal(stripAxisLogs(raw), "hello");
+  assert.equal(stripAxisLogs(undefined), "");
+});
+
+const HANDLE = {
+  sandbox_id: "sbx-1",
+  session_id: "s1",
+  backend: "firecracker",
+  owner_uid: 1000,
+  created_at_ms: 1,
+  boot_ms: 120,
+  image: { kernel_sha256: "k", rootfs_sha256: "r" },
+  enforcement: { probed: true, canary_blocked: true, degraded: [], axis_sha256: "a", policy_sha256: "p" },
+  lease: { lease_id: "L2", campaign_id: "L1", lease_epoch: 1 },
+};
+
+function fakeHelper(respond) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-client-"));
+  const socketPath = path.join(dir, "helper.sock");
+  const requests = [];
+  const server = net.createServer((socket) => {
+    let buffered = "";
+    socket.on("data", (chunk) => {
+      buffered += chunk;
+      const newline = buffered.indexOf("\n");
+      if (newline === -1) return;
+      const request = JSON.parse(buffered.slice(0, newline));
+      requests.push(request);
+      socket.end(JSON.stringify(respond(request)) + "\n");
+    });
+  });
+  return new Promise((resolve) =>
+    server.listen(socketPath, () =>
+      resolve({
+        socketPath,
+        requests,
+        close: () => {
+          server.close();
+          fs.rmSync(dir, { recursive: true, force: true });
+        },
+      }),
+    ),
+  );
+}
+
+const ok = (body) => ({ status: "ok", version: 1, body });
+
+test("session lifecycle maps to create, exec, destroy", async () => {
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
+    if (op.operation === "exec")
+      return ok({
+        kind: "executed",
+        result: {
+          exit_code: 0,
+          stdout: "hi\n",
+          stderr: "",
+          timed_out: false,
+          degraded: [],
+          duration_ms: 3,
+          reported_by: "sandbox",
+        },
+      });
+    return ok({ kind: "destroyed" });
+  });
+  try {
+    const sandbox = await createSessionSandbox({
+      socketPath: helper.socketPath,
+      sessionId: "s1",
+      lease: HANDLE.lease,
+    });
+    const result = await sandbox.exec({ command: "echo hi", timeoutMs: 1000 });
+    assert.deepEqual(
+      { code: result.code, stdout: result.stdout, stderr: result.stderr, timedOut: result.timedOut },
+      { code: 0, stdout: "hi", stderr: "", timedOut: false },
+    );
+    assert.equal(typeof result.durationMs, "number");
+    assert.equal(sandbox.bindInfo().enforcing, true);
+    assert.equal(sandbox.bindInfo().rootfs_sha256, "r");
+    await sandbox.close();
+    await sandbox.close();
+
+    const ops = helper.requests.map((r) => r.op.operation);
+    assert.deepEqual(ops, ["create", "exec", "destroy"]);
+    assert.deepEqual(helper.requests[1].op.spec.argv, ["bash", "-c", "echo hi"]);
+    assert.equal(helper.requests[0].op.spec.lease.campaign_id, "L1");
+    await assert.rejects(sandbox.exec({ command: "true" }), /closed/);
+  } finally {
+    helper.close();
+  }
+});
+
+test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back", async () => {
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
+    if (op.operation === "exec")
+      return ok({
+        kind: "executed",
+        result: { exit_code: 0, stdout: "", stderr: "", timed_out: false, degraded: [], duration_ms: 1, reported_by: "sandbox" },
+      });
+    if (op.operation === "sync_back")
+      return ok({ kind: "synced", export: { path: "/s", files: 1, bytes: 2, skipped: [] } });
+    return ok({ kind: "destroyed" });
+  });
+  try {
+    const sandbox = await createSessionSandbox({
+      socketPath: helper.socketPath,
+      sessionId: "s1",
+      workspaceSource: "/state",
+      emptyWorkspace: true,
+    });
+    await sandbox.exec({ command: "ls", cwd: "L2", policy: "version: 1\n", timeoutMs: 1000 });
+    await sandbox.exec({ command: "ls", timeoutMs: 1000 });
+    await sandbox.syncBack({ keep: ["inbox"], path: "L2" });
+    await sandbox.syncBack();
+    await sandbox.close();
+
+    const [create, exec1, exec2, sync1, sync2] = helper.requests.map((r) => r.op);
+    assert.equal(create.spec.empty_workspace, true);
+    assert.equal(create.spec.workspace_source, "/state");
+    assert.equal(exec1.spec.cwd, "L2");
+    assert.equal(exec1.spec.policy, "version: 1\n");
+    assert.equal("cwd" in exec2.spec, false);
+    assert.equal("policy" in exec2.spec, false);
+    assert.deepEqual([sync1.path, sync1.keep], ["L2", ["inbox"]]);
+    assert.equal("path" in sync2, false);
+  } finally {
+    helper.close();
+  }
+});
+
+test("helper errors surface with their kind", async () => {
+  const helper = await fakeHelper(() => ({
+    status: "error",
+    version: 1,
+    error: { kind: "not_enforcing", message: "canary was readable" },
+  }));
+  try {
+    await assert.rejects(
+      createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" }),
+      (e) => e instanceof SandboxError && e.kind === "not_enforcing",
+    );
+  } finally {
+    helper.close();
+  }
+});
+
+test("missing helper is reported as unavailable", async () => {
+  await assert.rejects(
+    controlRequest("/nonexistent/helper.sock", { operation: "list" }),
+    (e) => e.kind === "unavailable",
+  );
+});

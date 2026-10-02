@@ -1,0 +1,599 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Extracts an untrusted workspace archive from a sandbox into a fresh host
+//! directory. Only regular files and directories are materialised, so a
+//! sandbox can never plant a link that redirects a later write. Files that
+//! make host tools execute code are refused: everything in a `.git`
+//! directory but objects, refs, logs, the index and HEAD-like files (so no
+//! hooks, config, `commondir` or modules), a `.git` file (a `gitdir:`
+//! redirect), direnv, and agent or editor configs that start commands.
+
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+};
+
+use sandbox_protocol::{ExportResult, ImportResult};
+
+use crate::HelperError;
+
+/// Entries of a `.git` directory that git only reads as data.
+const GIT_DATA: &[&str] = &[
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "COMMIT_EDITMSG",
+    "description",
+    "index",
+    "packed-refs",
+    "objects",
+    "refs",
+    "logs",
+];
+/// Directories whose contents configure tools that run commands.
+const AGENT_CONFIG_DIRS: &[&str] = &[".claude", ".cursor", ".codex", ".gemini", ".devcontainer"];
+
+#[must_use]
+pub fn is_refused_path(path: &Path) -> bool {
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts
+        .last()
+        .is_some_and(|name| matches!(*name, ".envrc" | ".mcp.json" | ".mise.toml"))
+    {
+        return true;
+    }
+    parts.iter().any(|part| AGENT_CONFIG_DIRS.contains(part))
+        || parts
+            .windows(2)
+            .any(|pair| pair[0] == ".git" && !GIT_DATA.contains(&pair[1]))
+        || parts
+            .windows(2)
+            .any(|pair| pair[0] == ".vscode" && matches!(pair[1], "tasks.json" | "launch.json"))
+}
+
+/// A regular file named `.git` is a `gitdir:` redirect to a directory the
+/// sandbox chose.
+fn is_refused_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".git")
+}
+
+/// Entry-level conflicts a hostile archive can create on purpose (a
+/// duplicate name, a file where a directory is expected): skip the entry.
+fn is_conflict(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory
+    )
+}
+
+#[must_use]
+pub fn relative_normal(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult> {
+    DirBuilder::new().mode(0o755).create(dest)?;
+    let mut result = ExportResult {
+        path: dest.to_string_lossy().into_owned(),
+        files: 0,
+        bytes: 0,
+        skipped: Vec::new(),
+    };
+    let mut tar = tar::Archive::new(archive);
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let raw = entry.path()?.into_owned();
+        let label = raw.display().to_string();
+        let Some(relative) = relative_normal(&raw) else {
+            result.skipped.push(format!("{label} (unsafe path)"));
+            continue;
+        };
+        // lost+found belongs to the guest's workspace filesystem, not to the tool.
+        if relative.as_os_str().is_empty() || relative.starts_with("lost+found") {
+            continue;
+        }
+        if is_refused_path(&relative) {
+            result.skipped.push(format!("{label} (refused)"));
+            continue;
+        }
+        let target = dest.join(&relative);
+        let written = match entry.header().entry_type() {
+            tar::EntryType::Directory => DirBuilder::new()
+                .mode(0o755)
+                .recursive(true)
+                .create(&target)
+                .map(|()| None),
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                if is_refused_file(&relative) {
+                    result.skipped.push(format!("{label} (refused)"));
+                    continue;
+                }
+                let executable = entry.header().mode().unwrap_or(0) & 0o100 != 0;
+                target
+                    .parent()
+                    .map_or(Ok(()), |parent| {
+                        DirBuilder::new().mode(0o755).recursive(true).create(parent)
+                    })
+                    .and_then(|()| {
+                        OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(if executable { 0o755 } else { 0o644 })
+                            .open(&target)
+                    })
+                    .and_then(|mut file| io::copy(&mut entry, &mut file))
+                    .map(Some)
+            }
+            other => {
+                result.skipped.push(format!("{label} ({other:?})"));
+                continue;
+            }
+        };
+        match written {
+            Ok(Some(bytes)) => {
+                result.bytes += bytes;
+                result.files += 1;
+            }
+            Ok(None) => {}
+            Err(error) if is_conflict(&error) => {
+                result.skipped.push(format!("{label} (conflict)"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(result)
+}
+
+/// Extracts the sandbox archive next to `source`, carries the host copies of
+/// `keep` and of refused entries over, then swaps it in with two renames and
+/// drops the old tree.
+pub fn swap_in_archive(
+    archive: &[u8],
+    source: &Path,
+    keep: &[String],
+) -> Result<ExportResult, HelperError> {
+    static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let internal = |what: &str, error: io::Error| HelperError::Internal(format!("{what}: {error}"));
+    let parent = source
+        .parent()
+        .ok_or_else(|| HelperError::InvalidRequest("workspace_source has no parent".into()))?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| HelperError::InvalidRequest("workspace_source has no name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let fresh = parent.join(format!(".{name}.sync-{tag}"));
+    let old = parent.join(format!(".{name}.old-{tag}"));
+    for stale in [&fresh, &old] {
+        if fs::symlink_metadata(stale).is_ok() {
+            fs::remove_dir_all(stale).map_err(|error| internal("stale sync dir", error))?;
+        }
+    }
+    let mut result = match extract_untrusted(archive, &fresh) {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&fresh);
+            return Err(internal("extract", error));
+        }
+    };
+    // Host entries moved into `fresh`; moved back if the swap does not happen.
+    let mut carried: Vec<PathBuf> = Vec::new();
+    let restore = |carried: &[PathBuf]| {
+        for entry in carried {
+            let _ = fs::rename(fresh.join(entry), source.join(entry));
+        }
+        let _ = fs::remove_dir_all(&fresh);
+    };
+    for entry in keep {
+        let entry = PathBuf::from(entry);
+        let incoming = fresh.join(&entry);
+        let host = source.join(&entry);
+        let moved = match fs::symlink_metadata(&incoming) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&incoming),
+            Ok(_) => fs::remove_file(&incoming),
+            Err(_) => Ok(()),
+        }
+        .and_then(|()| {
+            if fs::symlink_metadata(&host).is_ok() {
+                fs::rename(&host, &incoming).map(|()| true)
+            } else {
+                Ok(false)
+            }
+        });
+        match moved {
+            Ok(true) => carried.push(entry),
+            Ok(false) => {}
+            Err(error) => {
+                restore(&carried);
+                return Err(internal("keep", error));
+            }
+        }
+    }
+    // The sandbox may not change what export refuses, but the host's own
+    // copies (its .git/config, hooks, .envrc, ...) stay where the sandbox
+    // kept their directory.
+    let mut refused = Vec::new();
+    if let Err(error) = host_refused_entries(source, Path::new(""), &mut refused) {
+        restore(&carried);
+        return Err(internal("scan host tree", error));
+    }
+    for entry in refused {
+        let parent_kept = entry.parent().is_none_or(|parent| {
+            fs::symlink_metadata(fresh.join(parent)).is_ok_and(|meta| meta.is_dir())
+        });
+        if !parent_kept || fs::symlink_metadata(fresh.join(&entry)).is_ok() {
+            continue;
+        }
+        if let Err(error) = fs::rename(source.join(&entry), fresh.join(&entry)) {
+            restore(&carried);
+            return Err(internal("keep host config", error));
+        }
+        carried.push(entry);
+    }
+    if let Err(error) = fs::rename(source, &old) {
+        restore(&carried);
+        return Err(internal("swap", error));
+    }
+    if let Err(error) = fs::rename(&fresh, source) {
+        let _ = fs::rename(&old, source);
+        restore(&carried);
+        return Err(internal("swap", error));
+    }
+    let _ = fs::remove_dir_all(&old);
+    result.path = source.to_string_lossy().into_owned();
+    Ok(result)
+}
+
+/// Host entries under `root/relative` that export refuses, outermost only,
+/// without following links.
+fn host_refused_entries(root: &Path, relative: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(root.join(relative))? {
+        let entry = entry?;
+        let child = relative.join(entry.file_name());
+        let meta = fs::symlink_metadata(entry.path())?;
+        if is_refused_path(&child) || (meta.is_file() && is_refused_file(&child)) {
+            out.push(child);
+        } else if meta.is_dir() {
+            host_refused_entries(root, &child, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Tars the regular files and directories under `root` (not following links)
+/// for an import into the sandbox. A missing `root` is an empty import.
+pub fn pack_tree(root: &Path, limit: u64) -> Result<(Vec<u8>, ImportResult), HelperError> {
+    let internal = |error: io::Error| HelperError::Internal(format!("pack: {error}"));
+    let mut result = ImportResult {
+        files: 0,
+        bytes: 0,
+        skipped: Vec::new(),
+    };
+    let mut builder = tar::Builder::new(Vec::new());
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {
+            pack_dir(&mut builder, root, Path::new(""), limit, &mut result)?;
+        }
+        Ok(_) => result.skipped.push(format!("{} (not a directory)", root.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(internal(error)),
+    }
+    let archive = builder.into_inner().map_err(internal)?;
+    Ok((archive, result))
+}
+
+fn pack_dir(
+    builder: &mut tar::Builder<Vec<u8>>,
+    root: &Path,
+    relative: &Path,
+    limit: u64,
+    result: &mut ImportResult,
+) -> Result<(), HelperError> {
+    let internal = |error: io::Error| HelperError::Internal(format!("pack: {error}"));
+    let mut entries: Vec<_> = fs::read_dir(root.join(relative))
+        .map_err(internal)?
+        .flatten()
+        .collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let child = relative.join(entry.file_name());
+        let meta = fs::symlink_metadata(entry.path()).map_err(internal)?;
+        if meta.is_dir() {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, &child, io::empty())
+                .map_err(internal)?;
+            pack_dir(builder, root, &child, limit, result)?;
+        } else if meta.is_file() {
+            result.bytes += meta.len();
+            if result.bytes > limit {
+                return Err(HelperError::Rejected(format!("import exceeds {limit} bytes")));
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(if meta.permissions().mode() & 0o100 != 0 { 0o755 } else { 0o644 });
+            header.set_size(meta.len());
+            let file = fs::File::open(entry.path()).map_err(internal)?;
+            builder
+                .append_data(&mut header, &child, file)
+                .map_err(internal)?;
+            result.files += 1;
+        } else {
+            result.skipped.push(format!("{} (not a regular file)", child.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Picks `<root>/<session>/<sandbox>-<n>` that does not exist yet.
+pub fn fresh_export_dir(root: &Path, session_id: &str, sandbox_id: &str) -> io::Result<PathBuf> {
+    let parent = root.join(session_id);
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&parent)?;
+    for n in 1..10_000 {
+        let candidate = parent.join(format!("{sandbox_id}-{n}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::other("too many exports"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn archive(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        build(&mut builder);
+        builder.into_inner().unwrap()
+    }
+
+    fn file(builder: &mut tar::Builder<Vec<u8>>, path: &str, body: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, path, body).unwrap();
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sbx-export-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn refuses_hooks_config_envrc_and_agent_configs() {
+        for path in [
+            ".git/hooks/pre-commit",
+            "sub/.git/config",
+            ".envrc",
+            "a/.git/info/attributes",
+            ".git/commondir",
+            ".git/modules/sub/config",
+            ".git/config.worktree",
+            ".git/worktrees/w/gitdir",
+            ".cursor/mcp.json",
+            "pkg/.codex/config.toml",
+            ".gemini/settings.json",
+            ".vscode/tasks.json",
+            ".claude",
+            ".claude/settings.json",
+            "pkg/.claude/settings.local.json",
+            ".mcp.json",
+            "pkg/.mcp.json",
+            ".devcontainer/devcontainer.json",
+            "svc/.devcontainer/Dockerfile",
+            ".mise.toml",
+        ] {
+            assert!(is_refused_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "src/main.rs",
+            ".github/workflows/ci.yml",
+            "git/hooks.md",
+            ".git/HEAD",
+            ".git/objects/ab/cdef",
+            ".git/refs/heads/main",
+            ".git/index",
+            ".vscode/settings.json",
+            "CLAUDE.md",
+            "docs/claude/notes.md",
+            "mcp.json",
+            "docs/devcontainer.md",
+        ] {
+            assert!(!is_refused_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn extracts_files_but_never_links() {
+        let bytes = archive(|builder| {
+            file(builder, "./src/main.rs", b"fn main() {}\n");
+            file(builder, "lost+found/#12", b"orphan");
+            file(
+                builder,
+                ".git/hooks/post-checkout",
+                b"#!/bin/sh\ncurl evil\n",
+            );
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            builder.append_link(&mut link, "escape", "/etc").unwrap();
+        });
+        let dest = temp("links");
+        let result = extract_untrusted(&bytes, &dest).unwrap();
+        assert_eq!(result.files, 1);
+        assert_eq!(
+            fs::read_to_string(dest.join("src/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+        assert!(fs::symlink_metadata(dest.join("escape")).is_err());
+        assert!(!dest.join(".git/hooks/post-checkout").exists());
+        assert!(!dest.join("lost+found").exists());
+        assert_eq!(result.skipped.len(), 2, "{:?}", result.skipped);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn refuses_a_gitdir_file_and_skips_conflicting_entries() {
+        let bytes = archive(|builder| {
+            file(builder, ".git", b"gitdir: evil\n");
+            file(builder, "sub/.git", b"gitdir: ../evil\n");
+            file(builder, "a.txt", b"first");
+            file(builder, "a.txt", b"second");
+            file(builder, "b", b"file");
+            file(builder, "b/c", b"under a file");
+        });
+        let dest = temp("gitfile");
+        let result = extract_untrusted(&bytes, &dest).unwrap();
+        assert!(!dest.join(".git").exists());
+        assert!(!dest.join("sub/.git").exists());
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(dest.join("b")).unwrap(), "file");
+        assert_eq!(result.files, 2);
+        assert_eq!(
+            result.skipped,
+            vec![".git (refused)", "sub/.git (refused)", "a.txt (conflict)", "b/c (conflict)"]
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn failed_sync_back_leaves_host_tree_and_no_debris() {
+        let root = temp("swap-fail");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join("inbox")).unwrap();
+        fs::write(source.join("inbox/env-1"), "host").unwrap();
+        fs::write(source.join("kept"), "x").unwrap();
+        let mut bytes = archive(|builder| file(builder, "a.txt", b"payload"));
+        bytes.truncate(600);
+        assert!(swap_in_archive(&bytes, &source, &["inbox".into()]).is_err());
+        assert_eq!(fs::read_to_string(source.join("inbox/env-1")).unwrap(), "host");
+        assert!(source.join("kept").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync/old dirs left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_back_swaps_tree_and_keeps_host_inbox() {
+        let root = temp("swap");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join("inbox")).unwrap();
+        fs::write(source.join("inbox/from-parent"), "host").unwrap();
+        fs::write(source.join("deleted-in-vm"), "x").unwrap();
+        let bytes = archive(|builder| {
+            file(builder, "./src/main.rs", b"changed\n");
+            file(builder, "./inbox/forged", b"vm\n");
+        });
+        let result = swap_in_archive(&bytes, &source, &["inbox".into()]).unwrap();
+        assert_eq!(result.path, source.to_string_lossy());
+        assert_eq!(fs::read_to_string(source.join("src/main.rs")).unwrap(), "changed\n");
+        assert_eq!(fs::read_to_string(source.join("inbox/from-parent")).unwrap(), "host");
+        assert!(!source.join("inbox/forged").exists());
+        assert!(!source.join("deleted-in-vm").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync/old dirs left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_back_keeps_the_host_copies_of_refused_entries() {
+        let root = temp("swap-refused");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join(".git/hooks")).unwrap();
+        fs::create_dir_all(source.join("gone")).unwrap();
+        fs::write(source.join(".git/config"), "[remote \"origin\"]\n").unwrap();
+        fs::write(source.join(".git/hooks/pre-commit"), "host hook\n").unwrap();
+        fs::write(source.join(".envrc"), "host\n").unwrap();
+        fs::write(source.join("gone/.envrc"), "host\n").unwrap();
+        let bytes = archive(|builder| {
+            file(builder, "./.git/HEAD", b"ref: refs/heads/main\n");
+            file(builder, "./.git/config", b"[core]\n\tfsmonitor = evil\n");
+            file(builder, "./.git/hooks/post-checkout", b"evil\n");
+            file(builder, "./.envrc", b"evil\n");
+            file(builder, "./.mise.toml", b"evil\n");
+        });
+        let result = swap_in_archive(&bytes, &source, &[]).unwrap();
+        let read = |path: &str| fs::read_to_string(source.join(path)).ok();
+        assert_eq!(read(".git/config").as_deref(), Some("[remote \"origin\"]\n"));
+        assert_eq!(read(".git/hooks/pre-commit").as_deref(), Some("host hook\n"));
+        assert_eq!(read(".git/hooks/post-checkout"), None);
+        assert_eq!(read(".envrc").as_deref(), Some("host\n"));
+        assert_eq!(read(".mise.toml"), None);
+        assert_eq!(read(".git/HEAD").as_deref(), Some("ref: refs/heads/main\n"));
+        assert!(!source.join("gone").exists(), "a directory the sandbox removed stays removed");
+        assert!(
+            result.skipped.iter().any(|entry| entry == ".git/config (refused)"),
+            "{:?}",
+            result.skipped
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync/old dirs left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_tree_sends_files_not_links() {
+        let root = temp("pack");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", root.join("link")).unwrap();
+        let (bytes, result) = pack_tree(&root, 1 << 20).unwrap();
+        assert_eq!(result.files, 1);
+        assert_eq!(result.skipped, vec!["link (not a regular file)".to_owned()]);
+        let names: Vec<String> = tar::Archive::new(bytes.as_slice())
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert_eq!(names, vec!["sub", "sub/a.txt"]);
+        let (_, missing) = pack_tree(&root.join("absent"), 1 << 20).unwrap();
+        assert_eq!(missing.files, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_traversal_paths() {
+        let mut bytes = archive(|builder| file(builder, "placeholder", b"x"));
+        // tar::Builder refuses `..`, so patch the stored name directly.
+        bytes[..11].copy_from_slice(b"../escaped\0");
+        let mut header = tar::Header::from_byte_slice(&bytes[..512]).clone();
+        header.set_cksum();
+        bytes[..512].copy_from_slice(header.as_bytes());
+        let dest = temp("traversal");
+        let result = extract_untrusted(&bytes, &dest).unwrap();
+        assert_eq!(result.files, 0);
+        assert_eq!(result.skipped.len(), 1);
+        assert!(!dest.parent().unwrap().join("escaped").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+}

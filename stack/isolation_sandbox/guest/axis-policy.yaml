@@ -1,0 +1,54 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Fixed AXIS policy baked into the session rootfs (inner layer; the microVM is
+# the outer layer). Same shape as platforms/halo/axis-policy-native.yaml.
+# The runner's canary lives in /var/lib/session-sandbox, deliberately outside
+# every allowed path: if a tool can read it, Landlock is not enforcing and
+# the helper refuses the sandbox.
+version: 1
+name: session-sandbox-guest
+
+runtime:
+  provider: axis_native
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /sbin
+    - /etc
+    # git (and most toolchains) fail without these.
+    - /dev/urandom
+    - /dev/random
+  read_write:
+    - "{workspace}"
+    - "{tmpdir}"
+    - /dev/null
+  deny:
+    - /run/session-sandbox
+    - /dev/vdc
+  compatibility: best_effort
+
+process:
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  blocked_syscalls:
+    # Names must be ones AXIS maps; module loading is already outside its
+    # seccomp allowlist and the guest kernel has CONFIG_MODULES off.
+    - ptrace
+    - mount
+    - umount2
+    - bpf
+    - io_uring_setup
+    - kexec_load
+    - process_vm_readv
+    - process_vm_writev
+    - userfaultfd
+
+network:
+  mode: block

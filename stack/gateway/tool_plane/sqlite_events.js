@@ -19,7 +19,10 @@
 //                         command{seq, argv_redacted},
 //                         decision, outcome, block_reason, sandbox_hint,
 //                         admission{decision, reason, policy_digest, approver, evidence[]},
-//                         result{exit, duration_ms, timed_out} }
+//                         result{exit, duration_ms, timed_out},
+//                         sandbox?{id, backend, assurance, reported_by} }
+//   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
+//                         sync_back{files, bytes, skipped[]} | null }
 //   axis.session_end    { event, time, identity }
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //   handle_id on intent/outcome once the broker allocates a run handle
@@ -192,5 +195,37 @@ export function buildToolCall({
   const policyDigest = identity.lineage?.policy_digest ?? null;
   if (envelope) ev.envelope = envelope;
   if (policyDigest) ev.policy_digest = policyDigest;
+  if (result?.sandboxId) {
+    ev.sandbox = {
+      id: result.sandboxId,
+      backend: result.sandboxBackend ?? null,
+      assurance: result.sandboxAssurance ?? null,
+      reported_by: "sandbox",
+    };
+  }
   return ev;
+}
+
+/** sandbox_release — a lease's directory was synced back from the session
+ *  sandbox (and, at session end, the sandbox destroyed). `sync_back` is
+ *  measured by the host helper, not reported by the guest: `skipped` lists
+ *  entries it refused to copy to the host (links, devices, git internals,
+ *  .envrc, agent configs, conflicts). null when sync-back failed. */
+export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced }) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.sandbox_release",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    ...(leaseId ? { lease_id: leaseId } : {}),
+    identity: identity.identityBlock(),
+    sandbox: { id: sandboxId, backend: backend ?? null, assurance: assurance ?? null },
+    reason,
+    sync_back: synced
+      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [] }
+      : null,
+  };
 }

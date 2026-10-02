@@ -69,6 +69,40 @@ The ladder is **subprocess ≤ axis ≪ docker ≪ firecracker ≈ gvisor**:
   model (no container, no VM, no daemon) is the right shape for a deskside: a tool
   call is sandboxed in tens of ms, not hundreds.
 
+## Per-session microVM
+
+The table above boots a VM **per job**. The gateway's session sandbox
+(`SANDBOX_SOCKET`, `../../stack/isolation_sandbox/`) boots **one microVM per
+session** and runs every call of every lease in it with `axis run` inside, so
+the boot is paid once. `session-bench.sh` measures that path through the
+gateway's `SessionSandboxExecutor`: 5 sessions × 3 leases × 30 calls,
+`WORKLOAD=realistic`, policy `axis-policy-execlocal.yaml`, 2 vCPU / 1 GiB,
+0 errors. p50 / p95 in ms:
+
+| Step | snapshot restore | cold boot |
+| --- | ---: | ---: |
+| Session sandbox ready (`warm`) | 61.9 / 70.7 | 177.5 / 192.2 |
+| A lease's first call (imports its directory) | 20.3 / 50.9 | 20.0 / 23.9 |
+| Warm call | 19.7 / 22.5 | 19.1 / 21.4 |
+| Warm call after the lease's inbox changed (re-import) | 21.0 / 24.1 | 20.1 / 23.9 |
+| Warm call followed by a sync-back of the lease | 22.0 / 26.7 | 22.7 / 25.3 |
+| Lease release (sync-back, VM stays up) | 2.7 / 4.6 | 2.0 / 3.2 |
+| Session close (sync-back of the rest, destroy) | 4.1 / 6.5 | 4.6 / 6.5 |
+| First call with no prewarm (boot + import + call) | 118.8 / 163.9 | 206.1 / 242.7 |
+
+A warm call costs the same as host AXIS per call (≈20 ms, the `axis` tier
+above). Amortized over a session of L leases × K calls (p50, no prewarm,
+snapshot restore): 1 × 1 = 119 ms, 1 × 10 = 30 ms, 3 × 10 = 23 ms,
+10 × 50 = 20 ms per call; with `SANDBOX_PREWARM=1` the boot overlaps the
+model's first turn and every call is ≈20 ms. On real session shapes, next to
+host AXIS and containers, see
+[`../session_replay/REPORT.md`](../session_replay/REPORT.md).
+
+```bash
+cd latency_bench
+ARTIFACTS=/dir/with/firecracker,vmlinux,rootfs.ext4 bash session-bench.sh
+SNAPSHOT_TEMPLATE=false ARTIFACTS=… bash session-bench.sh
+```
 
 ## Reproduce
 

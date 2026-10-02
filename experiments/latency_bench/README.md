@@ -33,6 +33,9 @@ Env knobs: `N`, `WARMUP`, `TIERS`, `WORKLOAD` (`true`|`realistic`), `IMG`,
 - `fc-run.sh` — Firecracker per-job runner (boots CI vmlinux, runs the command as
   init, clean VMM exit on guest reboot). Needs `/dev/kvm` + kernel/rootfs under
   `$HOME/halo-toolchain/tmp/fc`.
+- `session-bench.sh`, `session_bench.mjs` — the gateway's per-session microVM
+  (one VM per session, several leases in it), through `SessionSandboxExecutor`
+  and a sandbox-helper on the Firecracker backend.
 - `results/` — CSV output (git-ignored).
 - [`RESULTS.md`](./RESULTS.md) — the verified run + verdict.
 

@@ -33,12 +33,14 @@ import {
   SqliteEventSink,
   buildSessionStart,
   buildSessionEnd,
+  buildSandboxRelease,
 } from "./tool_plane/sqlite_events.js";
 import { runInSandbox } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
-import { JsonlFallbackSink, defaultFallbackPath } from "./tool_plane/fallback_sink.js";
+import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
+import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import { runCatalogAdmit } from "./tool_plane/catalog_session.js";
 import {
@@ -58,9 +60,10 @@ import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
 
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
- * testing. `exec` is injectable so tests can prove the flow without real AXIS.
+ * testing. `exec` is injectable so tests can prove the flow without real AXIS;
+ * `createSandbox` replaces the session-sandbox helper client the same way.
  */
-export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
+export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null } = {}) {
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
     axisPolicy: env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
@@ -80,6 +83,16 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+  // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
+  // lease in its own directory under its own policy.
+  const sandboxing = sessionSandboxFromEnv(env, {
+    sessionId: identity.session,
+    stateRoot,
+    log,
+    onRelease: (released) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+  });
+  if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -110,6 +123,7 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
         } catch (e) {
           log("session_start failed:", e.message || e);
         }
+        if (sandboxing.executor && env.SANDBOX_PREWARM === "1" && s?.ok) void sandboxing.executor.warm();
         if (!identity.catalogAdmit) {
           try {
             identity.catalogAdmit = await runCatalogAdmit({ sink, identity, env });
@@ -194,8 +208,19 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
     const runExec =
       execImpl ||
       ((cmd, ctx = {}) =>
-        runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }));
-    return handleRun({ command, identity, seq, trace, sink, fallback, env, stateRoot, exec: runExec });
+        routeExec(sandboxing, {
+          command: cmd,
+          cwd: ctx.cwd,
+          lease: identity.lineage,
+          policyPath: leasePolicy,
+          host: () =>
+            runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
+        }));
+    const out = await handleRun({ command, identity, seq, trace, sink, fallback, env, stateRoot, exec: runExec });
+    if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
+      await sandboxing.executor.release(identity.lineage.lease_id, { reason: out.event.block_reason });
+    }
+    return out;
   }
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
@@ -273,13 +298,19 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
    }
   });
 
-  function close() {
+  async function close() {
     try { infProxy.shutdown(); } catch { /* best-effort */ }
+    if (sandboxing.executor) {
+      await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
+    }
     try { if (sessionStart && identity.end?.()) sink.emit(buildSessionEnd(identity)); } catch { /* best-effort */ }
     sink.close();
   }
 
-  return { httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, getTurn: () => currentTurn };
+  return {
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close,
+    sandbox: sandboxing.executor, getTurn: () => currentTurn,
+  };
 }
 
 function invokedAsMain() {
@@ -294,7 +325,7 @@ if (invokedAsMain()) {
     if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
     else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
   });
-  const shutdown = () => { gw.close(); process.exit(0); };
+  const shutdown = () => { gw.close().finally(() => process.exit(0)); };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
