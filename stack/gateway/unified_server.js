@@ -34,7 +34,7 @@ import {
   buildSessionStart,
   buildSessionEnd,
 } from "./tool_plane/sqlite_events.js";
-import { runInSandbox } from "./tool_plane/axis.js";
+import { runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
@@ -186,15 +186,21 @@ export function createUnifiedGateway({ env = process.env, exec = null } = {}) {
         deployDir = deployPath(stateRoot, identity.lineage.lease_id);
       }
     }
-    const sandboxEnv = {
-      ...env,
+    const sandboxEnv = sandboxEnvAllowlist(env, {
       ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
       ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-    };
+    });
     const runExec =
       execImpl ||
       ((cmd, ctx = {}) =>
-        runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }));
+        runInSandbox({
+          axisBin: cfg.axisBin,
+          policy: leasePolicy,
+          command: cmd,
+          cwd: ctx.cwd,
+          env: sandboxEnv,
+          ulimitEnv: env,
+        }));
     return handleRun({ command, identity, seq, trace, sink, fallback, env, stateRoot, exec: runExec });
   }
 

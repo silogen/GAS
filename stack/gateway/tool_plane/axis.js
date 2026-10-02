@@ -15,6 +15,62 @@
 
 import { execFile } from "node:child_process";
 
+/** Names AXIS may see. Provider keys and the /mcp bearer stay on the gateway. */
+export const SANDBOX_ENV_ALLOW = Object.freeze([
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+]);
+
+/** Never copied into the sandbox, even if a caller puts them in `extra`. */
+export const SANDBOX_ENV_DENY = Object.freeze([
+  "FRONTIER_AUTH_KEY",
+  "GATEWAY_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "GATEWAY_MCP_TOKEN",
+  "TYPESAFE_API_KEY",
+  "OPENAI_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_ACCESS_KEY_ID",
+]);
+
+const DENY = new Set(SANDBOX_ENV_DENY);
+const LEASE_EXTRAS = ["TMPDIR", "TMP", "TEMP", "AXIS_DEPLOY"];
+
+function present(value) {
+  return value != null && String(value) !== "";
+}
+
+/** Host AXIS env — same floor as the SANDBOX_SOCKET guest (no provider keys). */
+export function sandboxEnvAllowlist(source = {}, extra = {}) {
+  const out = {};
+  for (const key of SANDBOX_ENV_ALLOW) {
+    if (present(source[key])) out[key] = String(source[key]);
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (DENY.has(key) || !present(value)) continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+
+function leaseExtrasFrom(env = {}) {
+  const extra = {};
+  for (const key of LEASE_EXTRAS) {
+    if (present(env[key])) extra[key] = env[key];
+  }
+  return extra;
+}
+
 /** Userspace resource caps applied inside the sandbox shell via `ulimit`, for
  *  environments where AXIS's cgroups-based process limits can't be enforced
  *  (e.g. an unprivileged Strix Halo box with no writable cgroups v2). Opt-in via
@@ -37,27 +93,38 @@ export function ulimitPrefix(env = process.env) {
 /** Build the argv that runs `command` inside an AXIS sandbox. Non-login
  *  `bash -c` (not `-lc`) so the sandbox doesn't trip on profile scripts the
  *  landlock policy forbids. */
-export function buildAxisArgv({ axisBin, policy, command, env }) {
-  const wrapped = ulimitPrefix(env) + command;
+export function buildAxisArgv({ axisBin, policy, command, env, ulimitEnv }) {
+  const wrapped = ulimitPrefix(ulimitEnv ?? env) + command;
   return [axisBin, "run", "--policy", policy, "--", "bash", "-c", wrapped];
 }
 
 /** Run `command` inside AXIS, capturing stdout/stderr/exit. `execFileImpl` is
  *  injectable for tests; defaults to node's execFile. Both streams are run
- *  through stripAxisLogs to leave only the command's real output. */
+ *  through stripAxisLogs to leave only the command's real output.
+ *  Child env is always allowlisted. `ulimitEnv` (full gateway env) may carry
+ *  AXIS_ULIMIT_* for the command prefix without putting those or provider
+ *  keys into the sandbox. */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000 },
   execFileImpl = execFile,
 ) {
-  const [bin, ...args] = buildAxisArgv({ axisBin, policy, command, env });
+  const source = env || {};
+  const childEnv = sandboxEnvAllowlist(source, leaseExtrasFrom(source));
+  const [bin, ...args] = buildAxisArgv({
+    axisBin,
+    policy,
+    command,
+    env: childEnv,
+    ulimitEnv: ulimitEnv ?? env,
+  });
   const startedAt = Date.now();
   return new Promise((resolve) => {
     const opts = {
       cwd: cwd || process.cwd(),
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
+      env: childEnv,
     };
-    if (env) opts.env = env;
     execFileImpl(
       bin,
       args,

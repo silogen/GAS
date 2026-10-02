@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { runInSandbox } from "./axis.js";
+import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
 import {
   SqliteEventSink,
   buildSessionStart,
@@ -182,16 +182,10 @@ server.tool(
         deployDir = deployPath(stateRoot, identity.lineage.lease_id);
       }
     }
-    const sandboxEnv =
-      leaseTmp || deployDir
-        ? {
-            ...process.env,
-            ...(leaseTmp
-              ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp }
-              : {}),
-            ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-          }
-        : undefined;
+    const sandboxEnv = sandboxEnvAllowlist(process.env, {
+      ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
+      ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
+    });
     const out = await handleRun({
       command,
       identity,
@@ -208,6 +202,7 @@ server.tool(
           command: cmd,
           cwd: ctx.cwd,
           env: sandboxEnv,
+          ulimitEnv: process.env,
         }),
     });
     log(

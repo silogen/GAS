@@ -9,6 +9,7 @@ import {
   buildAxisArgv,
   ulimitPrefix,
   runInSandbox,
+  sandboxEnvAllowlist,
   stripAxisLogs,
   formatToolResult,
   redactCommand,
@@ -111,6 +112,76 @@ test("runInSandbox maps error.code to exit and detects timeout", async () => {
   );
   assert.equal(res.code, 7);
   assert.equal(res.timedOut, true);
+});
+
+test("sandboxEnvAllowlist keeps PATH/HOME and lease extras; drops provider keys", () => {
+  const out = sandboxEnvAllowlist(
+    {
+      PATH: "/bin",
+      HOME: "/home/x",
+      FRONTIER_AUTH_KEY: "sk-ant-secret",
+      GATEWAY_MCP_TOKEN: "mcp-secret",
+      TYPESAFE_API_KEY: "jev-secret",
+      ANTHROPIC_API_KEY: "dummy",
+    },
+    { TMPDIR: "/lease/tmp", AXIS_DEPLOY: "/lease/deploy", FRONTIER_AUTH_KEY: "sneak" },
+  );
+  assert.deepEqual(out, {
+    PATH: "/bin",
+    HOME: "/home/x",
+    TMPDIR: "/lease/tmp",
+    AXIS_DEPLOY: "/lease/deploy",
+  });
+});
+
+test("runInSandbox never passes provider keys to execFile, even if env is spread", async () => {
+  const fakeExec = (bin, args, opts, cb) => {
+    assert.equal(opts.env.FRONTIER_AUTH_KEY, undefined);
+    assert.equal(opts.env.GATEWAY_KEY, undefined);
+    assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(opts.env.GATEWAY_MCP_TOKEN, undefined);
+    assert.equal(opts.env.TYPESAFE_API_KEY, undefined);
+    assert.equal(opts.env.PATH, "/bin");
+    assert.equal(opts.env.TMPDIR, "/lease/tmp");
+    cb(null, "ok", "");
+  };
+  const res = await runInSandbox(
+    {
+      axisBin: "axis",
+      policy: "/p.yaml",
+      command: "echo x",
+      env: {
+        PATH: "/bin",
+        FRONTIER_AUTH_KEY: "sk-ant-secret",
+        GATEWAY_KEY: "gw",
+        ANTHROPIC_API_KEY: "dummy",
+        GATEWAY_MCP_TOKEN: "mcp",
+        TYPESAFE_API_KEY: "jev",
+        TMPDIR: "/lease/tmp",
+      },
+      ulimitEnv: { AXIS_ULIMIT_NPROC: "32" },
+    },
+    fakeExec,
+  );
+  assert.equal(res.code, 0);
+});
+
+test("runInSandbox applies ulimit from ulimitEnv, not from the child env", async () => {
+  const fakeExec = (bin, args, opts, cb) => {
+    assert.match(args[args.length - 1], /^ulimit -u 32; echo x$/);
+    assert.equal(opts.env.AXIS_ULIMIT_NPROC, undefined);
+    cb(null, "ok", "");
+  };
+  await runInSandbox(
+    {
+      axisBin: "axis",
+      policy: "/p.yaml",
+      command: "echo x",
+      env: { PATH: "/bin" },
+      ulimitEnv: { AXIS_ULIMIT_NPROC: "32" },
+    },
+    fakeExec,
+  );
 });
 
 test("runInSandbox passes cwd through to execFile", async () => {
