@@ -195,3 +195,38 @@ test("runInSandbox passes cwd through to execFile", async () => {
   );
   assert.equal(res.code, 0);
 });
+
+test("hole closed: runInSandbox always sets opts.env and never inherits process.env", async () => {
+  const prev = process.env.FRONTIER_AUTH_KEY;
+  process.env.FRONTIER_AUTH_KEY = "from-daemon";
+  try {
+    const fakeExec = (bin, args, opts, cb) => {
+      assert.ok(opts.env, "child env must be set; omit means inherit");
+      assert.equal(opts.env.FRONTIER_AUTH_KEY, undefined);
+      assert.equal(Object.hasOwn(opts.env, "FRONTIER_AUTH_KEY"), false);
+      cb(null, "ok", "");
+    };
+    await runInSandbox(
+      { axisBin: "axis", policy: "/p.yaml", command: "echo x" },
+      fakeExec,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.FRONTIER_AUTH_KEY;
+    else process.env.FRONTIER_AUTH_KEY = prev;
+  }
+});
+
+test("hole closed: allowlist is from scratch; unknown keys and git tokens do not pass", () => {
+  const out = sandboxEnvAllowlist({
+    PATH: "/bin",
+    SNEAKY_SECRET: "nope",
+    GITHUB_TOKEN: "ghp",
+    GH_TOKEN: "gho",
+    AWS_SECRET_ACCESS_KEY: "aws",
+  });
+  assert.equal(out.PATH, "/bin");
+  assert.equal(out.SNEAKY_SECRET, undefined);
+  assert.equal(out.GITHUB_TOKEN, undefined);
+  assert.equal(out.GH_TOKEN, undefined);
+  assert.equal(out.AWS_SECRET_ACCESS_KEY, undefined);
+});
