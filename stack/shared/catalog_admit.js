@@ -5,7 +5,7 @@
 // Catalog + selector scores → mint | fold | require_approval.
 // Jev never authors envelopes. Selector scores are not a grant.
 
-import { catalogByLabel } from "./catalog.js";
+import { catalogByLabel, normalizeEgress } from "./catalog.js";
 
 const VETO_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);
 
@@ -80,6 +80,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         action: "require_approval",
         mint: false,
         envelope: row.envelope,
+        egress: normalizeEgress(row.egress),
         authority_boundary: row.authority_boundary === true,
         reason: "catalog_require_approval",
       });
@@ -94,6 +95,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         action: "fold",
         mint: false,
         envelope: row.envelope,
+        egress: normalizeEgress(row.egress),
         authority_boundary: false,
         fold_to: "parent",
         reason: "no_authority_boundary",
@@ -108,6 +110,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
       action: "mint",
       mint: true,
       envelope: row.envelope,
+      egress: normalizeEgress(row.egress),
       authority_boundary: true,
       reason: "catalog_allow",
     });
@@ -131,7 +134,7 @@ const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
  * veto or no selection both collapse to the narrowest envelope. A dominant
  * require_approval decision is surfaced so the connector holds the turn.
  *
- * @returns {{ envelope: string, category: string|null, approval: "allow"|"require_approval" }}
+ * @returns {{ envelope: string, category: string|null, approval: "allow"|"require_approval", egress: object[] }}
  */
 export function classifyTurnEnvelope(result, { defaultEnvelope = "ReadOnly" } = {}) {
   if (!result || result.outcome === "refuse_all") {
@@ -139,11 +142,12 @@ export function classifyTurnEnvelope(result, { defaultEnvelope = "ReadOnly" } = 
       envelope: defaultEnvelope,
       category: result?.reason === "consult_veto" ? "consult_veto" : null,
       approval: "require_approval",
+      egress: [],
     };
   }
   const candidates = (result.decisions || []).filter((d) => d.selected && d.envelope);
   if (candidates.length === 0) {
-    return { envelope: defaultEnvelope, category: null, approval: "allow" };
+    return { envelope: defaultEnvelope, category: null, approval: "allow", egress: [] };
   }
   candidates.sort((a, b) => {
     if (b.noul !== a.noul) return b.noul - a.noul;
@@ -154,6 +158,7 @@ export function classifyTurnEnvelope(result, { defaultEnvelope = "ReadOnly" } = 
     envelope: top.envelope,
     category: top.label,
     approval: top.action === "require_approval" ? "require_approval" : "allow",
+    egress: normalizeEgress(top.egress),
   };
 }
 

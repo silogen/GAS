@@ -47,17 +47,30 @@ test("proposer sees label names and descriptions only", async () => {
   const { catalog } = await loadFixtures();
   const view = proposerView(catalog);
   const blob = JSON.stringify(view);
-  assert.equal(view.length, 4);
+  assert.equal(view.length, 5);
   assert.equal(blob.includes("envelope"), false);
   assert.equal(blob.includes("authority_boundary"), false);
   assert.equal(blob.includes("require_approval"), false);
   assert.equal(blob.includes("WriteCapable"), false);
+  assert.equal(blob.includes("egress"), false);
+  assert.equal(blob.includes("github"), false);
   const questions = questionsFromCatalog(catalog);
   const qblob = JSON.stringify(questions);
   assert.equal(qblob.includes("WriteCapable"), false);
   assert.equal(qblob.includes("authority_boundary"), false);
   assert.ok(questions.Investigation);
+  assert.ok(questions.Publish);
   assert.ok(questions.other);
+});
+
+test("Publish carries egress; Remediation does not; Jev still cannot see it", async () => {
+  const { catalog } = await loadFixtures();
+  const pub = catalog.rows.find((r) => r.label === "Publish");
+  const rem = catalog.rows.find((r) => r.label === "Remediation");
+  assert.deepEqual(pub.egress, [{ audience: "github", scopes: ["repo.push"] }]);
+  assert.deepEqual(rem.egress, []);
+  const view = proposerView(catalog);
+  assert.equal(JSON.stringify(view).includes("repo.push"), false);
 });
 
 test("replay: mint Investigation+Testing; hold Remediation; fold Research", async () => {
