@@ -1,0 +1,26 @@
+{
+  "control_socket": "/run/user/1000/session-sandbox/helper.sock",
+  "state_dir": "/home/amd/.local/state/session-sandbox/vms",
+  "export_root": "/home/amd/.local/state/session-sandbox/exports",
+  "allowed_uids": [1000],
+  "workspace_roots": ["/home/amd/projects"],
+  "require_enforcement": true,
+  "profile": "standard",
+  "backend": {
+    "kind": "auto",
+    "prefer": [
+      {
+        "kind": "firecracker",
+        "firecracker_bin": "/opt/session-sandbox/firecracker",
+        "kernel": "/opt/session-sandbox/vmlinux",
+        "rootfs": "/opt/session-sandbox/rootfs.ext4",
+        "snapshot_template": true
+      },
+      {
+        "kind": "oci",
+        "engine": "/usr/bin/podman",
+        "image": "localhost/session-sandbox-guest:latest"
+      }
+    ]
+  }
+}

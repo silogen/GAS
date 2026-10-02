@@ -124,6 +124,7 @@ stack/
       turn_lease.js         per-turn child-lease mint from the classified envelope
       axis.js               AXIS argv build + sandboxed exec + log stripping
       run_handler.js        the `run` admission + exec + audit pipeline
+      session_sandbox.js    SANDBOX_SOCKET: run admitted commands in the session's microVM
       catalog_session.js    catalog/JEV/LAYA admission for session-start
       chokepoint.js         D0 gating attestation (verification chokepoint)
       sqlite_events.js      SQLite audit event builder + local DB sink
@@ -144,6 +145,7 @@ stack/
       test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
+  isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
   platforms/                per-machine bring-up profiles (NOT stack components)
@@ -291,6 +293,10 @@ This two-process seam is locked at the code level by
 | `AUDIT_DB` | `./audit.db` | SQLite audit DB path (shared ledger) |
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
 | `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields. `AXIS_USER` unset ⇒ the resolved OS login user (`identity.user_source=os`); set ⇒ `user_source=env`. No auth yet, so `user` is asserted — `user_source` records the trust level. |
+| `SANDBOX_SOCKET` | _(unset)_ | set ⇒ admitted `run` commands execute in **one microVM per session** behind the [`isolation_sandbox/`](./isolation_sandbox/) helper (AXIS enforcing inside the guest) instead of host AXIS. Each lease runs in its own directory of the VM (`<lease_id>/`, imported on its first call) under its envelope policy, sent per call. A lease is synced back to the host on the next call after `lease_revoked` / `stale_epoch` / `unknown_lease`; at session end every lease is, and the VM is destroyed. A VM that cannot start or is not enforcing fails the call closed (`outcome=sandbox_error`). The helper's `workspace_roots` must contain the state root (`<AUDIT_DB>.state/`). Demos and a live Claude Code e2e: [`demos/session_microvm/`](./demos/session_microvm/). |
+| `SANDBOX_PROFILE` | `standard` | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. |
+| `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
+| `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
 
 ### Inference plane
 

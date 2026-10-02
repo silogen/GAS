@@ -1,0 +1,58 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Session microVM root filesystem, built by guest/build-rootfs.sh.
+#
+#   runner-build  compiles sandbox-runner against the guest's glibc
+#   guest         the filesystem the VM boots (read-only at runtime)
+#   rootfs-image  packs `guest` into an ext4 image as root, so ownership survives
+#   export        scratch stage holding only rootfs.ext4 (docker build --output)
+#
+# Build context: the isolation_sandbox directory. Named context `axis`: a
+# directory with axis, axis-seccomp-launcher, axis-netns-helper.
+
+FROM rust:1.98.1-slim-bookworm AS runner-build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p sandbox-runner
+
+FROM ubuntu:24.04 AS guest
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash ca-certificates coreutils findutils git grep iproute2 procps \
+      python3 sed util-linux \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=axis axis /usr/local/bin/axis
+COPY --from=axis axis-seccomp-launcher axis-netns-helper /usr/libexec/axis/
+COPY guest/axis-policy.yaml /etc/axis/policy.yaml
+COPY guest/sandbox-init guest/sandbox-attach /sbin/
+COPY --from=runner-build /src/target/release/sandbox-runner /usr/local/bin/sandbox-runner
+# 10001 is GUEST_TOOL_UID / GUEST_TOOL_GID in sandbox-protocol; keep them equal.
+RUN groupadd --gid 10001 session \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin session \
+ && chown -R root:root /usr/local/bin /usr/libexec/axis /etc/axis /sbin/sandbox-init \
+      /sbin/sandbox-attach \
+ && chmod 0755 /usr/local/bin/axis /usr/local/bin/sandbox-runner /sbin/sandbox-init \
+      /sbin/sandbox-attach \
+      /usr/libexec/axis/axis-seccomp-launcher /usr/libexec/axis/axis-netns-helper \
+ && chmod 0644 /etc/axis/policy.yaml \
+ && mkdir -p /work/session /var/lib/session-sandbox \
+ && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /var/lib/session-sandbox/canary \
+ && chmod 0755 /var/lib/session-sandbox && chmod 0644 /var/lib/session-sandbox/canary \
+ && rm -f /etc/machine-id && : > /etc/machine-id \
+ && echo session-sandbox > /etc/hostname
+
+FROM ubuntu:24.04 AS rootfs-image
+ARG ROOTFS_MIB=1536
+RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=guest / /rootfs
+RUN mkdir -p /out \
+ && truncate -s "${ROOTFS_MIB}M" /out/rootfs.ext4 \
+ && mkfs.ext4 -q -F -L rootfs -O ^has_journal -E nodiscard -d /rootfs /out/rootfs.ext4
+
+FROM scratch AS export
+COPY --from=rootfs-image /out/rootfs.ext4 /rootfs.ext4

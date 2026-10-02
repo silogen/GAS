@@ -1,0 +1,33 @@
+#!/bin/sh
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Attaches this sandbox's own drives: mounts the workspace, moves the
+# one-time token into a root-only tmpfs file, and sets the clock from the
+# host time written next to it (a clone's clock otherwise resumes at the
+# template's snapshot time). Runs once, as root: from
+# sandbox-init on a cold boot, or from the runner right after a clone is
+# restored from the snapshot template.
+#
+# A clone's drives are different files from the ones the template booted
+# with, but the guest cached their first blocks when it scanned them at boot;
+# those buffers are dropped before anything is read.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+blockdev --flushbufs /dev/vdb /dev/vdc
+
+if mountpoint -q /work/session; then umount /work/session; fi
+mount -t ext4 -o nosuid,nodev /dev/vdb /work/session
+# GUEST_TOOL_UID:GUEST_TOOL_GID in sandbox-protocol.
+chown -R 10001:10001 /work/session
+chmod 0700 /work/session
+
+umask 077
+head -c 4096 /dev/vdc | tr -d '\000' > /run/session-sandbox/drive
+chmod 0600 /dev/vdc
+sed -n 1p /run/session-sandbox/drive > /run/session-sandbox/token
+now=$(sed -n 2p /run/session-sandbox/drive)
+rm -f /run/session-sandbox/drive
+date -u -s "@$now" > /dev/null

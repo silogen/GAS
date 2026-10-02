@@ -81,6 +81,7 @@ Lifecycle per session:
 ```
 axis.session_start   (once, on first tool call)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
+axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
 ```
 
@@ -239,6 +240,36 @@ treat containment as `admission.decision=refuse`.
   "event": "axis.session_end",
   "time": 1782887169.681,
   "identity": { "session": "cc-3f2a…", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" }
+}
+```
+
+### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
+
+Emitted when a lease's directory in the session sandbox is synced back to
+the host. `lease_id` is the released lease. `reason` is `session_end` (the
+sandbox is then destroyed), a `RELEASE_ON` refusal (`lease_revoked`,
+`stale_epoch`, `unknown_lease`; the sandbox stays up for the session's other
+leases), or `sandbox_lost` (the helper no longer has it or cannot be
+reached; nothing is synced back). `sync_back` is measured by the host helper,
+not reported by the guest; `skipped` lists the entries it refused to copy to
+the host (links, devices, `.git` entries other than objects/refs/logs/index/HEAD,
+a `.git` file, `.envrc`, `.mise.toml`, `.devcontainer/`, agent configs such as
+`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `null` when
+sync-back failed or was not possible. Carries the §10 lineage fields. When a
+call ran in a session sandbox, its `axis.toolcall` also carries
+`sandbox: { id, backend, assurance, reported_by: "sandbox" }`.
+
+`backend` is `firecracker` or `container`; `assurance` is `high` or `low`
+respectively (what sits between the tool and the host kernel). Both come
+from the helper's handle, not from the guest.
+
+```json
+{
+  "event": "axis.sandbox_release",
+  "lease_id": "L103",
+  "sandbox": { "id": "sbx-3806373a0525278e", "backend": "firecracker", "assurance": "high" },
+  "reason": "session_end",
+  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"] }
 }
 ```
 

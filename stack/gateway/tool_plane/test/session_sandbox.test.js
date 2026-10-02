@@ -1,0 +1,303 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  SessionSandboxExecutor,
+  SANDBOX_REFUSED_CODE,
+  routeExec,
+  sandboxProfile,
+} from "../session_sandbox.js";
+import { classifyToolCall } from "../disposition.js";
+import { ensureLeaseWorkspace } from "../../../shared/state_namespace.js";
+import { SandboxError } from "../../../isolation_sandbox/client/isolation_sandbox.js";
+
+function stateRoot() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
+}
+
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true } = {}) {
+  const calls = [];
+  let n = 0;
+  let running = 0;
+  calls.maxRunning = 0;
+  const create = async (opts) => {
+    calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
+    if (failCreate) throw new SandboxError(failCreate, "no microVM");
+    const id = `sbx-${++n}`;
+    return {
+      handle: { sandbox_id: id },
+      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing }),
+      importPath: async (p) => calls.push(["import", id, p]),
+      exec: async ({ command, cwd, policy }) => {
+        calls.push(["exec", id, command, cwd, policy]);
+        calls.maxRunning = Math.max(calls.maxRunning, ++running);
+        try {
+          if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
+          if (failExec instanceof Error) throw failExec;
+          if (failExec) throw new SandboxError(failExec, "gone");
+          return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
+        } finally {
+          running--;
+        }
+      },
+      syncBack: async ({ path: p, keep }) => {
+        calls.push(["sync_back", id, p, keep.join(",")]);
+        if (failSync) throw new SandboxError(failSync, "sync failed");
+        return { files: 1, bytes: 2, skipped: [".envrc (refused)"] };
+      },
+      close: async () => calls.push(["destroy", id]),
+    };
+  };
+  return { create, calls };
+}
+
+const only = (calls, kind) => calls.filter((c) => c[0] === kind);
+
+function executor(root, opts = {}, fake = fakeFactory(opts)) {
+  const released = [];
+  const ex = new SessionSandboxExecutor({
+    socketPath: "/x",
+    sessionId: "s",
+    stateRoot: root,
+    create: fake.create,
+    readPolicy: (p) => `policy of ${path.basename(p)}`,
+    floorPolicyPath: "/p/floor.yaml",
+    onRelease: (r) => released.push(r),
+    ...opts,
+  });
+  return { ex, calls: fake.calls, released };
+}
+
+const L2 = { lease_id: "L2", campaign_id: "L1", lease_epoch: 3 };
+const L3 = { lease_id: "L3" };
+
+test("one sandbox per session; each lease imported once and run in its own dir under its own policy", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const w3 = ensureLeaseWorkspace(root, "L3");
+  const [a, b] = await Promise.all([
+    ex.exec({ command: "ls", workspace: w2, lease: L2, policyPath: "/p/readonly.yaml", env: {} }),
+    ex.exec({ command: "ls", workspace: w2, lease: L2, policyPath: "/p/readonly.yaml", env: {} }),
+  ]);
+  await ex.exec({ command: "make", workspace: w3, lease: L3, policyPath: "/p/execlocal.yaml", env: {} });
+  await ex.exec({ command: "id", workspace: w3, lease: L3, env: {} });
+
+  assert.equal(a.sandboxId, "sbx-1");
+  assert.equal(b.sandboxId, "sbx-1");
+  assert.deepEqual(only(calls, "create"), [["create", path.resolve(root), true]]);
+  assert.deepEqual(only(calls, "import"), [["import", "sbx-1", "L2"], ["import", "sbx-1", "L3"]]);
+  assert.deepEqual(
+    only(calls, "exec").map((c) => c.slice(3)),
+    [
+      ["L2", "policy of readonly.yaml"],
+      ["L2", "policy of readonly.yaml"],
+      ["L3", "policy of execlocal.yaml"],
+      ["L3", "policy of floor.yaml"],
+    ],
+  );
+  assert.equal(calls.maxRunning, 1);
+});
+
+test("session end syncs back only the leases it ran, keeping the host inbox, then destroys the sandbox", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  ensureLeaseWorkspace(root, "OTHER-SESSION");
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  await ex.close();
+  assert.deepEqual(
+    calls.filter((c) => c[0] === "sync_back" || c[0] === "destroy"),
+    [["sync_back", "sbx-1", "L2", "inbox"], ["sync_back", "sbx-1", "L3", "inbox"], ["destroy", "sbx-1"]],
+  );
+  assert.deepEqual(
+    released.map((r) => [r.leaseId, r.reason, r.sandboxId, r.synced.files]),
+    [["L2", "session_end", "sbx-1", 1], ["L3", "session_end", "sbx-1", 1]],
+  );
+  const after = await ex.exec({ command: "true", workspace: path.join(root, "L2"), lease: L2, env: {} });
+  assert.match(after.stderr, /closing/);
+});
+
+test("releasing one lease syncs it back and keeps the sandbox for the others", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const w3 = ensureLeaseWorkspace(root, "L3");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: w3, lease: L3, env: {} });
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.equal(await ex.release("L2", { reason: "lease_revoked" }), null);
+  await ex.exec({ command: "true", workspace: w3, lease: L3, env: {} });
+  assert.deepEqual(only(calls, "sync_back"), [["sync_back", "sbx-1", "L2", "inbox"]]);
+  assert.equal(only(calls, "destroy").length, 0);
+  assert.equal(only(calls, "create").length, 1);
+  assert.deepEqual(released.map((r) => [r.leaseId, r.reason]), [["L2", "lease_revoked"]]);
+  assert.deepEqual([...ex.leases.keys()], ["L3"]);
+});
+
+test("inbox is imported again only when the host copy changed", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  fs.writeFileSync(path.join(w2, "inbox", "env-1.json"), "{}");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.deepEqual(only(calls, "import"), [["import", "sbx-1", "L2"], ["import", "sbx-1", "L2/inbox"]]);
+});
+
+test("SANDBOX_SYNC=each syncs the lease back after every call", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, { syncEach: true });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.deepEqual(only(calls, "sync_back").map((c) => c[2]), ["L2", "L2"]);
+});
+
+test("ulimit caps are applied inside the sandbox too", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  await ex.exec({ command: "make", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: { AXIS_ULIMIT_NPROC: "64" } });
+  assert.equal(only(calls, "exec")[0][2], "ulimit -u 64; make");
+});
+
+test("a call outside the lease's own state dir, or without a lease, is refused before the sandbox", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  ensureLeaseWorkspace(root, "L3");
+  for (const [workspace, lease] of [
+    [path.join(root, "L3"), L2],
+    [root, L2],
+    [path.join(root, "L2", "sub"), L2],
+    [path.join(os.tmpdir(), "L2"), L2],
+    [path.join(root, "L2"), null],
+    [null, L2],
+  ]) {
+    const r = await ex.exec({ command: "true", workspace, lease, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, /no_lease_workspace/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("a lease policy that cannot be read runs under the ReadOnly floor, never the baked policy", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, {
+    readPolicy: (p) => {
+      if (p === "/missing") throw new Error("ENOENT");
+      return `policy of ${path.basename(p)}`;
+    },
+  });
+  const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, policyPath: "/missing", env: {} });
+  assert.equal(r.code, 0);
+  assert.deepEqual(only(calls, "exec").map((c) => c[4]), ["policy of floor.yaml"]);
+});
+
+test("without a readable lease policy or floor the call is refused", async () => {
+  const root = stateRoot();
+  for (const opts of [
+    { readPolicy: () => { throw new Error("ENOENT"); } },
+    { floorPolicyPath: null },
+  ]) {
+    const { ex, calls } = executor(root, opts);
+    const policyPath = opts.floorPolicyPath === null ? null : "/missing";
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, policyPath, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, /policy_unavailable/);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("a sandbox that cannot start fails closed as sandbox_error and is retried", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, { failCreate: "not_enforcing" });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const result = await ex.exec({ command: "rm -rf /", workspace: w2, lease: L2, env: {} });
+  assert.equal(result.code, SANDBOX_REFUSED_CODE);
+  assert.match(result.stderr, /not_enforcing/);
+  const d = classifyToolCall({ admitted: true, result, stderrRaw: result.stderrRaw, stdoutRaw: result.stdoutRaw });
+  assert.equal(d.outcome, "sandbox_error");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(only(calls, "create").length, 2);
+  assert.equal(only(calls, "exec").length, 0);
+});
+
+test("a lost sandbox releases its leases without sync-back; the next call boots a new one", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  const { ex, calls, released } = executor(root, {}, fake);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  let lose = true;
+  // The helper reaped the first sandbox: its next exec reports it gone.
+  const first = await ex.ready;
+  const realExec = first.exec;
+  first.exec = async (args) => {
+    if (lose) throw new SandboxError("not_found", "reaped");
+    return realExec(args);
+  };
+  const r = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(r.code, SANDBOX_REFUSED_CODE);
+  assert.deepEqual(released.map((x) => [x.leaseId, x.reason, x.synced]), [["L2", "sandbox_lost", null]]);
+  assert.equal(only(calls, "sync_back").length, 0);
+  lose = false;
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.sandboxId, "sbx-2");
+  assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-2", "L2"]]);
+});
+
+test("a call failing for its own reasons keeps the sandbox", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root, { failExec: "rejected" });
+  const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(r.code, SANDBOX_REFUSED_CODE);
+  assert.equal(released.length, 0);
+  assert.equal(only(calls, "destroy").length, 0);
+  assert.ok(ex.ready);
+});
+
+test("a failed sync-back is recorded as null and does not stop the release", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root, { failSync: "unavailable" });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  await ex.close();
+  assert.deepEqual(released.map((r) => [r.leaseId, r.synced]), [["L2", null]]);
+  assert.equal(only(calls, "destroy").length, 1);
+});
+
+test("high_assurance refuses a weaker sandbox and one that is not enforcing", async () => {
+  for (const [opts, pattern] of [
+    [{ backend: "oci", assurance: "low" }, /assurance low\) is not high/],
+    [{ backend: "firecracker", assurance: "high", enforcing: false }, /does not report AXIS enforcing/],
+  ]) {
+    const root = stateRoot();
+    const { ex, calls } = executor(root, { ...opts, requireAssurance: "high" });
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, pattern);
+    assert.equal(only(calls, "destroy").length, 1);
+    assert.equal(only(calls, "exec").length, 0);
+  }
+});
+
+test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
+  assert.deepEqual(sandboxProfile({}), { name: "standard", requireAssurance: null, hostFallback: true });
+  assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }).name, "high_assurance");
+  const host = async () => ({ code: 0, ran: "host" });
+  assert.equal((await routeExec({ profile: sandboxProfile({}), executor: null }, { host })).ran, "host");
+  const refused = await routeExec(
+    { profile: sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }), executor: null },
+    { host },
+  );
+  assert.equal(refused.code, SANDBOX_REFUSED_CODE);
+  assert.match(refused.stderr, /no_sandbox/);
+});

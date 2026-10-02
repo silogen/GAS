@@ -15,6 +15,7 @@ import {
   buildSessionStart,
   buildSessionEnd,
   buildToolCall,
+  buildSandboxRelease,
 } from "../sqlite_events.js";
 import { hashEventData } from "../../../shared/sqlite_sink.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -57,6 +58,39 @@ function toolCall(extra = {}) {
     admission: extra.admission || ADMIT,
   });
 }
+
+test("toolcall names the session sandbox only when the call ran in one", () => {
+  assert.equal("sandbox" in toolCall(), false);
+  const e = toolCall({
+    result: {
+      code: 0,
+      durationMs: 10,
+      timedOut: false,
+      sandboxId: "sbx-1",
+      sandboxBackend: "firecracker",
+      sandboxAssurance: "high",
+    },
+  });
+  assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "firecracker", assurance: "high", reported_by: "sandbox" });
+});
+
+test("sandbox_release names the released lease, the sandbox and what sync-back refused", () => {
+  const e = buildSandboxRelease(id(), {
+    leaseId: "L-child",
+    sandboxId: "sbx-1",
+    backend: "container",
+    assurance: "low",
+    reason: "session_end",
+    synced: { path: "/x", files: 2, bytes: 30, skipped: [".envrc (refused)"] },
+  });
+  assert.equal(e.event, "axis.sandbox_release");
+  assert.equal(e.lease_id, "L-child");
+  assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "container", assurance: "low" });
+  assert.deepEqual(e.sync_back, { files: 2, bytes: 30, skipped: [".envrc (refused)"] });
+  const lost = buildSandboxRelease(id(), { sandboxId: "sbx-1", reason: "sandbox_lost", synced: null });
+  assert.equal(lost.lease_id, "lease-stamp");
+  assert.equal(lost.sync_back, null);
+});
 
 test("buildSessionStart carries identity + policy", () => {
   const e = buildSessionStart(id());

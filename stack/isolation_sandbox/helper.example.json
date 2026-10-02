@@ -1,0 +1,26 @@
+{
+  "control_socket": "/run/user/1000/session-sandbox/helper.sock",
+  "state_dir": "/home/amd/.local/state/session-sandbox/vms",
+  "export_root": "/home/amd/.local/state/session-sandbox/exports",
+  "allowed_uids": [1000],
+  "workspace_roots": ["/home/amd/projects"],
+  "max_sessions": 8,
+  "require_enforcement": true,
+  "profile": "high_assurance",
+  "idle_timeout_ms": 1800000,
+  "boot_timeout_ms": 20000,
+  "max_timeout_ms": 900000,
+  "backend": {
+    "kind": "firecracker",
+    "firecracker_bin": "/opt/session-sandbox/firecracker",
+    "kernel": "/opt/session-sandbox/vmlinux",
+    "kernel_sha256": "<from guest/fetch-firecracker.sh>",
+    "rootfs": "/opt/session-sandbox/rootfs.ext4",
+    "rootfs_sha256": "<from guest/build-rootfs.sh>",
+    "vcpus": 2,
+    "mem_mib": 1024,
+    "workspace_size_mib": 2048,
+    "snapshot_template": true,
+    "jail": { "bwrap": "/usr/bin/bwrap" }
+  }
+}
