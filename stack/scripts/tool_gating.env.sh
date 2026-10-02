@@ -20,3 +20,18 @@ AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillS
 # Known-good Claude Code pin (warn only — pin is not proof of gating).
 # shellcheck disable=SC2034
 CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
+
+# How Claude Code is kept from settings, MCP servers and built-in tools the
+# launcher did not choose; call it in the directory Claude Code runs in. With
+# CLAUDE_HOOK=log, --bare would also skip the PreToolUse hook, so the same
+# isolation comes flag by flag, with --bare's system prompt (see claude_job.sh).
+axis_isolation_flags() {
+  if [ "${CLAUDE_HOOK:-off}" = log ]; then
+    # shellcheck disable=SC2034
+    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools ""
+      --system-prompt "$(printf 'CWD: %s\nDate: %s' "$(pwd -P)" "$(date +%F)")")
+  else
+    # shellcheck disable=SC2034
+    AXIS_ISOLATION=(--bare)
+  fi
+}

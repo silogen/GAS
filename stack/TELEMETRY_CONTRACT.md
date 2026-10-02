@@ -19,7 +19,8 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 to the same file using `better-sqlite3` (synchronous, no network required).
 Every audit sink implements one sink interface (`shared/sink_contract.js`).
 Splunk's main index can hold a witness copy of the ledger, never a second
-ledger, written only by `splunk/ship_ledger.mjs` (§14).
+ledger, written only by `splunk/ship_ledger.mjs` (§14). The optional Claude
+Code hook's events go to an index of their own and are not the record (§15).
 
 **Schema:**
 
@@ -178,6 +179,7 @@ axis.session_end     (once, on shutdown)
     "approver": null,
     "evidence": []
   },
+  "harness": { "client": "claude-code", "client_version": "2.1.121", "tool_use_id": "toolu_01…" },
   "result": { "exit": 0, "duration_ms": 45, "timed_out": false }
 }
 ```
@@ -269,6 +271,7 @@ treat containment as `admission.decision=refuse`.
       "latency_ms": 0.89
     }
   },
+  "harness": { "client": "mcp-probe", "client_version": "0.1.0", "tool_use_id": null },
   "result": { "exit": null, "duration_ms": null, "timed_out": false }
 }
 ```
@@ -411,7 +414,17 @@ Containment during an already-admitted call stays `decision=allow` +
 call before the broker commits it; `ADMISSION_MODE=observe` (the default) only
 records the verdict, `enforce` acts on it. `none`, the default, leaves the
 broker and AXIS as the gates. DefenseClaw is not a connector engine: it only
-logs, from the optional Claude Code hook.
+logs, from the optional Claude Code hook (§15).
+
+### `harness`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `client` | string \| null | the MCP client's name as it reported it (`claude-code`) |
+| `client_version` | string \| null | its version |
+| `tool_use_id` | string \| null | Claude Code's id for the call (`_meta["claudecode/toolUseId"]`), the join key to the hook's record (§15); `null` from clients that do not send it |
+
+Values are clipped to 256 characters.
 
 ### `result`
 | Field | Type | Description |
@@ -729,7 +742,7 @@ store with the same query.
   when the ledger stamped it. The envelope adds only routing: `time` from the
   event, `source` = `ingest_source`, `host` = `identity.device_id`, and a
   sourcetype per family (`axis:toolcall`, `axis:session`, `axis:llm`,
-  `axis:event`).
+  `axis:event`, and `axis:cc_hook` for the hook's events, §15).
 - **Delivered means accepted.** `flush()` sends the queued events in batches.
   With a token that has indexer acknowledgement, an event counts as delivered
   once Splunk says it is indexed. Transient failures are retried; a refused
@@ -752,6 +765,36 @@ against the ledger.
   moves only after Splunk accepted a page (with `SPLUNK_HEC_ACK=1`, once indexed),
   so after an outage the next run resends from there. A ledger that no longer
   holds that event at that row was replaced and is refused.
+
+## 15. The Claude Code hook stream (`claude_code.pretooluse`)
+
+With `CLAUDE_HOOK=log`, the optional hook (`claude_code_hook/`) writes one event
+per `mcp__axis__run` call to a local spool and to the hook index
+(`CLAUDE_HOOK_SPLUNK_INDEX`, default `axis_cc_hook`), never to `audit.db` or the
+main index. It is **not the record**: it runs in the agent's own process tree and
+reports what the harness was about to send. It never decides; the connector does.
+It sends through the Splunk sink (§14), with sourcetype `axis:cc_hook` and a HEC
+token allowed only the hook index.
+
+| Field | Description |
+|-------|-------------|
+| envelope, `identity` | as §2 and §8, with `ingest_source: "claude-code-hook"`; the identity is the connector's |
+| `canonical` | always `false` |
+| `harness` | `client`, `client_version`, Claude's `session_id`, `tool_use_id`, `tool_name`, `hook_event` |
+| `command.argv_redacted` | the command, redacted as in §4 |
+| `engine` | DefenseClaw's verdict in the `admission.engine` shape, `mode: "observe"`; `null` without DefenseClaw |
+
+- **Join:** `harness.tool_use_id` joins the hook record to `axis.toolcall`. A
+  hook record with no canonical partner means a call reached the harness but not
+  the audit record, and should raise an alarm.
+- **Provisional records:** the hook spools a provisional record before it asks
+  DefenseClaw. One whose `engine.reason` is "the hook stopped before DefenseClaw
+  answered" is a call whose hook was stopped (Claude Code can kill async hooks at
+  session end).
+- **Duplicates:** delivery is at-least-once, and the hook index can hold a
+  provisional and a complete version of one event. Readers deduplicate on
+  `event_id` and keep the complete one: a provisional version is superseded by
+  any other version of the same event.
 
 ---
 

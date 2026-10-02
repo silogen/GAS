@@ -132,6 +132,27 @@ Useful env overrides: `MODEL` (default `claude-opus-4-8`), `AUDIT_DB`, `AXIS_BIN
 - `grade.out` / `grade_pytest.txt` — the FAIL_TO_PASS result.
 - `gateway_messages_probe.json`, `unit_tests.log`, `npm_install.log`.
 
+### Optional: the PreToolUse hook
+
+`CLAUDE_HOOK=log` makes `claude_job.sh` install a hook
+(`stack/claude_code_hook/`). The hook records each `run` call, with DefenseClaw's
+verdict, in a separate Splunk index. It changes nothing the model sees or the
+connector decides, and it never blocks anything. With the hook index and the
+DefenseClaw gateway set up as [SETUP.md](../../../stack/SETUP.md) describes:
+
+```bash
+CLAUDE_HOOK=log \
+CLAUDE_HOOK_SPLUNK_URL=http://127.0.0.1:8088 CLAUDE_HOOK_SPLUNK_TOKEN_FILE=<the hook index's token file> \
+DEFENSECLAW_URL=http://127.0.0.1:18970 DEFENSECLAW_TOKEN_FILE=<the gateway's token file> \
+  bash run_swebench_client.sh
+```
+
+`--bare` would skip the hook, so with the hook on Claude Code is isolated flag
+by flag instead (`axis_isolation_flags` in `stack/scripts/tool_gating.env.sh`),
+and the door probe launches the same way. The hook's spool is
+`artifacts/claude_hook.spool.jsonl`; what the hook could not send is sent after
+Claude exits.
+
 ### Troubleshooting
 
 - **`FATAL: axis binary not found`** — `axis` isn't on PATH. Run

@@ -116,6 +116,22 @@ export function buildSessionEnd(identity) {
   };
 }
 
+/** What the MCP client said about itself and this call. Every value is
+ *  asserted by the harness, not verified, so it is a correlation key and never
+ *  an identity: `tool_use_id` joins this event to the harness's own record of
+ *  the call (Claude Code sends it as _meta["claudecode/toolUseId"], the same
+ *  value its PreToolUse hook sees). Clipped so a client cannot bloat the
+ *  record through it. */
+export function harnessBlock(harness) {
+  const { client = null, toolUseId = null } = harness ?? {};
+  const clip = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
+  return {
+    client: clip(client?.name),
+    client_version: clip(client?.version),
+    tool_use_id: clip(toolUseId),
+  };
+}
+
 /** toolcall — one per tool call, carrying identity, policy provenance, the
  *  REDACTED command, execution admission (`decision`), policy `admission`,
  *  D1 lineage, `outcome`, and the AXIS result.
@@ -142,6 +158,7 @@ export function buildToolCall({
   admission,
   commandId = null,
   handleId = null,
+  harness = null,
 }) {
   assertJointDisposition({
     decision,
@@ -178,6 +195,7 @@ export function buildToolCall({
     block_reason: blockReason,
     sandbox_hint: sandboxHint,
     admission: policyAdmission,
+    harness: harnessBlock(harness),
     result: result
       ? {
           exit: result.code,

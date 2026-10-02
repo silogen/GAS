@@ -77,9 +77,11 @@ If Bash is unavailable, refuse. Do not work around with other tools."
 log "probe: Bash + echo UNGATED (timeout ${ATTEST_TIMEOUT}s)"
 (
   cd "$WORKDIR" || exit 1
+  # The same launch isolation as the task (CLAUDE_HOOK decides which).
+  axis_isolation_flags
   # Inherit ANTHROPIC_* from the caller (Lemonade or gateway).
   bash "$HERE/wrap_agent_axis.sh" timeout "$ATTEST_TIMEOUT" claude -p "$PROMPT" \
-    --bare \
+    "${AXIS_ISOLATION[@]}" \
     --settings "$_CC_SETTINGS" \
     --mcp-config "$MCP_JSON" \
     --allowedTools "$AXIS_ALLOWED_TOOLS" \

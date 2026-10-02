@@ -80,7 +80,11 @@ const REQUIRED_RESOURCE_KEYS = [
  *  gateway planes. Nothing else may write the canonical stream. */
 export const CANONICAL_INGEST_SOURCES = Object.freeze(["axis-mcp", "lemonade-proxy"]);
 
-const KNOWN_INGEST_SOURCES = [...CANONICAL_INGEST_SOURCES];
+/** The optional Claude Code PreToolUse hook. It runs inside the harness's own
+ *  process tree, so its events are a separate, non-canonical stream. */
+export const HOOK_INGEST_SOURCE = "claude-code-hook";
+
+const KNOWN_INGEST_SOURCES = [...CANONICAL_INGEST_SOURCES, HOOK_INGEST_SOURCE];
 
 /** Validate one event against the shared envelope. Returns an array of problems;
  *  empty means valid.

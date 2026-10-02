@@ -94,6 +94,7 @@ test("sourcetypeFor keeps each event family on its own sourcetype", () => {
   assert.equal(sourcetypeFor("axis.session_start"), "axis:session");
   assert.equal(sourcetypeFor("axis.session_end"), "axis:session");
   assert.equal(sourcetypeFor("llm.request"), "axis:llm");
+  assert.equal(sourcetypeFor("claude_code.pretooluse"), "axis:cc_hook");
   assert.equal(sourcetypeFor(undefined), "axis:event");
 });
 

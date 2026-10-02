@@ -16,6 +16,7 @@ import {
   buildSessionEnd,
   buildToolCall,
   buildSandboxRelease,
+  harnessBlock,
 } from "../sqlite_events.js";
 import { hashEventData } from "../../../shared/sqlite_sink.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -175,6 +176,33 @@ test("buildToolCall carries admission.* and D1 lineage; never persists raw argv"
   assert.ok(!("defenseclaw" in e), "event must not have defenseclaw block");
   assert.deepEqual(e.command.argv_redacted, ["bash", "-c", "echo hello"]);
   assert.ok(!("argv" in e.command), "event must not persist raw argv");
+});
+
+test("buildToolCall carries what the harness said about the call, nulls when it said nothing", () => {
+  const base = {
+    identity: id(),
+    seq: 0,
+    argvRedacted: ["bash", "-c", "ls"],
+    decision: "allow",
+    outcome: "ok",
+    result: { code: 0, durationMs: 1, timedOut: false },
+    admission: ADMIT,
+  };
+  assert.deepEqual(buildToolCall(base).harness, { client: null, client_version: null, tool_use_id: null });
+  const e = buildToolCall({
+    ...base,
+    harness: { client: { name: "claude-code", version: "2.1.121" }, toolUseId: "toolu_01ABC" },
+  });
+  assert.deepEqual(e.harness, { client: "claude-code", client_version: "2.1.121", tool_use_id: "toolu_01ABC" });
+});
+
+test("harnessBlock keeps only strings and clips what a client could bloat", () => {
+  assert.deepEqual(harnessBlock({ toolUseId: 42, client: { name: {} } }), {
+    client: null,
+    client_version: null,
+    tool_use_id: null,
+  });
+  assert.equal(harnessBlock({ toolUseId: "t".repeat(10_000) }).tool_use_id.length, 256);
 });
 
 test("buildToolCall admission.evidence cites reserved kinds on admit, not only refuse", () => {

@@ -157,6 +157,7 @@ stack/
     halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies + pins
   splunk/
     ship_ledger.mjs         copies the ledger's new events to Splunk; the orchestrator or a timer runs it
+  claude_code_hook/         optional Claude Code PreToolUse hook: logs only, into its own index
   mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
   run_integration.sh        functional runner: does the governed loop work end-to-end?
@@ -325,6 +326,17 @@ This two-process seam is locked at the code level by
 | `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
 | `SPLUNK_INDEX` | `axis` | the main index |
 
+### Claude Code hook (`claude_code_hook/`, optional)
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `CLAUDE_HOOK` | `off` | `log` installs the PreToolUse hook in `claude_job.sh`. There is no enforcing mode |
+| `CLAUDE_HOOK_SPOOL` | per run under `$TMPDIR` | local file every hook event is written to first |
+| `CLAUDE_HOOK_SPLUNK_URL` / `CLAUDE_HOOK_SPLUNK_TOKEN_FILE` | _(unset)_ | the hook index's HEC; unset keeps events in the spool. The token must not be the main index's |
+| `CLAUDE_HOOK_SPLUNK_INDEX` | `axis_cc_hook` | the hook index; may not be `SPLUNK_INDEX` |
+| `DEFENSECLAW_URL` / `DEFENSECLAW_TOKEN_FILE` | _(unset)_ | DefenseClaw gateway whose verdict the hook records; unset records none |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw |
+
 ### Inference plane
 
 | Var | Default | Meaning |
@@ -349,6 +361,13 @@ This two-process seam is locked at the code level by
   Splunk's main index is a witness copy of it, never a second ledger, written
   only by `splunk/ship_ledger.mjs`, so no command waits on Splunk and Splunk
   catches up after an outage.
+- **The MCP connector stays the only way commands run.** Every tool call is
+  `mcp__axis__run`: the admission engine (optional) and the broker decide,
+  AXIS runs, the ledger records. Claude Code's built-in tools stay disallowed.
+- **The Claude Code hook is optional and only logs.** It writes to its own index
+  with its own token and is never the record: Claude Code runs the tool anyway
+  when a hook fails, times out or is missing, and the hook runs in the agent's
+  own process tree.
 - **The admission engine is a gate of its own.** The broker checks the
   caller's authority and AXIS contains what a command can touch; only the
   engine reads what the command does. A refused command never runs and its

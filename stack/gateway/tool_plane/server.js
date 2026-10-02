@@ -176,7 +176,7 @@ server.tool(
     "exit code. Every call is recorded as an audit event in the local SQLite " +
     "database.",
   { command: z.string().describe("The shell command to execute.") },
-  async ({ command }) => {
+  async ({ command }, extra) => {
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
@@ -219,6 +219,8 @@ server.tool(
             ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
           }
         : undefined;
+    // Claude Code stamps each call with the id its PreToolUse hook also sees.
+    const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({
       command,
       identity,
@@ -229,6 +231,7 @@ server.tool(
       env: process.env,
       stateRoot,
       ...(await admission.judge({ command, identity, trace })),
+      harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,
