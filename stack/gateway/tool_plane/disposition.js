@@ -10,7 +10,7 @@
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
 //                           lease_revoked | unknown_lease | stale_epoch |
-//                           cross_lease_state
+//                           cross_lease_state | egress_refused
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -46,6 +46,7 @@ export const BLOCK_REASON = {
   unknown_lease: "unknown_lease",
   stale_epoch: "stale_epoch",
   cross_lease_state: "cross_lease_state",
+  egress_refused: "egress_refused",
 };
 
 export const ADMISSION_DECISION = {

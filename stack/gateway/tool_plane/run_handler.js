@@ -16,14 +16,21 @@ import {
   envFlag,
   planAdmission,
   classifyToolCall,
+  BLOCK_REASON,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit } from "./broker.js";
-import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { LEASE_CODE, LEASE_OP, LEASE_STATE } from "../../shared/lease_authority.js";
 import {
   ENVELOPE_CODE,
   ensureLeaseWorkspace,
 } from "../../shared/state_namespace.js";
+import {
+  decideEgressHop,
+  githubPushForward,
+  injectEgress,
+  standingUnwrap,
+} from "../../shared/egress_inject.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -32,6 +39,8 @@ const BLOCKED_APPROVAL =
   "[blocked] admission requires approval; command was not run";
 const BLOCKED_GUARD =
   "[blocked] admission guard unavailable; command was not run";
+const BLOCKED_EGRESS =
+  "[blocked] egress refused; command was not run";
 
 function blockedText(blockReason, admissionDecision, engine = null) {
   // An enforcing admission engine says which rule stopped the call, so the
@@ -45,6 +54,9 @@ function blockedText(blockReason, admissionDecision, engine = null) {
     return BLOCKED_APPROVAL;
   }
   if (blockReason === "guard_unavailable") return BLOCKED_GUARD;
+  if (blockReason === BLOCK_REASON.egress_refused) {
+    return BLOCKED_EGRESS;
+  }
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
@@ -55,6 +67,20 @@ function blockedText(blockReason, admissionDecision, engine = null) {
     return BLOCKED_POLICY;
   }
   return BLOCKED_AUDIT;
+}
+
+function leaseForEgress(sink, identity) {
+  const id = identity?.lineage?.lease_id;
+  if (id && typeof sink?.leases === "function") {
+    const row = sink.leases()?.get?.(id);
+    if (row) return row;
+  }
+  return {
+    lease_id: id || null,
+    lease_epoch: identity?.lineage?.lease_epoch,
+    state: LEASE_STATE.ACTIVE,
+    egress: Array.isArray(identity?.lineage?.egress) ? identity.lineage.egress : [],
+  };
 }
 
 function applyLease(sink, cmd) {
@@ -116,6 +142,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   shareRequest?: { name: string, audience: string[], sourceRelPath?: string } | null,
  *   admissionEngine?: object | null,
  *   harness?: { client?: { name?: string, version?: string } | null, toolUseId?: string | null } | null,
+ *   egressForward?: (token: string, ctx: object) => Promise<object>,
  * }} args
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
@@ -140,6 +167,7 @@ export async function handleRun({
   shareRequest = null,
   admissionEngine = null,
   harness = null,
+  egressForward = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const sinkOk = Boolean(sink?.ok?.());
@@ -315,6 +343,73 @@ export async function handleRun({
 
   if (receipt && typeof identity.rememberWallet === "function") {
     identity.rememberWallet(receipt);
+  }
+
+  const lease = leaseForEgress(sink, identity);
+  const hop = decideEgressHop(command, lease.egress);
+  if (hop.action === "refuse") {
+    return emitBlocked(
+      classifyToolCall({
+        admitted: false,
+        blockReason: BLOCK_REASON.egress_refused,
+        result: null,
+      }),
+    );
+  }
+  if (hop.action === "inject") {
+    const injected = await injectEgress({
+      lease,
+      audience: hop.audience,
+      request_id: receipt?.command_id || `run:${identity.session}:${seq}`,
+      approvalSatisfied: Boolean(approver || env.AXIS_APPROVER),
+      unwrap: () => standingUnwrap(hop.audience, env),
+      forward: (token) =>
+        (egressForward || githubPushForward)(token, { cwd, ...hop.parsed }),
+    });
+    if (!injected.ok) {
+      return emitBlocked(
+        classifyToolCall({
+          admitted: false,
+          blockReason: BLOCK_REASON.egress_refused,
+          result: null,
+        }),
+      );
+    }
+    const result = injected.result;
+    const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
+      admitted: true,
+      result,
+      stderrRaw: result.stderrRaw || result.stderr || "",
+      stdoutRaw: result.stdoutRaw || result.stdout || "",
+    });
+    const event = buildToolCall({
+      identity,
+      seq,
+      argvRedacted,
+      decision,
+      outcome,
+      sandboxHint: sandbox_hint,
+      blockReason: block_reason,
+      result,
+      trace,
+      admission: admission.policyAdmission,
+      commandId: receipt?.command_id,
+      handleId: receipt?.handle_id,
+    });
+    const durable = emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event,
+    });
+    return {
+      ran: true,
+      admission,
+      event,
+      result,
+      durable,
+      receipt,
+      mcpText: formatToolResult(result),
+    };
   }
 
   const result = await exec(command, cwd ? { cwd } : {});

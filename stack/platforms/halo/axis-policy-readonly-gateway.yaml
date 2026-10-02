@@ -1,0 +1,54 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+version: 1
+name: coding-agent-readonly-gateway
+
+# ReadOnly + gateway-only network. Same filesystem as axis-policy-readonly.yaml.
+# AXIS may reach this gateway's loopback listener only (127.0.0.1:13400).
+# Not github.com. Not network: allow. Token inject stays on the gateway.
+runtime:
+  provider: axis_native
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /etc
+  read_write:
+    - "{tmpdir}"
+  workspace_read_only: true
+  deny:
+    - "~/.ssh"
+    - "~/.gnupg"
+    - "~/.aws"
+    - "~/.git-credentials"
+    - "~/.netrc"
+    - "~/.docker/config.json"
+    - "~/.kube/config"
+    - "/var/run/docker.sock"
+    - "/run/docker.sock"
+    - "/var/run/containerd/containerd.sock"
+    - "/run/containerd/containerd.sock"
+  compatibility: best_effort
+
+process:
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  blocked_syscalls:
+    - ptrace
+    - mount
+    - bpf
+    - io_uring_setup
+
+network:
+  mode: proxy
+  policies:
+    - name: gateway
+      endpoints:
+        - host: 127.0.0.1
+          port: 13400

@@ -85,7 +85,7 @@ function scoresDigest(jev) {
 
 /**
  * Classify one user turn's prompt into a single envelope proposal.
- * @returns {Promise<{envelope, category, approval, scores_digest, source}>}
+ * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
  *   Fail-closed to ReadOnly on any error.
  */
 export async function classifyTurn(promptText, env = process.env) {
@@ -93,6 +93,7 @@ export async function classifyTurn(promptText, env = process.env) {
     envelope: "ReadOnly",
     category: null,
     approval: "allow",
+    egress: [],
     scores_digest: null,
     source: "fail_closed",
   };

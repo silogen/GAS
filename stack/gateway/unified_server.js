@@ -35,7 +35,7 @@ import {
   buildSessionEnd,
   buildSandboxRelease,
 } from "./tool_plane/sqlite_events.js";
-import { runInSandbox } from "./tool_plane/axis.js";
+import { runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
@@ -195,7 +195,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     if (actingEnvelope) {
       // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
       // the broad default. {deploy} only when the effective envelope is WriteCapable.
-      const sel = selectPolicyForEnvelope(actingEnvelope, env, { defaultPolicy: cfg.axisPolicy });
+      const sel = selectPolicyForEnvelope(actingEnvelope, env, {
+        defaultPolicy: cfg.axisPolicy,
+        networkMode: identity.lineage.network_mode,
+      });
       leasePolicy = sel.policy || cfg.axisPolicy;
       identity.lineage.policy_digest = sel.policyDigest;
       if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
@@ -203,11 +206,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         deployDir = deployPath(stateRoot, identity.lineage.lease_id);
       }
     }
-    const sandboxEnv = {
-      ...env,
+    const sandboxEnv = sandboxEnvAllowlist(env, {
       ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
       ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-    };
+    });
     const runExec =
       execImpl ||
       ((cmd, ctx = {}) =>

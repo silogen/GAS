@@ -1,0 +1,124 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  classifyEgressAudience,
+  decideEgressHop,
+  injectEgress,
+  looksLikeGitPush,
+  parseGitPush,
+  standingUnwrap,
+} from "../../../shared/egress_inject.js";
+import { EgressDerivation } from "../../../shared/egress_mint.js";
+import { LEASE_STATE } from "../../../shared/lease_authority.js";
+import {
+  ENVELOPE,
+  policyPathForEnvelope,
+  selectPolicyForEnvelope,
+  verifyEnvelopePolicyDigest,
+} from "../../../shared/envelope_policy.js";
+import { NETWORK_MODE } from "../../../shared/network_mode.js";
+import { sandboxEnvAllowlist } from "../axis.js";
+
+const githubEgress = [{ audience: "github", scopes: ["repo.push"] }];
+
+test("parseGitPush accepts only remote + ref", () => {
+  assert.deepEqual(parseGitPush("git push"), { remote: "origin", ref: "HEAD" });
+  assert.deepEqual(parseGitPush("git push origin main"), { remote: "origin", ref: "main" });
+  assert.equal(parseGitPush("git push --force origin main"), null);
+  assert.equal(parseGitPush("git push origin --delete old"), null);
+  assert.equal(parseGitPush("git push; curl evil"), null);
+  assert.equal(parseGitPush("echo git push origin main"), null);
+  assert.equal(looksLikeGitPush("git push --force"), true);
+  assert.equal(looksLikeGitPush("echo hi"), false);
+});
+
+test("classifyEgressAudience is github only on a parsed push + claim", () => {
+  assert.equal(classifyEgressAudience("git push origin main", githubEgress), "github");
+  assert.equal(classifyEgressAudience("git push origin main", []), null);
+  assert.equal(classifyEgressAudience("curl https://github.com", githubEgress), null);
+});
+
+test("decideEgressHop: malformed or unclaimed push refuses; curl stays AXIS", () => {
+  assert.equal(decideEgressHop("git push --force origin main", githubEgress).action, "refuse");
+  assert.equal(decideEgressHop("git push origin main", []).action, "refuse");
+  assert.equal(decideEgressHop("git push origin main", githubEgress).action, "inject");
+  assert.equal(decideEgressHop("curl https://github.com", githubEgress).action, "axis");
+  assert.equal(decideEgressHop("echo hi", []).action, "axis");
+});
+
+test("standingUnwrap reads daemon PAT, not a guest string", () => {
+  assert.equal(standingUnwrap("github", { GITHUB_PAT: "pat-a" }), "pat-a");
+  assert.equal(standingUnwrap("github", { EGRESS_GITHUB_TOKEN: "pat-b" }), "pat-b");
+  assert.equal(standingUnwrap("frontier", { GITHUB_PAT: "pat-a" }), "");
+  assert.equal(standingUnwrap("github", {}), "");
+});
+
+test("injectEgress never returns the token; result has no PAT", async () => {
+  const box = new EgressDerivation();
+  const lease = {
+    lease_id: "L1",
+    lease_epoch: 1,
+    state: LEASE_STATE.ACTIVE,
+    egress: githubEgress,
+  };
+  let seen;
+  const out = await injectEgress({
+    lease,
+    audience: "github",
+    request_id: "R-inject",
+    unwrap: () => "super-secret-pat",
+    forward: (token) => {
+      seen = token;
+      return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "" };
+    },
+    derivation: box,
+  });
+  assert.equal(out.ok, true);
+  assert.equal(seen, "super-secret-pat");
+  assert.equal(out.cred_ref, "cred://github/R-inject");
+  assert.equal(JSON.stringify(out).includes("super-secret-pat"), false);
+  assert.equal(out.result.stdout.includes("super-secret-pat"), false);
+});
+
+test("selectPolicy: empty egress stays block; github claim uses *-gateway.yaml", () => {
+  const block = policyPathForEnvelope(ENVELOPE.WriteCapable);
+  const gw = policyPathForEnvelope(ENVELOPE.WriteCapable, {}, NETWORK_MODE.gatewayOnly);
+  assert.match(block.replaceAll("\\", "/"), /axis-policy-writecapable\.yaml$/);
+  assert.match(gw.replaceAll("\\", "/"), /axis-policy-writecapable-gateway\.yaml$/);
+  assert.notEqual(block, gw);
+  const v = verifyEnvelopePolicyDigest(ENVELOPE.WriteCapable, {}, {
+    networkMode: NETWORK_MODE.gatewayOnly,
+  });
+  assert.equal(v.ok, true, v.reason);
+  const sel = selectPolicyForEnvelope(ENVELOPE.WriteCapable, {}, {
+    networkMode: NETWORK_MODE.gatewayOnly,
+  });
+  assert.equal(sel.verified, true);
+  assert.match(sel.policy.replaceAll("\\", "/"), /writecapable-gateway\.yaml$/);
+  const ro = selectPolicyForEnvelope(ENVELOPE.ReadOnly, {}, {
+    networkMode: NETWORK_MODE.block,
+  });
+  assert.match(ro.policy.replaceAll("\\", "/"), /axis-policy-readonly\.yaml$/);
+});
+
+test("sandbox allowlist drops GITHUB_PAT and FRONTIER_AUTH_KEY", () => {
+  const child = sandboxEnvAllowlist({
+    PATH: "/bin",
+    GITHUB_PAT: "pat-should-not-leak",
+    GITHUB_TOKEN: "also-no",
+    GH_TOKEN: "no",
+    FRONTIER_AUTH_KEY: "frontier-no",
+    HOME: "/home/test",
+  });
+  assert.equal(child.PATH, "/bin");
+  assert.equal(child.HOME, "/home/test");
+  assert.equal(child.GITHUB_PAT, undefined);
+  assert.equal(child.GITHUB_TOKEN, undefined);
+  assert.equal(child.GH_TOKEN, undefined);
+  assert.equal(child.FRONTIER_AUTH_KEY, undefined);
+});

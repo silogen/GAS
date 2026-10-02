@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
+import { BLOCK_REASON } from "../disposition.js";
 
 function memSink() {
   const events = [];
@@ -380,6 +381,157 @@ test("handleRun: sibling envelope declare is refuse cross_lease_state and does n
     assert.equal(share.event.outcome, "not_run");
     assert.deepEqual(share.event.admission.evidence, []);
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const githubEgress = [{ audience: "github", scopes: ["repo.push"] }];
+
+test("handleRun: malformed git push refuses and never execs AXIS", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-bad-"));
+  let execs = 0;
+  try {
+    const id = identity("sess-bad-push");
+    id.lineage.egress = githubEgress;
+    const out = await handleRun({
+      command: "git push --force origin main",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: { GITHUB_PAT: "pat-value", AXIS_APPROVER: "ops" },
+      exec: async () => {
+        execs += 1;
+        return { code: 0, stdout: "axis", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(execs, 0);
+    assert.match(out.mcpText, /egress refused/);
+    assert.equal(out.mcpText.includes("pat-value"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: git push on empty egress refuses (Remediation)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-rem-"));
+  let execs = 0;
+  try {
+    const id = identity("sess-rem");
+    id.lineage.egress = [];
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: { GITHUB_PAT: "pat-value", AXIS_APPROVER: "ops" },
+      exec: async () => {
+        execs += 1;
+        return { code: 0, stdout: "axis", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(execs, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: Publish git push injects on gateway; AXIS never runs; PAT stripped", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-pub-"));
+  let execs = 0;
+  let forwarded = 0;
+  try {
+    const id = identity("sess-pub");
+    id.lineage.egress = githubEgress;
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: { GITHUB_PAT: "super-secret-pat", AXIS_APPROVER: "ops" },
+      exec: async () => {
+        execs += 1;
+        return { code: 0, stdout: "axis-ran", stderr: "" };
+      },
+      egressForward: async (token) => {
+        forwarded += 1;
+        assert.equal(token, "super-secret-pat");
+        return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
+      },
+    });
+    assert.equal(out.ran, true);
+    assert.equal(execs, 0);
+    assert.equal(forwarded, 1);
+    assert.match(out.mcpText, /pushed/);
+    assert.equal(out.mcpText.includes("super-secret-pat"), false);
+    assert.equal(JSON.stringify(out.event).includes("super-secret-pat"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: curl github.com stays in AXIS (no inject)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-curl-"));
+  let execs = 0;
+  let forwarded = 0;
+  try {
+    const id = identity("sess-curl");
+    id.lineage.egress = githubEgress;
+    const out = await handleRun({
+      command: "curl https://github.com",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: { GITHUB_PAT: "super-secret-pat", AXIS_APPROVER: "ops" },
+      exec: async (cmd) => {
+        execs += 1;
+        assert.equal(cmd, "curl https://github.com");
+        return { code: 1, stdout: "", stderr: "blocked", stdoutRaw: "", stderrRaw: "blocked" };
+      },
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "nope", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, true);
+    assert.equal(execs, 1);
+    assert.equal(forwarded, 0);
+    assert.equal(out.mcpText.includes("super-secret-pat"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: held approval does not unwrap", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-held-"));
+  let forwarded = 0;
+  try {
+    const id = identity("sess-held");
+    id.lineage.egress = githubEgress;
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: { GITHUB_PAT: "super-secret-pat" },
+      exec: async () => ({ code: 0, stdout: "axis", stderr: "" }),
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "pushed", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(forwarded, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

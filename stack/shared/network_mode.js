@@ -3,9 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 // Egress claim → AXIS network class. Envelope stays local power.
-// AXIS YAML on Halo is still `network: block` until the runtime can pin
-// a gateway-only allowlist. This module records the intended mode on the
-// receipt so the egress hop and a later policy file share one decision.
+// Empty egress → block YAML. Any audience → sibling *-gateway.yaml pinned
+// to this gateway's loopback (not github.com, not network: allow).
 
 export const NETWORK_MODE = {
   block: "block",

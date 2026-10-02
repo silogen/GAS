@@ -92,7 +92,7 @@ require_envelope_policy_digests() {
   local here dir p yaml pin expected
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   dir="${AXIS_POLICY_DIR:-$here/../platforms/halo}"
-  for p in readonly execlocal writecapable; do
+  for p in readonly execlocal writecapable readonly-gateway execlocal-gateway writecapable-gateway; do
     yaml="$dir/axis-policy-$p.yaml"
     pin="$dir/axis-policy-$p.digest"
     if [ ! -f "$yaml" ] || [ ! -f "$pin" ]; then
