@@ -6,10 +6,12 @@
 // every audit event carries.
 //
 // Every audit sink implements it: the SQLite ledger (sqlite_sink.js, written
-// by both planes) and the JSONL fallback (gateway/tool_plane/fallback_sink.js).
-// sink_conformance.js checks each one against the behaviour below rather than
-// assuming it, because having the same method names is not the same as
-// keeping these promises.
+// by both planes), the JSONL fallback (gateway/tool_plane/fallback_sink.js) and
+// the Splunk sink (splunk_hec_sink.js), for a witness copy of the ledger; the
+// ledger stays the record. sink_conformance.js checks each one against the
+// behaviour below rather than assuming it, because having the same method
+// names is not the same as keeping these promises. audit_reader.js is the read
+// side: one query for either store.
 //
 // REQUIRED BEHAVIOUR
 //

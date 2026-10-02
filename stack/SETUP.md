@@ -59,6 +59,24 @@ RUN_CC=1 bash platforms/halo/run.sh          # + best-effort Claude-Code-via-Lem
 Steps a–c share one shell: `source platforms/halo/env.sh` once, then everything below
 inherits `HALO_TOOLS`, PATH, `AXIS_POLICY` and the hardening flags.
 
+## 2. Optional pieces
+
+None of these is needed for the loop above, and each is off by default.
+
+**Splunk.** The Splunk sink and the reader need a Splunk with these settings:
+- a main index for the record (`SPLUNK_INDEX`, default `axis`);
+- a HEC token allowed to write only that index, with indexer acknowledgement
+  on, kept in a mode-600 file;
+- a management-port certificate valid for the host the reader uses; for a
+  private CA, point `NODE_EXTRA_CA_CERTS` at it.
+
+The reader's filters use Splunk's search-time JSON extraction, which is on by
+default; if it was turned off, set `KV_MODE = json` for the `axis:*` sourcetypes.
+
+With those, `node scripts/audit_read.mjs --store splunk` reads it, and
+`SPLUNK_LIVE=1` runs `gateway/tool_plane/test/splunk_live.test.js` against it
+(its header lists the variables).
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.

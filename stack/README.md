@@ -145,7 +145,8 @@ stack/
       test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
-    sink_contract.js        the sink interface every audit sink implements (the SQLite ledger, the JSONL fallback)
+    sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
+    splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
   isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
@@ -155,6 +156,7 @@ stack/
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
   run_integration.sh        functional runner: does the governed loop work end-to-end?
   scripts/                  posters, e2e runners, policy-digest + gating attestation gates
+    audit_read.mjs          read events back from SQLite or Splunk with the same filters
   artifacts/                test outputs
 ```
 
@@ -298,6 +300,14 @@ This two-process seam is locked at the code level by
 | `SANDBOX_PROFILE` | `standard` | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. |
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
+
+### Splunk (`scripts/audit_read.mjs`, optional)
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `SPLUNK_SEARCH_URL` | _(unset)_ | Splunk's management API, for reading back |
+| `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
+| `SPLUNK_INDEX` | `axis` | the main index |
 
 ### Inference plane
 
