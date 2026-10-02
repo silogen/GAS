@@ -1,0 +1,412 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Lemonade telemetry proxy — the client-side INFERENCE-plane audit choke point.
+//
+// A transparent HTTP reverse proxy in front of the local Lemonade server. The
+// agent host (Claude Code / gaia) points its ANTHROPIC_BASE_URL / LEMONADE_BASE_URL
+// at this proxy instead of directly at Lemonade. Every request is forwarded
+// byte-for-byte to the upstream; the proxy never alters the data path. On the
+// side it:
+//   1. identity    — emit llm.session_start once; assign a per-request seq.
+//   2. route       — consult the vLLM Semantic Router (consult-only) and escalate
+//                    hard prompts to the frontier tier; simple prompts stay local.
+//   3. forward     — proxy method/path/headers/body to the chosen upstream,
+//                    streaming the response back to the client while tee-ing it.
+//   4. audit       — build an llm.request event (identity + model + timing +
+//                    token counts + routing + gpu) -> a local SQLite DB.
+// On shutdown emit llm.session_end.
+//
+// The request-handling logic is packaged as `createInferenceProxy(...)` so BOTH
+// the standalone proxy (this file's default instance) AND the unified gateway
+// (gateway/unified_server.js) run the exact same inference pipeline — router,
+// frontier escalation, Lemonade forwarding, GPU telemetry, SSE/translate, and
+// llm.request events. The unified gateway passes `onTurnClassified` to feed its
+// in-memory per-turn envelope seam.
+
+import http from "node:http";
+
+import { ProxyIdentity } from "./identity.js";
+import { SemanticRouterClient } from "./router.js";
+import { TraceState, newTraceId } from "./trace.js";
+import { sampleGpu, gpuBlock } from "./gpu.js";
+import {
+  SqliteLlmEventSink,
+  buildLlmSessionStart,
+  buildLlmSessionEnd,
+  buildLlmRequest,
+  buildTurnClassified,
+} from "./sqlite_events.js";
+import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
+import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
+import { classifyTurn } from "./turn_classify.js";
+
+function parseJsonEnv(v) {
+  if (!v) return {};
+  try {
+    const o = JSON.parse(v);
+    return o && typeof o === "object" ? o : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Build an inference-plane proxy over a config/env. Returns the HTTP request
+ * `handle`, plus lifecycle hooks and the resolved cfg/identity/sink.
+ *
+ * @param {{
+ *   env?: object,
+ *   sink?: object|null,                 // share a sink (unified gateway); else owns one
+ *   onTurnClassified?: ((session: string, turn: number, cls: object) => void)|null,
+ * }} [opts]
+ */
+export function createInferenceProxy({ env = process.env, sink = null, onTurnClassified = null } = {}) {
+  const cfg = {
+    port: Number(env.LEMON_PROXY_PORT || 13399),
+    upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
+    auditDb: env.AUDIT_DB || "./audit.db",
+    routerEnabled: env.LEMON_ROUTER === "on",
+    routerUrl: env.SEMANTIC_ROUTER_URL || "http://127.0.0.1:8088",
+    forceFrontier: env.LEMON_FORCE_FRONTIER === "1",
+    routerClassifyInput: env.LEMON_ROUTER_CLASSIFY_INPUT === "last_user" ? "last_user" : "full",
+    routerClassifyTimeoutMs: Number(env.ROUTER_CLASSIFY_TIMEOUT_MS || 0) || undefined,
+    classifyEnabled: env.LEMON_CLASSIFY === "on",
+    translateLocal: env.LEMON_TRANSLATE_LOCAL === "1",
+    lemonadeOpenAIPath: env.LEMONADE_OPENAI_PATH || "/api/v1/chat/completions",
+    localModel: env.LEMON_MODEL || "Qwen3-Coder-30B-A3B-Instruct-GGUF",
+    frontierUpstream: (env.FRONTIER_UPSTREAM || "https://api.anthropic.com").replace(/\/+$/, ""),
+    frontierModel: env.FRONTIER_MODEL || "claude-opus-4-8",
+    frontierAuthHeader: env.FRONTIER_AUTH_HEADER || "x-api-key",
+    frontierAuthKey:
+      env.FRONTIER_AUTH_KEY ||
+      env.GATEWAY_KEY ||
+      ((env.FRONTIER_AUTH_HEADER || "x-api-key") === "x-api-key" ? env.ANTHROPIC_API_KEY : "") ||
+      "",
+    frontierExtraHeaders: parseJsonEnv(env.FRONTIER_EXTRA_HEADERS),
+  };
+
+  const identity = new ProxyIdentity(env);
+  // This plane is the trace authority: it sees the user prompt, so it detects a
+  // new turn and mints a trace.
+  const traceState = new TraceState(identity.session, env);
+  const sessionTrace = { trace_id: newTraceId() };
+  const router = new SemanticRouterClient({
+    enabled: cfg.routerEnabled,
+    apiUrl: cfg.routerUrl,
+    frontierModel: cfg.frontierModel,
+    timeoutMs: cfg.routerClassifyTimeoutMs,
+  });
+  // Frontier escalation needs a configured key; without it a "frontier" decision
+  // routes local (fail-safe) but is recorded so the operator sees the gap.
+  const frontierReady = Boolean(cfg.frontierAuthKey);
+  const ownSink = !sink;
+  const theSink = sink || new SqliteLlmEventSink({ dbPath: cfg.auditDb });
+
+  const MESSAGE_PATHS = ["/v1/messages", "/v1/chat/completions"];
+  const isMessageEndpoint = (url) => MESSAGE_PATHS.some((p) => url.split("?")[0].endsWith(p));
+
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => resolve(Buffer.concat(chunks)));
+      req.on("error", reject);
+    });
+  }
+
+  const STRIP_REQ = new Set(["host", "content-length", "accept-encoding", "connection"]);
+  const STRIP_RES = new Set(["content-length", "content-encoding", "transfer-encoding", "connection"]);
+
+  function forwardReqHeaders(req) {
+    const h = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!STRIP_REQ.has(k.toLowerCase())) h[k] = v;
+    }
+    h["accept-encoding"] = "identity";
+    return h;
+  }
+
+  async function ensureStarted() {
+    if (identity.start()) {
+      theSink.emit(buildLlmSessionStart(identity, sessionTrace));
+    }
+  }
+
+  async function handle(req, res) {
+    const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
+    const url = req.url || "/";
+    const audited = req.method === "POST" && isMessageEndpoint(url);
+
+    if (!audited) {
+      await proxyPassthrough(req, res, url, bodyBuf);
+      return;
+    }
+
+    await ensureStarted();
+    const seq = identity.nextSeq();
+    const started = Date.now();
+    const endpoint = url.split("?")[0];
+
+    let reqInfo = { model: "unknown", stream: false, messages: 0, promptText: "" };
+    let reqBody = null;
+    try {
+      reqBody = JSON.parse(bodyBuf.toString("utf8") || "{}");
+      reqInfo = extractRequest(reqBody);
+    } catch {
+      /* non-JSON body: forward anyway, telemetry stays coarse */
+    }
+
+    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody));
+    const trace = newTurn ? traceState.startTurn() : traceState.ensure();
+
+    // On a new turn, classify the prompt into ONE envelope. Write the proposal to
+    // the ledger (audit) AND hand it to onTurnClassified (the unified gateway's
+    // in-memory seam). Classify the LAST user message, not the full prompt (whose
+    // harness boilerplate would drown out the user's ask). Fail-closed.
+    if (cfg.classifyEnabled && newTurn) {
+      try {
+        const classifyText = reqInfo.lastUserText || reqInfo.promptText;
+        const cls = await classifyTurn(classifyText, env);
+        theSink.emit(buildTurnClassified(identity, trace, cls));
+        onTurnClassified?.(identity.session, trace.turn ?? 0, cls);
+      } catch (e) {
+        console.error("[lemon-proxy] turn classify failed:", e.message || e);
+      }
+    }
+
+    // Routing decision (vLLM Semantic Router, consult-only). Escalate to the
+    // frontier tier only when the router says so AND a frontier key exists;
+    // otherwise stay on local Lemonade. LEMON_FORCE_FRONTIER=1 bypasses the router.
+    let routed;
+    if (cfg.forceFrontier) {
+      routed = { enabled: false, reachable: false, tier: "frontier", decision: "forced-frontier", complexity: null, selectedModel: cfg.frontierModel, classifyMs: null };
+    } else {
+      const classifyText = cfg.routerClassifyInput === "last_user" ? reqInfo.lastUserText : reqInfo.promptText;
+      routed = await router.route(classifyText);
+    }
+    const escalate = routed.tier === "frontier" && frontierReady;
+    const upstreamBase = escalate ? cfg.frontierUpstream : cfg.upstream;
+    routed.upstream = upstreamBase;
+    if (routed.tier === "frontier" && !frontierReady) routed.tier = "local";
+
+    // GPU consumption is only meaningful for LOCAL inference (frontier is cloud).
+    const gpuStart = escalate ? null : sampleGpu();
+
+    const fwdHeaders = forwardReqHeaders(req);
+    let fwdBody = bodyBuf.length ? bodyBuf : undefined;
+    if (escalate) {
+      fwdHeaders[cfg.frontierAuthHeader] = cfg.frontierAuthKey;
+      for (const [k, v] of Object.entries(cfg.frontierExtraHeaders)) fwdHeaders[k] = v;
+      try {
+        const obj = JSON.parse(bodyBuf.toString("utf8") || "{}");
+        obj.model = cfg.frontierModel;
+        fwdBody = Buffer.from(JSON.stringify(obj));
+      } catch {
+        /* non-JSON body: forward as-is */
+      }
+    }
+
+    // LOCAL-tier Anthropic->OpenAI translation (opt-in). Only when NOT escalating.
+    const translate = cfg.translateLocal && !escalate;
+    let targetUrl = `${upstreamBase}${url}`;
+    if (translate) {
+      targetUrl = `${upstreamBase}${cfg.lemonadeOpenAIPath}`;
+      fwdHeaders["content-type"] = "application/json";
+      if (reqBody) {
+        try {
+          fwdBody = Buffer.from(JSON.stringify(anthropicToOpenAI(reqBody, cfg.localModel)));
+        } catch {
+          /* fall back to the original body */
+        }
+      }
+    }
+
+    const routeHeaders = {
+      "x-lemon-router": routed.enabled ? "on" : "off",
+      "x-lemon-tier": routed.tier || "local",
+    };
+    if (routed.selectedModel) routeHeaders["x-lemon-selected-model"] = routed.selectedModel;
+    if (routed.complexity) routeHeaders["x-lemon-complexity"] = routed.complexity;
+
+    let upstream;
+    try {
+      upstream = await fetch(targetUrl, { method: req.method, headers: fwdHeaders, body: fwdBody });
+    } catch (err) {
+      const durationMs = Date.now() - started;
+      theSink.emit(
+        buildLlmRequest({
+          identity, seq,
+          model: escalate ? cfg.frontierModel : reqInfo.model,
+          requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+          messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+          decision: "unknown", result: { status: 502, durationMs },
+          routing: routed, trace,
+          gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
+        }),
+      );
+      res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
+      return;
+    }
+
+    const resHeaders = { ...routeHeaders };
+    upstream.headers.forEach((v, k) => {
+      if (!STRIP_RES.has(k.toLowerCase())) resHeaders[k] = v;
+    });
+
+    const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
+    let raw;
+    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null };
+
+    if (translate && upstream.ok) {
+      const oaiRaw = await upstream.text().catch(() => "");
+      let clientBody;
+      if (upstreamIsSSE) {
+        const meta = {};
+        clientBody = openAISSEtoAnthropic(oaiRaw, reqInfo.model, meta);
+        resHeaders["content-type"] = "text/event-stream";
+        parsed = parseAnthropicSSE(clientBody);
+        if (!parsed.completionText && meta.completionText) parsed.completionText = meta.completionText;
+      } else {
+        let oai = {};
+        try { oai = JSON.parse(oaiRaw || "{}"); } catch { /* best-effort */ }
+        const anth = openAIToAnthropic(oai, reqInfo.model);
+        clientBody = JSON.stringify(anth);
+        resHeaders["content-type"] = "application/json";
+        parsed = extractResponseJson(anth);
+        if (!parsed.completionText) {
+          const src = extractResponseJson(oai);
+          if (src.completionText) parsed.completionText = src.completionText;
+        }
+      }
+      res.writeHead(upstream.status, resHeaders);
+      res.write(clientBody);
+      res.end();
+      raw = clientBody;
+    } else {
+      res.writeHead(upstream.status, resHeaders);
+      raw = await streamAndCollect(upstream, res);
+      try {
+        parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
+      } catch {
+        /* best-effort */
+      }
+    }
+
+    const durationMs = Date.now() - started;
+    const decision = upstream.status < 400 ? "allow" : "unknown";
+    const gpu = gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs);
+
+    theSink.emit(
+      buildLlmRequest({
+        identity, seq,
+        model: escalate ? cfg.frontierModel : reqInfo.model,
+        requestedModel: reqInfo.model, endpoint: url.split("?")[0],
+        stream: reqInfo.stream, messages: reqInfo.messages,
+        promptChars: reqInfo.promptText.length, decision,
+        result: {
+          status: upstream.status, durationMs,
+          promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
+          completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
+        },
+        routing: routed, trace, gpu,
+      }),
+    );
+  }
+
+  async function streamAndCollect(upstream, res) {
+    const chunks = [];
+    if (!upstream.body) {
+      const txt = await upstream.text().catch(() => "");
+      if (txt) res.write(txt);
+      res.end();
+      return txt;
+    }
+    const reader = upstream.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        chunks.push(buf);
+        res.write(buf);
+      }
+    } catch {
+      /* client/upstream hangup: end with what we have */
+    }
+    res.end();
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  async function proxyPassthrough(req, res, url, bodyBuf) {
+    try {
+      const upstream = await fetch(`${cfg.upstream}${url}`, {
+        method: req.method,
+        headers: forwardReqHeaders(req),
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf.length ? bodyBuf : undefined,
+      });
+      const resHeaders = {};
+      upstream.headers.forEach((v, k) => {
+        if (!STRIP_RES.has(k.toLowerCase())) resHeaders[k] = v;
+      });
+      res.writeHead(upstream.status, resHeaders);
+      await streamAndCollect(upstream, res);
+    } catch (err) {
+      res.writeHead(502, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String(err) }));
+    }
+  }
+
+  function shutdown() {
+    if (identity.end()) {
+      theSink.emit(buildLlmSessionEnd(identity, sessionTrace));
+    }
+    if (ownSink) theSink.close();
+  }
+
+  return { handle, ensureStarted, shutdown, cfg, identity, traceState, sink: theSink, frontierReady };
+}
+
+// ── Standalone default instance (two-process inference plane) ──
+// Instantiated ONLY when THIS file is the entrypoint; importing this module for
+// createInferenceProxy (the unified gateway, whose own file also ends in
+// "server.js") has no side effects.
+function invokedAsMain() {
+  try {
+    return process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
+  } catch {
+    return false;
+  }
+}
+if (invokedAsMain()) {
+  const _default = createInferenceProxy();
+  const server = http.createServer((req, res) => {
+    _default.handle(req, res).catch((err) => {
+      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String(err) }));
+    });
+  });
+  const shutdown = () => {
+    _default.shutdown();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1000).unref();
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  server.listen(_default.cfg.port, "127.0.0.1", () => {
+    const bound = server.address().port;
+    const c = _default.cfg;
+    const routerDesc = c.routerEnabled
+      ? `on(${c.routerUrl} -> frontier ${c.frontierModel}@${c.frontierUpstream}${_default.frontierReady ? "" : " NO-KEY"})`
+      : "off";
+    process.stderr.write(
+      `[lemonade-proxy] listening on http://127.0.0.1:${bound} -> ${c.upstream} ` +
+        `(audit_db=${c.auditDb}, router=${routerDesc}, force_frontier=${c.forceFrontier}, ` +
+        `classify=${c.routerClassifyInput}, translate_local=${c.translateLocal}, session=${_default.identity.session})\n`,
+    );
+    process.stdout.write(`LEMON_PROXY_URL=http://127.0.0.1:${bound}\n`);
+  });
+}

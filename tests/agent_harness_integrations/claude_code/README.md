@@ -9,7 +9,7 @@ SPDX-License-Identifier: MIT
 Solves one real **SWE-bench** instance (`pallets__flask-5014`) through the **client-side**
 governance loop and proves every tool call is audited end-to-end in a local **SQLite audit DB**.
 
-It uses the same control/audit plane as the rest of the blueprint (`axis_mcp_connector`, the AXIS
+It uses the same control/audit plane as the rest of the blueprint (`gateway/tool_plane`, the AXIS
 sandbox as the sole enforcement layer, a local SQLite audit DB) and points it at a real coding task.
 This is the single-machine version: there is **no orchestrator and no rack control plane** — the
 connector runs each command locally under AXIS and writes the audit event straight to SQLite.
@@ -60,7 +60,7 @@ Set **one** of these (the runner exits with a how-to if neither is set):
 
 ## Reuse (no duplication)
 
-- `../../../stack/axis_mcp_connector/` — connector + the connector unit tests (unchanged)
+- `../../../stack/gateway/tool_plane/` — connector + the connector unit tests (unchanged)
 - `../../lib/audit_db.sh` — shared SQLite audit-DB read-back helpers
 - `./task/instance.json` + `grade.sh` — the task definition + deterministic grader (vendored)
 

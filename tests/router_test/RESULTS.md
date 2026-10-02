@@ -11,7 +11,7 @@ Artifacts: `artifacts/node_run/`.
 
 ## Local (pre-flight, laptop)
 
-- Proxy unit tests: **37/37** (`cd ../../stack/lemonade_proxy && node --test`)
+- Proxy unit tests: **37/37** (`cd ../../stack && node --test 'gateway/inference_plane/**/*.test.js'`)
   — plus `router.test.js`, server routing tests, and `cross_plane_session.test.js`.
 - A/B probe unit tests: **12/12** (`python3 -m pytest test_router_ab_probe.py`).
   (Skipped on the node — pytest not installed there; verified off-node.)

@@ -40,6 +40,10 @@ export function resolveLineage(env = {}, { user, wallet } = {}) {
   const lease_epoch = parseEpoch(env.AXIS_LEASE_EPOCH);
   const actor = trimOrNull(env.AXIS_ACTOR) || user || "unknown";
   const principal = trimOrNull(env.AXIS_PRINCIPAL) || actor;
+  // Envelope (capability class) may be presented by a harness-spawned
+  // sub-session (AXIS_ENVELOPE); otherwise it is filled from the lease row when
+  // the broker binds the lease. policy_digest is stamped at policy selection.
+  const envelope = trimOrNull(env.AXIS_ENVELOPE);
   return {
     campaign_id,
     node_id,
@@ -49,6 +53,8 @@ export function resolveLineage(env = {}, { user, wallet } = {}) {
     actor,
     principal,
     parent_lease_id,
+    envelope,
+    policy_digest: null,
   };
 }
 

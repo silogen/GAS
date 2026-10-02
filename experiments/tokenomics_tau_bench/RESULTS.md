@@ -21,7 +21,7 @@ SPDX-License-Identifier: MIT
 | **Frontier model** | `claude-opus-4-8` via an Anthropic-compatible gateway, $5.00/1M in · $25.00/1M out |
 | **Local model** | `Qwen3-Coder-30B-A3B-Instruct-GGUF` (Q4_K_M, 18.6 GB, MoE ~3B active), ctx=200K, on the llama.cpp CPU backend (CPU node) / Lemonade iGPU (Halo) |
 | **Semantic router** | vLLM semantic-router, difficulty-based classify API, consult-only |
-| **Proxy** | `stack/lemonade_proxy` — routes calls, captures telemetry |
+| **Proxy** | `stack/gateway/inference_plane` — routes calls, captures telemetry |
 
 ---
 
@@ -29,8 +29,8 @@ SPDX-License-Identifier: MIT
 
 | Arm | Description |
 |-----|-------------|
-| **A (router-on)** | τ-bench agent → `lemonade_proxy` (`LEMON_ROUTER=on`) → per-turn classify → local Qwen3-30B OR frontier Opus 4.8 |
-| **B (frontier-only)** | τ-bench agent → `lemonade_proxy` (`LEMON_FORCE_FRONTIER=1`) → every call → Opus 4.8 |
+| **A (router-on)** | τ-bench agent → `gateway/inference_plane` (`LEMON_ROUTER=on`) → per-turn classify → local Qwen3-30B OR frontier Opus 4.8 |
+| **B (frontier-only)** | τ-bench agent → `gateway/inference_plane` (`LEMON_FORCE_FRONTIER=1`) → every call → Opus 4.8 |
 
 Both arms use `--temperature 1` (required for Opus 4.8), `--agent-strategy tool-calling`, `--user-strategy llm` (simulated user also uses Opus 4.8 through the proxy).
 

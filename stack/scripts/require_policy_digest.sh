@@ -84,6 +84,32 @@ require_policy_digest_agreed() {
   return 0
 }
 
+# Verify every envelope policy (ReadOnly/ExecuteLocal/WriteCapable) against its
+# sibling .digest pin. Each lease runs under one of these at admission time, so
+# all three must match their pins before any job starts — H0 generalised to the
+# N-policy set. A single mismatch aborts.
+require_envelope_policy_digests() {
+  local here dir p yaml pin expected
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  dir="${AXIS_POLICY_DIR:-$here/../platforms/halo}"
+  for p in readonly execlocal writecapable; do
+    yaml="$dir/axis-policy-$p.yaml"
+    pin="$dir/axis-policy-$p.digest"
+    if [ ! -f "$yaml" ] || [ ! -f "$pin" ]; then
+      echo "[policy-digest] FATAL: envelope policy or pin missing for '$p' ($yaml)" >&2
+      return 1
+    fi
+    expected="$(grep -E '^sha256:[0-9a-f]{64}' "$pin" | head -1 | tr -d '\r')"
+    if ! node "$here/hash_policy.mjs" --check "$yaml" "$expected" >/dev/null; then
+      echo "[policy-digest] FATAL: envelope '$p' digest mismatch — do not start" >&2
+      return 1
+    fi
+    echo "[policy-digest] OK envelope=$p actual=$expected" >&2
+  done
+  return 0
+}
+
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   require_policy_digest_agreed || exit 1
+  require_envelope_policy_digests || exit 1
 fi

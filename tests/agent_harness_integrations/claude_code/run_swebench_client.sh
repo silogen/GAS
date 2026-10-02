@@ -11,7 +11,7 @@
 #                   ->  SQLite audit DB (local file)
 #
 # Reuses by relative path (no copies of connector logic):
-#   ../../../stack/axis_mcp_connector  (connector + unit tests)
+#   ../../../stack/gateway/tool_plane  (connector + unit tests)
 #   ./task/{instance.json,grade.sh}   (vendored SWE-bench task)
 #
 # Stages:
@@ -37,8 +37,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ART="$HERE/artifacts"; mkdir -p "$ART"
 CSI="$(cd "$HERE/../../../stack" && pwd)"
 SWE="$(cd "$HERE/task" && pwd)"
-CONN="$CSI/axis_mcp_connector"
-SERVER="$CONN/src/server.js"
+CONN="$CSI/gateway/tool_plane"
+SERVER="$CONN/server.js"
 INSTANCE="$SWE/instance.json"
 
 # --- inference plane ---------------------------------------------------------
@@ -94,13 +94,13 @@ command -v "$AXIS_BIN" >/dev/null 2>&1 && log "axis: $(command -v "$AXIS_BIN")" 
 command -v git >/dev/null 2>&1   || { log "FATAL: git not found"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { log "FATAL: python3 not found"; exit 2; }
 
-if [ ! -d "$CONN/node_modules/@modelcontextprotocol" ]; then
-  log "installing connector npm deps"
-  ( cd "$CONN" && npm install --no-audit --no-fund ) >"$ART/npm_install.log" 2>&1 \
-    || { log "FATAL: connector npm install failed"; exit 2; }
+if [ ! -d "$CSI/node_modules/@modelcontextprotocol" ]; then
+  log "installing npm deps"
+  ( cd "$CSI" && npm install --no-audit --no-fund ) >"$ART/npm_install.log" 2>&1 \
+    || { log "FATAL: npm install failed"; exit 2; }
 fi
-( cd "$CONN" && node --test ) >"$ART/unit_tests.log" 2>&1
-check "connector unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
+( cd "$CSI" && node --test 'gateway/**/*.test.js' ) >"$ART/unit_tests.log" 2>&1
+check "gateway unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
 ( cd "$CSI/scripts" && python3 -m unittest test_check_stream_json_gating.py ) >"$ART/gating_parser_tests.log" 2>&1 \
   || { log "FATAL: stream-json gating parser tests failed"; tail -20 "$ART/gating_parser_tests.log"; exit 2; }
 check "inference access configured" "[ -n \"${INFER_AUTH_HEADER:-}\" ]"

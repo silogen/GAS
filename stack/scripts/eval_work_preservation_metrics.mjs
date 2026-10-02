@@ -19,7 +19,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const require = createRequire(join(HERE, "../axis_mcp_connector/package.json"));
+const require = createRequire(join(HERE, "../package.json"));
 const Database = require("better-sqlite3");
 
 function fail(msg) {

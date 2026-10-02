@@ -1,0 +1,446 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Desk broker: the only authority writer for AUDIT_DB.
+// Gateway presents identity + command_id. This module commits STATE +
+// authority-chain extend + EVENTS intent, then returns a receipt.
+// No receipt → handleRun must not call AXIS.
+//
+// Wallet is a gateway disk pointer, not this writer. Catalog + Jev select
+// labels; commitCatalogChildren is the only mint of those child leases.
+// Broker allocates the root (commitLineageStart) and handle_id. Caller does
+// not mint the root. presented id is lookup, not mint. Missing presented id
+// is unknown_lease — never upsert. expected_epoch is last granted, not a GET
+// echo. Gateway-chosen AXIS_HANDLE_ID is ignored. Not in this module: L3 quote.
+
+import { randomUUID } from "node:crypto";
+import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
+import { ENVELOPE, selectPolicyForEnvelope } from "../../shared/envelope_policy.js";
+import {
+  auditRequired,
+  envFlag,
+  planAdmission,
+} from "./disposition.js";
+
+export function runCommandId(session, seq, nonce = "") {
+  return nonce ? `run:${session}:${nonce}:${seq}` : `run:${session}:${seq}`;
+}
+
+function storeDown(result) {
+  return (
+    result && result.ok === false && result.code === LEASE_CODE.store_unavailable
+  );
+}
+
+function blockedAdmit(env, extra = {}) {
+  return planAdmission({
+    sinkOk: extra.sinkOk !== false,
+    auditRequired: auditRequired(env),
+    policyWouldDeny: extra.policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+    guardUnavailable: extra.guardUnavailable === true,
+    requireApproval:
+      extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+    leaseRevoked: extra.leaseRevoked === true,
+    unknownLease: extra.unknownLease === true,
+    staleEpoch: extra.staleEpoch === true,
+    crossLeaseState: extra.crossLeaseState === true,
+    policyDigest: extra.policyDigest ?? null,
+    approver: extra.approver ?? null,
+  });
+}
+
+/**
+ * Session start: omit lease_id → broker-allocated UUID v4 root (parent=null,
+ * epoch=1, campaign_id = that id). Presented id → lookup. Missing presented
+ * id → refuse, not mint. Already bound → no GET-echo of epoch.
+ * Returns null when the sink is not a ledger (unit-test memSink).
+ */
+export function commitLineageStart(sink, { identity, env = {} } = {}) {
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
+    return null;
+  }
+  if (!identity) {
+    return {
+      ok: false,
+      minted: false,
+      lookup: false,
+      lease: null,
+      code: LEASE_CODE.invalid_op,
+    };
+  }
+  if (identity.lineageBound) {
+    return {
+      ok: true,
+      minted: false,
+      lookup: true,
+      lease: {
+        lease_id: identity.lineage.lease_id,
+        parent_lease_id: identity.lineage.parent_lease_id ?? null,
+        lease_epoch: identity.lineage.lease_epoch,
+        state: null,
+      },
+      code: "ok",
+    };
+  }
+  const presented = identity.lineage.lease_id;
+  const parent_lease_id = identity.lineage.parent_lease_id ?? null;
+
+  return sink.runInWriteTx(() => {
+    if (presented) {
+      const row = sink.leases()?.get(presented) ?? null;
+      if (!row) {
+        return {
+          ok: false,
+          minted: false,
+          lookup: false,
+          lease: null,
+          code: LEASE_CODE.not_found,
+        };
+      }
+      identity.bindLease(row);
+      return { ok: true, minted: false, lookup: true, lease: row, code: "ok" };
+    }
+    if (parent_lease_id) {
+      return {
+        ok: false,
+        minted: false,
+        lookup: false,
+        lease: null,
+        code: LEASE_CODE.invalid_op,
+      };
+    }
+    const lease_id = randomUUID();
+    const mint = sink.applyLeaseNested({
+      command_id: env.AXIS_LEASE_MINT_COMMAND_ID || `mint:${lease_id}`,
+      op: LEASE_OP.mint,
+      lease_id,
+      parent_lease_id: null,
+    });
+    if (storeDown(mint)) {
+      return {
+        ok: false,
+        minted: false,
+        lookup: false,
+        lease: null,
+        code: LEASE_CODE.store_unavailable,
+      };
+    }
+    if (!mint?.ok) {
+      return {
+        ok: false,
+        minted: false,
+        lookup: false,
+        lease: mint?.lease ?? null,
+        code: mint?.code || LEASE_CODE.invalid_op,
+      };
+    }
+    identity.bindLease(mint.lease);
+    identity.lineage.campaign_id = mint.lease.lease_id;
+    return {
+      ok: true,
+      minted: true,
+      lookup: false,
+      lease: mint.lease,
+      code: "ok",
+    };
+  });
+}
+
+/**
+ * One SQLite write: renew (STATE + authority_history + lease_commands),
+ * optional M1 envelope, then EVENTS intent when the call may run.
+ * Does not mint the root. Returns null when the sink is not a ledger.
+ */
+export function commitRunAdmit(sink, args) {
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
+    return null;
+  }
+  const {
+    identity,
+    seq,
+    env = {},
+    argvRedacted,
+    trace = null,
+    shareRequest = null,
+    stateRoot = null,
+    policyWouldDeny = false,
+    guardUnavailable = false,
+    requireApproval = false,
+    policyDigest = null,
+    approver = null,
+  } = args;
+  const command_id = runCommandId(identity.session, seq, identity.runNonce);
+  const lease_id = identity.lineage.lease_id;
+  const flags = {
+    policyWouldDeny,
+    guardUnavailable,
+    requireApproval,
+    policyDigest,
+    approver,
+  };
+
+  return sink.runInWriteTx(() => {
+    if (!lease_id) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: false,
+        unknownLease: true,
+        staleEpoch: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, unknownLease: true }),
+      };
+    }
+    const row = sink.leases()?.get(lease_id) ?? null;
+    if (!row) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: false,
+        unknownLease: true,
+        staleEpoch: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, unknownLease: true }),
+      };
+    }
+    const renew = sink.applyLeaseNested({
+      command_id:
+        env.AXIS_LEASE_RENEW_COMMAND_ID ||
+        `renew:${identity.session}:${identity.runNonce || ""}:${seq}`,
+      op: LEASE_OP.renew,
+      lease_id,
+      expected_epoch: identity.lineage.lease_epoch,
+    });
+    if (storeDown(renew)) {
+      return {
+        authorityStoreOk: false,
+        leaseRevoked: false,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+      };
+    }
+    if (!renew.ok) {
+      const stale = renew.code === LEASE_CODE.epoch_mismatch;
+      const missing = renew.code === LEASE_CODE.not_found;
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: !stale && !missing,
+        unknownLease: missing,
+        staleEpoch: stale,
+        crossLeaseState: false,
+        receipt: null,
+        admission: blockedAdmit(env, {
+          ...flags,
+          leaseRevoked: !stale && !missing,
+          unknownLease: missing,
+          staleEpoch: stale,
+        }),
+      };
+    }
+    identity.lineage.lease_epoch = renew.lease.lease_epoch;
+
+    let crossLeaseState = false;
+    if (shareRequest) {
+      if (typeof sink.declareEnvelope !== "function") {
+        return {
+          authorityStoreOk: false,
+          leaseRevoked: false,
+          crossLeaseState: false,
+          receipt: null,
+          admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+        };
+      }
+      const declared = sink.declareEnvelope({
+        writer_lease_id: identity.lineage.lease_id,
+        name: shareRequest.name,
+        audience: shareRequest.audience,
+        sourceRelPath: shareRequest.sourceRelPath,
+        stateRoot,
+      });
+      if (declared.code === ENVELOPE_CODE.store_unavailable) {
+        return {
+          authorityStoreOk: false,
+          leaseRevoked: false,
+          crossLeaseState: false,
+          receipt: null,
+          admission: blockedAdmit(env, { ...flags, sinkOk: false }),
+        };
+      }
+      if (!declared.ok) crossLeaseState = true;
+    }
+
+    const admission = planAdmission({
+      sinkOk: true,
+      auditRequired: auditRequired(env),
+      policyWouldDeny:
+        policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      leaseRevoked: false,
+      crossLeaseState,
+      policyDigest,
+      approver,
+    });
+
+    if (!admission.run) {
+      return {
+        authorityStoreOk: true,
+        leaseRevoked: false,
+        staleEpoch: false,
+        crossLeaseState,
+        receipt: null,
+        admission,
+      };
+    }
+
+    if (typeof sink.insertHandleNested !== "function") {
+      throw new Error("handle store unavailable");
+    }
+    const handle_id = sink.insertHandleNested({
+      handle_id: randomUUID(),
+      lease_id,
+      tenant: identity.tenant,
+      fingerprint: command_id,
+      harness_id:
+        String(env.AXIS_HARNESS_ID || "").trim() || identity.policyId || null,
+      command_id,
+      lease_epoch: identity.lineage.lease_epoch,
+    });
+
+    sink.insertEvent({
+      event: "axis.toolcall.intent",
+      time: Date.now() / 1000,
+      command_id,
+      handle_id,
+      seq,
+      lease_id,
+      lease_epoch: identity.lineage.lease_epoch,
+      identity: identity.identityBlock(),
+      command: { seq, argv_redacted: argvRedacted },
+      admission: admission.policyAdmission,
+      trace_id: trace?.trace_id ?? null,
+    });
+
+    return {
+      authorityStoreOk: true,
+      leaseRevoked: false,
+      staleEpoch: false,
+      crossLeaseState,
+      receipt: {
+        command_id,
+        handle_id,
+        lease_id,
+        lease_epoch: identity.lineage.lease_epoch,
+        seq,
+      },
+      admission,
+    };
+  });
+}
+
+/**
+ * Mint the per-turn child lease under the durable work-root. The proxy PROPOSES
+ * the envelope (an EVENTS-plane row); this is the only place it becomes STATE —
+ * the broker GRANTS, and it derives the approval requirement from the ENVELOPE
+ * itself (it does NOT trust the proposal plane's `approval` field): WriteCapable
+ * requires an explicit `approver`; without one the turn is DOWNGRADED to ReadOnly
+ * (fail-closed) but still minted, so every turn has its own attributable lease at
+ * the GRANTED envelope. The policy digest is computed (and H0-verified) for the
+ * effective envelope here — a stale/forged caller digest is never trusted. A
+ * revoked/draining root makes the mint fail parent_not_active (the cascade),
+ * which holds the turn.
+ *
+ * @returns {{minted:boolean, held:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
+ *   null when the sink is not a ledger (unit-test memSink).
+ */
+export function commitTurnChild(sink, {
+  identity,
+  envelope,
+  approval = null,
+  approver = null,
+  parent_lease_id = null,
+  env = process.env,
+} = {}) {
+  // Derive the hold from the envelope, not the proposal plane. WriteCapable (and
+  // any require_approval proposal) needs an explicit approver; else downgrade.
+  let effective = envelope ?? ENVELOPE.ReadOnly;
+  let held = false;
+  if ((effective === ENVELOPE.WriteCapable || approval === "require_approval") && !approver) {
+    effective = ENVELOPE.ReadOnly;
+    held = true;
+  }
+  if (!sink?.ok?.() || typeof sink.applyLeaseCommand !== "function") return null;
+  const parent =
+    parent_lease_id ||
+    identity?.lineage?.campaign_id ||
+    identity?.lineage?.lease_id ||
+    null;
+  if (!parent) {
+    return { minted: false, held: true, lease: null, reason: "no_root" };
+  }
+  // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
+  const sel = selectPolicyForEnvelope(effective, env, {});
+  const lease_id = randomUUID();
+  const mint = sink.applyLeaseCommand({
+    command_id: `mint:${lease_id}`,
+    op: LEASE_OP.mint,
+    lease_id,
+    parent_lease_id: parent,
+    envelope: sel.envelope,
+    policy_digest: sel.policyDigest,
+  });
+  if (!mint?.ok) {
+    return {
+      minted: false,
+      held: true,
+      lease: mint?.lease ?? null,
+      reason: mint?.code || "mint_failed",
+    };
+  }
+  return { minted: true, held, envelope: sel.envelope, policyDigest: sel.policyDigest, lease: mint.lease };
+}
+
+/**
+ * Apply catalog mint decisions. Selector scores are not a grant.
+ * require_approval and fold never get a lease_id. Broker allocates ids.
+ */
+export function commitCatalogChildren(sink, {
+  parent_lease_id,
+  decisions,
+  leaseIdFor = null,
+} = {}) {
+  if (!parent_lease_id || !Array.isArray(decisions)) return [];
+  const apply = typeof sink?.applyLeaseCommand === "function"
+    ? (cmd) => sink.applyLeaseCommand(cmd)
+    : null;
+  return decisions.map((d) => {
+    if (!d?.mint) {
+      return { ...d, lease_id: null };
+    }
+    if (!apply) {
+      return { ...d, lease_id: null, reason: d.reason || "store_unavailable" };
+    }
+    const lease_id = (typeof leaseIdFor === "function" && leaseIdFor(d.label))
+      || randomUUID();
+    const mint = apply({
+      command_id: `mint:${lease_id}`,
+      op: LEASE_OP.mint,
+      lease_id,
+      parent_lease_id,
+      envelope: d.envelope ?? null,
+    });
+    if (!mint?.ok) {
+      return {
+        ...d,
+        mint: false,
+        lease_id: null,
+        reason: mint?.code || "mint_failed",
+      };
+    }
+    return { ...d, lease_id, parent: parent_lease_id };
+  });
+}

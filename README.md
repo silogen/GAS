@@ -35,7 +35,7 @@ Validated on **AMD Strix Halo** (Ryzen AI Max+ 395), unprivileged.
 | Path | What it is |
 |------|------------|
 | [`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md) | Walk-up proof of selective revocation, influence isolation, and work preservation, with explicit real/scripted/later boundaries. |
-| [`stack/`](./stack/) | The gateway itself — the MCP connector, the inference proxy, Lemonade + SQLite wiring, and the Strix Halo bring-up. Start here. |
+| [`stack/`](./stack/) | The gateway itself — one unified daemon (`gateway/unified_server.js`) governing both the tool plane (AXIS-sandboxed `run`) and the inference plane (router + Lemonade), plus SQLite wiring and the Strix Halo bring-up. Start here. |
 | [`tests/agent_harness_integrations/`](./tests/agent_harness_integrations/) | End-to-end demos of the gateway driving real agents (Claude Code, gaia) on real tasks. |
 | [`tests/router_test/`](./tests/router_test/), [`tests/lemonade_test/`](./tests/lemonade_test/) | Inference-plane A/B and telemetry verification suites. |
 | [`experiments/`](./experiments/) | Benchmarks: isolation latency and router tokenomics. |
@@ -46,12 +46,21 @@ The gateway builds its external binaries for you (see [`stack/SETUP.md`](./stack
 You need on the box first:
 
 - **Node 22 + npm** via [nvm](https://github.com/nvm-sh/nvm) (which bundles npm):
-  `nvm install 22 && nvm use 22` — the connector + proxy.
+  `nvm install 22 && nvm use 22` — the unified gateway.
 - **Claude Code CLI** (`claude`), known-good **2.1.121** — for the agent-harness tests
   (Quick start A/B). Newer builds defer MCP tool loading, which can break the
   connector's `mcp__axis__run` tool gating.
 - **git, curl, python3** — clone/build.
 - An **AXIS** sandbox binary — built from source by `stack/platforms/halo/setup.sh` (Rust).
+  **Use the patched fork**, not stock upstream: the ReadOnly envelope needs the
+  `workspace_read_only` `FilesystemPolicy` flag, which stock `ROCm/axis` (≤0.3.5)
+  lacks — it always grants the cwd read-write and rejects a read-only `{workspace}`
+  as overlapping the implicit workspace. The fix is **[ROCm/axis PR #40](https://github.com/ROCm/axis/pull/40)**,
+  not yet merged upstream, so `setup.sh` defaults the build to the fork that adds it
+  (`amd-balatoth/axis`, branch `feature/workspace-read-only`, commit `b121cf7`).
+  Override with `AXIS_REPO` / `AXIS_REF` if needed. Without this patch, ReadOnly turns
+  silently run read-write (the containment the gateway relies on is lost). Once PR #40
+  merges, point `AXIS_REPO` back at `ROCm/axis` and bump `AXIS_REF`.
 - A local **Lemonade** server *or* a frontier LLM key (e.g. an Anthropic-compatible
   gateway) for the inference plane.
 - **SQLite** — ships with Python and is used automatically; no install needed.
@@ -121,7 +130,7 @@ All measured on a **Strix Halo** deskside (AMD Ryzen AI Max+ PRO 395), unprivile
 
 | Suite | Result | Date |
 |-------|--------|------|
-| Connector + proxy unit tests | **32 + 75 pass / 0 fail** | 2026-07-15 |
+| Unified gateway unit tests (`node --test 'gateway/**/*.test.js'` — tool plane + inference plane + gateway) | **284 pass / 0 fail** | 2026-10-01 |
 | Functional loop (`run_integration.sh`) — ALLOW sandboxed, a dangerous command contained by AXIS (denied syscall → `decision=deny`), both planes correlate under one session | **green** | 2026-07-15 |
 
 ### Isolation cost — near-container security at near-native latency

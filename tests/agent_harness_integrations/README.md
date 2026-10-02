@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 # Agent harness integrations
 
 End-to-end demos of the [gateway](../../stack/) governing **real agent harnesses**
-on real tasks. Each proves the *same* `axis_mcp_connector` — every tool call flows
+on real tasks. Each proves the *same* `gateway/tool_plane` — every tool call flows
 through the AXIS sandbox (sole enforcement) → a SQLite audit event — while the MCP
 *host* changes.
 

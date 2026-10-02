@@ -1,0 +1,80 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Resolve a user turn's proposed envelope from the ledger seam, mint the turn's
+// child lease under the work-root, and switch the acting lease to it. Extracted
+// from server.js so the per-turn flow is testable without the MCP transport.
+
+import { commitTurnChild } from "./broker.js";
+import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_policy.js";
+
+/**
+ * @param {{
+ *   sink: object, identity: object, turn: number, env?: object,
+ *   envelopeSource?: (session: string, turn: number) => object|null,
+ *   approver?: string|null
+ * }} args
+ *   envelopeSource resolves the turn's proposed envelope. Defaults to the ledger
+ *   read (sink.latestTurnEnvelope) for the two-process design; the unified
+ *   gateway passes an in-memory TurnEnvelopeState source instead (no DB hop).
+ *   approver, when set, authorizes a WriteCapable turn (re-admission).
+ * @returns {{
+ *   acted: boolean, minted?: boolean, held?: boolean,
+ *   envelope?: string, category?: string|null, lease?: object,
+ *   policyDigest?: string|null, reason?: string
+ * }}
+ */
+export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null }) {
+  const resolve =
+    envelopeSource ||
+    (typeof sink?.latestTurnEnvelope === "function"
+      ? (s, t) => sink.latestTurnEnvelope(s, t)
+      : () => null);
+  const cls = resolve(identity.session, turn);
+  // No proposal for this turn → keep the current acting lease (legacy / no proxy).
+  if (!cls) return { acted: false, reason: "no_classification" };
+
+  // The broker decides the EFFECTIVE envelope (downgrades WriteCapable w/o approver
+  // to ReadOnly) and computes the verified policy digest. We trust its result.
+  const res = commitTurnChild(sink, {
+    identity,
+    envelope: normalizeEnvelope(cls.envelope),
+    approval: cls.approval,
+    approver,
+    env,
+  });
+
+  // sink is not a ledger → fail-closed: force the narrowest envelope.
+  if (res === null) {
+    identity.lineage.envelope = DEFAULT_ENVELOPE;
+    identity.lineage.policy_digest = null;
+    return { acted: false, reason: "no_ledger" };
+  }
+
+  if (res.minted) {
+    identity.bindLease(res.lease); // copies envelope + policy_digest from the row
+    identity.lineage.policy_digest = res.policyDigest ?? null;
+    return {
+      acted: true,
+      minted: true,
+      held: res.held === true,
+      envelope: res.envelope,
+      category: cls.category ?? null,
+      lease: res.lease,
+      policyDigest: res.policyDigest ?? null,
+    };
+  }
+
+  // Mint failed (e.g. revoked/draining root) → fail-closed ReadOnly on the lineage.
+  identity.lineage.envelope = DEFAULT_ENVELOPE;
+  identity.lineage.policy_digest = null;
+  return {
+    acted: true,
+    minted: false,
+    held: true,
+    envelope: DEFAULT_ENVELOPE,
+    category: cls.category ?? null,
+    reason: res.reason,
+  };
+}

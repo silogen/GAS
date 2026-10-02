@@ -5,10 +5,10 @@
 
 # Tokenomics A/B — τ-bench × vLLM semantic router on Strix Halo.
 #
-# ARM A (router-on):  τ-bench agent LLM calls → lemonade_proxy (LEMON_ROUTER=on)
+# ARM A (router-on):  τ-bench agent LLM calls → gateway/inference_plane (LEMON_ROUTER=on)
 #   → semantic router classifies each prompt → local Qwen3-Coder-30B or frontier
 #   Opus 4.8 (frontier gateway).
-# ARM B (frontier-only): τ-bench agent LLM calls → lemonade_proxy
+# ARM B (frontier-only): τ-bench agent LLM calls → gateway/inference_plane
 #   (LEMON_FORCE_FRONTIER=1) → every call → Opus 4.8.
 #
 # Both arms run the SAME 50 tasks (25 retail + 25 airline).
@@ -120,7 +120,7 @@ start_proxy(){
   FRONTIER_AUTH_HEADER="Ocp-Apim-Subscription-Key" FRONTIER_AUTH_KEY="$GATEWAY_KEY" \
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \
   AUDIT_DB="$audit_db" \
-    env "${router_env[@]}" node "$CSI/lemonade_proxy/src/server.js" \
+    env "${router_env[@]}" node "$CSI/gateway/inference_plane/server.js" \
     >"$ART/proxy_$arm.log" 2>&1 &
   PROXY_PID=$!; PIDS+=("$PROXY_PID")
   for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:$PROXY_PORT/api/v1/health" >/dev/null 2>&1 && \

@@ -22,10 +22,19 @@ CSI="$(dirname "$(dirname "$HALO_DIR")")"   # .../stack (halo lives under platfo
 source "$HALO_DIR/env.sh"
 
 GO_VERSION="${GO_VERSION:-1.26.4}"
-# Build AXIS from ROCm/axis, pinned to a validated commit so the build is
-# reproducible and never tracks a moving branch. Override with AXIS_REF/AXIS_REPO.
-AXIS_REPO="${AXIS_REPO:-https://github.com/ROCm/axis.git}"
-AXIS_REF="${AXIS_REF:-0224ab0268c09ad862cf73e1bec66e44a0979195}"
+# Build AXIS from a pinned, validated ref so the build is reproducible and never
+# tracks a moving branch. Override with AXIS_REF/AXIS_REPO.
+#
+# IMPORTANT: the ReadOnly envelope policy requires the `workspace_read_only`
+# FilesystemPolicy flag, which stock ROCm/axis (<=0.3.5) does NOT have — it always
+# grants the cwd read-write and rejects a read-only {workspace}. The flag is added
+# by the fork below (ROCm/axis PR #40, not yet merged upstream). We default to that
+# fork + its head commit so ReadOnly containment works out of the box. Once PR #40
+# merges, switch AXIS_REPO back to https://github.com/ROCm/axis.git and bump AXIS_REF.
+#     PR:     https://github.com/ROCm/axis/pull/40
+#     branch: feature/workspace-read-only
+AXIS_REPO="${AXIS_REPO:-https://github.com/amd-balatoth/axis.git}"
+AXIS_REF="${AXIS_REF:-b121cf7bf6cbeabdf88208285ab4032b9dd31acc}"
 say(){ printf '\n\033[1;36m[halo-setup]\033[0m %s\n' "$*"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 
@@ -81,18 +90,12 @@ mkdir -p "$HOME/repos"
 ln -sfn "$HALO_TOOLS/repos/lemonade-sdk" "$HOME/repos/lemonade-sdk"
 
 # --- npm deps + unit tests -------------------------------------------------
-# Install ALL npm deps before running any unit test. The connector's
-# sqlite_events.test.js imports ../shared/sqlite_sink.js, which requires
-# better-sqlite3 to be resolvable from $CSI/node_modules (the stack root). If the
-# connector test runs before the root `npm install`, it fails with
-# "Cannot find package 'better-sqlite3'" on a clean box and aborts setup.
+# Install npm deps at the stack root. The whole codebase (gateway + both planes
+# + shared) resolves better-sqlite3 and the MCP SDK from $CSI/node_modules.
 say "installing npm deps"
-( cd "$CSI/axis_mcp_connector" && npm install --no-audit --no-fund >/dev/null )
-( cd "$CSI"                    && npm install --no-audit --no-fund >/dev/null )
-( cd "$CSI/lemonade_proxy"     && npm install --no-audit --no-fund >/dev/null )
+( cd "$CSI" && npm install --no-audit --no-fund >/dev/null )
 say "running unit tests"
-( cd "$CSI/axis_mcp_connector" && node --test 2>&1 | grep -E '# (tests|pass|fail)' )
-( cd "$CSI/lemonade_proxy"     && node --test 2>&1 | grep -E '# (tests|pass|fail)' )
+( cd "$CSI" && node --test 'gateway/**/*.test.js' 2>&1 | grep -E '# (tests|pass|fail)' )
 
 # --- AXIS smoke test -------------------------------------------------------
 say "AXIS smoke test (expect ROCM_OK)"

@@ -31,10 +31,10 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ART="$HERE/artifacts"; mkdir -p "$ART"
-CONN="$HERE/axis_mcp_connector"
-SERVER="$CONN/src/server.js"
+CONN="$HERE/gateway/tool_plane"
+SERVER="$CONN/server.js"
 PROBE="$HERE/mcp_probe.mjs"
-PROXY="$HERE/lemonade_proxy/src/server.js"
+PROXY="$HERE/gateway/inference_plane/server.js"
 
 AXIS_BIN="${AXIS_BIN:-axis}"
 AXIS_POLICY="${AXIS_POLICY:-/etc/axis/coding-agent.yaml}"
@@ -67,22 +67,17 @@ command -v node >/dev/null 2>&1 || { log "FATAL: node not found"; exit 2; }
 log "node: $(node --version)"
 command -v "$AXIS_BIN" >/dev/null 2>&1 && log "axis: $(command -v "$AXIS_BIN")" || log "WARN: axis not on PATH ($AXIS_BIN)"
 
-# connector deps — server.js imports them.
-if [ ! -d "$CONN/node_modules/@modelcontextprotocol" ]; then
-  log "installing connector npm deps"
-  ( cd "$CONN" && npm install --no-audit --no-fund ) >"$ART/npm_install.log" 2>&1 \
+# All deps live at the stack root now (gateway + both planes + shared resolve
+# better-sqlite3 and the MCP SDK from $HERE/node_modules).
+if [ ! -d "$HERE/node_modules/@modelcontextprotocol" ]; then
+  log "installing npm deps"
+  ( cd "$HERE" && npm install --no-audit --no-fund ) >"$ART/npm_install.log" 2>&1 \
     || { log "FATAL: npm install failed"; tail -20 "$ART/npm_install.log"; exit 2; }
 fi
-# root deps — mcp_probe.mjs imports the SDK from root node_modules.
-if [ ! -d "$HERE/node_modules/@modelcontextprotocol" ]; then
-  log "installing root npm deps (for mcp_probe.mjs)"
-  ( cd "$HERE" && npm install --no-audit --no-fund ) >>"$ART/npm_install.log" 2>&1 \
-    || { log "FATAL: root npm install failed"; tail -20 "$ART/npm_install.log"; exit 2; }
-fi
 
-# unit tests must be green before we trust the connector.
-( cd "$CONN" && node --test ) >"$ART/unit_tests.log" 2>&1
-check "connector unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
+# unit tests must be green before we trust the gateway.
+( cd "$HERE" && node --test 'gateway/**/*.test.js' ) >"$ART/unit_tests.log" 2>&1
+check "gateway unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
 # Parser tests are a precondition, not a counted Halo check — keep RUN_CC=0 at 13/0.
 ( cd "$HERE/scripts" && python3 -m unittest test_check_stream_json_gating.py ) >"$ART/gating_parser_tests.log" 2>&1 \
   || { log "FATAL: stream-json gating parser tests failed"; tail -20 "$ART/gating_parser_tests.log"; exit 2; }

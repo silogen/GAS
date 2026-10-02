@@ -3,10 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Client-side harness: scripted MCP probe (mcp_probe.mjs) for the axis MCP connector. The connector itself lives in axis_mcp_connector/.",
+  "description": "AMD Deskside Agent Gateway: a single unified daemon (gateway/unified_server.js) that governs both the tool plane (AXIS-sandboxed tool calls) and the inference plane (Lemonade/frontier LLM routing) under one wallet, identity, and audit log.",
+  "scripts": {
+    "test": "node --test 'gateway/**/*.test.js'",
+    "start": "node gateway/unified_server.js"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "better-sqlite3": "^9.6.0"
+    "better-sqlite3": "^9.6.0",
+    "zod": "^3.23.8"
+  },
+  "optionalDependencies": {
+    "@receptron/laya": "0.1.2"
   },
   "engines": {
     "node": ">=18"

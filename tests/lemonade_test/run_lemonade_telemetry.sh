@@ -34,8 +34,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ART="$HERE/artifacts"; mkdir -p "$ART"
 CSI="$(cd "$HERE/../../stack" && pwd)"
-PROXY="$CSI/lemonade_proxy"
-PROXY_SERVER="$PROXY/src/server.js"
+PROXY="$CSI/gateway/inference_plane"
+PROXY_SERVER="$PROXY/server.js"
 
 # --- inference plane: local Lemonade + telemetry proxy --------------------
 LEMON_MODEL="${LEMON_MODEL:-Qwen3-8B-GGUF}"

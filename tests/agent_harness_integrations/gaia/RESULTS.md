@@ -30,7 +30,7 @@ agentic=ok
 | 6 | **gaia Agent (LLM = Qwen3-8B-GGUF on CPU via local Lemonade) called the tool; event (session `gaia-agent`) CONFIRMED in the SQLite audit DB** | PASS |
 | 7 | the SQLite audit DB holds a **gaia** toolcall AND a **Claude-Code** toolcall — one connector, two hosts | PASS |
 
-The same `axis_mcp_connector` (unchanged) was driven by **both** gaia and Claude Code, and the
+The same `gateway/tool_plane` (unchanged) was driven by **both** gaia and Claude Code, and the
 SQLite audit DB holds audited `axis.toolcall` events from both — the core "the connector works with
 both Claude Code and gaia" claim, proven by reading events back out of the DB with SQL.
 

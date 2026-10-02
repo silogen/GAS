@@ -8,7 +8,7 @@
 # Measures the full per-job cost the axis MCP connector actually pays per tool
 # call: startup + run(<cmd>) + teardown, N iters per tier, reported as p50/p95/p99.
 # The AXIS arm invokes the EXACT command the connector runs (see
-# ../../stack/axis_mcp_connector/src/axis.js:
+# ../../stack/gateway/tool_plane/axis.js:
 # `axis run --policy <p> -- bash -c "<cmd>"`), on the Strix Halo native policy.
 #
 # Tiers (all run locally on this deskside, no daemon/gateway/root needed for the

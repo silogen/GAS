@@ -7,7 +7,7 @@
 // after two real mcp_probe / AXIS runs. Does not talk to Claude. Does not
 // set ATTESTATION_CHOKEPOINT=verified.
 
-import { SqliteEventSink } from "../axis_mcp_connector/src/sqlite_events.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
 
 const dbPath = process.argv[2];

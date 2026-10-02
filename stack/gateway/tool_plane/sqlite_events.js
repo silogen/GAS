@@ -1,0 +1,196 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Audit event builders for the TOOL plane, plus the shared SQLite sink.
+//
+// The sink itself lives in stack/shared/sqlite_sink.js (shared with the
+// inference plane, WAL + busy_timeout + fail-soft). This module re-exports it as
+// SqliteEventSink and provides the tool-plane event builders.
+//
+// Event schema (stable):
+//   axis.session_start  { event, time, identity{session,user,tenant,device_id},
+//                         policy{id, source},
+//                         gating_attested?, attestation.chokepoint?,
+//                         attestation.policy_digest*? (H0 abort; not verified) }
+//   axis.toolcall       { event, time, identity, policy,
+//                         campaign_id, node_id, parent_node_id, lease_id,
+//                         lease_epoch, actor, principal,
+//                         command{seq, argv_redacted},
+//                         decision, outcome, block_reason, sandbox_hint,
+//                         admission{decision, reason, policy_digest, approver, evidence[]},
+//                         result{exit, duration_ms, timed_out} }
+//   axis.session_end    { event, time, identity }
+//   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
+//   handle_id on intent/outcome once the broker allocates a run handle
+//
+// AXIS is the sole syscall enforcement layer (Landlock + seccomp + netns).
+// admission.* is the pre-exec policy object (D2). decision is whether AXIS ran.
+//
+// Privacy note: only the REDACTED argv is persisted. AXIS performs no command-
+// string inspection, so a command carrying an inline secret runs — but the audit
+// record never stores the raw argv, so the audit DB does not become a secret
+// sink. redactCommand() (axis.js) masks known secret shapes before persistence.
+
+import { SqliteSink } from "../../shared/sqlite_sink.js";
+import { lineageEventFields } from "../../shared/lineage.js";
+import { otelEnvelope } from "./otel.js";
+import { newSpanId } from "./trace.js";
+import { CHOKEPOINT } from "./chokepoint.js";
+import {
+  assertJointDisposition,
+  buildPolicyAdmission,
+} from "./disposition.js";
+
+// Re-export the shared sink under the tool-plane name.
+export { SqliteSink as SqliteEventSink };
+
+function nowEpoch() {
+  return Date.now() / 1000;
+}
+
+function policyBlock(identity) {
+  return { id: identity.policyId, source: identity.policySource };
+}
+
+const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
+
+/** session_start — emitted once per session.
+ *  Optional `gating_attested`: true after a door probe passed;
+ *  false when that probe aborted the task (silent false-evidence prevention).
+ *  Optional `attestation.chokepoint`: verified | failed | skipped.
+ *  Production jobs never omit chokepoint (failed/skipped abort the task).
+ *  Omitted when the harness did not run a gating probe (e.g. mcp_probe). */
+export function buildSessionStart(identity, {
+  gating_attested,
+  chokepoint,
+  policy_digest,
+  expected_policy_digest,
+  policy_digest_match,
+  policy_digest_reason,
+} = {}) {
+  const ev = {
+    event: "axis.session_start",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    identity: identity.identityBlock(),
+    policy: policyBlock(identity),
+  };
+  if (gating_attested === true || gating_attested === false) {
+    ev.gating_attested = gating_attested;
+  }
+  if (chokepoint !== undefined && chokepoint !== null && chokepoint !== "") {
+    if (!CHOKEPOINTS.has(chokepoint)) {
+      throw new Error(
+        `attestation.chokepoint must be verified|failed|skipped, got ${chokepoint}`,
+      );
+    }
+    ev.attestation = { chokepoint };
+    if (gating_attested === undefined) {
+      if (chokepoint === CHOKEPOINT.verified) ev.gating_attested = true;
+      if (chokepoint === CHOKEPOINT.failed) ev.gating_attested = false;
+    }
+  }
+  if (policy_digest || expected_policy_digest || policy_digest_match === true || policy_digest_match === false) {
+    ev.attestation = ev.attestation || {};
+    if (policy_digest) ev.attestation.policy_digest = policy_digest;
+    if (expected_policy_digest) ev.attestation.expected_policy_digest = expected_policy_digest;
+    if (policy_digest_match === true || policy_digest_match === false) {
+      ev.attestation.policy_digest_match = policy_digest_match;
+    }
+    if (policy_digest_reason) ev.attestation.policy_digest_reason = policy_digest_reason;
+  }
+  return ev;
+}
+
+/** session_end — emitted once per session. */
+export function buildSessionEnd(identity) {
+  return {
+    event: "axis.session_end",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    identity: identity.identityBlock(),
+  };
+}
+
+/** toolcall — one per tool call, carrying identity, policy provenance, the
+ *  REDACTED command, execution admission (`decision`), policy `admission`,
+ *  D1 lineage, `outcome`, and the AXIS result.
+ *
+ *  schema_version 1.2 — adds admission.* + outcome + block_reason.
+ *    allow   — AXIS was allowed to run (see outcome)
+ *    block   — refused before AXIS ran
+ *  Never emit deny. Never emit decision=error (use outcome=command_error).
+ *
+ *  Joint invariant: allow ⇒ outcome ≠ not_run ∧ block_reason=null;
+ *    block ⇔ outcome=not_run ∧ block_reason ≠ null.
+ *
+ *  Only `argv_redacted` is persisted — never the raw argv (see module header). */
+export function buildToolCall({
+  identity,
+  seq,
+  argvRedacted,
+  decision,
+  outcome,
+  sandboxHint = "none",
+  blockReason = null,
+  result,
+  trace,
+  admission,
+  commandId = null,
+  handleId = null,
+}) {
+  assertJointDisposition({
+    decision,
+    outcome,
+    block_reason: blockReason,
+  });
+  const policyAdmission = buildPolicyAdmission(admission);
+  const spanId = newSpanId();
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  const ev = {
+    event: "axis.toolcall",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId,
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineage,
+    attributes: {
+      "axis.turn": trace?.turn ?? null,
+      "tool.name": "run",
+    },
+    identity: identity.identityBlock(),
+    policy: policyBlock(identity),
+    command: {
+      seq,
+      argv_redacted: argvRedacted,
+    },
+    decision,
+    outcome,
+    block_reason: blockReason,
+    sandbox_hint: sandboxHint,
+    admission: policyAdmission,
+    result: result
+      ? {
+          exit: result.code,
+          duration_ms: result.durationMs,
+          timed_out: Boolean(result.timedOut),
+        }
+      : { exit: null, duration_ms: null, timed_out: false },
+  };
+  if (commandId) ev.command_id = commandId;
+  if (handleId) ev.handle_id = handleId;
+  // Record the capability class + the AXIS policy digest the call actually ran
+  // under, when the acting lease carries them (classified children). Omitted for
+  // the root / legacy leases that run under the process-default policy.
+  const envelope = identity.lineage?.envelope ?? null;
+  const policyDigest = identity.lineage?.policy_digest ?? null;
+  if (envelope) ev.envelope = envelope;
+  if (policyDigest) ev.policy_digest = policyDigest;
+  return ev;
+}

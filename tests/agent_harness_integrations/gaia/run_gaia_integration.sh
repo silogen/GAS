@@ -34,8 +34,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ART="$HERE/artifacts"; mkdir -p "$ART"
 CSI="$(cd "$HERE/../../../stack" && pwd)"
 GWTEST="$(cd "$HERE/../claude_code" && pwd)"   # reuse claude_job.sh for cross-host
-CONN="$CSI/axis_mcp_connector"
-SERVER="$CONN/src/server.js"
+CONN="$CSI/gateway/tool_plane"
+SERVER="$CONN/server.js"
 
 # --- inference plane: bring-your-own Anthropic-compatible access ----------
 # The cross-host Claude stage resolves access via tests/lib/inference_env.sh
@@ -99,12 +99,12 @@ command -v git >/dev/null 2>&1 || { log "FATAL: git not found"; exit 2; }
 PY="${PYTHON:-python3}"
 command -v "$PY" >/dev/null 2>&1 || { log "FATAL: python3 not found"; exit 2; }
 
-if [ ! -d "$CONN/node_modules/@modelcontextprotocol" ]; then
-  ( cd "$CONN" && npm install --no-audit --no-fund ) >"$ART/npm_install.log" 2>&1 \
-    || { log "FATAL: connector npm install failed"; tail -20 "$ART/npm_install.log"; exit 2; }
+if [ ! -d "$CSI/node_modules/@modelcontextprotocol" ]; then
+  ( cd "$CSI" && npm install --no-audit --no-fund ) >"$ART/npm_install.log" 2>&1 \
+    || { log "FATAL: npm install failed"; tail -20 "$ART/npm_install.log"; exit 2; }
 fi
-( cd "$CONN" && node --test ) >"$ART/unit_tests.log" 2>&1
-check "connector unit tests green" "grep -q 'pass 32' '$ART/unit_tests.log' || grep -qE '# fail 0' '$ART/unit_tests.log'"
+( cd "$CSI" && node --test 'gateway/**/*.test.js' ) >"$ART/unit_tests.log" 2>&1
+check "gateway unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
 check "inference access configured" \
   "[ -n \"${ANTHROPIC_API_KEY:-}\" ] || [ -n \"${ANTHROPIC_AUTH_TOKEN:-}\" ] || [ -n \"${ANTHROPIC_CUSTOM_HEADERS:-}\" ] || [ -n \"${GATEWAY_KEY:-}\" ]"
 

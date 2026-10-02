@@ -16,7 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
-import { productionAbortIfUnverified } from "../axis_mcp_connector/src/chokepoint.js";
+import { productionAbortIfUnverified } from "../gateway/tool_plane/chokepoint.js";
 import {
   digestFile,
   productionAbortIfDigestMismatch,

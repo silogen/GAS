@@ -1,0 +1,12 @@
+{
+  "_comment": "MCP config for the UNIFIED gateway (default architecture). The run tool is served over MCP-over-HTTP by the same daemon that serves inference. The /mcp endpoint is HARDENED: loopback-bound, and it requires the bearer token the gateway prints at startup ([gateway] /mcp bearer token: ...). Replace REPLACE_WITH_GATEWAY_MCP_TOKEN below (or set GATEWAY_MCP_TOKEN so you control it). Start it with gateway/run_unified.sh, point ANTHROPIC_BASE_URL at the same port, then launch Claude Code with --mcp-config gateway/mcp.json --allowedTools mcp__axis__run. For the decoupled two-process alternative (stdio connector, no network listener), use ../mcp.json instead.",
+  "mcpServers": {
+    "axis": {
+      "type": "http",
+      "url": "http://127.0.0.1:13400/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_GATEWAY_MCP_TOKEN"
+      }
+    }
+  }
+}

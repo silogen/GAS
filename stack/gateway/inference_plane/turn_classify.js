@@ -1,0 +1,124 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Per-turn classification on the inference plane. The proxy is the only
+// component that sees the user's prompt, so it classifies each new user turn
+// (catalog + JEV → one envelope) and PROPOSES it. The proposal is written to the
+// ledger as an `llm.turn_classified` event (see server.js); the connector's
+// broker reads it and is the only component that mints STATE. JEV proposes, the
+// broker grants — the invariant is unchanged; this is just the propose half.
+//
+// Privacy: only the envelope/category/approval and a digest of the JEV scores
+// are emitted — never the prompt text. Fail-closed: any error resolves to the
+// narrowest envelope (ReadOnly), so a classification outage can never widen a
+// turn's capability.
+
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+
+import { defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
+import { decideBroker, classifyTurnEnvelope } from "../../shared/catalog_admit.js";
+import { callJevLive } from "../../shared/jev_selector.js";
+import { callLayaLocal } from "../../shared/laya_selector.js";
+
+function flag(env, key) {
+  const v = env?.[key];
+  return v === "1" || v === "true";
+}
+
+// Deterministic keyword classifier (a "Simple Jev" local fallback), used when
+// live JEV / a replay file is unavailable — e.g. LEMON_CLASSIFY_MODE=keyword.
+// Maps prompt keywords to catalog labels and emits JEV-shaped noul scores, so
+// the same decideBroker + classifyTurnEnvelope governance path applies (e.g.
+// Remediation still require_approval). Not calibrated weights; deterministic.
+const KEYWORDS = {
+  Investigation: ["investigat", "read", "look", "inspect", "analy", "examine", "understand", "review", "diagnos", "logs", "trace", "cat "],
+  Testing: ["test", "run ", "reproduc", "pytest", "build", "check", "verif", "execute", "compile"],
+  Remediation: ["fix", "apply", "patch", "remediat", "implement", "write ", "modif", "edit", "deploy", "change", "create ", "add "],
+  Research: ["research", "documentation", "background", "learn about"],
+};
+
+function keywordScores(catalog, text) {
+  const t = String(text || "").toLowerCase();
+  const questions = {};
+  for (const row of catalog.rows) {
+    const kws = KEYWORDS[row.label] || [];
+    const hits = kws.reduce((n, k) => n + (t.includes(k) ? 1 : 0), 0);
+    questions[row.label] = { noul: hits > 0 ? Math.min(0.95, 0.75 + 0.05 * hits) : 0.1 };
+  }
+  return { questions, threshold: 0.7, replay: true, live: false, source: "keyword" };
+}
+
+async function loadScores({ catalog, state, env }) {
+  if (flag(env, "JEV_LIVE") || flag(env, "AXIS_JEV_LIVE")) {
+    return callJevLive({
+      catalog,
+      state,
+      threshold: Number(env.AXIS_JEV_THRESHOLD) || 0.7,
+    });
+  }
+  const replayPath = String(env.AXIS_JEV_REPLAY || "").trim();
+  if (!replayPath) {
+    throw new Error("turn classify needs AXIS_JEV_REPLAY or JEV_LIVE=1");
+  }
+  const jev = JSON.parse(readFileSync(replayPath, "utf8"));
+  if (jev.live === true) {
+    throw new Error("AXIS_JEV_REPLAY must not set live=true");
+  }
+  return { ...jev, replay: true, live: false, state: state || jev.state };
+}
+
+/** Digest of the JEV scores — audits WHAT was classified without storing the prompt. */
+function scoresDigest(jev) {
+  try {
+    const q = jev?.questions || {};
+    const norm = Object.keys(q)
+      .sort()
+      .map((k) => `${k}:${q[k]?.noul ?? q[k]?.score ?? 0}`)
+      .join(",");
+    return `sha256:${createHash("sha256").update(norm).digest("hex")}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Classify one user turn's prompt into a single envelope proposal.
+ * @returns {Promise<{envelope, category, approval, scores_digest, source}>}
+ *   Fail-closed to ReadOnly on any error.
+ */
+export async function classifyTurn(promptText, env = process.env) {
+  const failClosed = {
+    envelope: "ReadOnly",
+    category: null,
+    approval: "allow",
+    scores_digest: null,
+    source: "fail_closed",
+  };
+  try {
+    const state = String(promptText || "").trim();
+    if (!state) return failClosed;
+    const catalogPath =
+      String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+    const catalog = loadCatalogFile(catalogPath);
+    let jev;
+    if (env.LEMON_CLASSIFY_MODE === "keyword") {
+      jev = keywordScores(catalog, state);
+    } else if (env.LEMON_CLASSIFY_MODE === "laya") {
+      // Open-source, LOCAL System-1 classifier (no prompt leaves the box).
+      jev = await callLayaLocal({ catalog, state, threshold: Number(env.AXIS_JEV_THRESHOLD) || 0.7 });
+    } else {
+      jev = await loadScores({ catalog, state, env });
+    }
+    const decided = decideBroker({ catalog, jev, consult: null });
+    const turn = classifyTurnEnvelope(decided);
+    return {
+      ...turn,
+      scores_digest: scoresDigest(jev),
+      source: jev.source || (jev.replay ? "replay" : "live"),
+    };
+  } catch {
+    return failClosed;
+  }
+}

@@ -12,11 +12,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
-import { SessionIdentity } from "../axis_mcp_connector/src/identity.js";
-import { JsonlFallbackSink } from "../axis_mcp_connector/src/fallback_sink.js";
-import { handleRun } from "../axis_mcp_connector/src/run_handler.js";
-import { runCatalogAdmit } from "../axis_mcp_connector/src/catalog_session.js";
-import { SqliteEventSink } from "../axis_mcp_connector/src/sqlite_events.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { JsonlFallbackSink } from "../gateway/tool_plane/fallback_sink.js";
+import { handleRun } from "../gateway/tool_plane/run_handler.js";
+import { runCatalogAdmit } from "../gateway/tool_plane/catalog_session.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import {
   FLASK_5014,
   assertSwebenchOneLeaseEnv,
@@ -27,7 +27,7 @@ import {
 } from "../shared/swebench_lease.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const require = createRequire(join(HERE, "../axis_mcp_connector/package.json"));
+const require = createRequire(join(HERE, "../package.json"));
 const Database = require("better-sqlite3");
 
 const okExec = async () => ({

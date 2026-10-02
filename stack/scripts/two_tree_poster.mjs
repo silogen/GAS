@@ -19,15 +19,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
-import { SessionIdentity } from "../axis_mcp_connector/src/identity.js";
-import { SqliteEventSink } from "../axis_mcp_connector/src/sqlite_events.js";
-import { JsonlFallbackSink } from "../axis_mcp_connector/src/fallback_sink.js";
-import { handleRun } from "../axis_mcp_connector/src/run_handler.js";
-import { productionAbortIfUnverified } from "../axis_mcp_connector/src/chokepoint.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
+import { JsonlFallbackSink } from "../gateway/tool_plane/fallback_sink.js";
+import { handleRun } from "../gateway/tool_plane/run_handler.js";
+import { productionAbortIfUnverified } from "../gateway/tool_plane/chokepoint.js";
 import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const require = createRequire(join(HERE, "../axis_mcp_connector/package.json"));
+const require = createRequire(join(HERE, "../package.json"));
 const Database = require("better-sqlite3");
 const FIXTURE = join(HERE, "..", "demos", "two_tree_poster", "cisco-verdict.replay.json");
 const QUERY = join(HERE, "query_refusals.py");

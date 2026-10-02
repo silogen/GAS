@@ -31,10 +31,8 @@ Ledger + only writer + receipt. No wallet yet.
 ```bash
 cd platform-blueprints/deskside-secure-agent-gateway/stack
 nvm use 22
-npm install --prefix . --no-audit --no-fund
-npm install --prefix axis_mcp_connector --no-audit --no-fund
-cd axis_mcp_connector
-npm test
+npm install --no-audit --no-fund                 # one install at the stack root
+node --test 'gateway/**/*.test.js'               # tool plane + inference plane + gateway
 ```
 
 Expect `broker_receipt.test.js` pass: intent row exists before exec; outcome `prev_hash` follows intent; `authority_history` genesis `prev_hash` is null; revoke does not exec.

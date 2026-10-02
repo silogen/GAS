@@ -1,0 +1,271 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Client-side MCP stdio server for Claude Code (AMD-only deployment).
+//
+// Two-plane model: Claude Code gets *inference* from a local Lemonade server,
+// and routes every side-effecting *tool call* through this connector. The
+// harness is launched with Bash/Read/Write/Edit disallowed so the only way for
+// the agent to act on the machine is the `run` tool here — which gives complete
+// audit coverage.
+//
+// Per `run` call the pipeline is:
+//   1. identity   — session_start once; catalog admit if AXIS_TASK; seq.
+//   2. broker     — commit STATE + authority chain + EVENTS intent; receipt.
+//   3. axis       — only after receipt, in the lease workspace (M1).
+//   4. sqlite     — axis.toolcall outcome (same command_id) -> EVENTS chain.
+//   5. return the command output (or a [blocked] notice) to Claude Code.
+// On shutdown (stdin close / SIGTERM) emit axis.session_end.
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+
+import { SessionIdentity } from "./identity.js";
+import { TraceReader } from "./trace.js";
+import { runInSandbox } from "./axis.js";
+import {
+  SqliteEventSink,
+  buildSessionStart,
+  buildSessionEnd,
+} from "./sqlite_events.js";
+import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
+import { handleRun } from "./run_handler.js";
+import { runCatalogAdmit } from "./catalog_session.js";
+import { commitLineageStart } from "./broker.js";
+import { mintTurnChild } from "./turn_lease.js";
+import {
+  JsonlFallbackSink,
+  defaultFallbackPath,
+} from "./fallback_sink.js";
+import {
+  stateRootFromAuditDb,
+  tmpPath,
+  deployPath,
+} from "../../shared/state_namespace.js";
+import {
+  ENVELOPE,
+  selectPolicyForEnvelope,
+} from "../../shared/envelope_policy.js";
+
+const cfg = {
+  axisBin: process.env.AXIS_BIN || "axis",
+  axisPolicy: process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
+  auditDb: process.env.AUDIT_DB || "./audit.db",
+};
+const stateRoot = stateRootFromAuditDb(cfg.auditDb);
+
+const identity = new SessionIdentity(process.env);
+// Reads the per-turn trace the inference proxy writes to the shared statefile so
+// tool calls carry the same trace_id as the turn's LLM calls.
+const traceReader = new TraceReader(identity.session, process.env);
+const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
+const fallback = new JsonlFallbackSink({
+  filePath: defaultFallbackPath(cfg.auditDb),
+});
+
+const log = (...a) => console.error("[axis-mcp]", ...a);
+
+async function ensureSessionStarted() {
+  if (identity.start()) {
+    try {
+      const gating_attested = gatingAttestedFromEnv();
+      const chokepoint = resolveChokepoint();
+      const extra = {};
+      if (gating_attested !== undefined) extra.gating_attested = gating_attested;
+      if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+      const started = commitLineageStart(sink, {
+        identity,
+        env: process.env,
+      });
+      if (started && !started.ok) {
+        log("lineage start failed:", started.code);
+        identity.catalogAdmit = {
+          skipped: true,
+          reason: started.code || "unknown_lease",
+          authorities: [],
+        };
+      } else if (started?.ok && typeof identity.rememberWallet === "function") {
+        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+      }
+      sink.emit(buildSessionStart(identity, extra));
+      if (!identity.catalogAdmit) {
+        identity.catalogAdmit = await runCatalogAdmit({
+          sink,
+          identity,
+          env: process.env,
+        });
+      }
+      if (identity.catalogAdmit?.error) {
+        log("catalog admit failed:", identity.catalogAdmit.error);
+      } else if (!identity.catalogAdmit?.skipped) {
+        log(
+          "catalog admit",
+          identity.catalogAdmit?.jev_source || "unknown",
+          (identity.catalogAdmit?.authorities || [])
+            .map((a) => `${a.label}:${a.action}:${a.lease_id || "none"}`)
+            .join(",") || "none",
+        );
+      }
+    } catch (e) {
+      log("session_start emit failed:", e.message || e);
+    }
+  }
+}
+
+// Per-turn child leases. The inference proxy proposes an envelope per user turn
+// (an `llm.turn_classified` ledger row); on a new turn the broker mints a child
+// lease under the durable work-root carrying that envelope, and the acting lease
+// switches to it so the turn's tool calls run under the envelope's policy.
+// Inert when no proxy writes classifications (latestTurnEnvelope → null): the
+// session keeps acting under the root, preserving legacy behaviour.
+let lastTurn = -1;
+
+function maybeMintTurnChild(trace) {
+  const turn = trace?.turn ?? 0;
+  if (turn === lastTurn) return; // same turn → keep the current acting lease
+  lastTurn = turn;
+  const r = mintTurnChild({ sink, identity, turn, env: process.env });
+  if (r.minted) {
+    log(
+      `turn ${turn}: minted child ${r.lease.lease_id} ` +
+        `envelope=${r.envelope} category=${r.category || "?"}`,
+    );
+  } else if (r.held) {
+    log(
+      `turn ${turn}: ${r.envelope} held (${r.reason}) — acting ReadOnly until re-admission`,
+    );
+  }
+}
+
+const server = new McpServer({ name: "axis", version: "0.1.0" });
+
+server.tool(
+  "run",
+  "Run a shell command on the local machine inside an AXIS sandbox " +
+    "(Landlock + seccomp + netns). Returns the command's stdout/stderr and " +
+    "exit code. Every call is recorded as an audit event in the local SQLite " +
+    "database.",
+  { command: z.string().describe("The shell command to execute.") },
+  async ({ command }) => {
+    await ensureSessionStarted();
+    const seq = identity.nextSeq();
+    const trace = traceReader.current();
+    // New user turn → mint a child under the work-root at the turn's envelope and
+    // switch the acting lease to it, before any lease-scoped work is computed.
+    maybeMintTurnChild(trace);
+    const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
+    // Select the AXIS policy for the acting lease's envelope. Root / legacy
+    // leases carry no envelope → keep the process-default policy (backward
+    // compatible). A classified child runs under its envelope policy, verified
+    // against its committed pin (H0 per policy); a mismatch/miss falls back to
+    // the narrowest default rather than widening.
+    const actingEnvelope = identity.lineage.envelope || null;
+    let leasePolicy = cfg.axisPolicy;
+    let deployDir = null;
+    if (actingEnvelope) {
+      // Fail-closed selection: H0-verify the envelope's policy (missing pin is NOT
+      // a silent pass); on any failure fall back to the ReadOnly policy, never to
+      // the broad default. policy_digest reflects the policy actually selected.
+      const sel = selectPolicyForEnvelope(actingEnvelope, process.env, {
+        defaultPolicy: cfg.axisPolicy,
+      });
+      leasePolicy = sel.policy || cfg.axisPolicy;
+      identity.lineage.policy_digest = sel.policyDigest;
+      if (!sel.verified) {
+        log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
+      }
+      // {deploy} only when the EFFECTIVE (verified) envelope is WriteCapable.
+      if (sel.envelope === ENVELOPE.WriteCapable) {
+        deployDir = deployPath(stateRoot, identity.lineage.lease_id);
+      }
+    }
+    const sandboxEnv =
+      leaseTmp || deployDir
+        ? {
+            ...process.env,
+            ...(leaseTmp
+              ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp }
+              : {}),
+            ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
+          }
+        : undefined;
+    const out = await handleRun({
+      command,
+      identity,
+      seq,
+      trace,
+      sink,
+      fallback,
+      env: process.env,
+      stateRoot,
+      exec: (cmd, ctx = {}) =>
+        runInSandbox({
+          axisBin: cfg.axisBin,
+          policy: leasePolicy,
+          command: cmd,
+          cwd: ctx.cwd,
+          env: sandboxEnv,
+        }),
+    });
+    log(
+      `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
+        `lease=${identity.lineage.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
+        `decision=${out.event.decision} outcome=${out.event.outcome} ` +
+        `admission=${out.event.admission.decision}`,
+    );
+    return { content: [{ type: "text", text: out.mcpText }] };
+  },
+);
+
+server.tool(
+  "session_info",
+  "Report this agent session's identity, catalog admit (if AXIS_TASK), and " +
+    "the number of tool calls recorded so far.",
+  {},
+  async () => {
+    await ensureSessionStarted();
+    const body = {
+      ...identity.identityBlock(),
+      policy: { id: identity.policyId, source: identity.policySource },
+      tool_calls: identity.seq,
+      audit_db: cfg.auditDb,
+      catalog: identity.catalogAdmit,
+    };
+    return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
+  },
+);
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  log(
+    `connected; session=${identity.session} axis=${cfg.axisBin} policy=${cfg.axisPolicy} ` +
+      `audit_db=${cfg.auditDb}`,
+  );
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (identity.end()) {
+      try {
+        sink.emit(buildSessionEnd(identity));
+      } catch (e) {
+        log("session_end emit failed:", e.message || e);
+      }
+    }
+    sink.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.on("close", shutdown);
+}
+
+main().catch((e) => {
+  log("fatal:", e);
+  process.exit(1);
+});

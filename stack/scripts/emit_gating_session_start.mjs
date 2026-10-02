@@ -11,9 +11,9 @@
 import {
   SqliteEventSink,
   buildSessionStart,
-} from "../axis_mcp_connector/src/sqlite_events.js";
-import { SessionIdentity } from "../axis_mcp_connector/src/identity.js";
-import { parseChokepointArg, CHOKEPOINT } from "../axis_mcp_connector/src/chokepoint.js";
+} from "../gateway/tool_plane/sqlite_events.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { parseChokepointArg, CHOKEPOINT } from "../gateway/tool_plane/chokepoint.js";
 
 const flag = process.argv[2];
 const chokepoint = parseChokepointArg(flag);

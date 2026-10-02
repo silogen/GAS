@@ -12,8 +12,8 @@ Inference-plane events remain `"1.1"` until that plane grows `outcome`.
 **Authority:** this file is the **only** definition of event names, field
 meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Producers:**
-- **Tool plane** — `axis_mcp_connector` (Node stdio MCP server) emits `axis.*` events.
-- **Inference plane** — `lemonade_proxy` (Node reverse proxy) emits `llm.*` events.
+- **Tool plane** — `gateway/tool_plane` (in the unified daemon, or a standalone stdio MCP server) emits `axis.*` events.
+- **Inference plane** — `gateway/inference_plane` (in the unified daemon, or a standalone reverse proxy) emits `llm.*` events.
 
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
@@ -66,7 +66,7 @@ session's tool calls (`axis.toolcall`) and its LLM calls (`llm.request`) correla
 by `identity.session`.
 
 **Session id seam:** inject one `AXIS_SESSION` and leave `LLM_SESSION` unset —
-both planes carry the same id. Locked by `lemonade_proxy/test/cross_plane_session.test.js`.
+both planes carry the same id. Locked by `gateway/inference_plane/test/cross_plane_session.test.js`.
 
 ---
 
@@ -359,7 +359,7 @@ FROM events WHERE session='cc-3f2a…' AND event='axis.toolcall' ORDER BY id;
 
 ---
 
-## 6. Inference plane — `llm.*` events (`lemonade_proxy`)
+## 6. Inference plane — `llm.*` events (`gateway/inference_plane`)
 
 ```
 host → proxy → [local Lemonade | frontier gateway] → SQLite llm.request
@@ -493,9 +493,9 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 
 ---
 
-*Source: `stack/axis_mcp_connector/src/sqlite_events.js` (tool plane),
-`stack/axis_mcp_connector/src/disposition.js` (`admission.*` + joint table),
-`stack/lemonade_proxy/src/sqlite_events.js` (inference plane),
+*Source: `stack/gateway/tool_plane/sqlite_events.js` (tool plane),
+`stack/gateway/tool_plane/disposition.js` (`admission.*` + joint table),
+`stack/gateway/inference_plane/sqlite_events.js` (inference plane),
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
 `stack/shared/lease_authority.js` (D3 lease graph),

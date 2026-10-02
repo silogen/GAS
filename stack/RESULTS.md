@@ -27,7 +27,7 @@ syscall is denied, so the command exits non-zero and is recorded with
 |---|-------|----------------|:---:|
 | **① Stack build & health — every component comes up · 5 / 5** | | | |
 | 1 | connector unit tests (32) | connector suite green (`# fail 0`) | ✅ PASS |
-| 2 | inference proxy healthy | `lemonade_proxy` up (inference-plane entry) | ✅ PASS |
+| 2 | inference proxy healthy | `gateway/inference_plane` up (inference-plane entry) | ✅ PASS |
 | 3 | Lemonade server healthy | Qwen3-8B served locally on the APU (`/api/v1/health`) | ✅ PASS |
 | 4 | Lemonade returns a completion | the model actually answers a prompt (real inference) | ✅ PASS |
 | 5 | SQLite audit DB writable | audit sink reachable before any tool call runs | ✅ PASS |
