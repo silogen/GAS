@@ -363,6 +363,7 @@ export function commitTurnChild(sink, {
   approval = null,
   approver = null,
   parent_lease_id = null,
+  egress = [],
   env = process.env,
 } = {}) {
   // Derive the hold from the envelope, not the proposal plane. WriteCapable (and
@@ -392,6 +393,7 @@ export function commitTurnChild(sink, {
     parent_lease_id: parent,
     envelope: sel.envelope,
     policy_digest: sel.policyDigest,
+    egress,
   });
   if (!mint?.ok) {
     return {
@@ -432,6 +434,7 @@ export function commitCatalogChildren(sink, {
       lease_id,
       parent_lease_id,
       envelope: d.envelope ?? null,
+      egress: d.egress ?? [],
     });
     if (!mint?.ok) {
       return {

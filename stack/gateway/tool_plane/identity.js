@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
+import { networkModeForEgress } from "../../shared/network_mode.js";
 import {
   lookup as walletLookup,
   remember as walletRemember,
@@ -99,6 +100,10 @@ export class SessionIdentity {
     if (lease.policy_digest !== undefined && lease.policy_digest !== null) {
       this.lineage.policy_digest = lease.policy_digest;
     }
+    if (lease.egress !== undefined) {
+      this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
+    }
+    this.lineage.network_mode = networkModeForEgress(this.lineage.egress);
     this.lineageBound = true;
   }
 

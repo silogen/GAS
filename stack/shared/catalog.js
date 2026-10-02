@@ -11,6 +11,34 @@ import { fileURLToPath } from "node:url";
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** Authored remote audiences. Empty = no egress (default). Jev never sees this. */
+export function normalizeEgress(raw) {
+  if (raw == null || raw === "" || raw === "none") return [];
+  if (!Array.isArray(raw)) {
+    throw new Error("catalog egress must be an array");
+  }
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const audience = item.trim();
+      if (!audience) throw new Error("catalog egress audience required");
+      out.push({ audience, scopes: [] });
+      continue;
+    }
+    const audience = String(item?.audience || "").trim();
+    if (!audience) throw new Error("catalog egress audience required");
+    const scopes = Array.isArray(item.scopes)
+      ? item.scopes.map((s) => String(s))
+      : [];
+    out.push({ audience, scopes });
+  }
+  return out;
+}
+
+export function egressHasAudience(egress, audience) {
+  return normalizeEgress(egress).some((item) => item.audience === audience);
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
@@ -41,6 +69,7 @@ export function assertCatalog(catalog) {
     if (!APPROVALS.has(row.approval)) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
+    row.egress = normalizeEgress(row.egress);
   }
   return catalog;
 }
