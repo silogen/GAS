@@ -99,6 +99,9 @@ export class SessionIdentity {
     if (lease.policy_digest !== undefined && lease.policy_digest !== null) {
       this.lineage.policy_digest = lease.policy_digest;
     }
+    if (lease.egress !== undefined) {
+      this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
+    }
     this.lineageBound = true;
   }
 

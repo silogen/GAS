@@ -55,6 +55,7 @@ export function resolveLineage(env = {}, { user, wallet } = {}) {
     parent_lease_id,
     envelope,
     policy_digest: null,
+    egress: [],
   };
 }
 
