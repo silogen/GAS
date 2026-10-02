@@ -7,7 +7,8 @@ name: CI
 # Hermetic tests only: everything here runs on a GitHub-hosted x86 Linux runner
 # with no GPU, no AXIS binary, no Lemonade server, no Splunk and no API keys.
 # The harnesses under tests/agent_harness_integrations/ and tests/lemonade_test/
-# need real hardware or real inference access and are deliberately out of scope.
+# need real hardware or real inference access, and the session-sandbox e2e
+# scripts need KVM, so they are deliberately out of scope.
 #
 # There is no `paths:` filter anywhere in this file on purpose. A workflow
 # skipped by a path filter leaves its required status check Pending forever and
@@ -26,40 +27,31 @@ permissions:
   contents: read
 
 jobs:
-  # better-sqlite3 9.6.0 publishes linux-x64 prebuilds for ABI 108/115/120
-  # only (Node 18/20/21). Node 22+ has no prebuild and falls back to a
-  # node-gyp source build, so Node 20 is pinned deliberately here.
+  # `npm test` in stack/ is `node --test 'gateway/**/*.test.js'`, and the test
+  # runner only expands that glob from Node 21, so Node 22 is pinned. Node 20
+  # reports "Could not find 'gateway/**/*.test.js'". better-sqlite3 9.6.0 has no
+  # Node 22 prebuild, so `npm ci` compiles it from source (about 40 s).
   node:
-    name: node (${{ matrix.dir }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: [axis_mcp_connector, lemonade_proxy]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
-          cache-dependency-path: |
-            stack/package-lock.json
-            stack/${{ matrix.dir }}/package-lock.json
-
-      # Both leaf packages import ../../shared/*.js, and stack/shared has no
-      # package.json of its own. Node therefore resolves those imports by
-      # walking up to stack/node_modules, never sideways into the leaf's own
-      # node_modules — so the stack root has to be installed too. Without this,
-      # shared/sqlite_sink.js fails with ERR_MODULE_NOT_FOUND on better-sqlite3.
-      - name: Install shared stack dependencies
-        run: npm ci
-        working-directory: stack
+          cache-dependency-path: stack/package-lock.json
 
       - run: npm ci
-        working-directory: stack/${{ matrix.dir }}
-      - run: npm test
-        working-directory: stack/${{ matrix.dir }}
+        working-directory: stack
+      - name: Gateway tests
+        run: npm test
+        working-directory: stack
+
+      # The session-sandbox client has no dependencies of its own.
+      - name: Session-sandbox client tests
+        run: node --test
+        working-directory: stack/isolation_sandbox/client
 
   python:
     runs-on: ubuntu-latest
