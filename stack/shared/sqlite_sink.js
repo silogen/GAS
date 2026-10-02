@@ -33,7 +33,8 @@
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { LeaseAuthority, LEASE_CODE } from "./lease_authority.js";
+import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
+import { defaultEgressDerivation } from "./egress_mint.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -41,6 +42,18 @@ import {
 } from "./state_namespace.js";
 
 const DEFAULT_DB = "./audit.db";
+
+const DROP_DERIVED = new Set([
+  LEASE_OP.revoke,
+  LEASE_OP.authority_change,
+  LEASE_OP.complete_drain,
+]);
+
+function dropDerivedCreds(cmd, result) {
+  if (!result?.ok || !cmd?.lease_id) return;
+  if (!DROP_DERIVED.has(cmd.op)) return;
+  defaultEgressDerivation.invalidate(cmd.lease_id);
+}
 
 export function hashEventData(data) {
   return createHash("sha256").update(String(data), "utf8").digest("hex");
@@ -147,7 +160,9 @@ export class SqliteSink {
         error: "authority store unavailable",
       };
     }
-    return this.#leases.apply(cmd);
+    const result = this.#leases.apply(cmd);
+    dropDerivedCreds(cmd, result);
+    return result;
   }
 
   /** Lease apply inside an outer runInWriteTx. */
@@ -161,7 +176,9 @@ export class SqliteSink {
         error: "authority store unavailable",
       };
     }
-    return this.#leases.applyNested(cmd);
+    const result = this.#leases.applyNested(cmd);
+    dropDerivedCreds(cmd, result);
+    return result;
   }
 
   #insertEventInner(event) {

@@ -42,6 +42,7 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
     envelope: normalizeEnvelope(cls.envelope),
     approval: cls.approval,
     approver,
+    egress: cls.egress ?? [],
     env,
   });
 

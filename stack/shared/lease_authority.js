@@ -59,7 +59,24 @@ function payloadOf(cmd) {
     // replayed with a different capability class. policy_digest is a derived
     // verification artifact and deliberately stays out of the replay key.
     envelope: cmd.envelope ?? null,
+    egress: egressPayload(cmd.egress),
   };
+}
+
+function parseEgress(raw) {
+  if (raw == null || raw === "") return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function egressPayload(raw) {
+  const list = parseEgress(raw);
+  return list.length === 0 ? null : JSON.stringify(list);
 }
 
 function snapshot(row) {
@@ -71,6 +88,8 @@ function snapshot(row) {
     state: row.state,
     envelope: row.envelope ?? null,
     policy_digest: row.policy_digest ?? null,
+    egress: parseEgress(row.egress),
+    cred_ref: row.cred_ref ?? null,
   };
 }
 
@@ -101,7 +120,9 @@ export function migrateLeaseAuthority(db) {
       expiry           TEXT,
       state            TEXT NOT NULL DEFAULT 'ACTIVE',
       envelope         TEXT,
-      policy_digest    TEXT
+      policy_digest    TEXT,
+      egress           TEXT,
+      cred_ref         TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -128,6 +149,12 @@ export function migrateLeaseAuthority(db) {
   }
   if (!cols.includes("policy_digest")) {
     db.exec("ALTER TABLE leases ADD COLUMN policy_digest TEXT");
+  }
+  if (!cols.includes("egress")) {
+    db.exec("ALTER TABLE leases ADD COLUMN egress TEXT");
+  }
+  if (!cols.includes("cred_ref")) {
+    db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
   }
   // D2 rows have no lease_commands. Adopt them as mint:<lease_id> so the first
   // D3 renew-or-die replays instead of conflicting on "already exists".
@@ -187,13 +214,13 @@ export class LeaseAuthority {
     migrateLeaseAuthority(db);
     this.#db = db;
     this.#getLease = db.prepare(
-      "SELECT lease_id, parent_lease_id, lease_epoch, state, envelope, policy_digest FROM leases WHERE lease_id = ?",
+      "SELECT lease_id, parent_lease_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases WHERE lease_id = ?",
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
-        lease_id, parent_lease_id, lease_epoch, created_at, state, envelope, policy_digest
+        lease_id, parent_lease_id, lease_epoch, created_at, state, envelope, policy_digest, egress, cred_ref
       ) VALUES (
-        @lease_id, @parent_lease_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest
+        @lease_id, @parent_lease_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest, @egress, @cred_ref
       )
     `);
     this.#updateLease = db.prepare(`
@@ -342,6 +369,8 @@ export class LeaseAuthority {
       state: LEASE_STATE.ACTIVE,
       envelope: cmd.envelope ?? null,
       policy_digest: cmd.policy_digest ?? null,
+      egress: egressPayload(cmd.egress),
+      cred_ref: cmd.cred_ref ?? null,
     });
     return okResult(this.get(lease_id));
   }

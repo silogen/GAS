@@ -48,7 +48,26 @@ test("lease snapshot carries id/parent/epoch/state + envelope/policy_digest; new
       state: LEASE_STATE.ACTIVE,
       envelope: null,
       policy_digest: null,
+      egress: [],
+      cred_ref: null,
     });
+  });
+});
+
+test("mint persists egress claim + cred_ref; empty egress is []", async () => {
+  await withStore((store) => {
+    const r = store.apply({
+      command_id: "mint:LP",
+      op: LEASE_OP.mint,
+      lease_id: "LP",
+      envelope: "WriteCapable",
+      egress: [{ audience: "github", scopes: ["repo.push"] }],
+      cred_ref: "cred://github/pending",
+    });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.lease.egress, [{ audience: "github", scopes: ["repo.push"] }]);
+    assert.equal(r.lease.cred_ref, "cred://github/pending");
+    assert.deepEqual(store.get("LP").egress, [{ audience: "github", scopes: ["repo.push"] }]);
   });
 });
 
