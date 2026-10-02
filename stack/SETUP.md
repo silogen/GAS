@@ -77,6 +77,11 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 `SPLUNK_LIVE=1` runs `gateway/tool_plane/test/splunk_live.test.js` against it
 (its header lists the variables).
 
+`node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
+`SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
+to the main index. Nothing in this repository runs it: the orchestrator runs it
+after each session, or a timer does.
+
 **Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
 to record its verdicts first and `enforce` once its false positives are known.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`

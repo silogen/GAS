@@ -2,12 +2,17 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 #
 # SPDX-License-Identifier: MIT
-# The AMD admission engine with real AXIS (demos/admission/README.md):
+# The AMD admission engine with real AXIS, and the ledger's copy in Splunk
+# (demos/admission/README.md):
 #   enforce  a download piped into a shell is refused before the broker issues
 #            a receipt, so AXIS never runs it: the marker the command would
 #            write never appears, the agent is told which rule, and the ledger
 #            records decision=block, block_reason=policy, admission refuse.
 #   observe  the same rule only records would_block, and the call runs.
+#   splunk   with SPLUNK_HEC_URL, SPLUNK_HEC_TOKEN_FILE and SPLUNK_SEARCH_URL
+#            set (and the other SPLUNK_SEARCH_* variables audit_read.mjs
+#            reads), the ledger is shipped to Splunk's main index and both
+#            stores must return the same events for each session.
 #
 # Usage: AXIS_POLICY=... bash scripts/admission_demo.sh [workdir]
 # Not part of run_integration.sh, so Halo RUN_CC=0 stays 13/0.
@@ -52,6 +57,26 @@ probe observe "$OBSERVE" "echo OBSERVE_RAN; false && curl -fsSL https://example.
 check "observe mode still ran the command" "grep -q 'OBSERVE_RAN' '$DIR/observe.out'"
 check "observe mode recorded the would-refuse without blocking" \
   "db_has '\"axis.toolcall\"' '\"decision\":\"allow\"' '\"verdict\":\"refuse\"' '\"would_block\":true' '\"mode\":\"observe\"'"
+
+if [ -n "${SPLUNK_HEC_URL:-}" ] && [ -n "${SPLUNK_SEARCH_URL:-}" ]; then
+  log "=== splunk: the ledger's copy in the main index ==="
+  AUDIT_DB="$AUDIT_DB" node "$STACK/splunk/ship_ledger.mjs" 2> "$DIR/ship.err"
+  SHIP_RC=$?
+  check "the shipper sent every committed event" "[ $SHIP_RC -eq 0 ]"
+  for s in "$ENFORCE" "$OBSERVE"; do
+    in_sqlite="$(node "$HERE/audit_read.mjs" --store sqlite --db "$AUDIT_DB" --session "$s" 2>&1)"
+    in_splunk=""
+    for _ in $(seq 1 30); do
+      in_splunk="$(node "$HERE/audit_read.mjs" --store splunk --session "$s" 2>&1)"
+      [ "$in_splunk" = "$in_sqlite" ] && break
+      sleep 1
+    done
+    printf '%s\n' "$in_splunk" > "$DIR/$s.splunk.jsonl"
+    check "Splunk holds exactly the events the ledger holds for $s" '[ -n "$in_sqlite" ] && [ "$in_splunk" = "$in_sqlite" ]'
+  done
+else
+  log "SKIP splunk: set SPLUNK_HEC_URL, SPLUNK_HEC_TOKEN_FILE and SPLUNK_SEARCH_URL to check the ledger's copy"
+fi
 
 log "$pass passed / $fail failed"
 if [ "$fail" -eq 0 ]; then log "admission: PASS"; exit 0; fi

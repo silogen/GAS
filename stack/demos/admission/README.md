@@ -4,13 +4,17 @@ Copyright © Advanced Micro Devices, Inc., or its affiliates.
 SPDX-License-Identifier: MIT
 -->
 
-# Admission engine
+# Admission engine and the ledger's copy in Splunk
 
 AXIS contains what a command can touch; the admission engine decides whether
 it runs at all. With `ADMISSION_ENGINE=amd`, the connector asks the AMD rules
 about each call before the broker commits it: in enforce mode a refused call
 gets no receipt and never reaches AXIS, and in observe mode the verdict is only
 recorded.
+
+The planes write only the SQLite ledger. `splunk/ship_ledger.mjs` copies its
+committed events to Splunk's main index unchanged, so Splunk holds the same
+events, and a query answered by either store returns the same thing.
 
 ## What the demo shows
 
@@ -20,6 +24,8 @@ recorded.
    `admission.decision=refuse` with `admission.engine.rule_ids`.
 2. **Observe.** The same rule records `admission.engine.would_block=true`,
    `mode=observe`, and the call runs (`decision=allow`).
+3. **Splunk** (when configured). The ledger is shipped, and for each session
+   `audit_read.mjs` returns the same events from Splunk as from SQLite.
 
 ## The rules
 
@@ -53,6 +59,11 @@ Real AXIS, from `stack/`:
 ```bash
 AXIS_POLICY=platforms/halo/axis-policy-native.yaml bash scripts/admission_demo.sh ./artifacts/admission
 ```
+
+With a Splunk set up as [SETUP.md](../../SETUP.md) describes, add the shipper's
+settings (`SPLUNK_HEC_URL`, `SPLUNK_HEC_TOKEN_FILE`, `SPLUNK_HEC_ACK`) and the
+reader's (`SPLUNK_SEARCH_URL`, `SPLUNK_SEARCH_USER`,
+`SPLUNK_SEARCH_PASSWORD_FILE`, `NODE_EXTRA_CA_CERTS`).
 
 Bar: `admission: PASS`. Halo `RUN_CC=0` stays **13/0**; this script is not
 part of `run_integration.sh`.

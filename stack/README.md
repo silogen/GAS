@@ -149,17 +149,20 @@ stack/
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
     splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
     admission/              admission engines: the contract, AMD rules, a DefenseClaw client
+    ledger_shipper.js       copies the ledger's committed events to Splunk's main index
   isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
   platforms/                per-machine bring-up profiles (NOT stack components)
     halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies + pins
+  splunk/
+    ship_ledger.mjs         copies the ledger's new events to Splunk; the orchestrator or a timer runs it
   mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
   run_integration.sh        functional runner: does the governed loop work end-to-end?
   scripts/                  posters, e2e runners, policy-digest + gating attestation gates
     audit_read.mjs          read events back from SQLite or Splunk with the same filters
-    admission_demo.sh       admission with real AXIS (demos/admission/)
+    admission_demo.sh       admission with real AXIS, and the ledger's copy in Splunk (demos/admission/)
   artifacts/                test outputs
 ```
 
@@ -311,10 +314,13 @@ This two-process seam is locked at the code level by
 | `ADMISSION_MODE` | `observe` | `observe` records the verdict (`admission.engine`); `enforce` acts on it |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 
-### Splunk (`scripts/audit_read.mjs`, optional)
+### Splunk (`splunk/ship_ledger.mjs`, `scripts/audit_read.mjs`, optional)
 
 | Var | Default | Meaning |
 |-----|---------|---------|
+| `SPLUNK_HEC_URL` | _(unset)_ | HEC base URL the shipper sends to |
+| `SPLUNK_HEC_TOKEN_FILE` | _(unset)_ | file holding the main index's HEC token (never the token itself) |
+| `SPLUNK_HEC_ACK` | `0` | `1` when the token has indexer acknowledgement: a row counts as shipped once indexed |
 | `SPLUNK_SEARCH_URL` | _(unset)_ | Splunk's management API, for reading back |
 | `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
 | `SPLUNK_INDEX` | `axis` | the main index |
@@ -339,6 +345,10 @@ This two-process seam is locked at the code level by
 
 ## Decisions
 
+- **The ledger is the record.** The planes write only the SQLite ledger.
+  Splunk's main index is a witness copy of it, never a second ledger, written
+  only by `splunk/ship_ledger.mjs`, so no command waits on Splunk and Splunk
+  catches up after an outage.
 - **The admission engine is a gate of its own.** The broker checks the
   caller's authority and AXIS contains what a command can touch; only the
   engine reads what the command does. A refused command never runs and its

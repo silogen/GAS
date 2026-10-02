@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The Splunk sink and the reader against a real Splunk, set up with the
-// settings in SETUP.md. Skipped unless SPLUNK_LIVE=1:
+// The Splunk sink, the ledger shipper and the reader against a real Splunk,
+// set up with the settings in SETUP.md. Skipped unless SPLUNK_LIVE=1:
 //
 //   SPLUNK_LIVE=1
 //   SPLUNK_HEC_URL=http://127.0.0.1:8088          SPLUNK_HEC_TOKEN_FILE=.../hec_canonical.token
@@ -26,6 +26,7 @@ import { join } from "node:path";
 
 import { SplunkHecSink } from "../../../shared/splunk_hec_sink.js";
 import { SqliteSink } from "../../../shared/sqlite_sink.js";
+import { shipLedger } from "../../../shared/ledger_shipper.js";
 import { SqliteAuditReader, SplunkAuditReader } from "../../../shared/audit_reader.js";
 import { describeSinkContract, sampleEvent } from "../../../shared/sink_conformance.js";
 import { readTokenFile } from "../../../shared/secret_file.js";
@@ -166,6 +167,41 @@ if (!LIVE) {
       for (const q of queries) {
         assert.deepEqual(await splunk.query(q), await sqlite.query(q), `divergence for ${JSON.stringify(q)}`);
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const commit = (dbPath, events) => {
+    const ledger = new SqliteSink({ dbPath });
+    for (const e of events) ledger.emit(e);
+    ledger.close();
+  };
+  const hec = () => ({ url: HEC_URL, token: canonicalToken(), index: INDEX, ack: true });
+
+  test("live: after Splunk was unreachable the shipper catches up, and every event is there once", async () => {
+    const run = randomUUID().slice(0, 8);
+    const t0 = Math.floor(Date.now() / 1000) - 60;
+    const events = Array.from({ length: 8 }, (_, i) => scoped(i, { run, t0, session: "outage" }));
+    const dir = await mkdtemp(join(tmpdir(), "splunk-live-"));
+    try {
+      const dbPath = join(dir, "audit.db");
+      commit(dbPath, events.slice(0, 3));
+      assert.deepEqual(await shipLedger({ dbPath, splunk: hec() }), { shipped: 3, watermark: 3, error: null });
+      commit(dbPath, events.slice(3));
+      const down = await shipLedger({
+        dbPath,
+        splunk: { ...hec(), url: "http://127.0.0.1:9" },
+        sinkOptions: { maxRetries: 0 },
+      });
+      assert.equal(down.shipped, 0);
+      assert.equal(down.watermark, 3);
+      assert.ok(down.error, "an unreachable Splunk was not reported");
+      assert.deepEqual(await shipLedger({ dbPath, splunk: hec() }), { shipped: 5, watermark: 8, error: null });
+
+      const session = `live-${run}-outage`;
+      const inSplunk = await eventually(() => reader(INDEX).query({ session }), { want: 8, settle: true });
+      assert.deepEqual(inSplunk, await new SqliteAuditReader({ dbPath }).query({ session }));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

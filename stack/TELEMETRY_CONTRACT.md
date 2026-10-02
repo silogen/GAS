@@ -18,7 +18,8 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
 Every audit sink implements one sink interface (`shared/sink_contract.js`).
-Splunk can hold a witness copy of the ledger, never a second ledger (§14).
+Splunk's main index can hold a witness copy of the ledger, never a second
+ledger, written only by `splunk/ship_ledger.mjs` (§14).
 
 **Schema:**
 
@@ -718,11 +719,11 @@ lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
 
 ## 14. Splunk: a witness copy of the ledger
 
-The SQLite ledger is the record. Splunk can hold a witness copy of it, written
+The SQLite ledger is the record. Splunk's main index (`SPLUNK_INDEX`, default
+`axis`) holds a witness copy of it, written only by the ledger shipper below
 through `shared/splunk_hec_sink.js` (the sink interface over Splunk's HTTP Event
-Collector), and `scripts/audit_read.mjs` reads either store with the same
-query. The planes still write only the SQLite ledger; nothing writes Splunk
-unless a caller uses the Splunk sink.
+Collector), so no command waits on Splunk. `scripts/audit_read.mjs` reads either
+store with the same query.
 
 - **As written.** The event is the HEC `event`, unchanged, with `prev_hash`
   when the ledger stamped it. The envelope adds only routing: `time` from the
@@ -737,7 +738,20 @@ unless a caller uses the Splunk sink.
   twice: delivery is at-least-once, and readers deduplicate on `event_id`.
 - **Reading.** `scripts/audit_read.mjs --store sqlite|splunk` answers the same
   filters (`--session`, `--trace`, `--event`, `--since`, `--limit`) with the
-  same events from either store.
+  same events from either store; `scripts/admission_demo.sh` checks that on
+  real runs.
+
+### The ledger's copy (`splunk/ship_ledger.mjs`)
+
+`shared/ledger_shipper.js` sends the ledger's committed `events` rows through
+the Splunk sink, each row's `data` as written, so the chain can be checked
+against the ledger.
+
+- **Catching up.** Rows go in `id` order after a watermark, the row id and
+  `event_id` of the last row Splunk accepted, in `$AUDIT_DB.splunk-shipped`. It
+  moves only after Splunk accepted a page (with `SPLUNK_HEC_ACK=1`, once indexed),
+  so after an outage the next run resends from there. A ledger that no longer
+  holds that event at that row was replaced and is refused.
 
 ---
 
