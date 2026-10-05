@@ -14,6 +14,7 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Producers:**
 - **Tool plane** — `gateway/tool_plane` (in the unified daemon, or a standalone stdio MCP server) emits `axis.*` events.
 - **Inference plane** — `gateway/inference_plane` (in the unified daemon, or a standalone reverse proxy) emits `llm.*` events.
+- **GPU sampler** — `gateway/inference_plane/gpu_sampler.js` (unified daemon only) writes `gpu_samples` rows (§9.3): metrics, not events.
 
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
@@ -52,6 +53,12 @@ CREATE TABLE IF NOT EXISTS envelopes (
   audience        TEXT NOT NULL,  -- JSON; must be ⊆ writer's lease cone
   created_at      REAL NOT NULL,
   PRIMARY KEY (writer_lease_id, name)
+);
+CREATE TABLE IF NOT EXISTS gpu_samples (  -- continuous GPU metrics, §9.3; not chained
+  id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
+  interval_s REAL, busy_percent INTEGER, vram_used_bytes INTEGER,
+  vram_total_bytes INTEGER, gtt_used_bytes INTEGER, gtt_total_bytes INTEGER,
+  power_w REAL, temp_c REAL, sclk_mhz INTEGER
 );
 ```
 
@@ -500,7 +507,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
 | `routing` | object \| null | semantic router decision (null when router disabled) |
-| `gpu` | object \| null | APU consumption block (local tier only) |
+| `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
 
 ### 6.3 SQL queries — inference plane
 
@@ -575,77 +582,92 @@ FROM events WHERE json_extract(data, '$.trace_id') = '4bf92f…' ORDER BY id;
 
 ---
 
-## 9. GPU consumption (`llm.request.gpu`)
+## 9. GPU telemetry (local AMD APU)
 
-For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
-`null` on frontier tier and when no AMD GPU present.
-
-| Field | Unit |
-|-------|------|
-| `busy_percent` / `busy_percent_avg` | % |
-| `vram_used_bytes` / `vram_total_bytes` | bytes |
-| `gtt_used_bytes` / `gtt_total_bytes` | bytes |
-| `power_w` / `power_avg_w` | W |
-| `energy_joules` | J |
-| `temp_c` | °C |
-| `sclk_mhz` | MHz |
-
-On Strix Halo, `power_w` is the package power (PPT) reported by amdgpu hwmon:
-the whole APU, not the GFX block alone. Model weights live in GTT; VRAM is
-only the BIOS carve-out.
-
-### 9.1 Continuous samples (`gpu_samples` table)
-
-`llm.request.gpu` only covers local calls. For continuous monitoring the
-unified gateway also samples the same counters on a fixed interval, whether or
-not any request is in flight, into its own table in `AUDIT_DB`:
-
-```sql
-CREATE TABLE IF NOT EXISTS gpu_samples (
-  id               INTEGER PRIMARY KEY AUTOINCREMENT,
-  time             REAL NOT NULL,   -- epoch s
-  device_id        TEXT,            -- identity.device_id
-  interval_s       REAL,            -- configured sampling interval
-  busy_percent     INTEGER,
-  vram_used_bytes  INTEGER,
-  vram_total_bytes INTEGER,
-  gtt_used_bytes   INTEGER,
-  gtt_total_bytes  INTEGER,
-  power_w          REAL,
-  temp_c           REAL,
-  sclk_mhz         INTEGER
-);
+```
+amdgpu sysfs → sampleGpu() → llm.request.gpu (per local call, events)
+                           → gpu_samples     (every interval, own table)
 ```
 
-These are metrics, not audit events: they are not in `events`, carry no
-`prev_hash`, and have no session or trace. Any field may be null when its
-counter is unreadable. No row is written when no AMD GPU is readable.
+### 9.1 Source
 
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `GPU_SAMPLE_INTERVAL_MS` | `30000` | sampling interval; `0` disables the sampler |
-| `GPU_SAMPLE_RETENTION_DAYS` | `7` | rows older than this are deleted; `0` keeps all |
-| `GPU_TELEMETRY` | `on` | `off` disables both the sampler and `llm.request.gpu` |
+Both read the same counters through `sampleGpu()` (`gateway/inference_plane/gpu.js`):
+amdgpu **sysfs** under the card's `/sys/class/drm/cardN/device` (vendor
+`0x1002`). No ROCm, no root. An unreadable counter is `null`; no AMD GPU, or
+`GPU_TELEMETRY=off`, records nothing.
 
-Field names map to the NVIDIA DCGM Exporter metrics Splunk Observability
-already charts:
+| Field | sysfs (hwmon label on Strix Halo) |
+|-------|-----------------------------------|
+| `busy_percent` | `gpu_busy_percent` |
+| `vram_*_bytes` / `gtt_*_bytes` | `mem_info_vram_*` / `mem_info_gtt_*` |
+| `power_w` | `hwmon/power1_average` (`PPT`), µW ÷ 1e6 |
+| `temp_c` | `hwmon/temp1_input` (`edge`), m°C ÷ 1000 |
+| `sclk_mhz` | `hwmon/freq1_input` (`sclk`), Hz ÷ 1e6 |
 
-| `gpu_samples` | DCGM Exporter |
-|---------------|---------------|
-| `busy_percent` | `DCGM_FI_DEV_GPU_UTIL` |
-| `power_w` | `DCGM_FI_DEV_POWER_USAGE` |
-| `temp_c` | `DCGM_FI_DEV_GPU_TEMP` |
-| `sclk_mhz` | `DCGM_FI_DEV_SM_CLOCK` |
-| `gtt_used_bytes` | `DCGM_FI_DEV_FB_USED` (MiB there) |
+**On an APU:** `power_w` is APU **package** power (GFX + CPU + SoC). Model
+weights live in **GTT** (shared memory); VRAM is the BIOS carve-out.
+`busy_percent` covers the whole GPU.
+
+### 9.2 `llm.request.gpu`
+
+Local tier only; `null` on frontier. Sampled before the call and after it ends.
+
+```json
+"gpu": { "busy_percent": 99, "busy_percent_avg": 99,
+         "vram_used_bytes": 389914624, "vram_total_bytes": 536870912,
+         "gtt_used_bytes": 44854669312, "gtt_total_bytes": 101139496960,
+         "power_w": 84.07, "power_avg_w": 84.076, "energy_joules": 526.06,
+         "temp_c": 46, "sclk_mhz": 2887 }
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `busy_percent` / `busy_percent_avg` | integer \| null | % at end / mean of start and end |
+| `vram_used_bytes` / `vram_total_bytes` | integer \| null | VRAM at end, bytes |
+| `gtt_used_bytes` / `gtt_total_bytes` | integer \| null | GTT at end, bytes |
+| `power_w` / `power_avg_w` | number \| null | W at end / mean of start and end |
+| `energy_joules` | number \| null | J, `power_avg_w × duration` |
+| `temp_c` | number \| null | °C at end |
+| `sclk_mhz` | integer \| null | GFX clock at end |
+
+### 9.3 `gpu_samples`
+
+One row per `GPU_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call.
+Metrics, not events: own table, no `prev_hash`, session or trace. Rows older
+than `GPU_SAMPLE_RETENTION_DAYS` are pruned.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `time` | number | epoch s |
+| `device_id` | string \| null | `identity.device_id` |
+| `interval_s` | number | sampling interval in force |
+| `busy_percent`, `vram_*`, `gtt_*`, `power_w`, `temp_c`, `sclk_mhz` | as §9.2 | at sample time |
+
+Report: `AUDIT_DB=… node scripts/gpu_samples_report.mjs [minutes]`.
+
+### 9.4 Configuration
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `GPU_TELEMETRY` | `on` | `off` disables both records |
+| `GPU_SAMPLE_INTERVAL_MS` | `30000` | sampler interval; `0` disables the sampler only |
+| `GPU_SAMPLE_RETENTION_DAYS` | `7` | `0` keeps every row |
+| `GPU_SYSFS_PATH` | auto | pin the card `device/` dir |
+
+### 9.5 SQL queries
 
 ```sql
--- last hour, per-minute average power and utilization
-SELECT CAST(time / 60 AS INTEGER) * 60 AS minute,
-       AVG(power_w), AVG(busy_percent), MAX(temp_c)
-FROM gpu_samples WHERE time > strftime('%s', 'now') - 3600
-GROUP BY minute ORDER BY minute;
+-- GPU energy and output tokens per tier
+SELECT json_extract(data, '$.routing.tier'),
+       SUM(json_extract(data, '$.gpu.energy_joules')),
+       SUM(json_extract(data, '$.result.completion_tokens'))
+FROM events WHERE event='llm.request' GROUP BY 1;
 
--- energy estimate over a window (J) = sum(power_w * interval_s)
+-- device per minute, last hour
+SELECT CAST(time/60 AS INTEGER)*60, AVG(busy_percent), AVG(power_w), MAX(temp_c)
+FROM gpu_samples WHERE time > strftime('%s','now') - 3600 GROUP BY 1;
+
+-- device energy over a window (J)
 SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1;
 ```
 
@@ -654,6 +676,8 @@ SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1
 *Source: `stack/gateway/tool_plane/sqlite_events.js` (tool plane),
 `stack/gateway/tool_plane/disposition.js` (`admission.*` + joint table),
 `stack/gateway/inference_plane/sqlite_events.js` (inference plane),
+`stack/gateway/inference_plane/gpu.js` (GPU counters, `llm.request.gpu`),
+`stack/gateway/inference_plane/gpu_sampler.js` (`gpu_samples`),
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
 `stack/shared/lease_authority.js` (D3 lease graph),

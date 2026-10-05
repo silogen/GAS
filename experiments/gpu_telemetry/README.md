@@ -11,9 +11,9 @@ locally on the Strix Halo iGPU versus by a frontier model in the cloud? Both
 telemetry paths in [`../../stack/`](../../stack/) are exercised in one run:
 
 - **`gpu_samples`** — continuous samples, every `GPU_SAMPLE_INTERVAL_MS`, whether
-  or not a request is in flight (`TELEMETRY_CONTRACT.md` §9.1).
+  or not a request is in flight (`TELEMETRY_CONTRACT.md` §9.3).
 - **`llm.request.gpu`** — the per-call block on each local `llm.request`,
-  sampled at the start and end of the call (§9).
+  sampled at the start and end of the call (§9.2).
 
 ## Method
 
