@@ -8,6 +8,7 @@
 // command. Standing unwrap reads daemon env (GITHUB_PAT / EGRESS_GITHUB_TOKEN),
 // not the sandbox.
 // Host inject is an interim bridge (Halo has no AXIS proxy / CAP_NET_ADMIN).
+// The PAT still lives in the gateway process for that unwrap (Q3, unsolved).
 // Deskside target: helper reads STATE, unwraps, pushes the granted SHA.
 
 import { execFile } from "node:child_process";

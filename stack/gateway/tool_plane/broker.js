@@ -459,12 +459,20 @@ export function commitPublishGrant(sink, grant) {
   return sink.recordPublishGrant(grant);
 }
 
-/** Broker records a named export into the gateway-owned repo (copy-at-freeze). */
+/** Broker records freeze intent (paths) before the gateway copies. */
 export function commitPublishExport(sink, row) {
   if (typeof sink?.recordPublishExport !== "function") {
     return { ok: false, reason: "no_ledger" };
   }
   return sink.recordPublishExport(row);
+}
+
+/** Broker stamps hashes after copy-at-freeze. */
+export function freezePublishExport(sink, command_id, paths) {
+  if (typeof sink?.freezePublishExport !== "function") {
+    return { ok: false, reason: "no_ledger" };
+  }
+  return sink.freezePublishExport(command_id, paths);
 }
 
 export function campaignPublishExport(sink, campaign_id) {

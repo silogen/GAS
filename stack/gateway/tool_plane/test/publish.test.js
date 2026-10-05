@@ -82,7 +82,7 @@ test("relExportPath refuses sibling and absolute paths", async () => {
   }
 });
 
-test("copy-at-freeze hashes dest bytes and does not commit", async () => {
+test("copy-at-freeze hashes writer bytes and does not commit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pub-copy-"));
   try {
     const ws = join(dir, "L-TEST");
@@ -94,6 +94,7 @@ test("copy-at-freeze hashes dest bytes and does not commit", async () => {
     assert.equal(copied.ok, true);
     assert.equal(copied.copied.length, 1);
     assert.equal(copied.copied[0].path, "MARKER");
+    assert.equal(copied.copied[0].hash, hashFile(join(ws, "MARKER")));
     assert.equal(copied.copied[0].hash, hashFile(join(repo, "MARKER")));
     assert.equal(readFileSync(join(repo, "MARKER"), "utf8"), "vm-only\n");
     assert.equal(verifyFrozenManifest(repo, copied.copied).ok, true);
@@ -216,6 +217,35 @@ test("ledger grant and campaign export freeze a single writer", async () => {
     const frozen = sink.campaignPublishExport("L-ROOT");
     assert.equal(frozen.ok, false);
     assert.equal(frozen.reason, "multi_writer");
+  } finally {
+    sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ledger records export intent before freeze hashes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-int-"));
+  const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+  try {
+    assert.equal(sink.ok(), true);
+    const hash = "sha256:" + "c".repeat(64);
+    assert.equal(
+      sink.recordPublishExport({
+        command_id: "E1",
+        lease_id: "L-TEST",
+        campaign_id: "L-ROOT",
+        paths: ["MARKER"],
+      }).ok,
+      true,
+    );
+    const pending = sink.campaignPublishExport("L-ROOT");
+    assert.equal(pending.ok, false);
+    assert.equal(pending.reason, "incomplete");
+    assert.equal(sink.freezePublishExport("E1", [{ path: "MARKER", hash }]).ok, true);
+    const frozen = sink.campaignPublishExport("L-ROOT");
+    assert.equal(frozen.ok, true);
+    assert.equal(frozen.writer_lease_id, "L-TEST");
+    assert.equal(frozen.manifest[0].hash, hash);
   } finally {
     sink.close();
     await rm(dir, { recursive: true, force: true });

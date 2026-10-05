@@ -30,6 +30,8 @@
 //   authority_history — authority chain; own prev_hash; not toolcalls
 //   envelopes (writer_lease_id, name) — M1 declared share; audience ⊆ writer cone.
 //   handles — one accepted run; broker-allocated handle_id; not a lease.
+//   publish_exports — freeze intent then hashes; not an M1 share (no recipient).
+//   publish_grants — writer + Publish + dest + manifest + commit_sha.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
@@ -433,7 +435,8 @@ export class SqliteSink {
   recordPublishExport({ command_id, lease_id, campaign_id, paths }) {
     if (!this.#db) return { ok: false, reason: "store_unavailable" };
     const id = String(lease_id || "").trim();
-    if (!id || !Array.isArray(paths) || paths.length === 0) {
+    const cid = String(command_id || "").trim();
+    if (!cid || !id || !Array.isArray(paths) || paths.length === 0) {
       return { ok: false, reason: "invalid_export" };
     }
     try {
@@ -441,12 +444,33 @@ export class SqliteSink {
         `INSERT INTO publish_exports (command_id, lease_id, campaign_id, paths, created_at)
          VALUES (?, ?, ?, ?, ?)`,
       ).run(
-        command_id ? String(command_id) : null,
+        cid,
         id,
         campaign_id ? String(campaign_id) : null,
         JSON.stringify(paths),
         Date.now() / 1000,
       );
+      return { ok: true, reason: null };
+    } catch {
+      return { ok: false, reason: "store_unavailable" };
+    }
+  }
+
+  /** Stamp freeze hashes onto the intent row for this command. */
+  freezePublishExport(command_id, paths) {
+    if (!this.#db) return { ok: false, reason: "store_unavailable" };
+    const cid = String(command_id || "").trim();
+    if (!cid || !Array.isArray(paths) || paths.length === 0) {
+      return { ok: false, reason: "invalid_export" };
+    }
+    if (paths.some((p) => !p?.path || !p?.hash)) {
+      return { ok: false, reason: "invalid_export" };
+    }
+    try {
+      const info = this.#db.prepare(
+        "UPDATE publish_exports SET paths = ? WHERE command_id = ?",
+      ).run(JSON.stringify(paths), cid);
+      if (!info.changes) return { ok: false, reason: "no_intent" };
       return { ok: true, reason: null };
     } catch {
       return { ok: false, reason: "store_unavailable" };
@@ -495,15 +519,18 @@ export class SqliteSink {
         for (const item of items) {
           const path = typeof item === "string" ? item : item?.path;
           const hash = typeof item === "string" ? "" : item?.hash;
-          if (!path || !hash) {
+          if (!path) {
             return { ok: false, reason: "bad_manifest", writer_lease_id: null, manifest: [] };
           }
-          byPath.set(path, { path, hash });
+          byPath.set(path, { path, hash: hash || "" });
         }
       }
       const manifest = [...byPath.values()];
       if (!manifest.length) {
         return { ok: false, reason: "no_export", writer_lease_id: writers[0], manifest: [] };
+      }
+      if (manifest.some((m) => !m.hash)) {
+        return { ok: false, reason: "incomplete", writer_lease_id: writers[0], manifest: [] };
       }
       return { ok: true, reason: null, writer_lease_id: writers[0], manifest };
     } catch {

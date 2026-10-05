@@ -19,7 +19,7 @@ import {
   BLOCK_REASON,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
-import { commitLineageStart, commitRunAdmit, commitPublishGrant, commitPublishExport, campaignPublishExport } from "./broker.js";
+import { commitLineageStart, commitRunAdmit, commitPublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
@@ -39,6 +39,7 @@ import {
   copyExportPaths,
   ensurePublishRepo,
   grantMatches,
+  nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
   publishRepoPath,
@@ -379,7 +380,7 @@ export async function handleRun({
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
-    if (!lease || !canExportFromLease(lease) || !cwd || !stateRoot) {
+    if (!lease || !canExportFromLease(lease) || !cwd || !stateRoot || !receipt?.command_id) {
       return refuseEgress();
     }
     if (typeof syncLease !== "function") {
@@ -387,6 +388,20 @@ export async function handleRun({
     }
     const synced = await syncLease(lease.lease_id);
     if (!synced || synced.ok === false) {
+      return refuseEgress();
+    }
+    const named = nameExportPaths({ workspace: cwd, paths: exportSpec.paths });
+    if (!named.ok) {
+      return refuseEgress();
+    }
+    const campaign_id = identity.lineage.campaign_id || lease.lease_id;
+    const intended = commitPublishExport(sink, {
+      command_id: receipt.command_id,
+      lease_id: lease.lease_id,
+      campaign_id,
+      paths: named.named.map((n) => n.path),
+    });
+    if (!intended.ok) {
       return refuseEgress();
     }
     const repoDir = publishRepoPath(stateRoot, env);
@@ -397,12 +412,7 @@ export async function handleRun({
     if (!copied.ok) {
       return refuseEgress();
     }
-    const recorded = commitPublishExport(sink, {
-      command_id: receipt?.command_id,
-      lease_id: lease.lease_id,
-      campaign_id: identity.lineage.campaign_id || lease.lease_id,
-      paths: copied.copied,
-    });
+    const recorded = freezePublishExport(sink, receipt.command_id, copied.copied);
     if (!recorded.ok) {
       return refuseEgress();
     }
@@ -463,7 +473,7 @@ export async function handleRun({
       !lease ||
       lease.envelope !== ENVELOPE.WriteCapable ||
       !dest.ok ||
-      !approver ||
+      !approver || // GATEWAY_APPROVER / grant approval; AXIS_APPROVER is not this
       typeof sink?.campaignPublishExport !== "function" ||
       typeof sink?.publishGrant !== "function" ||
       !repoDir

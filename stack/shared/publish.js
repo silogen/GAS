@@ -3,10 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 // Broker-authorized publish. The agent proposes workspace-relative paths.
-// Copy-at-freeze into a gateway-owned repo; the broker records a PublishGrant
-// bound to writer + Publish leases, dest, approval, manifest, and commit SHA.
-// Gateway never pushes a lease workspace. Dest is catalog/operator, not argv.
-// Host git inject is an interim bridge (deskside target: helper + microVM).
+// M1 does not cover this: freeze is the one extension — the gateway may read a
+// writer lease from outside the cone when an admitted export names the files.
+// That is not a share and has no recipient lease (no cone check).
+// Intent is recorded before copy. Copy-at-freeze hashes the writer's bytes;
+// later push re-hashes the gateway copy against that manifest (substitution,
+// not a re-read of the live workspace). PublishGrant then binds writer +
+// Publish leases, dest, approval, manifest, and commit SHA. Push only that SHA.
+// Dest is catalog/operator, not argv. AXIS_APPROVER is not grant approval
+// (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
+// the gateway process — Q3, interim; deskside target is helper + microVM.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -133,28 +139,43 @@ export function ensurePublishRepo(repoDir, { repoUrl, remote } = {}) {
   return { ok: true, reason: null };
 }
 
-/** Copy-at-freeze: bytes enter the gateway repo now. No git commit yet. */
-export function copyExportPaths({ workspace, paths, repoDir }) {
-  const copied = [];
-  for (const raw of paths) {
-    const named = relExportPath(workspace, raw);
-    if (!named.ok) return { ok: false, reason: named.reason, copied };
+/** Nameable writer files. No copy yet. */
+export function nameExportPaths({ workspace, paths }) {
+  const named = [];
+  for (const raw of paths || []) {
+    const n = relExportPath(workspace, raw);
+    if (!n.ok) return { ok: false, reason: n.reason, named };
     let st;
     try {
-      st = statSync(named.abs);
+      st = statSync(n.abs);
     } catch {
-      return { ok: false, reason: "missing_path", copied };
+      return { ok: false, reason: "missing_path", named };
     }
-    if (!st.isFile()) return { ok: false, reason: "not_a_file", copied };
-    const dest = join(repoDir, named.rel.split(posix.sep).join(sep));
+    if (!st.isFile()) return { ok: false, reason: "not_a_file", named };
+    named.push({ path: n.rel, abs: n.abs });
+  }
+  if (!named.length) return { ok: false, reason: "no_paths", named };
+  return { ok: true, reason: null, named };
+}
+
+/** Copy-at-freeze: hash writer bytes, copy, confirm dest matches. No git commit. */
+export function copyExportPaths({ workspace, paths, repoDir }) {
+  const named = nameExportPaths({ workspace, paths });
+  if (!named.ok) return { ok: false, reason: named.reason, copied: [] };
+  const copied = [];
+  for (const n of named.named) {
+    const hash = hashFile(n.abs);
+    const dest = join(repoDir, n.path.split(posix.sep).join(sep));
     mkdirSync(dirname(dest), { recursive: true });
-    copyFileSync(named.abs, dest);
-    copied.push({ path: named.rel, hash: hashFile(dest) });
+    copyFileSync(n.abs, dest);
+    if (hashFile(dest) !== hash) return { ok: false, reason: "copy_mismatch", copied };
+    copied.push({ path: n.path, hash });
   }
   return { ok: true, reason: null, copied };
 }
 
 export function verifyFrozenManifest(repoDir, manifest) {
+  // Gateway copy vs freeze hashes (what was taken). Does not re-read the writer.
   if (!repoDir || !Array.isArray(manifest) || manifest.length === 0) {
     return { ok: false, reason: "no_manifest" };
   }
