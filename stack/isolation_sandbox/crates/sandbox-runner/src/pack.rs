@@ -181,17 +181,14 @@ pub fn pack_workspace(
         entries: 0,
     };
     let mut skipped = Vec::new();
-    pack_dir(
-        PackWalk {
-            builder: &mut builder,
-            anchor: &anchor,
-            mode,
-            limits: &mut limits,
-            skipped: &mut skipped,
-        },
-        &dir,
-        Path::new(""),
-    )?;
+    let mut walk = PackWalk {
+        builder: &mut builder,
+        anchor: &anchor,
+        mode,
+        limits: &mut limits,
+        skipped: &mut skipped,
+    };
+    pack_dir(&mut walk, &dir, Path::new(""))?;
     if !skipped.is_empty() {
         let body = skipped.join("\n");
         let mut header = Header::new_gnu();
@@ -213,7 +210,7 @@ fn open_root(root: &Path) -> Result<File, PackError> {
         .open(root)?)
 }
 
-fn pack_dir(walk: PackWalk<'_>, dir: &File, relative: &Path) -> Result<(), PackError> {
+fn pack_dir(walk: &mut PackWalk<'_>, dir: &File, relative: &Path) -> Result<(), PackError> {
     for name in list_names(dir)? {
         if name == PACK_SKIPPED_MEMBER {
             continue;
@@ -243,17 +240,7 @@ fn pack_dir(walk: PackWalk<'_>, dir: &File, relative: &Path) -> Result<(), PackE
             header.set_size(0);
             walk.builder
                 .append_data(&mut header, &child_rel, io::empty())?;
-            pack_dir(
-                PackWalk {
-                    builder: walk.builder,
-                    anchor: walk.anchor,
-                    mode: walk.mode,
-                    limits: walk.limits,
-                    skipped: walk.skipped,
-                },
-                &child,
-                &child_rel,
-            )?;
+            pack_dir(walk, &child, &child_rel)?;
         } else if meta.is_file() {
             walk.limits.add(meta.len())?;
             let mut header = Header::new_gnu();
