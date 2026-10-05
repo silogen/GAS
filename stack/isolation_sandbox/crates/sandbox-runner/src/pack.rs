@@ -119,6 +119,7 @@ impl PackError {
     }
 }
 
+#[derive(Debug)]
 pub struct PackOutput {
     pub archive: Vec<u8>,
     /// Also written into the tar as `.gas-pack-skipped`. Tests read this field;
@@ -149,6 +150,7 @@ impl Limits {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum Opened {
     File(File),
     SkippedLink,
