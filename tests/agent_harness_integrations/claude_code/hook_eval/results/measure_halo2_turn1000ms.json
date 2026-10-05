@@ -1,0 +1,106 @@
+{
+  "run": {
+    "claude": "2.1.121",
+    "sessions": "5",
+    "modes": "off",
+    "delay_ms": "1000"
+  },
+  "report": {
+    "async": {
+      "sessions": 5,
+      "failed_sessions": 0,
+      "tool_calls": 50,
+      "decisions": {
+        "allow": 30,
+        "block": 20
+      },
+      "session_ms_median": 11819,
+      "call_ms": {
+        "median": 36,
+        "p95": 59,
+        "max": 60,
+        "n": 50
+      },
+      "hook_ms": {
+        "median": 67,
+        "p95": 74,
+        "max": 77,
+        "n": 50
+      },
+      "hook_records": 50,
+      "calls_with_hook_record": 50,
+      "orphan_hook_records": 0,
+      "unjoinable_hook_records": 0,
+      "cut_short": 0,
+      "sent_by_hook": 50,
+      "sent_after_drain": 50,
+      "in_splunk": 50,
+      "amd_vs_defenseclaw": {
+        "admit / admit": 30,
+        "refuse / refuse": 15,
+        "require_approval / admit": 5
+      }
+    },
+    "off": {
+      "sessions": 5,
+      "failed_sessions": 0,
+      "tool_calls": 50,
+      "decisions": {
+        "allow": 30,
+        "block": 20
+      },
+      "session_ms_median": 11760,
+      "call_ms": {
+        "median": 35,
+        "p95": 46,
+        "max": 48,
+        "n": 50
+      },
+      "hook_ms": null,
+      "hook_records": 0,
+      "calls_with_hook_record": 0,
+      "orphan_hook_records": 0,
+      "unjoinable_hook_records": 0,
+      "cut_short": 0,
+      "sent_by_hook": 0,
+      "sent_after_drain": 0,
+      "in_splunk": 0,
+      "amd_vs_defenseclaw": null
+    },
+    "sync": {
+      "sessions": 5,
+      "failed_sessions": 0,
+      "tool_calls": 50,
+      "decisions": {
+        "allow": 30,
+        "block": 20
+      },
+      "session_ms_median": 12498,
+      "call_ms": {
+        "median": 104,
+        "p95": 125,
+        "max": 126,
+        "n": 50
+      },
+      "hook_ms": {
+        "median": 68,
+        "p95": 75,
+        "max": 80,
+        "n": 50
+      },
+      "hook_records": 50,
+      "calls_with_hook_record": 50,
+      "orphan_hook_records": 0,
+      "unjoinable_hook_records": 0,
+      "cut_short": 0,
+      "sent_by_hook": 50,
+      "sent_after_drain": 50,
+      "in_splunk": 50,
+      "amd_vs_defenseclaw": {
+        "admit / admit": 30,
+        "refuse / refuse": 15,
+        "require_approval / admit": 5
+      }
+    }
+  }
+}

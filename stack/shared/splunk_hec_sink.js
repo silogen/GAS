@@ -39,6 +39,7 @@ export function sourcetypeFor(eventName) {
   if (name === "axis.toolcall") return "axis:toolcall";
   if (name.startsWith("axis.session")) return "axis:session";
   if (name.startsWith("llm.")) return "axis:llm";
+  if (name.startsWith("claude_code.")) return "axis:cc_hook";
   return "axis:event";
 }
 

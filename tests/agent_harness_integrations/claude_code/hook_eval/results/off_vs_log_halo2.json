@@ -1,0 +1,1 @@
+{"identical":true,"toolcalls":{"off":3,"log":3},"tool_results":3,"hook_events":3,"hook_joined":3,"hook_index":3,"canonical_index":0,"connector_decisions":["allow","block","allow"],"defenseclaw_verdicts":["admit","refuse","admit"],"exit":{"off":"0","log":"0"},"differences":[]}

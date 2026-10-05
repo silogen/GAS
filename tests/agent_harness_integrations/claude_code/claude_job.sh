@@ -64,15 +64,69 @@ PROMPT="$(cat "$PROMPT_FILE")"
 _CC_SETTINGS="/tmp/cc-settings-$$.json"
 echo '{"apiKeyHelper":""}' > "$_CC_SETTINGS"
 
-# Same allow/deny lists as the door probe (tool_gating.env.sh).
+# Same allow/deny lists and launch isolation as the door probe (tool_gating.env.sh).
 # shellcheck source=../../../stack/scripts/tool_gating.env.sh
 source "$_HERE/../../../stack/scripts/tool_gating.env.sh"
-
-exec timeout "${CC_TIMEOUT:-900}" claude -p "$PROMPT" \
-  --bare \
-  --settings "$_CC_SETTINGS" \
-  --mcp-config "$MCP_JSON" \
-  --allowedTools "$AXIS_ALLOWED_TOOLS" \
-  --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
-  --max-turns "$MAXTURNS" \
+axis_isolation_flags
+_CC_GATE=(
+  "${AXIS_ISOLATION[@]}"
+  --settings "$_CC_SETTINGS"
+  --mcp-config "$MCP_JSON"
+  --allowedTools "$AXIS_ALLOWED_TOOLS"
+  --disallowedTools "$AXIS_DISALLOWED_TOOLS"
+  --max-turns "$MAXTURNS"
   --output-format stream-json --verbose
+)
+
+# CLAUDE_HOOK=off (the default): no hook, and Claude Code runs exactly as it
+# always has.
+export CLAUDE_HOOK="${CLAUDE_HOOK:-off}"
+if [ "$CLAUDE_HOOK" = off ]; then
+  exec timeout "${CC_TIMEOUT:-900}" claude -p "$PROMPT" "${_CC_GATE[@]}"
+fi
+
+# --- CLAUDE_HOOK=log: the optional PreToolUse hook, which only logs ----------
+# stack/claude_code_hook/ records each run call, with DefenseClaw's verdict, in
+# the hook index; the connector still decides and writes the record. --bare
+# skips every hook, so this path drops it and gets the rest of what --bare
+# gives some other way (axis_isolation_flags): no settings files but ours, no
+# MCP servers but ours, no built-in tools, and --bare's system prompt, whose
+# identity line Claude Code adds itself. hook_eval/launch_modes.sh shows that
+# the model sees the same prompt and tools either way and that nothing the
+# repository plants runs.
+_HOOK_DIR="$(cd "$_HERE/../../../stack/claude_code_hook" && pwd)"
+_NODE="$(command -v node)" || { echo "claude_job: CLAUDE_HOOK=log needs node on PATH" >&2; exit 2; }
+
+# The hook reports the connector's identity, so its events line up with the
+# canonical ones; run_swebench_client.sh puts those values only in the MCP config.
+for _k in AXIS_SESSION AXIS_USER AXIS_TENANT AXIS_DEVICE_ID AXIS_TRACE_STATE; do
+  [ -n "${!_k:-}" ] && continue
+  _v="$("$_NODE" -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    process.stdout.write(String(c?.mcpServers?.axis?.env?.[process.argv[2]] ?? ""))' "$MCP_JSON" "$_k" 2>/dev/null)"
+  [ -n "$_v" ] && export "$_k=$_v"
+done
+export CLAUDE_HOOK_SPOOL="${CLAUDE_HOOK_SPOOL:-${TMPDIR:-/tmp}/claude-hook-$$.jsonl}"
+export CLAUDE_HOOK_CLIENT_VERSION="${CLAUDE_HOOK_CLIENT_VERSION:-$(claude --version 2>/dev/null | awk '{print $1}')}"
+"$_NODE" "$_HOOK_DIR/check_config.mjs" || exit 2
+
+# A config directory of its own unless one was chosen, so no account-wide
+# Claude Code state (auto-memory, ~/.claude.json) reaches the run.
+_CC_CONFIG_TMP=""
+if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+  _CC_CONFIG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cc-config.XXXXXX")"
+  export CLAUDE_CONFIG_DIR="$_CC_CONFIG_TMP"
+fi
+
+"$_NODE" -e '
+  const [settingsPath, node, hook] = process.argv.slice(1);
+  const q = (s) => `"${s.replace(/(["\\$`])/g, "\\$1")}"`;
+  const run = { type: "command", command: `${q(node)} ${q(hook)}`, async: true };
+  const settings = { apiKeyHelper: "", hooks: { PreToolUse: [{ matcher: "mcp__axis__run", hooks: [run] }] } };
+  require("fs").writeFileSync(settingsPath, JSON.stringify(settings));
+' "$_CC_SETTINGS" "$_NODE" "$_HOOK_DIR/pretooluse.mjs"
+
+timeout "${CC_TIMEOUT:-900}" claude -p "$PROMPT" "${_CC_GATE[@]}"
+_rc=$?
+"$_NODE" "$_HOOK_DIR/drain.mjs" || echo "claude_job: hook events are still waiting in $CLAUDE_HOOK_SPOOL" >&2
+[ -n "$_CC_CONFIG_TMP" ] && rm -rf "$_CC_CONFIG_TMP"
+exit "$_rc"

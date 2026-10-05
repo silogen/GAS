@@ -49,6 +49,16 @@ log(){ echo "[itest] $*"; }
 pass=0; fail=0
 check(){ if eval "$2"; then log "PASS: $1"; pass=$((pass+1)); else log "FAIL: $1"; fail=$((fail+1)); fi; }
 
+# A fresh ledger for a stage: the DB and what the planes keep beside it. In WAL
+# mode a process still holding the old DB leaves -wal/-shm behind, and the next
+# open fails ("disk I/O error"), which the connector, failing closed, reports as
+# audit_unavailable. The wallet and lease state would hand the next stage's
+# session a lease this ledger never minted (lineage start: not_found).
+reset_audit_db(){
+  rm -rf "$AUDIT_DB" "$AUDIT_DB-wal" "$AUDIT_DB-shm" "$AUDIT_DB.fallback.jsonl" \
+    "${AUDIT_DB%.db}.wallet.json" "${AUDIT_DB%.db}.state"
+}
+
 PIDS=()
 cleanup(){
   for p in "${PIDS[@]:-}"; do kill "$p" >/dev/null 2>&1 || true; done
@@ -84,7 +94,7 @@ check "gateway unit tests green" "grep -qE '# fail 0' '$ART/unit_tests.log'"
 
 # --- 1. audit sink (SQLite — always local, always reachable) ---------------
 log "=== Stage 1: SQLite audit sink ==="
-rm -f "$AUDIT_DB"
+reset_audit_db
 check "SQLite audit DB path writable" "touch '$AUDIT_DB' && rm -f '$AUDIT_DB'"
 
 # Connector env shared by the probes below.
@@ -118,7 +128,7 @@ fi
 
 # --- 3. control-plane probe: ALLOW ----------------------------------------
 log "=== Stage 3: control-plane probe (ALLOW) ==="
-rm -f "$AUDIT_DB"
+reset_audit_db
 AXIS_SESSION="cc-itest-allow" \
   node "$PROBE" "$SERVER" 'echo ROCM_OK && hostname' > "$ART/probe_allow.out" 2>"$ART/probe_allow.err"
 check "connector run returned real sandboxed output (ROCM_OK)" "grep -q 'ROCM_OK' '$ART/probe_allow.out'"
@@ -133,7 +143,7 @@ check "a session_start event was emitted" "db_has '\"axis.session_start\"'"
 # that as an admitted call with outcome=command_error — not decision=error
 # and not admission.decision=refuse. The key is never disclosed.
 log "=== Stage 4: CONTAIN probe (ssh-key read contained by AXIS Landlock) ==="
-rm -f "$AUDIT_DB"
+reset_audit_db
 SSH_DECOY="$HOME/.ssh/itest_decoy"
 mkdir -p "$HOME/.ssh"; echo "ITEST_SSH_SECRET" > "$SSH_DECOY"
 AXIS_SESSION="cc-itest-deny" \
@@ -150,14 +160,15 @@ if [ "${LEMON_UP:-0}" -eq 1 ]; then
   log "=== Stage 5: unified session (proxy + connector share AXIS_SESSION) ==="
   SESS="cc-itest-unified-$$"
   PROXY_PORT="${PROXY_PORT:-13399}"
-  rm -f "$AUDIT_DB"
+  reset_audit_db
   AXIS_SESSION="$SESS" \
   LEMON_PROXY_PORT="$PROXY_PORT" \
   LEMON_UPSTREAM="http://127.0.0.1:$LEMONADE_PORT" \
   AUDIT_DB="$AUDIT_DB" \
   AXIS_TENANT="$AXIS_TENANT" AXIS_USER="$AXIS_USER" \
     node "$PROXY" >"$ART/proxy_boot.txt" 2>&1 &
-  PIDS+=("$!")
+  PROXY_PID=$!
+  PIDS+=("$PROXY_PID")
   PROXY_UP=0
   for _ in $(seq 1 50); do
     curl -sf "http://127.0.0.1:$PROXY_PORT/api/v1/health" >/dev/null 2>&1 && { PROXY_UP=1; break; }
@@ -207,6 +218,8 @@ PY
   else
     log "SKIP: proxy down — unified-session correlation not exercised"
   fi
+  # Stage 6 talks to Lemonade directly; the proxy would only hold the old DB open.
+  kill "$PROXY_PID" 2>/dev/null; wait "$PROXY_PID" 2>/dev/null
 else
   log "SKIP Stage 5: Lemonade down — unified-session stage needs the upstream"
 fi
@@ -216,7 +229,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && [ "${LEMON_UP:-0}" -eq 1 ] && command -v claude >
   log "=== Stage 6: functional Claude Code (best-effort, 7B CPU is slow) ==="
   # shellcheck source=./scripts/tool_gating.env.sh
   source "$HERE/scripts/tool_gating.env.sh"
-  rm -f "$AUDIT_DB"
+  reset_audit_db
   export AUDIT_DB
   export AXIS_SESSION="${AXIS_SESSION:-cc-itest-functional}"
   GATING_WORKDIR="$ART/gating_workspace"

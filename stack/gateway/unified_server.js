@@ -178,7 +178,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   // Tool plane: mint the turn's child ONCE per turn (from the in-memory seam),
   // run under its envelope policy via real AXIS.
-  async function runTool(command, execImpl = exec) {
+  async function runTool(command, execImpl = exec, harness = null) {
     await ensureSession();
     const seq = identity.nextSeq();
     // Stamp the current turn's OTEL trace on the tool call so it correlates with
@@ -229,6 +229,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       env,
       stateRoot,
       ...(await admission.judge({ command, identity, trace })),
+      harness,
       exec: runExec,
     });
     if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
@@ -244,8 +245,12 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       "run",
       "Run a shell command inside an AXIS sandbox under the current turn's envelope policy.",
       { command: z.string() },
-      async ({ command }) => {
-        const out = await runTool(command);
+      async ({ command }, extra) => {
+        // Claude Code stamps each call with the id its PreToolUse hook also sees.
+        const out = await runTool(command, exec, {
+          client: mcp.server.getClientVersion?.() ?? null,
+          toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+        });
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );

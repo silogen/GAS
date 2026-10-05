@@ -4,7 +4,8 @@
 # SPDX-License-Identifier: MIT
 
 # run_swebench_client.sh — solve ONE real SWE-bench instance through the
-# AMD-only client-side governance loop (no DefenseClaw, no Splunk).
+# AMD-only client-side governance loop (no DefenseClaw, no Splunk; the optional
+# CLAUDE_HOOK=log adds a logging-only hook that uses both, see README.md).
 #
 # Inference plane:  Claude Code  ->  Anthropic-compatible gateway / Anthropic API
 # Tool/audit plane: axis MCP connector  ->  AXIS sandbox (sole enforcement)
@@ -280,8 +281,10 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
   log "=== Stage 3b: functional Claude Code solve via endpoint ($MODEL) ==="
 
   # Auth flows through the exported ANTHROPIC_* env resolved above; pass only the
-  # per-run knobs. INFERENCE_MODE (optional override) and GATEWAY_KEY inherit.
+  # per-run knobs. INFERENCE_MODE (optional override) and GATEWAY_KEY inherit, and
+  # so does CLAUDE_HOOK; with CLAUDE_HOOK=log the hook's spool lands in $ART.
   MODEL="$MODEL" WORKDIR="$WORK" TASKVENV="$TASKVENV" \
+  CLAUDE_HOOK_SPOOL="${CLAUDE_HOOK_SPOOL:-$ART/claude_hook.spool.jsonl}" \
     bash "$HERE/claude_job.sh" "$MCP_JSON" "$HERE/prompt.txt" \
       > "$ART/claude_cc.out" 2>"$ART/claude_cc.err" || true
 

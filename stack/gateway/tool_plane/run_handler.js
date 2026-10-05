@@ -115,6 +115,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   stateRoot?: string | null,
  *   shareRequest?: { name: string, audience: string[], sourceRelPath?: string } | null,
  *   admissionEngine?: object | null,
+ *   harness?: { client?: { name?: string, version?: string } | null, toolUseId?: string | null } | null,
  * }} args
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
@@ -138,6 +139,7 @@ export async function handleRun({
   stateRoot = null,
   shareRequest = null,
   admissionEngine = null,
+  harness = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const sinkOk = Boolean(sink?.ok?.());
@@ -272,6 +274,7 @@ export async function handleRun({
       result: null,
       trace,
       admission: admission.policyAdmission,
+      harness,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -334,6 +337,7 @@ export async function handleRun({
     admission: admission.policyAdmission,
     commandId: receipt?.command_id,
     handleId: receipt?.handle_id,
+    harness,
   });
   const durable = emitDurable({
     sqliteSink: sink,

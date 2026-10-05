@@ -67,6 +67,9 @@ None of these is needed for the loop above, and each is off by default.
 - a main index for the record (`SPLUNK_INDEX`, default `axis`);
 - a HEC token allowed to write only that index, with indexer acknowledgement
   on, kept in a mode-600 file;
+- for the Claude Code hook, a second index (`CLAUDE_HOOK_SPLUNK_INDEX`, default
+  `axis_cc_hook`) with a HEC token of its own, allowed to write only that index
+  and kept in its own mode-600 file;
 - a management-port certificate valid for the host the reader uses; for a
   private CA, point `NODE_EXTRA_CA_CERTS` at it.
 
@@ -77,13 +80,18 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 `SPLUNK_LIVE=1` runs `gateway/tool_plane/test/splunk_live.test.js` against it
 (its header lists the variables).
 
+`node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
+`SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
+to the main index. Nothing in this repository runs it: the orchestrator runs it
+after each session, or a timer does.
+
 **Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
 to record its verdicts first and `enforce` once its false positives are known.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** The DefenseClaw client's live test
-(`gateway/tool_plane/test/defenseclaw_admission.test.js`) needs a gateway with
+**DefenseClaw.** The Claude Code hook and the DefenseClaw client's live test
+(`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
 - DefenseClaw 0.8.10 (`config_version: 8`), the release the corpus was
   recorded against;
@@ -92,6 +100,10 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
 - its API on `127.0.0.1` and its token in a mode-600 file;
 - its own `HOME`, and never `defenseclaw setup`, which patches
   `~/.claude/settings.json`.
+
+**Claude Code hook.** `CLAUDE_HOOK=log`, with the `CLAUDE_HOOK_*` settings and,
+for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
+[Claude Code test's README](../tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook).
 
 ## Notes
 

@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The Splunk sink and the reader against a real Splunk, set up with the
-// settings in SETUP.md. Skipped unless SPLUNK_LIVE=1:
+// The Splunk sink, the ledger shipper, the reader and the hook stream against
+// a real Splunk, set up with the settings in SETUP.md. Skipped unless
+// SPLUNK_LIVE=1:
 //
 //   SPLUNK_LIVE=1
 //   SPLUNK_HEC_URL=http://127.0.0.1:8088          SPLUNK_HEC_TOKEN_FILE=.../hec_canonical.token
-//   SPLUNK_INDEX=axis                              (the default)
+//   CLAUDE_HOOK_SPLUNK_TOKEN_FILE=.../hec_cc_hook.token
+//   SPLUNK_INDEX=axis  CLAUDE_HOOK_SPLUNK_INDEX=axis_cc_hook   (the defaults)
 //   SPLUNK_SEARCH_URL=https://127.0.0.1:8089
 //   SPLUNK_SEARCH_USER=admin  SPLUNK_SEARCH_PASSWORD_FILE=.../admin.pass
 //   NODE_EXTRA_CA_CERTS=<CA of the management port's certificate>
@@ -26,15 +28,19 @@ import { join } from "node:path";
 
 import { SplunkHecSink } from "../../../shared/splunk_hec_sink.js";
 import { SqliteSink } from "../../../shared/sqlite_sink.js";
+import { shipLedger } from "../../../shared/ledger_shipper.js";
 import { SqliteAuditReader, SplunkAuditReader } from "../../../shared/audit_reader.js";
 import { describeSinkContract, sampleEvent } from "../../../shared/sink_conformance.js";
 import { readTokenFile } from "../../../shared/secret_file.js";
+import { buildHookEvent, hookIdentity } from "../../../claude_code_hook/hook_event.js";
+import { shipToHookIndex } from "../../../claude_code_hook/hook_sink.js";
 
 const env = process.env;
 const LIVE = env.SPLUNK_LIVE === "1";
 const NEEDED = [
   "SPLUNK_HEC_URL",
   "SPLUNK_HEC_TOKEN_FILE",
+  "CLAUDE_HOOK_SPLUNK_TOKEN_FILE",
   "SPLUNK_SEARCH_URL",
   "SPLUNK_SEARCH_USER",
   "SPLUNK_SEARCH_PASSWORD_FILE",
@@ -46,8 +52,10 @@ if (LIVE) {
 
 const HEC_URL = env.SPLUNK_HEC_URL;
 const INDEX = env.SPLUNK_INDEX || "axis";
+const HOOK_INDEX = env.CLAUDE_HOOK_SPLUNK_INDEX || "axis_cc_hook";
 const SEARCH_URL = (env.SPLUNK_SEARCH_URL ?? "").replace(/\/+$/, "");
 const canonicalToken = () => readTokenFile(env.SPLUNK_HEC_TOKEN_FILE);
+const hookToken = () => readTokenFile(env.CLAUDE_HOOK_SPLUNK_TOKEN_FILE);
 const password = () => readTokenFile(env.SPLUNK_SEARCH_PASSWORD_FILE);
 const quiet = () => {};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -171,6 +179,41 @@ if (!LIVE) {
     }
   });
 
+  const commit = (dbPath, events) => {
+    const ledger = new SqliteSink({ dbPath });
+    for (const e of events) ledger.emit(e);
+    ledger.close();
+  };
+  const hec = () => ({ url: HEC_URL, token: canonicalToken(), index: INDEX, ack: true });
+
+  test("live: after Splunk was unreachable the shipper catches up, and every event is there once", async () => {
+    const run = randomUUID().slice(0, 8);
+    const t0 = Math.floor(Date.now() / 1000) - 60;
+    const events = Array.from({ length: 8 }, (_, i) => scoped(i, { run, t0, session: "outage" }));
+    const dir = await mkdtemp(join(tmpdir(), "splunk-live-"));
+    try {
+      const dbPath = join(dir, "audit.db");
+      commit(dbPath, events.slice(0, 3));
+      assert.deepEqual(await shipLedger({ dbPath, splunk: hec() }), { shipped: 3, watermark: 3, error: null });
+      commit(dbPath, events.slice(3));
+      const down = await shipLedger({
+        dbPath,
+        splunk: { ...hec(), url: "http://127.0.0.1:9" },
+        sinkOptions: { maxRetries: 0 },
+      });
+      assert.equal(down.shipped, 0);
+      assert.equal(down.watermark, 3);
+      assert.ok(down.error, "an unreachable Splunk was not reported");
+      assert.deepEqual(await shipLedger({ dbPath, splunk: hec() }), { shipped: 5, watermark: 8, error: null });
+
+      const session = `live-${run}-outage`;
+      const inSplunk = await eventually(() => reader(INDEX).query({ session }), { want: 8, settle: true });
+      assert.deepEqual(inSplunk, await new SqliteAuditReader({ dbPath }).query({ session }));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("live: an acknowledged event is searchable, and a 60 KB one arrives whole", async () => {
     const run = randomUUID().slice(0, 8);
     const t0 = Math.floor(Date.now() / 1000);
@@ -186,5 +229,50 @@ if (!LIVE) {
     await sink.close();
     const rows = await eventually(() => reader(INDEX).query({ session: `live-${run}-ack` }), { want: 2 });
     assert.deepEqual(rows, [small, big], "the record read back is not the record written");
+  });
+
+  test("live: each HEC token is refused by the other stream's index", async () => {
+    const run = randomUUID().slice(0, 8);
+    const t0 = Math.floor(Date.now() / 1000);
+    const attempts = [
+      { what: "the hook token writing the canonical index", token: hookToken(), index: INDEX },
+      { what: "the canonical token writing the hook index", token: canonicalToken(), index: HOOK_INDEX },
+    ];
+    for (const [i, a] of attempts.entries()) {
+      const e = scoped(i, { run, t0, session: `x${i}` });
+      const sink = new SplunkHecSink({ url: HEC_URL, token: a.token, index: a.index, log: quiet });
+      sink.emit(e);
+      await sink.close();
+      assert.equal(sink.ok(), false, `${a.what} was accepted`);
+      assert.match(sink.health().lastError, /incorrect index|code 7/i, a.what);
+    }
+    await sleep(3000);
+    for (const idx of [INDEX, HOOK_INDEX]) {
+      const rows = await spl(`index=${idx} identity.session="live-${run}-*"`);
+      assert.equal(rows.length, 0, `a refused event reached ${idx}`);
+    }
+  });
+
+  test("live: a hook event lands in the hook index, typed and searchable by its join key", async () => {
+    const run = randomUUID().slice(0, 8);
+    const toolUseId = `toolu_live${run}`;
+    const e = buildHookEvent({
+      payload: { session_id: "cc-live", hook_event_name: "PreToolUse", tool_name: "mcp__axis__run", tool_input: { command: "ls" }, tool_use_id: toolUseId },
+      identity: hookIdentity({ AXIS_SESSION: `live-${run}-hook`, AXIS_USER: "tester" }),
+      trace: null,
+    });
+    const { sent, error } = await shipToHookIndex([e], {
+      hecUrl: HEC_URL,
+      hecTokenFile: env.CLAUDE_HOOK_SPLUNK_TOKEN_FILE,
+      index: HOOK_INDEX,
+      ack: false,
+    });
+    assert.equal(error, null);
+    assert.deepEqual(sent, [e.event_id]);
+    const rows = await eventually(() => reader(HOOK_INDEX).query({ session: `live-${run}-hook` }));
+    assert.deepEqual(rows, [e]);
+    const typed = await spl(`index=${HOOK_INDEX} sourcetype="axis:cc_hook" harness.tool_use_id="${toolUseId}"`);
+    assert.equal(typed.length, 1, "the hook event is not searchable by harness.tool_use_id");
+    assert.equal((await spl(`index=${INDEX} harness.tool_use_id="${toolUseId}"`)).length, 0);
   });
 }

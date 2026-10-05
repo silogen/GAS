@@ -149,17 +149,21 @@ stack/
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
     splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
     admission/              admission engines: the contract, AMD rules, a DefenseClaw client
+    ledger_shipper.js       copies the ledger's committed events to Splunk's main index
   isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
   platforms/                per-machine bring-up profiles (NOT stack components)
     halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies + pins
+  splunk/
+    ship_ledger.mjs         copies the ledger's new events to Splunk; the orchestrator or a timer runs it
+  claude_code_hook/         optional Claude Code PreToolUse hook: logs only, into its own index
   mcp.json                  example .mcp.json pointing at the standalone stdio tool plane
   mcp_probe.mjs             scripted MCP client (control-plane test, model-independent)
   run_integration.sh        functional runner: does the governed loop work end-to-end?
   scripts/                  posters, e2e runners, policy-digest + gating attestation gates
     audit_read.mjs          read events back from SQLite or Splunk with the same filters
-    admission_demo.sh       admission with real AXIS (demos/admission/)
+    admission_demo.sh       admission with real AXIS, and the ledger's copy in Splunk (demos/admission/)
   artifacts/                test outputs
 ```
 
@@ -311,13 +315,27 @@ This two-process seam is locked at the code level by
 | `ADMISSION_MODE` | `observe` | `observe` records the verdict (`admission.engine`); `enforce` acts on it |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 
-### Splunk (`scripts/audit_read.mjs`, optional)
+### Splunk (`splunk/ship_ledger.mjs`, `scripts/audit_read.mjs`, optional)
 
 | Var | Default | Meaning |
 |-----|---------|---------|
+| `SPLUNK_HEC_URL` | _(unset)_ | HEC base URL the shipper sends to |
+| `SPLUNK_HEC_TOKEN_FILE` | _(unset)_ | file holding the main index's HEC token (never the token itself) |
+| `SPLUNK_HEC_ACK` | `0` | `1` when the token has indexer acknowledgement: a row counts as shipped once indexed |
 | `SPLUNK_SEARCH_URL` | _(unset)_ | Splunk's management API, for reading back |
 | `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
 | `SPLUNK_INDEX` | `axis` | the main index |
+
+### Claude Code hook (`claude_code_hook/`, optional)
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `CLAUDE_HOOK` | `off` | `log` installs the PreToolUse hook in `claude_job.sh`. There is no enforcing mode |
+| `CLAUDE_HOOK_SPOOL` | per run under `$TMPDIR` | local file every hook event is written to first |
+| `CLAUDE_HOOK_SPLUNK_URL` / `CLAUDE_HOOK_SPLUNK_TOKEN_FILE` | _(unset)_ | the hook index's HEC; unset keeps events in the spool. The token must not be the main index's |
+| `CLAUDE_HOOK_SPLUNK_INDEX` | `axis_cc_hook` | the hook index; may not be `SPLUNK_INDEX` |
+| `DEFENSECLAW_URL` / `DEFENSECLAW_TOKEN_FILE` | _(unset)_ | DefenseClaw gateway whose verdict the hook records; unset records none |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw |
 
 ### Inference plane
 
@@ -339,6 +357,18 @@ This two-process seam is locked at the code level by
 
 ## Decisions
 
+- **The ledger is the record.** The planes write only the SQLite ledger.
+  Splunk's main index is a witness copy of it, never a second ledger, written
+  only by `splunk/ship_ledger.mjs`, so no command waits on Splunk and Splunk
+  catches up after an outage.
+- **The MCP connector stays the only way commands run.** Every tool call is
+  `mcp__axis__run`: the admission engine (optional) and the broker decide,
+  AXIS runs, the ledger records. Claude Code's built-in tools stay disallowed.
+- **The Claude Code hook is optional and only logs.** It writes to its own index
+  with its own token and is never the record: Claude Code runs the tool anyway
+  when a hook fails, times out or is missing, and the hook runs in the agent's
+  own process tree. See
+  [`HOOK_EVALUATION.md`](../tests/agent_harness_integrations/claude_code/HOOK_EVALUATION.md).
 - **The admission engine is a gate of its own.** The broker checks the
   caller's authority and AXIS contains what a command can touch; only the
   engine reads what the command does. A refused command never runs and its
