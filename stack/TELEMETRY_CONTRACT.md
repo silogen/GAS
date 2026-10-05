@@ -584,10 +584,70 @@ For local-tier inference (Lemonade on the AMD APU), sampled from amdgpu sysfs.
 |-------|------|
 | `busy_percent` / `busy_percent_avg` | % |
 | `vram_used_bytes` / `vram_total_bytes` | bytes |
+| `gtt_used_bytes` / `gtt_total_bytes` | bytes |
 | `power_w` / `power_avg_w` | W |
 | `energy_joules` | J |
 | `temp_c` | °C |
 | `sclk_mhz` | MHz |
+
+On Strix Halo, `power_w` is the package power (PPT) reported by amdgpu hwmon:
+the whole APU, not the GFX block alone. Model weights live in GTT; VRAM is
+only the BIOS carve-out.
+
+### 9.1 Continuous samples (`gpu_samples` table)
+
+`llm.request.gpu` only covers local calls. For continuous monitoring the
+unified gateway also samples the same counters on a fixed interval, whether or
+not any request is in flight, into its own table in `AUDIT_DB`:
+
+```sql
+CREATE TABLE IF NOT EXISTS gpu_samples (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  time             REAL NOT NULL,   -- epoch s
+  device_id        TEXT,            -- identity.device_id
+  interval_s       REAL,            -- configured sampling interval
+  busy_percent     INTEGER,
+  vram_used_bytes  INTEGER,
+  vram_total_bytes INTEGER,
+  gtt_used_bytes   INTEGER,
+  gtt_total_bytes  INTEGER,
+  power_w          REAL,
+  temp_c           REAL,
+  sclk_mhz         INTEGER
+);
+```
+
+These are metrics, not audit events: they are not in `events`, carry no
+`prev_hash`, and have no session or trace. Any field may be null when its
+counter is unreadable. No row is written when no AMD GPU is readable.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `GPU_SAMPLE_INTERVAL_MS` | `30000` | sampling interval; `0` disables the sampler |
+| `GPU_SAMPLE_RETENTION_DAYS` | `7` | rows older than this are deleted; `0` keeps all |
+| `GPU_TELEMETRY` | `on` | `off` disables both the sampler and `llm.request.gpu` |
+
+Field names map to the NVIDIA DCGM Exporter metrics Splunk Observability
+already charts:
+
+| `gpu_samples` | DCGM Exporter |
+|---------------|---------------|
+| `busy_percent` | `DCGM_FI_DEV_GPU_UTIL` |
+| `power_w` | `DCGM_FI_DEV_POWER_USAGE` |
+| `temp_c` | `DCGM_FI_DEV_GPU_TEMP` |
+| `sclk_mhz` | `DCGM_FI_DEV_SM_CLOCK` |
+| `gtt_used_bytes` | `DCGM_FI_DEV_FB_USED` (MiB there) |
+
+```sql
+-- last hour, per-minute average power and utilization
+SELECT CAST(time / 60 AS INTEGER) * 60 AS minute,
+       AVG(power_w), AVG(busy_percent), MAX(temp_c)
+FROM gpu_samples WHERE time > strftime('%s', 'now') - 3600
+GROUP BY minute ORDER BY minute;
+
+-- energy estimate over a window (J) = sum(power_w * interval_s)
+SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1;
+```
 
 ---
 

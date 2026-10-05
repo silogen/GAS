@@ -58,6 +58,7 @@ import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
 import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
+import { startGpuSampler } from "./inference_plane/gpu_sampler.js";
 
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
@@ -160,6 +161,8 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     sink,
     onTurnClassified: recordTurn,
   });
+
+  const gpuSampler = startGpuSampler({ dbPath: cfg.auditDb, deviceId: identity.deviceId, env });
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -318,6 +321,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   });
 
   async function close() {
+    gpuSampler.stop();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
@@ -327,7 +331,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   }
 
   return {
-    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close,
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, gpuSampler,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
   };
 }
