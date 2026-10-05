@@ -136,6 +136,7 @@ pub enum RunnerErrorKind {
     Io,
     TimedOut,
     OutputTooLarge,
+    Rejected,
     Internal,
 }
 
@@ -208,6 +209,20 @@ mod tests {
     fn hello_rejects_unknown_fields() {
         let hello = r#"{"version":1,"token":"t","enforcement":{"probed":true,"canary_blocked":true,"degraded":[],"axis_sha256":"a","policy_sha256":"p"},"sandbox":"x"}"#;
         assert!(serde_json::from_str::<RunnerHello>(hello).is_err());
+    }
+
+    #[test]
+    fn rejected_kind_is_wire_visible() {
+        let error = RunnerProtocolError {
+            kind: RunnerErrorKind::Rejected,
+            message: "export_escape".into(),
+        };
+        let json = serde_json::to_string(&error).unwrap();
+        assert!(json.contains("\"rejected\""), "{json}");
+        assert!(json.contains("export_escape"), "{json}");
+        let back: RunnerProtocolError = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.kind, RunnerErrorKind::Rejected);
+        assert_eq!(back.message, "export_escape");
     }
 
     #[test]

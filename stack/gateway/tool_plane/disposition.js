@@ -10,7 +10,8 @@
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
 //                           lease_revoked | unknown_lease | stale_epoch |
-//                           cross_lease_state | egress_refused | publish_mismatch
+//                           cross_lease_state | egress_refused | publish_mismatch |
+//                           export_escape | export_symlink | export_too_many
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -39,6 +40,9 @@
 // WriteCapable, dest, approver, named export, ledger). AXIS never sees it.
 // publish_mismatch is the grant path: argv dest, frozen manifest, writer vs
 // Publish lease, or SHA does not match. Durable event; never a silent deny.
+// export_escape is the pack walk: guest tried to read outside the lease tree
+// (EXDEV). export_symlink is a symlink component (ELOOP). export_too_many is
+// the inode cap. These are not a generic tar failure. AXIS never sees them.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. D2 emits []. Not a third identity namespace. Not ground truth.
 
@@ -52,6 +56,9 @@ export const BLOCK_REASON = {
   cross_lease_state: "cross_lease_state",
   egress_refused: "egress_refused",
   publish_mismatch: "publish_mismatch",
+  export_escape: "export_escape",
+  export_symlink: "export_symlink",
+  export_too_many: "export_too_many",
 };
 
 export const ADMISSION_DECISION = {

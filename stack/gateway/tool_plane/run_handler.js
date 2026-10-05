@@ -57,6 +57,12 @@ const BLOCKED_EGRESS =
   "[blocked] egress refused; command was not run";
 const BLOCKED_PUBLISH =
   "[blocked] publish mismatch; command was not run";
+const BLOCKED_EXPORT_ESCAPE =
+  "[blocked] export escape; command was not run";
+const BLOCKED_EXPORT_SYMLINK =
+  "[blocked] export symlink; command was not run";
+const BLOCKED_EXPORT_TOO_MANY =
+  "[blocked] export too many; command was not run";
 
 function blockedText(blockReason, admissionDecision, engine = null) {
   // An enforcing admission engine says which rule stopped the call, so the
@@ -75,6 +81,15 @@ function blockedText(blockReason, admissionDecision, engine = null) {
   }
   if (blockReason === BLOCK_REASON.publish_mismatch) {
     return BLOCKED_PUBLISH;
+  }
+  if (blockReason === BLOCK_REASON.export_escape) {
+    return BLOCKED_EXPORT_ESCAPE;
+  }
+  if (blockReason === BLOCK_REASON.export_symlink) {
+    return BLOCKED_EXPORT_SYMLINK;
+  }
+  if (blockReason === BLOCK_REASON.export_too_many) {
+    return BLOCKED_EXPORT_TOO_MANY;
   }
   if (
     blockReason === "policy" ||
@@ -377,6 +392,14 @@ export async function handleRun({
         result: null,
       }),
     );
+  const refusePack = (reason) =>
+    emitBlocked(
+      classifyToolCall({
+        admitted: false,
+        blockReason: reason,
+        result: null,
+      }),
+    );
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
@@ -388,6 +411,13 @@ export async function handleRun({
     }
     const synced = await syncLease(lease.lease_id);
     if (!synced || synced.ok === false) {
+      if (
+        synced?.reason === BLOCK_REASON.export_escape ||
+        synced?.reason === BLOCK_REASON.export_symlink ||
+        synced?.reason === BLOCK_REASON.export_too_many
+      ) {
+        return refusePack(synced.reason);
+      }
       return refuseEgress();
     }
     const named = nameExportPaths({ workspace: cwd, paths: exportSpec.paths });

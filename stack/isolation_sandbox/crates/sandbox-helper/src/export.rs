@@ -4,7 +4,10 @@
 
 //! Extracts an untrusted workspace archive from a sandbox into a fresh host
 //! directory. Only regular files and directories are materialised, so a
-//! sandbox can never plant a link that redirects a later write. Files that
+//! sandbox can never plant a link that redirects a later write. Skip-symlink
+//! here is not the cross-lease control: a packer that followed a link
+//! serializes the target as regular members, and this filter lets them
+//! through. The guest pack walk must refuse the follow. Files that
 //! make host tools execute code are refused: everything in a `.git`
 //! directory but objects, refs, logs, the index and HEAD-like files (so no
 //! hooks, config, `commondir` or modules), a `.git` file (a `gitdir:`

@@ -46,8 +46,19 @@ import {
 } from "../../isolation_sandbox/client/isolation_sandbox.js";
 
 export const SANDBOX_REFUSED_CODE = 125;
+/** Pack-walk refusals the gateway stamps as block_reason, not a tar error. */
+export const PACK_BLOCK_REASONS = new Set(["export_escape", "export_symlink", "export_too_many"]);
 /** Refusals after which the lease can never run again: release it. */
 export const RELEASE_ON = new Set(["lease_revoked", "stale_epoch", "unknown_lease"]);
+
+export function packBlockReason(error) {
+  const text = `${error?.kind || ""} ${error?.message || ""}`;
+  for (const reason of PACK_BLOCK_REASONS) {
+    if (text.includes(reason)) return reason;
+  }
+  return null;
+}
+
 const HOST_AUTHORITATIVE = ["inbox"];
 const DEAD_KINDS = new Set(["unavailable", "not_found"]);
 
@@ -323,8 +334,9 @@ export class SessionSandboxExecutor {
       const synced = await sandbox.syncBack({ path: lease.dir, keep: HOST_AUTHORITATIVE });
       return { ok: true, synced };
     } catch (e) {
+      const reason = packBlockReason(e) || e.message || "sync_failed";
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-      return { ok: false, reason: e.message || "sync_failed" };
+      return { ok: false, reason };
     }
   }
 

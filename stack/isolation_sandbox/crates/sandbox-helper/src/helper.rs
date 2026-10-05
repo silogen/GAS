@@ -440,7 +440,16 @@ impl Helper {
                 ..
             } if got == request_id && bytes <= self.config.max_export_bytes => bytes,
             RunnerResponse::Error { error, .. } => {
-                return Err(HelperError::Unavailable(error.message));
+                return Err(match error.kind {
+                    sandbox_protocol::RunnerErrorKind::Rejected
+                    | sandbox_protocol::RunnerErrorKind::OutputTooLarge => {
+                        HelperError::Rejected(error.message)
+                    }
+                    sandbox_protocol::RunnerErrorKind::InvalidRequest => {
+                        HelperError::InvalidRequest(error.message)
+                    }
+                    _ => HelperError::Unavailable(error.message),
+                });
             }
             other => {
                 drop(channel);

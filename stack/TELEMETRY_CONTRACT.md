@@ -379,6 +379,9 @@ What happened **after** admission.
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
 | `egress_refused` | Git-push hop not eligible (parse, audience, WriteCapable, dest, approver, named export). AXIS never ran. `AXIS_APPROVER` is **not** grant approval. |
 | `publish_mismatch` | Grant path: argv dest, frozen manifest, writer vs Publish lease, or SHA does not match. Durable; never a silent deny. |
+| `export_escape` | Pack walk would have read outside the lease tree (`EXDEV`). Guest tried to read a sibling. AXIS never ran. |
+| `export_symlink` | Pack walk hit a symlink component (`ELOOP`). AXIS never ran. |
+| `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
 
 Precedence: `audit_unavailable` > `guard_unavailable` > `lease_revoked` >
 `cross_lease_state` > `require_approval` > `policy`.

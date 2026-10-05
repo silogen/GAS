@@ -841,6 +841,35 @@ test("handleRun: Publish lease cannot export; sibling path is not nameable", asy
   }
 });
 
+test("handleRun: pack-walk sibling read is export_escape, not egress_refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-pack-"));
+  const stateRoot = join(dir, "state");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
+    await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
+    const out = await handleRun({
+      command: "export MARKER",
+      identity: childIdentity("sess-pack", "L-TEST", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: async () => ({ ok: false, reason: BLOCK_REASON.export_escape }),
+      exec: noExec,
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.export_escape);
+    assert.match(out.mcpText, /export escape/);
+    assert.equal(sink.hasPublishExport("L-ROOT"), false);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("handleRun: export without syncLease refuses (no host-dir fallback)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-nosync-"));
   const stateRoot = join(dir, "state");
