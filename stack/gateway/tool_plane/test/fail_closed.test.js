@@ -123,6 +123,49 @@ test("red-team: dead audit DB does not run the command and records audit_unavail
   }
 });
 
+test("a ledger that lost a write refuses every later call, and the refusal lands in the fallback", async () => {
+  const { SqliteSink } = await import("../../../shared/sqlite_sink.js");
+  const { default: Database } = await import("better-sqlite3");
+  const dir = await mkdtemp(join(tmpdir(), "axis-lostwrite-"));
+  const dbPath = join(dir, "audit.db");
+  let execCalls = 0;
+  try {
+    const sink = new SqliteSink({ dbPath });
+    assert.equal(sink.ok(), true);
+    // The DB opened fine; then a write is lost at runtime.
+    const other = new Database(dbPath);
+    other.exec("DROP TABLE events");
+    other.close();
+    sink.emit({ event: "axis.session_start", time: 1, identity: { session: "sess-lost" } });
+    assert.equal(sink.ok(), false, "a lost write must turn ok() false");
+    assert.equal(sink.health().dropped, 1);
+
+    const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl"), log: () => {} });
+    const out = await handleRun({
+      command: "echo SHOULD_NOT_RUN",
+      identity: new SessionIdentity({ AXIS_SESSION: "sess-lost", AXIS_USER: "alice", AXIS_LEASE_ID: "lost-write-stamp" }),
+      seq: 0,
+      trace: null,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      exec: async () => {
+        execCalls += 1;
+        return { code: 0, stdout: "SHOULD_NOT_RUN", stderr: "", stderrRaw: "", timedOut: false, durationMs: 1 };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(execCalls, 0, "the command must not run after a lost write");
+    assert.equal(out.event.block_reason, "audit_unavailable");
+    assert.equal(out.durable.fallbackOk, true);
+    const recorded = JSON.parse(await readFile(join(dir, "fallback.jsonl"), "utf8"));
+    assert.equal(recorded.block_reason, "audit_unavailable");
+    await sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("authority store_unavailable is audit_unavailable, never lease_revoked", async () => {
   const dir = await mkdtemp(join(tmpdir(), "axis-store-down-"));
   try {

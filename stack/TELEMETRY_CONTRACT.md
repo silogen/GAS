@@ -17,6 +17,8 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
+Every audit sink implements one sink interface (`shared/sink_contract.js`).
+Splunk can hold a witness copy of the ledger, never a second ledger (§14).
 
 **Schema:**
 
@@ -322,7 +324,7 @@ What happened **after** admission.
 | Value | Meaning |
 |-------|---------|
 | `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`). Synthetic path: `AXIS_ADMISSION_REFUSE=1`. |
-| `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down. Dominates policy. `admission.decision` stays `admit`. |
+| `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `guard_unavailable` | Reserved: admission engine unreachable. **Not emitted by the server yet.** |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
@@ -660,6 +662,31 @@ This increment does not parse `run` argv for paths (that would be a checker).
 Halo `{tmpdir}` in the AXIS yaml remains shared — durable isolation is the
 lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
 `scripts/state_isolation_demo.mjs`.
+
+---
+
+## 14. Splunk: a witness copy of the ledger
+
+The SQLite ledger is the record. Splunk can hold a witness copy of it, written
+through `shared/splunk_hec_sink.js` (the sink interface over Splunk's HTTP Event
+Collector), and `scripts/audit_read.mjs` reads either store with the same
+query. The planes still write only the SQLite ledger; nothing writes Splunk
+unless a caller uses the Splunk sink.
+
+- **As written.** The event is the HEC `event`, unchanged, with `prev_hash`
+  when the ledger stamped it. The envelope adds only routing: `time` from the
+  event, `source` = `ingest_source`, `host` = `identity.device_id`, and a
+  sourcetype per family (`axis:toolcall`, `axis:session`, `axis:llm`,
+  `axis:event`).
+- **Delivered means accepted.** `flush()` sends the queued events in batches.
+  With a token that has indexer acknowledgement, an event counts as delivered
+  once Splunk says it is indexed. Transient failures are retried; a refused
+  token or index is final and turns `ok()` false.
+- **Duplicates.** A batch resent after a lost acknowledgement can arrive
+  twice: delivery is at-least-once, and readers deduplicate on `event_id`.
+- **Reading.** `scripts/audit_read.mjs --store sqlite|splunk` answers the same
+  filters (`--session`, `--trace`, `--event`, `--since`, `--limit`) with the
+  same events from either store.
 
 ---
 
