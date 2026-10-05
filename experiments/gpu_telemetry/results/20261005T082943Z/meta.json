@@ -1,0 +1,3 @@
+{"host":"amd-halo","cpu":"AMD RYZEN AI MAX+ 395 w/ Radeon 8060S","n":5,"idle_s":20,
+ "max_tokens":400,"interval_ms":1000,"local_model":"Qwen3-Coder-30B-A3B-Instruct-Q4_K_M","frontier_model":"claude-sonnet-4.6",
+ "started_utc":"20261005T082943Z"}

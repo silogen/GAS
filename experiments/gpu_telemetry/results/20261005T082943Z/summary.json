@@ -1,0 +1,157 @@
+{
+  "meta": {
+    "host": "amd-halo",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "n": 5,
+    "idle_s": 20,
+    "max_tokens": 400,
+    "interval_ms": 1000,
+    "local_model": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M",
+    "frontier_model": "claude-sonnet-4.6",
+    "started_utc": "20261005T082943Z"
+  },
+  "arms": {
+    "local": {
+      "phases": {
+        "idle_pre": {
+          "seconds": 20,
+          "samples": 19,
+          "busy_avg": 0,
+          "busy_max": 0,
+          "power_avg_w": 5.9,
+          "power_max_w": 7.08,
+          "temp_max_c": 30,
+          "sclk_avg_mhz": 600,
+          "energy_j": 112
+        },
+        "load": {
+          "seconds": 31.2,
+          "samples": 32,
+          "busy_avg": 93.4,
+          "busy_max": 99,
+          "power_avg_w": 80.24,
+          "power_max_w": 87.09,
+          "temp_max_c": 54,
+          "sclk_avg_mhz": 2770,
+          "energy_j": 2568
+        },
+        "idle_post": {
+          "seconds": 20,
+          "samples": 20,
+          "busy_avg": 3.6,
+          "busy_max": 46,
+          "power_avg_w": 10.49,
+          "power_max_w": 45.07,
+          "temp_max_c": 41,
+          "sclk_avg_mhz": 684,
+          "energy_j": 210
+        }
+      },
+      "load_excess_energy_j": 2384,
+      "excess_j_per_output_token": 1.192,
+      "calls": {
+        "count": 5,
+        "statuses": [
+          200,
+          200,
+          200,
+          200,
+          200
+        ],
+        "tier": [
+          "local"
+        ],
+        "model": [
+          "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M"
+        ],
+        "input_tokens": 155,
+        "output_tokens": 2000,
+        "duration_ms_avg": 6237,
+        "with_gpu_block": 5,
+        "gpu_block_energy_j_sum": 2383,
+        "sample_gpu_block": {
+          "busy_percent": 98,
+          "busy_percent_avg": 49,
+          "vram_used_bytes": 389914624,
+          "vram_total_bytes": 536870912,
+          "gtt_used_bytes": 44852850688,
+          "gtt_total_bytes": 101139496960,
+          "power_w": 82.083,
+          "power_avg_w": 43.558,
+          "energy_joules": 273.323,
+          "temp_c": 43,
+          "sclk_mhz": 2883
+        }
+      },
+      "load_window": [
+        20,
+        51.2
+      ]
+    },
+    "frontier": {
+      "phases": {
+        "idle_pre": {
+          "seconds": 20,
+          "samples": 20,
+          "busy_avg": 0,
+          "busy_max": 0,
+          "power_avg_w": 6.01,
+          "power_max_w": 7.09,
+          "temp_max_c": 37,
+          "sclk_avg_mhz": 600,
+          "energy_j": 120
+        },
+        "load": {
+          "seconds": 31.6,
+          "samples": 31,
+          "busy_avg": 0,
+          "busy_max": 0,
+          "power_avg_w": 7.02,
+          "power_max_w": 10.08,
+          "temp_max_c": 35,
+          "sclk_avg_mhz": 600,
+          "energy_j": 218
+        },
+        "idle_post": {
+          "seconds": 20,
+          "samples": 20,
+          "busy_avg": 0,
+          "busy_max": 0,
+          "power_avg_w": 7.98,
+          "power_max_w": 10.01,
+          "temp_max_c": 33,
+          "sclk_avg_mhz": 600,
+          "energy_j": 160
+        }
+      },
+      "load_excess_energy_j": 28,
+      "excess_j_per_output_token": 0.014,
+      "calls": {
+        "count": 5,
+        "statuses": [
+          200,
+          200,
+          200,
+          200,
+          200
+        ],
+        "tier": [
+          "frontier"
+        ],
+        "model": [
+          "claude-sonnet-4.6"
+        ],
+        "input_tokens": 160,
+        "output_tokens": 2000,
+        "duration_ms_avg": 6318,
+        "with_gpu_block": 0,
+        "gpu_block_energy_j_sum": 0,
+        "sample_gpu_block": null
+      },
+      "load_window": [
+        20,
+        51.7
+      ]
+    }
+  }
+}
