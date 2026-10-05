@@ -52,8 +52,7 @@ restarts it or changes its model.
 
 - `run.sh` — runs both arms and records phase boundaries.
 - `analyze.mjs` — writes `summary.md`, `summary.json`, `timeline.csv`, `timeline.svg`.
-- `results/<utc>/` — committed runs: summaries, timeline, and the exported
-  ledger events (`*-events.ndjson`, frontier host redacted).
+- `results/<utc>/` — committed runs: `summary.md` and `timeline.png`.
 - [`RESULTS.md`](./RESULTS.md) — measured runs and findings.
 
 ---
