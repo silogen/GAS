@@ -40,9 +40,11 @@
 // WriteCapable, dest, approver, named export, ledger). AXIS never sees it.
 // publish_mismatch is the grant path: argv dest, frozen manifest, writer vs
 // Publish lease, or SHA does not match. Durable event; never a silent deny.
-// export_escape is the pack walk: guest tried to read outside the lease tree
-// (EXDEV). export_symlink is a symlink component (ELOOP). export_too_many is
-// the inode cap. These are not a generic tar failure. AXIS never sees them.
+// export_escape is the pack walk: the walk itself would leave the lease
+// (`..`, absolute, mount EXDEV). export_symlink is freeze: a named export
+// path is a symlink or crosses a recorded pack skip. The packer skips links
+// (never follows) so session-end still gets the rest of the tree.
+// export_too_many is the inode cap. These are not a generic tar failure.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. D2 emits []. Not a third identity namespace. Not ground truth.
 

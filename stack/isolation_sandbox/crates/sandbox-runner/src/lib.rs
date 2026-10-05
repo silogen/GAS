@@ -1339,7 +1339,8 @@ pub fn append_bounded(
 
 /// Archives the workspace without following symlinks. Helper extract still
 /// skips symlink members; that is not this control — a followed link is
-/// serialized as regular files. The pack walk is fd-relative.
+/// serialized as regular files. The pack walk classifies links and omits
+/// them; freeze refuses named export paths that cross a skip.
 async fn export_workspace(workspace: PathBuf, limit: u64) -> Result<Vec<u8>, RunnerError> {
     tokio::task::spawn_blocking(move || pack::pack_workspace_env(&workspace, limit).map_err(pack::PackError::into_runner))
         .await

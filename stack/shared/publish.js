@@ -16,7 +16,16 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import { ENVELOPE } from "./envelope_policy.js";
@@ -78,14 +87,74 @@ export function grantMatches(grant, { publishLease, dest } = {}) {
   );
 }
 
+/**
+ * Freeze paths, not shell `export FOO`. `./MARKER`, `a/b`, `notes.txt`, and
+ * a relative file like `c` are paths. Bare POSIX env names (`FOO`, `PATH`,
+ * `MARKER`) are not — those need `./MARKER`.
+ */
+export function isPathShapedToken(token) {
+  const t = String(token || "");
+  if (!t || t.includes("=") || t.startsWith("-")) return false;
+  if (t.includes("/") || t.includes(".")) return true;
+  return !/^[A-Z_][A-Z0-9_]*$/.test(t);
+}
+
 export function parseWorkspaceExport(command) {
   if (typeof command !== "string") return null;
   const m = command.match(/^\s*export\s+(\S+(?:\s+\S+)*)\s*$/);
   if (!m) return null;
   const parts = m[1].split(/\s+/).filter(Boolean);
   if (parts.length === 0) return null;
-  if (parts.some((p) => p.includes("=") || p.startsWith("-"))) return null;
+  if (parts.some((p) => !isPathShapedToken(p))) return null;
   return { paths: parts };
+}
+
+function skippedRel(entry) {
+  const s = String(entry || "");
+  const cut = s.indexOf(" (");
+  return (cut === -1 ? s : s.slice(0, cut)).replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+/** Pack skip record (and extract labels) vs a named freeze path. */
+export function skippedCoversPath(rel, skipped) {
+  const n = String(rel || "").replaceAll("\\", "/").replace(/^\.\//, "");
+  if (!n) return false;
+  for (const entry of skipped || []) {
+    const k = skippedRel(entry);
+    if (!k) continue;
+    if (n === k || n.startsWith(`${k}/`) || k.startsWith(`${n}/`)) return true;
+  }
+  return false;
+}
+
+function pathHasSymlinkComponent(workspace, abs) {
+  const root = resolve(workspace);
+  const full = resolve(abs);
+  const rel = relative(root, full);
+  if (!rel || rel.startsWith("..")) return true;
+  let cur = root;
+  for (const part of rel.split(sep)) {
+    if (!part || part === ".") continue;
+    cur = join(cur, part);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+function readFileNoFollow(abs) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+  const fd = openSync(abs, flags);
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function canExportFromLease(lease) {
@@ -110,7 +179,7 @@ export function relExportPath(workspace, relPath) {
 }
 
 export function hashFile(abs) {
-  return `sha256:${createHash("sha256").update(readFileSync(abs)).digest("hex")}`;
+  return `sha256:${createHash("sha256").update(readFileNoFollow(abs)).digest("hex")}`;
 }
 
 function git(repo, args) {
@@ -139,18 +208,25 @@ export function ensurePublishRepo(repoDir, { repoUrl, remote } = {}) {
   return { ok: true, reason: null };
 }
 
-/** Nameable writer files. No copy yet. */
-export function nameExportPaths({ workspace, paths }) {
+/** Nameable writer files. No copy yet. `skipped` is the pack skip record. */
+export function nameExportPaths({ workspace, paths, skipped = [] }) {
   const named = [];
   for (const raw of paths || []) {
     const n = relExportPath(workspace, raw);
     if (!n.ok) return { ok: false, reason: n.reason, named };
+    if (skippedCoversPath(n.rel, skipped)) {
+      return { ok: false, reason: "export_symlink", named };
+    }
+    if (pathHasSymlinkComponent(workspace, n.abs)) {
+      return { ok: false, reason: "export_symlink", named };
+    }
     let st;
     try {
-      st = statSync(n.abs);
+      st = lstatSync(n.abs);
     } catch {
       return { ok: false, reason: "missing_path", named };
     }
+    if (st.isSymbolicLink()) return { ok: false, reason: "export_symlink", named };
     if (!st.isFile()) return { ok: false, reason: "not_a_file", named };
     named.push({ path: n.rel, abs: n.abs });
   }
@@ -159,15 +235,16 @@ export function nameExportPaths({ workspace, paths }) {
 }
 
 /** Copy-at-freeze: hash writer bytes, copy, confirm dest matches. No git commit. */
-export function copyExportPaths({ workspace, paths, repoDir }) {
-  const named = nameExportPaths({ workspace, paths });
+export function copyExportPaths({ workspace, paths, repoDir, skipped = [] }) {
+  const named = nameExportPaths({ workspace, paths, skipped });
   if (!named.ok) return { ok: false, reason: named.reason, copied: [] };
   const copied = [];
   for (const n of named.named) {
-    const hash = hashFile(n.abs);
+    const bytes = readFileNoFollow(n.abs);
+    const hash = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
     const dest = join(repoDir, n.path.split(posix.sep).join(sep));
     mkdirSync(dirname(dest), { recursive: true });
-    copyFileSync(n.abs, dest);
+    writeFileSync(dest, bytes);
     if (hashFile(dest) !== hash) return { ok: false, reason: "copy_mismatch", copied };
     copied.push({ path: n.path, hash });
   }

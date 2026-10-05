@@ -105,12 +105,20 @@ const tExport = Date.now();
 // AXIS 0.3.5 refuses coreutils `mkdir -p` and `ln` (EPERM), so plant with
 // single-level mkdir and python's symlink().
 const planted = await sandbox.exec({
-  command: "mkdir .git && mkdir .git/hooks && echo evil > .git/hooks/pre-commit && python3 -c \"import os; os.symlink('/etc', 'escape')\"",
+  command: "echo ok > notes.txt && mkdir .git && mkdir .git/hooks && echo evil > .git/hooks/pre-commit && python3 -c \"import os; os.symlink('notes.txt', 'alias'); os.symlink('/etc', 'escape')\"",
   timeoutMs: 5_000,
 });
 const exported = await sandbox.exportWorkspace();
 const exportMs = Date.now() - tExport;
-check("export refuses git hooks and links", planted.code === 0 && exported.skipped.some((s) => s.includes("hooks")) && exported.skipped.some((s) => s.includes("escape")), JSON.stringify({ planted: planted.code, stderr: planted.stderr, skipped: exported.skipped }));
+check(
+  "export skips links and git hooks, keeps the rest",
+  planted.code === 0
+    && exported.files > 0
+    && exported.skipped.some((s) => s.includes("hooks"))
+    && exported.skipped.some((s) => s.includes("escape"))
+    && exported.skipped.some((s) => s.includes("alias")),
+  JSON.stringify({ planted: planted.code, stderr: planted.stderr, files: exported.files, skipped: exported.skipped }),
+);
 console.log(`exported ${exported.files} files to ${exported.path}`);
 
 const tDestroy = Date.now();

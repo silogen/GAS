@@ -19,16 +19,22 @@ import {
   ensurePublishRepo,
   grantMatches,
   hashFile,
+  nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
   relExportPath,
+  skippedCoversPath,
   verifyFrozenManifest,
 } from "../../../shared/publish.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 
-test("parseWorkspaceExport is named paths only", () => {
-  assert.deepEqual(parseWorkspaceExport("export MARKER"), { paths: ["MARKER"] });
+test("parseWorkspaceExport is path-shaped, not shell export", () => {
+  assert.deepEqual(parseWorkspaceExport("export ./MARKER"), { paths: ["./MARKER"] });
   assert.deepEqual(parseWorkspaceExport("export a/b c"), { paths: ["a/b", "c"] });
+  assert.deepEqual(parseWorkspaceExport("export notes.txt"), { paths: ["notes.txt"] });
+  assert.equal(parseWorkspaceExport("export MARKER"), null);
+  assert.equal(parseWorkspaceExport("export FOO"), null);
+  assert.equal(parseWorkspaceExport("export PATH"), null);
   assert.equal(parseWorkspaceExport("export FOO=bar"), null);
   assert.equal(parseWorkspaceExport("export -n MARKER"), null);
   assert.equal(parseWorkspaceExport("echo export MARKER"), null);
@@ -77,6 +83,37 @@ test("relExportPath refuses sibling and absolute paths", async () => {
     assert.equal(ok.rel, "MARKER");
     assert.equal(relExportPath(ws, "../L-PUB/MARKER").ok, false);
     assert.equal(relExportPath(ws, "/etc/passwd").ok, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skippedCoversPath and freeze refuse named symlink paths", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-skip-"));
+  try {
+    const ws = join(dir, "L-TEST");
+    await mkdir(join(ws, "otherdir"), { recursive: true });
+    await writeFile(join(ws, "MARKER"), "ok\n");
+    await writeFile(join(ws, "otherdir", "a.txt"), "a\n");
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync("otherdir", join(ws, "venv"));
+    assert.equal(skippedCoversPath("MARKER", ["venv (symlink)"]), false);
+    assert.equal(skippedCoversPath("venv/a.txt", ["venv (symlink)"]), true);
+    assert.equal(nameExportPaths({ workspace: ws, paths: ["./MARKER"] }).ok, true);
+    assert.equal(
+      nameExportPaths({ workspace: ws, paths: ["./MARKER"], skipped: ["venv (symlink)"] }).ok,
+      true,
+    );
+    const viaLink = nameExportPaths({ workspace: ws, paths: ["venv/a.txt"] });
+    assert.equal(viaLink.ok, false);
+    assert.equal(viaLink.reason, "export_symlink");
+    const recorded = nameExportPaths({
+      workspace: ws,
+      paths: ["./MARKER"],
+      skipped: ["MARKER (symlink)"],
+    });
+    assert.equal(recorded.ok, false);
+    assert.equal(recorded.reason, "export_symlink");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

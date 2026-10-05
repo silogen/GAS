@@ -142,7 +142,7 @@ if (!write.ran) fail(`testing write blocked: ${write.mcpText}`);
 if (!String(write.mcpText).includes("vm-only")) fail("guest write missing vm-only");
 if (existsSync(join(STACK, "MARKER"))) fail("STACK/MARKER must stay absent");
 
-const exported = await run("export MARKER", testing, 1);
+const exported = await run("export ./MARKER", testing, 1);
 if (!exported.ran) fail(`export refused: ${exported.mcpText}`);
 if (!sink.hasPublishExport("L-ROOT")) fail("export not in ledger");
 if (readFileSync(join(workdir, "MARKER"), "utf8").trim() !== "vm-only") {

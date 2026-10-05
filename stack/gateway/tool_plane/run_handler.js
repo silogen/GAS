@@ -420,8 +420,15 @@ export async function handleRun({
       }
       return refuseEgress();
     }
-    const named = nameExportPaths({ workspace: cwd, paths: exportSpec.paths });
+    const named = nameExportPaths({
+      workspace: cwd,
+      paths: exportSpec.paths,
+      skipped: synced.skipped,
+    });
     if (!named.ok) {
+      if (named.reason === BLOCK_REASON.export_symlink) {
+        return refusePack(BLOCK_REASON.export_symlink);
+      }
       return refuseEgress();
     }
     const campaign_id = identity.lineage.campaign_id || lease.lease_id;
@@ -437,9 +444,17 @@ export async function handleRun({
     const repoDir = publishRepoPath(stateRoot, env);
     const repoReady = ensurePublishRepo(repoDir, {});
     const copied = repoReady.ok
-      ? copyExportPaths({ workspace: cwd, paths: exportSpec.paths, repoDir })
+      ? copyExportPaths({
+          workspace: cwd,
+          paths: exportSpec.paths,
+          repoDir,
+          skipped: synced.skipped,
+        })
       : { ok: false, reason: repoReady.reason, copied: [] };
     if (!copied.ok) {
+      if (copied.reason === BLOCK_REASON.export_symlink) {
+        return refusePack(BLOCK_REASON.export_symlink);
+      }
       return refuseEgress();
     }
     const recorded = freezePublishExport(sink, receipt.command_id, copied.copied);

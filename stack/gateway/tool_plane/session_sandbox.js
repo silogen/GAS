@@ -332,7 +332,11 @@ export class SessionSandboxExecutor {
     }
     try {
       const synced = await sandbox.syncBack({ path: lease.dir, keep: HOST_AUTHORITATIVE });
-      return { ok: true, synced };
+      return {
+        ok: true,
+        synced,
+        skipped: Array.isArray(synced?.skipped) ? synced.skipped : [],
+      };
     } catch (e) {
       const reason = packBlockReason(e) || e.message || "sync_failed";
       this.log(`sync-back of ${leaseId} failed: ${e.message}`);

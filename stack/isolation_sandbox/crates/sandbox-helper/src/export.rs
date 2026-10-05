@@ -4,10 +4,14 @@
 
 //! Extracts an untrusted workspace archive from a sandbox into a fresh host
 //! directory. Only regular files and directories are materialised, so a
-//! sandbox can never plant a link that redirects a later write. Skip-symlink
-//! here is not the cross-lease control: a packer that followed a link
-//! serializes the target as regular members, and this filter lets them
-//! through. The guest pack walk must refuse the follow. Files that
+//! sandbox can never plant a link that redirects a later write.
+//!
+//! Dropping a symlink *member* here is the old host-side filter. It is not
+//! the cross-lease control: the old packer still walked an intermediate
+//! directory link by name and serialized what lay beyond as regular files,
+//! which this filter cannot see. The guest pack walk now classifies with
+//! the kernel and omits the dirent (never follows). Freeze refuses a named
+//! export path that is or crosses a recorded skip. Files that
 //! make host tools execute code are refused: everything in a `.git`
 //! directory but objects, refs, logs, the index and HEAD-like files (so no
 //! hooks, config, `commondir` or modules), a `.git` file (a `gitdir:`
@@ -15,7 +19,7 @@
 
 use std::{
     fs::{self, DirBuilder, OpenOptions},
-    io,
+    io::{self, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
@@ -112,6 +116,17 @@ pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult
         };
         // lost+found belongs to the guest's workspace filesystem, not to the tool.
         if relative.as_os_str().is_empty() || relative.starts_with("lost+found") {
+            continue;
+        }
+        if relative == Path::new(".gas-pack-skipped") {
+            let mut buf = String::new();
+            entry.read_to_string(&mut buf)?;
+            for line in buf.lines() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    result.skipped.push(format!("{line} (symlink)"));
+                }
+            }
             continue;
         }
         if is_refused_path(&relative) {
@@ -465,6 +480,23 @@ mod tests {
         assert!(!dest.join(".git/hooks/post-checkout").exists());
         assert!(!dest.join("lost+found").exists());
         assert_eq!(result.skipped.len(), 2, "{:?}", result.skipped);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn records_pack_skipped_sidecar_and_does_not_write_it() {
+        let bytes = archive(|builder| {
+            file(builder, "notes.txt", b"ok\n");
+            file(builder, ".gas-pack-skipped", b"venv\nleak\n");
+        });
+        let dest = temp("pack-skipped");
+        let result = extract_untrusted(&bytes, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("notes.txt")).unwrap(), "ok\n");
+        assert!(!dest.join(".gas-pack-skipped").exists());
+        assert_eq!(
+            result.skipped,
+            vec!["venv (symlink)".to_owned(), "leak (symlink)".to_owned()]
+        );
         let _ = fs::remove_dir_all(&dest);
     }
 

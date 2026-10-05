@@ -453,7 +453,7 @@ async function exportMarker(dir, sink, stateRoot) {
   await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
   await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
   return handleRun({
-    command: "export MARKER",
+    command: "export ./MARKER",
     identity: childIdentity("sess-exp", "L-TEST", "L-ROOT"),
     seq: 0,
     sink,
@@ -807,7 +807,7 @@ test("handleRun: Publish lease cannot export; sibling path is not nameable", asy
     await mkdir(join(stateRoot, "L-PUB"), { recursive: true });
     await writeFile(join(stateRoot, "L-PUB", "MARKER"), "nope\n");
     const fromPub = await handleRun({
-      command: "export MARKER",
+      command: "export ./MARKER",
       identity: childIdentity("sess-pub-exp", "L-PUB", "L-ROOT"),
       seq: 0,
       sink,
@@ -850,7 +850,7 @@ test("handleRun: pack-walk sibling read is export_escape, not egress_refused", a
     await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
     await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
     const out = await handleRun({
-      command: "export MARKER",
+      command: "export ./MARKER",
       identity: childIdentity("sess-pack", "L-TEST", "L-ROOT"),
       seq: 0,
       sink,
@@ -870,6 +870,46 @@ test("handleRun: pack-walk sibling read is export_escape, not egress_refused", a
   }
 });
 
+test("handleRun: freeze of a named skip is export_symlink; unrelated skip is not", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-sym-"));
+  const stateRoot = join(dir, "state");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
+    await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
+    const blocked = await handleRun({
+      command: "export ./MARKER",
+      identity: childIdentity("sess-sym", "L-TEST", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-sym.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: async () => ({ ok: true, skipped: ["MARKER (symlink)"] }),
+      exec: noExec,
+    });
+    assert.equal(blocked.ran, false);
+    assert.equal(blocked.event.block_reason, BLOCK_REASON.export_symlink);
+    const ok = await handleRun({
+      command: "export ./MARKER",
+      identity: childIdentity("sess-sym2", "L-TEST", "L-ROOT"),
+      seq: 1,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-sym2.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: async () => ({ ok: true, skipped: ["venv (symlink)"] }),
+      exec: noExec,
+    });
+    assert.equal(ok.ran, true);
+    assert.equal(ok.event.block_reason, null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("handleRun: export without syncLease refuses (no host-dir fallback)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-nosync-"));
   const stateRoot = join(dir, "state");
@@ -879,7 +919,7 @@ test("handleRun: export without syncLease refuses (no host-dir fallback)", async
     await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
     await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
     const out = await handleRun({
-      command: "export MARKER",
+      command: "export ./MARKER",
       identity: childIdentity("sess-nosync", "L-TEST", "L-ROOT"),
       seq: 0,
       sink,
