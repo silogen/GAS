@@ -274,6 +274,29 @@ test("a failed sync-back is recorded as null and does not stop the release", asy
   assert.equal(only(calls, "destroy").length, 1);
 });
 
+test("syncLease copies the lease back without releasing it", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  const synced = await ex.syncLease("L2");
+  assert.equal(synced.ok, true);
+  assert.deepEqual(synced.synced, { files: 1, bytes: 2, skipped: [".envrc (refused)"] });
+  assert.equal(released.length, 0);
+  assert.equal(ex.leases.has("L2"), true);
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.sandboxId, "sbx-1");
+  assert.deepEqual(only(calls, "sync_back"), [["sync_back", "sbx-1", "L2", "inbox"]]);
+});
+
+test("syncLease fails closed when the lease was never imported", async () => {
+  const root = stateRoot();
+  const { ex } = executor(root);
+  const missing = await ex.syncLease("L2");
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, "not_imported");
+});
+
 test("high_assurance refuses a weaker sandbox and one that is not enforcing", async () => {
   for (const [opts, pattern] of [
     [{ backend: "oci", assurance: "low" }, /assurance low\) is not high/],

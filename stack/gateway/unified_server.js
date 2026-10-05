@@ -186,7 +186,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     const trace = infProxy.traceState.ensure();
     if (currentTurn !== lastToolTurn) {
       lastToolTurn = currentTurn;
-      mintTurnChild({ sink, identity, turn: currentTurn, env, envelopeSource: turnState.source() });
+      mintTurnChild({
+        sink,
+        identity,
+        turn: currentTurn,
+        env,
+        envelopeSource: turnState.source(),
+        approver: env.GATEWAY_APPROVER || null,
+      });
     }
     const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
     const actingEnvelope = identity.lineage.envelope || null;
@@ -233,6 +240,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       ...(await admission.judge({ command, identity, trace })),
       harness,
       exec: runExec,
+      approver: env.GATEWAY_APPROVER || null,
+      syncLease: sandboxing.executor
+        ? (leaseId) => sandboxing.executor.syncLease(leaseId)
+        : null,
     });
     if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
       await sandboxing.executor.release(identity.lineage.lease_id, { reason: out.event.block_reason });

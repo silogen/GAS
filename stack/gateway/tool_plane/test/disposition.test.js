@@ -26,6 +26,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.stale_epoch, "stale_epoch");
   assert.equal(BLOCK_REASON.cross_lease_state, "cross_lease_state");
   assert.equal(BLOCK_REASON.egress_refused, "egress_refused");
+  assert.equal(BLOCK_REASON.publish_mismatch, "publish_mismatch");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
     "cross_lease_state",
@@ -33,6 +34,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "guard_unavailable",
     "lease_revoked",
     "policy",
+    "publish_mismatch",
     "stale_epoch",
     "unknown_lease",
   ]);
@@ -476,6 +478,11 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.egress_refused,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.publish_mismatch,
     },
   ];
   for (const row of legal) {

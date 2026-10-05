@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,9 @@ import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
 import { BLOCK_REASON } from "../disposition.js";
+import { SqliteEventSink } from "../sqlite_events.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { ENVELOPE } from "../../../shared/envelope_policy.js";
 
 function memSink() {
   const events = [];
@@ -387,6 +390,80 @@ test("handleRun: sibling envelope declare is refuse cross_lease_state and does n
 });
 
 const githubEgress = [{ audience: "github", scopes: ["repo.push"] }];
+const githubDest = [
+  {
+    audience: "github",
+    scopes: ["repo.push"],
+    repo: "git://example/dest.git",
+    remote: "origin",
+    ref: "main",
+  },
+];
+
+function publishEnv(dir, extra = {}) {
+  return {
+    GITHUB_PAT: "super-secret-pat",
+    GATEWAY_PUBLISH_REPO: "git://example/dest.git",
+    GATEWAY_PUBLISH_REMOTE: "origin",
+    GATEWAY_PUBLISH_REF: "main",
+    GATEWAY_PUBLISH_WORKDIR: join(dir, "publish-repo"),
+    ...extra,
+  };
+}
+
+function childIdentity(session, lease_id, campaign) {
+  return new SessionIdentity({
+    AXIS_SESSION: session,
+    AXIS_USER: "alice",
+    AXIS_TENANT: "t",
+    AXIS_DEVICE_ID: "d",
+    AXIS_LEASE_ID: lease_id,
+    AXIS_CAMPAIGN_ID: campaign,
+    AXIS_PARENT_LEASE_ID: campaign,
+    AXIS_NODE_ID: `n-${lease_id}`,
+  });
+}
+
+function mintCampaign(sink, { publishEgress = githubDest } = {}) {
+  sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+  sink.applyLeaseCommand({
+    command_id: "mint:L-TEST",
+    op: LEASE_OP.mint,
+    lease_id: "L-TEST",
+    parent_lease_id: "L-ROOT",
+    envelope: ENVELOPE.ExecuteLocal,
+    egress: [],
+  });
+  sink.applyLeaseCommand({
+    command_id: "mint:L-PUB",
+    op: LEASE_OP.mint,
+    lease_id: "L-PUB",
+    parent_lease_id: "L-ROOT",
+    envelope: ENVELOPE.WriteCapable,
+    egress: publishEgress,
+  });
+}
+
+const okSync = async () => ({ ok: true });
+const noExec = async () => {
+  throw new Error("AXIS must not run");
+};
+
+async function exportMarker(dir, sink, stateRoot) {
+  await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
+  await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
+  return handleRun({
+    command: "export MARKER",
+    identity: childIdentity("sess-exp", "L-TEST", "L-ROOT"),
+    seq: 0,
+    sink,
+    fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-exp.jsonl") }),
+    env: publishEnv(dir),
+    stateRoot,
+    syncLease: okSync,
+    exec: noExec,
+  });
+}
 
 test("handleRun: malformed git push refuses and never execs AXIS", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-bad-"));
@@ -442,7 +519,7 @@ test("handleRun: git push on empty egress refuses (Remediation)", async () => {
   }
 });
 
-test("handleRun: Publish git push injects on gateway; AXIS never runs; PAT stripped", async () => {
+test("handleRun: Publish git push without export/grant refuses; AXIS_APPROVER is not enough", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-pub-"));
   let execs = 0;
   let forwarded = 0;
@@ -460,18 +537,16 @@ test("handleRun: Publish git push injects on gateway; AXIS never runs; PAT strip
         execs += 1;
         return { code: 0, stdout: "axis-ran", stderr: "" };
       },
-      egressForward: async (token) => {
+      egressForward: async () => {
         forwarded += 1;
-        assert.equal(token, "super-secret-pat");
         return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
       },
     });
-    assert.equal(out.ran, true);
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
     assert.equal(execs, 0);
-    assert.equal(forwarded, 1);
-    assert.match(out.mcpText, /pushed/);
+    assert.equal(forwarded, 0);
     assert.equal(out.mcpText.includes("super-secret-pat"), false);
-    assert.equal(JSON.stringify(out.event).includes("super-secret-pat"), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -532,6 +607,262 @@ test("handleRun: held approval does not unwrap", async () => {
     assert.equal(out.ran, false);
     assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
     assert.equal(forwarded, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: Testing export then Publish grant injects from gateway repo; AXIS never runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-grant-"));
+  const stateRoot = join(dir, "state");
+  const dbPath = join(dir, "audit.db");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    assert.match(exported.mcpText, /exported MARKER/);
+    assert.equal(sink.hasPublishExport("L-ROOT"), true);
+
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-pub.jsonl") }),
+      env: publishEnv(dir, { AXIS_APPROVER: "env-must-not-count" }),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      egressForward: async (token, ctx) => {
+        forwarded += 1;
+        assert.equal(token, "super-secret-pat");
+        assert.equal(ctx.cwd, join(dir, "publish-repo"));
+        assert.equal(ctx.remote, "origin");
+        assert.equal(ctx.ref, "main");
+        assert.match(ctx.sha, /^[0-9a-f]{40,64}$/);
+        return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
+      },
+    });
+    assert.equal(out.ran, true);
+    assert.equal(forwarded, 1);
+    assert.match(out.mcpText, /pushed/);
+    assert.equal(out.mcpText.includes("super-secret-pat"), false);
+    assert.equal(JSON.stringify(out.event).includes("super-secret-pat"), false);
+    const grant = sink.publishGrant(out.receipt.command_id);
+    assert.equal(grant.lease_id, "L-PUB");
+    assert.equal(grant.publish_lease_id, "L-PUB");
+    assert.equal(grant.writer_lease_id, "L-TEST");
+    assert.equal(grant.remote, "origin");
+    assert.equal(grant.ref, "main");
+    assert.equal(grant.approval, "approved");
+    assert.match(grant.commit_sha, /^[0-9a-f]{40,64}$/);
+    assert.equal(grant.manifest.length, 1);
+    assert.equal(grant.manifest[0].path, "MARKER");
+    assert.match(grant.manifest[0].hash, /^sha256:[0-9a-f]{64}$/);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: AXIS_APPROVER without approver arg does not mint a grant", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-axis-appr-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir, { AXIS_APPROVER: "ops" }),
+      stateRoot,
+      exec: noExec,
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "pushed", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(forwarded, 0);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: argv dest mismatch refuses and does not mint a grant", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-argv-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const out = await handleRun({
+      command: "git push origin other",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "pushed", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(forwarded, 0);
+    assert.equal(out.event.block_reason, BLOCK_REASON.publish_mismatch);
+    assert.match(out.mcpText, /publish mismatch/);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: dest+approver without a named export is egress_refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-noexp-grant-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "pushed", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(forwarded, 0);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: tampered frozen copy is publish_mismatch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-hash-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    await writeFile(join(dir, "publish-repo", "MARKER"), "tampered\n");
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "pushed", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(forwarded, 0);
+    assert.equal(out.event.block_reason, BLOCK_REASON.publish_mismatch);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: Publish lease cannot export; sibling path is not nameable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-noexp-"));
+  const stateRoot = join(dir, "state");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    await mkdir(join(stateRoot, "L-PUB"), { recursive: true });
+    await writeFile(join(stateRoot, "L-PUB", "MARKER"), "nope\n");
+    const fromPub = await handleRun({
+      command: "export MARKER",
+      identity: childIdentity("sess-pub-exp", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: okSync,
+      exec: noExec,
+    });
+    assert.equal(fromPub.ran, false);
+    assert.equal(fromPub.event.block_reason, BLOCK_REASON.egress_refused);
+
+    await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
+    await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
+    const sibling = await handleRun({
+      command: "export ../L-PUB/MARKER",
+      identity: childIdentity("sess-sib", "L-TEST", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb2.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      syncLease: okSync,
+      exec: noExec,
+    });
+    assert.equal(sibling.ran, false);
+    assert.equal(sibling.event.block_reason, BLOCK_REASON.egress_refused);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: export without syncLease refuses (no host-dir fallback)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-nosync-"));
+  const stateRoot = join(dir, "state");
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
+    await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
+    const out = await handleRun({
+      command: "export MARKER",
+      identity: childIdentity("sess-nosync", "L-TEST", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      exec: noExec,
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(sink.hasPublishExport("L-ROOT"), false);
+    sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

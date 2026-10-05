@@ -7,6 +7,8 @@
 // Only a parsed `git push [remote] [ref]` is forwarded — never the raw agent
 // command. Standing unwrap reads daemon env (GITHUB_PAT / EGRESS_GITHUB_TOKEN),
 // not the sandbox.
+// Host inject is an interim bridge (Halo has no AXIS proxy / CAP_NET_ADMIN).
+// Deskside target: helper reads STATE, unwraps, pushes the granted SHA.
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -18,22 +20,27 @@ import { egressHasAudience } from "./catalog.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 
 const SAFE_REF = /^[A-Za-z0-9._/@:+~-]+$/;
+const SAFE_SHA = /^[0-9a-f]{40,64}$/;
 const LOOKS_PUSH = /^\s*git\s+push\b/;
 
 export function looksLikeGitPush(command) {
   return typeof command === "string" && LOOKS_PUSH.test(command);
 }
 
-/** Strict parse. Flags, extra words, or unsafe charset → null. */
+/** Strict parse. Flags, extra words, or unsafe charset → null.
+ *  remote/ref here are only compared to a PublishGrant; they are not the dest. */
 export function parseGitPush(command) {
   if (typeof command !== "string") return null;
   const m = command.match(/^\s*git\s+push(?:\s+(\S+))?(?:\s+(\S+))?\s*$/);
   if (!m) return null;
-  const remote = m[1] || "origin";
-  const ref = m[2] || "HEAD";
+  const argvRemote = Boolean(m[1]);
+  const argvRef = Boolean(m[2]);
+  const remote = m[1] || "";
+  const ref = m[2] || "";
   if (remote.startsWith("-") || ref.startsWith("-")) return null;
-  if (!SAFE_REF.test(remote) || !SAFE_REF.test(ref)) return null;
-  return { remote, ref };
+  if (remote && !SAFE_REF.test(remote)) return null;
+  if (ref && !SAFE_REF.test(ref)) return null;
+  return { remote, ref, argvRemote, argvRef };
 }
 
 export function classifyEgressAudience(command, egress) {
@@ -76,12 +83,30 @@ function writeAskpass() {
   return path;
 }
 
-export function githubPushForward(token, { cwd, remote, ref, execFileImpl = execFile } = {}) {
+function qualifyHeadsRef(ref) {
+  const r = String(ref || "");
+  if (r.startsWith("refs/")) return r;
+  return `refs/heads/${r}`;
+}
+
+export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl = execFile } = {}) {
+  const dst = qualifyHeadsRef(ref);
+  if (!remote || !SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_SHA.test(String(sha || ""))) {
+    return Promise.resolve({
+      code: 1,
+      stdout: "",
+      stderr: "publish grant dest or sha missing",
+      stdoutRaw: "",
+      stderrRaw: "publish grant dest or sha missing",
+      timedOut: false,
+      durationMs: 0,
+    });
+  }
   const askpass = writeAskpass();
   return new Promise((resolve) => {
     execFileImpl(
       "git",
-      ["-c", "credential.helper=", "push", remote, ref],
+      ["-c", "credential.helper=", "push", remote, `${sha}:${dst}`],
       {
         cwd: cwd || process.cwd(),
         timeout: 120_000,

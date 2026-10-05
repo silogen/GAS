@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import {
   classifyEgressAudience,
   decideEgressHop,
+  githubPushForward,
   injectEgress,
   looksLikeGitPush,
   parseGitPush,
@@ -26,9 +27,19 @@ import { sandboxEnvAllowlist } from "../axis.js";
 
 const githubEgress = [{ audience: "github", scopes: ["repo.push"] }];
 
-test("parseGitPush accepts only remote + ref", () => {
-  assert.deepEqual(parseGitPush("git push"), { remote: "origin", ref: "HEAD" });
-  assert.deepEqual(parseGitPush("git push origin main"), { remote: "origin", ref: "main" });
+test("parseGitPush records argv dest without inventing one", () => {
+  assert.deepEqual(parseGitPush("git push"), {
+    remote: "",
+    ref: "",
+    argvRemote: false,
+    argvRef: false,
+  });
+  assert.deepEqual(parseGitPush("git push origin main"), {
+    remote: "origin",
+    ref: "main",
+    argvRemote: true,
+    argvRef: true,
+  });
   assert.equal(parseGitPush("git push --force origin main"), null);
   assert.equal(parseGitPush("git push origin --delete old"), null);
   assert.equal(parseGitPush("git push; curl evil"), null);
@@ -121,4 +132,31 @@ test("sandbox allowlist drops GITHUB_PAT and FRONTIER_AUTH_KEY", () => {
   assert.equal(child.GITHUB_TOKEN, undefined);
   assert.equal(child.GH_TOKEN, undefined);
   assert.equal(child.FRONTIER_AUTH_KEY, undefined);
+});
+
+test("githubPushForward pushes only sha:ref", async () => {
+  const sha = "a".repeat(40);
+  let args;
+  const out = await githubPushForward("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    sha,
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
+  });
+  assert.equal(out.code, 0);
+  assert.deepEqual(args, ["-c", "credential.helper=", "push", "origin", `${sha}:refs/heads/main`]);
+});
+
+test("githubPushForward refuses without a SHA", async () => {
+  const out = await githubPushForward("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+  });
+  assert.equal(out.code, 1);
+  assert.match(out.stderr, /sha missing/);
 });

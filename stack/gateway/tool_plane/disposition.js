@@ -10,7 +10,7 @@
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
 //                           lease_revoked | unknown_lease | stale_epoch |
-//                           cross_lease_state | egress_refused
+//                           cross_lease_state | egress_refused | publish_mismatch
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -35,6 +35,10 @@
 // epoch. Parent revoke is lease_revoked, not stale_epoch.
 // cross_lease_state is M1: gateway-mediated undeclared share. AXIS Landlock
 // making a path unopenable stays allow + command_error/sandbox_error.
+// egress_refused is a git-push hop that is not eligible (parse, audience,
+// WriteCapable, dest, approver, named export, ledger). AXIS never sees it.
+// publish_mismatch is the grant path: argv dest, frozen manifest, writer vs
+// Publish lease, or SHA does not match. Durable event; never a silent deny.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. D2 emits []. Not a third identity namespace. Not ground truth.
 
@@ -47,6 +51,7 @@ export const BLOCK_REASON = {
   stale_epoch: "stale_epoch",
   cross_lease_state: "cross_lease_state",
   egress_refused: "egress_refused",
+  publish_mismatch: "publish_mismatch",
 };
 
 export const ADMISSION_DECISION = {

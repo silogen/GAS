@@ -19,8 +19,9 @@ import {
   BLOCK_REASON,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
-import { commitLineageStart, commitRunAdmit } from "./broker.js";
-import { LEASE_CODE, LEASE_OP, LEASE_STATE } from "../../shared/lease_authority.js";
+import { commitLineageStart, commitRunAdmit, commitPublishGrant, commitPublishExport, campaignPublishExport } from "./broker.js";
+import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
   ENVELOPE_CODE,
   ensureLeaseWorkspace,
@@ -31,6 +32,18 @@ import {
   injectEgress,
   standingUnwrap,
 } from "../../shared/egress_inject.js";
+import {
+  argvMatchesGrant,
+  canExportFromLease,
+  commitManifest,
+  copyExportPaths,
+  ensurePublishRepo,
+  grantMatches,
+  parseWorkspaceExport,
+  publishDestFrom,
+  publishRepoPath,
+  verifyFrozenManifest,
+} from "../../shared/publish.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -41,6 +54,8 @@ const BLOCKED_GUARD =
   "[blocked] admission guard unavailable; command was not run";
 const BLOCKED_EGRESS =
   "[blocked] egress refused; command was not run";
+const BLOCKED_PUBLISH =
+  "[blocked] publish mismatch; command was not run";
 
 function blockedText(blockReason, admissionDecision, engine = null) {
   // An enforcing admission engine says which rule stopped the call, so the
@@ -57,6 +72,9 @@ function blockedText(blockReason, admissionDecision, engine = null) {
   if (blockReason === BLOCK_REASON.egress_refused) {
     return BLOCKED_EGRESS;
   }
+  if (blockReason === BLOCK_REASON.publish_mismatch) {
+    return BLOCKED_PUBLISH;
+  }
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
@@ -72,15 +90,9 @@ function blockedText(blockReason, admissionDecision, engine = null) {
 function leaseForEgress(sink, identity) {
   const id = identity?.lineage?.lease_id;
   if (id && typeof sink?.leases === "function") {
-    const row = sink.leases()?.get?.(id);
-    if (row) return row;
+    return sink.leases()?.get?.(id) || null;
   }
-  return {
-    lease_id: id || null,
-    lease_epoch: identity?.lineage?.lease_epoch,
-    state: LEASE_STATE.ACTIVE,
-    egress: Array.isArray(identity?.lineage?.egress) ? identity.lineage.egress : [],
-  };
+  return null;
 }
 
 function applyLease(sink, cmd) {
@@ -143,6 +155,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   admissionEngine?: object | null,
  *   harness?: { client?: { name?: string, version?: string } | null, toolUseId?: string | null } | null,
  *   egressForward?: (token: string, ctx: object) => Promise<object>,
+ *   syncLease?: (leaseId: string) => Promise<object>,
  * }} args
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
@@ -168,6 +181,7 @@ export async function handleRun({
   admissionEngine = null,
   harness = null,
   egressForward = null,
+  syncLease = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const sinkOk = Boolean(sink?.ok?.());
@@ -346,34 +360,176 @@ export async function handleRun({
   }
 
   const lease = leaseForEgress(sink, identity);
-  const hop = decideEgressHop(command, lease.egress);
-  if (hop.action === "refuse") {
-    return emitBlocked(
+  const refuseEgress = () =>
+    emitBlocked(
       classifyToolCall({
         admitted: false,
         blockReason: BLOCK_REASON.egress_refused,
         result: null,
       }),
     );
+  const refuseMismatch = () =>
+    emitBlocked(
+      classifyToolCall({
+        admitted: false,
+        blockReason: BLOCK_REASON.publish_mismatch,
+        result: null,
+      }),
+    );
+
+  const exportSpec = parseWorkspaceExport(command);
+  if (exportSpec) {
+    if (!lease || !canExportFromLease(lease) || !cwd || !stateRoot) {
+      return refuseEgress();
+    }
+    if (typeof syncLease !== "function") {
+      return refuseEgress();
+    }
+    const synced = await syncLease(lease.lease_id);
+    if (!synced || synced.ok === false) {
+      return refuseEgress();
+    }
+    const repoDir = publishRepoPath(stateRoot, env);
+    const repoReady = ensurePublishRepo(repoDir, {});
+    const copied = repoReady.ok
+      ? copyExportPaths({ workspace: cwd, paths: exportSpec.paths, repoDir })
+      : { ok: false, reason: repoReady.reason, copied: [] };
+    if (!copied.ok) {
+      return refuseEgress();
+    }
+    const recorded = commitPublishExport(sink, {
+      command_id: receipt?.command_id,
+      lease_id: lease.lease_id,
+      campaign_id: identity.lineage.campaign_id || lease.lease_id,
+      paths: copied.copied,
+    });
+    if (!recorded.ok) {
+      return refuseEgress();
+    }
+    const listed = copied.copied.map((e) => e.path).join(" ");
+    const result = {
+      code: 0,
+      stdout: `exported ${listed}`,
+      stderr: "",
+      stdoutRaw: `exported ${listed}`,
+      stderrRaw: "",
+    };
+    const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
+      admitted: true,
+      result,
+      stderrRaw: "",
+      stdoutRaw: result.stdout,
+    });
+    const event = buildToolCall({
+      identity,
+      seq,
+      argvRedacted,
+      decision,
+      outcome,
+      sandboxHint: sandbox_hint,
+      blockReason: block_reason,
+      result,
+      trace,
+      admission: admission.policyAdmission,
+      commandId: receipt?.command_id,
+      handleId: receipt?.handle_id,
+    });
+    const durable = emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event,
+    });
+    return {
+      ran: true,
+      admission,
+      event,
+      result,
+      durable,
+      receipt,
+      mcpText: formatToolResult(result),
+    };
+  }
+
+  const hop = decideEgressHop(command, lease?.egress || []);
+  if (hop.action === "refuse") {
+    return refuseEgress();
   }
   if (hop.action === "inject") {
+    const dest = publishDestFrom(lease, env);
+    const commandId = receipt?.command_id || `run:${identity.session}:${seq}`;
+    const campaign_id = identity.lineage.campaign_id || lease?.lease_id;
+    const repoDir = publishRepoPath(stateRoot, env);
+    if (
+      !lease ||
+      lease.envelope !== ENVELOPE.WriteCapable ||
+      !dest.ok ||
+      !approver ||
+      typeof sink?.campaignPublishExport !== "function" ||
+      typeof sink?.publishGrant !== "function" ||
+      !repoDir
+    ) {
+      return refuseEgress();
+    }
+    if (!argvMatchesGrant(hop.parsed, dest)) {
+      return refuseMismatch();
+    }
+    const frozen = campaignPublishExport(sink, campaign_id);
+    if (!frozen.ok) {
+      if (frozen.reason === "multi_writer" || frozen.reason === "bad_manifest") {
+        return refuseMismatch();
+      }
+      return refuseEgress();
+    }
+    if (frozen.writer_lease_id === lease.lease_id) {
+      return refuseMismatch();
+    }
+    const verified = verifyFrozenManifest(repoDir, frozen.manifest);
+    if (!verified.ok) {
+      return refuseMismatch();
+    }
+    const built = commitManifest(repoDir, {
+      command_id: commandId,
+      paths: frozen.manifest,
+    });
+    if (!built.ok) {
+      return refuseEgress();
+    }
+    const mintedGrant = commitPublishGrant(sink, {
+      command_id: commandId,
+      publish_lease_id: lease.lease_id,
+      writer_lease_id: frozen.writer_lease_id,
+      campaign_id,
+      repo: dest.repo,
+      remote: dest.remote,
+      ref: dest.ref,
+      approval: "approved",
+      manifest: frozen.manifest,
+      commit_sha: built.sha,
+    });
+    const grant = mintedGrant.ok ? sink.publishGrant(commandId) : null;
+    if (!mintedGrant.ok || !grantMatches(grant, { publishLease: lease, dest })) {
+      return refuseMismatch();
+    }
+    if (grant.commit_sha !== built.sha) {
+      return refuseMismatch();
+    }
+    ensurePublishRepo(repoDir, { repoUrl: grant.repo, remote: grant.remote });
     const injected = await injectEgress({
       lease,
       audience: hop.audience,
-      request_id: receipt?.command_id || `run:${identity.session}:${seq}`,
-      approvalSatisfied: Boolean(approver || env.AXIS_APPROVER),
+      request_id: commandId,
+      approvalSatisfied: grant.approval === "approved",
       unwrap: () => standingUnwrap(hop.audience, env),
       forward: (token) =>
-        (egressForward || githubPushForward)(token, { cwd, ...hop.parsed }),
+        (egressForward || githubPushForward)(token, {
+          cwd: repoDir,
+          remote: grant.remote,
+          ref: grant.ref,
+          sha: grant.commit_sha,
+        }),
     });
     if (!injected.ok) {
-      return emitBlocked(
-        classifyToolCall({
-          admitted: false,
-          blockReason: BLOCK_REASON.egress_refused,
-          result: null,
-        }),
-      );
+      return refuseEgress();
     }
     const result = injected.result;
     const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({

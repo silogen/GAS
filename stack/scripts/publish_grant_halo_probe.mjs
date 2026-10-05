@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Halo probe: Testing write in the session microVM → named export into the
+// gateway-owned repo → PublishGrant → git push to a local bare dest (no GitHub).
+// Fail-closed: no SANDBOX_SOCKET, no export, AXIS_APPROVER-only, argv mismatch.
+
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { JsonlFallbackSink } from "../gateway/tool_plane/fallback_sink.js";
+import { handleRun } from "../gateway/tool_plane/run_handler.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
+import {
+  RELEASE_ON,
+  routeExec,
+  sessionSandboxFromEnv,
+} from "../gateway/tool_plane/session_sandbox.js";
+import { LEASE_OP } from "../shared/lease_authority.js";
+import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
+import { NETWORK_MODE } from "../shared/network_mode.js";
+
+const STACK = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const POLICY = { AXIS_POLICY_DIR: join(STACK, "platforms/halo") };
+
+function childIdentity(session, lease_id, campaign) {
+  return new SessionIdentity({
+    AXIS_SESSION: session,
+    AXIS_USER: "alice",
+    AXIS_TENANT: "t",
+    AXIS_DEVICE_ID: "d",
+    AXIS_LEASE_ID: lease_id,
+    AXIS_CAMPAIGN_ID: campaign,
+    AXIS_PARENT_LEASE_ID: campaign,
+    AXIS_NODE_ID: `n-${lease_id}`,
+  });
+}
+
+function mintCampaign(sink) {
+  sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+  sink.applyLeaseCommand({
+    command_id: "mint:L-TEST",
+    op: LEASE_OP.mint,
+    lease_id: "L-TEST",
+    parent_lease_id: "L-ROOT",
+    envelope: ENVELOPE.ExecuteLocal,
+    egress: [],
+  });
+  sink.applyLeaseCommand({
+    command_id: "mint:L-PUB",
+    op: LEASE_OP.mint,
+    lease_id: "L-PUB",
+    parent_lease_id: "L-ROOT",
+    envelope: ENVELOPE.WriteCapable,
+    egress: [{ audience: "github", scopes: ["repo.push"] }],
+  });
+}
+
+function fail(msg) {
+  console.error(`FAIL ${msg}`);
+  process.exit(1);
+}
+
+const socket = String(process.env.SANDBOX_SOCKET || "").trim();
+if (!socket) fail("SANDBOX_SOCKET required (no host-dir fallback)");
+
+const dir = resolve(process.argv[2] || "/tmp/publish-grant-probe");
+await rm(dir, { recursive: true, force: true });
+await mkdir(dir, { recursive: true });
+
+const dbPath = join(dir, "audit.db");
+const stateRoot = join(dir, "state");
+const dest = join(dir, "dest.git");
+const workdir = join(dir, "publish-repo");
+await mkdir(dest, { recursive: true });
+execFileSync("git", ["init", "--bare", dest]);
+
+const env = {
+  ...process.env,
+  GITHUB_PAT: "unused-local-dest",
+  AXIS_APPROVER: "must-not-count",
+  GATEWAY_PUBLISH_REPO: dest,
+  GATEWAY_PUBLISH_REMOTE: "origin",
+  GATEWAY_PUBLISH_REF: "main",
+  GATEWAY_PUBLISH_WORKDIR: workdir,
+  AXIS_POLICY_DIR: POLICY.AXIS_POLICY_DIR,
+};
+
+const sink = new SqliteEventSink({ dbPath });
+mintCampaign(sink);
+const fallback = new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") });
+const sandboxing = sessionSandboxFromEnv(env, {
+  sessionId: "halo-publish-grant",
+  stateRoot,
+  log: (...a) => console.error("[sandbox]", ...a),
+});
+if (!sandboxing.executor) fail("session sandbox executor missing");
+
+const testPolicy = policyPathForEnvelope(ENVELOPE.ExecuteLocal, POLICY, NETWORK_MODE.block);
+const execFor = (identity, policyPath) => (cmd, ctx = {}) =>
+  routeExec(sandboxing, {
+    command: cmd,
+    cwd: ctx.cwd,
+    lease: identity.lineage,
+    policyPath,
+    host: () => fail("host AXIS fallback"),
+  });
+
+async function run(command, identity, seq, extra = {}) {
+  const out = await handleRun({
+    command,
+    identity,
+    seq,
+    sink,
+    fallback,
+    env,
+    stateRoot,
+    exec: extra.exec || execFor(identity, extra.policyPath || testPolicy),
+    syncLease: (leaseId) => sandboxing.executor.syncLease(leaseId),
+    approver: extra.approver ?? null,
+    egressForward: extra.egressForward,
+  });
+  if (sandboxing.executor && RELEASE_ON.has(out.event?.block_reason)) {
+    await sandboxing.executor.release(identity.lineage.lease_id, { reason: out.event.block_reason });
+  }
+  return out;
+}
+
+const testing = childIdentity("halo-pub", "L-TEST", "L-ROOT");
+const write = await run(
+  "echo vm-only > MARKER; cat MARKER; uname -r",
+  testing,
+  0,
+);
+if (!write.ran) fail(`testing write blocked: ${write.mcpText}`);
+if (!String(write.mcpText).includes("vm-only")) fail("guest write missing vm-only");
+if (existsSync(join(STACK, "MARKER"))) fail("STACK/MARKER must stay absent");
+
+const exported = await run("export MARKER", testing, 1);
+if (!exported.ran) fail(`export refused: ${exported.mcpText}`);
+if (!sink.hasPublishExport("L-ROOT")) fail("export not in ledger");
+if (readFileSync(join(workdir, "MARKER"), "utf8").trim() !== "vm-only") {
+  fail("gateway repo missing exported MARKER");
+}
+
+const publishing = childIdentity("halo-pub", "L-PUB", "L-ROOT");
+const noAppr = await run("git push origin main", publishing, 2, { approver: null });
+if (noAppr.ran) fail("AXIS_APPROVER must not satisfy PublishGrant");
+if (noAppr.event?.block_reason !== "egress_refused") {
+  fail(`no approver reason ${noAppr.event?.block_reason}`);
+}
+
+const badArgv = await run("git push origin other", publishing, 3, { approver: "ops" });
+if (badArgv.ran) fail("argv dest mismatch must refuse");
+if (badArgv.event?.block_reason !== "publish_mismatch") {
+  fail(`argv mismatch reason ${badArgv.event?.block_reason}`);
+}
+
+const pushed = await run("git push origin main", publishing, 4, { approver: "ops" });
+if (!pushed.ran) fail(`grant push refused: ${pushed.mcpText}`);
+if ((pushed.result?.code ?? 1) !== 0) {
+  fail(`push exit ${pushed.result?.code}: ${pushed.result?.stderr || pushed.mcpText}`);
+}
+const grant = sink.publishGrant(pushed.receipt.command_id);
+if (!grant || grant.publish_lease_id !== "L-PUB" || grant.writer_lease_id !== "L-TEST") {
+  fail("PublishGrant missing or wrong leases");
+}
+if (!grant.commit_sha) fail("PublishGrant missing commit_sha");
+let destHead = "";
+try {
+  destHead = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
+    encoding: "utf8",
+  }).trim();
+} catch (e) {
+  let refs = "";
+  try {
+    refs = execFileSync("git", ["--git-dir", dest, "show-ref"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    refs = "(none)";
+  }
+  fail(`dest missing refs/heads/main (${e.message}); refs=${refs}`);
+}
+if (destHead !== grant.commit_sha) {
+  fail(`dest HEAD ${destHead} != grant ${grant.commit_sha}`);
+}
+
+await sandboxing.executor.close();
+sink.close();
+console.log("PASS export+PublishGrant+sha-push");
+console.log(`sha ${grant.commit_sha}`);
+writeFileSync(join(dir, "PASS"), "ok\n");

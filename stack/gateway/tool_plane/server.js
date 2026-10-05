@@ -154,7 +154,13 @@ function maybeMintTurnChild(trace) {
   const turn = trace?.turn ?? 0;
   if (turn === lastTurn) return; // same turn → keep the current acting lease
   lastTurn = turn;
-  const r = mintTurnChild({ sink, identity, turn, env: process.env });
+  const r = mintTurnChild({
+    sink,
+    identity,
+    turn,
+    env: process.env,
+    approver: process.env.GATEWAY_APPROVER || null,
+  });
   if (r.minted) {
     log(
       `turn ${turn}: minted child ${r.lease.lease_id} ` +
@@ -227,6 +233,10 @@ server.tool(
       stateRoot,
       ...(await admission.judge({ command, identity, trace })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
+      approver: process.env.GATEWAY_APPROVER || null,
+      syncLease: sandboxing.executor
+        ? (leaseId) => sandboxing.executor.syncLease(leaseId)
+        : null,
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,

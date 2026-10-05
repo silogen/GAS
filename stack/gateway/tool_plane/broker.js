@@ -450,3 +450,26 @@ export function commitCatalogChildren(sink, {
     return { ...d, lease_id, parent: parent_lease_id };
   });
 }
+
+/** Broker writes the PublishGrant. Gateway only looks it up. */
+export function commitPublishGrant(sink, grant) {
+  if (typeof sink?.recordPublishGrant !== "function") {
+    return { ok: false, reason: "no_ledger", grant: null };
+  }
+  return sink.recordPublishGrant(grant);
+}
+
+/** Broker records a named export into the gateway-owned repo (copy-at-freeze). */
+export function commitPublishExport(sink, row) {
+  if (typeof sink?.recordPublishExport !== "function") {
+    return { ok: false, reason: "no_ledger" };
+  }
+  return sink.recordPublishExport(row);
+}
+
+export function campaignPublishExport(sink, campaign_id) {
+  if (typeof sink?.campaignPublishExport !== "function") {
+    return { ok: false, reason: "no_ledger", writer_lease_id: null, manifest: [] };
+  }
+  return sink.campaignPublishExport(campaign_id);
+}

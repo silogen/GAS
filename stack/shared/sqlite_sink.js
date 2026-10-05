@@ -75,6 +75,65 @@ function migrateHandles(db) {
   `);
 }
 
+function migratePublish(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS publish_grants (
+      command_id TEXT PRIMARY KEY,
+      lease_id TEXT NOT NULL,
+      writer_lease_id TEXT,
+      publish_lease_id TEXT,
+      campaign_id TEXT,
+      repo TEXT NOT NULL,
+      remote TEXT NOT NULL,
+      ref TEXT NOT NULL,
+      approval TEXT NOT NULL,
+      manifest TEXT,
+      commit_sha TEXT,
+      created_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS publish_exports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      command_id TEXT,
+      lease_id TEXT NOT NULL,
+      campaign_id TEXT,
+      paths TEXT NOT NULL,
+      created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS publish_exports_by_campaign ON publish_exports(campaign_id);
+  `);
+  const cols = new Set(
+    db.prepare("PRAGMA table_info(publish_grants)").all().map((c) => c.name),
+  );
+  for (const [name, decl] of [
+    ["writer_lease_id", "TEXT"],
+    ["publish_lease_id", "TEXT"],
+    ["manifest", "TEXT"],
+    ["commit_sha", "TEXT"],
+  ]) {
+    if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
+  }
+}
+
+const SAFE_SHA = /^[0-9a-f]{40,64}$/;
+
+function parseGrantRow(row) {
+  if (!row) return null;
+  let manifest = row.manifest;
+  if (typeof manifest === "string") {
+    try {
+      manifest = JSON.parse(manifest);
+    } catch {
+      manifest = [];
+    }
+  }
+  return {
+    ...row,
+    lease_id: row.publish_lease_id || row.lease_id,
+    publish_lease_id: row.publish_lease_id || row.lease_id,
+    manifest: Array.isArray(manifest) ? manifest : [],
+  };
+}
+
 export class SqliteSink {
   #db = null;
   #insert = null;
@@ -109,6 +168,7 @@ export class SqliteSink {
       this.#leases = new LeaseAuthority(this.#db);
       migrateEnvelopes(this.#db);
       migrateHandles(this.#db);
+      migratePublish(this.#db);
       this.#insert = this.#db.prepare(
         "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
       );
@@ -298,6 +358,157 @@ export class SqliteSink {
       created_at: row.created_at ?? Date.now() / 1000,
     });
     return handle_id;
+  }
+
+  /** Broker-only: record a PublishGrant bound to this run's receipt. */
+  recordPublishGrant(grant) {
+    if (!this.#db) return { ok: false, reason: "store_unavailable", grant: null };
+    const command_id = String(grant?.command_id || "").trim();
+    const publish_lease_id = String(grant?.publish_lease_id || grant?.lease_id || "").trim();
+    const writer_lease_id = String(grant?.writer_lease_id || "").trim();
+    const repo = String(grant?.repo || "").trim();
+    const remote = String(grant?.remote || "").trim();
+    const ref = String(grant?.ref || "").trim();
+    const approval = String(grant?.approval || "").trim();
+    const commit_sha = String(grant?.commit_sha || "").trim();
+    const manifest = Array.isArray(grant?.manifest) ? grant.manifest : null;
+    if (
+      !command_id ||
+      !publish_lease_id ||
+      !writer_lease_id ||
+      writer_lease_id === publish_lease_id ||
+      !repo ||
+      !remote ||
+      !ref ||
+      approval !== "approved" ||
+      !SAFE_SHA.test(commit_sha) ||
+      !manifest?.length
+    ) {
+      return { ok: false, reason: "invalid_grant", grant: null };
+    }
+    const row = {
+      command_id,
+      lease_id: publish_lease_id,
+      writer_lease_id,
+      publish_lease_id,
+      campaign_id: grant.campaign_id ? String(grant.campaign_id) : null,
+      repo,
+      remote,
+      ref,
+      approval,
+      manifest: JSON.stringify(manifest),
+      commit_sha,
+      created_at: Date.now() / 1000,
+    };
+    try {
+      this.#db.prepare(
+        `INSERT INTO publish_grants (
+           command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
+           repo, remote, ref, approval, manifest, commit_sha, created_at
+         ) VALUES (
+           @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
+           @repo, @remote, @ref, @approval, @manifest, @commit_sha, @created_at
+         )`,
+      ).run(row);
+      return { ok: true, reason: null, grant: parseGrantRow(row) };
+    } catch (e) {
+      if (String(e.message || e).includes("UNIQUE")) {
+        const existing = this.publishGrant(command_id);
+        return existing ? { ok: true, reason: "replay", grant: existing } : { ok: false, reason: "conflict", grant: null };
+      }
+      return { ok: false, reason: "store_unavailable", grant: null };
+    }
+  }
+
+  publishGrant(command_id) {
+    if (!this.#db || !command_id) return null;
+    try {
+      const row = this.#db.prepare("SELECT * FROM publish_grants WHERE command_id = ?").get(String(command_id));
+      return parseGrantRow(row);
+    } catch {
+      return null;
+    }
+  }
+
+  recordPublishExport({ command_id, lease_id, campaign_id, paths }) {
+    if (!this.#db) return { ok: false, reason: "store_unavailable" };
+    const id = String(lease_id || "").trim();
+    if (!id || !Array.isArray(paths) || paths.length === 0) {
+      return { ok: false, reason: "invalid_export" };
+    }
+    try {
+      this.#db.prepare(
+        `INSERT INTO publish_exports (command_id, lease_id, campaign_id, paths, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(
+        command_id ? String(command_id) : null,
+        id,
+        campaign_id ? String(campaign_id) : null,
+        JSON.stringify(paths),
+        Date.now() / 1000,
+      );
+      return { ok: true, reason: null };
+    } catch {
+      return { ok: false, reason: "store_unavailable" };
+    }
+  }
+
+  hasPublishExport(campaign_id) {
+    if (!this.#db || !campaign_id) return false;
+    try {
+      const row = this.#db.prepare(
+        "SELECT 1 AS ok FROM publish_exports WHERE campaign_id = ? LIMIT 1",
+      ).get(String(campaign_id));
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Frozen copies for one campaign. Multiple writers → refuse (no sibling union). */
+  campaignPublishExport(campaign_id) {
+    if (!this.#db || !campaign_id) {
+      return { ok: false, reason: "no_campaign", writer_lease_id: null, manifest: [] };
+    }
+    try {
+      const rows = this.#db.prepare(
+        "SELECT lease_id, paths FROM publish_exports WHERE campaign_id = ? ORDER BY id",
+      ).all(String(campaign_id));
+      if (!rows.length) {
+        return { ok: false, reason: "no_export", writer_lease_id: null, manifest: [] };
+      }
+      const writers = [...new Set(rows.map((r) => r.lease_id))];
+      if (writers.length !== 1) {
+        return { ok: false, reason: "multi_writer", writer_lease_id: null, manifest: [] };
+      }
+      const byPath = new Map();
+      for (const row of rows) {
+        let items = [];
+        try {
+          items = JSON.parse(row.paths);
+        } catch {
+          return { ok: false, reason: "bad_manifest", writer_lease_id: null, manifest: [] };
+        }
+        if (!Array.isArray(items)) {
+          return { ok: false, reason: "bad_manifest", writer_lease_id: null, manifest: [] };
+        }
+        for (const item of items) {
+          const path = typeof item === "string" ? item : item?.path;
+          const hash = typeof item === "string" ? "" : item?.hash;
+          if (!path || !hash) {
+            return { ok: false, reason: "bad_manifest", writer_lease_id: null, manifest: [] };
+          }
+          byPath.set(path, { path, hash });
+        }
+      }
+      const manifest = [...byPath.values()];
+      if (!manifest.length) {
+        return { ok: false, reason: "no_export", writer_lease_id: writers[0], manifest: [] };
+      }
+      return { ok: true, reason: null, writer_lease_id: writers[0], manifest };
+    } catch {
+      return { ok: false, reason: "store_unavailable", writer_lease_id: null, manifest: [] };
+    }
   }
 
   /**
