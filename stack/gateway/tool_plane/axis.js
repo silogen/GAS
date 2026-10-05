@@ -123,6 +123,13 @@ export function redactCommand(command) {
     // Env-assignment secrets: FOO_TOKEN=..., FOO_SECRET=..., FOO_KEY=...,
     // FOO_PASSWORD=..., *_API_KEY=... (covers AWS_SECRET_ACCESS_KEY and friends)
     .replace(/\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|ACCESS_KEY)=)(\S+)/gi, "$1<redacted>")
+    // Credential headers: -H 'Authorization: Bearer VALUE', X-Api-Key: VALUE, ...
+    .replace(/\b((?:proxy-)?authorization:\s*(?:bearer|basic|token|digest)?\s*)([^\s'"]+)/gi, "$1<redacted>")
+    .replace(/\b((?:x-api-key|api-key|x-auth-token|private-token):\s*)([^\s'"]+)/gi, "$1<redacted>")
+    // User credentials on the command line: curl -u user:pass, --user, --proxy-user
+    .replace(/((?:^|\s)(?:-u|--user|--proxy-user)[=\s]+['"]?)([^\s:'"]+):([^\s'"]+)/g, "$1$2:<redacted>")
+    // Credentials in URLs: scheme://user:pass@host
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+):([^\s/@'"]+)@/gi, "$1:<redacted>@")
     // Known provider key shapes, wherever they appear in the command:
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "<redacted-aws-key>")
     .replace(/\bghp_[A-Za-z0-9]{20,}\b/g, "<redacted-github-token>")

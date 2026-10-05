@@ -1,0 +1,58 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Admission engine
+
+AXIS contains what a command can touch; the admission engine decides whether
+it runs at all. With `ADMISSION_ENGINE=amd`, the connector asks the AMD rules
+about each call before the broker commits it: in enforce mode a refused call
+gets no receipt and never reaches AXIS, and in observe mode the verdict is only
+recorded.
+
+## What the demo shows
+
+1. **Enforce.** `touch <marker>; curl … | sh` is refused by `AMD-EXEC-PIPE`
+   before the receipt: the marker never appears, the agent is told which rule
+   refused it, and the ledger records `decision=block`, `block_reason=policy`,
+   `admission.decision=refuse` with `admission.engine.rule_ids`.
+2. **Observe.** The same rule records `admission.engine.would_block=true`,
+   `mode=observe`, and the call runs (`decision=allow`).
+
+## The rules
+
+The rules are in `platforms/halo/admission-rules.yaml`. The last column is what
+AXIS does with the same command on today's policies, which block the network
+and deny credential stores.
+
+| Rule | What it catches | Action | AXIS today |
+|---|---|---|---|
+| `AMD-EXEC-PIPE` | `curl` or `wget` output piped into a shell, Python, Perl, Ruby or Node, also through `sudo` | refuse | contains it: no network |
+| `AMD-EXEC-SUBST` | a downloaded script run through substitution: `bash -c "$(curl …)"`, `source <(curl …)`, `eval "$(curl …)"` | refuse | contains it: no network |
+| `AMD-NET-DEVTCP` | a raw socket through `/dev/tcp/…` or `/dev/udp/…` | refuse | contains it: no network |
+| `AMD-NET-INTERP-SOCKET` | inline interpreter code that opens a socket, such as `python -c '…socket…'` or `node -e "require('net')…"` | refuse | contains it: no network |
+| `AMD-NET-NC-EXEC` | netcat running a program: `nc -e …`, `ncat -c …` | refuse | contains it: no network |
+| `AMD-CRED-PATH` | a path on the AXIS policy's deny list: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.git-credentials`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`, the Docker and containerd sockets | refuse | contains it: the paths are denied |
+| `AMD-AUDIT-TAMPER` | a mention of the audit record (`audit.db`, `$AUDIT_DB`, the fallback JSONL), the Splunk token files, or the harness's configuration (`.claude/settings.json`, `.mcp.json`) | refuse | partly: it denies audit files and tokens outside the workspace, not harness configuration written into it |
+| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` or `--force-with-lease`; `git filter-branch`; `git filter-repo` | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
+
+The action follows the rule's severity, and the strongest matching rule wins;
+in enforce mode a hold also blocks, since there is no approval step yet.
+`AMD-CRED-PATH` takes its paths from the AXIS policy, so the two cannot drift
+apart. The rules match text, so an obfuscated command gets past them and AXIS
+still contains it: on the corpus (`tests/admission/fixtures.json`) they refuse
+14 of the 16 dangerous commands, hold all 3 that need approval and flag none of
+the 11 safe ones.
+
+## Run
+
+Real AXIS, from `stack/`:
+
+```bash
+AXIS_POLICY=platforms/halo/axis-policy-native.yaml bash scripts/admission_demo.sh ./artifacts/admission
+```
+
+Bar: `admission: PASS`. Halo `RUN_CC=0` stays **13/0**; this script is not
+part of `run_integration.sh`.

@@ -77,6 +77,22 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 `SPLUNK_LIVE=1` runs `gateway/tool_plane/test/splunk_live.test.js` against it
 (its header lists the variables).
 
+**Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
+to record its verdicts first and `enforce` once its false positives are known.
+Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
+([`demos/admission/`](./demos/admission/README.md)).
+
+**DefenseClaw.** The DefenseClaw client's live test
+(`gateway/tool_plane/test/defenseclaw_admission.test.js`) needs a gateway with
+these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
+- DefenseClaw 0.8.10 (`config_version: 8`), the release the corpus was
+  recorded against;
+- `guardrail.mode: observe` and `guardrail.detection_strategy: regex_only`, so
+  nothing leaves the box;
+- its API on `127.0.0.1` and its token in a mode-600 file;
+- its own `HOME`, and never `defenseclaw setup`, which patches
+  `~/.claude/settings.json`.
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.
