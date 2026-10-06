@@ -42,6 +42,7 @@
 //   verifiability / reversibility from the descriptor, not the caller.
 //   apply_receipt is apply outcome (applied|stale|rejected), not the run/MCP receipt.
 //   grant_id is a digest of the tuple. valid_until comes from the descriptor.
+//   credential_handle is the sealed audience name from the descriptor, not a PAT.
 //   device_samples — device sampler ticks (GPU, NPU, CPU, memory, disk,
 //     uptime); own chain; not events. lease_id / campaign_id / user are in
 //     data and copied to indexed columns, same rule as events.campaign_id.
@@ -50,7 +51,7 @@ import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
-import { descriptorFor, EFFECT_TYPE, grantIdFor, parseApplyReceipt, stampApplyReceipt, stampValidity } from "./effect_grant.js";
+import { descriptorFor, EFFECT_TYPE, grantIdFor, parseApplyReceipt, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -134,6 +135,7 @@ function migratePublish(db) {
       apply_receipt TEXT,
       grant_id TEXT,
       valid_until REAL,
+      credential_handle TEXT,
       approval_latency_ms INTEGER,
       created_at REAL NOT NULL
     );
@@ -164,6 +166,7 @@ function migratePublish(db) {
     ["apply_receipt", "TEXT"],
     ["grant_id", "TEXT"],
     ["valid_until", "REAL"],
+    ["credential_handle", "TEXT"],
     ["approval_latency_ms", "INTEGER"],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
@@ -195,6 +198,7 @@ function parseGrantRow(row) {
     apply_receipt: parseApplyReceipt(row.apply_receipt),
     grant_id: row.grant_id || null,
     valid_until: Number(row.valid_until) || 0,
+    credential_handle: row.credential_handle || null,
     approval_latency_ms: Number(row.approval_latency_ms) || 0,
   };
 }
@@ -473,6 +477,7 @@ export class SqliteSink {
       manifest,
     });
     const valid_until = stampValidity(grant?.frozen_at, desc, created_at);
+    const credential_handle = stampCredentialHandle(desc);
     if (
       !desc ||
       desc.effect_type !== EFFECT_TYPE.gitPush ||
@@ -488,7 +493,8 @@ export class SqliteSink {
       !SAFE_SHA.test(precondition) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||
-      !valid_until
+      !valid_until ||
+      !credential_handle
     ) {
       return { ok: false, reason: "invalid_grant", grant: null };
     }
@@ -515,6 +521,7 @@ export class SqliteSink {
       apply_receipt: null,
       grant_id,
       valid_until,
+      credential_handle,
       approval_latency_ms,
       created_at,
     };
@@ -524,13 +531,13 @@ export class SqliteSink {
            command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
            repo, remote, ref, approval, manifest, commit_sha, precondition,
            effect_type, verifiability, reversibility,
-           consumed_at, apply_receipt, grant_id, valid_until,
+           consumed_at, apply_receipt, grant_id, valid_until, credential_handle,
            approval_latency_ms, created_at
          ) VALUES (
            @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
            @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
            @effect_type, @verifiability, @reversibility,
-           @consumed_at, @apply_receipt, @grant_id, @valid_until,
+           @consumed_at, @apply_receipt, @grant_id, @valid_until, @credential_handle,
            @approval_latency_ms, @created_at
          )`,
       ).run(row);

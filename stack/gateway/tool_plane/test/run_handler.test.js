@@ -697,9 +697,10 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
       approver: "ops",
       exec: noExec,
       destFetch: destFetchMissing(),
-      egressForward: async (token, ctx) => {
+      egressForward: async (ticket, ctx) => {
         forwarded += 1;
-        assert.equal(token, "super-secret-pat");
+        assert.equal(ticket, "tkt_test");
+        assert.equal(ticket.includes("super-secret-pat"), false);
         assert.equal(ctx.cwd, join(dir, "publish-repo"));
         assert.equal(ctx.remote, "git://example/dest.git");
         assert.equal(ctx.ref, "main");
@@ -729,6 +730,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     assert.equal(grant.apply_receipt.status, "applied");
     assert.match(grant.grant_id, /^[0-9a-f]{64}$/);
     assert.ok(grant.valid_until > Date.now() / 1000);
+    assert.equal(grant.credential_handle, "cred://github");
     assert.equal(typeof grant.approval_latency_ms, "number");
     assert.ok(grant.approval_latency_ms >= 0);
     assert.equal(grant.manifest.length, 1);
@@ -1170,6 +1172,40 @@ test("handleRun: freeze of a named skip is export_symlink; unrelated skip is not
     assert.equal(ok.ran, true);
     assert.equal(ok.event.block_reason, null);
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: GITHUB_PAT in gateway env does not apply without a credential proxy", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-no-proxy-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(forwarded, 0);
+    assert.equal(out.mcpText.includes("super-secret-pat"), false);
+    sink.close();
+    const db = new Database(join(dir, "audit.db"));
+    const n = db.prepare("SELECT COUNT(*) AS n FROM publish_grants").get().n;
+    db.close();
+    assert.equal(n, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -21,8 +21,9 @@
 // fire a different effect. A spent grant is a no-op only when apply landed
 // (apply_receipt.status=applied). Stale dest and remote reject both spend
 // the slot and do not land; replay of those rows is not "Everything up-to-date".
-// (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
-// apply — Q3, interim; deskside target is helper + microVM.
+// (GATEWAY_APPROVER / grant.approval). apply presents a handle and a
+// synthetic ticket; the standing PAT is not in this process. Q3 isolation
+// (unreachable stamper credential) is not this hop.
 
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -40,8 +41,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
-import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEgress, standingUnwrap } from "./egress_inject.js";
-import { APPLY_STATUS, EFFECT_TYPE, grantExpired } from "./effect_grant.js";
+import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEgress } from "./egress_inject.js";
+import { APPLY_STATUS, EFFECT_TYPE, GITHUB_CREDENTIAL_HANDLE, grantExpired } from "./effect_grant.js";
+import { credentialProxyUrl, resolveApplyTicket } from "./credential_proxy.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
@@ -104,6 +106,7 @@ export function grantMatches(grant, { publishLease, dest } = {}) {
     grant.remote === dest.remote &&
     grant.ref === dest.ref &&
     grant.approval === "approved" &&
+    grant.credential_handle === GITHUB_CREDENTIAL_HANDLE &&
     (grant.effect_type || EFFECT_TYPE.gitPush) === EFFECT_TYPE.gitPush &&
     SAFE_SHA.test(String(grant.commit_sha || "")) &&
     SAFE_SHA.test(String(grant.precondition || ""))
@@ -209,6 +212,23 @@ export function hashFile(abs) {
   return `sha256:${createHash("sha256").update(readFileNoFollow(abs)).digest("hex")}`;
 }
 
+function gitProcessEnv(extraEnv = {}) {
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "gas-publish",
+    GIT_AUTHOR_EMAIL: "gas-publish@local",
+    GIT_COMMITTER_NAME: "gas-publish",
+    GIT_COMMITTER_EMAIL: "gas-publish@local",
+    ...extraEnv,
+  };
+  delete env.GITHUB_PAT;
+  delete env.EGRESS_GITHUB_TOKEN;
+  delete env.GITHUB_TOKEN;
+  delete env.GH_TOKEN;
+  delete env.EGRESS_ASKPASS_TOKEN;
+  return env;
+}
+
 function git(repo, args, { input, extraEnv } = {}) {
   return execFileSync(
     "git",
@@ -227,14 +247,7 @@ function git(repo, args, { input, extraEnv } = {}) {
       encoding: "utf8",
       input,
       stdio: input != null ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "gas-publish",
-        GIT_AUTHOR_EMAIL: "gas-publish@local",
-        GIT_COMMITTER_NAME: "gas-publish",
-        GIT_COMMITTER_EMAIL: "gas-publish@local",
-        ...extraEnv,
-      },
+      env: gitProcessEnv(extraEnv),
     },
   );
 }
@@ -483,6 +496,8 @@ export async function pushGrantedSha({
   repoDir,
   egressForward,
   consumeGrant,
+  issueTicket,
+  testSeam = false,
 } = {}) {
   if (!grantMatches(grant, { publishLease, dest }) || grant.commit_sha !== builtSha) {
     return { ok: false, reason: "grant_mismatch", result: null };
@@ -508,19 +523,28 @@ export async function pushGrantedSha({
   if (grantExpired(grant)) {
     return { ok: false, reason: "grant_expired", result: null };
   }
+  const issued = await resolveApplyTicket(grant.credential_handle, env, {
+    issueTicket,
+    testSeam: testSeam || Boolean(egressForward),
+  });
+  if (!issued.ok) {
+    return { ok: false, reason: issued.reason || "no_proxy", result: null };
+  }
+  const proxyUrl = credentialProxyUrl(env) || undefined;
   const injected = await injectEgress({
     lease,
     audience,
     request_id,
     approvalSatisfied: grant.approval === "approved",
-    unwrap: () => standingUnwrap(audience, env),
-    forward: (token) =>
-      (egressForward || githubPushForward)(token, {
+    unwrap: () => issued.ticket,
+    forward: (ticket) =>
+      (egressForward || githubPushForward)(ticket, {
         cwd: repoDir,
         remote: grant.repo,
         ref: grant.ref,
         sha: grant.commit_sha,
         expected_old: grant.precondition,
+        proxyUrl,
       }),
   });
   if (!injected.ok) {

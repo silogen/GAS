@@ -65,9 +65,9 @@ test("decideEgressHop: malformed or unclaimed push refuses; curl stays AXIS", ()
   assert.equal(decideEgressHop("echo hi", []).action, "axis");
 });
 
-test("standingUnwrap reads daemon PAT, not a guest string", () => {
-  assert.equal(standingUnwrap("github", { GITHUB_PAT: "pat-a" }), "pat-a");
-  assert.equal(standingUnwrap("github", { EGRESS_GITHUB_TOKEN: "pat-b" }), "pat-b");
+test("standingUnwrap does not read GITHUB_PAT", () => {
+  assert.equal(standingUnwrap("github", { GITHUB_PAT: "pat-a" }), "");
+  assert.equal(standingUnwrap("github", { EGRESS_GITHUB_TOKEN: "pat-b" }), "");
   assert.equal(standingUnwrap("frontier", { GITHUB_PAT: "pat-a" }), "");
   assert.equal(standingUnwrap("github", {}), "");
 });
@@ -85,18 +85,18 @@ test("injectEgress never returns the token; result has no PAT", async () => {
     lease,
     audience: "github",
     request_id: "R-inject",
-    unwrap: () => "super-secret-pat",
-    forward: (token) => {
-      seen = token;
+    unwrap: () => "tkt_abc",
+    forward: (ticket) => {
+      seen = ticket;
       return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "" };
     },
     derivation: box,
   });
   assert.equal(out.ok, true);
-  assert.equal(seen, "super-secret-pat");
+  assert.equal(seen, "tkt_abc");
   assert.equal(out.cred_ref, "cred://github/R-inject");
-  assert.equal(JSON.stringify(out).includes("super-secret-pat"), false);
-  assert.equal(out.result.stdout.includes("super-secret-pat"), false);
+  assert.equal(JSON.stringify(out).includes("tkt_abc"), false);
+  assert.equal(out.result.stdout.includes("tkt_abc"), false);
 });
 
 test("selectPolicy: empty egress stays block; github claim uses *-gateway.yaml", () => {
@@ -141,7 +141,7 @@ test("githubPushForward uses explicit --force-with-lease=<ref>:<expect>", async 
   const sha = "a".repeat(40);
   const expect = "b".repeat(40);
   let args;
-  const out = await githubPushForward("tok", {
+  const out = await githubPushForward("tkt_tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
@@ -168,7 +168,7 @@ test("githubPushForward uses explicit --force-with-lease=<ref>:<expect>", async 
 test("githubPushForward maps zeros expect to empty porcelain CAS", async () => {
   const sha = "a".repeat(40);
   let args;
-  await githubPushForward("tok", {
+  await githubPushForward("tkt_tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
@@ -184,7 +184,7 @@ test("githubPushForward maps zeros expect to empty porcelain CAS", async () => {
 
 test("githubPushForward refuses without a SHA or expected_old", async () => {
   const sha = "a".repeat(40);
-  const noSha = await githubPushForward("tok", {
+  const noSha = await githubPushForward("tkt_tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
@@ -192,14 +192,14 @@ test("githubPushForward refuses without a SHA or expected_old", async () => {
   });
   assert.equal(noSha.code, 1);
   assert.match(noSha.stderr, /missing/);
-  const noOld = await githubPushForward("tok", {
+  const noOld = await githubPushForward("tkt_tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
     sha,
   });
   assert.equal(noOld.code, 1);
-  assert.match(noOld.stderr, /expected_old missing/);
+  assert.match(noOld.stderr, /missing/);
 });
 
 test("interpretDestFetch: missing ref is empty dest; auth is fail-closed", () => {
@@ -233,9 +233,59 @@ test("interpretDestFetch: missing ref is empty dest; auth is fail-closed", () =>
   );
 });
 
+test("githubPushForward git env has the ticket, not GITHUB_PAT", async () => {
+  const prev = process.env.GITHUB_PAT;
+  process.env.GITHUB_PAT = "process-pat";
+  try {
+    let env;
+    let args;
+    const sha = "a".repeat(40);
+    const out = await githubPushForward("tkt_abc", {
+      cwd: "/tmp",
+      remote: "origin",
+      ref: "main",
+      sha,
+      expected_old: "b".repeat(40),
+      proxyUrl: "http://127.0.0.1:9",
+      execFileImpl: (_cmd, argv, opts, cb) => {
+        args = argv;
+        env = opts.env;
+        cb(null, "", "");
+      },
+    });
+    assert.equal(out.code, 0);
+    assert.equal(env.EGRESS_ASKPASS_TOKEN, "tkt_abc");
+    assert.equal(env.GITHUB_PAT, undefined);
+    assert.equal(args.includes("http.proxy=http://127.0.0.1:9"), true);
+    assert.equal(
+      args.includes("url.http://127.0.0.1:9/tls/.insteadOf=https://"),
+      true,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.GITHUB_PAT;
+    else process.env.GITHUB_PAT = prev;
+  }
+});
+
+test("githubPushForward refuses a PAT-shaped first argument", async () => {
+  const sha = "a".repeat(40);
+  const out = await githubPushForward("ghp_not_a_ticket", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    sha,
+    expected_old: "b".repeat(40),
+    execFileImpl: () => {
+      throw new Error("git must not run");
+    },
+  });
+  assert.equal(out.code, 1);
+  assert.match(out.stderr, /ticket missing/);
+});
+
 test("githubFetchRef fetches only dest ref into refs/gas-dest/tip", async () => {
   let args;
-  const out = await githubFetchRef("tok", {
+  const out = await githubFetchRef("tkt_tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
@@ -257,7 +307,7 @@ test("githubFetchRef fetches only dest ref into refs/gas-dest/tip", async () => 
 
 test("githubFetchRef fetches dest URL into a per-command tip ref", async () => {
   let args;
-  await githubFetchRef("tok", {
+  await githubFetchRef("tkt_tok", {
     cwd: "/tmp",
     remote: "git://example/dest.git",
     ref: "main",
