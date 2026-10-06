@@ -8,6 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -449,6 +450,49 @@ const noExec = async () => {
   throw new Error("AXIS must not run");
 };
 
+function destFetchMissing() {
+  return async () => ({
+    code: 1,
+    stdout: "",
+    stderr: "fatal: couldn't find remote ref refs/heads/main",
+    stdoutRaw: "",
+    stderrRaw: "fatal: couldn't find remote ref refs/heads/main",
+  });
+}
+
+function destFetchAuthFail() {
+  return async () => ({
+    code: 128,
+    stdout: "",
+    stderr: "fatal: Authentication failed for 'https://example.test/dest.git/'",
+    stdoutRaw: "",
+    stderrRaw: "fatal: Authentication failed for 'https://example.test/dest.git/'",
+  });
+}
+
+function plantDestTip(repo, { name = "old.txt", body = "remote\n" } = {}) {
+  const blob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
+    encoding: "utf8",
+    input: body,
+  }).trim();
+  const tree = execFileSync("git", ["-C", repo, "mktree"], {
+    encoding: "utf8",
+    input: `100644 blob ${blob}\t${name}\n`,
+  }).trim();
+  const sha = execFileSync("git", ["-C", repo, "commit-tree", tree, "-m", "dest tip"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "dest",
+      GIT_AUTHOR_EMAIL: "dest@local",
+      GIT_COMMITTER_NAME: "dest",
+      GIT_COMMITTER_EMAIL: "dest@local",
+    },
+  }).trim();
+  execFileSync("git", ["-C", repo, "update-ref", "refs/gas-dest/tip", sha]);
+  return sha;
+}
+
 async function exportMarker(dir, sink, stateRoot) {
   await mkdir(join(stateRoot, "L-TEST"), { recursive: true });
   await writeFile(join(stateRoot, "L-TEST", "MARKER"), "vm-only\n");
@@ -635,6 +679,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
       stateRoot,
       approver: "ops",
       exec: noExec,
+      destFetch: destFetchMissing(),
       egressForward: async (token, ctx) => {
         forwarded += 1;
         assert.equal(token, "super-secret-pat");
@@ -661,6 +706,99 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     assert.equal(grant.manifest.length, 1);
     assert.equal(grant.manifest[0].path, "MARKER");
     assert.match(grant.manifest[0].hash, /^sha256:[0-9a-f]{64}$/);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: dest fetch auth failure does not mint a grant or push", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-fetch-fail-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  let fetched = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      destFetch: async (...args) => {
+        fetched += 1;
+        return destFetchAuthFail()(...args);
+      },
+      egressForward: async () => {
+        forwarded += 1;
+        return { code: 0, stdout: "pushed", stderr: "" };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(fetched, 1);
+    assert.equal(forwarded, 0);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(sink.publishGrant(out.receipt.command_id), null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: existing dest tip is parent; freeze tree is not dest contents", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-ff-"));
+  const stateRoot = join(dir, "state");
+  const repo = join(dir, "publish-repo");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const destTip = plantDestTip(repo);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      destFetch: async () => ({
+        code: 0,
+        stdout: "",
+        stderr: "",
+        stdoutRaw: "",
+        stderrRaw: "",
+      }),
+      egressForward: async (token, ctx) => {
+        forwarded += 1;
+        assert.match(ctx.sha, /^[0-9a-f]{40,64}$/);
+        return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
+      },
+    });
+    assert.equal(out.ran, true);
+    assert.equal(forwarded, 1);
+    const grant = sink.publishGrant(out.receipt.command_id);
+    assert.match(grant.commit_sha, /^[0-9a-f]{40,64}$/);
+    const parent = execFileSync("git", ["-C", repo, "rev-parse", `${grant.commit_sha}^`], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(parent, destTip);
+    const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", grant.commit_sha], {
+      encoding: "utf8",
+    });
+    assert.match(tree, /MARKER/);
+    assert.equal(tree.includes("old.txt"), false);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

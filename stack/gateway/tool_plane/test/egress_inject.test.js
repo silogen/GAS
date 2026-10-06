@@ -8,8 +8,10 @@ import assert from "node:assert/strict";
 import {
   classifyEgressAudience,
   decideEgressHop,
+  githubFetchRef,
   githubPushForward,
   injectEgress,
+  interpretDestFetch,
   looksLikeGitPush,
   parseGitPush,
   standingUnwrap,
@@ -159,4 +161,57 @@ test("githubPushForward refuses without a SHA", async () => {
   });
   assert.equal(out.code, 1);
   assert.match(out.stderr, /sha missing/);
+});
+
+test("interpretDestFetch: missing ref is empty dest; auth is fail-closed", () => {
+  assert.deepEqual(interpretDestFetch({ code: 0, stderr: "", stdout: "" }), {
+    ok: true,
+    missing: false,
+  });
+  assert.deepEqual(
+    interpretDestFetch({
+      code: 1,
+      stderr: "fatal: couldn't find remote ref refs/heads/main",
+      stdout: "",
+    }),
+    { ok: true, missing: true },
+  );
+  assert.deepEqual(
+    interpretDestFetch({
+      code: 128,
+      stderr: "fatal: Authentication failed for 'https://example.test/dest.git/'",
+      stdout: "",
+    }),
+    { ok: false, missing: false },
+  );
+  assert.deepEqual(
+    interpretDestFetch({
+      code: 128,
+      stderr: "fatal: unable to access 'https://example.test/dest.git/': Could not resolve host",
+      stdout: "",
+    }),
+    { ok: false, missing: false },
+  );
+});
+
+test("githubFetchRef fetches only dest ref into refs/gas-dest/tip", async () => {
+  let args;
+  const out = await githubFetchRef("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
+  });
+  assert.equal(out.code, 0);
+  assert.deepEqual(args, [
+    "-c",
+    "credential.helper=",
+    "fetch",
+    "--no-tags",
+    "origin",
+    "+refs/heads/main:refs/gas-dest/tip",
+  ]);
 });
