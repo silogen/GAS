@@ -32,7 +32,7 @@ import {
 } from "../../../shared/publish.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { githubPushForward } from "../../../shared/egress_inject.js";
-import { descriptorFor, EFFECT_TYPE, VERIFIABILITY } from "../../../shared/effect_grant.js";
+import { APPLY_STATUS, descriptorFor, EFFECT_TYPE, parseApplyReceipt, stampApplyReceipt, VERIFIABILITY } from "../../../shared/effect_grant.js";
 import { LEASE_STATE } from "../../../shared/lease_authority.js";
 
 test("parseWorkspaceExport is path-shaped, not shell export", () => {
@@ -359,9 +359,13 @@ test("ledger grant and campaign export freeze a single writer", async () => {
     assert.equal(sink.publishGrant("C1").verifiability, "verification");
     assert.equal(sink.publishGrant("C1").reversibility, "recoverable_idempotent");
     assert.equal(sink.publishGrant("C1").consumed_at, null);
-    assert.equal(sink.consumePublishGrant("C1").ok, true);
+    assert.equal(sink.publishGrant("C1").apply_receipt, null);
+    assert.equal(sink.consumePublishGrant("C1").ok, false);
+    assert.equal(sink.publishGrant("C1").consumed_at, null);
+    assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).ok, true);
     assert.ok(sink.publishGrant("C1").consumed_at);
-    assert.equal(sink.consumePublishGrant("C1").reason, "already_consumed");
+    assert.equal(sink.publishGrant("C1").apply_receipt.status, APPLY_STATUS.applied);
+    assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).reason, "already_consumed");
     assert.equal(
       sink.recordPublishExport({
         command_id: "E1",
@@ -432,6 +436,16 @@ test("descriptorFor: git.push is adapter one; unknown type is closed", () => {
   assert.equal(descriptorFor("sql.update"), null);
 });
 
+test("apply receipt: only applied or stale; stored at is required", () => {
+  const stamped = stampApplyReceipt(APPLY_STATUS.applied);
+  assert.equal(stamped.status, APPLY_STATUS.applied);
+  assert.ok(stamped.at > 0);
+  assert.equal(stampApplyReceipt("replay"), null);
+  assert.equal(parseApplyReceipt(JSON.stringify(stamped)).status, APPLY_STATUS.applied);
+  assert.equal(parseApplyReceipt({ status: APPLY_STATUS.stale }), null);
+  assert.equal(parseApplyReceipt({ status: APPLY_STATUS.stale, at: 1 }).status, APPLY_STATUS.stale);
+});
+
 function githubPublishLease() {
   return {
     lease_id: "L-PUB",
@@ -468,9 +482,11 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
     request_id: "C-PUSH",
     env: { GITHUB_PAT: "tok" },
     repoDir: "/tmp",
-    consumeGrant: () => {
+    consumeGrant: (_id, receipt) => {
       consumed += 1;
+      assert.equal(receipt.status, APPLY_STATUS.applied);
       grant.consumed_at = 1;
+      grant.apply_receipt = { status: APPLY_STATUS.applied, at: 1 };
       return { ok: true, reason: null };
     },
     egressForward: async (_token, ctx) => {
@@ -536,8 +552,9 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
     audience: "github",
     request_id: "C-STALE",
     env: { GITHUB_PAT: "tok" },
-    consumeGrant: () => {
+    consumeGrant: (_id, receipt) => {
       consumed += 1;
+      assert.equal(receipt.status, APPLY_STATUS.stale);
       return { ok: true, reason: null };
     },
     egressForward: async () => ({
@@ -577,6 +594,33 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
   assert.equal(net.ok, false);
   assert.equal(net.reason, "push_failed");
   assert.equal(consumed, 0);
+
+  let forwarded = 0;
+  const staleReplay = await pushGrantedSha({
+    grant: {
+      ...grantRow(),
+      consumed_at: 1,
+      apply_receipt: { status: APPLY_STATUS.stale, at: 1 },
+    },
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-STALE-REPLAY",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: false, reason: "already_consumed" };
+    },
+    egressForward: async () => {
+      forwarded += 1;
+      return { code: 0, stdout: "pushed", stderr: "" };
+    },
+  });
+  assert.equal(staleReplay.ok, false);
+  assert.equal(staleReplay.reason, "stale_dest");
+  assert.equal(forwarded, 0);
 });
 
 function gitIdent() {

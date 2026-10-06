@@ -34,12 +34,13 @@
 //   publish_grants — EffectGrant rows. Git adapter one: dest + precondition
 //   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
 //   verifiability / reversibility from the descriptor, not the caller.
+//   apply_receipt is apply outcome (applied|stale), not the run/MCP receipt.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
-import { descriptorFor, EFFECT_TYPE } from "./effect_grant.js";
+import { descriptorFor, EFFECT_TYPE, parseApplyReceipt, stampApplyReceipt } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -100,6 +101,7 @@ function migratePublish(db) {
       verifiability TEXT,
       reversibility TEXT,
       consumed_at REAL,
+      apply_receipt TEXT,
       approval_latency_ms INTEGER,
       created_at REAL NOT NULL
     );
@@ -127,6 +129,7 @@ function migratePublish(db) {
     ["verifiability", "TEXT"],
     ["reversibility", "TEXT"],
     ["consumed_at", "REAL"],
+    ["apply_receipt", "TEXT"],
     ["approval_latency_ms", "INTEGER"],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
@@ -152,6 +155,7 @@ function parseGrantRow(row) {
     manifest: Array.isArray(manifest) ? manifest : [],
     precondition: row.precondition || row.expected_old || null,
     consumed_at: row.consumed_at ?? null,
+    apply_receipt: parseApplyReceipt(row.apply_receipt),
     approval_latency_ms: Number(row.approval_latency_ms) || 0,
   };
 }
@@ -431,6 +435,7 @@ export class SqliteSink {
       verifiability: desc.verifiability,
       reversibility: desc.reversibility,
       consumed_at: null,
+      apply_receipt: null,
       approval_latency_ms,
       created_at: Date.now() / 1000,
     };
@@ -440,12 +445,12 @@ export class SqliteSink {
            command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
            repo, remote, ref, approval, manifest, commit_sha, precondition,
            effect_type, verifiability, reversibility,
-           consumed_at, approval_latency_ms, created_at
+           consumed_at, apply_receipt, approval_latency_ms, created_at
          ) VALUES (
            @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
            @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
            @effect_type, @verifiability, @reversibility,
-           @consumed_at, @approval_latency_ms, @created_at
+           @consumed_at, @apply_receipt, @approval_latency_ms, @created_at
          )`,
       ).run(row);
       return { ok: true, reason: null, grant: parseGrantRow(row) };
@@ -468,24 +473,32 @@ export class SqliteSink {
     }
   }
 
-  /** Spend the grant slot (CAS). already_consumed is not a second effect. */
-  consumePublishGrant(command_id) {
+  /** Spend the grant slot (CAS) and stamp apply outcome. already_consumed is not a second effect. */
+  consumePublishGrant(command_id, receipt) {
     if (!this.#db || !command_id) return { ok: false, reason: "invalid_grant", grant: null };
     try {
-      const now = Date.now() / 1000;
+      const existing = this.publishGrant(command_id);
+      if (!existing) return { ok: false, reason: "invalid_grant", grant: null };
+      if (existing.consumed_at) {
+        return { ok: false, reason: "already_consumed", grant: existing };
+      }
+      const stamped = stampApplyReceipt(receipt?.status);
+      if (!stamped) {
+        return { ok: false, reason: "invalid_grant", grant: existing };
+      }
       const info = this.#db
         .prepare(
-          "UPDATE publish_grants SET consumed_at = ? WHERE command_id = ? AND consumed_at IS NULL",
+          "UPDATE publish_grants SET consumed_at = ?, apply_receipt = ? WHERE command_id = ? AND consumed_at IS NULL AND apply_receipt IS NULL",
         )
-        .run(now, String(command_id));
+        .run(stamped.at, JSON.stringify(stamped), String(command_id));
       if (info.changes === 1) {
         return { ok: true, reason: null, grant: this.publishGrant(command_id) };
       }
-      const existing = this.publishGrant(command_id);
-      if (existing?.consumed_at) {
-        return { ok: false, reason: "already_consumed", grant: existing };
+      const raced = this.publishGrant(command_id);
+      if (raced?.consumed_at) {
+        return { ok: false, reason: "already_consumed", grant: raced };
       }
-      return { ok: false, reason: "invalid_grant", grant: null };
+      return { ok: false, reason: "invalid_grant", grant: raced };
     } catch {
       return { ok: false, reason: "store_unavailable", grant: null };
     }

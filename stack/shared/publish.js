@@ -16,7 +16,9 @@
 // stays an orphan; precondition is zeros (ref must not exist).
 // Fetch/auth/unreachable fail closed: no grant, no push.
 // Slot consumption is separate: spend the grant row so this object cannot
-// fire a different effect. A spent grant is a no-op (do not push).
+// fire a different effect. A spent grant is a no-op only when apply landed
+// (apply_receipt.status=applied). Stale dest spends the slot and does not
+// land; replay of that row is not "Everything up-to-date".
 // (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
 // apply — Q3, interim; deskside target is helper + microVM.
 
@@ -35,7 +37,7 @@ import {
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import { interpretDestFetch, githubPushForward, injectEgress, standingUnwrap } from "./egress_inject.js";
-import { EFFECT_TYPE } from "./effect_grant.js";
+import { APPLY_STATUS, EFFECT_TYPE } from "./effect_grant.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
@@ -459,10 +461,17 @@ export async function pushGrantedSha({
   if (typeof consumeGrant !== "function") {
     return { ok: false, reason: "grant_mismatch", result: null };
   }
-  // Spent slot: same SHA is Git's no-op. Do not push — expected_old CAS would
-  // look stale once dest has already moved to commit_sha.
+  // Spent slot: replay is a Git no-op only if apply landed. A stale spend
+  // did not move dest; do not report up-to-date. Missing receipt fail-closed.
   if (grant.consumed_at) {
-    return { ok: true, reason: "replay", result: upToDateResult() };
+    const status = grant.apply_receipt?.status;
+    if (status === APPLY_STATUS.applied) {
+      return { ok: true, reason: "replay", result: upToDateResult() };
+    }
+    if (status === APPLY_STATUS.stale) {
+      return { ok: false, reason: "stale_dest", result: null };
+    }
+    return { ok: false, reason: "already_consumed", result: null };
   }
   const injected = await injectEgress({
     lease,
@@ -488,7 +497,9 @@ export async function pushGrantedSha({
   // Success and stale both spend the slot: dest moved means this object cannot
   // land on the reviewed tip. Network/auth failure leaves the row reusable.
   if (code === 0 || stale) {
-    const spent = consumeGrant(grant.command_id);
+    const spent = consumeGrant(grant.command_id, {
+      status: stale ? APPLY_STATUS.stale : APPLY_STATUS.applied,
+    });
     if (code === 0 && spent?.ok === false && spent?.reason !== "already_consumed") {
       return { ok: false, reason: spent?.reason || "consume_failed", result };
     }
