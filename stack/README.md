@@ -353,7 +353,6 @@ This two-process seam is locked at the code level by
 | `FRONTIER_EXTRA_HEADERS` | `{}` | JSON of extra headers per frontier call. Anthropic-direct: `{"anthropic-version":"2023-06-01"}`. **Some gateways are account-dependent** — a few require extra headers, e.g. `{"anthropic-version":"vertex-2023-10-16","user":"<username>"}`; others need none. If escalation returns 4xx, set these. |
 | `GPU_TELEMETRY` | `on` | `off` disables GPU sampling: the `llm.request.gpu` block and the `gpu_samples` sampler |
 | `GPU_SAMPLE_INTERVAL_MS` | `30000` | continuous GPU sampling interval into the `gpu_samples` table; `0` disables it (see `TELEMETRY_CONTRACT.md` §9) |
-| `GPU_SAMPLE_RETENTION_DAYS` | `7` | delete `gpu_samples` rows older than this; `0` keeps all |
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
 | `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane |
 

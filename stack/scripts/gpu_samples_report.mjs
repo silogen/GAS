@@ -4,14 +4,17 @@
 // SPDX-License-Identifier: MIT
 
 // Summarize the continuous GPU samples (`gpu_samples` in AUDIT_DB): coverage,
-// the latest sample, per-minute averages, and the window energy. Exits non-zero
-// when there are no samples, so it doubles as a functional check.
+// the latest sample, per-minute averages, the window energy, and the
+// gpu_samples / npu_samples hash chains. Exits non-zero when there are no
+// samples or a chain is broken, so it doubles as a functional check.
 //
 //   AUDIT_DB=./audit.db node scripts/gpu_samples_report.mjs [minutes=10]
 
 import { createRequire } from "node:module";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { hashChainData } from "../shared/authority_chain.js";
 
 const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../package.json"));
 const Database = require("better-sqlite3");
@@ -68,4 +71,19 @@ for (const r of perMinute) {
 
 const energy = db.prepare("SELECT SUM(power_w * interval_s) AS j FROM gpu_samples WHERE time >= ?").get(since).j;
 console.log(`\nenergy over the window: ${fix(energy, 0)} J (${fix((energy ?? 0) / 3600, 2)} Wh)`);
+
+let broken = false;
+for (const table of ["gpu_samples", "npu_samples"]) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
+  let prev = null;
+  let bad = null;
+  for (const r of db.prepare(`SELECT id, data FROM ${table} ORDER BY id`).iterate()) {
+    const want = prev == null ? null : hashChainData(prev);
+    if (JSON.parse(r.data).prev_hash !== want) { bad = r.id; break; }
+    prev = r.data;
+  }
+  console.log(`${table} chain: ${bad == null ? "ok" : `broken at id ${bad}`}`);
+  broken ||= bad != null;
+}
 db.close();
+if (broken) process.exit(2);

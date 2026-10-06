@@ -32,6 +32,7 @@
 //   handles — one accepted run; broker-allocated handle_id; not a lease.
 //   publish_exports — freeze intent then hashes; not an M1 share (no recipient).
 //   publish_grants — writer + Publish + dest + manifest + commit_sha.
+//   gpu_samples, npu_samples — GPU sampler ticks; own chains; not events.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
@@ -42,6 +43,7 @@ import {
   ENVELOPE_CODE,
   migrateEnvelopes,
 } from "./state_namespace.js";
+import { bindDeviceSamples, migrateDeviceSamples } from "./device_samples.js";
 
 const DEFAULT_DB = "./audit.db";
 
@@ -146,6 +148,7 @@ export class SqliteSink {
   #leases = null;
   #insertHandle = null;
   #handleByCommand = null;
+  #writeDeviceSample = null;
   #openError = null;
   #dropped = 0;
   #lastError = null;
@@ -171,6 +174,9 @@ export class SqliteSink {
       migrateEnvelopes(this.#db);
       migrateHandles(this.#db);
       migratePublish(this.#db);
+      migrateDeviceSamples(this.#db);
+      const deviceSamples = bindDeviceSamples(this.#db);
+      this.#writeDeviceSample = this.#db.transaction((s) => deviceSamples.append(s));
       this.#insert = this.#db.prepare(
         "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
       );
@@ -198,6 +204,7 @@ export class SqliteSink {
       this.#leases = null;
       this.#insertHandle = null;
       this.#handleByCommand = null;
+      this.#writeDeviceSample = null;
       this.#openError = e.message || String(e);
       this.#lastError = this.#openError;
       console.error("[sqlite-sink] init failed:", this.#openError);
@@ -583,6 +590,20 @@ export class SqliteSink {
     return event;
   }
 
+  /** Append one GPU sampler tick (`{ gpu, npu }`) to gpu_samples / npu_samples.
+   *  Never throws; returns false when not recorded. Not an event: a lost
+   *  sample is logged and does not turn ok() false. */
+  recordDeviceSample(sample) {
+    try {
+      if (this.#closed || !this.#writeDeviceSample) return false;
+      this.#writeDeviceSample.immediate(sample);
+      return true;
+    } catch (e) {
+      console.error("[sqlite-sink] device sample failed:", e.message || e);
+      return false;
+    }
+  }
+
   /** Every accepted event is already committed. */
   flush() {
     return Promise.resolve();
@@ -602,6 +623,7 @@ export class SqliteSink {
         this.#leases = null;
         this.#insertHandle = null;
         this.#handleByCommand = null;
+        this.#writeDeviceSample = null;
       }
     } catch {
       /* best-effort */

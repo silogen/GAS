@@ -162,7 +162,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     onTurnClassified: recordTurn,
   });
 
-  const gpuSampler = startGpuSampler({ dbPath: cfg.auditDb, deviceId: identity.deviceId, env });
+  const gpuSampler = startGpuSampler({ sink, deviceId: identity.deviceId, env });
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
