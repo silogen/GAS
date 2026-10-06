@@ -90,6 +90,80 @@ function qualifyHeadsRef(ref) {
   return `refs/heads/${r}`;
 }
 
+function gitCredentialEnv(token, askpass) {
+  return {
+    PATH: process.env.PATH,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: askpass,
+    EGRESS_ASKPASS_TOKEN: token || "",
+  };
+}
+
+const MISSING_DEST_REF =
+  /couldn't find remote ref|unadvertised object|no such ref/i;
+
+/** Fetch exit: missing dest ref is empty dest; anything else is fail-closed. */
+export function interpretDestFetch({ code, stderr, stdout } = {}) {
+  const text = `${stderr || ""}\n${stdout || ""}`;
+  if (code === 0) return { ok: true, missing: false };
+  if (MISSING_DEST_REF.test(text)) return { ok: true, missing: true };
+  return { ok: false, missing: false };
+}
+
+/**
+ * Fetch only the grant dest ref into `refs/gas-dest/tip`.
+ * The `+` updates that local pointer; it is not a force-push of dest.
+ */
+export function githubFetchRef(token, { cwd, remote, ref, execFileImpl = execFile } = {}) {
+  const dst = qualifyHeadsRef(ref);
+  if (!remote || !SAFE_REF.test(String(remote)) || String(remote).startsWith("-")) {
+    return Promise.resolve({
+      code: 1,
+      stdout: "",
+      stderr: "publish grant dest missing",
+      stdoutRaw: "",
+      stderrRaw: "publish grant dest missing",
+    });
+  }
+  if (!SAFE_REF.test(dst) || dst.startsWith("-")) {
+    return Promise.resolve({
+      code: 1,
+      stdout: "",
+      stderr: "publish grant dest missing",
+      stdoutRaw: "",
+      stderrRaw: "publish grant dest missing",
+    });
+  }
+  const spec = `+${dst}:refs/gas-dest/tip`;
+  const askpass = writeAskpass();
+  return new Promise((resolve) => {
+    execFileImpl(
+      "git",
+      ["-c", "credential.helper=", "fetch", "--no-tags", remote, spec],
+      {
+        cwd: cwd || process.cwd(),
+        timeout: 120_000,
+        maxBuffer: 16 * 1024 * 1024,
+        env: gitCredentialEnv(token, askpass),
+      },
+      (err, stdout, stderr) => {
+        try {
+          unlinkSync(askpass);
+        } catch {
+          /* already gone */
+        }
+        resolve({
+          code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
+          stdout: stdout || "",
+          stderr: stderr || "",
+          stdoutRaw: stdout || "",
+          stderrRaw: stderr || "",
+        });
+      },
+    );
+  });
+}
+
 export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl = execFile } = {}) {
   const dst = qualifyHeadsRef(ref);
   if (!remote || !SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_SHA.test(String(sha || ""))) {
@@ -112,12 +186,7 @@ export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl =
         cwd: cwd || process.cwd(),
         timeout: 120_000,
         maxBuffer: 16 * 1024 * 1024,
-        env: {
-          PATH: process.env.PATH,
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_ASKPASS: askpass,
-          EGRESS_ASKPASS_TOKEN: token,
-        },
+        env: gitCredentialEnv(token, askpass),
       },
       (err, stdout, stderr) => {
         try {

@@ -28,6 +28,7 @@ import {
 } from "../../shared/state_namespace.js";
 import {
   decideEgressHop,
+  githubFetchRef,
   githubPushForward,
   injectEgress,
   standingUnwrap,
@@ -37,6 +38,7 @@ import {
   canExportFromLease,
   commitManifest,
   copyExportPaths,
+  destParentAfterFetch,
   ensurePublishRepo,
   grantMatches,
   nameExportPaths,
@@ -171,6 +173,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   admissionEngine?: object | null,
  *   harness?: { client?: { name?: string, version?: string } | null, toolUseId?: string | null } | null,
  *   egressForward?: (token: string, ctx: object) => Promise<object>,
+ *   destFetch?: (token: string, ctx: object) => Promise<object>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  * }} args
  *   admissionEngine is the admission engine's record of this call
@@ -197,6 +200,7 @@ export async function handleRun({
   admissionEngine = null,
   harness = null,
   egressForward = null,
+  destFetch = null,
   syncLease = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
@@ -542,9 +546,22 @@ export async function handleRun({
     if (!verified.ok) {
       return refuseMismatch();
     }
+    // Dest history is parent only. Fetch catalog dest before the grant so the
+    // SHA we stamp already has the right parent. Tree stays freeze-derived.
+    ensurePublishRepo(repoDir, { repoUrl: dest.repo, remote: dest.remote });
+    const fetched = await (destFetch || githubFetchRef)(standingUnwrap(hop.audience, env), {
+      cwd: repoDir,
+      remote: dest.remote,
+      ref: dest.ref,
+    });
+    const parented = destParentAfterFetch(repoDir, fetched);
+    if (!parented.ok) {
+      return refuseEgress();
+    }
     const built = commitManifest(repoDir, {
       command_id: commandId,
       paths: frozen.manifest,
+      parent: parented.parent,
     });
     if (!built.ok) {
       return refuseEgress();
@@ -568,7 +585,6 @@ export async function handleRun({
     if (grant.commit_sha !== built.sha) {
       return refuseMismatch();
     }
-    ensurePublishRepo(repoDir, { repoUrl: grant.repo, remote: grant.remote });
     const injected = await injectEgress({
       lease,
       audience: hop.audience,

@@ -16,6 +16,7 @@ import {
   canExportFromLease,
   commitManifest,
   copyExportPaths,
+  destParentAfterFetch,
   ensurePublishRepo,
   grantMatches,
   hashFile,
@@ -161,9 +162,87 @@ test("commitManifest returns SHA and drops leftover tree paths", async () => {
     const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", "HEAD"], { encoding: "utf8" });
     assert.match(tree, /MARKER/);
     assert.equal(tree.includes("OTHER"), false);
+    const parents = execFileSync("git", ["-C", repo, "rev-list", "--parents", "-n", "1", "HEAD"], {
+      encoding: "utf8",
+    }).trim().split(/\s+/);
+    assert.equal(parents.length, 1, "orphan when dest ref is missing");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+function plantDestTip(repo, { name = "old.txt", body = "remote\n" } = {}) {
+  const blob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
+    encoding: "utf8",
+    input: body,
+  }).trim();
+  const tree = execFileSync("git", ["-C", repo, "mktree"], {
+    encoding: "utf8",
+    input: `100644 blob ${blob}\t${name}\n`,
+  }).trim();
+  const sha = execFileSync("git", ["-C", repo, "commit-tree", tree, "-m", "dest tip"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "dest",
+      GIT_AUTHOR_EMAIL: "dest@local",
+      GIT_COMMITTER_NAME: "dest",
+      GIT_COMMITTER_EMAIL: "dest@local",
+    },
+  }).trim();
+  execFileSync("git", ["-C", repo, "update-ref", "refs/gas-dest/tip", sha]);
+  return sha;
+}
+
+test("commitManifest parents dest tip; tree stays freeze-derived", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-parent-"));
+  try {
+    const ws = join(dir, "L-TEST");
+    const repo = join(dir, "publish-repo");
+    await mkdir(ws, { recursive: true });
+    await writeFile(join(ws, "MARKER"), "vm-only\n");
+    assert.equal(ensurePublishRepo(repo, {}).ok, true);
+    const destTip = plantDestTip(repo);
+    const copied = copyExportPaths({ workspace: ws, paths: ["MARKER"], repoDir: repo });
+    assert.equal(copied.ok, true);
+    assert.deepEqual(destParentAfterFetch(repo, { code: 0, stdout: "", stderr: "" }), {
+      ok: true,
+      reason: null,
+      parent: destTip,
+    });
+    const built = commitManifest(repo, {
+      command_id: "C-FF",
+      paths: copied.copied,
+      parent: destTip,
+    });
+    assert.equal(built.ok, true);
+    const parent = execFileSync("git", ["-C", repo, "rev-parse", "HEAD^"], { encoding: "utf8" }).trim();
+    assert.equal(parent, destTip);
+    const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", "HEAD"], { encoding: "utf8" });
+    assert.match(tree, /MARKER/);
+    assert.equal(tree.includes("old.txt"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("destParentAfterFetch: missing ref is orphan; auth fail is closed", () => {
+  assert.deepEqual(
+    destParentAfterFetch("/tmp", {
+      code: 1,
+      stderr: "fatal: couldn't find remote ref refs/heads/main",
+      stdout: "",
+    }),
+    { ok: true, reason: null, parent: null },
+  );
+  assert.deepEqual(
+    destParentAfterFetch("/tmp", {
+      code: 128,
+      stderr: "fatal: Authentication failed for 'https://example.test/dest.git/'",
+      stdout: "",
+    }),
+    { ok: false, reason: "dest_fetch", parent: null },
+  );
 });
 
 test("grantMatches requires two leases and a SHA", () => {

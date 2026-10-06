@@ -10,7 +10,10 @@
 // later push re-hashes the gateway copy against that manifest (substitution,
 // not a re-read of the live workspace). PublishGrant then binds writer +
 // Publish leases, dest, approval, manifest, and commit SHA. Push only that SHA.
-// Dest is catalog/operator, not argv. AXIS_APPROVER is not grant approval
+// Dest is catalog/operator, not argv. Fetch the grant dest ref and parent
+// the publish commit on that tip so an existing branch is fast-forward.
+// Tree contents remain freeze-derived. A missing dest ref stays an orphan.
+// Fetch/auth/unreachable fail closed: no grant, no push.
 // (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
 // the gateway process — Q3, interim; deskside target is helper + microVM.
 
@@ -28,7 +31,7 @@ import {
 } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
-import { ENVELOPE } from "./envelope_policy.js";
+import { interpretDestFetch } from "./egress_inject.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
 const SAFE_DEST = /^[A-Za-z0-9._/@:+~-]+$/;
@@ -183,10 +186,31 @@ export function hashFile(abs) {
 }
 
 function git(repo, args) {
-  return execFileSync("git", ["-C", repo, "-c", "commit.gpgsign=false", ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  return execFileSync(
+    "git",
+    [
+      "-C",
+      repo,
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "user.email=gas-publish@local",
+      "-c",
+      "user.name=gas-publish",
+      ...args,
+    ],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "gas-publish",
+        GIT_AUTHOR_EMAIL: "gas-publish@local",
+        GIT_COMMITTER_NAME: "gas-publish",
+        GIT_COMMITTER_EMAIL: "gas-publish@local",
+      },
+    },
+  );
 }
 
 export function ensurePublishRepo(repoDir, { repoUrl, remote } = {}) {
@@ -272,24 +296,70 @@ export function verifyFrozenManifest(repoDir, manifest) {
   return { ok: true, reason: null };
 }
 
-/** Build the publish commit from frozen copies. Returns the SHA the grant stores. */
-export function commitManifest(repoDir, { command_id, paths } = {}) {
+const DEST_TIP_REF = "refs/gas-dest/tip";
+
+/**
+ * Grant dest only. Missing remote ref → orphan (parent null).
+ * Auth / unreachable dest → fail closed. Does not read argv.
+ */
+export function destParentAfterFetch(repoDir, fetchResult) {
+  const parsed = interpretDestFetch(fetchResult);
+  if (!parsed.ok) return { ok: false, reason: "dest_fetch", parent: null };
+  if (parsed.missing) return { ok: true, reason: null, parent: null };
+  if (!repoDir) return { ok: false, reason: "dest_fetch", parent: null };
+  try {
+    const sha = git(repoDir, ["rev-parse", "--verify", `${DEST_TIP_REF}^{commit}`]).trim();
+    if (!SAFE_SHA.test(sha)) return { ok: false, reason: "dest_fetch", parent: null };
+    return { ok: true, reason: null, parent: sha };
+  } catch {
+    return { ok: false, reason: "dest_fetch", parent: null };
+  }
+}
+
+/** Build the publish commit from frozen copies. Returns the SHA the grant stores.
+ *  `parent` is dest tip only. Index/tree are freeze paths, never dest contents. */
+export function commitManifest(repoDir, { command_id, paths, parent = null } = {}) {
   const list = (paths || []).map((p) => (typeof p === "string" ? p : p.path)).filter(Boolean);
   if (!list.length) return { ok: false, reason: "no_paths", sha: null };
+  const parentSha = parent ? String(parent).trim() : "";
+  if (parentSha && !SAFE_SHA.test(parentSha)) {
+    return { ok: false, reason: "bad_parent", sha: null };
+  }
+  if (parentSha) {
+    try {
+      git(repoDir, ["cat-file", "-e", `${parentSha}^{commit}`]);
+    } catch {
+      return { ok: false, reason: "bad_parent", sha: null };
+    }
+  }
   try {
     git(repoDir, ["rm", "-r", "--cached", "-f", "--ignore-unmatch", "."]);
   } catch {
     /* empty tree */
   }
   git(repoDir, ["add", "--", ...list]);
+  let tree;
   try {
-    git(repoDir, ["commit", "-m", `publish ${command_id || ""}`.trim()]);
-  } catch (e) {
-    const msg = String(e?.stderr || e?.message || e);
-    if (!/nothing to commit/i.test(msg)) return { ok: false, reason: "commit_failed", sha: null };
+    tree = git(repoDir, ["write-tree"]).trim();
+  } catch {
+    return { ok: false, reason: "commit_failed", sha: null };
   }
-  const sha = git(repoDir, ["rev-parse", "HEAD"]).trim();
+  const msg = `publish ${command_id || ""}`.trim();
+  const args = parentSha
+    ? ["commit-tree", tree, "-p", parentSha, "-m", msg]
+    : ["commit-tree", tree, "-m", msg];
+  let sha;
+  try {
+    sha = git(repoDir, args).trim();
+  } catch {
+    return { ok: false, reason: "commit_failed", sha: null };
+  }
   if (!SAFE_SHA.test(sha)) return { ok: false, reason: "no_sha", sha: null };
+  try {
+    git(repoDir, ["update-ref", "HEAD", sha]);
+  } catch {
+    return { ok: false, reason: "commit_failed", sha: null };
+  }
   return { ok: true, reason: null, sha };
 }
 
