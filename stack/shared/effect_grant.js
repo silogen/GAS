@@ -6,8 +6,9 @@
 // git-only PublishGrant. The broker does not learn git, SQL, or SMTP.
 // An adapter supplies freeze -> manifest, precondition(target) -> state token,
 // optional derive(manifest) -> effect_id, and apply(grant, credential).
-// apply is the only place a sealed credential handle is unsealed, and the
-// only place the CAS is honored. Git push is adapter one.
+// apply is the only place a sealed credential handle is presented, and the
+// only place the CAS is honored. The standing secret is not in the gateway
+// process; a credential proxy swaps a synthetic ticket. Git push is adapter one.
 // apply_receipt is not the run/MCP receipt: it records whether apply landed
 // (applied) or the dest CAS failed (stale). Slot spend without that status
 // makes replay look like a successful no-op.
@@ -53,11 +54,15 @@ const GRANT_ID_DOMAIN = "gas.effect_grant.v1";
 /** GitHub App installation tokens last 1h; grant must not outlive that class. */
 export const GIT_PUSH_VALID_FOR_MS = 60 * 60 * 1000;
 
+/** Sealed github audience name. Not a PAT, not command_id, not grant_id. */
+export const GITHUB_CREDENTIAL_HANDLE = "cred://github";
+
 export const GIT_PUSH_DESCRIPTOR = Object.freeze({
   effect_type: EFFECT_TYPE.gitPush,
   verifiability: VERIFIABILITY.verification,
   reversibility: REVERSIBILITY.recoverableIdempotent,
   valid_for_ms: GIT_PUSH_VALID_FOR_MS,
+  credential_handle: GITHUB_CREDENTIAL_HANDLE,
 });
 
 const DESCRIPTORS = Object.freeze({
@@ -78,7 +83,16 @@ export function stampEffectDescriptor(grant, descriptor) {
     effect_type: desc.effect_type,
     verifiability: desc.verifiability,
     reversibility: desc.reversibility,
+    credential_handle: stampCredentialHandle(desc),
   };
+}
+
+/** Handle from the adapter descriptor. Caller-supplied value is ignored. */
+export function stampCredentialHandle(descriptor) {
+  const handle = String(descriptor?.credential_handle || "").trim();
+  if (!handle.startsWith("cred://") || handle === "cred://" || /\s/.test(handle)) return null;
+  if (handle.startsWith("tkt_")) return null;
+  return handle;
 }
 
 export function stampApplyReceipt(status) {

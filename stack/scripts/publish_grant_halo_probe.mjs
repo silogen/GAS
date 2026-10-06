@@ -8,7 +8,7 @@
 // Second publish parents dest tip (fast-forward); tree stays freeze-derived.
 // Fail-closed: no SANDBOX_SOCKET, no export, AXIS_APPROVER-only, argv mismatch.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -71,6 +71,50 @@ function fail(msg) {
 const socket = String(process.env.SANDBOX_SOCKET || "").trim();
 if (!socket) fail("SANDBOX_SOCKET required (no host-dir fallback)");
 
+function startProxy(secret) {
+  const child = spawn(process.execPath, [join(STACK, "scripts/credential_proxy_server.mjs")], {
+    env: { PATH: process.env.PATH, GITHUB_PAT: secret },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return new Promise((resolve, reject) => {
+    let ready = false;
+    const timer = setTimeout(() => {
+      if (!ready) {
+        child.kill();
+        reject(new Error("proxy start timeout"));
+      }
+    }, 10_000);
+    const chunks = [];
+    child.stdout.on("data", (c) => {
+      chunks.push(c);
+      const text = Buffer.concat(chunks).toString("utf8");
+      const m = text.match(/PROXY_READY (\S+)/);
+      if (m && !ready) {
+        ready = true;
+        clearTimeout(timer);
+        resolve({ url: m[1], child });
+      }
+    });
+    child.stderr.on("data", (c) => process.stderr.write(c));
+    child.on("exit", (code) => {
+      if (!ready) {
+        clearTimeout(timer);
+        reject(new Error(`proxy exit ${code}`));
+      }
+    });
+  });
+}
+
+const PROXY_SECRET = "proxy-only-pat";
+const proxy = await startProxy(PROXY_SECRET);
+process.on("exit", () => {
+  try {
+    proxy.child.kill();
+  } catch {
+    /* already gone */
+  }
+});
+
 const dir = resolve(process.argv[2] || "/tmp/publish-grant-probe");
 await rm(dir, { recursive: true, force: true });
 await mkdir(dir, { recursive: true });
@@ -84,14 +128,18 @@ execFileSync("git", ["init", "--bare", dest]);
 
 const env = {
   ...process.env,
-  GITHUB_PAT: "unused-local-dest",
   AXIS_APPROVER: "must-not-count",
   GATEWAY_PUBLISH_REPO: dest,
   GATEWAY_PUBLISH_REMOTE: "origin",
   GATEWAY_PUBLISH_REF: "main",
   GATEWAY_PUBLISH_WORKDIR: workdir,
+  GATEWAY_CREDENTIAL_PROXY: proxy.url,
   AXIS_POLICY_DIR: POLICY.AXIS_POLICY_DIR,
 };
+delete env.GITHUB_PAT;
+delete env.EGRESS_GITHUB_TOKEN;
+delete env.GITHUB_TOKEN;
+delete env.GH_TOKEN;
 
 const sink = new SqliteEventSink({ dbPath });
 mintCampaign(sink);
@@ -184,6 +232,9 @@ if (grant.apply_receipt?.status !== "applied") {
 }
 if (!/^[0-9a-f]{64}$/.test(grant.grant_id || "")) fail(`grant_id ${grant.grant_id}`);
 if (!(grant.valid_until > Date.now() / 1000)) fail(`valid_until ${grant.valid_until}`);
+if (grant.credential_handle !== "cred://github") fail(`credential_handle ${grant.credential_handle}`);
+if (JSON.stringify(grant).includes(PROXY_SECRET)) fail("grant leaked standing secret");
+if (String(pushed.mcpText || "").includes(PROXY_SECRET)) fail("mcp leaked standing secret");
 let destHead = "";
 try {
   destHead = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
@@ -249,7 +300,8 @@ if (!destTree.includes("MARKER")) fail("second dest tree missing MARKER");
 
 await sandboxing.executor.close();
 sink.close();
-console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id");
+proxy.child.kill();
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id+cred-handle");
 console.log(`sha ${grant.commit_sha}`);
 console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");
