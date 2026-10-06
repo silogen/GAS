@@ -30,7 +30,12 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
-    out.push({ audience, scopes });
+    const dest = {};
+    for (const key of ["repo", "remote", "ref"]) {
+      const v = String(item[key] || "").trim();
+      if (v) dest[key] = v;
+    }
+    out.push({ audience, scopes, ...dest });
   }
   return out;
 }

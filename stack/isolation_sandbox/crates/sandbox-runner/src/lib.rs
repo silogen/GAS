@@ -68,6 +68,8 @@ const PROBE_TIMEOUT_MS: u64 = 10_000;
 const AXIS_TMPDIR_NAME: &str = ".axis-tmp";
 const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+mod pack;
+
 /// Variables a request may set. Anything else is refused, so loader and
 /// interpreter hooks (`LD_*`, `GCONV_PATH`, `BASH_ENV`, ...) can never reach
 /// the tool.
@@ -302,6 +304,8 @@ pub enum RunnerError {
     TimedOut,
     #[error("output exceeded {0} bytes")]
     OutputTooLarge(u64),
+    #[error("{0}")]
+    Rejected(String),
     #[error("internal runner error: {0}")]
     Internal(String),
 }
@@ -316,6 +320,7 @@ impl RunnerError {
             Self::Io(_) => RunnerErrorKind::Io,
             Self::TimedOut => RunnerErrorKind::TimedOut,
             Self::OutputTooLarge(_) => RunnerErrorKind::OutputTooLarge,
+            Self::Rejected(_) => RunnerErrorKind::Rejected,
         }
     }
 }
@@ -1332,46 +1337,14 @@ pub fn append_bounded(
     Ok(())
 }
 
-struct LimitedWriter {
-    buffer: Vec<u8>,
-    limit: u64,
-}
-
-impl io::Write for LimitedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if (self.buffer.len() + bytes.len()) as u64 > self.limit {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "export limit"));
-        }
-        self.buffer.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Archives the workspace without following symlinks. The helper treats the
-/// archive as untrusted and filters it again on extraction.
+/// Archives the workspace without following symlinks. Helper extract still
+/// skips symlink members; that is not this control — a followed link is
+/// serialized as regular files. The pack walk classifies links and omits
+/// them; freeze refuses named export paths that cross a skip.
 async fn export_workspace(workspace: PathBuf, limit: u64) -> Result<Vec<u8>, RunnerError> {
-    tokio::task::spawn_blocking(move || {
-        let mut builder = tar::Builder::new(LimitedWriter {
-            buffer: Vec::new(),
-            limit,
-        });
-        builder.follow_symlinks(false);
-        let map = |error: io::Error| {
-            if error.kind() == io::ErrorKind::FileTooLarge {
-                RunnerError::OutputTooLarge(limit)
-            } else {
-                RunnerError::Io(format!("export: {error}"))
-            }
-        };
-        builder.append_dir_all(".", &workspace).map_err(map)?;
-        Ok(builder.into_inner().map_err(map)?.buffer)
-    })
-    .await
-    .map_err(|error| RunnerError::Internal(error.to_string()))?
+    tokio::task::spawn_blocking(move || pack::pack_workspace_env(&workspace, limit).map_err(pack::PackError::into_runner))
+        .await
+        .map_err(|error| RunnerError::Internal(error.to_string()))?
 }
 
 async fn sha256_file(path: &Path) -> io::Result<String> {

@@ -36,7 +36,14 @@ echo 'fn main() {}' > "$work/src/project/src/main.rs"
 echo "canary-$RANDOM$RANDOM" > "$work/canary"
 
 if [ -n "${AXIS_BIN:-}" ]; then
-  axis="$AXIS_BIN"
+  case "$AXIS_BIN" in
+    /*) axis="$AXIS_BIN" ;;
+    *)
+      echo "e2e-local: AXIS_BIN=$AXIS_BIN is not absolute (halo env.sh sets AXIS_BIN=axis)." >&2
+      echo "Unset AXIS_BIN AXIS_POLICY for the stand-in, or AXIS_BIN=\$(command -v axis)." >&2
+      exit 2
+      ;;
+  esac
   policy="${AXIS_POLICY:?set AXIS_POLICY with AXIS_BIN}"
 else
   axis="$work/axis"
@@ -77,4 +84,8 @@ helper_pid=$!
 for _ in $(seq 1 50); do [ -S "$work/helper.sock" ] && break; sleep 0.1; done
 [ -S "$work/helper.sock" ] || { echo "helper did not start" >&2; exit 1; }
 
-node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --workspace "$work/src/project"
+if ! node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --workspace "$work/src/project"; then
+  echo "--- runner console (last failed boot) ---" >&2
+  find "$work/state" -name console.log -exec tail -40 {} \; >&2 || true
+  exit 1
+fi

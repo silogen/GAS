@@ -9,6 +9,7 @@ import {
   buildAxisArgv,
   ulimitPrefix,
   runInSandbox,
+  sandboxEnvAllowlist,
   stripAxisLogs,
   formatToolResult,
   redactCommand,
@@ -142,4 +143,24 @@ test("runInSandbox passes cwd through to execFile", async () => {
     fakeExec,
   );
   assert.equal(res.code, 0);
+});
+
+test("runInSandbox never inherits GITHUB_PAT / FRONTIER_AUTH_KEY", async () => {
+  const fakeExec = (bin, args, opts, cb) => {
+    assert.equal(opts.env.GITHUB_PAT, undefined);
+    assert.equal(opts.env.FRONTIER_AUTH_KEY, undefined);
+    assert.equal(opts.env.PATH, "/bin");
+    cb(null, "ok", "");
+  };
+  const res = await runInSandbox(
+    {
+      axisBin: "axis",
+      policy: "/p.yaml",
+      command: "echo FRONTIER=$FRONTIER_AUTH_KEY",
+      env: { PATH: "/bin", GITHUB_PAT: "pat", FRONTIER_AUTH_KEY: "frontier" },
+    },
+    fakeExec,
+  );
+  assert.equal(res.code, 0);
+  assert.equal(sandboxEnvAllowlist({ GITHUB_PAT: "pat", PATH: "/bin" }).GITHUB_PAT, undefined);
 });

@@ -6,10 +6,11 @@
 //
 // Each catalog envelope (ReadOnly | ExecuteLocal | WriteCapable) maps to its own
 // AXIS policy file under platforms/halo/, each with a sibling .digest pin (same
-// convention as require_policy_digest.sh: foo.yaml -> foo.digest). The connector
-// selects the acting lease's envelope policy per call instead of one fixed
-// process-wide policy, and verifies the selected file against its pin (H0)
-// before use.
+// convention as require_policy_digest.sh: foo.yaml -> foo.digest). A lease with
+// any egress claim selects the sibling *-gateway.yaml (loopback proxy). Empty
+// egress keeps the block files. The connector selects the acting lease's
+// envelope policy per call instead of one fixed process-wide policy, and
+// verifies the selected file against its pin (H0) before use.
 //
 // Fail-closed: an unknown/missing envelope resolves to ReadOnly — the narrowest
 // policy — so a lease with no classification can never get more than read power.
@@ -21,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { NETWORK_MODE } from "./network_mode.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_POLICY_DIR = resolve(HERE, "../platforms/halo");
@@ -42,6 +44,11 @@ const POLICY_BASENAME = {
 
 const KNOWN = new Set(Object.values(ENVELOPE));
 
+function policyStem(envelope, networkMode) {
+  const base = POLICY_BASENAME[normalizeEnvelope(envelope)];
+  return networkMode === NETWORK_MODE.gatewayOnly ? `${base}-gateway` : base;
+}
+
 /** Resolve the directory holding the envelope policy files. AXIS_POLICY_DIR
  *  overrides (for non-Halo platforms and tests). */
 export function policyDir(env = process.env) {
@@ -55,20 +62,18 @@ export function normalizeEnvelope(envelope) {
 }
 
 /** Absolute path to the AXIS policy yaml for an envelope (fail-closed). */
-export function policyPathForEnvelope(envelope, env = process.env) {
-  const base = POLICY_BASENAME[normalizeEnvelope(envelope)];
-  return join(policyDir(env), `${base}.yaml`);
+export function policyPathForEnvelope(envelope, env = process.env, networkMode = NETWORK_MODE.block) {
+  return join(policyDir(env), `${policyStem(envelope, networkMode)}.yaml`);
 }
 
 /** Absolute path to the sibling .digest pin for an envelope. */
-export function digestPathForEnvelope(envelope, env = process.env) {
-  const base = POLICY_BASENAME[normalizeEnvelope(envelope)];
-  return join(policyDir(env), `${base}.digest`);
+export function digestPathForEnvelope(envelope, env = process.env, networkMode = NETWORK_MODE.block) {
+  return join(policyDir(env), `${policyStem(envelope, networkMode)}.digest`);
 }
 
 /** The agreed sha256 pin for an envelope, read from its .digest file, or null. */
-export function expectedDigestForEnvelope(envelope, env = process.env) {
-  const pin = digestPathForEnvelope(envelope, env);
+export function expectedDigestForEnvelope(envelope, env = process.env, networkMode = NETWORK_MODE.block) {
+  const pin = digestPathForEnvelope(envelope, env, networkMode);
   if (!existsSync(pin)) return null;
   const line = readFileSync(pin, "utf8")
     .split("\n")
@@ -80,8 +85,8 @@ export function expectedDigestForEnvelope(envelope, env = process.env) {
 /** Policy path for an envelope if the file exists, else null (caller may fall
  *  back to the process default policy). Does not verify the digest — use
  *  verifyEnvelopePolicyDigest for the H0 gate. */
-export function policyForEnvelope(envelope, env = process.env) {
-  const path = policyPathForEnvelope(envelope, env);
+export function policyForEnvelope(envelope, env = process.env, networkMode = NETWORK_MODE.block) {
+  const path = policyPathForEnvelope(envelope, env, networkMode);
   return existsSync(path) ? path : null;
 }
 
@@ -93,13 +98,14 @@ export function policyForEnvelope(envelope, env = process.env) {
  * verified does it return the caller's `defaultPolicy` as a last resort.
  * Returns { policy, policyDigest, envelope, verified, reason }.
  */
-export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPolicy = null } = {}) {
-  const v = verifyEnvelopePolicyDigest(envelope, env, { required: true });
+export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPolicy = null, networkMode = NETWORK_MODE.block } = {}) {
+  const mode = KNOWN.has(envelope) ? networkMode : NETWORK_MODE.block;
+  const v = verifyEnvelopePolicyDigest(envelope, env, { required: true, networkMode: mode });
   if (v.ok && v.policyPath) {
     return { policy: v.policyPath, policyDigest: v.actual, envelope: normalizeEnvelope(envelope), verified: true, reason: "ok" };
   }
-  // fail closed: narrowest policy, never widen to the broad default.
-  const ro = verifyEnvelopePolicyDigest(DEFAULT_ENVELOPE, env, { required: true });
+  // fail closed: ReadOnly + block (never keep gateway-only, never widen).
+  const ro = verifyEnvelopePolicyDigest(DEFAULT_ENVELOPE, env, { required: true, networkMode: NETWORK_MODE.block });
   if (ro.ok && ro.policyPath) {
     return { policy: ro.policyPath, policyDigest: ro.actual, envelope: DEFAULT_ENVELOPE, verified: false, reason: v.reason };
   }
@@ -114,10 +120,10 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
  * reason ∈ ok | mismatch | skipped | unavailable (from productionAbortIfDigestMismatch).
  * required=true (default): a missing pin is a skipped abort, same as H0.
  */
-export function verifyEnvelopePolicyDigest(envelope, env = process.env, { required = true } = {}) {
+export function verifyEnvelopePolicyDigest(envelope, env = process.env, { required = true, networkMode = NETWORK_MODE.block } = {}) {
   const canonical = normalizeEnvelope(envelope);
-  const policyPath = policyPathForEnvelope(canonical, env);
-  const expected = expectedDigestForEnvelope(canonical, env);
+  const policyPath = policyPathForEnvelope(canonical, env, networkMode);
+  const expected = expectedDigestForEnvelope(canonical, env, networkMode);
   if (!existsSync(policyPath)) {
     return {
       ok: false,
