@@ -30,6 +30,9 @@ import { createHash } from "node:crypto";
 
 export const EFFECT_TYPE = Object.freeze({
   gitPush: "git.push",
+  sqlUpdate: "sql.update",
+  fileWrite: "file.write",
+  mailSend: "mail.send",
 });
 
 export const VERIFIABILITY = Object.freeze({
@@ -65,8 +68,11 @@ const GRANT_ID_DOMAIN = "gas.effect_grant.v1";
 /** GitHub App installation tokens last 1h; grant must not outlive that class. */
 export const GIT_PUSH_VALID_FOR_MS = 60 * 60 * 1000;
 
-/** Sealed github audience name. Not a PAT, not command_id, not grant_id. */
+/** Sealed audience names. Not PAT / DSN / SMTP password. */
 export const GITHUB_CREDENTIAL_HANDLE = "cred://github";
+export const SQL_CREDENTIAL_HANDLE = "cred://sql";
+export const FILE_CREDENTIAL_HANDLE = "cred://file";
+export const MAIL_CREDENTIAL_HANDLE = "cred://smtp";
 
 export const GIT_PUSH_DESCRIPTOR = Object.freeze({
   effect_type: EFFECT_TYPE.gitPush,
@@ -76,14 +82,69 @@ export const GIT_PUSH_DESCRIPTOR = Object.freeze({
   credential_handle: GITHUB_CREDENTIAL_HANDLE,
 });
 
+export const SQL_UPDATE_DESCRIPTOR = Object.freeze({
+  effect_type: EFFECT_TYPE.sqlUpdate,
+  verifiability: VERIFIABILITY.transition,
+  reversibility: REVERSIBILITY.recoverableEffort,
+  valid_for_ms: GIT_PUSH_VALID_FOR_MS,
+  credential_handle: SQL_CREDENTIAL_HANDLE,
+});
+
+export const FILE_WRITE_DESCRIPTOR = Object.freeze({
+  effect_type: EFFECT_TYPE.fileWrite,
+  verifiability: VERIFIABILITY.verification,
+  reversibility: REVERSIBILITY.recoverableIdempotent,
+  valid_for_ms: GIT_PUSH_VALID_FOR_MS,
+  credential_handle: FILE_CREDENTIAL_HANDLE,
+});
+
+export const MAIL_SEND_DESCRIPTOR = Object.freeze({
+  effect_type: EFFECT_TYPE.mailSend,
+  verifiability: VERIFIABILITY.attribution,
+  reversibility: REVERSIBILITY.irreversible,
+  valid_for_ms: GIT_PUSH_VALID_FOR_MS,
+  credential_handle: MAIL_CREDENTIAL_HANDLE,
+});
+
 const DESCRIPTORS = Object.freeze({
   [EFFECT_TYPE.gitPush]: GIT_PUSH_DESCRIPTOR,
+  [EFFECT_TYPE.sqlUpdate]: SQL_UPDATE_DESCRIPTOR,
+  [EFFECT_TYPE.fileWrite]: FILE_WRITE_DESCRIPTOR,
+  [EFFECT_TYPE.mailSend]: MAIL_SEND_DESCRIPTOR,
 });
 
 /** Unknown type -> null (fail closed). Omitted type is git.push, adapter one. */
 export function descriptorFor(effect_type) {
   const type = String(effect_type || EFFECT_TYPE.gitPush).trim();
   return DESCRIPTORS[type] || null;
+}
+
+export function requiresNamedHuman(descriptor) {
+  return (
+    descriptor?.verifiability === VERIFIABILITY.attribution ||
+    descriptor?.reversibility === REVERSIBILITY.irreversible
+  );
+}
+
+export function isNamedHuman(value) {
+  const v = String(value || "").trim();
+  if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(v)) return false;
+  return !destLooksLikeSecret(v);
+}
+
+export function destLooksLikeSecret(value) {
+  const s = String(value || "");
+  if (!s) return false;
+  return (
+    /postgres:\/\//i.test(s) ||
+    /mysql:\/\//i.test(s) ||
+    /mongodb:\/\//i.test(s) ||
+    /smtps?:\/\//i.test(s) ||
+    /\bghp_/i.test(s) ||
+    /github_pat_/i.test(s) ||
+    /password=/i.test(s) ||
+    /\/\/[^/\s]+:[^/\s]+@/i.test(s)
+  );
 }
 
 export function stampEffectDescriptor(grant, descriptor) {
@@ -164,36 +225,80 @@ export function canonicalManifest(manifest) {
 
 /** Domain-separated digest over the transition tuple. Not command_id. */
 export function grantIdFor(grant) {
+  const desc = descriptorFor(grant?.effect_type);
   const writer_lease_id = String(grant?.writer_lease_id || "").trim();
   const publish_lease_id = String(grant?.publish_lease_id || grant?.lease_id || "").trim();
-  const repo = String(grant?.repo || "").trim();
-  const remote = String(grant?.remote || "").trim();
-  const ref = String(grant?.ref || "").trim();
-  const precondition = String(grant?.precondition || grant?.expected_old || "").trim();
-  const commit_sha = String(grant?.commit_sha || "").trim();
   const effect_type = String(grant?.effect_type || EFFECT_TYPE.gitPush).trim();
+  const precondition = String(grant?.precondition || grant?.expected_old || "").trim();
   const manifest = canonicalManifest(grant?.manifest);
   if (
+    !desc ||
     !writer_lease_id ||
     !publish_lease_id ||
     writer_lease_id === publish_lease_id ||
-    !repo ||
-    !remote ||
-    !ref ||
     !precondition ||
-    !commit_sha ||
     !manifest.length
   ) {
     return null;
   }
+  if (desc.effect_type === EFFECT_TYPE.gitPush) {
+    const repo = String(grant?.repo || grant?.dest?.repo || "").trim();
+    const remote = String(grant?.remote || grant?.dest?.remote || "").trim();
+    const ref = String(grant?.ref || grant?.dest?.ref || "").trim();
+    const commit_sha = String(grant?.commit_sha || grant?.effect_id || "").trim();
+    if (!repo || !remote || !ref || !commit_sha) return null;
+    const payload = JSON.stringify({
+      writer_lease_id,
+      publish_lease_id,
+      dest: { repo, remote, ref },
+      precondition,
+      commit_sha,
+      effect_type,
+      manifest,
+    });
+    return createHash("sha256").update(`${GRANT_ID_DOMAIN}\n`).update(payload).digest("hex");
+  }
+  const dest = canonicalDest(grant, desc);
+  if (!dest) return null;
   const payload = JSON.stringify({
     writer_lease_id,
     publish_lease_id,
-    dest: { repo, remote, ref },
+    dest,
     precondition,
-    commit_sha,
+    effect_id: String(grant?.effect_id || grant?.commit_sha || ""),
     effect_type,
     manifest,
   });
   return createHash("sha256").update(`${GRANT_ID_DOMAIN}\n`).update(payload).digest("hex");
+}
+
+export function canonicalDest(grant, descriptor) {
+  const desc = descriptor || descriptorFor(grant?.effect_type);
+  if (!desc) return null;
+  if (desc.effect_type === EFFECT_TYPE.gitPush) {
+    const repo = String(grant?.repo || grant?.dest?.repo || "").trim();
+    const remote = String(grant?.remote || grant?.dest?.remote || "").trim();
+    const ref = String(grant?.ref || grant?.dest?.ref || "").trim();
+    if (!repo || !remote || !ref) return null;
+    const dest = { repo, remote, ref };
+    if (destLooksLikeSecret(JSON.stringify(dest))) return null;
+    return dest;
+  }
+  const raw = grant?.dest && typeof grant.dest === "object" && !Array.isArray(grant.dest) ? grant.dest : {};
+  let dest = null;
+  if (desc.effect_type === EFFECT_TYPE.sqlUpdate) {
+    const resource = String(raw.resource || "").trim();
+    if (!/^[A-Za-z0-9._-]+$/.test(resource)) return null;
+    dest = { resource };
+  } else if (desc.effect_type === EFFECT_TYPE.fileWrite) {
+    const path = String(raw.path || "").trim().replaceAll("\\", "/");
+    if (!path || path.startsWith("/") || path.includes("..") || path.includes("\\")) return null;
+    dest = { path };
+  } else if (desc.effect_type === EFFECT_TYPE.mailSend) {
+    const to = String(raw.to || "").trim();
+    if (!isNamedHuman(to)) return null;
+    dest = { to };
+  }
+  if (!dest || destLooksLikeSecret(JSON.stringify(dest))) return null;
+  return dest;
 }

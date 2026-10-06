@@ -51,7 +51,7 @@ import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
-import { descriptorFor, EFFECT_TYPE, grantIdFor, parseApplyReceipt, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
+import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -136,6 +136,9 @@ function migratePublish(db) {
       grant_id TEXT,
       valid_until REAL,
       credential_handle TEXT,
+      dest TEXT,
+      effect_id TEXT,
+      named_approver TEXT,
       approval_latency_ms INTEGER,
       created_at REAL NOT NULL
     );
@@ -167,6 +170,9 @@ function migratePublish(db) {
     ["grant_id", "TEXT"],
     ["valid_until", "REAL"],
     ["credential_handle", "TEXT"],
+    ["dest", "TEXT"],
+    ["effect_id", "TEXT"],
+    ["named_approver", "TEXT"],
     ["approval_latency_ms", "INTEGER"],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
@@ -177,6 +183,22 @@ function migratePublish(db) {
 }
 
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
+
+function parseDest(row) {
+  if (!row) return null;
+  if (row.dest) {
+    try {
+      const dest = typeof row.dest === "string" ? JSON.parse(row.dest) : row.dest;
+      if (dest && typeof dest === "object" && !Array.isArray(dest)) return dest;
+    } catch {
+      /* fall through */
+    }
+  }
+  if (row.repo && row.remote && row.ref) {
+    return { repo: row.repo, remote: row.remote, ref: row.ref };
+  }
+  return null;
+}
 
 function parseGrantRow(row) {
   if (!row) return null;
@@ -199,6 +221,9 @@ function parseGrantRow(row) {
     grant_id: row.grant_id || null,
     valid_until: Number(row.valid_until) || 0,
     credential_handle: row.credential_handle || null,
+    dest: parseDest(row),
+    effect_id: row.effect_id || row.commit_sha || null,
+    named_approver: row.named_approver || null,
     approval_latency_ms: Number(row.approval_latency_ms) || 0,
   };
 }
@@ -456,31 +481,37 @@ export class SqliteSink {
     const command_id = String(grant?.command_id || "").trim();
     const publish_lease_id = String(grant?.publish_lease_id || grant?.lease_id || "").trim();
     const writer_lease_id = String(grant?.writer_lease_id || "").trim();
-    const repo = String(grant?.repo || "").trim();
-    const remote = String(grant?.remote || "").trim();
-    const ref = String(grant?.ref || "").trim();
+    const dest = canonicalDest(grant, desc);
     const approval = String(grant?.approval || "").trim();
-    const commit_sha = String(grant?.commit_sha || "").trim();
+    const commit_sha = String(grant?.commit_sha || grant?.effect_id || "").trim();
     const precondition = String(grant?.precondition || grant?.expected_old || "").trim();
     const manifest = Array.isArray(grant?.manifest) ? grant.manifest : null;
     const approval_latency_ms = Math.max(0, Math.round(Number(grant?.approval_latency_ms) || 0));
     const created_at = Date.now() / 1000;
+    const named_approver = requiresNamedHuman(desc) ? String(grant?.named_approver || "").trim() : null;
     const grant_id = grantIdFor({
       writer_lease_id,
       publish_lease_id,
-      repo,
-      remote,
-      ref,
+      repo: dest?.repo,
+      remote: dest?.remote,
+      ref: dest?.ref,
+      dest,
       precondition,
       commit_sha,
+      effect_id: grant?.effect_id || commit_sha,
       effect_type: desc?.effect_type,
       manifest,
     });
     const valid_until = stampValidity(grant?.frozen_at, desc, created_at);
     const credential_handle = stampCredentialHandle(desc);
+    const git = desc?.effect_type === EFFECT_TYPE.gitPush;
+    const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.to || "";
+    const remote = git ? dest?.remote : desc?.effect_type || "";
+    const ref = git ? dest?.ref : "apply";
     if (
       !desc ||
-      desc.effect_type !== EFFECT_TYPE.gitPush ||
+      !dest ||
+      destLooksLikeSecret(JSON.stringify({ dest, precondition })) ||
       !command_id ||
       !publish_lease_id ||
       !writer_lease_id ||
@@ -489,8 +520,10 @@ export class SqliteSink {
       !remote ||
       !ref ||
       approval !== "approved" ||
-      !SAFE_SHA.test(commit_sha) ||
-      !SAFE_SHA.test(precondition) ||
+      (git && !SAFE_SHA.test(commit_sha)) ||
+      (git && !SAFE_SHA.test(precondition)) ||
+      (!git && !precondition) ||
+      (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||
       !valid_until ||
@@ -512,7 +545,7 @@ export class SqliteSink {
       ref,
       approval,
       manifest: JSON.stringify(manifest),
-      commit_sha,
+      commit_sha: git ? commit_sha : null,
       precondition,
       effect_type: desc.effect_type,
       verifiability: desc.verifiability,
@@ -522,6 +555,9 @@ export class SqliteSink {
       grant_id,
       valid_until,
       credential_handle,
+      dest: JSON.stringify(dest),
+      effect_id: git ? commit_sha : String(grant?.effect_id || "") || null,
+      named_approver,
       approval_latency_ms,
       created_at,
     };
@@ -532,12 +568,14 @@ export class SqliteSink {
            repo, remote, ref, approval, manifest, commit_sha, precondition,
            effect_type, verifiability, reversibility,
            consumed_at, apply_receipt, grant_id, valid_until, credential_handle,
+           dest, effect_id, named_approver,
            approval_latency_ms, created_at
          ) VALUES (
            @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
            @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
            @effect_type, @verifiability, @reversibility,
            @consumed_at, @apply_receipt, @grant_id, @valid_until, @credential_handle,
+           @dest, @effect_id, @named_approver,
            @approval_latency_ms, @created_at
          )`,
       ).run(row);

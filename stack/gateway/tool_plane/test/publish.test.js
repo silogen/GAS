@@ -519,7 +519,8 @@ test("descriptorFor: git.push is adapter one; unknown type is closed", () => {
   assert.equal(descriptorFor("git.push").valid_for_ms, GIT_PUSH_VALID_FOR_MS);
   assert.equal(descriptorFor("git.push").credential_handle, GITHUB_CREDENTIAL_HANDLE);
   assert.equal(VERIFIABILITY.transition, "transition");
-  assert.equal(descriptorFor("sql.update"), null);
+  assert.equal(descriptorFor("sql.update").verifiability, VERIFIABILITY.transition);
+  assert.equal(descriptorFor("sql.drop"), null);
 });
 
 test("apply receipt: applied, stale, or rejected; stored at is required", () => {
