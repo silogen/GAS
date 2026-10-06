@@ -31,7 +31,7 @@ import {
 } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
-import { interpretDestFetch } from "./egress_inject.js";
+import { interpretDestFetch, githubPushForward, injectEgress, standingUnwrap } from "./egress_inject.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
@@ -362,6 +362,74 @@ export function commitManifest(repoDir, { command_id, paths, parent = null } = {
     return { ok: false, reason: "commit_failed", sha: null };
   }
   return { ok: true, reason: null, sha };
+}
+
+/** Fetch catalog dest, parent that tip, commit freeze tree. No grant, no push. */
+export async function buildPublishCommit({
+  repoDir,
+  dest,
+  command_id,
+  paths,
+  fetchDest,
+} = {}) {
+  if (!repoDir || !dest?.ok || typeof fetchDest !== "function") {
+    return { ok: false, reason: "dest_fetch", sha: null, parent: null };
+  }
+  ensurePublishRepo(repoDir, { repoUrl: dest.repo, remote: dest.remote });
+  const fetched = await fetchDest({
+    cwd: repoDir,
+    remote: dest.remote,
+    ref: dest.ref,
+  });
+  const parented = destParentAfterFetch(repoDir, fetched);
+  if (!parented.ok) {
+    return { ok: false, reason: "dest_fetch", sha: null, parent: null };
+  }
+  const built = commitManifest(repoDir, {
+    command_id,
+    paths,
+    parent: parented.parent,
+  });
+  if (!built.ok) {
+    return { ok: false, reason: built.reason, sha: null, parent: parented.parent };
+  }
+  return { ok: true, reason: null, sha: built.sha, parent: parented.parent };
+}
+
+/** Verify recorded grant, then push only that SHA. Does not mint a grant. */
+export async function pushGrantedSha({
+  grant,
+  publishLease,
+  dest,
+  builtSha,
+  lease,
+  audience,
+  request_id,
+  env,
+  repoDir,
+  egressForward,
+} = {}) {
+  if (!grantMatches(grant, { publishLease, dest }) || grant.commit_sha !== builtSha) {
+    return { ok: false, reason: "grant_mismatch", result: null };
+  }
+  const injected = await injectEgress({
+    lease,
+    audience,
+    request_id,
+    approvalSatisfied: grant.approval === "approved",
+    unwrap: () => standingUnwrap(audience, env),
+    forward: (token) =>
+      (egressForward || githubPushForward)(token, {
+        cwd: repoDir,
+        remote: grant.remote,
+        ref: grant.ref,
+        sha: grant.commit_sha,
+      }),
+  });
+  if (!injected.ok) {
+    return { ok: false, reason: injected.reason || "push_failed", result: null };
+  }
+  return { ok: true, reason: null, result: injected.result };
 }
 
 export { ENVELOPE_CODE, WRITE_ENVELOPES, SAFE_SHA };

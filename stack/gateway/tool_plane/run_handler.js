@@ -29,22 +29,19 @@ import {
 import {
   decideEgressHop,
   githubFetchRef,
-  githubPushForward,
-  injectEgress,
   standingUnwrap,
 } from "../../shared/egress_inject.js";
 import {
   argvMatchesGrant,
+  buildPublishCommit,
   canExportFromLease,
-  commitManifest,
   copyExportPaths,
-  destParentAfterFetch,
   ensurePublishRepo,
-  grantMatches,
   nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
   publishRepoPath,
+  pushGrantedSha,
   verifyFrozenManifest,
 } from "../../shared/publish.js";
 
@@ -546,22 +543,13 @@ export async function handleRun({
     if (!verified.ok) {
       return refuseMismatch();
     }
-    // Dest history is parent only. Fetch catalog dest before the grant so the
-    // SHA we stamp already has the right parent. Tree stays freeze-derived.
-    ensurePublishRepo(repoDir, { repoUrl: dest.repo, remote: dest.remote });
-    const fetched = await (destFetch || githubFetchRef)(standingUnwrap(hop.audience, env), {
-      cwd: repoDir,
-      remote: dest.remote,
-      ref: dest.ref,
-    });
-    const parented = destParentAfterFetch(repoDir, fetched);
-    if (!parented.ok) {
-      return refuseEgress();
-    }
-    const built = commitManifest(repoDir, {
+    const built = await buildPublishCommit({
+      repoDir,
+      dest,
       command_id: commandId,
       paths: frozen.manifest,
-      parent: parented.parent,
+      fetchDest: (ctx) =>
+        (destFetch || githubFetchRef)(standingUnwrap(hop.audience, env), ctx),
     });
     if (!built.ok) {
       return refuseEgress();
@@ -579,30 +567,23 @@ export async function handleRun({
       commit_sha: built.sha,
     });
     const grant = mintedGrant.ok ? sink.publishGrant(commandId) : null;
-    if (!mintedGrant.ok || !grantMatches(grant, { publishLease: lease, dest })) {
-      return refuseMismatch();
-    }
-    if (grant.commit_sha !== built.sha) {
-      return refuseMismatch();
-    }
-    const injected = await injectEgress({
+    const pushed = await pushGrantedSha({
+      grant,
+      publishLease: lease,
+      dest,
+      builtSha: built.sha,
       lease,
       audience: hop.audience,
       request_id: commandId,
-      approvalSatisfied: grant.approval === "approved",
-      unwrap: () => standingUnwrap(hop.audience, env),
-      forward: (token) =>
-        (egressForward || githubPushForward)(token, {
-          cwd: repoDir,
-          remote: grant.remote,
-          ref: grant.ref,
-          sha: grant.commit_sha,
-        }),
+      env,
+      repoDir,
+      egressForward,
     });
-    if (!injected.ok) {
+    if (!pushed.ok) {
+      if (pushed.reason === "grant_mismatch") return refuseMismatch();
       return refuseEgress();
     }
-    const result = injected.result;
+    const result = pushed.result;
     const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
       admitted: true,
       result,
