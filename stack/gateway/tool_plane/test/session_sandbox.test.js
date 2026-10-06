@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   SessionSandboxExecutor,
   SANDBOX_REFUSED_CODE,
+  packBlockReason,
   routeExec,
   sandboxProfile,
 } from "../session_sandbox.js";
@@ -49,6 +50,10 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
       },
       syncBack: async ({ path: p, keep }) => {
         calls.push(["sync_back", id, p, keep.join(",")]);
+        if (failSync instanceof SandboxError) throw failSync;
+        if (failSync && typeof failSync === "object") {
+          throw new SandboxError(failSync.kind, failSync.message);
+        }
         if (failSync) throw new SandboxError(failSync, "sync failed");
         return { files: 1, bytes: 2, skipped: [".envrc (refused)"] };
       },
@@ -272,6 +277,42 @@ test("a failed sync-back is recorded as null and does not stop the release", asy
   await ex.close();
   assert.deepEqual(released.map((r) => [r.leaseId, r.synced]), [["L2", null]]);
   assert.equal(only(calls, "destroy").length, 1);
+});
+
+test("syncLease copies the lease back without releasing it", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  const synced = await ex.syncLease("L2");
+  assert.equal(synced.ok, true);
+  assert.deepEqual(synced.synced, { files: 1, bytes: 2, skipped: [".envrc (refused)"] });
+  assert.equal(released.length, 0);
+  assert.equal(ex.leases.has("L2"), true);
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.sandboxId, "sbx-1");
+  assert.deepEqual(only(calls, "sync_back"), [["sync_back", "sbx-1", "L2", "inbox"]]);
+});
+
+test("syncLease fails closed when the lease was never imported", async () => {
+  const root = stateRoot();
+  const { ex } = executor(root);
+  const missing = await ex.syncLease("L2");
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, "not_imported");
+});
+
+test("syncLease surfaces pack-walk export_escape, not a generic tar error", async () => {
+  assert.equal(
+    packBlockReason(new SandboxError("rejected", "export_escape")),
+    "export_escape",
+  );
+  const root = stateRoot();
+  const { ex } = executor(root, { failSync: { kind: "rejected", message: "export_escape" } });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  const synced = await ex.syncLease("L2");
+  assert.equal(synced.ok, false);
+  assert.equal(synced.reason, "export_escape");
 });
 
 test("high_assurance refuses a weaker sandbox and one that is not enforcing", async () => {

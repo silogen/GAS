@@ -150,7 +150,7 @@ test("hole closed: guest lease_id, frontier audience, and held approval never un
   assert.equal(String(ok.cred_ref).includes("pat-value"), false);
 });
 
-test("hole closed: empty egress stays block; github claim is gateway-only (YAML still block)", () => {
+test("hole closed: empty egress stays block; github claim is gateway-only YAML", () => {
   assert.equal(networkModeForEgress([]), NETWORK_MODE.block);
   assert.equal(networkModeForEgress(undefined), NETWORK_MODE.block);
   assert.equal(

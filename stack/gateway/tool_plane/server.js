@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { runInSandbox } from "./axis.js";
+import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
 import { connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
@@ -154,7 +154,13 @@ function maybeMintTurnChild(trace) {
   const turn = trace?.turn ?? 0;
   if (turn === lastTurn) return; // same turn → keep the current acting lease
   lastTurn = turn;
-  const r = mintTurnChild({ sink, identity, turn, env: process.env });
+  const r = mintTurnChild({
+    sink,
+    identity,
+    turn,
+    env: process.env,
+    approver: process.env.GATEWAY_APPROVER || null,
+  });
   if (r.minted) {
     log(
       `turn ${turn}: minted child ${r.lease.lease_id} ` +
@@ -198,6 +204,7 @@ server.tool(
       // the broad default. policy_digest reflects the policy actually selected.
       const sel = selectPolicyForEnvelope(actingEnvelope, process.env, {
         defaultPolicy: cfg.axisPolicy,
+        networkMode: identity.lineage.network_mode,
       });
       leasePolicy = sel.policy || cfg.axisPolicy;
       identity.lineage.policy_digest = sel.policyDigest;
@@ -209,16 +216,10 @@ server.tool(
         deployDir = deployPath(stateRoot, identity.lineage.lease_id);
       }
     }
-    const sandboxEnv =
-      leaseTmp || deployDir
-        ? {
-            ...process.env,
-            ...(leaseTmp
-              ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp }
-              : {}),
-            ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-          }
-        : undefined;
+    const sandboxEnv = sandboxEnvAllowlist(process.env, {
+      ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
+      ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
+    });
     // Claude Code stamps each call with the id its PreToolUse hook also sees.
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({
@@ -232,6 +233,10 @@ server.tool(
       stateRoot,
       ...(await admission.judge({ command, identity, trace })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
+      approver: process.env.GATEWAY_APPROVER || null,
+      syncLease: sandboxing.executor
+        ? (leaseId) => sandboxing.executor.syncLease(leaseId)
+        : null,
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,

@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import { ENVELOPE, selectPolicyForEnvelope } from "../../shared/envelope_policy.js";
+import { networkModeForEgress } from "../../shared/network_mode.js";
 import {
   auditRequired,
   envFlag,
@@ -384,7 +385,9 @@ export function commitTurnChild(sink, {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
-  const sel = selectPolicyForEnvelope(effective, env, {});
+  const sel = selectPolicyForEnvelope(effective, env, {
+    networkMode: networkModeForEgress(egress),
+  });
   const lease_id = randomUUID();
   const mint = sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,
@@ -446,4 +449,35 @@ export function commitCatalogChildren(sink, {
     }
     return { ...d, lease_id, parent: parent_lease_id };
   });
+}
+
+/** Broker writes the PublishGrant. Gateway only looks it up. */
+export function commitPublishGrant(sink, grant) {
+  if (typeof sink?.recordPublishGrant !== "function") {
+    return { ok: false, reason: "no_ledger", grant: null };
+  }
+  return sink.recordPublishGrant(grant);
+}
+
+/** Broker records freeze intent (paths) before the gateway copies. */
+export function commitPublishExport(sink, row) {
+  if (typeof sink?.recordPublishExport !== "function") {
+    return { ok: false, reason: "no_ledger" };
+  }
+  return sink.recordPublishExport(row);
+}
+
+/** Broker stamps hashes after copy-at-freeze. */
+export function freezePublishExport(sink, command_id, paths) {
+  if (typeof sink?.freezePublishExport !== "function") {
+    return { ok: false, reason: "no_ledger" };
+  }
+  return sink.freezePublishExport(command_id, paths);
+}
+
+export function campaignPublishExport(sink, campaign_id) {
+  if (typeof sink?.campaignPublishExport !== "function") {
+    return { ok: false, reason: "no_ledger", writer_lease_id: null, manifest: [] };
+  }
+  return sink.campaignPublishExport(campaign_id);
 }

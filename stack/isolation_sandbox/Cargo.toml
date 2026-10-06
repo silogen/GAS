@@ -18,7 +18,8 @@ license = "MIT"
 publish = false
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# deny, not forbid: the runner wraps openat2's RawFd. No other crate uses unsafe.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

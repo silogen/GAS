@@ -15,6 +15,43 @@
 
 import { execFile } from "node:child_process";
 
+/** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
+ *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
+export const SANDBOX_ENV_ALLOW = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "AXIS_DEPLOY",
+];
+
+function splitEnvList(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function sandboxEnvAllowlist(env = process.env, extra = {}) {
+  const deny = new Set(splitEnvList(env.SANDBOX_ENV_DENY));
+  const allow = new Set([...SANDBOX_ENV_ALLOW, ...splitEnvList(env.SANDBOX_ENV_ALLOW)]);
+  const out = {};
+  for (const key of allow) {
+    if (deny.has(key)) continue;
+    if (env[key] !== undefined) out[key] = env[key];
+  }
+  return { ...out, ...extra };
+}
+
 /** Userspace resource caps applied inside the sandbox shell via `ulimit`, for
  *  environments where AXIS's cgroups-based process limits can't be enforced
  *  (e.g. an unprivileged Strix Halo box with no writable cgroups v2). Opt-in via
@@ -46,18 +83,23 @@ export function buildAxisArgv({ axisBin, policy, command, env }) {
  *  injectable for tests; defaults to node's execFile. Both streams are run
  *  through stripAxisLogs to leave only the command's real output. */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000 },
   execFileImpl = execFile,
 ) {
-  const [bin, ...args] = buildAxisArgv({ axisBin, policy, command, env });
+  const [bin, ...args] = buildAxisArgv({
+    axisBin,
+    policy,
+    command,
+    env: ulimitEnv || env || {},
+  });
   const startedAt = Date.now();
   return new Promise((resolve) => {
     const opts = {
       cwd: cwd || process.cwd(),
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
+      env: sandboxEnvAllowlist(env || {}),
     };
-    if (env) opts.env = env;
     execFileImpl(
       bin,
       args,

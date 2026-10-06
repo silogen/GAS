@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   ENVELOPE,
@@ -14,10 +15,12 @@ import {
   normalizeEnvelope,
   policyForEnvelope,
   policyPathForEnvelope,
+  selectPolicyForEnvelope,
   verifyEnvelopePolicyDigest,
 } from "../../../shared/envelope_policy.js";
+import { NETWORK_MODE } from "../../../shared/network_mode.js";
 
-const HALO = new URL("../../../platforms/halo/", import.meta.url).pathname;
+const HALO = fileURLToPath(new URL("../../../platforms/halo/", import.meta.url));
 
 test("normalizeEnvelope fails closed to ReadOnly on unknown/missing", () => {
   assert.equal(normalizeEnvelope("ReadOnly"), ENVELOPE.ReadOnly);
@@ -68,6 +71,26 @@ test("a tampered policy file fails the digest gate (H0 per policy)", async () =>
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("gateway-only selects pinned *-gateway.yaml for each envelope", () => {
+  const paths = new Set();
+  for (const env of [ENVELOPE.ReadOnly, ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]) {
+    const p = policyForEnvelope(env, {}, NETWORK_MODE.gatewayOnly);
+    assert.ok(p, `${env} gateway policy should exist`);
+    assert.match(p.replaceAll("\\", "/"), /-gateway\.yaml$/);
+    paths.add(p);
+    const v = verifyEnvelopePolicyDigest(env, {}, { networkMode: NETWORK_MODE.gatewayOnly });
+    assert.equal(v.ok, true, `${env} gateway digest (${v.reason})`);
+    const block = policyPathForEnvelope(env);
+    assert.notEqual(p, block);
+  }
+  assert.equal(paths.size, 3);
+  const fail = selectPolicyForEnvelope("nonsense", {}, { networkMode: NETWORK_MODE.gatewayOnly });
+  assert.equal(fail.envelope, DEFAULT_ENVELOPE);
+  assert.match(fail.policy.replaceAll("\\", "/"), /axis-policy-readonly\.yaml$/);
+  assert.equal(fail.policy.includes("-gateway.yaml"), false);
+  assert.equal(fail.verified, true);
 });
 
 test("a missing pin is a skipped abort when required (default)", async () => {
