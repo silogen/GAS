@@ -32,6 +32,7 @@ import {
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import { interpretDestFetch } from "./egress_inject.js";
+import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
 const SAFE_DEST = /^[A-Za-z0-9._/@:+~-]+$/;

@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
@@ -745,8 +746,13 @@ test("handleRun: dest fetch auth failure does not mint a grant or push", async (
     assert.equal(fetched, 1);
     assert.equal(forwarded, 0);
     assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
-    assert.equal(sink.publishGrant(out.receipt.command_id), null);
+    // Refuse after admit still returns receipt: null (emitBlocked). Count the
+    // ledger: dest fetch fail must not mint a grant.
     sink.close();
+    const db = new Database(join(dir, "audit.db"));
+    const n = db.prepare("SELECT COUNT(*) AS n FROM publish_grants").get().n;
+    db.close();
+    assert.equal(n, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
