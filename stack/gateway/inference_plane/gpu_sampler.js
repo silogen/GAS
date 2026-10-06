@@ -14,6 +14,10 @@
 // ledger sink is untouched. Rows older than the retention window are pruned on
 // each tick.
 //
+// On an APU, `gpu_metrics` (gpu_metrics.js) also gives the throttle column and
+// one `npu_samples` row per tick; elsewhere throttle is null and no NPU row is
+// written.
+//
 // Config:
 //   GPU_SAMPLE_INTERVAL_MS   default 30000; 0 disables the sampler
 //   GPU_SAMPLE_RETENTION_DAYS default 7; 0 keeps every row
@@ -22,6 +26,7 @@
 
 import Database from "better-sqlite3";
 import { sampleGpu } from "./gpu.js";
+import { readApuMetrics, throttledSince } from "./gpu_metrics.js";
 
 const DEFAULT_INTERVAL_MS = 30_000;
 const DEFAULT_RETENTION_DAYS = 7;
@@ -35,6 +40,7 @@ const COLUMNS = [
   "power_w",
   "temp_c",
   "sclk_mhz",
+  "throttle",
 ];
 
 function numberEnv(raw, fallback) {
@@ -65,10 +71,22 @@ export function migrateGpuSamples(db) {
       gtt_total_bytes  INTEGER,
       power_w          REAL,
       temp_c           REAL,
-      sclk_mhz         INTEGER
+      sclk_mhz         INTEGER,
+      throttle         TEXT
     );
     CREATE INDEX IF NOT EXISTS gpu_samples_by_time ON gpu_samples(time);
+    CREATE TABLE IF NOT EXISTS npu_samples (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      time             REAL NOT NULL,
+      device_id        TEXT,
+      interval_s       REAL,
+      busy_percent     INTEGER,
+      power_w          REAL
+    );
+    CREATE INDEX IF NOT EXISTS npu_samples_by_time ON npu_samples(time);
   `);
+  const have = new Set(db.prepare("PRAGMA table_info(gpu_samples)").all().map((c) => c.name));
+  if (!have.has("throttle")) db.exec("ALTER TABLE gpu_samples ADD COLUMN throttle TEXT");
 }
 
 /**
@@ -76,13 +94,14 @@ export function migrateGpuSamples(db) {
  * a disabled sampler, an unopenable DB, or a host with no AMD GPU all return a
  * stopped handle, and a failed tick is logged and skipped.
  *
- * `sample` and `now` are injectable for tests.
+ * `sample`, `metrics` and `now` are injectable for tests.
  */
 export function startGpuSampler({
   dbPath,
   deviceId = null,
   env = process.env,
   sample = () => sampleGpu(env),
+  metrics = (device) => readApuMetrics(device),
   now = () => Date.now() / 1000,
   log = (...a) => console.error("[gpu-sampler]", ...a),
 } = {}) {
@@ -96,7 +115,9 @@ export function startGpuSampler({
 
   let db;
   let insert;
+  let insertNpu;
   let prune;
+  let pruneNpu;
   try {
     db = new Database(dbPath);
     db.pragma("journal_mode = WAL");
@@ -106,22 +127,36 @@ export function startGpuSampler({
       `INSERT INTO gpu_samples (time, device_id, interval_s, ${COLUMNS.join(", ")})
        VALUES (@time, @device_id, @interval_s, ${COLUMNS.map((c) => `@${c}`).join(", ")})`,
     );
+    insertNpu = db.prepare(
+      `INSERT INTO npu_samples (time, device_id, interval_s, busy_percent, power_w)
+       VALUES (@time, @device_id, @interval_s, @busy_percent, @power_w)`,
+    );
     prune = db.prepare("DELETE FROM gpu_samples WHERE time < ?");
+    pruneNpu = db.prepare("DELETE FROM npu_samples WHERE time < ?");
   } catch (e) {
     log("cannot open", dbPath, "-", e.message || e);
     try { db?.close(); } catch { /* ignore */ }
     return stopped;
   }
 
+  let lastThrottle = null;
   function tick() {
     try {
       const s = sample();
       if (!s) return false;
+      const m = metrics(s.device);
       const t = now();
-      const row = { time: t, device_id: deviceId, interval_s: intervalMs / 1000 };
+      const base = { time: t, device_id: deviceId, interval_s: intervalMs / 1000 };
+      const row = { ...base };
       for (const c of COLUMNS) row[c] = s[c] ?? null;
+      row.throttle = throttledSince(lastThrottle, m?.throttle);
+      lastThrottle = m?.throttle ?? null;
       insert.run(row);
-      if (retentionDays > 0) prune.run(t - retentionDays * 86400);
+      if (m) insertNpu.run({ ...base, busy_percent: m.npu_busy_percent, power_w: m.npu_power_w });
+      if (retentionDays > 0) {
+        prune.run(t - retentionDays * 86400);
+        pruneNpu.run(t - retentionDays * 86400);
+      }
       return true;
     } catch (e) {
       log("sample failed:", e.message || e);
@@ -132,7 +167,7 @@ export function startGpuSampler({
   tick();
   const timer = setInterval(tick, intervalMs);
   timer.unref?.();
-  log(`sampling every ${intervalMs / 1000}s into ${dbPath} (gpu_samples)`);
+  log(`sampling every ${intervalMs / 1000}s into ${dbPath} (gpu_samples, npu_samples)`);
 
   let open = true;
   return {

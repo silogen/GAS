@@ -71,6 +71,55 @@ test("writes one row per tick to gpu_samples, outside events", async () => {
   }
 });
 
+test("writes npu_samples and the throttle reasons since the previous sample", async () => {
+  const { dir, dbPath } = await tmpDb();
+  const reads = [
+    { npu_busy_percent: 0, npu_power_w: 0, throttle: { fppt: 1, sppt: 5 } },
+    { npu_busy_percent: 12, npu_power_w: 1.2, throttle: { fppt: 3, sppt: 5 } },
+    { npu_busy_percent: 12, npu_power_w: 1.2, throttle: { fppt: 3, sppt: 5 } },
+  ];
+  let i = 0;
+  const s = startGpuSampler({ dbPath, env: {}, sample: () => SAMPLE, metrics: () => reads[i++], log: quiet });
+  try {
+    s.tick();
+    s.tick();
+    const db = new Database(dbPath, { readonly: true });
+    const gpu = db.prepare("SELECT throttle FROM gpu_samples ORDER BY id").all().map((r) => r.throttle);
+    const npu = db.prepare("SELECT busy_percent, power_w FROM npu_samples ORDER BY id").all();
+    db.close();
+    assert.deepEqual(gpu, [null, "fppt", ""]);
+    assert.deepEqual(npu, [
+      { busy_percent: 0, power_w: 0 },
+      { busy_percent: 12, power_w: 1.2 },
+      { busy_percent: 12, power_w: 1.2 },
+    ]);
+  } finally {
+    s.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("adds the throttle column to an existing gpu_samples table; no NPU row without gpu_metrics", async () => {
+  const { dir, dbPath } = await tmpDb();
+  const old = new Database(dbPath);
+  old.exec("CREATE TABLE gpu_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT, interval_s REAL, busy_percent INTEGER, vram_used_bytes INTEGER, vram_total_bytes INTEGER, gtt_used_bytes INTEGER, gtt_total_bytes INTEGER, power_w REAL, temp_c REAL, sclk_mhz INTEGER)");
+  old.close();
+  const s = startGpuSampler({ dbPath, env: {}, sample: () => SAMPLE, metrics: () => null, log: quiet });
+  try {
+    assert.equal(s.running, true);
+    const db = new Database(dbPath, { readonly: true });
+    const row = db.prepare("SELECT * FROM gpu_samples").get();
+    const npuRows = db.prepare("SELECT COUNT(*) AS n FROM npu_samples").get().n;
+    db.close();
+    assert.equal(row.busy_percent, 42);
+    assert.equal(row.throttle, null);
+    assert.equal(npuRows, 0);
+  } finally {
+    s.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("prunes rows older than the retention window", async () => {
   const { dir, dbPath } = await tmpDb();
   let t = 0;

@@ -14,7 +14,7 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Producers:**
 - **Tool plane** — `gateway/tool_plane` (in the unified daemon, or a standalone stdio MCP server) emits `axis.*` events.
 - **Inference plane** — `gateway/inference_plane` (in the unified daemon, or a standalone reverse proxy) emits `llm.*` events.
-- **GPU sampler** — `gateway/inference_plane/gpu_sampler.js` (unified daemon only) writes `gpu_samples` rows (§9.3): metrics, not events.
+- **GPU sampler** — `gateway/inference_plane/gpu_sampler.js` (unified daemon only) writes `gpu_samples` and `npu_samples` rows (§9.3): metrics, not events.
 
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
@@ -58,7 +58,11 @@ CREATE TABLE IF NOT EXISTS gpu_samples (  -- continuous GPU metrics, §9.3; not 
   id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
   interval_s REAL, busy_percent INTEGER, vram_used_bytes INTEGER,
   vram_total_bytes INTEGER, gtt_used_bytes INTEGER, gtt_total_bytes INTEGER,
-  power_w REAL, temp_c REAL, sclk_mhz INTEGER
+  power_w REAL, temp_c REAL, sclk_mhz INTEGER, throttle TEXT
+);
+CREATE TABLE IF NOT EXISTS npu_samples (  -- continuous NPU metrics, §9.3; not chained
+  id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
+  interval_s REAL, busy_percent INTEGER, power_w REAL
 );
 ```
 
@@ -587,6 +591,7 @@ FROM events WHERE json_extract(data, '$.trace_id') = '4bf92f…' ORDER BY id;
 ```
 amdgpu sysfs → sampleGpu() → llm.request.gpu (per local call, events)
                            → gpu_samples     (every interval, own table)
+amdgpu gpu_metrics (APU) → gpu_samples.throttle, npu_samples (same tick)
 ```
 
 ### 9.1 Source
@@ -603,6 +608,7 @@ amdgpu **sysfs** under the card's `/sys/class/drm/cardN/device` (vendor
 | `power_w` | `hwmon/power1_average` (`PPT`), µW ÷ 1e6 |
 | `temp_c` | `hwmon/temp1_input` (`edge`), m°C ÷ 1000 |
 | `sclk_mhz` | `hwmon/freq1_input` (`sclk`), Hz ÷ 1e6 |
+| `throttle`, `npu_samples.*` | `gpu_metrics`, APU layout (format 3.0) only |
 
 **On an APU:** `power_w` is APU **package** power (GFX + CPU + SoC). Model
 weights live in **GTT** (shared memory); VRAM is the BIOS carve-out.
@@ -630,7 +636,7 @@ Local tier only; `null` on frontier. Sampled before the call and after it ends.
 | `temp_c` | number \| null | °C at end |
 | `sclk_mhz` | integer \| null | GFX clock at end |
 
-### 9.3 `gpu_samples`
+### 9.3 `gpu_samples`, `npu_samples`
 
 One row per `GPU_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call.
 Metrics, not events: own table, no `prev_hash`, session or trace. Rows older
@@ -642,6 +648,15 @@ than `GPU_SAMPLE_RETENTION_DAYS` are pruned.
 | `device_id` | string \| null | `identity.device_id` |
 | `interval_s` | number | sampling interval in force |
 | `busy_percent`, `vram_*`, `gtt_*`, `power_w`, `temp_c`, `sclk_mhz` | as §9.2 | at sample time |
+| `throttle` | string \| null | reasons throttled since the previous row (on an APU, package-wide: power limits and CPU/GPU/SoC temperature), comma-separated (`prochot`, `spl`, `fppt`, `sppt`, `thm_core`, `thm_gfx`, `thm_soc`); `""` none; `null` on the first row or without `gpu_metrics` |
+
+`npu_samples` is written on the same tick, on an APU only:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `time`, `device_id`, `interval_s` | as `gpu_samples` | |
+| `busy_percent` | integer \| null | NPU busy %, mean over NPU columns |
+| `power_w` | number \| null | NPU power, W |
 
 Report: `AUDIT_DB=… node scripts/gpu_samples_report.mjs [minutes]`.
 
@@ -669,6 +684,10 @@ FROM gpu_samples WHERE time > strftime('%s','now') - 3600 GROUP BY 1;
 
 -- device energy over a window (J)
 SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1;
+
+-- GPU and NPU side by side
+SELECT g.time, g.busy_percent, g.throttle, n.busy_percent AS npu_busy, n.power_w AS npu_w
+FROM gpu_samples g LEFT JOIN npu_samples n ON n.time = g.time;
 ```
 
 ---
@@ -677,7 +696,7 @@ SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1
 `stack/gateway/tool_plane/disposition.js` (`admission.*` + joint table),
 `stack/gateway/inference_plane/sqlite_events.js` (inference plane),
 `stack/gateway/inference_plane/gpu.js` (GPU counters, `llm.request.gpu`),
-`stack/gateway/inference_plane/gpu_sampler.js` (`gpu_samples`),
+`stack/gateway/inference_plane/gpu_sampler.js` (`gpu_samples`, `npu_samples`),
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
 `stack/shared/lease_authority.js` (D3 lease graph),

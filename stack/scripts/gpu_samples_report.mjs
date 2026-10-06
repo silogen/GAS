@@ -41,8 +41,12 @@ console.log(`device: ${last.device_id}, interval: ${last.interval_s}s`);
 console.log(
   `latest: busy=${last.busy_percent}% power=${fix(last.power_w, 2)}W temp=${fix(last.temp_c)}C ` +
     `sclk=${last.sclk_mhz}MHz gtt=${gib(last.gtt_used_bytes)}/${gib(last.gtt_total_bytes)}GiB ` +
-    `vram=${gib(last.vram_used_bytes)}/${gib(last.vram_total_bytes)}GiB`,
+    `vram=${gib(last.vram_used_bytes)}/${gib(last.vram_total_bytes)}GiB throttle=${last.throttle || "-"}`,
 );
+const npu = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='npu_samples'").get()
+  ? db.prepare("SELECT * FROM npu_samples ORDER BY id DESC LIMIT 1").get()
+  : null;
+if (npu) console.log(`npu latest: busy=${npu.busy_percent ?? "-"}% power=${fix(npu.power_w, 2)}W`);
 
 const since = span.t1 - minutes * 60;
 const perMinute = db
