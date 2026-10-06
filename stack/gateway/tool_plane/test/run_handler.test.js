@@ -711,6 +711,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     assert.equal(grant.verifiability, "verification");
     assert.equal(grant.reversibility, "recoverable_idempotent");
     assert.ok(grant.consumed_at);
+    assert.equal(grant.apply_receipt.status, "applied");
     assert.equal(typeof grant.approval_latency_ms, "number");
     assert.ok(grant.approval_latency_ms >= 0);
     assert.equal(grant.manifest.length, 1);
@@ -809,6 +810,7 @@ test("handleRun: existing dest tip is parent; freeze tree is not dest contents",
     assert.equal(grant.precondition, destTip);
     assert.equal(grant.effect_type, "git.push");
     assert.ok(grant.consumed_at);
+    assert.equal(grant.apply_receipt.status, "applied");
     const parent = execFileSync("git", ["-C", repo, "rev-parse", `${grant.commit_sha}^`], {
       encoding: "utf8",
     }).trim();
@@ -860,11 +862,12 @@ test("handleRun: stale dest spends the grant and does not land", async () => {
     assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
     sink.close();
     const db = new Database(join(dir, "audit.db"));
-    const row = db.prepare("SELECT precondition, consumed_at, effect_type FROM publish_grants").get();
+    const row = db.prepare("SELECT precondition, consumed_at, effect_type, apply_receipt FROM publish_grants").get();
     db.close();
     assert.equal(row.precondition, ZERO_OID);
     assert.equal(row.effect_type, "git.push");
     assert.ok(row.consumed_at);
+    assert.equal(JSON.parse(row.apply_receipt).status, "stale");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

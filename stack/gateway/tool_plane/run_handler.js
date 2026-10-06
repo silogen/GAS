@@ -586,7 +586,7 @@ export async function handleRun({
       env,
       repoDir,
       egressForward,
-      consumeGrant: (id) => consumePublishGrant(sink, id),
+      consumeGrant: (id, receipt) => consumePublishGrant(sink, id, receipt),
     });
     if (!pushed.ok) {
       if (pushed.reason === "grant_mismatch") return refuseMismatch();

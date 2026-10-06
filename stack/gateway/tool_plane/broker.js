@@ -488,12 +488,12 @@ export function commitPublishGrant(sink, grant) {
   return sink.recordPublishGrant(grant);
 }
 
-/** Broker spends the grant slot. Gateway does not UPDATE the row itself. */
-export function consumePublishGrant(sink, command_id) {
+/** Broker spends the grant slot and stamps apply outcome. Gateway does not UPDATE the row itself. */
+export function consumePublishGrant(sink, command_id, receipt) {
   if (typeof sink?.consumePublishGrant !== "function") {
     return { ok: false, reason: "no_ledger", grant: null };
   }
-  return sink.consumePublishGrant(command_id);
+  return sink.consumePublishGrant(command_id, receipt);
 }
 
 /** Broker records freeze intent (paths) before the gateway copies. */
