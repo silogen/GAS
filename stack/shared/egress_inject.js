@@ -8,8 +8,9 @@
 // command. Standing unwrap reads daemon env (GITHUB_PAT / EGRESS_GITHUB_TOKEN),
 // not the sandbox.
 // Host inject is an interim bridge (Halo has no AXIS proxy / CAP_NET_ADMIN).
-// The PAT still lives in the gateway process for that unwrap (Q3, unsolved).
-// Deskside target: helper reads STATE, unwraps, pushes the granted SHA.
+// apply (githubPushForward) is the only unseal of the PAT. The grant names a
+// dest and handle, never the secret. Q3: same-identity extra process is not
+// isolation; deskside target is helper + microVM.
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -164,15 +165,29 @@ export function githubFetchRef(token, { cwd, remote, ref, execFileImpl = execFil
   });
 }
 
-export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl = execFile } = {}) {
+export function githubPushForward(
+  token,
+  { cwd, remote, ref, sha, expected_old, execFileImpl = execFile } = {},
+) {
   const dst = qualifyHeadsRef(ref);
-  if (!remote || !SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_SHA.test(String(sha || ""))) {
+  const expect = String(expected_old || "");
+  // Explicit --force-with-lease=<ref>:<expect> only. Empty dest stores zeros on
+  // the grant (wire old-id); porcelain empty expect after the colon is the
+  // documented "ref must not exist" spelling of that CAS.
+  const leaseExpect = /^0+$/.test(expect) ? "" : expect;
+  if (
+    !remote ||
+    !SAFE_REF.test(dst) ||
+    dst.startsWith("-") ||
+    !SAFE_SHA.test(String(sha || "")) ||
+    !SAFE_SHA.test(expect)
+  ) {
     return Promise.resolve({
       code: 1,
       stdout: "",
-      stderr: "publish grant dest or sha missing",
+      stderr: "publish grant dest, sha, or expected_old missing",
       stdoutRaw: "",
-      stderrRaw: "publish grant dest or sha missing",
+      stderrRaw: "publish grant dest, sha, or expected_old missing",
       timedOut: false,
       durationMs: 0,
     });
@@ -181,7 +196,14 @@ export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl =
   return new Promise((resolve) => {
     execFileImpl(
       "git",
-      ["-c", "credential.helper=", "push", remote, `${sha}:${dst}`],
+      [
+        "-c",
+        "credential.helper=",
+        "push",
+        `--force-with-lease=${dst}:${leaseExpect}`,
+        remote,
+        `${sha}:${dst}`,
+      ],
       {
         cwd: cwd || process.cwd(),
         timeout: 120_000,

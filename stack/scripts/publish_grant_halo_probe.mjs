@@ -173,6 +173,12 @@ if (!grant || grant.publish_lease_id !== "L-PUB" || grant.writer_lease_id !== "L
   fail("PublishGrant missing or wrong leases");
 }
 if (!grant.commit_sha) fail("PublishGrant missing commit_sha");
+if (grant.precondition !== "0".repeat(40)) {
+  fail(`first precondition ${grant.precondition} != zeros`);
+}
+if (grant.effect_type !== "git.push") fail(`effect_type ${grant.effect_type}`);
+if (grant.verifiability !== "verification") fail(`verifiability ${grant.verifiability}`);
+if (!grant.consumed_at) fail("first grant not consumed");
 let destHead = "";
 try {
   destHead = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
@@ -210,6 +216,10 @@ if ((pushed2.result?.code ?? 1) !== 0) {
 const grant2 = sink.publishGrant(pushed2.receipt.command_id);
 if (!grant2?.commit_sha) fail("second PublishGrant missing commit_sha");
 if (grant2.commit_sha === grant.commit_sha) fail("second publish reused first SHA");
+if (grant2.precondition !== grant.commit_sha) {
+  fail(`second precondition ${grant2.precondition} != first sha ${grant.commit_sha}`);
+}
+if (!grant2.consumed_at) fail("second grant not consumed");
 const destHead2 = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
   encoding: "utf8",
 }).trim();
@@ -231,7 +241,7 @@ if (!destTree.includes("MARKER")) fail("second dest tree missing MARKER");
 
 await sandboxing.executor.close();
 sink.close();
-console.log("PASS export+PublishGrant+sha-push+dest-parent-ff");
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old");
 console.log(`sha ${grant.commit_sha}`);
 console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");

@@ -8,14 +8,17 @@
 // That is not a share and has no recipient lease (no cone check).
 // Intent is recorded before copy. Copy-at-freeze hashes the writer's bytes;
 // later push re-hashes the gateway copy against that manifest (substitution,
-// not a re-read of the live workspace). PublishGrant then binds writer +
-// Publish leases, dest, approval, manifest, and commit SHA. Push only that SHA.
-// Dest is catalog/operator, not argv. Fetch the grant dest ref and parent
-// the publish commit on that tip so an existing branch is fast-forward.
-// Tree contents remain freeze-derived. A missing dest ref stays an orphan.
+// not a re-read of the live workspace). Git push is EffectGrant adapter one:
+// freeze → manifest, dest tip → precondition, commit-tree → commit_sha
+// (verification-grade, re-derivable), apply CAS-pushes with
+// --force-with-lease=<ref>:<precondition> (explicit expect). Approval is
+// permission to move (dest, precondition) → commit_sha. A missing dest ref
+// stays an orphan; precondition is zeros (ref must not exist).
 // Fetch/auth/unreachable fail closed: no grant, no push.
+// Slot consumption is separate: spend the grant row so this object cannot
+// fire a different effect. A spent grant is a no-op (do not push).
 // (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
-// the gateway process — Q3, interim; deskside target is helper + microVM.
+// apply — Q3, interim; deskside target is helper + microVM.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -32,12 +35,20 @@ import {
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import { interpretDestFetch, githubPushForward, injectEgress, standingUnwrap } from "./egress_inject.js";
+import { EFFECT_TYPE } from "./effect_grant.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
 const SAFE_DEST = /^[A-Za-z0-9._/@:+~-]+$/;
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
+/** Wire old-id when dest does not exist. SHA-1 zeros; SHA-256 dest uses 64 zeros. */
+export const ZERO_OID = "0".repeat(40);
 const WRITE_ENVELOPES = new Set([ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]);
+
+export function expectedOldFromParent(parent) {
+  const p = String(parent || "").trim();
+  return SAFE_SHA.test(p) ? p : ZERO_OID;
+}
 
 export function publishRepoPath(stateRoot, env = process.env) {
   const pin = String(env.GATEWAY_PUBLISH_WORKDIR || "").trim();
@@ -87,7 +98,9 @@ export function grantMatches(grant, { publishLease, dest } = {}) {
     grant.remote === dest.remote &&
     grant.ref === dest.ref &&
     grant.approval === "approved" &&
-    SAFE_SHA.test(String(grant.commit_sha || ""))
+    (grant.effect_type || EFFECT_TYPE.gitPush) === EFFECT_TYPE.gitPush &&
+    SAFE_SHA.test(String(grant.commit_sha || "")) &&
+    SAFE_SHA.test(String(grant.precondition || ""))
   );
 }
 
@@ -373,7 +386,7 @@ export async function buildPublishCommit({
   fetchDest,
 } = {}) {
   if (!repoDir || !dest?.ok || typeof fetchDest !== "function") {
-    return { ok: false, reason: "dest_fetch", sha: null, parent: null };
+    return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
   }
   ensurePublishRepo(repoDir, { repoUrl: dest.repo, remote: dest.remote });
   const fetched = await fetchDest({
@@ -383,7 +396,7 @@ export async function buildPublishCommit({
   });
   const parented = destParentAfterFetch(repoDir, fetched);
   if (!parented.ok) {
-    return { ok: false, reason: "dest_fetch", sha: null, parent: null };
+    return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
   }
   const built = commitManifest(repoDir, {
     command_id,
@@ -391,12 +404,42 @@ export async function buildPublishCommit({
     parent: parented.parent,
   });
   if (!built.ok) {
-    return { ok: false, reason: built.reason, sha: null, parent: parented.parent };
+    return {
+      ok: false,
+      reason: built.reason,
+      sha: null,
+      parent: parented.parent,
+      expected_old: expectedOldFromParent(parented.parent),
+      precondition: expectedOldFromParent(parented.parent),
+    };
   }
-  return { ok: true, reason: null, sha: built.sha, parent: parented.parent };
+  return {
+    ok: true,
+    reason: null,
+    sha: built.sha,
+    parent: parented.parent,
+    expected_old: expectedOldFromParent(parented.parent),
+    precondition: expectedOldFromParent(parented.parent),
+  };
 }
 
-/** Verify recorded grant, then push only that SHA. Does not mint a grant. */
+function upToDateResult() {
+  return {
+    code: 0,
+    stdout: "Everything up-to-date\n",
+    stderr: "",
+    stdoutRaw: "Everything up-to-date\n",
+    stderrRaw: "",
+    timedOut: false,
+    durationMs: 0,
+  };
+}
+
+function pushText(result) {
+  return `${result?.stderr || ""}\n${result?.stdout || ""}`;
+}
+
+/** Verify recorded grant, CAS-push that SHA, spend the slot. Does not mint a grant. */
 export async function pushGrantedSha({
   grant,
   publishLease,
@@ -408,9 +451,18 @@ export async function pushGrantedSha({
   env,
   repoDir,
   egressForward,
+  consumeGrant,
 } = {}) {
   if (!grantMatches(grant, { publishLease, dest }) || grant.commit_sha !== builtSha) {
     return { ok: false, reason: "grant_mismatch", result: null };
+  }
+  if (typeof consumeGrant !== "function") {
+    return { ok: false, reason: "grant_mismatch", result: null };
+  }
+  // Spent slot: same SHA is Git's no-op. Do not push — expected_old CAS would
+  // look stale once dest has already moved to commit_sha.
+  if (grant.consumed_at) {
+    return { ok: true, reason: "replay", result: upToDateResult() };
   }
   const injected = await injectEgress({
     lease,
@@ -424,12 +476,27 @@ export async function pushGrantedSha({
         remote: grant.remote,
         ref: grant.ref,
         sha: grant.commit_sha,
+        expected_old: grant.precondition,
       }),
   });
   if (!injected.ok) {
     return { ok: false, reason: injected.reason || "push_failed", result: null };
   }
-  return { ok: true, reason: null, result: injected.result };
+  const result = injected.result;
+  const code = result?.code ?? 1;
+  const stale = /stale info/i.test(pushText(result));
+  // Success and stale both spend the slot: dest moved means this object cannot
+  // land on the reviewed tip. Network/auth failure leaves the row reusable.
+  if (code === 0 || stale) {
+    const spent = consumeGrant(grant.command_id);
+    if (code === 0 && spent?.ok === false && spent?.reason !== "already_consumed") {
+      return { ok: false, reason: spent?.reason || "consume_failed", result };
+    }
+  }
+  if (code !== 0) {
+    return { ok: false, reason: stale ? "stale_dest" : "push_failed", result };
+  }
+  return { ok: true, reason: null, result };
 }
 
 export { ENVELOPE_CODE, WRITE_ENVELOPES, SAFE_SHA };

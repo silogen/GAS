@@ -19,7 +19,7 @@ import {
   BLOCK_REASON,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
-import { commitLineageStart, commitRunAdmit, commitPublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
+import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
@@ -37,6 +37,7 @@ import {
   canExportFromLease,
   copyExportPaths,
   ensurePublishRepo,
+  expectedOldFromParent,
   nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
@@ -44,6 +45,7 @@ import {
   pushGrantedSha,
   verifyFrozenManifest,
 } from "../../shared/publish.js";
+import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -565,6 +567,12 @@ export async function handleRun({
       approval: "approved",
       manifest: frozen.manifest,
       commit_sha: built.sha,
+      precondition: built.precondition || expectedOldFromParent(built.parent),
+      ...GIT_PUSH_DESCRIPTOR,
+      approval_latency_ms:
+        frozen.frozen_at > 0
+          ? Math.max(0, Math.round(Date.now() - frozen.frozen_at * 1000))
+          : 0,
     });
     const grant = mintedGrant.ok ? sink.publishGrant(commandId) : null;
     const pushed = await pushGrantedSha({
@@ -578,6 +586,7 @@ export async function handleRun({
       env,
       repoDir,
       egressForward,
+      consumeGrant: (id) => consumePublishGrant(sink, id),
     });
     if (!pushed.ok) {
       if (pushed.reason === "grant_mismatch") return refuseMismatch();
