@@ -32,7 +32,7 @@ import {
 } from "../../../shared/publish.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { githubPushForward } from "../../../shared/egress_inject.js";
-import { APPLY_STATUS, descriptorFor, EFFECT_TYPE, parseApplyReceipt, stampApplyReceipt, VERIFIABILITY } from "../../../shared/effect_grant.js";
+import { APPLY_STATUS, descriptorFor, EFFECT_TYPE, GIT_PUSH_VALID_FOR_MS, grantIdFor, parseApplyReceipt, stampApplyReceipt, stampValidity, VERIFIABILITY } from "../../../shared/effect_grant.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 
 /** Export freeze joins on the derived root, not a caller campaign_id. */
@@ -388,6 +388,52 @@ test("ledger grant and campaign export freeze a single writer", async () => {
     assert.equal(sink.publishGrant("C1").reversibility, "recoverable_idempotent");
     assert.equal(sink.publishGrant("C1").consumed_at, null);
     assert.equal(sink.publishGrant("C1").apply_receipt, null);
+    assert.match(sink.publishGrant("C1").grant_id, /^[0-9a-f]{64}$/);
+    assert.ok(sink.publishGrant("C1").valid_until > Date.now() / 1000);
+    assert.equal(
+      sink.publishGrant("C1").grant_id,
+      grantIdFor({
+        writer_lease_id: "L-TEST",
+        publish_lease_id: "L-PUB",
+        repo: "amd/foo",
+        remote: "origin",
+        ref: "main",
+        precondition,
+        commit_sha: sha,
+        manifest,
+      }),
+    );
+    const replayTuple = sink.recordPublishGrant({
+      command_id: "C1-dup",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest: [{ path: "MARKER", hash: "sha256:" + "c".repeat(64) }],
+      commit_sha: sha,
+      precondition,
+      valid_until: 1,
+    });
+    assert.equal(replayTuple.reason, "replay");
+    assert.equal(replayTuple.grant.command_id, "C1");
+    const old = sink.recordPublishGrant({
+      command_id: "C-old",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest,
+      commit_sha: "d".repeat(40),
+      precondition,
+      frozen_at: Date.now() / 1000 - 7200,
+      valid_until: Date.now() / 1000 + 99_999,
+    });
+    assert.equal(old.ok, true);
+    assert.ok(old.grant.valid_until < Date.now() / 1000);
     assert.equal(sink.consumePublishGrant("C1").ok, false);
     assert.equal(sink.publishGrant("C1").consumed_at, null);
     assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).ok, true);
@@ -462,6 +508,8 @@ test("expectedOldFromParent is zeros when dest is missing", () => {
 test("descriptorFor: git.push is adapter one; unknown type is closed", () => {
   assert.equal(descriptorFor().effect_type, EFFECT_TYPE.gitPush);
   assert.equal(descriptorFor("git.push").verifiability, VERIFIABILITY.verification);
+  assert.equal(descriptorFor("git.push").valid_for_ms, GIT_PUSH_VALID_FOR_MS);
+  assert.equal(VERIFIABILITY.transition, "transition");
   assert.equal(descriptorFor("sql.update"), null);
 });
 
@@ -483,6 +531,33 @@ test("apply receipt: applied, stale, or rejected; stored at is required", () => 
     parseApplyReceipt(JSON.stringify(rejected)).summary,
     "[remote rejected] (pre-receive hook declined)",
   );
+});
+
+test("grant id is a digest of the tuple; validity is descriptor-stamped", () => {
+  const manifest = [
+    { path: "b", hash: "sha256:b" },
+    { path: "a", hash: "sha256:a" },
+  ];
+  const tuple = {
+    writer_lease_id: "L-TEST",
+    publish_lease_id: "L-PUB",
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+    precondition: ZERO_OID,
+    commit_sha: "a".repeat(40),
+    manifest,
+  };
+  const id = grantIdFor(tuple);
+  assert.match(id, /^[0-9a-f]{64}$/);
+  assert.equal(grantIdFor({ ...tuple, manifest: [...manifest].reverse() }), id);
+  assert.equal(grantIdFor({ ...tuple, command_id: "other" }), id);
+  assert.notEqual(grantIdFor({ ...tuple, ref: "other" }), id);
+  const now = 1_700_000_000;
+  const until = stampValidity(now, descriptorFor("git.push"), now + 10);
+  assert.equal(until, now + GIT_PUSH_VALID_FOR_MS / 1000);
+  assert.equal(stampValidity(0, descriptorFor("git.push"), now), now + GIT_PUSH_VALID_FOR_MS / 1000);
+  assert.equal(stampValidity(now, {}), null);
 });
 
 function githubPublishLease() {
@@ -508,6 +583,7 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
     commit_sha: sha,
     precondition: ZERO_OID,
     consumed_at: null,
+    valid_until: Date.now() / 1000 + 3600,
   };
   let forwarded = 0;
   let consumed = 0;
@@ -563,6 +639,48 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
   assert.equal(consumed, 1);
 });
 
+test("pushGrantedSha refuses an expired unspent grant and does not consume", async () => {
+  const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
+  const publishLease = githubPublishLease();
+  const sha = "a".repeat(40);
+  let forwarded = 0;
+  let consumed = 0;
+  const out = await pushGrantedSha({
+    grant: {
+      command_id: "C-EXP",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      commit_sha: sha,
+      precondition: ZERO_OID,
+      consumed_at: null,
+      valid_until: Date.now() / 1000 - 1,
+    },
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-EXP",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: true, reason: null };
+    },
+    egressForward: async () => {
+      forwarded += 1;
+      return { code: 0, stdout: "pushed", stderr: "" };
+    },
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "grant_expired");
+  assert.equal(forwarded, 0);
+  assert.equal(consumed, 0);
+});
+
 test("pushGrantedSha spends the slot on stale dest and does not on network fail", async () => {
   const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
   const publishLease = githubPublishLease();
@@ -579,6 +697,7 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
       commit_sha: sha,
       precondition: "e".repeat(40),
       consumed_at: null,
+      valid_until: Date.now() / 1000 + 3600,
     };
   }
   let consumed = 0;

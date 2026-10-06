@@ -182,6 +182,8 @@ if (!grant.consumed_at) fail("first grant not consumed");
 if (grant.apply_receipt?.status !== "applied") {
   fail(`first apply_receipt ${JSON.stringify(grant.apply_receipt)}`);
 }
+if (!/^[0-9a-f]{64}$/.test(grant.grant_id || "")) fail(`grant_id ${grant.grant_id}`);
+if (!(grant.valid_until > Date.now() / 1000)) fail(`valid_until ${grant.valid_until}`);
 let destHead = "";
 try {
   destHead = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
@@ -247,7 +249,7 @@ if (!destTree.includes("MARKER")) fail("second dest tree missing MARKER");
 
 await sandboxing.executor.close();
 sink.close();
-console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt");
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id");
 console.log(`sha ${grant.commit_sha}`);
 console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");

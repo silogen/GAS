@@ -41,7 +41,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEgress, standingUnwrap } from "./egress_inject.js";
-import { APPLY_STATUS, EFFECT_TYPE } from "./effect_grant.js";
+import { APPLY_STATUS, EFFECT_TYPE, grantExpired } from "./effect_grant.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
@@ -504,6 +504,9 @@ export async function pushGrantedSha({
       return { ok: false, reason: "dest_rejected", result: null };
     }
     return { ok: false, reason: "already_consumed", result: null };
+  }
+  if (grantExpired(grant)) {
+    return { ok: false, reason: "grant_expired", result: null };
   }
   const injected = await injectEgress({
     lease,

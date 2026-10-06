@@ -568,13 +568,14 @@ export async function handleRun({
       manifest: frozen.manifest,
       commit_sha: built.sha,
       precondition: built.precondition || expectedOldFromParent(built.parent),
+      frozen_at: frozen.frozen_at,
       ...GIT_PUSH_DESCRIPTOR,
       approval_latency_ms:
         frozen.frozen_at > 0
           ? Math.max(0, Math.round(Date.now() - frozen.frozen_at * 1000))
           : 0,
     });
-    const grant = mintedGrant.ok ? sink.publishGrant(commandId) : null;
+    const grant = mintedGrant.ok ? mintedGrant.grant || sink.publishGrant(commandId) : null;
     const pushed = await pushGrantedSha({
       grant,
       publishLease: lease,

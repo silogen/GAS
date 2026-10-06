@@ -727,6 +727,8 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     assert.equal(grant.reversibility, "recoverable_idempotent");
     assert.ok(grant.consumed_at);
     assert.equal(grant.apply_receipt.status, "applied");
+    assert.match(grant.grant_id, /^[0-9a-f]{64}$/);
+    assert.ok(grant.valid_until > Date.now() / 1000);
     assert.equal(typeof grant.approval_latency_ms, "number");
     assert.ok(grant.approval_latency_ms >= 0);
     assert.equal(grant.manifest.length, 1);
