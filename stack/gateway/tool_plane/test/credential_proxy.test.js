@@ -38,7 +38,8 @@ test("swapAuthHeader rewrites Basic ticket to the standing secret", () => {
   const basic = `Basic ${Buffer.from(`x-access-token:${issued.ticket}`).toString("base64")}`;
   const swapped = swapAuthHeader(basic, vault);
   assert.equal(swapped, `Basic ${Buffer.from("x-access-token:ghp_standing").toString("base64")}`);
-  assert.equal(swapAuthHeader("Basic Zm9vOmJhcg==", vault), null);
+  const junk = `Basic ${Buffer.from("not-a-ticket:not-a-secret").toString("base64")}`;
+  assert.equal(swapAuthHeader(junk, vault), null);
 });
 
 test("credential proxy issues tickets over HTTP and never returns the PAT", async () => {
