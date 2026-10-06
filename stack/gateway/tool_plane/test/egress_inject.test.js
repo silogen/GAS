@@ -136,31 +136,68 @@ test("sandbox allowlist drops GITHUB_PAT and FRONTIER_AUTH_KEY", () => {
   assert.equal(child.FRONTIER_AUTH_KEY, undefined);
 });
 
-test("githubPushForward pushes only sha:ref", async () => {
+test("githubPushForward uses explicit --force-with-lease=<ref>:<expect>", async () => {
   const sha = "a".repeat(40);
+  const expect = "b".repeat(40);
   let args;
   const out = await githubPushForward("tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
     sha,
+    expected_old: expect,
     execFileImpl: (_cmd, argv, _opts, cb) => {
       args = argv;
       cb(null, "", "");
     },
   });
   assert.equal(out.code, 0);
-  assert.deepEqual(args, ["-c", "credential.helper=", "push", "origin", `${sha}:refs/heads/main`]);
+  assert.deepEqual(args, [
+    "-c",
+    "credential.helper=",
+    "push",
+    `--force-with-lease=refs/heads/main:${expect}`,
+    "origin",
+    `${sha}:refs/heads/main`,
+  ]);
+  assert.equal(args.includes("--force"), false);
 });
 
-test("githubPushForward refuses without a SHA", async () => {
-  const out = await githubPushForward("tok", {
+test("githubPushForward maps zeros expect to empty porcelain CAS", async () => {
+  const sha = "a".repeat(40);
+  let args;
+  await githubPushForward("tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
+    sha,
+    expected_old: "0".repeat(40),
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
   });
-  assert.equal(out.code, 1);
-  assert.match(out.stderr, /sha missing/);
+  assert.equal(args[3], "--force-with-lease=refs/heads/main:");
+});
+
+test("githubPushForward refuses without a SHA or expected_old", async () => {
+  const sha = "a".repeat(40);
+  const noSha = await githubPushForward("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    expected_old: "b".repeat(40),
+  });
+  assert.equal(noSha.code, 1);
+  assert.match(noSha.stderr, /missing/);
+  const noOld = await githubPushForward("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    sha,
+  });
+  assert.equal(noOld.code, 1);
+  assert.match(noOld.stderr, /expected_old missing/);
 });
 
 test("interpretDestFetch: missing ref is empty dest; auth is fail-closed", () => {

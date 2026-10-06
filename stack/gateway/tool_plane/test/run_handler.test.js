@@ -21,6 +21,7 @@ import { BLOCK_REASON } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
+import { ZERO_OID } from "../../../shared/publish.js";
 
 function memSink() {
   const events = [];
@@ -688,6 +689,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
         assert.equal(ctx.remote, "origin");
         assert.equal(ctx.ref, "main");
         assert.match(ctx.sha, /^[0-9a-f]{40,64}$/);
+        assert.equal(ctx.expected_old, ZERO_OID);
         return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
       },
     });
@@ -704,6 +706,13 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     assert.equal(grant.ref, "main");
     assert.equal(grant.approval, "approved");
     assert.match(grant.commit_sha, /^[0-9a-f]{40,64}$/);
+    assert.equal(grant.precondition, ZERO_OID);
+    assert.equal(grant.effect_type, "git.push");
+    assert.equal(grant.verifiability, "verification");
+    assert.equal(grant.reversibility, "recoverable_idempotent");
+    assert.ok(grant.consumed_at);
+    assert.equal(typeof grant.approval_latency_ms, "number");
+    assert.ok(grant.approval_latency_ms >= 0);
     assert.equal(grant.manifest.length, 1);
     assert.equal(grant.manifest[0].path, "MARKER");
     assert.match(grant.manifest[0].hash, /^sha256:[0-9a-f]{64}$/);
@@ -789,6 +798,7 @@ test("handleRun: existing dest tip is parent; freeze tree is not dest contents",
       egressForward: async (token, ctx) => {
         forwarded += 1;
         assert.match(ctx.sha, /^[0-9a-f]{40,64}$/);
+        assert.equal(ctx.expected_old, destTip);
         return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
       },
     });
@@ -796,6 +806,9 @@ test("handleRun: existing dest tip is parent; freeze tree is not dest contents",
     assert.equal(forwarded, 1);
     const grant = sink.publishGrant(out.receipt.command_id);
     assert.match(grant.commit_sha, /^[0-9a-f]{40,64}$/);
+    assert.equal(grant.precondition, destTip);
+    assert.equal(grant.effect_type, "git.push");
+    assert.ok(grant.consumed_at);
     const parent = execFileSync("git", ["-C", repo, "rev-parse", `${grant.commit_sha}^`], {
       encoding: "utf8",
     }).trim();
@@ -806,6 +819,52 @@ test("handleRun: existing dest tip is parent; freeze tree is not dest contents",
     assert.match(tree, /MARKER/);
     assert.equal(tree.includes("old.txt"), false);
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: stale dest spends the grant and does not land", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-stale-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      destFetch: destFetchMissing(),
+      egressForward: async () => {
+        forwarded += 1;
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "error: stale info: refs/heads/main is not at expected commit",
+          stdoutRaw: "",
+          stderrRaw: "error: stale info: refs/heads/main is not at expected commit",
+        };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(forwarded, 1);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    sink.close();
+    const db = new Database(join(dir, "audit.db"));
+    const row = db.prepare("SELECT precondition, consumed_at, effect_type FROM publish_grants").get();
+    db.close();
+    assert.equal(row.precondition, ZERO_OID);
+    assert.equal(row.effect_type, "git.push");
+    assert.ok(row.consumed_at);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

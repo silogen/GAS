@@ -18,16 +18,22 @@ import {
   copyExportPaths,
   destParentAfterFetch,
   ensurePublishRepo,
+  expectedOldFromParent,
   grantMatches,
   hashFile,
   nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
+  pushGrantedSha,
   relExportPath,
   skippedCoversPath,
   verifyFrozenManifest,
+  ZERO_OID,
 } from "../../../shared/publish.js";
 import { SqliteEventSink } from "../sqlite_events.js";
+import { githubPushForward } from "../../../shared/egress_inject.js";
+import { descriptorFor, EFFECT_TYPE, VERIFIABILITY } from "../../../shared/effect_grant.js";
+import { LEASE_STATE } from "../../../shared/lease_authority.js";
 
 test("parseWorkspaceExport is path-shaped, not shell export", () => {
   assert.deepEqual(parseWorkspaceExport("export ./MARKER"), { paths: ["./MARKER"] });
@@ -245,7 +251,7 @@ test("destParentAfterFetch: missing ref is orphan; auth fail is closed", () => {
   );
 });
 
-test("grantMatches requires two leases and a SHA", () => {
+test("grantMatches requires two leases, a SHA, and precondition", () => {
   const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
   const publishLease = { lease_id: "L-PUB" };
   const grant = {
@@ -256,11 +262,13 @@ test("grantMatches requires two leases and a SHA", () => {
     ref: "main",
     approval: "approved",
     commit_sha: "a".repeat(40),
+    precondition: "0".repeat(40),
   };
   assert.equal(grantMatches(grant, { publishLease, dest }), true);
   assert.equal(grantMatches(grant, { publishLease: { lease_id: "L-TEST" }, dest }), false);
   assert.equal(grantMatches({ ...grant, writer_lease_id: "L-PUB" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, commit_sha: "not-a-sha" }, { publishLease, dest }), false);
+  assert.equal(grantMatches({ ...grant, precondition: "" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, approval: "held" }, { publishLease, dest }), false);
 });
 
@@ -270,6 +278,7 @@ test("ledger grant and campaign export freeze a single writer", async () => {
   try {
     assert.equal(sink.ok(), true);
     const sha = "b".repeat(40);
+    const precondition = ZERO_OID;
     const manifest = [{ path: "MARKER", hash: "sha256:" + "c".repeat(64) }];
     assert.equal(
       sink.recordPublishGrant({
@@ -282,6 +291,7 @@ test("ledger grant and campaign export freeze a single writer", async () => {
         approval: "approved",
         manifest,
         commit_sha: sha,
+        precondition,
       }).ok,
       false,
     );
@@ -296,6 +306,37 @@ test("ledger grant and campaign export freeze a single writer", async () => {
         approval: "approved",
         manifest,
         commit_sha: "short",
+        precondition,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C1",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        repo: "amd/foo",
+        remote: "origin",
+        ref: "main",
+        approval: "approved",
+        manifest,
+        commit_sha: sha,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C-sql",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        repo: "amd/foo",
+        remote: "origin",
+        ref: "main",
+        approval: "approved",
+        manifest,
+        commit_sha: sha,
+        precondition,
+        effect_type: "sql.update",
       }).ok,
       false,
     );
@@ -309,9 +350,18 @@ test("ledger grant and campaign export freeze a single writer", async () => {
       approval: "approved",
       manifest,
       commit_sha: sha,
+      precondition,
     });
     assert.equal(minted.ok, true);
     assert.equal(sink.publishGrant("C1").writer_lease_id, "L-TEST");
+    assert.equal(sink.publishGrant("C1").precondition, ZERO_OID);
+    assert.equal(sink.publishGrant("C1").effect_type, "git.push");
+    assert.equal(sink.publishGrant("C1").verifiability, "verification");
+    assert.equal(sink.publishGrant("C1").reversibility, "recoverable_idempotent");
+    assert.equal(sink.publishGrant("C1").consumed_at, null);
+    assert.equal(sink.consumePublishGrant("C1").ok, true);
+    assert.ok(sink.publishGrant("C1").consumed_at);
+    assert.equal(sink.consumePublishGrant("C1").reason, "already_consumed");
     assert.equal(
       sink.recordPublishExport({
         command_id: "E1",
@@ -362,8 +412,253 @@ test("ledger records export intent before freeze hashes", async () => {
     assert.equal(frozen.ok, true);
     assert.equal(frozen.writer_lease_id, "L-TEST");
     assert.equal(frozen.manifest[0].hash, hash);
+    assert.ok(frozen.frozen_at > 0);
   } finally {
     sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("expectedOldFromParent is zeros when dest is missing", () => {
+  assert.equal(expectedOldFromParent(null), ZERO_OID);
+  assert.equal(expectedOldFromParent(""), ZERO_OID);
+  const tip = "d".repeat(40);
+  assert.equal(expectedOldFromParent(tip), tip);
+});
+
+test("descriptorFor: git.push is adapter one; unknown type is closed", () => {
+  assert.equal(descriptorFor().effect_type, EFFECT_TYPE.gitPush);
+  assert.equal(descriptorFor("git.push").verifiability, VERIFIABILITY.verification);
+  assert.equal(descriptorFor("sql.update"), null);
+});
+
+function githubPublishLease() {
+  return {
+    lease_id: "L-PUB",
+    state: LEASE_STATE.ACTIVE,
+    egress: [{ audience: "github", scopes: ["repo.push"] }],
+  };
+}
+
+test("pushGrantedSha spends the slot on success and does not re-push", async () => {
+  const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
+  const publishLease = githubPublishLease();
+  const sha = "a".repeat(40);
+  const grant = {
+    command_id: "C-PUSH",
+    publish_lease_id: "L-PUB",
+    writer_lease_id: "L-TEST",
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+    approval: "approved",
+    commit_sha: sha,
+    precondition: ZERO_OID,
+    consumed_at: null,
+  };
+  let forwarded = 0;
+  let consumed = 0;
+  const first = await pushGrantedSha({
+    grant,
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-PUSH",
+    env: { GITHUB_PAT: "tok" },
+    repoDir: "/tmp",
+    consumeGrant: () => {
+      consumed += 1;
+      grant.consumed_at = 1;
+      return { ok: true, reason: null };
+    },
+    egressForward: async (_token, ctx) => {
+      forwarded += 1;
+      assert.equal(ctx.sha, sha);
+      assert.equal(ctx.expected_old, ZERO_OID);
+      return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
+    },
+  });
+  assert.equal(first.ok, true);
+  assert.equal(forwarded, 1);
+  assert.equal(consumed, 1);
+  const replay = await pushGrantedSha({
+    grant,
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-PUSH",
+    env: { GITHUB_PAT: "tok" },
+    repoDir: "/tmp",
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: false, reason: "already_consumed" };
+    },
+    egressForward: async () => {
+      forwarded += 1;
+      return { code: 0, stdout: "pushed", stderr: "" };
+    },
+  });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.reason, "replay");
+  assert.equal(forwarded, 1);
+  assert.equal(consumed, 1);
+});
+
+test("pushGrantedSha spends the slot on stale dest and does not on network fail", async () => {
+  const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
+  const publishLease = githubPublishLease();
+  const sha = "a".repeat(40);
+  function grantRow() {
+    return {
+      command_id: "C-STALE",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      commit_sha: sha,
+      precondition: "e".repeat(40),
+      consumed_at: null,
+    };
+  }
+  let consumed = 0;
+  const stale = await pushGrantedSha({
+    grant: grantRow(),
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-STALE",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: true, reason: null };
+    },
+    egressForward: async () => ({
+      code: 1,
+      stdout: "",
+      stderr: "error: stale info: refs/heads/main is not at expected commit",
+      stdoutRaw: "",
+      stderrRaw: "error: stale info: refs/heads/main is not at expected commit",
+    }),
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.reason, "stale_dest");
+  assert.equal(consumed, 1);
+
+  consumed = 0;
+  const net = await pushGrantedSha({
+    grant: grantRow(),
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-NET",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: true, reason: null };
+    },
+    egressForward: async () => ({
+      code: 1,
+      stdout: "",
+      stderr: "fatal: unable to access: Could not resolve host",
+      stdoutRaw: "",
+      stderrRaw: "fatal: unable to access: Could not resolve host",
+    }),
+  });
+  assert.equal(net.ok, false);
+  assert.equal(net.reason, "push_failed");
+  assert.equal(consumed, 0);
+});
+
+function gitIdent() {
+  return {
+    ...process.env,
+    GIT_AUTHOR_NAME: "gas-publish",
+    GIT_AUTHOR_EMAIL: "gas-publish@local",
+    GIT_COMMITTER_NAME: "gas-publish",
+    GIT_COMMITTER_EMAIL: "gas-publish@local",
+  };
+}
+
+test("githubPushForward: zeros create, stale expect refuses, same SHA is up-to-date", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-lease-"));
+  try {
+    const dest = join(dir, "dest.git");
+    const work = join(dir, "work");
+    const other = join(dir, "other");
+    execFileSync("git", ["-c", "init.defaultBranch=main", "init", "--bare", dest]);
+    execFileSync("git", ["init", "-b", "main", work]);
+    execFileSync("git", ["-C", work, "config", "user.email", "gas-publish@local"]);
+    execFileSync("git", ["-C", work, "config", "user.name", "gas-publish"]);
+    await writeFile(join(work, "MARKER"), "one\n");
+    execFileSync("git", ["-C", work, "add", "MARKER"]);
+    execFileSync("git", ["-C", work, "commit", "-m", "one"], { env: gitIdent() });
+    const shaA = execFileSync("git", ["-C", work, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    execFileSync("git", ["-C", work, "remote", "add", "origin", dest]);
+
+    const created = await githubPushForward("tok", {
+      cwd: work,
+      remote: "origin",
+      ref: "main",
+      sha: shaA,
+      expected_old: ZERO_OID,
+    });
+    assert.equal(created.code, 0, created.stderr);
+    execFileSync("git", ["--git-dir", dest, "symbolic-ref", "HEAD", "refs/heads/main"]);
+    const destA = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(destA, shaA);
+
+    execFileSync("git", ["clone", "-b", "main", dest, other]);
+    execFileSync("git", ["-C", other, "config", "user.email", "other@local"]);
+    execFileSync("git", ["-C", other, "config", "user.name", "other"]);
+    await writeFile(join(other, "OTHER"), "clobber\n");
+    execFileSync("git", ["-C", other, "add", "OTHER"]);
+    execFileSync("git", ["-C", other, "commit", "-m", "other"], { env: gitIdent() });
+    const shaB = execFileSync("git", ["-C", other, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const otherLanded = await githubPushForward("tok", {
+      cwd: other,
+      remote: "origin",
+      ref: "main",
+      sha: shaB,
+      expected_old: shaA,
+    });
+    assert.equal(otherLanded.code, 0, otherLanded.stderr);
+
+    const stale = await githubPushForward("tok", {
+      cwd: work,
+      remote: "origin",
+      ref: "main",
+      sha: shaA,
+      expected_old: shaA,
+    });
+    assert.notEqual(stale.code, 0);
+    assert.match(`${stale.stderr}\n${stale.stdout}`, /stale info/i);
+    const destStillB = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(destStillB, shaB);
+
+    const replay = await githubPushForward("tok", {
+      cwd: other,
+      remote: "origin",
+      ref: "main",
+      sha: shaB,
+      expected_old: shaB,
+    });
+    assert.equal(replay.code, 0, replay.stderr);
+    assert.match(`${replay.stderr}\n${replay.stdout}`, /up-to-date/i);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

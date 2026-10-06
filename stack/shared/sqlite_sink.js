@@ -31,12 +31,15 @@
 //   envelopes (writer_lease_id, name) — M1 declared share; audience ⊆ writer cone.
 //   handles — one accepted run; broker-allocated handle_id; not a lease.
 //   publish_exports — freeze intent then hashes; not an M1 share (no recipient).
-//   publish_grants — writer + Publish + dest + manifest + commit_sha.
+//   publish_grants — EffectGrant rows. Git adapter one: dest + precondition
+//   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
+//   verifiability / reversibility from the descriptor, not the caller.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
+import { descriptorFor, EFFECT_TYPE } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -91,6 +94,13 @@ function migratePublish(db) {
       approval TEXT NOT NULL,
       manifest TEXT,
       commit_sha TEXT,
+      precondition TEXT,
+      expected_old TEXT,
+      effect_type TEXT,
+      verifiability TEXT,
+      reversibility TEXT,
+      consumed_at REAL,
+      approval_latency_ms INTEGER,
       created_at REAL NOT NULL
     );
     CREATE TABLE IF NOT EXISTS publish_exports (
@@ -111,6 +121,13 @@ function migratePublish(db) {
     ["publish_lease_id", "TEXT"],
     ["manifest", "TEXT"],
     ["commit_sha", "TEXT"],
+    ["precondition", "TEXT"],
+    ["expected_old", "TEXT"],
+    ["effect_type", "TEXT"],
+    ["verifiability", "TEXT"],
+    ["reversibility", "TEXT"],
+    ["consumed_at", "REAL"],
+    ["approval_latency_ms", "INTEGER"],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
   }
@@ -133,6 +150,9 @@ function parseGrantRow(row) {
     lease_id: row.publish_lease_id || row.lease_id,
     publish_lease_id: row.publish_lease_id || row.lease_id,
     manifest: Array.isArray(manifest) ? manifest : [],
+    precondition: row.precondition || row.expected_old || null,
+    consumed_at: row.consumed_at ?? null,
+    approval_latency_ms: Number(row.approval_latency_ms) || 0,
   };
 }
 
@@ -362,9 +382,10 @@ export class SqliteSink {
     return handle_id;
   }
 
-  /** Broker-only: record a PublishGrant bound to this run's receipt. */
+  /** Broker-only: record an EffectGrant bound to this run's receipt. Git is adapter one. */
   recordPublishGrant(grant) {
     if (!this.#db) return { ok: false, reason: "store_unavailable", grant: null };
+    const desc = descriptorFor(grant?.effect_type);
     const command_id = String(grant?.command_id || "").trim();
     const publish_lease_id = String(grant?.publish_lease_id || grant?.lease_id || "").trim();
     const writer_lease_id = String(grant?.writer_lease_id || "").trim();
@@ -373,8 +394,12 @@ export class SqliteSink {
     const ref = String(grant?.ref || "").trim();
     const approval = String(grant?.approval || "").trim();
     const commit_sha = String(grant?.commit_sha || "").trim();
+    const precondition = String(grant?.precondition || grant?.expected_old || "").trim();
     const manifest = Array.isArray(grant?.manifest) ? grant.manifest : null;
+    const approval_latency_ms = Math.max(0, Math.round(Number(grant?.approval_latency_ms) || 0));
     if (
+      !desc ||
+      desc.effect_type !== EFFECT_TYPE.gitPush ||
       !command_id ||
       !publish_lease_id ||
       !writer_lease_id ||
@@ -384,6 +409,7 @@ export class SqliteSink {
       !ref ||
       approval !== "approved" ||
       !SAFE_SHA.test(commit_sha) ||
+      !SAFE_SHA.test(precondition) ||
       !manifest?.length
     ) {
       return { ok: false, reason: "invalid_grant", grant: null };
@@ -400,16 +426,26 @@ export class SqliteSink {
       approval,
       manifest: JSON.stringify(manifest),
       commit_sha,
+      precondition,
+      effect_type: desc.effect_type,
+      verifiability: desc.verifiability,
+      reversibility: desc.reversibility,
+      consumed_at: null,
+      approval_latency_ms,
       created_at: Date.now() / 1000,
     };
     try {
       this.#db.prepare(
         `INSERT INTO publish_grants (
            command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
-           repo, remote, ref, approval, manifest, commit_sha, created_at
+           repo, remote, ref, approval, manifest, commit_sha, precondition,
+           effect_type, verifiability, reversibility,
+           consumed_at, approval_latency_ms, created_at
          ) VALUES (
            @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
-           @repo, @remote, @ref, @approval, @manifest, @commit_sha, @created_at
+           @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
+           @effect_type, @verifiability, @reversibility,
+           @consumed_at, @approval_latency_ms, @created_at
          )`,
       ).run(row);
       return { ok: true, reason: null, grant: parseGrantRow(row) };
@@ -429,6 +465,29 @@ export class SqliteSink {
       return parseGrantRow(row);
     } catch {
       return null;
+    }
+  }
+
+  /** Spend the grant slot (CAS). already_consumed is not a second effect. */
+  consumePublishGrant(command_id) {
+    if (!this.#db || !command_id) return { ok: false, reason: "invalid_grant", grant: null };
+    try {
+      const now = Date.now() / 1000;
+      const info = this.#db
+        .prepare(
+          "UPDATE publish_grants SET consumed_at = ? WHERE command_id = ? AND consumed_at IS NULL",
+        )
+        .run(now, String(command_id));
+      if (info.changes === 1) {
+        return { ok: true, reason: null, grant: this.publishGrant(command_id) };
+      }
+      const existing = this.publishGrant(command_id);
+      if (existing?.consumed_at) {
+        return { ok: false, reason: "already_consumed", grant: existing };
+      }
+      return { ok: false, reason: "invalid_grant", grant: null };
+    } catch {
+      return { ok: false, reason: "store_unavailable", grant: null };
     }
   }
 
@@ -496,7 +555,7 @@ export class SqliteSink {
     }
     try {
       const rows = this.#db.prepare(
-        "SELECT lease_id, paths FROM publish_exports WHERE campaign_id = ? ORDER BY id",
+        "SELECT lease_id, paths, created_at FROM publish_exports WHERE campaign_id = ? ORDER BY id",
       ).all(String(campaign_id));
       if (!rows.length) {
         return { ok: false, reason: "no_export", writer_lease_id: null, manifest: [] };
@@ -506,7 +565,10 @@ export class SqliteSink {
         return { ok: false, reason: "multi_writer", writer_lease_id: null, manifest: [] };
       }
       const byPath = new Map();
+      let frozen_at = 0;
       for (const row of rows) {
+        const t = Number(row.created_at) || 0;
+        if (t > frozen_at) frozen_at = t;
         let items = [];
         try {
           items = JSON.parse(row.paths);
@@ -532,7 +594,7 @@ export class SqliteSink {
       if (manifest.some((m) => !m.hash)) {
         return { ok: false, reason: "incomplete", writer_lease_id: writers[0], manifest: [] };
       }
-      return { ok: true, reason: null, writer_lease_id: writers[0], manifest };
+      return { ok: true, reason: null, writer_lease_id: writers[0], manifest, frozen_at };
     } catch {
       return { ok: false, reason: "store_unavailable", writer_lease_id: null, manifest: [] };
     }
