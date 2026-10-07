@@ -756,7 +756,7 @@ test("githubPushForward: zeros create, stale expect refuses, same SHA is up-to-d
       expected_old: shaB,
     });
     assert.equal(replay.code, 0, replay.stderr);
-    assert.match(`${replay.stderr}\n${replay.stdout}`, /up-to-date/i);
+    assert.match(`${replay.stderr}\n${replay.stdout}`, /up[ -]to[ -]date/i);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

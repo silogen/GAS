@@ -472,6 +472,21 @@ function destFetchAuthFail() {
   });
 }
 
+/** Same as a successful fetch: write dest tip into the grant's unique ref. */
+function destFetchPlanted(repo, sha) {
+  return async (_ticket, ctx) => {
+    const tip = ctx?.tipRef || "refs/gas-dest/tip";
+    execFileSync("git", ["-C", repo, "update-ref", tip, sha]);
+    return {
+      code: 0,
+      stdout: "",
+      stderr: "",
+      stdoutRaw: "",
+      stderrRaw: "",
+    };
+  };
+}
+
 function plantDestTip(repo, { name = "old.txt", body = "remote\n" } = {}) {
   const blob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
     encoding: "utf8",
@@ -789,13 +804,7 @@ test("handleRun: existing dest tip is parent; freeze tree is not dest contents",
       stateRoot,
       approver: "ops",
       exec: noExec,
-      destFetch: async () => ({
-        code: 0,
-        stdout: "",
-        stderr: "",
-        stdoutRaw: "",
-        stderrRaw: "",
-      }),
+      destFetch: destFetchPlanted(repo, destTip),
       egressForward: async (token, ctx) => {
         forwarded += 1;
         assert.match(ctx.sha, /^[0-9a-f]{40,64}$/);
