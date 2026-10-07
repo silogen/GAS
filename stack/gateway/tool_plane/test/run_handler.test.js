@@ -686,7 +686,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
         forwarded += 1;
         assert.equal(token, "super-secret-pat");
         assert.equal(ctx.cwd, join(dir, "publish-repo"));
-        assert.equal(ctx.remote, "origin");
+        assert.equal(ctx.remote, "git://example/dest.git");
         assert.equal(ctx.ref, "main");
         assert.match(ctx.sha, /^[0-9a-f]{40,64}$/);
         assert.equal(ctx.expected_old, ZERO_OID);
@@ -850,10 +850,10 @@ test("handleRun: stale dest spends the grant and does not land", async () => {
         forwarded += 1;
         return {
           code: 1,
-          stdout: "",
-          stderr: "error: stale info: refs/heads/main is not at expected commit",
-          stdoutRaw: "",
-          stderrRaw: "error: stale info: refs/heads/main is not at expected commit",
+          stdout: `!\t${"a".repeat(40)}:refs/heads/main\t[rejected] (stale info)\n`,
+          stderr: "",
+          stdoutRaw: `!\t${"a".repeat(40)}:refs/heads/main\t[rejected] (stale info)\n`,
+          stderrRaw: "",
         };
       },
     });

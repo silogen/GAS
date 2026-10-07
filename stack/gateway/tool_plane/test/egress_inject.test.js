@@ -12,6 +12,7 @@ import {
   githubPushForward,
   injectEgress,
   interpretDestFetch,
+  interpretPushPorcelain,
   looksLikeGitPush,
   parseGitPush,
   standingUnwrap,
@@ -156,6 +157,7 @@ test("githubPushForward uses explicit --force-with-lease=<ref>:<expect>", async 
     "-c",
     "credential.helper=",
     "push",
+    "--porcelain",
     `--force-with-lease=refs/heads/main:${expect}`,
     "origin",
     `${sha}:refs/heads/main`,
@@ -177,7 +179,7 @@ test("githubPushForward maps zeros expect to empty porcelain CAS", async () => {
       cb(null, "", "");
     },
   });
-  assert.equal(args[3], "--force-with-lease=refs/heads/main:");
+  assert.equal(args[4], "--force-with-lease=refs/heads/main:");
 });
 
 test("githubPushForward refuses without a SHA or expected_old", async () => {
@@ -251,4 +253,49 @@ test("githubFetchRef fetches only dest ref into refs/gas-dest/tip", async () => 
     "origin",
     "+refs/heads/main:refs/gas-dest/tip",
   ]);
+});
+
+test("githubFetchRef fetches dest URL into a per-command tip ref", async () => {
+  let args;
+  await githubFetchRef("tok", {
+    cwd: "/tmp",
+    remote: "git://example/dest.git",
+    ref: "main",
+    tipRef: "refs/gas-dest/C1",
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
+  });
+  assert.equal(args[4], "git://example/dest.git");
+  assert.equal(args[5], "+refs/heads/main:refs/gas-dest/C1");
+});
+
+test("interpretPushPorcelain: exit 0 is applied; ! on dest is stale; else network", () => {
+  const sha = "a".repeat(40);
+  const dst = "refs/heads/main";
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 0,
+      stdout: `*\t${sha}:${dst}\t[new branch]\n`,
+      stderr: "remote: stale info is a red herring\n",
+    }, "main"),
+    { ok: true, stale: false },
+  );
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 1,
+      stdout: `!\t${sha}:${dst}\t[rejected] (cannot lock ref)\n`,
+      stderr: "",
+    }, "main"),
+    { ok: false, stale: true },
+  );
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 1,
+      stdout: "",
+      stderr: "fatal: unable to access: Could not resolve host",
+    }, "main"),
+    { ok: false, stale: false },
+  );
 });

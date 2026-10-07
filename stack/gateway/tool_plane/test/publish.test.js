@@ -109,6 +109,10 @@ test("relExportPath refuses sibling and absolute paths", async () => {
     assert.equal(ok.rel, "MARKER");
     assert.equal(relExportPath(ws, "../L-PUB/MARKER").ok, false);
     assert.equal(relExportPath(ws, "/etc/passwd").ok, false);
+    await mkdir(join(ws, ".git"), { recursive: true });
+    await writeFile(join(ws, ".git", "index"), "garbage");
+    assert.equal(relExportPath(ws, ".git/index").ok, false);
+    assert.equal(relExportPath(ws, ".GIT/index").ok, false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -191,6 +195,10 @@ test("commitManifest returns SHA and drops leftover tree paths", async () => {
       encoding: "utf8",
     }).trim().split(/\s+/);
     assert.equal(parents.length, 1, "orphan when dest ref is missing");
+    await writeFile(join(repo, "MARKER"), "clobber after freeze\n");
+    const clobbered = commitManifest(repo, { command_id: "C3", paths: markerOnly.copied });
+    assert.equal(clobbered.ok, false);
+    assert.equal(clobbered.reason, "hash_mismatch");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -580,10 +588,10 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
     },
     egressForward: async () => ({
       code: 1,
-      stdout: "",
-      stderr: "error: stale info: refs/heads/main is not at expected commit",
-      stdoutRaw: "",
-      stderrRaw: "error: stale info: refs/heads/main is not at expected commit",
+      stdout: `!\t${sha}:refs/heads/main\t[rejected] (stale info)\n`,
+      stderr: "",
+      stdoutRaw: `!\t${sha}:refs/heads/main\t[rejected] (stale info)\n`,
+      stderrRaw: "",
     }),
   });
   assert.equal(stale.ok, false);
@@ -642,6 +650,32 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
   assert.equal(staleReplay.ok, false);
   assert.equal(staleReplay.reason, "stale_dest");
   assert.equal(forwarded, 0);
+
+  consumed = 0;
+  const redHerring = await pushGrantedSha({
+    grant: grantRow(),
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-HERRING",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: (_id, receipt) => {
+      consumed += 1;
+      assert.equal(receipt.status, APPLY_STATUS.applied);
+      return { ok: true, reason: null };
+    },
+    egressForward: async () => ({
+      code: 0,
+      stdout: `*\t${sha}:refs/heads/main\t[new branch]\n`,
+      stderr: "remote: stale info is a red herring\n",
+      stdoutRaw: `*\t${sha}:refs/heads/main\t[new branch]\n`,
+      stderrRaw: "remote: stale info is a red herring\n",
+    }),
+  });
+  assert.equal(redHerring.ok, true);
+  assert.equal(consumed, 1);
 });
 
 function gitIdent() {

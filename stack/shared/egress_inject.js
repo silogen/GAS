@@ -111,12 +111,33 @@ export function interpretDestFetch({ code, stderr, stdout } = {}) {
   return { ok: false, missing: false };
 }
 
-/**
- * Fetch only the grant dest ref into `refs/gas-dest/tip`.
- * The `+` updates that local pointer; it is not a force-push of dest.
- */
-export function githubFetchRef(token, { cwd, remote, ref, execFileImpl = execFile } = {}) {
+const DEFAULT_DEST_TIP = "refs/gas-dest/tip";
+
+/** Porcelain push: exit 0 is applied. `!` on our dest ref is stale CAS.
+ *  Any other failure is network/auth (slot stays live). */
+export function interpretPushPorcelain({ code, stdout, stderr } = {}, ref) {
   const dst = qualifyHeadsRef(ref);
+  const exit = code ?? 1;
+  if (exit === 0) return { ok: true, stale: false };
+  const lines = `${stdout || ""}\n${stderr || ""}`.split(/\r?\n/);
+  for (const line of lines) {
+    const m = /^( |[*+=!-])\t([^\t]+)\t(.*)$/.exec(line);
+    if (!m || m[1] !== "!") continue;
+    const spec = m[2];
+    const colon = spec.lastIndexOf(":");
+    const to = colon === -1 ? spec : spec.slice(colon + 1);
+    if (to === dst || to === String(ref || "")) return { ok: false, stale: true };
+  }
+  return { ok: false, stale: false };
+}
+
+/**
+ * Fetch only the grant dest ref into `tipRef` (default `refs/gas-dest/tip`).
+ * `remote` is the grant URL. The `+` updates that local pointer; it is not a force-push of dest.
+ */
+export function githubFetchRef(token, { cwd, remote, ref, tipRef = DEFAULT_DEST_TIP, execFileImpl = execFile } = {}) {
+  const dst = qualifyHeadsRef(ref);
+  const tip = String(tipRef || DEFAULT_DEST_TIP);
   if (!remote || !SAFE_REF.test(String(remote)) || String(remote).startsWith("-")) {
     return Promise.resolve({
       code: 1,
@@ -126,7 +147,7 @@ export function githubFetchRef(token, { cwd, remote, ref, execFileImpl = execFil
       stderrRaw: "publish grant dest missing",
     });
   }
-  if (!SAFE_REF.test(dst) || dst.startsWith("-")) {
+  if (!SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_REF.test(tip) || tip.startsWith("-")) {
     return Promise.resolve({
       code: 1,
       stdout: "",
@@ -135,7 +156,7 @@ export function githubFetchRef(token, { cwd, remote, ref, execFileImpl = execFil
       stderrRaw: "publish grant dest missing",
     });
   }
-  const spec = `+${dst}:refs/gas-dest/tip`;
+  const spec = `+${dst}:${tip}`;
   const askpass = writeAskpass();
   return new Promise((resolve) => {
     execFileImpl(
@@ -200,6 +221,7 @@ export function githubPushForward(
         "-c",
         "credential.helper=",
         "push",
+        "--porcelain",
         `--force-with-lease=${dst}:${leaseExpect}`,
         remote,
         `${sha}:${dst}`,
