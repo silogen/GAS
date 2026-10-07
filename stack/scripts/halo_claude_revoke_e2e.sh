@@ -14,6 +14,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
 [ -n "${GW_ENV:-}" ] && source "$GW_ENV"
+[ -n "${GATEWAY_USER:-}" ] && export ANTHROPIC_CUSTOM_HEADERS="${ANTHROPIC_CUSTOM_HEADERS:-}"$'\n'"user: $GATEWAY_USER"
 
 D=$(mktemp -d)
 export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"

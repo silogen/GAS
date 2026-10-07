@@ -14,7 +14,7 @@
 #   - each lease's release is an axis.sandbox_release row; no VM is left.
 #
 #   ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> [PLANE=unified|stdio] \
-#     [GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS>] \
+#     [GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS, optionally GATEWAY_USER>] \
 #     bash scripts/halo_claude_session_microvm_e2e.sh
 #
 # PLANE=unified (default): the unified gateway, one microVM for the session.
@@ -79,7 +79,7 @@ FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
 FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" LEMON_FORCE_FRONTIER=1
   FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY"
-  FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
+  FRONTIER_EXTRA_HEADERS="{\"anthropic-version\":\"2023-06-01\"${GATEWAY_USER:+,\"user\":\"$GATEWAY_USER\"}}")
 
 if [ "$PLANE" = unified ]; then
   MCP_TOKEN="tok-$(date +%s)-$$"

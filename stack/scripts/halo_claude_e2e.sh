@@ -14,12 +14,15 @@
 #
 # Requires: patched axis (AXIS_BIN or on PATH), Node 22, claude CLI, and the
 # gateway env (ANTHROPIC_BASE_URL etc.) exported or in a file named by GW_ENV.
+# GATEWAY_USER, if set, is sent as the `user` header: an NTID, which the AMD LLM
+# Gateway requires from some applications.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
 [ -n "${GW_ENV:-}" ] && source "$GW_ENV"
+[ -n "${GATEWAY_USER:-}" ] && export ANTHROPIC_CUSTOM_HEADERS="${ANTHROPIC_CUSTOM_HEADERS:-}"$'\n'"user: $GATEWAY_USER"
 
 D=$(mktemp -d)
 export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
