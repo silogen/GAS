@@ -39,6 +39,7 @@ Validated on **AMD Strix Halo** (Ryzen AI Max+ 395), unprivileged.
 | [`tests/agent_harness_integrations/`](./tests/agent_harness_integrations/) | End-to-end demos of the gateway driving real agents (Claude Code, gaia) on real tasks. |
 | [`tests/router_test/`](./tests/router_test/), [`tests/lemonade_test/`](./tests/lemonade_test/) | Inference-plane A/B and telemetry verification suites. |
 | [`experiments/`](./experiments/) | Benchmarks: isolation latency and router tokenomics. |
+| [`CI.md`](./CI.md) | The two CI workflows, and how the Halo e2e tests run on a self-hosted runner on a Strix Halo node: the credentials it needs, setting up a node, operating it. |
 
 ## Prerequisites
 

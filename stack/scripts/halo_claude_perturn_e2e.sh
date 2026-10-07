@@ -82,6 +82,7 @@ E2E_ROOT="$ROOT" node "$ROOTDIR/scripts/verify_claude_perturn.mjs"
 rc=$?
 echo "--- proxy log tail ---"; tail -6 "$D/proxy.log" || true
 kill "$PROXY_PID" 2>/dev/null
-if [ $rc -ne 0 ]; then cp -r "$D" /tmp/perturn_fail 2>/dev/null; echo "(kept failure state in /tmp/perturn_fail)"; fi
+FAIL_DIR="${E2E_FAIL_DIR:-/tmp/perturn_fail}"
+if [ $rc -ne 0 ]; then cp -r "$D" "$FAIL_DIR" 2>/dev/null; echo "(kept failure state in $FAIL_DIR)"; fi
 rm -rf "$D"
 exit $rc

@@ -8,7 +8,8 @@ name: CI
 # with no GPU, no AXIS binary, no Lemonade server, no Splunk and no API keys.
 # The harnesses under tests/agent_harness_integrations/ and tests/lemonade_test/
 # need real hardware or real inference access, and the session-sandbox e2e
-# scripts need KVM, so they are deliberately out of scope.
+# scripts need KVM, so they are deliberately out of scope. The e2e tests that
+# need a Strix Halo node run in halo-e2e.yml, on a self-hosted runner.
 #
 # There is no `paths:` filter anywhere in this file on purpose. A workflow
 # skipped by a path filter leaves its required status check Pending forever and

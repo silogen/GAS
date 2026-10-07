@@ -77,6 +77,7 @@ E2E_ROOT="$ROOT" node "$ROOTDIR/scripts/verify_claude_perturn.mjs"
 rc=$?
 echo "--- gateway log tail ---"; grep -iE "turn|classified|minted" "$D/gw.log" | tail -6 || true
 kill "$GW_PID" 2>/dev/null
-if [ $rc -ne 0 ]; then cp -r "$D" /tmp/unified_fail 2>/dev/null; echo "(kept state in /tmp/unified_fail)"; fi
+FAIL_DIR="${E2E_FAIL_DIR:-/tmp/unified_fail}"
+if [ $rc -ne 0 ]; then cp -r "$D" "$FAIL_DIR" 2>/dev/null; echo "(kept state in $FAIL_DIR)"; fi
 rm -rf "$D"
 exit $rc

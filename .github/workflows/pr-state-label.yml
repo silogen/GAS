@@ -18,11 +18,12 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   pull_request_review:
     types: [submitted, dismissed]
-  # CI completing is what moves a pull request between merge-ready and blocked.
-  # This listens for the CI workflow specifically rather than for `check_suite`,
-  # because this workflow's own check suite would otherwise retrigger it.
+  # CI or Halo e2e completing is what moves a pull request between merge-ready
+  # and blocked. This listens for those workflows specifically rather than for
+  # `check_suite`, because this workflow's own check suite would otherwise
+  # retrigger it.
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Halo e2e]
     types: [completed]
   # When one pull request merges, others can start conflicting — and no event
   # fires on those pull requests, only this push to main. Hence the sweep.

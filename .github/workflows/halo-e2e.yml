@@ -1,0 +1,60 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: Halo e2e
+
+# The tests ci.yml leaves out because they need a Strix Halo node: real AXIS, a
+# real Claude Code agent, and the AMD LLM Gateway, which only answers inside
+# AMD's network. They run on a self-hosted runner on halo2 (label `halo2`), in an
+# account of its own. Every run builds AXIS and the stack from scratch, runs the
+# tests and deletes what it built. .github/scripts/halo-e2e.sh does all three,
+# sets up a node's account for the runner, and says which config file tells it
+# where the credentials are.
+#
+# There is one runner, so runs queue behind each other rather than overlap; the
+# tests listen on fixed ports. The repository is private and takes no pull
+# requests from forks, and the job skips one anyway, because it would run the
+# fork's code on a shared machine.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  halo2:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, halo2]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Clean build
+        run: .github/scripts/halo-e2e.sh build
+
+      - name: Halo e2e tests
+        run: .github/scripts/halo-e2e.sh test
+
+      - name: Upload the test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: halo-e2e-logs
+          path: ${{ runner.temp }}/halo-e2e/logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up
+        if: always()
+        run: .github/scripts/halo-e2e.sh cleanup
