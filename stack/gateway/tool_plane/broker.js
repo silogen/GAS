@@ -120,6 +120,10 @@ export function commitLineageStart(sink, { identity, env = {} } = {}) {
     if (presented) {
       const row = sink.leases()?.get(presented) ?? null;
       if (!row) {
+        // Presented id is not in STATE: unknown_lease, not mint. There is no
+        // derived root, so the env/wallet claim must not become the join key.
+        // lease_id stays the presented id; claimed_campaign_id stays a claim.
+        identity.lineage.campaign_id = null;
         return {
           ok: false,
           minted: false,
