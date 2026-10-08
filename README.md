@@ -161,16 +161,17 @@ Qwen3-Coder-30B on the APU ([`experiments/tokenomics_tau_bench/`](./experiments/
 | Net saving | **9.4% ($2.92)** | — |
 | Tasks solved | 36 / 50 | 38 / 50 |
 
-### GPU telemetry — where the inference energy goes
+### Device telemetry — where the inference energy goes
 
-Same 5 prompts through the gateway on a Strix Halo, local Qwen3-Coder-30B vs
+Same 5 prompts through the gateway on a Strix Halo, local Qwen3-8B vs
 frontier, `device_samples` at 1 s ([`experiments/gpu_telemetry/`](./experiments/gpu_telemetry/RESULTS.md)):
 
 | Metric | Local (iGPU) | Frontier |
 |--------|-------------:|---------:|
-| GPU busy during calls (avg) | **93%** | 0% |
-| APU package power during calls (avg) | **80 W** | 7 W |
-| Device energy above idle | **2384 J** (1.2 J / output token) | 28 J |
+| GPU busy during calls (avg) | **98%** | 0% |
+| CPU busy during calls (avg) | **8%** | 0.2% |
+| APU package power during calls (avg) | **93 W** | 6 W |
+| Device energy above idle | **4394 J** (2.2 J / output token) | 15 J |
 | `llm.request` with a `gpu` block | 5 / 5 | 0 / 5 |
 
 ## License

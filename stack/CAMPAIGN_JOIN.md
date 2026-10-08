@@ -130,7 +130,7 @@ The **standalone** inference proxy (`inference_plane/server.js`) has no lease gr
 
 Historical hashed payloads are not rewritten. Open backfills NULL join columns from existing lease lineage (and, for events, from `json_extract(data, …)` once). Pre-lineage rows stay NULL.
 
-## Halo (2026-10-08, `amd-halo`, overlay only)
+## Halo (2026-10-08, Strix Halo, overlay only)
 
 | Check | Result |
 |---|---|
