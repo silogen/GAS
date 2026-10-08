@@ -118,7 +118,7 @@ agent → run(command) → AXIS sandbox (sole enforcement) → SQLite audit even
 Lifecycle per session:
 
 ```
-axis.session_start   (once, on first tool call)
+axis.session_start   (once; unified daemon: first classified turn or tool call, standalone: first tool call)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
@@ -552,9 +552,16 @@ prompt and completion text are **never** stored — only their character counts.
   "policy": { "id": "inference-proxy", "source": "local-control" },
   "campaign_id": "<root-lease-id>",
   "lease_id": "<acting-lease-id>",
+  "attributes": {
+    "gen_ai.operation.name": "chat", "gen_ai.provider.name": "lemonade",
+    "gen_ai.request.model": "Qwen3-8B-GGUF", "gen_ai.response.model": "Qwen3-8B-GGUF",
+    "gen_ai.usage.input_tokens": 41, "gen_ai.usage.output_tokens": 12,
+    "gen_ai.response.finish_reasons": ["end_turn"],
+    "execution_location": "deskside", "axis.turn": 3
+  },
   "request": { "seq": 0, "model": "Qwen3-8B-GGUF", "endpoint": "/v1/messages", "stream": true, "messages": 2, "prompt_chars": 148 },
   "decision": "allow",
-  "routing": null,
+  "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null },
   "gpu": null,
   "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "completion_chars": 63, "stop_reason": "end_turn" }
 }
@@ -564,22 +571,44 @@ prompt and completion text are **never** stored — only their character counts.
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `time` | number (epoch s) | written when the call ends; start is `time − result.duration_ms / 1000` |
 | `request.seq` | integer | 0-based per session |
-| `request.model` | string | model id served |
+| `request.model` | string | model sent upstream: `FRONTIER_MODEL` when escalated, else the client's model |
 | `request.endpoint` | string | `/v1/messages` or `/v1/chat/completions` |
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
-| `decision` | string | `allow` \| `unknown` |
-| `result.status` | integer | upstream HTTP status |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) |
+| `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
-| `routing` | object \| null | semantic router decision (null when router disabled) |
+| `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off |
+| `routing.enabled` | boolean | semantic router configured |
+| `routing.reachable` | boolean | router answered; `false` when off, on error or timeout, or with no prompt text |
+| `routing.selected_model` | string \| null | model the router recommended; kept when the call stayed local anyway |
+| `routing.decision`, `routing.complexity` | string \| null | router labels; `decision` is `forced-frontier` under `LEMON_FORCE_FRONTIER=1` |
+| `routing.upstream` | string | base URL the call was sent to |
+| `routing.classify_ms` | integer \| null | router round trip |
+| `attributes."gen_ai.request.model"` | string | model the client asked for |
+| `attributes."gen_ai.response.model"` | string | same as `request.model` |
+| `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` |
+| `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens` |
+| `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier` |
+| `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
+
+**Routing never retries.** The router fails open: off, unreachable, or erroring
+means `local`. A frontier recommendation without a frontier key also runs
+`local`; `routing.selected_model` still names the frontier model. A failed
+upstream call is not retried on the other tier; it is `decision=unknown`.
+
+**Tokens are measured, not estimated.** They are the upstream's reported
+usage; `null` when the upstream reports none (`0` on the opt-in local
+Anthropic→OpenAI translation path). Total is input + output and is not stored.
 
 ### 6.3 SQL queries — inference plane
 
@@ -603,7 +632,7 @@ FROM events WHERE session='cc-lemon' ORDER BY id;
 
 -- tier mix
 SELECT json_extract(data, '$.routing.tier'), COUNT(*)
-FROM events WHERE event='llm.request' AND json_extract(data, '$.routing') IS NOT NULL GROUP BY 1;
+FROM events WHERE event='llm.request' GROUP BY 1;
 ```
 
 ### 6.4 Routing response headers (`x-lemon-*`)
@@ -614,6 +643,30 @@ FROM events WHERE event='llm.request' AND json_extract(data, '$.routing') IS NOT
 | `x-lemon-tier` | `local` \| `frontier` |
 | `x-lemon-selected-model` | model name |
 | `x-lemon-complexity` | e.g. `needs_reasoning:hard` |
+
+### 6.5 Tokenomics record
+
+One `llm.request` is one measured request record. Where each item lives:
+
+| Item | Field |
+|------|-------|
+| Local or cloud execution | `routing.tier` / `attributes.execution_location` |
+| Requested / resolved model | `attributes."gen_ai.request.model"` / `request.model` |
+| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum |
+| User | `identity.user` (trust level in `identity.user_source`) |
+| Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
+| Outcome, error | `decision`, `result.status`, `result.stop_reason` |
+| Fallback | `routing.reachable=false` (router off or failed), or `routing.selected_model` is the frontier model while `routing.tier=local` (no frontier key) (§6.2) |
+| Measurement source | `ingest_source`, `identity.device_id`; tokens are upstream-reported |
+| Sequence | `request.seq` (per session), `event_id` |
+| Schema version | `schema_version` |
+| Session, turn, piece of work | `identity.session`, `trace_id`, `campaign_id` |
+
+Not emitted: an agent or workload id, and an explicit fallback reason field.
+One gateway session serves one agent client: join `identity.session` to that
+session's `axis.toolcall` `harness.client` / `harness.client_version` (§4).
+An agent id can be added as a new field once its source is agreed, for
+example the id in the DefenseClaw agent inventory.
 
 ---
 
@@ -664,8 +717,8 @@ FROM events WHERE json_extract(data, '$.trace_id') = '4bf92f…' ORDER BY id;
 ```
 amdgpu sysfs → sampleGpu() → llm.request.gpu (per local call, events)
                            → device_samples.gpu_*  (every interval, own chain)
-amdgpu gpu_metrics (APU)   → device_samples.npu_*, cpu_power/temp/mhz, throttle
-/proc, statfs              → device_samples.cpu_busy_percent, mem_*, disk_*, uptime_s
+amdgpu gpu_metrics (APU)   → device_samples.npu_*, cpu_power_w, cpu_mhz, throttle
+k10temp, /proc, statfs     → device_samples.cpu_temp_c, cpu_busy_percent, mem_*, disk_*, uptime_s
 ```
 
 ### 9.1 Source
@@ -880,7 +933,8 @@ Open migrates NULL `events.campaign_id` / `events.lease_id` from
 | Key | Meaning |
 |-----|---------|
 | `campaign_id` | Whole piece of work (root `lease_id`) |
-| `lease_id` | Whose authority this row used |
+| `lease_id` | Whose authority this row used (this turn's child on `llm.request` / `device_samples`, §10) |
+| `trace_id` | One user turn, both planes (§8) |
 | `command_id` | One apply-once action |
 | `handle_id` | One accepted run |
 | `identity.session` | Conversation, not a capability |
@@ -1018,6 +1072,12 @@ store with the same query.
   event, `source` = `ingest_source`, `host` = `identity.device_id`, and a
   sourcetype per family (`axis:toolcall`, `axis:session`, `axis:llm`,
   `axis:event`, and `axis:cc_hook` for the hook's events, §15).
+- **What reaches Splunk.** Only `events` rows (their `data`). `device_samples`,
+  `leases`, `authority_history`, and the other STATE tables stay in the ledger,
+  as do the derived attribution columns (§10). `campaign_id` / `lease_id` still
+  reach Splunk inside each `axis.toolcall` and `llm.request` `data`; per-call
+  GPU use is `llm.request.gpu` (§9.2). Which further ledger data to index is
+  the Splunk owner's choice.
 - **Delivered means accepted.** `flush()` sends the queued events in batches.
   With a token that has indexer acknowledgement, an event counts as delivered
   once Splunk says it is indexed. Transient failures are retried; a refused

@@ -138,9 +138,11 @@ Historical hashed payloads are not rewritten. Open backfills NULL join columns f
 | Full `gateway/**/*.test.js` | 546 pass / 5 fail (`amd_rules` corpus, two publish-freeze tests, flask-5014) — unrelated |
 | `platforms/halo/run.sh` `RUN_CC=0` | **12/13** (the 1 fail is the full unit-suite check). Functional stages passed |
 
-**Tool plane** (`artifacts/audit.db`): `axis.session_start` and `axis.toolcall` share `41243473-0807-41dc-8b36-5da3babd5c18`. Stage 5 `llm.request` has no lease (standalone proxy). `gpu_samples` empty (no sampler).
+These two notes are from that overlay run, when samples still lived in `gpu_samples` and attribution was columns-only. Current schema is `device_samples` with `lease_id` / `campaign_id` / `user` in `data`.
 
-**Unified daemon** (`artifacts/lineage-gpu.db`, 1s sampler): `axis.session_start` and `llm.request` share `229f5199-d7fd-4fc4-8cc0-84857d070fbc`. GPU: early ticks unbound (`user=test`); after bind, ticks carry that root; `campaign_id` not in `data`; sample chain ok.
+**Tool plane** (`artifacts/audit.db`): `axis.session_start` and `axis.toolcall` share `41243473-0807-41dc-8b36-5da3babd5c18`. Stage 5 `llm.request` has no lease (standalone proxy). No device sampler on that path, so no sample rows.
+
+**Unified daemon** (`artifacts/lineage-gpu.db`, 1s sampler): `axis.session_start` and `llm.request` share `229f5199-d7fd-4fc4-8cc0-84857d070fbc`. GPU: early ticks unbound (`user=test`); after bind, ticks carry that root; sample chain ok.
 
 ## Aggregation example
 

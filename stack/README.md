@@ -143,7 +143,10 @@ stack/
       translate.js          Anthropic ⇄ OpenAI body translation for mixed upstreams
       otel.js               OTEL envelope + GenAI (gen_ai.*) span attributes
       gpu.js                amdgpu-sysfs GPU sampling for local inference (busy/mem/power/energy)
-      test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
+      gpu_metrics.js        APU gpu_metrics table: NPU, CPU power/clock, throttle
+      host_metrics.js       /proc + k10temp + statfs: CPU busy/temp, memory, disk, uptime
+      device_sampler.js     continuous device_samples ticks (unified daemon)
+      test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU, device)
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
