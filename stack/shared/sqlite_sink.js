@@ -40,7 +40,7 @@
 //   publish_grants — EffectGrant rows. Git adapter one: dest + precondition
 //   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
 //   verifiability / reversibility from the descriptor, not the caller.
-//   apply_receipt is apply outcome (applied|stale), not the run/MCP receipt.
+//   apply_receipt is apply outcome (applied|stale|rejected), not the run/MCP receipt.
 //   gpu_samples, npu_samples — GPU sampler ticks; own chains; not events.
 //     lease_id / campaign_id / user are derived attribution columns, same
 //     rule as events.campaign_id (indexed join, not in the chain). They are
@@ -537,7 +537,7 @@ export class SqliteSink {
       if (existing.consumed_at) {
         return { ok: false, reason: "already_consumed", grant: existing };
       }
-      const stamped = stampApplyReceipt(receipt?.status);
+      const stamped = stampApplyReceipt(receipt?.status, { summary: receipt?.summary });
       if (!stamped) {
         return { ok: false, reason: "invalid_grant", grant: existing };
       }

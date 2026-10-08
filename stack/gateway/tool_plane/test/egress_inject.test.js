@@ -271,7 +271,7 @@ test("githubFetchRef fetches dest URL into a per-command tip ref", async () => {
   assert.equal(args[5], "+refs/heads/main:refs/gas-dest/C1");
 });
 
-test("interpretPushPorcelain: exit 0 is applied; ! on dest is stale; else network", () => {
+test("interpretPushPorcelain: exit 0 is applied; stale info vs remote reject vs network", () => {
   const sha = "a".repeat(40);
   const dst = "refs/heads/main";
   assert.deepEqual(
@@ -280,15 +280,28 @@ test("interpretPushPorcelain: exit 0 is applied; ! on dest is stale; else networ
       stdout: `*\t${sha}:${dst}\t[new branch]\n`,
       stderr: "remote: stale info is a red herring\n",
     }, "main"),
-    { ok: true, stale: false },
+    { ok: true, stale: false, rejected: false, summary: "[new branch]" },
   );
   assert.deepEqual(
     interpretPushPorcelain({
       code: 1,
-      stdout: `!\t${sha}:${dst}\t[rejected] (cannot lock ref)\n`,
+      stdout: `!\t${sha}:${dst}\t[rejected] (stale info)\n`,
       stderr: "",
     }, "main"),
-    { ok: false, stale: true },
+    { ok: false, stale: true, rejected: false, summary: "[rejected] (stale info)" },
+  );
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 1,
+      stdout: `!\t${sha}:${dst}\t[remote rejected] (pre-receive hook declined)\n`,
+      stderr: "",
+    }, "main"),
+    {
+      ok: false,
+      stale: false,
+      rejected: true,
+      summary: "[remote rejected] (pre-receive hook declined)",
+    },
   );
   assert.deepEqual(
     interpretPushPorcelain({
@@ -296,6 +309,6 @@ test("interpretPushPorcelain: exit 0 is applied; ! on dest is stale; else networ
       stdout: "",
       stderr: "fatal: unable to access: Could not resolve host",
     }, "main"),
-    { ok: false, stale: false },
+    { ok: false, stale: false, rejected: false, summary: null },
   );
 });

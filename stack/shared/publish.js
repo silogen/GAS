@@ -19,8 +19,8 @@
 // Fetch/auth/unreachable fail closed: no grant, no push.
 // Slot consumption is separate: spend the grant row so this object cannot
 // fire a different effect. A spent grant is a no-op only when apply landed
-// (apply_receipt.status=applied). Stale dest spends the slot and does not
-// land; replay of that row is not "Everything up-to-date".
+// (apply_receipt.status=applied). Stale dest and remote reject both spend
+// the slot and do not land; replay of those rows is not "Everything up-to-date".
 // (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
 // apply — Q3, interim; deskside target is helper + microVM.
 
@@ -490,8 +490,8 @@ export async function pushGrantedSha({
   if (typeof consumeGrant !== "function") {
     return { ok: false, reason: "grant_mismatch", result: null };
   }
-  // Spent slot: replay is a Git no-op only if apply landed. A stale spend
-  // did not move dest; do not report up-to-date. Missing receipt fail-closed.
+  // Spent slot: replay is a Git no-op only if apply landed. Stale dest and
+  // remote reject did not land; do not report up-to-date. Missing receipt fail-closed.
   if (grant.consumed_at) {
     const status = grant.apply_receipt?.status;
     if (status === APPLY_STATUS.applied) {
@@ -499,6 +499,9 @@ export async function pushGrantedSha({
     }
     if (status === APPLY_STATUS.stale) {
       return { ok: false, reason: "stale_dest", result: null };
+    }
+    if (status === APPLY_STATUS.rejected) {
+      return { ok: false, reason: "dest_rejected", result: null };
     }
     return { ok: false, reason: "already_consumed", result: null };
   }
@@ -522,18 +525,31 @@ export async function pushGrantedSha({
   }
   const result = injected.result;
   const verdict = interpretPushPorcelain(result, grant.ref);
-  // Applied and stale both spend the slot: dest moved means this object cannot
-  // land on the reviewed tip. Network/auth failure leaves the row reusable.
-  if (verdict.ok || verdict.stale) {
+  // Applied, stale, and rejected spend the slot: this object cannot land on
+  // the reviewed tip. Network/auth failure leaves the row reusable.
+  const status = verdict.ok
+    ? APPLY_STATUS.applied
+    : verdict.stale
+      ? APPLY_STATUS.stale
+      : verdict.rejected
+        ? APPLY_STATUS.rejected
+        : null;
+  if (status) {
     const spent = consumeGrant(grant.command_id, {
-      status: verdict.stale ? APPLY_STATUS.stale : APPLY_STATUS.applied,
+      status,
+      summary: verdict.summary,
     });
     if (verdict.ok && spent?.ok === false && spent?.reason !== "already_consumed") {
       return { ok: false, reason: spent?.reason || "consume_failed", result };
     }
   }
   if (!verdict.ok) {
-    return { ok: false, reason: verdict.stale ? "stale_dest" : "push_failed", result };
+    const reason = verdict.stale
+      ? "stale_dest"
+      : verdict.rejected
+        ? "dest_rejected"
+        : "push_failed";
+    return { ok: false, reason, result };
   }
   return { ok: true, reason: null, result };
 }

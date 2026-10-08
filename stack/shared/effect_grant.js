@@ -9,8 +9,9 @@
 // apply is the only place a sealed credential handle is unsealed, and the
 // only place the CAS is honored. Git push is adapter one.
 // apply_receipt is not the run/MCP receipt: it records whether apply landed
-// (applied) or the dest CAS failed (stale). Slot spend without that status
-// makes replay look like a successful no-op.
+// (applied), dest CAS failed (stale), or dest was unchanged and the remote
+// refused the object (rejected). Slot spend without that status makes replay
+// look like a successful no-op.
 //
 // Verifiability is what the broker can independently establish:
 //   verification — artifact is content-addressed and re-derivable (git, OCI)
@@ -38,11 +39,21 @@ export const REVERSIBILITY = Object.freeze({
   irreversible: "irreversible",
 });
 
-/** Outcome of apply. Not a run receipt. Replay of applied is a no-op; stale is not. */
+/** Outcome of apply. Not a run receipt. Replay of applied is a no-op;
+ *  stale (dest moved) and rejected (policy/hook) are not. */
 export const APPLY_STATUS = Object.freeze({
   applied: "applied",
   stale: "stale",
+  rejected: "rejected",
 });
+
+function isApplyStatus(status) {
+  return (
+    status === APPLY_STATUS.applied ||
+    status === APPLY_STATUS.stale ||
+    status === APPLY_STATUS.rejected
+  );
+}
 
 export const GIT_PUSH_DESCRIPTOR = Object.freeze({
   effect_type: EFFECT_TYPE.gitPush,
@@ -71,9 +82,12 @@ export function stampEffectDescriptor(grant, descriptor) {
   };
 }
 
-export function stampApplyReceipt(status) {
-  if (status !== APPLY_STATUS.applied && status !== APPLY_STATUS.stale) return null;
-  return { status, at: Date.now() / 1000 };
+export function stampApplyReceipt(status, { summary } = {}) {
+  if (!isApplyStatus(status)) return null;
+  const receipt = { status, at: Date.now() / 1000 };
+  const s = String(summary || "").trim();
+  if (s) receipt.summary = s.slice(0, 240);
+  return receipt;
 }
 
 export function parseApplyReceipt(raw) {
@@ -87,8 +101,13 @@ export function parseApplyReceipt(raw) {
     }
   }
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
-  if (obj.status !== APPLY_STATUS.applied && obj.status !== APPLY_STATUS.stale) return null;
+  if (!isApplyStatus(obj.status)) return null;
   const ts = Number(obj.at);
   if (!Number.isFinite(ts) || ts <= 0) return null;
-  return { status: obj.status, at: ts };
+  const out = { status: obj.status, at: ts };
+  if (obj.summary != null && obj.summary !== "") {
+    const s = String(obj.summary).trim().slice(0, 240);
+    if (s) out.summary = s;
+  }
+  return out;
 }

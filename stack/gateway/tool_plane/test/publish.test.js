@@ -465,14 +465,24 @@ test("descriptorFor: git.push is adapter one; unknown type is closed", () => {
   assert.equal(descriptorFor("sql.update"), null);
 });
 
-test("apply receipt: only applied or stale; stored at is required", () => {
+test("apply receipt: applied, stale, or rejected; stored at is required", () => {
   const stamped = stampApplyReceipt(APPLY_STATUS.applied);
   assert.equal(stamped.status, APPLY_STATUS.applied);
   assert.ok(stamped.at > 0);
+  assert.equal(stamped.summary, undefined);
   assert.equal(stampApplyReceipt("replay"), null);
   assert.equal(parseApplyReceipt(JSON.stringify(stamped)).status, APPLY_STATUS.applied);
   assert.equal(parseApplyReceipt({ status: APPLY_STATUS.stale }), null);
   assert.equal(parseApplyReceipt({ status: APPLY_STATUS.stale, at: 1 }).status, APPLY_STATUS.stale);
+  const rejected = stampApplyReceipt(APPLY_STATUS.rejected, {
+    summary: "[remote rejected] (pre-receive hook declined)",
+  });
+  assert.equal(rejected.status, APPLY_STATUS.rejected);
+  assert.equal(rejected.summary, "[remote rejected] (pre-receive hook declined)");
+  assert.equal(
+    parseApplyReceipt(JSON.stringify(rejected)).summary,
+    "[remote rejected] (pre-receive hook declined)",
+  );
 });
 
 function githubPublishLease() {
@@ -584,6 +594,7 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
     consumeGrant: (_id, receipt) => {
       consumed += 1;
       assert.equal(receipt.status, APPLY_STATUS.stale);
+      assert.equal(receipt.summary, "[rejected] (stale info)");
       return { ok: true, reason: null };
     },
     egressForward: async () => ({
@@ -649,6 +660,65 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
   });
   assert.equal(staleReplay.ok, false);
   assert.equal(staleReplay.reason, "stale_dest");
+  assert.equal(forwarded, 0);
+
+  consumed = 0;
+  const hook = await pushGrantedSha({
+    grant: grantRow(),
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-HOOK",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: (_id, receipt) => {
+      consumed += 1;
+      assert.equal(receipt.status, APPLY_STATUS.rejected);
+      assert.equal(receipt.summary, "[remote rejected] (pre-receive hook declined)");
+      return { ok: true, reason: null };
+    },
+    egressForward: async () => ({
+      code: 1,
+      stdout: `!\t${sha}:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n`,
+      stderr: "",
+      stdoutRaw: `!\t${sha}:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n`,
+      stderrRaw: "",
+    }),
+  });
+  assert.equal(hook.ok, false);
+  assert.equal(hook.reason, "dest_rejected");
+  assert.equal(consumed, 1);
+
+  forwarded = 0;
+  const hookReplay = await pushGrantedSha({
+    grant: {
+      ...grantRow(),
+      consumed_at: 1,
+      apply_receipt: {
+        status: APPLY_STATUS.rejected,
+        at: 1,
+        summary: "[remote rejected] (pre-receive hook declined)",
+      },
+    },
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-HOOK-REPLAY",
+    env: { GITHUB_PAT: "tok" },
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: false, reason: "already_consumed" };
+    },
+    egressForward: async () => {
+      forwarded += 1;
+      return { code: 0, stdout: "pushed", stderr: "" };
+    },
+  });
+  assert.equal(hookReplay.ok, false);
+  assert.equal(hookReplay.reason, "dest_rejected");
   assert.equal(forwarded, 0);
 
   consumed = 0;

@@ -877,6 +877,54 @@ test("handleRun: stale dest spends the grant and does not land", async () => {
     assert.equal(row.effect_type, "git.push");
     assert.ok(row.consumed_at);
     assert.equal(JSON.parse(row.apply_receipt).status, "stale");
+    assert.equal(JSON.parse(row.apply_receipt).summary, "[rejected] (stale info)");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: remote reject spends the grant as rejected, not stale", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "egress-reject-"));
+  const stateRoot = join(dir, "state");
+  let forwarded = 0;
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const exported = await exportMarker(dir, sink, stateRoot);
+    assert.equal(exported.ran, true);
+    const out = await handleRun({
+      command: "git push origin main",
+      identity: childIdentity("sess-pub", "L-PUB", "L-ROOT"),
+      seq: 0,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: publishEnv(dir),
+      stateRoot,
+      approver: "ops",
+      exec: noExec,
+      destFetch: destFetchMissing(),
+      egressForward: async () => {
+        forwarded += 1;
+        return {
+          code: 1,
+          stdout: `!\t${"a".repeat(40)}:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n`,
+          stderr: "",
+          stdoutRaw: `!\t${"a".repeat(40)}:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n`,
+          stderrRaw: "",
+        };
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(forwarded, 1);
+    assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    sink.close();
+    const db = new Database(join(dir, "audit.db"));
+    const row = db.prepare("SELECT consumed_at, apply_receipt FROM publish_grants").get();
+    db.close();
+    assert.ok(row.consumed_at);
+    const receipt = JSON.parse(row.apply_receipt);
+    assert.equal(receipt.status, "rejected");
+    assert.equal(receipt.summary, "[remote rejected] (pre-receive hook declined)");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

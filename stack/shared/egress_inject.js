@@ -113,22 +113,38 @@ export function interpretDestFetch({ code, stderr, stdout } = {}) {
 
 const DEFAULT_DEST_TIP = "refs/gas-dest/tip";
 
-/** Porcelain push: exit 0 is applied. `!` on our dest ref is stale CAS.
- *  Any other failure is network/auth (slot stays live). */
-export function interpretPushPorcelain({ code, stdout, stderr } = {}, ref) {
+const STALE_INFO = /\[rejected\] \(stale info\)/i;
+
+function porcelainLineForRef(text, ref) {
   const dst = qualifyHeadsRef(ref);
-  const exit = code ?? 1;
-  if (exit === 0) return { ok: true, stale: false };
-  const lines = `${stdout || ""}\n${stderr || ""}`.split(/\r?\n/);
-  for (const line of lines) {
+  for (const line of String(text || "").split(/\r?\n/)) {
     const m = /^( |[*+=!-])\t([^\t]+)\t(.*)$/.exec(line);
-    if (!m || m[1] !== "!") continue;
+    if (!m) continue;
     const spec = m[2];
     const colon = spec.lastIndexOf(":");
     const to = colon === -1 ? spec : spec.slice(colon + 1);
-    if (to === dst || to === String(ref || "")) return { ok: false, stale: true };
+    if (to === dst || to === String(ref || "")) {
+      return { flag: m[1], summary: m[3] || "" };
+    }
   }
-  return { ok: false, stale: false };
+  return null;
+}
+
+/** Porcelain push: exit 0 is applied. `!` + `[rejected] (stale info)` is dest
+ *  CAS. Any other `!` on our dest ref is remote reject (hook/policy). Other
+ *  failures are network/auth (slot stays live). */
+export function interpretPushPorcelain({ code, stdout, stderr } = {}, ref) {
+  const exit = code ?? 1;
+  const hit = porcelainLineForRef(`${stdout || ""}\n${stderr || ""}`, ref);
+  const summary = hit?.summary || null;
+  if (exit === 0) return { ok: true, stale: false, rejected: false, summary };
+  if (hit?.flag === "!") {
+    if (STALE_INFO.test(hit.summary)) {
+      return { ok: false, stale: true, rejected: false, summary };
+    }
+    return { ok: false, stale: false, rejected: true, summary };
+  }
+  return { ok: false, stale: false, rejected: false, summary: null };
 }
 
 /**
