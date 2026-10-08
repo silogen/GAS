@@ -2,19 +2,24 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Continuous GPU sampling, independent of inference traffic.
+// Continuous device sampling, independent of inference traffic.
 //
 // `llm.request.gpu` only covers the seconds a local Lemonade call is in flight.
-// This sampler reads the same amdgpu sysfs counters (via sampleGpu) on a fixed
-// interval for as long as the gateway runs, whether or not any request is served,
-// and hands each tick to the ledger sink, which appends it to `gpu_samples`
-// (and `npu_samples` on an APU) in AUDIT_DB. Those tables are ledger tables with
-// their own hash chains (shared/device_samples.js), not events. A bound lease
-// is stamped as derived attribution columns (lease_id / user), same rule as
-// events.campaign_id. campaign_id is derived by the sink from the lease graph.
+// This sampler reads the node on a fixed interval for as long as the gateway
+// runs, whether or not any request is served, and hands each tick to the
+// ledger sink, which appends one row to `device_samples` in AUDIT_DB: a ledger
+// table with its own hash chain (shared/device_samples.js), not events. A
+// bound lease is stamped as attribution (lease_id / user); campaign_id is
+// derived by the sink from the lease graph.
 //
-// On an APU, `gpu_metrics` (gpu_metrics.js) also gives the throttle column and
-// the NPU row; elsewhere throttle is null and no NPU row is written.
+// Sources per tick:
+//   GPU      amdgpu sysfs (gpu.js); null columns without an AMD GPU
+//   NPU, CPU power / clock, throttle
+//            amdgpu gpu_metrics, APU layout only (gpu_metrics.js)
+//   CPU busy / temperature, memory, disk, uptime
+//            /proc, k10temp hwmon and statfs (host_metrics.js); the
+//            gpu_metrics core temperature is the fallback
+//            for CPU temperature
 //
 // Config:
 //   GPU_SAMPLE_INTERVAL_MS   default 30000; 0 disables the sampler
@@ -23,6 +28,7 @@
 
 import { sampleGpu } from "./gpu.js";
 import { readApuMetrics, throttledSince } from "./gpu_metrics.js";
+import { cpuBusySince, readHostMetrics } from "./host_metrics.js";
 import { GPU_SAMPLE_FIELDS } from "../../shared/device_samples.js";
 
 const DEFAULT_INTERVAL_MS = 30_000;
@@ -41,32 +47,36 @@ export function samplerConfig(env = process.env) {
 /**
  * Start sampling into the ledger `sink` (SqliteSink). Returns
  * { running, tick, stop }. Never throws: a disabled sampler, a sink without
- * recordDeviceSample, or a host with no AMD GPU all return a stopped handle,
- * and a failed tick is logged and skipped.
+ * recordDeviceSample, or a node where neither the GPU nor /proc is readable
+ * all return a stopped handle, and a failed tick is logged and skipped.
  *
- * `sample`, `metrics` and `now` are injectable for tests.
+ * `sample`, `metrics`, `host` and `now` are injectable for tests.
  * `identity` is read each tick: after bindLease, lease_id and user are
  * copied onto the row. campaign_id is not taken from identity.
+ * `diskPath` picks the filesystem for the disk columns (the ledger's).
  */
-export function startGpuSampler({
+export function startDeviceSampler({
   sink,
   deviceId = null,
   identity = null,
   env = process.env,
+  diskPath = ".",
   sample = () => sampleGpu(env),
   metrics = (device) => readApuMetrics(device),
+  host = () => readHostMetrics({ diskPath }),
   now = () => Date.now() / 1000,
-  log = (...a) => console.error("[gpu-sampler]", ...a),
+  log = (...a) => console.error("[device-sampler]", ...a),
 } = {}) {
   const { intervalMs } = samplerConfig(env);
   const stopped = { running: false, tick: () => false, stop: () => {} };
   if (!intervalMs || typeof sink?.recordDeviceSample !== "function") return stopped;
-  if (!sample()) {
-    log("no readable AMD GPU; sampler not started");
+  if (!sample() && !host()?.cpu_times) {
+    log("no readable AMD GPU or /proc; sampler not started");
     return stopped;
   }
 
   let lastThrottle = null;
+  let lastCpu = null;
   function attribution() {
     const user = identity?.user ?? null;
     if (!identity?.lineageBound || !identity.lineage?.lease_id) {
@@ -77,15 +87,21 @@ export function startGpuSampler({
   function tick() {
     try {
       const s = sample();
-      if (!s) return false;
-      const m = metrics(s.device);
-      const base = { time: now(), device_id: deviceId, interval_s: intervalMs / 1000 };
-      const gpu = { ...base };
-      for (const c of GPU_SAMPLE_FIELDS) gpu[c] = s[c] ?? null;
-      gpu.throttle = throttledSince(lastThrottle, m?.throttle);
+      const m = s ? metrics(s.device) : null;
+      const { cpu_times, cpu_temp_c, ...h } = host() ?? {};
+      const row = { time: now(), device_id: deviceId, interval_s: intervalMs / 1000 };
+      for (const f of GPU_SAMPLE_FIELDS) row[`gpu_${f}`] = s?.[f] ?? null;
+      row.throttle = throttledSince(lastThrottle, m?.throttle);
       lastThrottle = m?.throttle ?? null;
-      const npu = m ? { ...base, busy_percent: m.npu_busy_percent, power_w: m.npu_power_w } : null;
-      return sink.recordDeviceSample({ gpu, npu, ...attribution() });
+      row.npu_busy_percent = m?.npu_busy_percent ?? null;
+      row.npu_power_w = m?.npu_power_w ?? null;
+      row.cpu_busy_percent = cpuBusySince(lastCpu, cpu_times);
+      lastCpu = cpu_times ?? null;
+      row.cpu_power_w = m?.cpu_power_w ?? null;
+      row.cpu_temp_c = cpu_temp_c ?? m?.cpu_temp_c ?? null;
+      row.cpu_mhz = m?.cpu_mhz ?? null;
+      Object.assign(row, h);
+      return sink.recordDeviceSample({ ...row, ...attribution() });
     } catch (e) {
       log("sample failed:", e.message || e);
       return false;
@@ -95,7 +111,7 @@ export function startGpuSampler({
   tick();
   const timer = setInterval(tick, intervalMs);
   timer.unref?.();
-  log(`sampling every ${intervalMs / 1000}s into the ledger (gpu_samples, npu_samples)`);
+  log(`sampling every ${intervalMs / 1000}s into the ledger (device_samples)`);
 
   let open = true;
   return {

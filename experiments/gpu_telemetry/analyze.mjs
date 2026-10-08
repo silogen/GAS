@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Analyze one run.sh output dir: per-arm, per-phase GPU stats from gpu_samples,
+// Analyze one run.sh output dir: per-arm, per-phase GPU stats from device_samples,
 // per-call stats from llm.request, and a timeline chart.
 //
 //   node analyze.mjs <out-dir>
@@ -55,7 +55,13 @@ const timeline = [];
 
 for (const arm of arms) {
   const db = new Database(join(out, `${arm}.db`), { readonly: true });
-  const samples = db.prepare("SELECT * FROM gpu_samples ORDER BY time").all();
+  const samples = db
+    .prepare(
+      `SELECT time, interval_s, gpu_busy_percent AS busy_percent, gpu_power_w AS power_w,
+              gpu_temp_c AS temp_c, gpu_sclk_mhz AS sclk_mhz
+       FROM device_samples ORDER BY time`,
+    )
+    .all();
   const reqs = db
     .prepare("SELECT data FROM events WHERE event = 'llm.request' ORDER BY id")
     .all()
@@ -137,7 +143,7 @@ const panels = [
 const svg = [];
 svg.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" font-family="sans-serif" font-size="12">`);
 svg.push(`<rect width="${W}" height="${H}" fill="#fff"/>`);
-svg.push(`<text x="${ML}" y="22" font-size="14" font-weight="bold">gpu_samples timeline — ${meta.host ?? ""}: local Lemonade vs frontier (${meta.n} calls each)</text>`);
+svg.push(`<text x="${ML}" y="22" font-size="14" font-weight="bold">device_samples GPU timeline — ${meta.host ?? ""}: local Lemonade vs frontier (${meta.n} calls each)</text>`);
 for (const p of panels) {
   const y = (v) => p.top + PH - (v / p.yMax) * PH;
   svg.push(`<rect x="${ML}" y="${p.top}" width="${W - ML - MR}" height="${PH}" fill="none" stroke="#999"/>`);

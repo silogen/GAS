@@ -12,7 +12,7 @@
 #   local    : gateway -> Lemonade on the iGPU (LEMON_TRANSLATE_LOCAL=1)
 #   frontier : gateway -> Anthropic-compatible frontier (LEMON_FORCE_FRONTIER=1)
 #
-# Each arm gets its own AUDIT_DB, so its gpu_samples (continuous, 1 s) and its
+# Each arm gets its own AUDIT_DB, so its device_samples (continuous, 1 s) and its
 # llm.request events (per call) are separate. Phase boundaries go to
 # $OUT/phases.json; analyze.mjs turns all of it into summary.md + timeline.svg.
 #

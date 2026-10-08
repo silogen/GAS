@@ -164,7 +164,7 @@ Qwen3-Coder-30B on the APU ([`experiments/tokenomics_tau_bench/`](./experiments/
 ### GPU telemetry — where the inference energy goes
 
 Same 5 prompts through the gateway on a Strix Halo, local Qwen3-Coder-30B vs
-frontier, `gpu_samples` at 1 s ([`experiments/gpu_telemetry/`](./experiments/gpu_telemetry/RESULTS.md)):
+frontier, `device_samples` at 1 s ([`experiments/gpu_telemetry/`](./experiments/gpu_telemetry/RESULTS.md)):
 
 | Metric | Local (iGPU) | Frontier |
 |--------|-------------:|---------:|

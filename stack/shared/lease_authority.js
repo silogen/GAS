@@ -237,8 +237,6 @@ const CAMPAIGN_JOIN = {
   envelopes: "writer_lease_id",
   publish_grants: "lease_id",
   publish_exports: "lease_id",
-  gpu_samples: "lease_id",
-  npu_samples: "lease_id",
 };
 
 function tableExists(db, name) {

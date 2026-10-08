@@ -24,7 +24,7 @@ leases (tree)                    events / STATE / GPU (rows)
 root L-ROOT  ← campaign_id       session_start.campaign_id = L-ROOT
   └─ L-CHILD                     toolcall.campaign_id      = L-ROOT
        └─ …                      llm.request.campaign_id   = L-ROOT
-                                 gpu_samples.campaign_id   = L-ROOT   (after bind)
+                                 device_samples.campaign_id = L-ROOT  (after bind)
 ```
 
 `lease_id` on a row is **who acted**. `campaign_id` is **which piece of work** that action belonged to. Several leases share one campaign. `identity.session` is the conversation, not a capability — do not use session as the campaign join.
@@ -54,8 +54,8 @@ SELECT writer_lease_id, name, campaign_id FROM envelopes WHERE campaign_id = :c;
 SELECT grant_id, lease_id, campaign_id FROM publish_grants WHERE campaign_id = :c;
 
 -- 5. Device utilization attributed to this campaign (NULL = unbound / idle)
-SELECT time, lease_id, campaign_id, user, busy_percent, power_w
-FROM gpu_samples WHERE campaign_id = :c ORDER BY id;
+SELECT time, lease_id, campaign_id, user, gpu_busy_percent, cpu_busy_percent, gpu_power_w
+FROM device_samples WHERE campaign_id = :c ORDER BY id;
 ```
 
 One campaign, one `WHERE campaign_id = :c`. That is the correlation.
@@ -120,7 +120,7 @@ When minting under a parent:
 | `handles` | acting lease’s root |
 | `envelopes` | writer lease’s root |
 | `publish_grants`, `publish_exports` | from the lease row, not the caller |
-| `gpu_samples`, `npu_samples` | **columns only** — not in hashed `data` |
+| `device_samples` | in hashed `data`, copied to columns |
 
 The value always comes from the lease graph, never from `AXIS_CAMPAIGN_ID`.
 
@@ -146,8 +146,8 @@ Historical hashed payloads are not rewritten. Open backfills NULL join columns f
 
 ```sql
 SELECT campaign_id, lease_id, user,
-       AVG(busy_percent), SUM(power_w * interval_s)
-FROM gpu_samples
+       AVG(gpu_busy_percent), AVG(cpu_busy_percent), SUM(gpu_power_w * interval_s)
+FROM device_samples
 WHERE campaign_id IS NOT NULL
 GROUP BY 1, 2, 3;
 ```

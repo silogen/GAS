@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// NPU and throttle counters from the amdgpu `gpu_metrics` sysfs file.
+// NPU, CPU-core and throttle counters from the amdgpu `gpu_metrics` sysfs file.
 //
 // `<device>/gpu_metrics` is a binary SMU table, world-readable, the same one
 // `amd-smi metric` decodes. Only the APU layout (format 3, content 0:
@@ -17,8 +17,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const V3_SIZE = 264;
+const CORE_TEMP = 8; // uint16[16], centi-°C per CPU core
 const IPU_ACTIVITY = 46; // uint16[8], % per NPU column
 const IPU_POWER = 116; // uint16, mW
+const ALL_CORE_POWER = 132; // uint32, mW, sum over CPU cores
+const CORE_CLK = 190; // uint16[16], MHz per CPU core
 const THROTTLE = [
   ["prochot", 228],
   ["spl", 232],
@@ -31,25 +34,42 @@ const THROTTLE = [
 const NA16 = 0xffff;
 const NA32 = 0xffffffff;
 
+/** uint16 array entries, skipping unsupported ones (and zeros when `nonZero`). */
+function u16s(buf, off, n, nonZero = false) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const v = buf.readUInt16LE(off + 2 * i);
+    if (v !== NA16 && !(nonZero && v === 0)) out.push(v);
+  }
+  return out;
+}
+
+const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+
 /** Decode an APU gpu_metrics buffer. Returns null for any other layout. */
 export function decodeApuMetrics(buf) {
   if (!buf || buf.length < V3_SIZE) return null;
   if (buf.readUInt8(2) !== 3 || buf.readUInt8(3) !== 0) return null;
 
-  const cols = [];
-  for (let i = 0; i < 8; i++) {
-    const v = buf.readUInt16LE(IPU_ACTIVITY + 2 * i);
-    if (v !== NA16) cols.push(v);
-  }
+  const cols = u16s(buf, IPU_ACTIVITY, 8);
   const ipuPower = buf.readUInt16LE(IPU_POWER);
+  const corePower = buf.readUInt32LE(ALL_CORE_POWER);
+  // Cores that are absent on this SKU read 0 as well as 0xffff.
+  const coreTemps = u16s(buf, CORE_TEMP, 16, true);
+  const coreClks = u16s(buf, CORE_CLK, 16, true);
   const throttle = {};
   for (const [name, off] of THROTTLE) {
     const v = buf.readUInt32LE(off);
     if (v !== NA32) throttle[name] = v;
   }
+  const npuBusy = mean(cols);
+  const cpuMhz = mean(coreClks);
   return {
-    npu_busy_percent: cols.length ? Math.round(cols.reduce((a, b) => a + b, 0) / cols.length) : null,
+    npu_busy_percent: npuBusy == null ? null : Math.round(npuBusy),
     npu_power_w: ipuPower !== NA16 ? ipuPower / 1000 : null,
+    cpu_power_w: corePower !== NA32 ? corePower / 1000 : null,
+    cpu_temp_c: coreTemps.length ? Math.max(...coreTemps) / 100 : null,
+    cpu_mhz: cpuMhz == null ? null : Math.round(cpuMhz),
     throttle,
   };
 }
