@@ -8,8 +8,9 @@
 // command. Standing unwrap reads daemon env (GITHUB_PAT / EGRESS_GITHUB_TOKEN),
 // not the sandbox.
 // Host inject is an interim bridge (Halo has no AXIS proxy / CAP_NET_ADMIN).
-// The PAT still lives in the gateway process for that unwrap (Q3, unsolved).
-// Deskside target: helper reads STATE, unwraps, pushes the granted SHA.
+// apply (githubPushForward) is the only unseal of the PAT. The grant names a
+// dest and handle, never the secret. Q3: same-identity extra process is not
+// isolation; deskside target is helper + microVM.
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -90,15 +91,140 @@ function qualifyHeadsRef(ref) {
   return `refs/heads/${r}`;
 }
 
-export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl = execFile } = {}) {
+function gitCredentialEnv(token, askpass) {
+  return {
+    PATH: process.env.PATH,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: askpass,
+    EGRESS_ASKPASS_TOKEN: token || "",
+  };
+}
+
+const MISSING_DEST_REF =
+  /couldn't find remote ref|unadvertised object|no such ref/i;
+
+/** Fetch exit: missing dest ref is empty dest; anything else is fail-closed. */
+export function interpretDestFetch({ code, stderr, stdout } = {}) {
+  const text = `${stderr || ""}\n${stdout || ""}`;
+  if (code === 0) return { ok: true, missing: false };
+  if (MISSING_DEST_REF.test(text)) return { ok: true, missing: true };
+  return { ok: false, missing: false };
+}
+
+const DEFAULT_DEST_TIP = "refs/gas-dest/tip";
+
+const STALE_INFO = /\[rejected\] \(stale info\)/i;
+
+function porcelainLineForRef(text, ref) {
   const dst = qualifyHeadsRef(ref);
-  if (!remote || !SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_SHA.test(String(sha || ""))) {
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const m = /^( |[*+=!-])\t([^\t]+)\t(.*)$/.exec(line);
+    if (!m) continue;
+    const spec = m[2];
+    const colon = spec.lastIndexOf(":");
+    const to = colon === -1 ? spec : spec.slice(colon + 1);
+    if (to === dst || to === String(ref || "")) {
+      return { flag: m[1], summary: m[3] || "" };
+    }
+  }
+  return null;
+}
+
+/** Porcelain push: exit 0 is applied. `!` + `[rejected] (stale info)` is dest
+ *  CAS. Any other `!` on our dest ref is remote reject (hook/policy). Other
+ *  failures are network/auth (slot stays live). */
+export function interpretPushPorcelain({ code, stdout, stderr } = {}, ref) {
+  const exit = code ?? 1;
+  const hit = porcelainLineForRef(`${stdout || ""}\n${stderr || ""}`, ref);
+  const summary = hit?.summary || null;
+  if (exit === 0) return { ok: true, stale: false, rejected: false, summary };
+  if (hit?.flag === "!") {
+    if (STALE_INFO.test(hit.summary)) {
+      return { ok: false, stale: true, rejected: false, summary };
+    }
+    return { ok: false, stale: false, rejected: true, summary };
+  }
+  return { ok: false, stale: false, rejected: false, summary: null };
+}
+
+/**
+ * Fetch only the grant dest ref into `tipRef` (default `refs/gas-dest/tip`).
+ * `remote` is the grant URL. The `+` updates that local pointer; it is not a force-push of dest.
+ */
+export function githubFetchRef(token, { cwd, remote, ref, tipRef = DEFAULT_DEST_TIP, execFileImpl = execFile } = {}) {
+  const dst = qualifyHeadsRef(ref);
+  const tip = String(tipRef || DEFAULT_DEST_TIP);
+  if (!remote || !SAFE_REF.test(String(remote)) || String(remote).startsWith("-")) {
     return Promise.resolve({
       code: 1,
       stdout: "",
-      stderr: "publish grant dest or sha missing",
+      stderr: "publish grant dest missing",
       stdoutRaw: "",
-      stderrRaw: "publish grant dest or sha missing",
+      stderrRaw: "publish grant dest missing",
+    });
+  }
+  if (!SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_REF.test(tip) || tip.startsWith("-")) {
+    return Promise.resolve({
+      code: 1,
+      stdout: "",
+      stderr: "publish grant dest missing",
+      stdoutRaw: "",
+      stderrRaw: "publish grant dest missing",
+    });
+  }
+  const spec = `+${dst}:${tip}`;
+  const askpass = writeAskpass();
+  return new Promise((resolve) => {
+    execFileImpl(
+      "git",
+      ["-c", "credential.helper=", "fetch", "--no-tags", remote, spec],
+      {
+        cwd: cwd || process.cwd(),
+        timeout: 120_000,
+        maxBuffer: 16 * 1024 * 1024,
+        env: gitCredentialEnv(token, askpass),
+      },
+      (err, stdout, stderr) => {
+        try {
+          unlinkSync(askpass);
+        } catch {
+          /* already gone */
+        }
+        resolve({
+          code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
+          stdout: stdout || "",
+          stderr: stderr || "",
+          stdoutRaw: stdout || "",
+          stderrRaw: stderr || "",
+        });
+      },
+    );
+  });
+}
+
+export function githubPushForward(
+  token,
+  { cwd, remote, ref, sha, expected_old, execFileImpl = execFile } = {},
+) {
+  const dst = qualifyHeadsRef(ref);
+  const expect = String(expected_old || "");
+  // Explicit --force-with-lease=<ref>:<expect> only. Empty dest stores zeros on
+  // the grant (wire old-id); porcelain empty expect after the colon is the
+  // documented "ref must not exist" spelling of that CAS.
+  const leaseExpect = /^0+$/.test(expect) ? "" : expect;
+  if (
+    !remote ||
+    !SAFE_REF.test(dst) ||
+    dst.startsWith("-") ||
+    !SAFE_SHA.test(String(sha || "")) ||
+    !SAFE_SHA.test(expect)
+  ) {
+    return Promise.resolve({
+      code: 1,
+      stdout: "",
+      stderr: "publish grant dest, sha, or expected_old missing",
+      stdoutRaw: "",
+      stderrRaw: "publish grant dest, sha, or expected_old missing",
       timedOut: false,
       durationMs: 0,
     });
@@ -107,17 +233,20 @@ export function githubPushForward(token, { cwd, remote, ref, sha, execFileImpl =
   return new Promise((resolve) => {
     execFileImpl(
       "git",
-      ["-c", "credential.helper=", "push", remote, `${sha}:${dst}`],
+      [
+        "-c",
+        "credential.helper=",
+        "push",
+        "--porcelain",
+        `--force-with-lease=${dst}:${leaseExpect}`,
+        remote,
+        `${sha}:${dst}`,
+      ],
       {
         cwd: cwd || process.cwd(),
         timeout: 120_000,
         maxBuffer: 16 * 1024 * 1024,
-        env: {
-          PATH: process.env.PATH,
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_ASKPASS: askpass,
-          EGRESS_ASKPASS_TOKEN: token,
-        },
+        env: gitCredentialEnv(token, askpass),
       },
       (err, stdout, stderr) => {
         try {

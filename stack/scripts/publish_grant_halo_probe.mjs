@@ -5,6 +5,7 @@
 
 // Halo probe: Testing write in the session microVM → named export into the
 // gateway-owned repo → PublishGrant → git push to a local bare dest (no GitHub).
+// Second publish parents dest tip (fast-forward); tree stays freeze-derived.
 // Fail-closed: no SANDBOX_SOCKET, no export, AXIS_APPROVER-only, argv mismatch.
 
 import { execFileSync } from "node:child_process";
@@ -172,6 +173,15 @@ if (!grant || grant.publish_lease_id !== "L-PUB" || grant.writer_lease_id !== "L
   fail("PublishGrant missing or wrong leases");
 }
 if (!grant.commit_sha) fail("PublishGrant missing commit_sha");
+if (grant.precondition !== "0".repeat(40)) {
+  fail(`first precondition ${grant.precondition} != zeros`);
+}
+if (grant.effect_type !== "git.push") fail(`effect_type ${grant.effect_type}`);
+if (grant.verifiability !== "verification") fail(`verifiability ${grant.verifiability}`);
+if (!grant.consumed_at) fail("first grant not consumed");
+if (grant.apply_receipt?.status !== "applied") {
+  fail(`first apply_receipt ${JSON.stringify(grant.apply_receipt)}`);
+}
 let destHead = "";
 try {
   destHead = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
@@ -193,8 +203,51 @@ if (destHead !== grant.commit_sha) {
   fail(`dest HEAD ${destHead} != grant ${grant.commit_sha}`);
 }
 
+const write2 = await run("echo vm-two > MARKER", testing, 5);
+if (!write2.ran) fail(`second guest write blocked: ${write2.mcpText}`);
+const exported2 = await run("export ./MARKER", testing, 6);
+if (!exported2.ran) fail(`second export refused: ${exported2.mcpText}`);
+if (readFileSync(join(workdir, "MARKER"), "utf8").trim() !== "vm-two") {
+  fail("gateway repo missing second MARKER");
+}
+
+const pushed2 = await run("git push origin main", publishing, 7, { approver: "ops" });
+if (!pushed2.ran) fail(`second grant push refused: ${pushed2.mcpText}`);
+if ((pushed2.result?.code ?? 1) !== 0) {
+  fail(`second push exit ${pushed2.result?.code}: ${pushed2.result?.stderr || pushed2.mcpText}`);
+}
+const grant2 = sink.publishGrant(pushed2.receipt.command_id);
+if (!grant2?.commit_sha) fail("second PublishGrant missing commit_sha");
+if (grant2.commit_sha === grant.commit_sha) fail("second publish reused first SHA");
+if (grant2.precondition !== grant.commit_sha) {
+  fail(`second precondition ${grant2.precondition} != first sha ${grant.commit_sha}`);
+}
+if (!grant2.consumed_at) fail("second grant not consumed");
+if (grant2.apply_receipt?.status !== "applied") {
+  fail(`second apply_receipt ${JSON.stringify(grant2.apply_receipt)}`);
+}
+const destHead2 = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main"], {
+  encoding: "utf8",
+}).trim();
+if (destHead2 !== grant2.commit_sha) {
+  fail(`dest HEAD ${destHead2} != second grant ${grant2.commit_sha}`);
+}
+const destParent = execFileSync("git", ["--git-dir", dest, "rev-parse", "refs/heads/main^"], {
+  encoding: "utf8",
+}).trim();
+if (destParent !== grant.commit_sha) {
+  fail(`dest parent ${destParent} != first grant ${grant.commit_sha}`);
+}
+const destTree = execFileSync(
+  "git",
+  ["--git-dir", dest, "ls-tree", "--name-only", "refs/heads/main"],
+  { encoding: "utf8" },
+);
+if (!destTree.includes("MARKER")) fail("second dest tree missing MARKER");
+
 await sandboxing.executor.close();
 sink.close();
-console.log("PASS export+PublishGrant+sha-push");
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt");
 console.log(`sha ${grant.commit_sha}`);
+console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");

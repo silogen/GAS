@@ -19,7 +19,7 @@ import {
   BLOCK_REASON,
 } from "./disposition.js";
 import { emitDurable } from "./fallback_sink.js";
-import { commitLineageStart, commitRunAdmit, commitPublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
+import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
@@ -28,23 +28,24 @@ import {
 } from "../../shared/state_namespace.js";
 import {
   decideEgressHop,
-  githubPushForward,
-  injectEgress,
+  githubFetchRef,
   standingUnwrap,
 } from "../../shared/egress_inject.js";
 import {
   argvMatchesGrant,
+  buildPublishCommit,
   canExportFromLease,
-  commitManifest,
   copyExportPaths,
   ensurePublishRepo,
-  grantMatches,
+  expectedOldFromParent,
   nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
   publishRepoPath,
+  pushGrantedSha,
   verifyFrozenManifest,
 } from "../../shared/publish.js";
+import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -171,6 +172,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   admissionEngine?: object | null,
  *   harness?: { client?: { name?: string, version?: string } | null, toolUseId?: string | null } | null,
  *   egressForward?: (token: string, ctx: object) => Promise<object>,
+ *   destFetch?: (token: string, ctx: object) => Promise<object>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  * }} args
  *   admissionEngine is the admission engine's record of this call
@@ -197,6 +199,7 @@ export async function handleRun({
   admissionEngine = null,
   harness = null,
   egressForward = null,
+  destFetch = null,
   syncLease = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
@@ -542,9 +545,13 @@ export async function handleRun({
     if (!verified.ok) {
       return refuseMismatch();
     }
-    const built = commitManifest(repoDir, {
+    const built = await buildPublishCommit({
+      repoDir,
+      dest,
       command_id: commandId,
       paths: frozen.manifest,
+      fetchDest: (ctx) =>
+        (destFetch || githubFetchRef)(standingUnwrap(hop.audience, env), ctx),
     });
     if (!built.ok) {
       return refuseEgress();
@@ -560,33 +567,32 @@ export async function handleRun({
       approval: "approved",
       manifest: frozen.manifest,
       commit_sha: built.sha,
+      precondition: built.precondition || expectedOldFromParent(built.parent),
+      ...GIT_PUSH_DESCRIPTOR,
+      approval_latency_ms:
+        frozen.frozen_at > 0
+          ? Math.max(0, Math.round(Date.now() - frozen.frozen_at * 1000))
+          : 0,
     });
     const grant = mintedGrant.ok ? sink.publishGrant(commandId) : null;
-    if (!mintedGrant.ok || !grantMatches(grant, { publishLease: lease, dest })) {
-      return refuseMismatch();
-    }
-    if (grant.commit_sha !== built.sha) {
-      return refuseMismatch();
-    }
-    ensurePublishRepo(repoDir, { repoUrl: grant.repo, remote: grant.remote });
-    const injected = await injectEgress({
+    const pushed = await pushGrantedSha({
+      grant,
+      publishLease: lease,
+      dest,
+      builtSha: built.sha,
       lease,
       audience: hop.audience,
       request_id: commandId,
-      approvalSatisfied: grant.approval === "approved",
-      unwrap: () => standingUnwrap(hop.audience, env),
-      forward: (token) =>
-        (egressForward || githubPushForward)(token, {
-          cwd: repoDir,
-          remote: grant.remote,
-          ref: grant.ref,
-          sha: grant.commit_sha,
-        }),
+      env,
+      repoDir,
+      egressForward,
+      consumeGrant: (id, receipt) => consumePublishGrant(sink, id, receipt),
     });
-    if (!injected.ok) {
+    if (!pushed.ok) {
+      if (pushed.reason === "grant_mismatch") return refuseMismatch();
       return refuseEgress();
     }
-    const result = injected.result;
+    const result = pushed.result;
     const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
       admitted: true,
       result,

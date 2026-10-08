@@ -8,8 +8,11 @@ import assert from "node:assert/strict";
 import {
   classifyEgressAudience,
   decideEgressHop,
+  githubFetchRef,
   githubPushForward,
   injectEgress,
+  interpretDestFetch,
+  interpretPushPorcelain,
   looksLikeGitPush,
   parseGitPush,
   standingUnwrap,
@@ -134,29 +137,178 @@ test("sandbox allowlist drops GITHUB_PAT and FRONTIER_AUTH_KEY", () => {
   assert.equal(child.FRONTIER_AUTH_KEY, undefined);
 });
 
-test("githubPushForward pushes only sha:ref", async () => {
+test("githubPushForward uses explicit --force-with-lease=<ref>:<expect>", async () => {
   const sha = "a".repeat(40);
+  const expect = "b".repeat(40);
   let args;
   const out = await githubPushForward("tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
     sha,
+    expected_old: expect,
     execFileImpl: (_cmd, argv, _opts, cb) => {
       args = argv;
       cb(null, "", "");
     },
   });
   assert.equal(out.code, 0);
-  assert.deepEqual(args, ["-c", "credential.helper=", "push", "origin", `${sha}:refs/heads/main`]);
+  assert.deepEqual(args, [
+    "-c",
+    "credential.helper=",
+    "push",
+    "--porcelain",
+    `--force-with-lease=refs/heads/main:${expect}`,
+    "origin",
+    `${sha}:refs/heads/main`,
+  ]);
+  assert.equal(args.includes("--force"), false);
 });
 
-test("githubPushForward refuses without a SHA", async () => {
-  const out = await githubPushForward("tok", {
+test("githubPushForward maps zeros expect to empty porcelain CAS", async () => {
+  const sha = "a".repeat(40);
+  let args;
+  await githubPushForward("tok", {
     cwd: "/tmp",
     remote: "origin",
     ref: "main",
+    sha,
+    expected_old: "0".repeat(40),
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
   });
-  assert.equal(out.code, 1);
-  assert.match(out.stderr, /sha missing/);
+  assert.equal(args[4], "--force-with-lease=refs/heads/main:");
+});
+
+test("githubPushForward refuses without a SHA or expected_old", async () => {
+  const sha = "a".repeat(40);
+  const noSha = await githubPushForward("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    expected_old: "b".repeat(40),
+  });
+  assert.equal(noSha.code, 1);
+  assert.match(noSha.stderr, /missing/);
+  const noOld = await githubPushForward("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    sha,
+  });
+  assert.equal(noOld.code, 1);
+  assert.match(noOld.stderr, /expected_old missing/);
+});
+
+test("interpretDestFetch: missing ref is empty dest; auth is fail-closed", () => {
+  assert.deepEqual(interpretDestFetch({ code: 0, stderr: "", stdout: "" }), {
+    ok: true,
+    missing: false,
+  });
+  assert.deepEqual(
+    interpretDestFetch({
+      code: 1,
+      stderr: "fatal: couldn't find remote ref refs/heads/main",
+      stdout: "",
+    }),
+    { ok: true, missing: true },
+  );
+  assert.deepEqual(
+    interpretDestFetch({
+      code: 128,
+      stderr: "fatal: Authentication failed for 'https://example.test/dest.git/'",
+      stdout: "",
+    }),
+    { ok: false, missing: false },
+  );
+  assert.deepEqual(
+    interpretDestFetch({
+      code: 128,
+      stderr: "fatal: unable to access 'https://example.test/dest.git/': Could not resolve host",
+      stdout: "",
+    }),
+    { ok: false, missing: false },
+  );
+});
+
+test("githubFetchRef fetches only dest ref into refs/gas-dest/tip", async () => {
+  let args;
+  const out = await githubFetchRef("tok", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
+  });
+  assert.equal(out.code, 0);
+  assert.deepEqual(args, [
+    "-c",
+    "credential.helper=",
+    "fetch",
+    "--no-tags",
+    "origin",
+    "+refs/heads/main:refs/gas-dest/tip",
+  ]);
+});
+
+test("githubFetchRef fetches dest URL into a per-command tip ref", async () => {
+  let args;
+  await githubFetchRef("tok", {
+    cwd: "/tmp",
+    remote: "git://example/dest.git",
+    ref: "main",
+    tipRef: "refs/gas-dest/C1",
+    execFileImpl: (_cmd, argv, _opts, cb) => {
+      args = argv;
+      cb(null, "", "");
+    },
+  });
+  assert.equal(args[4], "git://example/dest.git");
+  assert.equal(args[5], "+refs/heads/main:refs/gas-dest/C1");
+});
+
+test("interpretPushPorcelain: exit 0 is applied; stale info vs remote reject vs network", () => {
+  const sha = "a".repeat(40);
+  const dst = "refs/heads/main";
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 0,
+      stdout: `*\t${sha}:${dst}\t[new branch]\n`,
+      stderr: "remote: stale info is a red herring\n",
+    }, "main"),
+    { ok: true, stale: false, rejected: false, summary: "[new branch]" },
+  );
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 1,
+      stdout: `!\t${sha}:${dst}\t[rejected] (stale info)\n`,
+      stderr: "",
+    }, "main"),
+    { ok: false, stale: true, rejected: false, summary: "[rejected] (stale info)" },
+  );
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 1,
+      stdout: `!\t${sha}:${dst}\t[remote rejected] (pre-receive hook declined)\n`,
+      stderr: "",
+    }, "main"),
+    {
+      ok: false,
+      stale: false,
+      rejected: true,
+      summary: "[remote rejected] (pre-receive hook declined)",
+    },
+  );
+  assert.deepEqual(
+    interpretPushPorcelain({
+      code: 1,
+      stdout: "",
+      stderr: "fatal: unable to access: Could not resolve host",
+    }, "main"),
+    { ok: false, stale: false, rejected: false, summary: null },
+  );
 });

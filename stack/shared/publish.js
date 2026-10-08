@@ -8,14 +8,24 @@
 // That is not a share and has no recipient lease (no cone check).
 // Intent is recorded before copy. Copy-at-freeze hashes the writer's bytes;
 // later push re-hashes the gateway copy against that manifest (substitution,
-// not a re-read of the live workspace). PublishGrant then binds writer +
-// Publish leases, dest, approval, manifest, and commit SHA. Push only that SHA.
-// Dest is catalog/operator, not argv. AXIS_APPROVER is not grant approval
+// not a re-read of the live workspace). The grant commit is hash-object +
+// private index of those verified bytes — not `git add` of the shared tree.
+// Fetch/push use the grant URL, not a shared remote name. Git push is
+// EffectGrant adapter one: freeze → manifest, dest tip → precondition,
+// commit-tree → commit_sha (verification-grade, re-derivable), apply
+// CAS-pushes with --force-with-lease=<ref>:<precondition> (explicit expect).
+// Approval is permission to move (dest, precondition) → commit_sha. A missing dest ref
+// stays an orphan; precondition is zeros (ref must not exist).
+// Fetch/auth/unreachable fail closed: no grant, no push.
+// Slot consumption is separate: spend the grant row so this object cannot
+// fire a different effect. A spent grant is a no-op only when apply landed
+// (apply_receipt.status=applied). Stale dest and remote reject both spend
+// the slot and do not land; replay of those rows is not "Everything up-to-date".
 // (GATEWAY_APPROVER / grant.approval). Host inject still unwraps the PAT in
-// the gateway process — Q3, interim; deskside target is helper + microVM.
+// apply — Q3, interim; deskside target is helper + microVM.
 
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants as fsConstants,
@@ -24,16 +34,27 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
+import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEgress, standingUnwrap } from "./egress_inject.js";
+import { APPLY_STATUS, EFFECT_TYPE } from "./effect_grant.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
 const SAFE_DEST = /^[A-Za-z0-9._/@:+~-]+$/;
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
+/** Wire old-id when dest does not exist. SHA-1 zeros; SHA-256 dest uses 64 zeros. */
+export const ZERO_OID = "0".repeat(40);
 const WRITE_ENVELOPES = new Set([ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]);
+
+export function expectedOldFromParent(parent) {
+  const p = String(parent || "").trim();
+  return SAFE_SHA.test(p) ? p : ZERO_OID;
+}
 
 export function publishRepoPath(stateRoot, env = process.env) {
   const pin = String(env.GATEWAY_PUBLISH_WORKDIR || "").trim();
@@ -83,7 +104,9 @@ export function grantMatches(grant, { publishLease, dest } = {}) {
     grant.remote === dest.remote &&
     grant.ref === dest.ref &&
     grant.approval === "approved" &&
-    SAFE_SHA.test(String(grant.commit_sha || ""))
+    (grant.effect_type || EFFECT_TYPE.gitPush) === EFFECT_TYPE.gitPush &&
+    SAFE_SHA.test(String(grant.commit_sha || "")) &&
+    SAFE_SHA.test(String(grant.precondition || ""))
   );
 }
 
@@ -175,6 +198,10 @@ export function relExportPath(workspace, relPath) {
   if (posixRel.startsWith("/") || posixRel.includes("\\")) {
     return { ok: false, reason: "not_nameable", abs: null, rel: null };
   }
+  const parts = posixRel.split(posix.sep).filter(Boolean);
+  if (parts.some((p) => p.toLowerCase() === ".git")) {
+    return { ok: false, reason: "not_nameable", abs: null, rel: null };
+  }
   return { ok: true, reason: null, abs: named.path, rel: posixRel };
 }
 
@@ -182,11 +209,34 @@ export function hashFile(abs) {
   return `sha256:${createHash("sha256").update(readFileNoFollow(abs)).digest("hex")}`;
 }
 
-function git(repo, args) {
-  return execFileSync("git", ["-C", repo, "-c", "commit.gpgsign=false", ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+function git(repo, args, { input, extraEnv } = {}) {
+  return execFileSync(
+    "git",
+    [
+      "-C",
+      repo,
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "user.email=gas-publish@local",
+      "-c",
+      "user.name=gas-publish",
+      ...args,
+    ],
+    {
+      encoding: "utf8",
+      input,
+      stdio: input != null ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "gas-publish",
+        GIT_AUTHOR_EMAIL: "gas-publish@local",
+        GIT_COMMITTER_NAME: "gas-publish",
+        GIT_COMMITTER_EMAIL: "gas-publish@local",
+        ...extraEnv,
+      },
+    },
+  );
 }
 
 export function ensurePublishRepo(repoDir, { repoUrl, remote } = {}) {
@@ -272,25 +322,236 @@ export function verifyFrozenManifest(repoDir, manifest) {
   return { ok: true, reason: null };
 }
 
-/** Build the publish commit from frozen copies. Returns the SHA the grant stores. */
-export function commitManifest(repoDir, { command_id, paths } = {}) {
-  const list = (paths || []).map((p) => (typeof p === "string" ? p : p.path)).filter(Boolean);
-  if (!list.length) return { ok: false, reason: "no_paths", sha: null };
+const DEST_TIP_REF = "refs/gas-dest/tip";
+
+/**
+ * Grant dest only. Missing remote ref → orphan (parent null).
+ * Auth / unreachable dest → fail closed. Does not read argv.
+ */
+export function destTipRef(command_id) {
+  const id = String(command_id || "").replace(/[^A-Za-z0-9._-]/g, "");
+  return id ? `refs/gas-dest/${id}` : DEST_TIP_REF;
+}
+
+export function destParentAfterFetch(repoDir, fetchResult, { tipRef = DEST_TIP_REF } = {}) {
+  const parsed = interpretDestFetch(fetchResult);
+  if (!parsed.ok) return { ok: false, reason: "dest_fetch", parent: null };
+  if (parsed.missing) return { ok: true, reason: null, parent: null };
+  if (!repoDir) return { ok: false, reason: "dest_fetch", parent: null };
   try {
-    git(repoDir, ["rm", "-r", "--cached", "-f", "--ignore-unmatch", "."]);
+    const sha = git(repoDir, ["rev-parse", "--verify", `${tipRef}^{commit}`]).trim();
+    if (!SAFE_SHA.test(sha)) return { ok: false, reason: "dest_fetch", parent: null };
+    return { ok: true, reason: null, parent: sha };
   } catch {
-    /* empty tree */
+    return { ok: false, reason: "dest_fetch", parent: null };
   }
-  git(repoDir, ["add", "--", ...list]);
+}
+
+/** Build the publish commit from freeze hashes + those bytes, via a private
+ *  index. Does not `git add` the shared working tree. */
+export function commitManifest(repoDir, { command_id, paths, parent = null } = {}) {
+  const items = (paths || [])
+    .map((p) => (typeof p === "string" ? { path: p, hash: null } : { path: p?.path, hash: p?.hash || null }))
+    .filter((p) => p.path);
+  if (!items.length) return { ok: false, reason: "no_paths", sha: null };
+  const parentSha = parent ? String(parent).trim() : "";
+  if (parentSha && !SAFE_SHA.test(parentSha)) {
+    return { ok: false, reason: "bad_parent", sha: null };
+  }
+  if (parentSha) {
+    try {
+      git(repoDir, ["cat-file", "-e", `${parentSha}^{commit}`]);
+    } catch {
+      return { ok: false, reason: "bad_parent", sha: null };
+    }
+  }
+  const indexFile = join(tmpdir(), `gas-publish-index-${randomUUID()}`);
+  const idx = { extraEnv: { GIT_INDEX_FILE: indexFile } };
   try {
-    git(repoDir, ["commit", "-m", `publish ${command_id || ""}`.trim()]);
-  } catch (e) {
-    const msg = String(e?.stderr || e?.message || e);
-    if (!/nothing to commit/i.test(msg)) return { ok: false, reason: "commit_failed", sha: null };
+    for (const item of items) {
+      const named = relExportPath(repoDir, item.path);
+      if (!named.ok) return { ok: false, reason: named.reason || "not_nameable", sha: null };
+      let bytes;
+      try {
+        bytes = readFileNoFollow(named.abs);
+      } catch {
+        return { ok: false, reason: "missing_frozen", sha: null };
+      }
+      const got = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+      if (item.hash && got !== item.hash) {
+        return { ok: false, reason: "hash_mismatch", sha: null };
+      }
+      let blob;
+      try {
+        blob = git(repoDir, ["hash-object", "-w", "--stdin"], { input: bytes }).trim();
+      } catch {
+        return { ok: false, reason: "commit_failed", sha: null };
+      }
+      if (!SAFE_SHA.test(blob)) return { ok: false, reason: "commit_failed", sha: null };
+      git(repoDir, ["update-index", "--add", "--cacheinfo", `100644,${blob},${named.rel}`], idx);
+    }
+    const tree = git(repoDir, ["write-tree"], idx).trim();
+    const msg = `publish ${command_id || ""}`.trim();
+    const args = parentSha
+      ? ["commit-tree", tree, "-p", parentSha, "-m", msg]
+      : ["commit-tree", tree, "-m", msg];
+    const sha = git(repoDir, args).trim();
+    if (!SAFE_SHA.test(sha)) return { ok: false, reason: "no_sha", sha: null };
+    git(repoDir, ["update-ref", "HEAD", sha]);
+    return { ok: true, reason: null, sha };
+  } catch {
+    return { ok: false, reason: "commit_failed", sha: null };
+  } finally {
+    try {
+      unlinkSync(indexFile);
+    } catch {
+      /* temp index */
+    }
   }
-  const sha = git(repoDir, ["rev-parse", "HEAD"]).trim();
-  if (!SAFE_SHA.test(sha)) return { ok: false, reason: "no_sha", sha: null };
-  return { ok: true, reason: null, sha };
+}
+
+/** Fetch catalog dest, parent that tip, commit freeze tree. No grant, no push. */
+export async function buildPublishCommit({
+  repoDir,
+  dest,
+  command_id,
+  paths,
+  fetchDest,
+} = {}) {
+  if (!repoDir || !dest?.ok || typeof fetchDest !== "function") {
+    return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
+  }
+  ensurePublishRepo(repoDir);
+  const tipRef = destTipRef(command_id);
+  const fetched = await fetchDest({
+    cwd: repoDir,
+    remote: dest.repo,
+    ref: dest.ref,
+    tipRef,
+  });
+  const parented = destParentAfterFetch(repoDir, fetched, { tipRef });
+  if (!parented.ok) {
+    return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
+  }
+  const built = commitManifest(repoDir, {
+    command_id,
+    paths,
+    parent: parented.parent,
+  });
+  if (!built.ok) {
+    return {
+      ok: false,
+      reason: built.reason,
+      sha: null,
+      parent: parented.parent,
+      expected_old: expectedOldFromParent(parented.parent),
+      precondition: expectedOldFromParent(parented.parent),
+    };
+  }
+  return {
+    ok: true,
+    reason: null,
+    sha: built.sha,
+    parent: parented.parent,
+    expected_old: expectedOldFromParent(parented.parent),
+    precondition: expectedOldFromParent(parented.parent),
+  };
+}
+
+function upToDateResult() {
+  return {
+    code: 0,
+    stdout: "Everything up-to-date\n",
+    stderr: "",
+    stdoutRaw: "Everything up-to-date\n",
+    stderrRaw: "",
+    timedOut: false,
+    durationMs: 0,
+  };
+}
+
+/** Verify recorded grant, CAS-push that SHA, spend the slot. Does not mint a grant. */
+export async function pushGrantedSha({
+  grant,
+  publishLease,
+  dest,
+  builtSha,
+  lease,
+  audience,
+  request_id,
+  env,
+  repoDir,
+  egressForward,
+  consumeGrant,
+} = {}) {
+  if (!grantMatches(grant, { publishLease, dest }) || grant.commit_sha !== builtSha) {
+    return { ok: false, reason: "grant_mismatch", result: null };
+  }
+  if (typeof consumeGrant !== "function") {
+    return { ok: false, reason: "grant_mismatch", result: null };
+  }
+  // Spent slot: replay is a Git no-op only if apply landed. Stale dest and
+  // remote reject did not land; do not report up-to-date. Missing receipt fail-closed.
+  if (grant.consumed_at) {
+    const status = grant.apply_receipt?.status;
+    if (status === APPLY_STATUS.applied) {
+      return { ok: true, reason: "replay", result: upToDateResult() };
+    }
+    if (status === APPLY_STATUS.stale) {
+      return { ok: false, reason: "stale_dest", result: null };
+    }
+    if (status === APPLY_STATUS.rejected) {
+      return { ok: false, reason: "dest_rejected", result: null };
+    }
+    return { ok: false, reason: "already_consumed", result: null };
+  }
+  const injected = await injectEgress({
+    lease,
+    audience,
+    request_id,
+    approvalSatisfied: grant.approval === "approved",
+    unwrap: () => standingUnwrap(audience, env),
+    forward: (token) =>
+      (egressForward || githubPushForward)(token, {
+        cwd: repoDir,
+        remote: grant.repo,
+        ref: grant.ref,
+        sha: grant.commit_sha,
+        expected_old: grant.precondition,
+      }),
+  });
+  if (!injected.ok) {
+    return { ok: false, reason: injected.reason || "push_failed", result: null };
+  }
+  const result = injected.result;
+  const verdict = interpretPushPorcelain(result, grant.ref);
+  // Applied, stale, and rejected spend the slot: this object cannot land on
+  // the reviewed tip. Network/auth failure leaves the row reusable.
+  const status = verdict.ok
+    ? APPLY_STATUS.applied
+    : verdict.stale
+      ? APPLY_STATUS.stale
+      : verdict.rejected
+        ? APPLY_STATUS.rejected
+        : null;
+  if (status) {
+    const spent = consumeGrant(grant.command_id, {
+      status,
+      summary: verdict.summary,
+    });
+    if (verdict.ok && spent?.ok === false && spent?.reason !== "already_consumed") {
+      return { ok: false, reason: spent?.reason || "consume_failed", result };
+    }
+  }
+  if (!verdict.ok) {
+    const reason = verdict.stale
+      ? "stale_dest"
+      : verdict.rejected
+        ? "dest_rejected"
+        : "push_failed";
+    return { ok: false, reason, result };
+  }
+  return { ok: true, reason: null, result };
 }
 
 export { ENVELOPE_CODE, WRITE_ENVELOPES, SAFE_SHA };
