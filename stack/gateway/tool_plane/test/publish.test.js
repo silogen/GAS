@@ -27,6 +27,26 @@ import {
   verifyFrozenManifest,
 } from "../../../shared/publish.js";
 import { SqliteEventSink } from "../sqlite_events.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
+
+/** Export freeze joins on the derived root, not a caller campaign_id. */
+function mintCampaignLeases(sink, writers) {
+  assert.equal(
+    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok,
+    true,
+  );
+  for (const id of writers) {
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: `mint:${id}`,
+        op: LEASE_OP.mint,
+        lease_id: id,
+        parent_lease_id: "L-ROOT",
+      }).ok,
+      true,
+    );
+  }
+}
 
 test("parseWorkspaceExport is path-shaped, not shell export", () => {
   assert.deepEqual(parseWorkspaceExport("export ./MARKER"), { paths: ["./MARKER"] });
@@ -190,6 +210,7 @@ test("ledger grant and campaign export freeze a single writer", async () => {
   const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
   try {
     assert.equal(sink.ok(), true);
+    mintCampaignLeases(sink, ["L-TEST", "L-OTHER"]);
     const sha = "b".repeat(40);
     const manifest = [{ path: "MARKER", hash: "sha256:" + "c".repeat(64) }];
     assert.equal(
@@ -237,7 +258,7 @@ test("ledger grant and campaign export freeze a single writer", async () => {
       sink.recordPublishExport({
         command_id: "E1",
         lease_id: "L-TEST",
-        campaign_id: "L-ROOT",
+        campaign_id: "forged",
         paths: manifest,
       }).ok,
       true,
@@ -246,7 +267,7 @@ test("ledger grant and campaign export freeze a single writer", async () => {
       sink.recordPublishExport({
         command_id: "E2",
         lease_id: "L-OTHER",
-        campaign_id: "L-ROOT",
+        campaign_id: "forged",
         paths: manifest,
       }).ok,
       true,
@@ -265,12 +286,13 @@ test("ledger records export intent before freeze hashes", async () => {
   const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
   try {
     assert.equal(sink.ok(), true);
+    mintCampaignLeases(sink, ["L-TEST"]);
     const hash = "sha256:" + "c".repeat(64);
     assert.equal(
       sink.recordPublishExport({
         command_id: "E1",
         lease_id: "L-TEST",
-        campaign_id: "L-ROOT",
+        campaign_id: "forged",
         paths: ["MARKER"],
       }).ok,
       true,
