@@ -5,9 +5,10 @@
 // D1 authority references. Identity only — no admission or evidence.
 // Lease state (ACTIVE / DRAINING / REVOKED) lives on the lease row, not here.
 //
-// campaign_id defaults to the root lease_id so D4 can name two campaigns
-// without a fourth object. actor and principal are distinct fields; D1 stamps
-// the same value in both.
+// campaign_id on a stored event is the root lease_id, derived by the broker
+// from the lease graph. AXIS_CAMPAIGN_ID / wallet.campaign_id is a claim to
+// check, not a field to store. actor and principal are distinct fields; D1
+// stamps the same value in both.
 
 import { randomUUID } from "node:crypto";
 
@@ -32,11 +33,12 @@ export function resolveLineage(env = {}, { user, wallet } = {}) {
   const lease_id = fromEnv || fromWallet || null;
   const node_id = trimOrNull(env.AXIS_NODE_ID) || randomUUID();
   const campaignEnv = trimOrNull(env.AXIS_CAMPAIGN_ID);
-  if (parent_lease_id && !campaignEnv && !trimOrNull(wallet?.campaign_id)) {
-    throw new Error("child lease requires AXIS_CAMPAIGN_ID (root lease_id)");
-  }
-  const campaign_id =
-    campaignEnv || trimOrNull(wallet?.campaign_id) || lease_id;
+  const claimed_campaign_id =
+    campaignEnv || trimOrNull(wallet?.campaign_id) || null;
+  // Provisional only. The broker overwrites campaign_id from the lease row
+  // (root id, written at mint). A child may omit the claim; a mismatch is
+  // recorded, not stored.
+  const campaign_id = claimed_campaign_id || (parent_lease_id ? null : lease_id);
   const lease_epoch = parseEpoch(env.AXIS_LEASE_EPOCH);
   const actor = trimOrNull(env.AXIS_ACTOR) || user || "unknown";
   const principal = trimOrNull(env.AXIS_PRINCIPAL) || actor;
@@ -45,6 +47,7 @@ export function resolveLineage(env = {}, { user, wallet } = {}) {
   // the broker binds the lease. policy_digest is stamped at policy selection.
   const envelope = trimOrNull(env.AXIS_ENVELOPE);
   return {
+    claimed_campaign_id,
     campaign_id,
     node_id,
     parent_node_id,

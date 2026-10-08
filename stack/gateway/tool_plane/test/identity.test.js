@@ -105,7 +105,7 @@ test("root lineage: campaign_id equals lease_id, actor equals principal", () => 
   assert.equal(id.lineage.actor, id.lineage.principal);
 });
 
-test("child lineage requires campaign_id and keeps actor/principal distinct fields", () => {
+test("child lineage keeps a campaign claim and actor/principal as distinct fields", () => {
   const id = new SessionIdentity({
     AXIS_USER: "alice",
     AXIS_LEASE_ID: "lease-child",
@@ -117,7 +117,26 @@ test("child lineage requires campaign_id and keeps actor/principal distinct fiel
     AXIS_PRINCIPAL: "alice",
   });
   assert.equal(id.lineage.parent_lease_id, "lease-root");
+  assert.equal(id.lineage.claimed_campaign_id, "lease-root");
   assert.equal(id.lineage.campaign_id, "lease-root");
   assert.equal(id.lineage.actor, "worker");
   assert.equal(id.lineage.principal, "alice");
+});
+
+test("bindLease overwrites a forged campaign claim with the lease row's campaign_id", () => {
+  const id = new SessionIdentity({
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: "lease-child",
+    AXIS_PARENT_LEASE_ID: "lease-root",
+    AXIS_CAMPAIGN_ID: "forged-other-tree",
+  });
+  assert.equal(id.lineage.claimed_campaign_id, "forged-other-tree");
+  id.bindLease({
+    lease_id: "lease-child",
+    parent_lease_id: "lease-root",
+    campaign_id: "lease-root",
+    lease_epoch: 1,
+  });
+  assert.equal(id.lineage.campaign_id, "lease-root");
+  assert.equal(id.lineage.claimed_campaign_id, "forged-other-tree");
 });

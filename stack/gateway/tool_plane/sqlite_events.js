@@ -10,7 +10,7 @@
 //
 // Event schema (stable):
 //   axis.session_start  { event, time, identity{session,user,tenant,device_id},
-//                         policy{id, source},
+//                         policy{id, source}, D1 lineage when lease_id is bound,
 //                         gating_attested?, attestation.chokepoint?,
 //                         attestation.policy_digest*? (H0 abort; not verified) }
 //   axis.toolcall       { event, time, identity, policy,
@@ -23,7 +23,8 @@
 //                         sandbox?{id, backend, assurance, reported_by} }
 //   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
 //                         sync_back{files, bytes, skipped[]} | null }
-//   axis.session_end    { event, time, identity }
+//   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound }
+//   axis.lineage.campaign_mismatch { claimed_campaign_id, derived_campaign_id }
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //   handle_id on intent/outcome once the broker allocates a run handle
 //
@@ -56,6 +57,14 @@ function policyBlock(identity) {
   return { id: identity.policyId, source: identity.policySource };
 }
 
+/** Lineage on session bookends. Omitted until the broker has bound a lease_id.
+ *  Callers must emit session_start AFTER commitLineageStart so a successful
+ *  campaign has a start row on the graph. Probe scripts may omit the bind. */
+function sessionLineageFields(identity) {
+  if (!identity?.lineage?.lease_id) return {};
+  return lineageEventFields(identity.lineage);
+}
+
 const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
 
 /** session_start — emitted once per session.
@@ -76,6 +85,7 @@ export function buildSessionStart(identity, {
     event: "axis.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    ...sessionLineageFields(identity),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
   };
@@ -112,6 +122,7 @@ export function buildSessionEnd(identity) {
     event: "axis.session_end",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
+    ...sessionLineageFields(identity),
     identity: identity.identityBlock(),
   };
 }

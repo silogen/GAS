@@ -61,9 +61,17 @@ function parseJsonEnv(v) {
  *   env?: object,
  *   sink?: object|null,                 // share a sink (unified gateway); else owns one
  *   onTurnClassified?: ((session: string, turn: number, cls: object) => void)|null,
+ *   onAuditedRequest?: (() => void|Promise<void>)|null,
+ *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  * }} [opts]
  */
-export function createInferenceProxy({ env = process.env, sink = null, onTurnClassified = null } = {}) {
+export function createInferenceProxy({
+  env = process.env,
+  sink = null,
+  onTurnClassified = null,
+  onAuditedRequest = null,
+  lineageOf = null,
+} = {}) {
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
@@ -87,6 +95,15 @@ export function createInferenceProxy({ env = process.env, sink = null, onTurnCla
       "",
     frontierExtraHeaders: parseJsonEnv(env.FRONTIER_EXTRA_HEADERS),
   };
+
+  function requestLineage() {
+    if (typeof lineageOf !== "function") return null;
+    try {
+      return lineageOf();
+    } catch {
+      return null;
+    }
+  }
 
   const identity = new ProxyIdentity(env);
   // This plane is the trace authority: it sees the user prompt, so it detects a
@@ -145,6 +162,7 @@ export function createInferenceProxy({ env = process.env, sink = null, onTurnCla
       return;
     }
 
+    if (typeof onAuditedRequest === "function") await onAuditedRequest();
     await ensureStarted();
     const seq = identity.nextSeq();
     const started = Date.now();
@@ -245,6 +263,7 @@ export function createInferenceProxy({ env = process.env, sink = null, onTurnCla
           decision: "unknown", result: { status: 502, durationMs },
           routing: routed, trace,
           gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
+          lineage: requestLineage(),
         }),
       );
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
@@ -313,6 +332,7 @@ export function createInferenceProxy({ env = process.env, sink = null, onTurnCla
           completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
         },
         routing: routed, trace, gpu,
+        lineage: requestLineage(),
       }),
     );
   }

@@ -44,6 +44,7 @@ test("lease snapshot carries id/parent/epoch/state + envelope/policy_digest; new
     assert.deepEqual(r.lease, {
       lease_id: "L1",
       parent_lease_id: null,
+      campaign_id: "L1",
       lease_epoch: 1,
       state: LEASE_STATE.ACTIVE,
       envelope: null,
@@ -105,6 +106,46 @@ test("mint replay with a different envelope is a fail-closed conflict", async ()
     });
     assert.equal(replay.ok, false);
     assert.equal(replay.code, LEASE_CODE.conflict);
+  });
+});
+
+test("campaign_id is the root, written at mint, inherited by children, never updated", async () => {
+  await withStore((store, db) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    mint(store, "L3", "L2");
+    assert.equal(store.get("L1").campaign_id, "L1");
+    assert.equal(store.get("L2").campaign_id, "L1");
+    assert.equal(store.get("L3").campaign_id, "L1");
+    store.apply({ command_id: "rev", op: LEASE_OP.revoke, lease_id: "L2" });
+    assert.equal(store.get("L2").campaign_id, "L1");
+    assert.equal(store.get("L3").campaign_id, "L1");
+    const drifted = db.prepare(`
+      WITH RECURSIVE walk(lease_id, root) AS (
+        SELECT lease_id, lease_id FROM leases WHERE parent_lease_id IS NULL
+        UNION ALL
+        SELECT l.lease_id, w.root FROM leases l JOIN walk w ON l.parent_lease_id = w.lease_id
+      )
+      SELECT l.lease_id FROM leases l JOIN walk w ON w.lease_id = l.lease_id
+      WHERE l.campaign_id IS NOT w.root
+    `).all();
+    assert.deepEqual(drifted, []);
+    const cmdCamps = db.prepare("SELECT DISTINCT campaign_id AS c FROM lease_commands").all().map((r) => r.c);
+    const histCamps = db.prepare("SELECT DISTINCT campaign_id AS c FROM authority_history").all().map((r) => r.c);
+    assert.deepEqual(cmdCamps, ["L1"]);
+    assert.deepEqual(histCamps, ["L1"]);
+  });
+});
+
+test("mint under a drifted parent campaign_id is campaign_drift, not inherited", async () => {
+  await withStore((store, db) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    db.prepare("UPDATE leases SET campaign_id = 'L-LIE' WHERE lease_id = 'L2'").run();
+    const child = mint(store, "L3", "L2");
+    assert.equal(child.ok, false);
+    assert.equal(child.code, LEASE_CODE.campaign_drift);
+    assert.equal(store.get("L3"), null);
   });
 });
 
@@ -314,6 +355,7 @@ test("pre-D3 lease row is adopted as mint:lease_id replay; other command_id stil
     assert.equal(replay.ok, true);
     assert.equal(replay.replay, true);
     assert.equal(store.get("L1").state, LEASE_STATE.ACTIVE);
+    assert.equal(store.get("L1").campaign_id, "L1");
     const other = mint(store, "L1", null, "cmd-b");
     assert.equal(other.ok, false);
     assert.equal(other.code, LEASE_CODE.conflict);

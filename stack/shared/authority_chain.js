@@ -18,12 +18,13 @@ export function hashChainData(data) {
 export function migrateAuthorityChain(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS authority_history (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      time        REAL NOT NULL,
-      op          TEXT NOT NULL,
-      lease_id    TEXT NOT NULL,
-      command_id  TEXT NOT NULL,
-      data        TEXT NOT NULL
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      time         REAL NOT NULL,
+      op           TEXT NOT NULL,
+      lease_id     TEXT NOT NULL,
+      campaign_id  TEXT,
+      command_id   TEXT NOT NULL,
+      data         TEXT NOT NULL
     );
   `);
 }
@@ -34,16 +35,18 @@ export function bindAuthorityChain(db) {
     "SELECT data FROM authority_history ORDER BY id DESC LIMIT 1",
   );
   const insert = db.prepare(`
-    INSERT INTO authority_history (time, op, lease_id, command_id, data)
-    VALUES (@time, @op, @lease_id, @command_id, @data)
+    INSERT INTO authority_history (time, op, lease_id, campaign_id, command_id, data)
+    VALUES (@time, @op, @lease_id, @campaign_id, @command_id, @data)
   `);
   return {
     append(rec) {
       const prev = last.get();
       const time = rec.time ?? Date.now() / 1000;
+      const campaign_id = rec.campaign_id ?? null;
       const body = {
         op: rec.op,
         lease_id: rec.lease_id,
+        campaign_id,
         command_id: rec.command_id,
         lease_epoch: rec.lease_epoch ?? null,
         state: rec.state ?? null,
@@ -56,6 +59,7 @@ export function bindAuthorityChain(db) {
         time,
         op: body.op,
         lease_id: body.lease_id,
+        campaign_id,
         command_id: body.command_id,
         data,
       });

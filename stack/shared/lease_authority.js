@@ -4,7 +4,11 @@
 
 // D3 runtime authority graph. Same AUDIT_DB as events. Not a TTL.
 //
-// Snapshot (source of authority): lease_id, parent_lease_id, lease_epoch, state.
+// Snapshot (source of authority): lease_id, parent_lease_id, campaign_id,
+// lease_epoch, state. campaign_id is the root lease_id, written at mint from a
+// parent-chain walk (not copied from the parent's column) and never updated.
+// Extending a parent whose campaign_id disagrees with that walk is campaign_drift.
+// The parent chain remains the ground truth; the column is a derived join key.
 // States: ACTIVE → DRAINING → REVOKED. EXPIRED is not implemented.
 // Commands: mint | renew | authority_change | revoke | complete_drain.
 // Replay: command_id apply-once. Payload mismatch on the same id is fail-closed.
@@ -41,6 +45,7 @@ export const LEASE_CODE = {
   not_active: "not_active",
   invalid_op: "invalid_op",
   invalid_state: "invalid_state",
+  campaign_drift: "campaign_drift",
 };
 
 const OPS = new Set(Object.values(LEASE_OP));
@@ -84,6 +89,7 @@ function snapshot(row) {
   return {
     lease_id: row.lease_id,
     parent_lease_id: row.parent_lease_id ?? null,
+    campaign_id: row.campaign_id ?? (row.parent_lease_id ? null : row.lease_id),
     lease_epoch: row.lease_epoch,
     state: row.state,
     envelope: row.envelope ?? null,
@@ -107,11 +113,29 @@ function okResult(lease, { replay = false } = {}) {
   return { ok: true, replay, code: replay ? "replay" : "ok", lease, error: null };
 }
 
+/**
+ * Walk parent_lease_id to the root. The column is not consulted for the answer;
+ * it is only compared so a drifted parent cannot be extended.
+ */
+function walkRootId(get, lease) {
+  let row = lease;
+  const seen = new Set();
+  while (row?.parent_lease_id) {
+    if (seen.has(row.lease_id)) return null;
+    seen.add(row.lease_id);
+    const parent = get(row.parent_lease_id);
+    if (!parent) return null;
+    row = parent;
+  }
+  return row?.lease_id ?? null;
+}
+
 export function migrateLeaseAuthority(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS leases (
       lease_id         TEXT PRIMARY KEY,
       parent_lease_id  TEXT,
+      campaign_id      TEXT,
       lease_epoch      INTEGER NOT NULL,
       created_at       REAL NOT NULL,
       scope            TEXT,
@@ -128,6 +152,7 @@ export function migrateLeaseAuthority(db) {
       command_id       TEXT PRIMARY KEY,
       op               TEXT NOT NULL,
       lease_id         TEXT NOT NULL,
+      campaign_id      TEXT,
       payload          TEXT NOT NULL,
       resulting_epoch  INTEGER,
       resulting_state  TEXT,
@@ -141,6 +166,11 @@ export function migrateLeaseAuthority(db) {
   if (!cols.includes("state")) {
     db.exec("ALTER TABLE leases ADD COLUMN state TEXT NOT NULL DEFAULT 'ACTIVE'");
   }
+  if (!cols.includes("campaign_id")) {
+    db.exec("ALTER TABLE leases ADD COLUMN campaign_id TEXT");
+  }
+  backfillLeaseCampaignIds(db);
+  db.exec("CREATE INDEX IF NOT EXISTS leases_by_campaign ON leases(campaign_id)");
   // Envelope (catalog capability class) and the digest of the AXIS policy the
   // lease runs under. Nullable: pre-existing leases and the work-root carry the
   // fail-closed default at selection time, not on the row.
@@ -156,18 +186,20 @@ export function migrateLeaseAuthority(db) {
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
   }
+  ensureCampaignJoin(db, "lease_commands", "lease_id");
+  ensureCampaignJoin(db, "authority_history", "lease_id");
   // D2 rows have no lease_commands. Adopt them as mint:<lease_id> so the first
   // D3 renew-or-die replays instead of conflicting on "already exists".
   const adopt = db.prepare(`
     INSERT OR IGNORE INTO lease_commands (
-      command_id, op, lease_id, payload, resulting_epoch, resulting_state, ok, code, created_at
+      command_id, op, lease_id, campaign_id, payload, resulting_epoch, resulting_state, ok, code, created_at
     ) VALUES (
-      @command_id, @op, @lease_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
+      @command_id, @op, @lease_id, @campaign_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
     )
   `);
   const orphans = db
     .prepare(
-      `SELECT lease_id, parent_lease_id, lease_epoch, state, created_at FROM leases
+      `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, created_at FROM leases
        WHERE NOT EXISTS (
          SELECT 1 FROM lease_commands c WHERE c.command_id = 'mint:' || leases.lease_id
        )`,
@@ -179,6 +211,7 @@ export function migrateLeaseAuthority(db) {
         command_id: `mint:${row.lease_id}`,
         op: LEASE_OP.mint,
         lease_id: row.lease_id,
+        campaign_id: row.campaign_id ?? (row.parent_lease_id ? null : row.lease_id),
         payload: JSON.stringify(
           payloadOf({
             op: LEASE_OP.mint,
@@ -195,6 +228,74 @@ export function migrateLeaseAuthority(db) {
     }
   });
   adoptAll(orphans);
+}
+
+const CAMPAIGN_JOIN = {
+  lease_commands: "lease_id",
+  authority_history: "lease_id",
+  handles: "lease_id",
+  envelopes: "writer_lease_id",
+  publish_grants: "lease_id",
+  publish_exports: "lease_id",
+  gpu_samples: "lease_id",
+  npu_samples: "lease_id",
+};
+
+function tableExists(db, name) {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
+}
+
+/**
+ * Materialize leases.campaign_id onto another ledger table as a join column.
+ * Derived copy, not evidence. NULL-fills from the lease row; does not rewrite
+ * chained `data` blobs.
+ */
+export function ensureCampaignJoin(db, table, leaseCol) {
+  if (CAMPAIGN_JOIN[table] !== leaseCol) {
+    throw new Error(`ensureCampaignJoin: ${table}.${leaseCol} is not a campaign join`);
+  }
+  if (!tableExists(db, table)) return;
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes("campaign_id")) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN campaign_id TEXT`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS ${table}_by_campaign ON ${table}(campaign_id)`);
+  if (!tableExists(db, "leases")) return;
+  db.exec(`
+    UPDATE ${table} SET campaign_id = (
+      SELECT COALESCE(l.campaign_id, CASE WHEN l.parent_lease_id IS NULL THEN l.lease_id END)
+      FROM leases l WHERE l.lease_id = ${table}.${leaseCol}
+    )
+    WHERE campaign_id IS NULL AND ${leaseCol} IS NOT NULL
+  `);
+}
+
+function backfillLeaseCampaignIds(db) {
+  const rows = db.prepare("SELECT lease_id, parent_lease_id, campaign_id FROM leases").all();
+  if (!rows.length) return;
+  const byId = new Map(rows.map((r) => [r.lease_id, r]));
+  function rootOf(id, seen = new Set()) {
+    const row = byId.get(id);
+    if (!row) return id;
+    if (row.campaign_id) return row.campaign_id;
+    if (!row.parent_lease_id) return row.lease_id;
+    if (seen.has(id)) return id;
+    seen.add(id);
+    return rootOf(row.parent_lease_id, seen);
+  }
+  const upd = db.prepare(
+    "UPDATE leases SET campaign_id = ? WHERE lease_id = ? AND campaign_id IS NULL",
+  );
+  db.transaction(() => {
+    for (const row of rows) {
+      if (row.campaign_id) continue;
+      const root = rootOf(row.lease_id);
+      upd.run(root, row.lease_id);
+      row.campaign_id = root;
+    }
+  })();
 }
 
 export class LeaseAuthority {
@@ -214,13 +315,13 @@ export class LeaseAuthority {
     migrateLeaseAuthority(db);
     this.#db = db;
     this.#getLease = db.prepare(
-      "SELECT lease_id, parent_lease_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases WHERE lease_id = ?",
+      "SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases WHERE lease_id = ?",
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
-        lease_id, parent_lease_id, lease_epoch, created_at, state, envelope, policy_digest, egress, cred_ref
+        lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, envelope, policy_digest, egress, cred_ref
       ) VALUES (
-        @lease_id, @parent_lease_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest, @egress, @cred_ref
+        @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest, @egress, @cred_ref
       )
     `);
     this.#updateLease = db.prepare(`
@@ -231,9 +332,9 @@ export class LeaseAuthority {
     );
     this.#insertCommand = db.prepare(`
       INSERT INTO lease_commands (
-        command_id, op, lease_id, payload, resulting_epoch, resulting_state, ok, code, created_at
+        command_id, op, lease_id, campaign_id, payload, resulting_epoch, resulting_state, ok, code, created_at
       ) VALUES (
-        @command_id, @op, @lease_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
+        @command_id, @op, @lease_id, @campaign_id, @payload, @resulting_epoch, @resulting_state, @ok, @code, @created_at
       )
     `);
     this.#authority = bindAuthorityChain(db);
@@ -281,10 +382,13 @@ export class LeaseAuthority {
   }
 
   #record(cmd, result) {
+    const campaign_id =
+      result.lease?.campaign_id ?? this.get(cmd.lease_id)?.campaign_id ?? null;
     this.#insertCommand.run({
       command_id: cmd.command_id,
       op: cmd.op,
       lease_id: cmd.lease_id || "",
+      campaign_id,
       payload: JSON.stringify(payloadOf(cmd)),
       resulting_epoch: result.lease?.lease_epoch ?? null,
       resulting_state: result.lease?.state ?? null,
@@ -296,6 +400,7 @@ export class LeaseAuthority {
       this.#authority.append({
         op: cmd.op,
         lease_id: cmd.lease_id || "",
+        campaign_id,
         command_id: cmd.command_id,
         lease_epoch: result.lease?.lease_epoch ?? null,
         state: result.lease?.state ?? null,
@@ -354,16 +459,29 @@ export class LeaseAuthority {
         error: "lease_id already exists; mint is not INSERT OR IGNORE",
       });
     }
+    let campaign_id = lease_id;
     if (parent_lease_id) {
       const parent = this.get(parent_lease_id);
       if (!parent) return fail(LEASE_CODE.not_found, { error: "parent lease not found" });
       if (parent.state !== LEASE_STATE.ACTIVE) {
         return fail(LEASE_CODE.parent_not_active, { lease: parent });
       }
+      const root_id = walkRootId((id) => this.get(id), parent);
+      if (!root_id) {
+        return fail(LEASE_CODE.not_found, { error: "parent chain broken" });
+      }
+      if (parent.campaign_id && parent.campaign_id !== root_id) {
+        return fail(LEASE_CODE.campaign_drift, {
+          lease: parent,
+          error: "parent campaign_id does not match root walk",
+        });
+      }
+      campaign_id = root_id;
     }
     this.#insertLease.run({
       lease_id,
       parent_lease_id,
+      campaign_id,
       lease_epoch: 1,
       created_at: nowEpoch(),
       state: LEASE_STATE.ACTIVE,

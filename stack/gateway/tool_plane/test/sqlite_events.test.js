@@ -100,9 +100,24 @@ test("buildSessionStart carries identity + policy", () => {
   assert.equal(e.identity.user, "alice");
   assert.equal(e.policy.source, "local-control");
   assert.equal(e.policy.id, "coding-agent");
+  assert.equal(e.lease_id, "lease-stamp");
+  assert.equal(e.campaign_id, "lease-stamp");
   assert.equal(typeof e.time, "number");
   assert.ok(!("gating_attested" in e), "omit gating_attested when harness did not probe");
   assert.ok(!("attestation" in e), "omit chokepoint when harness did not probe");
+});
+
+test("session bookends omit lineage until a lease_id is bound", () => {
+  const unbound = new SessionIdentity({
+    AXIS_SESSION: "sess-unbound",
+    AXIS_USER: "alice",
+  });
+  const start = buildSessionStart(unbound);
+  const end = buildSessionEnd(unbound);
+  assert.equal(start.lease_id, undefined);
+  assert.equal(start.campaign_id, undefined);
+  assert.equal(end.lease_id, undefined);
+  assert.equal(end.campaign_id, undefined);
 });
 
 test("buildSessionStart carries gating_attested when provided", () => {
@@ -157,6 +172,8 @@ test("buildSessionEnd carries identity", () => {
   const e = buildSessionEnd(id());
   assert.equal(e.event, "axis.session_end");
   assert.equal(e.identity.session, "sess-sqlite-1");
+  assert.equal(e.lease_id, "lease-stamp");
+  assert.equal(e.campaign_id, "lease-stamp");
 });
 
 test("buildToolCall carries admission.* and D1 lineage; never persists raw argv", () => {
@@ -402,6 +419,43 @@ test("SqliteEventSink: events are written to the DB", async () => {
     assert.equal(rows[1].event, "axis.toolcall");
     assert.equal(rows[1].session, "sess-sqlite-1");
     assert.equal(typeof rows[1].time, "number");
+    for (const row of rows) {
+      assert.equal(row.campaign_id, "lease-stamp");
+      assert.equal(row.lease_id, "lease-stamp");
+      const body = JSON.parse(row.data);
+      assert.equal(body.campaign_id, "lease-stamp");
+      assert.equal(body.lease_id, "lease-stamp");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SqliteEventSink: migrates campaign_id/lease_id columns from existing event JSON", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sqlite-corr-mig-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        time REAL, event TEXT, session TEXT, data TEXT
+      );
+    `);
+    const payload = JSON.stringify({ event: "axis.toolcall", campaign_id: "L-ROOT", lease_id: "L-CHILD" });
+    db.prepare("INSERT INTO events (time, event, session, data) VALUES (1, 'axis.toolcall', 's', ?)").run(payload);
+    db.close();
+    const sink = new SqliteEventSink({ dbPath });
+    sink.close();
+    const ro = new Database(dbPath, { readonly: true });
+    const row = ro.prepare("SELECT campaign_id, lease_id, data FROM events").get();
+    const idx = ro.prepare("PRAGMA index_list(events)").all().map((i) => i.name);
+    ro.close();
+    assert.equal(row.campaign_id, "L-ROOT");
+    assert.equal(row.lease_id, "L-CHILD");
+    assert.equal(row.data, payload, "backfill must not rewrite data (prev_hash)");
+    assert.ok(idx.includes("events_by_campaign"));
+    assert.ok(idx.includes("events_by_lease"));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -444,22 +498,41 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
       .prepare("PRAGMA table_info(authority_history)")
       .all()
       .map((r) => r.name);
+    const handleCols = db
+      .prepare("PRAGMA table_info(handles)")
+      .all()
+      .map((r) => r.name);
+    const gpuCols = db
+      .prepare("PRAGMA table_info(gpu_samples)")
+      .all()
+      .map((r) => r.name);
+    const npuCols = db
+      .prepare("PRAGMA table_info(npu_samples)")
+      .all()
+      .map((r) => r.name);
     db.close();
 
-    for (const col of ["id", "time", "event", "session", "data"]) {
+    for (const col of ["id", "time", "event", "session", "campaign_id", "lease_id", "data"]) {
       assert.ok(cols.includes(col), `column ${col} should exist`);
     }
-    for (const col of ["lease_id", "parent_lease_id", "lease_epoch", "created_at", "state"]) {
+    for (const col of ["lease_id", "parent_lease_id", "campaign_id", "lease_epoch", "created_at", "state"]) {
       assert.ok(leaseCols.includes(col), `leases.${col} should exist`);
     }
-    for (const col of ["command_id", "op", "lease_id", "payload", "ok", "code"]) {
+    for (const col of ["command_id", "op", "lease_id", "campaign_id", "payload", "ok", "code"]) {
       assert.ok(cmdCols.includes(col), `lease_commands.${col} should exist`);
     }
-    for (const col of ["writer_lease_id", "name", "audience", "created_at"]) {
+    for (const col of ["writer_lease_id", "name", "audience", "campaign_id", "created_at"]) {
       assert.ok(envCols.includes(col), `envelopes.${col} should exist`);
     }
-    for (const col of ["id", "time", "op", "lease_id", "command_id", "data"]) {
+    for (const col of ["id", "time", "op", "lease_id", "campaign_id", "command_id", "data"]) {
       assert.ok(authCols.includes(col), `authority_history.${col} should exist`);
+    }
+    for (const col of ["handle_id", "lease_id", "campaign_id"]) {
+      assert.ok(handleCols.includes(col), `handles.${col} should exist`);
+    }
+    for (const col of ["lease_id", "campaign_id", "user", "data"]) {
+      assert.ok(gpuCols.includes(col), `gpu_samples.${col} should exist`);
+      assert.ok(npuCols.includes(col), `npu_samples.${col} should exist`);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

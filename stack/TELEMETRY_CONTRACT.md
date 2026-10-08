@@ -14,7 +14,7 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Producers:**
 - **Tool plane** — `gateway/tool_plane` (in the unified daemon, or a standalone stdio MCP server) emits `axis.*` events.
 - **Inference plane** — `gateway/inference_plane` (in the unified daemon, or a standalone reverse proxy) emits `llm.*` events.
-- **GPU sampler** — `gateway/inference_plane/gpu_sampler.js` (unified daemon only) appends `gpu_samples` and `npu_samples` rows through the ledger sink (§9.3): ledger tables with their own hash chains, not events.
+- **GPU sampler** — `gateway/inference_plane/gpu_sampler.js` (unified daemon only) appends `gpu_samples` and `npu_samples` rows through the ledger sink (§9.3): ledger tables with their own hash chains, not events. `lease_id` / `campaign_id` / `user` are derived attribution columns, same rule as `events.campaign_id`.
 
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
@@ -27,15 +27,18 @@ Code hook's events go to an index of their own and are not the record (§15).
 
 ```sql
 CREATE TABLE IF NOT EXISTS events (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  time    REAL,
-  event   TEXT,
-  session TEXT,
-  data    TEXT   -- full event JSON (includes prev_hash from schema 1.1)
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  time         REAL,
+  event        TEXT,
+  session      TEXT,
+  campaign_id  TEXT,  -- derived attribution; indexed join, copied from data
+  lease_id     TEXT,  -- derived attribution; indexed join, copied from data
+  data         TEXT   -- full event JSON (includes prev_hash from schema 1.1)
 );
 CREATE TABLE IF NOT EXISTS leases (
   lease_id        TEXT PRIMARY KEY,
   parent_lease_id TEXT,
+  campaign_id     TEXT,  -- root lease_id; written at mint, never updated
   lease_epoch     INTEGER NOT NULL,
   created_at      REAL NOT NULL,
   scope           TEXT,   -- reserved
@@ -45,26 +48,46 @@ CREATE TABLE IF NOT EXISTS leases (
   state           TEXT NOT NULL DEFAULT 'ACTIVE'  -- ACTIVE | DRAINING | REVOKED
 );
 CREATE TABLE IF NOT EXISTS lease_commands (
-  command_id TEXT PRIMARY KEY  -- apply-once replay log; not on axis.toolcall
+  command_id  TEXT PRIMARY KEY,  -- apply-once replay log; not on axis.toolcall
+  lease_id    TEXT NOT NULL,
+  campaign_id TEXT               -- derived root; join copy, not evidence
+);
+CREATE TABLE IF NOT EXISTS authority_history (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  lease_id    TEXT NOT NULL,
+  campaign_id TEXT,              -- join copy; evidence is data (own prev_hash)
+  command_id  TEXT NOT NULL,
+  data        TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS envelopes (
   writer_lease_id TEXT NOT NULL,
   name            TEXT NOT NULL,
   audience        TEXT NOT NULL,  -- JSON; must be ⊆ writer's lease cone
+  campaign_id     TEXT,           -- writer's root lease_id
   created_at      REAL NOT NULL,
   PRIMARY KEY (writer_lease_id, name)
+);
+CREATE TABLE IF NOT EXISTS handles (
+  handle_id   TEXT PRIMARY KEY,
+  lease_id    TEXT NOT NULL,
+  campaign_id TEXT,              -- acting lease's root
+  command_id  TEXT UNIQUE
 );
 CREATE TABLE IF NOT EXISTS gpu_samples (  -- continuous GPU metrics, §9.3; own chain
   id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
   interval_s REAL, busy_percent INTEGER, vram_used_bytes INTEGER,
   vram_total_bytes INTEGER, gtt_used_bytes INTEGER, gtt_total_bytes INTEGER,
   power_w REAL, temp_c REAL, sclk_mhz INTEGER, throttle TEXT,
-  data TEXT NOT NULL  -- row JSON incl. prev_hash
+  lease_id TEXT,          -- derived attribution; indexed join; not in data
+  campaign_id TEXT,       -- derived attribution; indexed join; not in data
+  user TEXT,              -- derived attribution; indexed join; not in data
+  data TEXT NOT NULL      -- metric JSON incl. prev_hash; attribution is columns only
 );
 CREATE TABLE IF NOT EXISTS npu_samples (  -- continuous NPU metrics, §9.3; own chain
   id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
   interval_s REAL, busy_percent INTEGER, power_w REAL,
-  data TEXT NOT NULL  -- row JSON incl. prev_hash
+  lease_id TEXT, campaign_id TEXT, user TEXT,
+  data TEXT NOT NULL
 );
 ```
 
@@ -146,6 +169,13 @@ axis.session_end     (once, on shutdown)
     "device_id": "<device-hostname>"
   },
   "policy": { "id": "coding-agent", "source": "local-control" },
+  "campaign_id": "<root-lease-id>",
+  "node_id": "<node-id>",
+  "parent_node_id": null,
+  "lease_id": "<root-lease-id>",
+  "lease_epoch": 1,
+  "actor": "<your-user>",
+  "principal": "<your-user>",
   "gating_attested": true,
   "attestation": { "chokepoint": "verified" }
 }
@@ -153,6 +183,7 @@ axis.session_end     (once, on shutdown)
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `campaign_id`, `lease_id`, `lease_epoch`, `actor`, `principal`, `node_id`, `parent_node_id` | as §10 | Lineage after the broker binds a lease. **Omitted** when `lease_id` is not yet bound. |
 | `gating_attested` | boolean \| omitted | Door check only (t=0). `true` after `attest_tool_gating.sh` passed; `false` when that probe aborted the real task. **Omitted** when no probe ran (e.g. integration `mcp_probe`). |
 | `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. Production sets `verified` via `attest_tool_gating.sh` — do not export it by hand. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. Whole-job proof that Bash stayed closed is `check_stream_json_gating.py` over the Claude stream-json (fail-closed parse). D0 is this Bash door. |
 | `attestation.policy_digest` | `sha256:<hex>` \| omitted | **H0.1.** SHA-256 of the policy/gateway file actually loaded. Software compare vs `EXPECTED_POLICY_DIGEST` (**Level 1**). Mismatch aborts even if `chokepoint=verified`. Does not set `verified`. Optional **Level 2**: Halo fTPM extends PCR **16** (not 0–7) and `tpm2_quote`s with a TPM-resident `fixedtpm\|restricted\|sign` key (owner hierarchy on this box). Quote blobs stay on disk, not in this event. The chip does not mint `lease_id`. **Level 3** (EK→AK) is not this increment; see `demos/policy_digest/README.md`. |
@@ -299,7 +330,31 @@ precedes this row: the broker never committed the call.
 {
   "event": "axis.session_end",
   "time": 1782887169.681,
-  "identity": { "session": "cc-3f2a…", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" }
+  "identity": { "session": "cc-3f2a…", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" },
+  "campaign_id": "<root-lease-id>",
+  "lease_id": "<acting-lease-id>",
+  "lease_epoch": 1,
+  "actor": "<your-user>",
+  "principal": "<your-user>"
+}
+```
+
+### 3.3.1 `axis.lineage.campaign_mismatch`
+
+The broker derives `campaign_id` by walking `parent_lease_id` to the root
+(and reading `leases.campaign_id`, which mint wrote). `AXIS_CAMPAIGN_ID` /
+`wallet.campaign_id` is a **claim**. When the claim is present and differs
+from the derived root, the broker records this event once per session bind
+and still stamps the **derived** id on every subsequent row. The claim is
+never the stored join key.
+
+```json
+{
+  "event": "axis.lineage.campaign_mismatch",
+  "campaign_id": "<derived-root-lease-id>",
+  "lease_id": "<presented-lease-id>",
+  "claimed_campaign_id": "<AXIS_CAMPAIGN_ID>",
+  "derived_campaign_id": "<derived-root-lease-id>"
 }
 ```
 
@@ -494,6 +549,8 @@ prompt and completion text are **never** stored — only their character counts.
   "time": 1782887300.421,
   "identity": { "session": "cc-lemon", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" },
   "policy": { "id": "inference-proxy", "source": "local-control" },
+  "campaign_id": "<root-lease-id>",
+  "lease_id": "<acting-lease-id>",
   "request": { "seq": 0, "model": "Qwen3-8B-GGUF", "endpoint": "/v1/messages", "stream": true, "messages": 2, "prompt_chars": 148 },
   "decision": "allow",
   "routing": null,
@@ -519,6 +576,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
+| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
 | `routing` | object \| null | semantic router decision (null when router disabled) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
 
@@ -532,6 +590,11 @@ SELECT data FROM events WHERE session='cc-lemon' AND event='llm.request' ORDER B
 SELECT json_extract(data, '$.request.model'),
        SUM(CAST(json_extract(data, '$.result.completion_tokens') AS INTEGER))
 FROM events WHERE event='llm.request' GROUP BY 1;
+
+-- GPU energy per campaign / lease / user (per-turn: also group attributes.axis.turn)
+SELECT campaign_id, lease_id, json_extract(data, '$.identity.user'),
+       SUM(json_extract(data, '$.gpu.energy_joules'))
+FROM events WHERE event='llm.request' GROUP BY 1, 2, 3;
 
 -- correlate both planes for a session
 SELECT json_extract(data, '$.time'), json_extract(data, '$.event')
@@ -648,8 +711,21 @@ Local tier only; `null` on frontier. Sampled before the call and after it ends.
 ### 9.3 `gpu_samples`, `npu_samples`
 
 One row per `GPU_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
-appended by the ledger sink. Ledger tables, not events: no session or trace.
-Each table is its own append-only chain: `data` holds the row JSON, and its
+appended by the ledger sink. Ledger tables, not events, and **not** on the
+authority graph: a sample does not mint, bind, or attest a lease.
+
+`lease_id`, `campaign_id`, and `user` are **derived attribution columns** —
+the same rule as `events.campaign_id` / `events.lease_id` (§10). They are an
+indexed join, not evidence. `prev_hash` hashes `data`; verification re-reads
+`data`. Unlike the event indexes (copied from JSON), these fields are **only**
+columns: they are never written into `data`, so a chain check cannot recover
+them. When a lease is bound, each tick copies `lease_id` (acting) and `user`
+from identity. `campaign_id` is derived from the lease row (root `lease_id`),
+never from `AXIS_CAMPAIGN_ID`. Unbound ticks (idle before session start,
+standalone proxy) leave `lease_id` / `campaign_id` NULL; `user` may still be
+present. Per-call / per-turn energy is `llm.request.gpu` (§9.2), which carries
+the same join keys on the event once bound.
+Each table is its own append-only chain: `data` holds the metric JSON, and its
 `prev_hash` is sha256 of the previous row's `data` (genesis `null`), as in
 `events`. A lost sample is logged and skipped; it does not turn the sink's
 `ok()` false.
@@ -661,6 +737,9 @@ Each table is its own append-only chain: `data` holds the row JSON, and its
 | `interval_s` | number | sampling interval in force |
 | `busy_percent`, `vram_*`, `gtt_*`, `power_w`, `temp_c`, `sclk_mhz` | as §9.2 | at sample time |
 | `throttle` | string \| null | reasons throttled since the previous row (on an APU, package-wide: power limits and CPU/GPU/SoC temperature), comma-separated (`prochot`, `spl`, `fppt`, `sppt`, `thm_core`, `thm_gfx`, `thm_soc`); `""` none; `null` on the first row or without `gpu_metrics` |
+| `lease_id` | string \| null | derived attribution column (acting lease at this tick); NULL if unbound |
+| `campaign_id` | string \| null | derived attribution column (root `lease_id`); NULL if unbound or the lease row is missing |
+| `user` | string \| null | derived attribution column (`identity.user` at this tick) |
 
 `npu_samples` is written on the same tick, on an APU only:
 
@@ -669,6 +748,7 @@ Each table is its own append-only chain: `data` holds the row JSON, and its
 | `time`, `device_id`, `interval_s` | as `gpu_samples` | |
 | `busy_percent` | integer \| null | NPU busy %, mean over NPU columns |
 | `power_w` | number \| null | NPU power, W |
+| `lease_id`, `campaign_id`, `user` | as `gpu_samples` | same tick's attribution |
 
 Report and chain check: `AUDIT_DB=… node scripts/gpu_samples_report.mjs [minutes]`.
 
@@ -699,6 +779,11 @@ SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1
 -- GPU and NPU side by side
 SELECT g.time, g.busy_percent, g.throttle, n.busy_percent AS npu_busy, n.power_w AS npu_w
 FROM gpu_samples g LEFT JOIN npu_samples n ON n.time = g.time;
+
+-- utilization per campaign / lease / user (attribution columns, not a grant)
+SELECT campaign_id, lease_id, user,
+       AVG(busy_percent), SUM(power_w * interval_s)
+FROM gpu_samples WHERE campaign_id IS NOT NULL GROUP BY 1, 2, 3;
 ```
 
 ---
@@ -728,12 +813,58 @@ root), `lease_id`, `lease_epoch`, `actor`, `principal`. A toolcall must not omit
 `lease_id` (including `mcp_probe`). D1 stamps `actor` and `principal` with the same
 value; they remain two fields. `campaign_id` equals the **root** `lease_id`.
 
+The broker **derives** `campaign_id` from the presented `lease_id` (the lease
+row's `campaign_id`, written at mint as the root id and never updated).
+`AXIS_CAMPAIGN_ID` is a claim to check, not a field to store. A child may omit
+the claim. Divergence is `axis.lineage.campaign_mismatch` (§3.3.1).
+
+**On `axis.session_start` / `axis.session_end`:** the same §10 fields, once a
+lease is bound, so a campaign query includes the bookends.
+
 **Lease row** (`leases` table, same `AUDIT_DB`): `lease_id`, `parent_lease_id`,
+`campaign_id` (root `lease_id`, derived at mint, never updated),
 `lease_epoch`, `state` (`ACTIVE` \| `DRAINING` \| `REVOKED`). Reserved null
 `scope` / `budget` / `depth` / `expiry`. `EXPIRED` is not implemented.
 (`lease_id`, `lease_epoch`) is the authority snapshot later evidence and hardware
 attestation attach to — not the toolcall. `state` lives on the lease row, not on
-every `axis.toolcall`.
+every `axis.toolcall`. The parent chain is the ground truth; `campaign_id` is
+the join key. Drift vs the walk is a reconciliation failure, not a second
+source of authority.
+
+**Derived attribution columns** (same rule everywhere they appear): indexed
+join, not evidence. Do not `json_extract` on the hot path. Do not rewrite
+historical `data` (that would break `prev_hash`). The columns are **not** in
+the tamper-evident chain (`prev_hash` hashes `data`). Verification and
+attestation re-read `data` (or walk `leases.parent_lease_id`).
+
+| Table | Columns | Source of the copy |
+|-------|---------|--------------------|
+| `events` | `campaign_id`, `lease_id` | copied from event JSON |
+| `authority_history` | `campaign_id` | join copy; evidence is `data` |
+| STATE (`lease_commands`, `handles`, `envelopes`, `publish_grants`, `publish_exports`) | `campaign_id` | derived at write from the lease row; backfilled on open |
+| `gpu_samples`, `npu_samples` | `lease_id`, `campaign_id`, `user` | derived at write; **not** stored in `data` |
+
+GPU/NPU ticks still do not mint or attest a lease. Idle ticks stay NULL.
+Per-task GPU energy is `llm.request` (`gpu` + `attributes."axis.turn"`), which
+uses the event indexes once a lease is bound.
+
+Open migrates NULL `events.campaign_id` / `events.lease_id` from
+`json_extract(data, …)` once, without touching `data`. Pre-lineage rows
+(old session bookends with no field in JSON) stay NULL.
+
+**Join story (why these keys exist, Halo):** [`CAMPAIGN_JOIN.md`](./CAMPAIGN_JOIN.md).
+
+**Join keys (do not collapse):**
+
+| Key | Meaning |
+|-----|---------|
+| `campaign_id` | Whole piece of work (root `lease_id`) |
+| `lease_id` | Whose authority this row used |
+| `command_id` | One apply-once action |
+| `handle_id` | One accepted run |
+| `identity.session` | Conversation, not a capability |
+
+Several leases share a session. A campaign outlives a session.
 
 **Three lineages**
 
@@ -753,6 +884,15 @@ WITH RECURSIVE tree(lease_id) AS (
   SELECT l.lease_id FROM leases l JOIN tree t ON l.parent_lease_id = t.lease_id
 )
 SELECT * FROM tree;
+
+-- campaign_id must match the walk (reconciliation; mint writes, never updates)
+WITH RECURSIVE walk(lease_id, root) AS (
+  SELECT lease_id, lease_id FROM leases WHERE parent_lease_id IS NULL
+  UNION ALL
+  SELECT l.lease_id, w.root FROM leases l JOIN walk w ON l.parent_lease_id = w.lease_id
+)
+SELECT l.lease_id FROM leases l JOIN walk w ON w.lease_id = l.lease_id
+WHERE l.campaign_id IS NOT w.root;
 ```
 
 ---

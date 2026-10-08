@@ -18,15 +18,14 @@ test("resolveLineage presents an env root: campaign_id is lease_id, parents null
   assert.equal(L.lease_epoch, 1);
 });
 
-test("resolveLineage child without AXIS_CAMPAIGN_ID is rejected", () => {
-  assert.throws(
-    () =>
-      resolveLineage(
-        { AXIS_LEASE_ID: "Lc", AXIS_PARENT_LEASE_ID: "Lr" },
-        { user: "alice" },
-      ),
-    /AXIS_CAMPAIGN_ID/,
+test("resolveLineage child without AXIS_CAMPAIGN_ID is a missing claim, not a stored campaign", () => {
+  const L = resolveLineage(
+    { AXIS_LEASE_ID: "Lc", AXIS_PARENT_LEASE_ID: "Lr" },
+    { user: "alice" },
   );
+  assert.equal(L.claimed_campaign_id, null);
+  assert.equal(L.campaign_id, null);
+  assert.equal(L.parent_lease_id, "Lr");
 });
 
 test("lineageEventFields rejects a missing lease_id", () => {
@@ -56,11 +55,25 @@ test("resolveLineage: AXIS_LEASE_ID wins over wallet", () => {
   assert.equal(L.lease_id, "L202");
 });
 
-test("resolveLineage child may take campaign_id from wallet", () => {
+test("resolveLineage child may take a campaign claim from wallet", () => {
   const L = resolveLineage(
     { AXIS_LEASE_ID: "Lc", AXIS_PARENT_LEASE_ID: "Lr", AXIS_NODE_ID: "Nc" },
     { user: "alice", wallet: { lease_id: "Lc", campaign_id: "Lr" } },
   );
+  assert.equal(L.claimed_campaign_id, "Lr");
   assert.equal(L.campaign_id, "Lr");
   assert.equal(L.parent_lease_id, "Lr");
+});
+
+test("resolveLineage treats AXIS_CAMPAIGN_ID as a claim, not the join key", () => {
+  const L = resolveLineage(
+    {
+      AXIS_LEASE_ID: "Lc",
+      AXIS_PARENT_LEASE_ID: "Lr",
+      AXIS_CAMPAIGN_ID: "forged",
+    },
+    { user: "alice" },
+  );
+  assert.equal(L.claimed_campaign_id, "forged");
+  assert.equal(L.campaign_id, "forged");
 });

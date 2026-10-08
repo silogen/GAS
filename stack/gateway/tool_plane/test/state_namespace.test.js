@@ -112,6 +112,10 @@ test("declareEnvelope: sibling share refuses; child share projects into inbox", 
       audience: ["L-A-child"],
     });
     assert.equal(child.ok, true);
+    const envRow = db
+      .prepare("SELECT campaign_id FROM envelopes WHERE writer_lease_id = 'L-A' AND name = 'memory.db'")
+      .get();
+    assert.equal(envRow.campaign_id, "L-A");
     const projected = await readFile(join(inboxPath(dir, "L-A-child"), "memory.db"), "utf8");
     assert.equal(projected, "A-SECRET");
     assert.equal(workspacePath(dir, "L-B") !== workspacePath(dir, "L-A"), true);
