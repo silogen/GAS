@@ -77,7 +77,7 @@ run_arm() { # $1=arm, gateway env via the caller
 }
 
 common_env() {
-  export GPU_SAMPLE_INTERVAL_MS="$INTERVAL_MS" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT"
+  export DEVICE_SAMPLE_INTERVAL_MS="$INTERVAL_MS" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT"
   export AXIS_USER="${AXIS_USER:-gpu-exp}" AXIS_TENANT="${AXIS_TENANT:-gpu-exp}"
 }
 

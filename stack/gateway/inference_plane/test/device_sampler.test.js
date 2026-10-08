@@ -74,11 +74,28 @@ test("samplerConfig defaults to 30 s", () => {
   assert.deepEqual(samplerConfig({}), { intervalMs: 30000 });
 });
 
-test("samplerConfig honors overrides, 0, and GPU_TELEMETRY=off", () => {
-  assert.equal(samplerConfig({ GPU_SAMPLE_INTERVAL_MS: "5000" }).intervalMs, 5000);
-  assert.equal(samplerConfig({ GPU_SAMPLE_INTERVAL_MS: "0" }).intervalMs, 0);
-  assert.equal(samplerConfig({ GPU_SAMPLE_INTERVAL_MS: "junk" }).intervalMs, 30000);
-  assert.equal(samplerConfig({ GPU_TELEMETRY: "off" }).intervalMs, 0);
+test("samplerConfig honors overrides and 0; GPU_TELEMETRY does not stop the sampler", () => {
+  assert.equal(samplerConfig({ DEVICE_SAMPLE_INTERVAL_MS: "5000" }).intervalMs, 5000);
+  assert.equal(samplerConfig({ DEVICE_SAMPLE_INTERVAL_MS: "0" }).intervalMs, 0);
+  assert.equal(samplerConfig({ DEVICE_SAMPLE_INTERVAL_MS: "junk" }).intervalMs, 30000);
+  assert.equal(samplerConfig({ GPU_TELEMETRY: "off" }).intervalMs, 30000);
+});
+
+test("GPU_TELEMETRY=off keeps sampling the node with the GPU columns NULL", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const s = sampler(sink, { env: { GPU_TELEMETRY: "off" }, sample: undefined });
+  try {
+    assert.equal(s.running, true);
+    const r = rows(dbPath, "SELECT * FROM device_samples")[0];
+    assert.equal(r.gpu_busy_percent, null);
+    assert.equal(r.npu_power_w, null);
+    assert.equal(r.mem_used_bytes, 10);
+    assert.equal(r.uptime_s, 3600);
+  } finally {
+    s.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("appends one hash-chained device_samples row per tick, outside events", async () => {
@@ -234,8 +251,7 @@ test("a lost sample does not turn the ledger ok() false", async () => {
 test("does not start when disabled, without a ledger sink, or when nothing is readable", async () => {
   const { dir, sink } = await tmpLedger();
   try {
-    assert.equal(sampler(sink, { env: { GPU_SAMPLE_INTERVAL_MS: "0" } }).running, false);
-    assert.equal(sampler(sink, { env: { GPU_TELEMETRY: "off" } }).running, false);
+    assert.equal(sampler(sink, { env: { DEVICE_SAMPLE_INTERVAL_MS: "0" } }).running, false);
     assert.equal(sampler(undefined).running, false);
     assert.equal(sampler(sink, { sample: () => null, host: () => ({ cpu_times: null }) }).running, false);
   } finally {

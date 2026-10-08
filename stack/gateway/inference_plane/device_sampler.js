@@ -22,8 +22,10 @@
 //            for CPU temperature
 //
 // Config:
-//   GPU_SAMPLE_INTERVAL_MS   default 30000; 0 disables the sampler
-//   GPU_TELEMETRY=off        disables this sampler and llm.request.gpu
+//   DEVICE_SAMPLE_INTERVAL_MS  default 30000; 0 disables the sampler
+//   GPU_TELEMETRY=off          no amdgpu reads: gpu_*, npu_*, cpu_power_w,
+//                              cpu_mhz and throttle are NULL; the /proc,
+//                              hwmon and statfs columns are still recorded
 //   GPU_SYSFS_PATH           pin the card device dir (see gpu.js)
 
 import { sampleGpu } from "./gpu.js";
@@ -40,8 +42,7 @@ function numberEnv(raw, fallback) {
 }
 
 export function samplerConfig(env = process.env) {
-  const off = (env.GPU_TELEMETRY || "on").toLowerCase() === "off";
-  return { intervalMs: off ? 0 : numberEnv(env.GPU_SAMPLE_INTERVAL_MS, DEFAULT_INTERVAL_MS) };
+  return { intervalMs: numberEnv(env.DEVICE_SAMPLE_INTERVAL_MS, DEFAULT_INTERVAL_MS) };
 }
 
 /**

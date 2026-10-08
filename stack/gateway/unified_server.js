@@ -11,7 +11,7 @@
 // llm.request audit events. The proxy classifies each new user turn and hands
 // the envelope to this daemon's IN-MEMORY seam (no ledger hop). The broker
 // mints that turn's child at classify — before route/upstream — so llm.request,
-// GPU samples, and axis.toolcall share one attributable lease. runTool mints
+// device samples, and axis.toolcall share one attributable lease. runTool mints
 // only if this turn has no child yet (classify off or failed).
 //
 // Transports on one HTTP server:
@@ -172,7 +172,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   // Keyed on the GATEWAY identity.session (not the proxy's session arg) so the
   // write key always matches the read key in runTool, even if the two planes'
   // session resolution ever diverged. Awaits session start then mints the
-  // turn child so lineageOf / GPU ticks during this request see the new lease.
+  // turn child so lineageOf / device ticks during this request see the new lease.
   async function recordTurn(_session, turn, cls) {
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;

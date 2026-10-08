@@ -72,9 +72,9 @@ Finer grain, still under that campaign:
 
 Do not collapse these. A campaign outlives a session. Several leases share a session.
 
-GPU/NPU ticks before a lease is bound have `campaign_id` NULL. They are still in the file; they are not part of a campaign until bind. `user` may be set anyway.
+Device ticks before a lease is bound have `campaign_id` NULL. They are still in the file; they are not part of a campaign until bind. `user` may be set anyway.
 
-Event integrity is `data` + `prev_hash`. GPU sample integrity is that table’s `data` + `prev_hash`. The `campaign_id` **column** is the join, not the proof. For events, new rows also put `campaign_id` in JSON `data`. For GPU samples, the field is columns only (`json_extract(data,'$.campaign_id')` is empty).
+Event integrity is `data` + `prev_hash`. Device sample integrity is that table’s `data` + `prev_hash`. The `campaign_id` **column** is the join, not the proof. Events and `device_samples` both put `campaign_id` in JSON `data` as well.
 
 ## Invariant
 
@@ -84,7 +84,7 @@ It is derived by walking `parent_lease_id` to the root. It is never taken from `
 
 A presented `lease_id` that is not in `leases` is `unknown_lease`: keep that id on the refused row, set `campaign_id` NULL. Do not store the claim and do not emit `campaign_mismatch` (there is no derived root). Every non-NULL `campaign_id` is graph-derived.
 
-On the unified daemon the turn child is minted at classify, before inference. `llm.request`, GPU/NPU samples, and `axis.toolcall` then share that child. `campaign_id` is still the root. `run` mints only if this turn has no child yet.
+On the unified daemon the turn child is minted at classify, before inference. `llm.request`, device samples, and `axis.toolcall` then share that child. `campaign_id` is still the root. `run` mints only if this turn has no child yet.
 
 The lease graph remains the source of authority and lineage. Join columns are not evidence. Attestation re-reads event `data` and/or walks `leases.parent_lease_id`. There is no separate campaign-verifier.
 
@@ -126,7 +126,7 @@ The value always comes from the lease graph, never from `AXIS_CAMPAIGN_ID`.
 
 GPU/NPU telemetry remains observational and outside the authority graph. It does not mint, bind, or attest a lease. A caller-supplied campaign id is ignored; the sink derives `campaign_id` from the lease row.
 
-The **standalone** inference proxy (`inference_plane/server.js`) has no lease graph. `run.sh` Stage 5 `llm.request` with empty `campaign_id` is that path. The GPU sampler and `llm.request` campaign stamp run on the **unified** daemon after the work-root binds.
+The **standalone** inference proxy (`inference_plane/server.js`) has no lease graph. `run.sh` Stage 5 `llm.request` with empty `campaign_id` is that path. The device sampler and `llm.request` campaign stamp run on the **unified** daemon after the work-root binds.
 
 Historical hashed payloads are not rewritten. Open backfills NULL join columns from existing lease lineage (and, for events, from `json_extract(data, …)` once). Pre-lineage rows stay NULL.
 

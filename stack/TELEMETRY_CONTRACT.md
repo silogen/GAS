@@ -577,7 +577,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
-| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's GPU samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
+| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
 | `routing` | object \| null | semantic router decision (null when router disabled) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
 
@@ -672,10 +672,12 @@ amdgpu gpu_metrics (APU)   → device_samples.npu_*, cpu_power/temp/mhz, throttl
 
 GPU counters come from `sampleGpu()` (`gateway/inference_plane/gpu.js`):
 amdgpu **sysfs** under the card's `/sys/class/drm/cardN/device` (vendor
-`0x1002`). NPU, CPU power, temperature, clock, and throttle come from the
-same card's `gpu_metrics` (`gpu_metrics.js`). Node counters come from `/proc`
-and statfs (`host_metrics.js`). No ROCm, no root. An unreadable counter is
-`null`. `GPU_TELEMETRY=off` records nothing.
+`0x1002`). NPU, CPU power, CPU clock, and throttle come from the
+same card's `gpu_metrics` (`gpu_metrics.js`). Node counters, including CPU
+temperature (`k10temp`), come from `/proc`, hwmon and statfs
+(`host_metrics.js`). No ROCm, no root. An unreadable counter is `null`.
+`GPU_TELEMETRY=off` stops every amdgpu read; the node counters are still
+sampled.
 
 | Field | Source (hwmon label on Strix Halo) |
 |-------|-----------------------------------|
@@ -722,7 +724,7 @@ child is minted at classify, so this block is attributed to **this turn's** leas
 
 ### 9.3 `device_samples`
 
-One row per `GPU_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
+One row per `DEVICE_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
 appended by the ledger sink: the whole node at that tick. A ledger table, not
 events, and **not** on the authority graph: a sample does not mint, bind, or
 attest a lease. A column whose source is missing on this node is NULL (no
@@ -772,8 +774,8 @@ Report and chain check: `AUDIT_DB=… node scripts/device_samples_report.mjs [mi
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `GPU_TELEMETRY` | `on` | `off` disables `llm.request.gpu` and `device_samples` |
-| `GPU_SAMPLE_INTERVAL_MS` | `30000` | `device_samples` interval; `0` disables the sampler only |
+| `GPU_TELEMETRY` | `on` | `off` drops `llm.request.gpu` and every amdgpu read in `device_samples` (`gpu_*`, `npu_*`, `cpu_power_w`, `cpu_mhz`, `throttle` are NULL) |
+| `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | `device_samples` interval; `0` disables the sampler |
 | `GPU_SYSFS_PATH` | auto | pin the card `device/` dir |
 
 ### 9.5 SQL queries
@@ -834,7 +836,7 @@ presented id is not in `leases`, the refuse is `unknown_lease` and
 `campaign_id` is NULL — there is no root to derive, so this is not a mismatch.
 
 On the unified daemon, `commitTurnChild` runs at classify (before route/upstream),
-so `llm.request`, GPU/NPU samples, and `axis.toolcall` share **this turn's**
+so `llm.request`, device samples, and `axis.toolcall` share **this turn's**
 child. `run` mints only if that turn has no child yet (classify off or failed).
 
 **On `axis.session_start` / `axis.session_end`:** the same §10 fields, once a
