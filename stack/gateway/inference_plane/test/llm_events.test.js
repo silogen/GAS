@@ -132,6 +132,28 @@ test("llm.request carries OTEL envelope + GenAI attributes + trace/gpu", () => {
   assert.equal(e.attributes["axis.turn"], 2);
   // GPU block
   assert.deepEqual(e.gpu, gpu);
+  assert.equal(e.campaign_id, undefined);
+  assert.equal(e.lease_id, undefined);
+});
+
+test("llm.request stamps derived lease-root campaign_id when a lease is bound", () => {
+  const gpu = { busy_percent: 90, power_w: 25, energy_joules: 42 };
+  const e = buildLlmRequest({
+    identity: id(),
+    seq: 0,
+    model: "Qwen3-8B-GGUF",
+    endpoint: "/v1/messages",
+    stream: false,
+    messages: 1,
+    promptChars: 4,
+    decision: "allow",
+    result: { status: 200, durationMs: 10, promptTokens: 1, completionTokens: 2, completionChars: 3, stopReason: "end_turn" },
+    gpu,
+    lineage: { lease_id: "L-CHILD", campaign_id: "L-ROOT" },
+  });
+  assert.equal(e.lease_id, "L-CHILD");
+  assert.equal(e.campaign_id, "L-ROOT");
+  assert.deepEqual(e.gpu, gpu);
 });
 
 test("frontier tier maps to provider=frontier / execution_location=cloud, gpu null", () => {

@@ -35,6 +35,34 @@ function storeDown(result) {
   );
 }
 
+/**
+ * Overwrite identity.campaign_id from the lease row (root id). The env/wallet
+ * value is a claim: divergence is recorded, never stored as the join key.
+ * Dedup is (lease_id, claimed_value) so a changing claim still shows up.
+ */
+function bindDerivedCampaign(identity, lease, sink) {
+  if (!identity || !lease?.lease_id) return;
+  const claimed = identity.lineage?.claimed_campaign_id ?? null;
+  identity.bindLease(lease);
+  const derived = identity.lineage.campaign_id;
+  if (!claimed || !derived || claimed === derived) return;
+  if (typeof sink?.insertEvent !== "function") return;
+  const seen = identity.lineage.campaign_mismatch_keys || new Set();
+  identity.lineage.campaign_mismatch_keys = seen;
+  const key = `${lease.lease_id}\0${claimed}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  sink.insertEvent({
+    event: "axis.lineage.campaign_mismatch",
+    time: Date.now() / 1000,
+    identity: identity.identityBlock?.() ?? null,
+    lease_id: lease.lease_id,
+    campaign_id: derived,
+    claimed_campaign_id: claimed,
+    derived_campaign_id: derived,
+  });
+}
+
 function blockedAdmit(env, extra = {}) {
   return planAdmission({
     sinkOk: extra.sinkOk !== false,
@@ -100,7 +128,7 @@ export function commitLineageStart(sink, { identity, env = {} } = {}) {
           code: LEASE_CODE.not_found,
         };
       }
-      identity.bindLease(row);
+      bindDerivedCampaign(identity, row, sink);
       return { ok: true, minted: false, lookup: true, lease: row, code: "ok" };
     }
     if (parent_lease_id) {
@@ -137,8 +165,7 @@ export function commitLineageStart(sink, { identity, env = {} } = {}) {
         code: mint?.code || LEASE_CODE.invalid_op,
       };
     }
-    identity.bindLease(mint.lease);
-    identity.lineage.campaign_id = mint.lease.lease_id;
+    bindDerivedCampaign(identity, mint.lease, sink);
     return {
       ok: true,
       minted: true,
@@ -241,6 +268,7 @@ export function commitRunAdmit(sink, args) {
         }),
       };
     }
+    bindDerivedCampaign(identity, renew.lease, sink);
     identity.lineage.lease_epoch = renew.lease.lease_epoch;
 
     let crossLeaseState = false;
@@ -319,6 +347,7 @@ export function commitRunAdmit(sink, args) {
       handle_id,
       seq,
       lease_id,
+      campaign_id: identity.lineage.campaign_id,
       lease_epoch: identity.lineage.lease_epoch,
       identity: identity.identityBlock(),
       command: { seq, argv_redacted: argvRedacted },

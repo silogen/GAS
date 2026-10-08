@@ -12,8 +12,8 @@
 // stored. This plane has no guardrail integration. Rows go directly to SQLite.
 //
 //   llm.session_start { event, time, identity, policy{id,source} }
-//   llm.request       { event, time, identity, policy, request{...}, decision,
-//                       result{...}, routing{...}, gpu }
+//   llm.request       { event, time, identity, policy, campaign_id/lease_id when
+//                       bound, request{...}, decision, result{...}, routing{...}, gpu }
 //   llm.session_end   { event, time, identity }
 //
 // Schema:
@@ -107,6 +107,16 @@ export function buildTurnClassified(identity, trace, classification = {}) {
   };
 }
 
+/** Derived attribution fields once a lease is bound. Same rule as event indexes. */
+function lineageJoin(identity, lineage) {
+  const src = lineage || (identity?.lineageBound ? identity.lineage : null);
+  if (!src?.lease_id) return {};
+  return {
+    campaign_id: src.campaign_id ?? null,
+    lease_id: src.lease_id,
+  };
+}
+
 /** One event per LLM call through the proxy.
  *  `decision` is the proxy's final disposition:
  *    allow   — forwarded and completed (upstream status < 400)
@@ -125,6 +135,7 @@ export function buildLlmRequest({
   routing,
   trace,
   gpu,
+  lineage,
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -139,6 +150,7 @@ export function buildLlmRequest({
       spanId,
       parentSpanId: trace?.root_span_id ?? null,
     }),
+    ...lineageJoin(identity, lineage),
     attributes: {
       ...genAiAttributes({
         requestedModel: requestedModel ?? model,

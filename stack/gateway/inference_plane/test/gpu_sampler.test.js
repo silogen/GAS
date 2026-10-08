@@ -12,6 +12,8 @@ import Database from "better-sqlite3";
 import { samplerConfig, startGpuSampler } from "../gpu_sampler.js";
 import { SqliteSink } from "../../../shared/sqlite_sink.js";
 import { hashChainData } from "../../../shared/authority_chain.js";
+import { SAMPLE_ATTRIBUTION_FIELDS } from "../../../shared/device_samples.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
 
 const SAMPLE = {
   busy_percent: 42,
@@ -77,6 +79,10 @@ test("appends one hash-chained gpu_samples row per tick, outside events", async 
     assert.equal(gpu[1].power_w, 14.068);
     assert.equal(gpu[1].gtt_total_bytes, 4);
     assert.equal(JSON.parse(gpu[1].data).busy_percent, 42);
+    for (const col of SAMPLE_ATTRIBUTION_FIELDS) {
+      assert.equal(gpu[1][col], null);
+      assert.equal(JSON.parse(gpu[1].data)[col], undefined, `${col} must stay outside the sample chain`);
+    }
     assertChain(gpu);
     assert.equal(rows(dbPath, "SELECT COUNT(*) AS n FROM events")[0].n, 1, "sampler must not write events");
   } finally {
@@ -158,6 +164,157 @@ test("does not start when disabled, without a ledger sink, or when no GPU is rea
     assert.equal(off.running, false);
     assert.equal(noSink.running, false);
     assert.equal(noGpu.running, false);
+  } finally {
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stamps derived campaign_id from the lease graph, ignoring a client claim", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  try {
+    assert.equal(sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok, true);
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-CHILD",
+        op: LEASE_OP.mint,
+        lease_id: "L-CHILD",
+        parent_lease_id: "L-ROOT",
+      }).ok,
+      true,
+    );
+    const identity = {
+      user: "alice",
+      lineageBound: true,
+      lineage: { lease_id: "L-CHILD", campaign_id: "FORGED" },
+    };
+    const s = startGpuSampler({
+      sink,
+      deviceId: "halo",
+      identity,
+      env: {},
+      sample: () => SAMPLE,
+      metrics: () => ({ npu_busy_percent: 3, npu_power_w: 0.4, throttle: null }),
+      log: quiet,
+    });
+    try {
+      const gpu = rows(dbPath, "SELECT lease_id, campaign_id, user, data FROM gpu_samples");
+      const npu = rows(dbPath, "SELECT lease_id, campaign_id, user, data FROM npu_samples");
+      assert.equal(gpu[0].lease_id, "L-CHILD");
+      assert.equal(gpu[0].campaign_id, "L-ROOT");
+      assert.equal(gpu[0].user, "alice");
+      assert.equal(npu[0].lease_id, "L-CHILD");
+      assert.equal(npu[0].campaign_id, "L-ROOT");
+      assert.equal(npu[0].user, "alice");
+      for (const col of SAMPLE_ATTRIBUTION_FIELDS) {
+        assert.equal(JSON.parse(gpu[0].data)[col], undefined);
+        assert.equal(JSON.parse(npu[0].data)[col], undefined);
+      }
+    } finally {
+      s.stop();
+    }
+  } finally {
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("later ticks pick up a lease bound after the sampler started", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const identity = { user: "alice", lineageBound: false, lineage: {} };
+  const s = startGpuSampler({ sink, identity, env: {}, sample: () => SAMPLE, log: quiet });
+  try {
+    assert.equal(rows(dbPath, "SELECT campaign_id FROM gpu_samples")[0].campaign_id, null);
+    assert.equal(sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok, true);
+    identity.lineageBound = true;
+    identity.lineage = { lease_id: "L-ROOT", campaign_id: "FORGED" };
+    assert.equal(s.tick(), true);
+    const gpu = rows(dbPath, "SELECT campaign_id, lease_id FROM gpu_samples ORDER BY id");
+    assert.equal(gpu[0].campaign_id, null);
+    assert.equal(gpu[1].campaign_id, "L-ROOT");
+    assert.equal(gpu[1].lease_id, "L-ROOT");
+  } finally {
+    s.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unbound identity stamps user but leaves lease/campaign NULL", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const s = startGpuSampler({
+    sink,
+    identity: { user: "alice", lineageBound: false, lineage: { lease_id: "L-CLAIM", campaign_id: "FORGED" } },
+    env: {},
+    sample: () => SAMPLE,
+    log: quiet,
+  });
+  try {
+    const gpu = rows(dbPath, "SELECT lease_id, campaign_id, user FROM gpu_samples")[0];
+    assert.equal(gpu.lease_id, null);
+    assert.equal(gpu.campaign_id, null);
+    assert.equal(gpu.user, "alice");
+  } finally {
+    s.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("migrates attribution columns onto existing gpu_samples without rewriting data", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gpu-migrate-"));
+  const dbPath = join(dir, "audit.db");
+  const db = new Database(dbPath);
+  db.exec(`
+    CREATE TABLE gpu_samples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      time REAL NOT NULL,
+      device_id TEXT,
+      interval_s REAL,
+      busy_percent INTEGER,
+      vram_used_bytes INTEGER,
+      vram_total_bytes INTEGER,
+      gtt_used_bytes INTEGER,
+      gtt_total_bytes INTEGER,
+      power_w REAL,
+      temp_c REAL,
+      sclk_mhz INTEGER,
+      throttle TEXT,
+      data TEXT NOT NULL
+    );
+  `);
+  const oldData = JSON.stringify({
+    time: 1,
+    device_id: "halo",
+    interval_s: 30,
+    busy_percent: 1,
+    prev_hash: null,
+  });
+  db.prepare("INSERT INTO gpu_samples (time, device_id, interval_s, busy_percent, data) VALUES (1, 'halo', 30, 1, ?)").run(
+    oldData,
+  );
+  db.close();
+  const sink = new SqliteSink({ dbPath });
+  try {
+    assert.equal(sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok, true);
+    assert.equal(
+      sink.recordDeviceSample({ gpu: { time: 2, busy_percent: 2 }, lease_id: "L-ROOT", campaign_id: "FORGED", user: "alice" }),
+      true,
+    );
+    const ro = new Database(dbPath, { readonly: true });
+    try {
+      const cols = ro.prepare("PRAGMA table_info(gpu_samples)").all().map((c) => c.name);
+      for (const col of SAMPLE_ATTRIBUTION_FIELDS) assert.ok(cols.includes(col), col);
+      const list = ro.prepare("SELECT campaign_id, lease_id, user, data FROM gpu_samples ORDER BY id").all();
+      assert.equal(list[0].data, oldData);
+      assert.equal(list[0].campaign_id, null);
+      assert.equal(list[1].campaign_id, "L-ROOT");
+      assert.equal(list[1].lease_id, "L-ROOT");
+      assert.equal(list[1].user, "alice");
+      assert.equal(JSON.parse(list[1].data).campaign_id, undefined);
+    } finally {
+      ro.close();
+    }
   } finally {
     await sink.close();
     await rm(dir, { recursive: true, force: true });

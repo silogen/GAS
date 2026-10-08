@@ -116,6 +116,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         const extra = {};
         if (gating_attested !== undefined) extra.gating_attested = gating_attested;
         if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+        // Bind first, then emit: session_start is the campaign bookend.
         const s = commitLineageStart(sink, { identity, env });
         if (s && !s.ok) {
           identity.catalogAdmit = { skipped: true, reason: s.code || "unknown_lease", authorities: [] };
@@ -160,9 +161,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
     onTurnClassified: recordTurn,
+    onAuditedRequest: ensureSession,
+    lineageOf: () =>
+      identity.lineageBound
+        ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
+        : null,
   });
 
-  const gpuSampler = startGpuSampler({ sink, deviceId: identity.deviceId, env });
+  const gpuSampler = startGpuSampler({ sink, deviceId: identity.deviceId, identity, env });
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -324,7 +330,6 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       await transport.handleRequest(req, res, body);
       return;
     }
-    // Everything else is the inference plane — the full proxy pipeline.
     await infProxy.handle(req, res);
    } catch (err) {
      // Safety net: never leave a socket hung on an unhandled rejection.

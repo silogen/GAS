@@ -12,7 +12,7 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { SqliteEventSink } from "../sqlite_events.js";
+import { SqliteEventSink, buildSessionStart } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { commitLineageStart } from "../broker.js";
 
@@ -64,10 +64,11 @@ test("omit lease_id: broker allocates a UUID v4 root", async () => {
     assert.equal(id.lineageBound, true);
     const db = new Database(dbPath, { readonly: true });
     const row = db
-      .prepare("SELECT lease_id, parent_lease_id, lease_epoch FROM leases")
+      .prepare("SELECT lease_id, parent_lease_id, campaign_id, lease_epoch FROM leases")
       .get();
     assert.equal(row.lease_id, out.receipt.lease_id);
     assert.equal(row.parent_lease_id, null);
+    assert.equal(row.campaign_id, out.receipt.lease_id);
     assert.equal(row.lease_epoch, 1);
     db.close();
     sink.close();
@@ -146,6 +147,115 @@ test("presented id is lookup, not mint", async () => {
       .get().n;
     assert.equal(mints, 1);
     db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("forged AXIS_CAMPAIGN_ID is not the join key; mismatch is recorded once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-campaign-claim-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    sink.applyLeaseCommand({
+      command_id: "mint:L-ROOT",
+      op: LEASE_OP.mint,
+      lease_id: "L-ROOT",
+    });
+    sink.applyLeaseCommand({
+      command_id: "mint:L-CHILD",
+      op: LEASE_OP.mint,
+      lease_id: "L-CHILD",
+      parent_lease_id: "L-ROOT",
+    });
+    const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+    const id = identity("sess-forge", {
+      AXIS_LEASE_ID: "L-CHILD",
+      AXIS_PARENT_LEASE_ID: "L-ROOT",
+      AXIS_CAMPAIGN_ID: "L-OTHER",
+    });
+    assert.equal(id.lineage.claimed_campaign_id, "L-OTHER");
+    const out = await handleRun({
+      command: "echo ok",
+      identity: id,
+      seq: 0,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      exec: okExec,
+    });
+    assert.equal(out.ran, true);
+    assert.equal(id.lineage.campaign_id, "L-ROOT");
+    assert.equal(out.event.campaign_id, "L-ROOT");
+    const db = new Database(dbPath, { readonly: true });
+    const mismatch = db
+      .prepare("SELECT campaign_id, lease_id, data FROM events WHERE event = 'axis.lineage.campaign_mismatch'")
+      .all();
+    assert.equal(mismatch.length, 1);
+    assert.equal(mismatch[0].campaign_id, "L-ROOT");
+    assert.equal(mismatch[0].lease_id, "L-CHILD");
+    const body = JSON.parse(mismatch[0].data);
+    assert.equal(body.claimed_campaign_id, "L-OTHER");
+    assert.equal(body.derived_campaign_id, "L-ROOT");
+    const tool = db
+      .prepare(
+        "SELECT campaign_id, json_extract(data, '$.campaign_id') AS json_campaign FROM events WHERE event = 'axis.toolcall'",
+      )
+      .get();
+    assert.equal(tool.campaign_id, "L-ROOT");
+    assert.equal(tool.json_campaign, "L-ROOT");
+    const intent = db
+      .prepare("SELECT campaign_id FROM events WHERE event = 'axis.toolcall.intent'")
+      .get();
+    assert.equal(intent.campaign_id, "L-ROOT");
+    const handle = db.prepare("SELECT campaign_id FROM handles").get();
+    assert.equal(handle.campaign_id, "L-ROOT");
+    const cmd = db.prepare("SELECT DISTINCT campaign_id AS c FROM lease_commands").all();
+    assert.deepEqual(cmd.map((r) => r.c), ["L-ROOT"]);
+    id.lineage.claimed_campaign_id = "L-THIRD";
+    const again = await handleRun({
+      command: "echo ok",
+      identity: id,
+      seq: 1,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      exec: okExec,
+    });
+    assert.equal(again.ran, true);
+    const mismatches = db
+      .prepare("SELECT json_extract(data, '$.claimed_campaign_id') AS claimed FROM events WHERE event = 'axis.lineage.campaign_mismatch' ORDER BY id")
+      .all()
+      .map((r) => r.claimed);
+    assert.deepEqual(mismatches, ["L-OTHER", "L-THIRD"]);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("session_start after bind materializes derived campaign_id on the event row", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-session-bookend-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity("sess-bookend", {
+      AUDIT_DB: dbPath,
+      AXIS_WORKSPACE: dir,
+    });
+    const started = commitLineageStart(sink, { identity: id });
+    assert.equal(started.ok, true);
+    sink.emit(buildSessionStart(id));
+    const db = new Database(dbPath, { readonly: true });
+    const row = db
+      .prepare("SELECT campaign_id, lease_id, json_extract(data, '$.campaign_id') AS json_c FROM events WHERE event = 'axis.session_start'")
+      .get();
+    db.close();
+    assert.equal(row.lease_id, started.lease.lease_id);
+    assert.equal(row.campaign_id, started.lease.lease_id);
+    assert.equal(row.json_c, started.lease.lease_id);
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

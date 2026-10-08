@@ -9,7 +9,9 @@
 // interval for as long as the gateway runs, whether or not any request is served,
 // and hands each tick to the ledger sink, which appends it to `gpu_samples`
 // (and `npu_samples` on an APU) in AUDIT_DB. Those tables are ledger tables with
-// their own hash chains (shared/device_samples.js), not events.
+// their own hash chains (shared/device_samples.js), not events. A bound lease
+// is stamped as derived attribution columns (lease_id / user), same rule as
+// events.campaign_id. campaign_id is derived by the sink from the lease graph.
 //
 // On an APU, `gpu_metrics` (gpu_metrics.js) also gives the throttle column and
 // the NPU row; elsewhere throttle is null and no NPU row is written.
@@ -43,10 +45,13 @@ export function samplerConfig(env = process.env) {
  * and a failed tick is logged and skipped.
  *
  * `sample`, `metrics` and `now` are injectable for tests.
+ * `identity` is read each tick: after bindLease, lease_id and user are
+ * copied onto the row. campaign_id is not taken from identity.
  */
 export function startGpuSampler({
   sink,
   deviceId = null,
+  identity = null,
   env = process.env,
   sample = () => sampleGpu(env),
   metrics = (device) => readApuMetrics(device),
@@ -62,6 +67,13 @@ export function startGpuSampler({
   }
 
   let lastThrottle = null;
+  function attribution() {
+    const user = identity?.user ?? null;
+    if (!identity?.lineageBound || !identity.lineage?.lease_id) {
+      return { lease_id: null, user };
+    }
+    return { lease_id: identity.lineage.lease_id, user };
+  }
   function tick() {
     try {
       const s = sample();
@@ -73,7 +85,7 @@ export function startGpuSampler({
       gpu.throttle = throttledSince(lastThrottle, m?.throttle);
       lastThrottle = m?.throttle ?? null;
       const npu = m ? { ...base, busy_percent: m.npu_busy_percent, power_w: m.npu_power_w } : null;
-      return sink.recordDeviceSample({ gpu, npu });
+      return sink.recordDeviceSample({ gpu, npu, ...attribution() });
     } catch (e) {
       log("sample failed:", e.message || e);
       return false;

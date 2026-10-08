@@ -88,7 +88,11 @@ export class SessionIdentity {
     this.lineage.lease_id = lease.lease_id;
     this.lineage.parent_lease_id = lease.parent_lease_id ?? null;
     this.lineage.lease_epoch = lease.lease_epoch;
-    if (!this.lineage.campaign_id) {
+    // Stored campaign_id is derived (lease row / root). A client claim is
+    // kept on claimed_campaign_id for the broker to compare; it is not the join.
+    if (lease.campaign_id) {
+      this.lineage.campaign_id = lease.campaign_id;
+    } else if (!this.lineage.campaign_id) {
       this.lineage.campaign_id = lease.parent_lease_id ?? lease.lease_id;
     }
     // Acting policy follows the bound lease's envelope. A row without one (root /

@@ -23,20 +23,29 @@
 //
 // Schema:
 //   events (id INTEGER PRIMARY KEY AUTOINCREMENT,
-//           time REAL, event TEXT, session TEXT, data TEXT)
-//           — EVENTS chain; prev_hash inside data
-//   leases — STATE snapshot (D3)
-//   lease_commands (command_id PRIMARY KEY) — apply-once, not a chain
-//   authority_history — authority chain; own prev_hash; not toolcalls
-//   envelopes (writer_lease_id, name) — M1 declared share; audience ⊆ writer cone.
-//   handles — one accepted run; broker-allocated handle_id; not a lease.
+//           time REAL, event TEXT, session TEXT,
+//           campaign_id TEXT, lease_id TEXT, data TEXT)
+//           — EVENTS chain. prev_hash is sha256 of data, not of the columns.
+//             campaign_id/lease_id are a convenience index copied from JSON.
+//             Verification and attestation MUST re-read data, never the columns.
+//             Open migrates NULL columns from json_extract(data) once; it does
+//             not rewrite data, so the chain is unaffected.
+//   leases — STATE snapshot (D3); campaign_id = root, derived at mint
+//   lease_commands — apply-once; campaign_id copied from the lease row
+//   authority_history — authority chain; own prev_hash; campaign_id join column
+//     (data is evidence; the column is not in the chain)
+//   envelopes (writer_lease_id, name) — M1 declared share; campaign_id of writer
+//   handles — one accepted run; campaign_id of the acting lease
 //   publish_exports — freeze intent then hashes; not an M1 share (no recipient).
 //   publish_grants — writer + Publish + dest + manifest + commit_sha.
 //   gpu_samples, npu_samples — GPU sampler ticks; own chains; not events.
+//     lease_id / campaign_id / user are derived attribution columns, same
+//     rule as events.campaign_id (indexed join, not in the chain). They are
+//     not copied from data — they exist only as columns.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { LeaseAuthority, LEASE_CODE, LEASE_OP } from "./lease_authority.js";
+import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 import {
   declareEnvelope as declareEnvelopeNs,
@@ -63,11 +72,30 @@ export function hashEventData(data) {
   return createHash("sha256").update(String(data), "utf8").digest("hex");
 }
 
+function migrateEventCorrelation(db) {
+  const cols = new Set(db.prepare("PRAGMA table_info(events)").all().map((c) => c.name));
+  if (!cols.has("campaign_id")) db.exec("ALTER TABLE events ADD COLUMN campaign_id TEXT");
+  if (!cols.has("lease_id")) db.exec("ALTER TABLE events ADD COLUMN lease_id TEXT");
+  db.exec("CREATE INDEX IF NOT EXISTS events_by_campaign ON events(campaign_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS events_by_lease ON events(lease_id)");
+  // One-time column backfill from data. Does not UPDATE data, so prev_hash
+  // stays valid. Chosen over query-time json_extract: after this, a filter on
+  // events.campaign_id sees historical toolcalls that already had the field
+  // in JSON. Events that never carried lineage (old session bookends) stay NULL.
+  db.exec(`
+    UPDATE events SET
+      campaign_id = COALESCE(campaign_id, json_extract(data, '$.campaign_id')),
+      lease_id = COALESCE(lease_id, json_extract(data, '$.lease_id'))
+    WHERE campaign_id IS NULL OR lease_id IS NULL
+  `);
+}
+
 function migrateHandles(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS handles (
       handle_id TEXT PRIMARY KEY,
       lease_id TEXT NOT NULL,
+      campaign_id TEXT,
       tenant TEXT,
       fingerprint TEXT,
       harness_id TEXT,
@@ -163,29 +191,38 @@ export class SqliteSink {
       this.#db.pragma("busy_timeout = 5000");
       this.#db.exec(`
         CREATE TABLE IF NOT EXISTS events (
-          id      INTEGER PRIMARY KEY AUTOINCREMENT,
-          time    REAL,
-          event   TEXT,
-          session TEXT,
-          data    TEXT
+          id           INTEGER PRIMARY KEY AUTOINCREMENT,
+          time         REAL,
+          event        TEXT,
+          session      TEXT,
+          campaign_id  TEXT,
+          lease_id     TEXT,
+          data         TEXT
         );
       `);
+      migrateEventCorrelation(this.#db);
       this.#leases = new LeaseAuthority(this.#db);
       migrateEnvelopes(this.#db);
       migrateHandles(this.#db);
       migratePublish(this.#db);
+      ensureCampaignJoin(this.#db, "envelopes", "writer_lease_id");
+      ensureCampaignJoin(this.#db, "handles", "lease_id");
+      ensureCampaignJoin(this.#db, "publish_grants", "lease_id");
+      ensureCampaignJoin(this.#db, "publish_exports", "lease_id");
       migrateDeviceSamples(this.#db);
+      ensureCampaignJoin(this.#db, "gpu_samples", "lease_id");
+      ensureCampaignJoin(this.#db, "npu_samples", "lease_id");
       const deviceSamples = bindDeviceSamples(this.#db);
       this.#writeDeviceSample = this.#db.transaction((s) => deviceSamples.append(s));
       this.#insert = this.#db.prepare(
-        "INSERT INTO events (time, event, session, data) VALUES (?, ?, ?, ?)",
+        "INSERT INTO events (time, event, session, campaign_id, lease_id, data) VALUES (?, ?, ?, ?, ?, ?)",
       );
       this.#lastData = this.#db.prepare(
         "SELECT data FROM events ORDER BY id DESC LIMIT 1",
       );
       this.#insertHandle = this.#db.prepare(
-        `INSERT INTO handles (handle_id, lease_id, tenant, fingerprint, harness_id, command_id, lease_epoch, created_at)
-         VALUES (@handle_id, @lease_id, @tenant, @fingerprint, @harness_id, @command_id, @lease_epoch, @created_at)`,
+        `INSERT INTO handles (handle_id, lease_id, campaign_id, tenant, fingerprint, harness_id, command_id, lease_epoch, created_at)
+         VALUES (@handle_id, @lease_id, @campaign_id, @tenant, @fingerprint, @harness_id, @command_id, @lease_epoch, @created_at)`,
       );
       this.#handleByCommand = this.#db.prepare(
         "SELECT handle_id FROM handles WHERE command_id = ?",
@@ -264,11 +301,18 @@ export class SqliteSink {
 
   #insertEventInner(event) {
     const prev = this.#lastData.get();
+    const lease_id = event.lease_id ? String(event.lease_id) : null;
+    if (lease_id && this.#leases) {
+      const derived = this.#leases.get(lease_id)?.campaign_id;
+      if (derived) event.campaign_id = derived;
+    }
     event.prev_hash = prev ? hashEventData(prev.data) : null;
     this.#insert.run(
       event.time ?? Date.now() / 1000,
       event.event ?? "unknown",
       event.identity?.session ?? null,
+      event.campaign_id ? String(event.campaign_id) : null,
+      lease_id,
       JSON.stringify(event),
     );
   }
@@ -359,6 +403,7 @@ export class SqliteSink {
     this.#insertHandle.run({
       handle_id,
       lease_id,
+      campaign_id: this.#leases?.get(lease_id)?.campaign_id ?? null,
       tenant: row.tenant ? String(row.tenant) : null,
       fingerprint: row.fingerprint ? String(row.fingerprint) : command_id,
       harness_id: row.harness_id ? String(row.harness_id) : null,
@@ -400,7 +445,10 @@ export class SqliteSink {
       lease_id: publish_lease_id,
       writer_lease_id,
       publish_lease_id,
-      campaign_id: grant.campaign_id ? String(grant.campaign_id) : null,
+      campaign_id:
+        this.#leases?.get(writer_lease_id)?.campaign_id ||
+        this.#leases?.get(publish_lease_id)?.campaign_id ||
+        null,
       repo,
       remote,
       ref,
@@ -453,7 +501,7 @@ export class SqliteSink {
       ).run(
         cid,
         id,
-        campaign_id ? String(campaign_id) : null,
+        this.#leases?.get(id)?.campaign_id ?? null,
         JSON.stringify(paths),
         Date.now() / 1000,
       );
@@ -592,11 +640,23 @@ export class SqliteSink {
 
   /** Append one GPU sampler tick (`{ gpu, npu }`) to gpu_samples / npu_samples.
    *  Never throws; returns false when not recorded. Not an event: a lost
-   *  sample is logged and does not turn ok() false. */
+   *  sample is logged and does not turn ok() false.
+   *  lease_id / user / campaign_id are derived attribution columns (same
+   *  rule as events indexes). campaign_id comes from the lease graph; a
+   *  caller campaign_id is ignored. */
   recordDeviceSample(sample) {
     try {
       if (this.#closed || !this.#writeDeviceSample) return false;
-      this.#writeDeviceSample.immediate(sample);
+      const lease_id = sample?.lease_id || sample?.gpu?.lease_id || sample?.npu?.lease_id || null;
+      const leaseId = lease_id ? String(lease_id) : null;
+      const campaign_id =
+        (leaseId && this.#leases?.get(leaseId)?.campaign_id) || null;
+      const user = sample?.user || sample?.gpu?.user || sample?.npu?.user || null;
+      const stamp = { lease_id: leaseId, campaign_id, user: user ? String(user) : null };
+      this.#writeDeviceSample.immediate({
+        gpu: sample.gpu ? { ...sample.gpu, ...stamp } : null,
+        npu: sample.npu ? { ...sample.npu, ...stamp } : null,
+      });
       return true;
     } catch (e) {
       console.error("[sqlite-sink] device sample failed:", e.message || e);

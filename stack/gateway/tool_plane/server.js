@@ -99,6 +99,7 @@ async function ensureSessionStarted() {
       const extra = {};
       if (gating_attested !== undefined) extra.gating_attested = gating_attested;
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+      // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,
         env: process.env,

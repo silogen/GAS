@@ -98,10 +98,15 @@ export function migrateEnvelopes(db) {
       writer_lease_id TEXT NOT NULL,
       name            TEXT NOT NULL,
       audience        TEXT NOT NULL,
+      campaign_id     TEXT,
       created_at      REAL NOT NULL,
       PRIMARY KEY (writer_lease_id, name)
     );
   `);
+  const cols = db.prepare("PRAGMA table_info(envelopes)").all().map((c) => c.name);
+  if (!cols.includes("campaign_id")) {
+    db.exec("ALTER TABLE envelopes ADD COLUMN campaign_id TEXT");
+  }
 }
 
 function fail(code, extra = {}) {
@@ -194,10 +199,21 @@ export function declareEnvelope({
     copyFileSync(src.path, dest);
   }
 
+  let campaign_id = null;
+  try {
+    const lease = db
+      .prepare("SELECT campaign_id, parent_lease_id, lease_id FROM leases WHERE lease_id = ?")
+      .get(writer);
+    campaign_id =
+      lease?.campaign_id || (!lease?.parent_lease_id ? lease?.lease_id : null) || null;
+  } catch {
+    campaign_id = null;
+  }
+
   db.prepare(
-    `INSERT INTO envelopes (writer_lease_id, name, audience, created_at)
-     VALUES (?, ?, ?, ?)`,
-  ).run(writer, objectName, payload, Date.now() / 1000);
+    `INSERT INTO envelopes (writer_lease_id, name, audience, campaign_id, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(writer, objectName, payload, campaign_id, Date.now() / 1000);
 
   return ok({ writer, name: objectName, audience: recipients });
 }
