@@ -48,7 +48,7 @@ async function withGateway(fn) {
   }
 }
 
-test("inference classify sets memory; tool call reads it and mints the turn child (no ledger read)", async () => {
+test("inference classify sets memory and mints the turn child; tool call reuses it (no ledger read)", async () => {
   await withGateway(async ({ gw, env, dir }) => {
     const invest = await writeReplay(dir, "inv.json",
       { Investigation: { noul: 0.98 }, Testing: { noul: 0.1 }, Remediation: { noul: 0.1 }, Research: { noul: 0.1 } });
@@ -60,7 +60,10 @@ test("inference classify sets memory; tool call reads it and mints the turn chil
     const c1 = await gw.classifyRequest(newTurn("look at the logs"));
     assert.equal(c1.classified, true);
     assert.equal(c1.envelope, "ReadOnly");
+    const mintedAtClassify = gw.identity.lineage.lease_id;
+    assert.notEqual(mintedAtClassify, gw.identity.lineage.campaign_id);
     const r1 = await gw.runTool("grep bug src");
+    assert.equal(r1.event.lease_id, mintedAtClassify);
     assert.equal(r1.ran, true);
     assert.equal(r1.event.envelope, "ReadOnly");
     const leaseA = r1.event.lease_id;

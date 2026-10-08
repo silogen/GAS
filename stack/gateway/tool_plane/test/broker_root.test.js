@@ -116,6 +116,56 @@ test("presented lease_id missing is unknown_lease; not mint; not lease_revoked",
   }
 });
 
+test("unknown lease keeps presented lease_id; AXIS_CAMPAIGN_ID is not the join", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-root-claim-miss-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    const fallback = new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") });
+    const id = identity("sess-nope", {
+      AXIS_LEASE_ID: "L-NOPE",
+      AXIS_CAMPAIGN_ID: "CLAIMED",
+    });
+    assert.equal(id.lineage.claimed_campaign_id, "CLAIMED");
+    const out = await handleRun({
+      command: "echo no",
+      identity: id,
+      seq: 0,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1" },
+      exec: async () => {
+        throw new Error("AXIS must not run");
+      },
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.admission.reason, "unknown_lease");
+    assert.equal(out.event.lease_id, "L-NOPE");
+    assert.equal(out.event.campaign_id, null);
+    assert.equal(id.lineage.lease_id, "L-NOPE");
+    assert.equal(id.lineage.campaign_id, null);
+    assert.equal(id.lineage.claimed_campaign_id, "CLAIMED");
+    const db = new Database(dbPath, { readonly: true });
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM leases").get().n, 0);
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.lineage.campaign_mismatch'").get().n,
+      0,
+    );
+    const row = db
+      .prepare("SELECT campaign_id, lease_id, data FROM events WHERE event = 'axis.toolcall'")
+      .get();
+    assert.equal(row.lease_id, "L-NOPE");
+    assert.equal(row.campaign_id, null);
+    const body = JSON.parse(row.data);
+    assert.equal(body.lease_id, "L-NOPE");
+    assert.equal(body.campaign_id, null);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("presented id is lookup, not mint", async () => {
   const dir = await mkdtemp(join(tmpdir(), "broker-root-lookup-"));
   const dbPath = join(dir, "audit.db");

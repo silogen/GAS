@@ -60,7 +60,7 @@ function parseJsonEnv(v) {
  * @param {{
  *   env?: object,
  *   sink?: object|null,                 // share a sink (unified gateway); else owns one
- *   onTurnClassified?: ((session: string, turn: number, cls: object) => void)|null,
+ *   onTurnClassified?: ((session: string, turn: number, cls: object) => void|Promise<void>)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  * }} [opts]
@@ -189,7 +189,9 @@ export function createInferenceProxy({
         const classifyText = reqInfo.lastUserText || reqInfo.promptText;
         const cls = await classifyTurn(classifyText, env);
         theSink.emit(buildTurnClassified(identity, trace, cls));
-        onTurnClassified?.(identity.session, trace.turn ?? 0, cls);
+        if (typeof onTurnClassified === "function") {
+          await onTurnClassified(identity.session, trace.turn ?? 0, cls);
+        }
       } catch (e) {
         console.error("[lemon-proxy] turn classify failed:", e.message || e);
       }
