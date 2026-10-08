@@ -180,6 +180,31 @@ test("APU metrics fill NPU, CPU power / temperature / clock, and throttle since 
   }
 });
 
+test("a dropped tick does not move the CPU or throttle baseline", () => {
+  const written = [];
+  let accept = [true, false, true];
+  const sink = { recordDeviceSample: (r) => { const ok = accept.shift(); if (ok) written.push(r); return ok; } };
+  const reads = [
+    { ...HOST, cpu_times: { idle: 900, total: 1000 } },
+    { ...HOST, cpu_times: { idle: 950, total: 1200 } },
+    { ...HOST, cpu_times: { idle: 1000, total: 1400 } },
+  ];
+  const thr = [{ fppt: 1 }, { fppt: 2 }, { fppt: 2 }];
+  let i = 0;
+  let j = 0;
+  const s = sampler(sink, { host: () => reads[i++], metrics: () => ({ throttle: thr[j++] }) });
+  try {
+    assert.equal(s.tick(), false);
+    assert.equal(s.tick(), true);
+    assert.equal(written.length, 2);
+    // second stored row measures from the first stored row (900/1000), not the dropped one
+    assert.equal(written[1].cpu_busy_percent, 75);
+    assert.equal(written[1].throttle, "fppt");
+  } finally {
+    s.stop();
+  }
+});
+
 test("CPU temperature prefers k10temp over the gpu_metrics core temperature", async () => {
   const { dir, dbPath, sink } = await tmpLedger();
   const s = sampler(sink, { host: () => ({ ...HOST, cpu_temp_c: 76.8 }), metrics: () => ({ cpu_temp_c: 61.25 }) });

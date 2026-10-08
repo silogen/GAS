@@ -118,7 +118,7 @@ agent → run(command) → AXIS sandbox (sole enforcement) → SQLite audit even
 Lifecycle per session:
 
 ```
-axis.session_start   (once; unified daemon: first classified turn or tool call, standalone: first tool call)
+axis.session_start   (once; unified daemon: first inference request or tool call, standalone: first tool call)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
@@ -573,7 +573,7 @@ prompt and completion text are **never** stored — only their character counts.
 |-------|------|-------------|
 | `time` | number (epoch s) | written when the call ends; start is `time − result.duration_ms / 1000` |
 | `request.seq` | integer | 0-based per session |
-| `request.model` | string | model sent upstream: `FRONTIER_MODEL` when escalated, else the client's model |
+| `request.model` | string | model sent upstream: `FRONTIER_MODEL` when escalated, `LEMON_MODEL` on the local translation path (`LEMON_TRANSLATE_LOCAL=1`), else the client's model |
 | `request.endpoint` | string | `/v1/messages` or `/v1/chat/completions` |
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |

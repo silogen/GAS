@@ -93,16 +93,20 @@ export function startDeviceSampler({
       const row = { time: now(), device_id: deviceId, interval_s: intervalMs / 1000 };
       for (const f of GPU_SAMPLE_FIELDS) row[`gpu_${f}`] = s?.[f] ?? null;
       row.throttle = throttledSince(lastThrottle, m?.throttle);
-      lastThrottle = m?.throttle ?? null;
       row.npu_busy_percent = m?.npu_busy_percent ?? null;
       row.npu_power_w = m?.npu_power_w ?? null;
       row.cpu_busy_percent = cpuBusySince(lastCpu, cpu_times);
-      lastCpu = cpu_times ?? null;
       row.cpu_power_w = m?.cpu_power_w ?? null;
       row.cpu_temp_c = cpu_temp_c ?? m?.cpu_temp_c ?? null;
       row.cpu_mhz = m?.cpu_mhz ?? null;
       Object.assign(row, h);
-      return sink.recordDeviceSample({ ...row, ...attribution() });
+      const ok = sink.recordDeviceSample({ ...row, ...attribution() });
+      // Deltas are "since the previous row": a dropped tick must not move the baseline.
+      if (ok) {
+        lastThrottle = m?.throttle ?? null;
+        lastCpu = cpu_times ?? null;
+      }
+      return ok;
     } catch (e) {
       log("sample failed:", e.message || e);
       return false;

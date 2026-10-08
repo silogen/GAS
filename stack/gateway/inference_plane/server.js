@@ -244,6 +244,8 @@ export function createInferenceProxy({
       }
     }
 
+    const servedModel = escalate ? cfg.frontierModel : translate ? cfg.localModel : reqInfo.model;
+
     const routeHeaders = {
       "x-lemon-router": routed.enabled ? "on" : "off",
       "x-lemon-tier": routed.tier || "local",
@@ -259,7 +261,7 @@ export function createInferenceProxy({
       theSink.emit(
         buildLlmRequest({
           identity, seq,
-          model: escalate ? cfg.frontierModel : reqInfo.model,
+          model: servedModel,
           requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
           messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
           decision: "unknown", result: { status: 502, durationMs },
@@ -324,7 +326,7 @@ export function createInferenceProxy({
     theSink.emit(
       buildLlmRequest({
         identity, seq,
-        model: escalate ? cfg.frontierModel : reqInfo.model,
+        model: servedModel,
         requestedModel: reqInfo.model, endpoint: url.split("?")[0],
         stream: reqInfo.stream, messages: reqInfo.messages,
         promptChars: reqInfo.promptText.length, decision,
