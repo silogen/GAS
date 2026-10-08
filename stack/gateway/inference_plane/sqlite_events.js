@@ -84,8 +84,9 @@ export function buildLlmSessionEnd(identity, trace) {
 }
 
 /** Per-turn envelope PROPOSAL (the ledger seam to the tool plane). The proxy
- *  classifies the prompt; the connector's broker reads this by (session, turn)
- *  and mints the turn-scoped child lease. Privacy: never carries prompt text —
+ *  classifies the prompt. On the unified daemon the broker mints the turn child
+ *  in that classify callback, before inference. The two-process connector still
+ *  reads this row on the first tool call. Privacy: never carries prompt text —
  *  only the envelope/category/approval and a digest of the JEV scores. */
 export function buildTurnClassified(identity, trace, classification = {}) {
   return {

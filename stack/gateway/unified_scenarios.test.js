@@ -46,6 +46,25 @@ async function withGateway(fn) {
 }
 
 // ── per-turn: a new user prompt gets its own lease + envelope + policy ──
+test("unified: classify mints the turn child before tools; runTool reuses it", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    const child = gw.identity.lineage.lease_id;
+    const root = gw.identity.lineage.campaign_id;
+    assert.ok(child);
+    assert.notEqual(child, root);
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const row = db.prepare("SELECT parent_lease_id, envelope FROM leases WHERE lease_id = ?").get(child);
+    db.close();
+    assert.equal(row.parent_lease_id, root);
+    assert.equal(row.envelope, "ReadOnly");
+    const a = await gw.runTool("ls");
+    assert.equal(a.event.lease_id, child);
+    const b = await gw.runTool("cat file");
+    assert.equal(b.event.lease_id, child);
+  });
+});
+
 test("unified: two prompts -> two child leases with two distinct policies", async () => {
   await withGateway(async ({ gw, env }) => {
     await gw.classifyRequest(newTurn("investigate and read the logs to inspect the bug"));

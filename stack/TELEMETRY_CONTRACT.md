@@ -578,7 +578,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
-| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). `lease_id` is the lease **already bound at emit time**, not a child this turn may mint at the first tool call (so a turn's inference can carry the previous turn's lease). `campaign_id` is still that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
+| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's GPU samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
 | `routing` | object \| null | semantic router decision (null when router disabled) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
 
@@ -691,9 +691,8 @@ weights live in **GTT** (shared memory); VRAM is the BIOS carve-out.
 ### 9.2 `llm.request.gpu`
 
 Local tier only; `null` on frontier. Sampled before the call and after it ends.
-The parent `llm.request` join keys are §6.2: `lease_id` is the lease bound when
-the call is emitted, which may be the previous turn's lease because the child
-is minted at the first tool call, not at inference.
+The parent `llm.request` join keys are §6.2. On the unified daemon the turn
+child is minted at classify, so this block is attributed to **this turn's** lease.
 
 ```json
 "gpu": { "busy_percent": 99, "busy_percent_avg": 99,
@@ -724,14 +723,14 @@ the same rule as `events.campaign_id` / `events.lease_id` (§10). They are an
 indexed join, not evidence. `prev_hash` hashes `data`; verification re-reads
 `data`. Unlike the event indexes (copied from JSON), these fields are **only**
 columns: they are never written into `data`, so a chain check cannot recover
-them. When a lease is bound, each tick copies `lease_id` (the lease bound at
-that moment) and `user` from identity. That is not “the child this turn will
-mint”: inference and samples run before the first tool call, so they can carry
-the previous turn's lease. `campaign_id` is derived from the lease row (root
-`lease_id`), never from `AXIS_CAMPAIGN_ID`. Unbound ticks (idle before session
-start, standalone proxy) leave `lease_id` / `campaign_id` NULL; `user` may still
-be present. Per-call / per-turn energy is `llm.request.gpu` (§9.2), which carries
-the same join keys on the event once bound.
+them. When a lease is bound, each tick copies `lease_id` (the acting turn child)
+and `user` from identity. On the unified daemon that child is minted at
+classify, before inference, so samples during a turn match that turn's
+`llm.request` and `axis.toolcall`. `campaign_id` is derived from the lease row
+(root `lease_id`), never from `AXIS_CAMPAIGN_ID`. Unbound ticks (idle before
+session start, standalone proxy) leave `lease_id` / `campaign_id` NULL; `user`
+may still be present. Per-call / per-turn energy is `llm.request.gpu` (§9.2),
+which carries the same join keys on the event once bound.
 Each table is its own append-only chain: `data` holds the metric JSON, and its
 `prev_hash` is sha256 of the previous row's `data` (genesis `null`), as in
 `events`. A lost sample is logged and skipped; it does not turn the sink's
@@ -744,7 +743,7 @@ Each table is its own append-only chain: `data` holds the metric JSON, and its
 | `interval_s` | number | sampling interval in force |
 | `busy_percent`, `vram_*`, `gtt_*`, `power_w`, `temp_c`, `sclk_mhz` | as §9.2 | at sample time |
 | `throttle` | string \| null | reasons throttled since the previous row (on an APU, package-wide: power limits and CPU/GPU/SoC temperature), comma-separated (`prochot`, `spl`, `fppt`, `sppt`, `thm_core`, `thm_gfx`, `thm_soc`); `""` none; `null` on the first row or without `gpu_metrics` |
-| `lease_id` | string \| null | derived attribution column (lease bound at this tick, which may be the parent until a child is minted); NULL if unbound |
+| `lease_id` | string \| null | derived attribution column (this turn's child once classified; NULL if unbound) |
 | `campaign_id` | string \| null | derived attribution column (root `lease_id`); NULL if unbound or the lease row is missing |
 | `user` | string \| null | derived attribution column (`identity.user` at this tick) |
 
@@ -827,8 +826,9 @@ the claim. Divergence is `axis.lineage.campaign_mismatch` (§3.3.1). If the
 presented id is not in `leases`, the refuse is `unknown_lease` and
 `campaign_id` is NULL — there is no root to derive, so this is not a mismatch.
 
-On `llm.request` and `gpu_samples` / `npu_samples`, `lease_id` means the lease
-**bound at emit/sample time**, not the child this turn may later mint.
+On the unified daemon, `commitTurnChild` runs at classify (before route/upstream),
+so `llm.request`, GPU/NPU samples, and `axis.toolcall` share **this turn's**
+child. `run` mints only if that turn has no child yet (classify off or failed).
 
 **On `axis.session_start` / `axis.session_end`:** the same §10 fields, once a
 lease is bound, so a campaign query includes the bookends.

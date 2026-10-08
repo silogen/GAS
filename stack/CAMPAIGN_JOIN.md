@@ -84,7 +84,7 @@ It is derived by walking `parent_lease_id` to the root. It is never taken from `
 
 A presented `lease_id` that is not in `leases` is `unknown_lease`: keep that id on the refused row, set `campaign_id` NULL. Do not store the claim and do not emit `campaign_mismatch` (there is no derived root). Every non-NULL `campaign_id` is graph-derived.
 
-On `llm.request` and GPU/NPU samples, `lease_id` is the lease bound at emit/sample time (often the previous turn, because the child is minted at the first tool call). `campaign_id` is still that lease's root.
+On the unified daemon the turn child is minted at classify, before inference. `llm.request`, GPU/NPU samples, and `axis.toolcall` then share that child. `campaign_id` is still the root. `run` mints only if this turn has no child yet.
 
 The lease graph remains the source of authority and lineage. Join columns are not evidence. Attestation re-reads event `data` and/or walks `leases.parent_lease_id`. There is no separate campaign-verifier.
 

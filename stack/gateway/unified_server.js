@@ -9,11 +9,10 @@
 // createInferenceProxy — the vLLM Semantic Router (consult-only), frontier
 // escalation, local Lemonade forwarding, GPU telemetry, SSE/translate, and
 // llm.request audit events. The proxy classifies each new user turn and hands
-// the envelope to this daemon's IN-MEMORY seam (no ledger hop).
-//
-// Tool plane: the `run` tool over MCP-over-HTTP (POST /mcp), sharing the one
-// audit ledger, one work-root lease, and the in-memory per-turn envelope. On a
-// new turn the broker mints that turn's child lease at the classified envelope.
+// the envelope to this daemon's IN-MEMORY seam (no ledger hop). The broker
+// mints that turn's child at classify — before route/upstream — so llm.request,
+// GPU samples, and axis.toolcall share one attributable lease. runTool mints
+// only if this turn has no child yet (classify off or failed).
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
@@ -100,7 +99,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   let currentTurn = 0;
   let classifyCounter = 0;
-  let lastToolTurn = -1;
+  let lastMintedTurn = -1;
   let sessionStart = null; // memoized once-only session start promise
 
   // Session start, parity with the stdio connector's ensureSessionStarted:
@@ -142,14 +141,43 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     return sessionStart;
   }
 
+  // Mint once per turn after the envelope is in memory. Classify path does this
+  // before inference; runTool is the fallback when classify did not run.
+  function mintTurnIfNeeded(turn) {
+    if (turn === lastMintedTurn) return;
+    const r = mintTurnChild({
+      sink,
+      identity,
+      turn,
+      env,
+      envelopeSource: turnState.source(),
+      approver: env.GATEWAY_APPROVER || null,
+    });
+    if (r.minted) {
+      lastMintedTurn = turn;
+      log(
+        `turn ${turn}: minted child ${r.lease.lease_id} ` +
+          `envelope=${r.envelope} category=${r.category || "?"}`,
+      );
+    } else if (r.held) {
+      lastMintedTurn = turn;
+      log(
+        `turn ${turn}: ${r.envelope} held (${r.reason}) — acting ReadOnly until re-admission`,
+      );
+    }
+  }
+
   // Single place the turn envelope is recorded in memory for the tool plane.
   // Keyed on the GATEWAY identity.session (not the proxy's session arg) so the
   // write key always matches the read key in runTool, even if the two planes'
-  // session resolution ever diverged.
-  function recordTurn(_session, turn, cls) {
+  // session resolution ever diverged. Awaits session start then mints the
+  // turn child so lineageOf / GPU ticks during this request see the new lease.
+  async function recordTurn(_session, turn, cls) {
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
     log(`turn ${turn}: classified ${cls.envelope} (${cls.category || "?"})`);
+    await ensureSession();
+    mintTurnIfNeeded(turn);
   }
 
   // The FULL inference pipeline (router/frontier/lemonade/gpu/telemetry). On a
@@ -181,29 +209,19 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     const info = extractRequest(reqBody);
     const cls = await classifyTurn(info.lastUserText || info.promptText, env);
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
-    recordTurn(identity.session, classifyCounter, cls);
+    await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };
   }
 
-  // Tool plane: mint the turn's child ONCE per turn (from the in-memory seam),
-  // run under its envelope policy via real AXIS.
+  // Tool plane: child is usually already minted at classify. Fallback mint
+  // only when this turn has no child yet (classify off or failed).
   async function runTool(command, execImpl = exec, harness = null) {
     await ensureSession();
     const seq = identity.nextSeq();
     // Stamp the current turn's OTEL trace on the tool call so it correlates with
     // the turn's llm.request (the proxy's traceState is in-process here).
     const trace = infProxy.traceState.ensure();
-    if (currentTurn !== lastToolTurn) {
-      lastToolTurn = currentTurn;
-      mintTurnChild({
-        sink,
-        identity,
-        turn: currentTurn,
-        env,
-        envelopeSource: turnState.source(),
-        approver: env.GATEWAY_APPROVER || null,
-      });
-    }
+    mintTurnIfNeeded(currentTurn);
     const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
     const actingEnvelope = identity.lineage.envelope || null;
     let leasePolicy = cfg.axisPolicy;
