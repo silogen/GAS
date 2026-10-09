@@ -45,7 +45,7 @@ console.log(`device: ${last.device_id}, interval: ${last.interval_s}s, uptime: $
 console.log(
   `gpu: busy=${or(last.gpu_busy_percent)}% power=${fix(last.gpu_power_w, 2)}W temp=${fix(last.gpu_temp_c)}C ` +
     `sclk=${or(last.gpu_sclk_mhz)}MHz gtt=${gib(last.gpu_gtt_used_bytes)}/${gib(last.gpu_gtt_total_bytes)}GiB ` +
-    `vram=${gib(last.gpu_vram_used_bytes)}/${gib(last.gpu_vram_total_bytes)}GiB throttle=${last.throttle || "-"}`,
+    `vram=${gib(last.gpu_vram_used_bytes)}/${gib(last.gpu_vram_total_bytes)}GiB throttle=${last.throttle == null ? "-" : last.throttle || "none"}`,
 );
 console.log(`npu: busy=${or(last.npu_busy_percent)}% power=${fix(last.npu_power_w, 2)}W`);
 console.log(

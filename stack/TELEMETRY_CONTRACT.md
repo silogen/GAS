@@ -656,7 +656,7 @@ One `llm.request` is one measured request record. Where each item lives:
 | User | `identity.user` (trust level in `identity.user_source`) |
 | Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
 | Outcome, error | `decision`, `result.status`, `result.stop_reason` |
-| Fallback | `routing.reachable=false` (router off or failed), or `routing.selected_model` is the frontier model while `routing.tier=local` (no frontier key) (§6.2) |
+| Fallback | `routing.selected_model` is the frontier model while `routing.tier=local` (no frontier key). Router off, no prompt, or router error is `reachable=false` with `tier=local` — not a fallback (§6.2) |
 | Measurement source | `ingest_source`, `identity.device_id`; tokens are upstream-reported |
 | Sequence | `request.seq` (per session), `event_id` |
 | Schema version | `schema_version` |
@@ -795,6 +795,8 @@ The table is an append-only chain: `data` holds every column as JSON, and its
 tick copies `lease_id` (the acting turn child) and `user` from identity. On
 the unified daemon that child is minted at classify, before inference, so
 samples during a turn match that turn's `llm.request` and `axis.toolcall`.
+Idle ticks after bind keep that child until the next classify; still
+attribution, not a grant.
 `campaign_id` is derived from the lease row (root `lease_id`), never from
 `AXIS_CAMPAIGN_ID`. Unbound ticks (idle before session start, standalone
 proxy) leave `lease_id` / `campaign_id` NULL; `user` may still be present.
@@ -918,7 +920,11 @@ attestation re-read `data` (or walk `leases.parent_lease_id`).
 | STATE (`lease_commands`, `handles`, `envelopes`, `publish_grants`, `publish_exports`) | `campaign_id` | derived at write from the lease row; backfilled on open |
 | `device_samples` | `lease_id`, `campaign_id`, `user` | copied from the row's `data`, written at the tick |
 
-Device ticks still do not mint or attest a lease. Idle ticks stay NULL.
+Device ticks still do not mint or attest a lease. Ticks before bind
+(and the standalone proxy) stay NULL. After bind they carry the
+currently bound lease: the root until the first classify, then this
+turn's child, including idle time until the next classify. That is
+correlation, not authority.
 Per-task GPU energy is `llm.request` (`gpu` + `attributes."axis.turn"`), which
 uses the event indexes once a lease is bound.
 
@@ -933,7 +939,7 @@ Open migrates NULL `events.campaign_id` / `events.lease_id` from
 | Key | Meaning |
 |-----|---------|
 | `campaign_id` | Whole piece of work (root `lease_id`) |
-| `lease_id` | Whose authority this row used (this turn's child on `llm.request` / `device_samples`, §10) |
+| `lease_id` | Acting lease on this row. On `axis.toolcall` and `llm.request`: whose authority ran (this turn's child on the unified daemon). On `device_samples`: attribution only — the lease bound at the tick, not a grant. |
 | `trace_id` | One user turn, both planes (§8) |
 | `command_id` | One apply-once action |
 | `handle_id` | One accepted run |
