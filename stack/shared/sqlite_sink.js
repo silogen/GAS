@@ -510,10 +510,11 @@ export class SqliteSink {
     const credential_handle = stampCredentialHandle(desc);
     const git = desc?.effect_type === EFFECT_TYPE.gitPush;
     const file = desc?.effect_type === EFFECT_TYPE.fileWrite;
+    const sql = desc?.effect_type === EFFECT_TYPE.sqlUpdate;
     const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.to || "";
     const remote = git ? dest?.remote : dest?.slot || desc?.effect_type || "";
     const ref = git ? dest?.ref : "apply";
-    const precondition_source = file
+    const precondition_source = file || sql
       ? String(grant?.precondition_source || "").trim()
       : grant?.precondition_source
         ? String(grant.precondition_source).trim()
@@ -533,7 +534,7 @@ export class SqliteSink {
       (git && !SAFE_SHA.test(commit_sha)) ||
       (git && !SAFE_SHA.test(precondition)) ||
       (!git && !precondition) ||
-      (file &&
+      ((file || sql) &&
         precondition_source !== PRECONDITION_SOURCE.applier &&
         precondition_source !== PRECONDITION_SOURCE.ledger) ||
       (file && !fileSlotOnLease(this.#leases?.get(publish_lease_id)?.egress, dest.slot)) ||
