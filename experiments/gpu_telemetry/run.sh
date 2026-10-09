@@ -12,13 +12,14 @@
 #   local    : gateway -> Lemonade on the iGPU (LEMON_TRANSLATE_LOCAL=1)
 #   frontier : gateway -> Anthropic-compatible frontier (LEMON_FORCE_FRONTIER=1)
 #
-# Each arm gets its own AUDIT_DB, so its gpu_samples (continuous, 1 s) and its
+# Each arm gets its own AUDIT_DB, so its device_samples (continuous, 1 s) and its
 # llm.request events (per call) are separate. Phase boundaries go to
 # $OUT/phases.json; analyze.mjs turns all of it into summary.md + timeline.svg.
 #
 # Env:
 #   GW_ENV        file exporting ANTHROPIC_BASE_URL + ANTHROPIC_CUSTOM_HEADERS
-#                 ("<header>: <key>") for the frontier arm. Unset -> local only.
+#                 ("<header>: <key>") for the frontier arm. Or export both
+#                 directly instead. Neither -> local only.
 #   N=5  IDLE_S=20  MAX_TOKENS=400  INTERVAL_MS=1000
 #   LEMON_UPSTREAM=http://127.0.0.1:13305  LEMON_MODEL=<loaded Lemonade model>
 #   FRONTIER_MODEL=claude-sonnet-4.6  OUT=./out-<utc>  PORT=13480
@@ -35,7 +36,7 @@ MAX_TOKENS="${MAX_TOKENS:-400}"
 INTERVAL_MS="${INTERVAL_MS:-1000}"
 PORT="${PORT:-13480}"
 LEMON_UPSTREAM="${LEMON_UPSTREAM:-http://127.0.0.1:13305}"
-LEMON_MODEL="${LEMON_MODEL:-Qwen3-Coder-30B-A3B-Instruct-Q4_K_M}"
+LEMON_MODEL="${LEMON_MODEL:-Qwen3-8B-GGUF}"
 FRONTIER_MODEL="${FRONTIER_MODEL:-claude-sonnet-4.6}"
 OUT="${OUT:-$HERE/out-$(date -u +%Y%m%dT%H%M%SZ)}"
 PROMPT="${PROMPT:-Write a Python function that merges overlapping intervals, with a docstring and three test cases.}"
@@ -77,7 +78,7 @@ run_arm() { # $1=arm, gateway env via the caller
 }
 
 common_env() {
-  export GPU_SAMPLE_INTERVAL_MS="$INTERVAL_MS" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT"
+  export DEVICE_SAMPLE_INTERVAL_MS="$INTERVAL_MS" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT"
   export AXIS_USER="${AXIS_USER:-gpu-exp}" AXIS_TENANT="${AXIS_TENANT:-gpu-exp}"
 }
 
@@ -96,6 +97,8 @@ run_arm local
 if [ -n "${GW_ENV:-}" ] && [ -f "$GW_ENV" ]; then
   # shellcheck disable=SC1090
   source "$GW_ENV"
+fi
+if [ -n "${ANTHROPIC_BASE_URL:-}" ] && [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
   FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
   FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
   (
@@ -110,11 +113,11 @@ if [ -n "${GW_ENV:-}" ] && [ -f "$GW_ENV" ]; then
   wait_port
   run_arm frontier
 else
-  echo "== arm frontier skipped (set GW_ENV to a file with ANTHROPIC_BASE_URL / ANTHROPIC_CUSTOM_HEADERS) =="
+  echo "== arm frontier skipped (set ANTHROPIC_BASE_URL / ANTHROPIC_CUSTOM_HEADERS, or GW_ENV) =="
 fi
 
 cat >"$OUT/meta.json" <<JSON
-{"host":"$(hostname)","cpu":"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)","n":$N,"idle_s":$IDLE_S,
+{"cpu":"$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)","n":$N,"idle_s":$IDLE_S,
  "max_tokens":$MAX_TOKENS,"interval_ms":$INTERVAL_MS,"local_model":"$LEMON_MODEL","frontier_model":"$FRONTIER_MODEL",
  "started_utc":"$(basename "$OUT" | sed 's/^out-//')"}
 JSON

@@ -11,7 +11,7 @@
 // llm.request audit events. The proxy classifies each new user turn and hands
 // the envelope to this daemon's IN-MEMORY seam (no ledger hop). The broker
 // mints that turn's child at classify — before route/upstream — so llm.request,
-// GPU samples, and axis.toolcall share one attributable lease. runTool mints
+// device samples, and axis.toolcall share one attributable lease. runTool mints
 // only if this turn has no child yet (classify off or failed).
 //
 // Transports on one HTTP server:
@@ -23,6 +23,7 @@
 
 import { createServer } from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { dirname, resolve } from "node:path";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -57,7 +58,7 @@ import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
 import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
-import { startGpuSampler } from "./inference_plane/gpu_sampler.js";
+import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
@@ -171,7 +172,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   // Keyed on the GATEWAY identity.session (not the proxy's session arg) so the
   // write key always matches the read key in runTool, even if the two planes'
   // session resolution ever diverged. Awaits session start then mints the
-  // turn child so lineageOf / GPU ticks during this request see the new lease.
+  // turn child so lineageOf / device ticks during this request see the new lease.
   async function recordTurn(_session, turn, cls) {
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
@@ -196,7 +197,9 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         : null,
   });
 
-  const gpuSampler = startGpuSampler({ sink, deviceId: identity.deviceId, identity, env });
+  const deviceSampler = startDeviceSampler({
+    sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),
+  });
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -357,7 +360,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   });
 
   async function close() {
-    gpuSampler.stop();
+    deviceSampler.stop();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
@@ -367,7 +370,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   }
 
   return {
-    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, gpuSampler,
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, deviceSampler,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
   };
 }

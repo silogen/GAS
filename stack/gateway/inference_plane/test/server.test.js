@@ -548,6 +548,9 @@ test("LEMON_TRANSLATE_LOCAL=1: Anthropic req -> OpenAI upstream -> Anthropic res
       const call = (await readEvents()).find((e) => e.event === "llm.request");
       assert.equal(call.result.prompt_tokens, 7);
       assert.equal(call.result.completion_tokens, 3);
+      assert.equal(call.request.model, "Qwen3-Coder-30B", "event records the model sent upstream");
+      assert.equal(call.attributes["gen_ai.request.model"], "claude-opus-4-8");
+      assert.equal(call.attributes["gen_ai.response.model"], "Qwen3-Coder-30B");
     },
   });
 });

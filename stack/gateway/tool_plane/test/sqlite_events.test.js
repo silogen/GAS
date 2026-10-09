@@ -502,12 +502,8 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
       .prepare("PRAGMA table_info(handles)")
       .all()
       .map((r) => r.name);
-    const gpuCols = db
-      .prepare("PRAGMA table_info(gpu_samples)")
-      .all()
-      .map((r) => r.name);
-    const npuCols = db
-      .prepare("PRAGMA table_info(npu_samples)")
+    const deviceCols = db
+      .prepare("PRAGMA table_info(device_samples)")
       .all()
       .map((r) => r.name);
     db.close();
@@ -530,9 +526,8 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
     for (const col of ["handle_id", "lease_id", "campaign_id"]) {
       assert.ok(handleCols.includes(col), `handles.${col} should exist`);
     }
-    for (const col of ["lease_id", "campaign_id", "user", "data"]) {
-      assert.ok(gpuCols.includes(col), `gpu_samples.${col} should exist`);
-      assert.ok(npuCols.includes(col), `npu_samples.${col} should exist`);
+    for (const col of ["gpu_busy_percent", "npu_power_w", "cpu_busy_percent", "mem_used_bytes", "lease_id", "campaign_id", "user", "data"]) {
+      assert.ok(deviceCols.includes(col), `device_samples.${col} should exist`);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

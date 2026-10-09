@@ -41,10 +41,9 @@
 //   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
 //   verifiability / reversibility from the descriptor, not the caller.
 //   apply_receipt is apply outcome (applied|stale|rejected), not the run/MCP receipt.
-//   gpu_samples, npu_samples — GPU sampler ticks; own chains; not events.
-//     lease_id / campaign_id / user are derived attribution columns, same
-//     rule as events.campaign_id (indexed join, not in the chain). They are
-//     not copied from data — they exist only as columns.
+//   device_samples — device sampler ticks (GPU, NPU, CPU, memory, disk,
+//     uptime); own chain; not events. lease_id / campaign_id / user are in
+//     data and copied to indexed columns, same rule as events.campaign_id.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
@@ -234,8 +233,6 @@ export class SqliteSink {
       ensureCampaignJoin(this.#db, "publish_grants", "lease_id");
       ensureCampaignJoin(this.#db, "publish_exports", "lease_id");
       migrateDeviceSamples(this.#db);
-      ensureCampaignJoin(this.#db, "gpu_samples", "lease_id");
-      ensureCampaignJoin(this.#db, "npu_samples", "lease_id");
       const deviceSamples = bindDeviceSamples(this.#db);
       this.#writeDeviceSample = this.#db.transaction((s) => deviceSamples.append(s));
       this.#insert = this.#db.prepare(
@@ -713,24 +710,23 @@ export class SqliteSink {
     return event;
   }
 
-  /** Append one GPU sampler tick (`{ gpu, npu }`) to gpu_samples / npu_samples.
+  /** Append one device sampler tick to device_samples.
    *  Never throws; returns false when not recorded. Not an event: a lost
    *  sample is logged and does not turn ok() false.
-   *  lease_id / user / campaign_id are derived attribution columns (same
-   *  rule as events indexes). campaign_id comes from the lease graph; a
-   *  caller campaign_id is ignored. */
+   *  lease_id / user / campaign_id are attribution (in `data` and as indexed
+   *  columns). campaign_id comes from the lease graph; a caller campaign_id
+   *  is ignored. */
   recordDeviceSample(sample) {
     try {
-      if (this.#closed || !this.#writeDeviceSample) return false;
-      const lease_id = sample?.lease_id || sample?.gpu?.lease_id || sample?.npu?.lease_id || null;
-      const leaseId = lease_id ? String(lease_id) : null;
+      if (this.#closed || !this.#writeDeviceSample || !sample) return false;
+      const leaseId = sample.lease_id ? String(sample.lease_id) : null;
       const campaign_id =
         (leaseId && this.#leases?.get(leaseId)?.campaign_id) || null;
-      const user = sample?.user || sample?.gpu?.user || sample?.npu?.user || null;
-      const stamp = { lease_id: leaseId, campaign_id, user: user ? String(user) : null };
       this.#writeDeviceSample.immediate({
-        gpu: sample.gpu ? { ...sample.gpu, ...stamp } : null,
-        npu: sample.npu ? { ...sample.npu, ...stamp } : null,
+        ...sample,
+        lease_id: leaseId,
+        campaign_id,
+        user: sample.user ? String(sample.user) : null,
       });
       return true;
     } catch (e) {

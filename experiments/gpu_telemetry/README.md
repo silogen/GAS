@@ -4,13 +4,13 @@ Copyright © Advanced Micro Devices, Inc., or its affiliates.
 SPDX-License-Identifier: MIT
 -->
 
-# gpu_telemetry — local Lemonade vs frontier, as seen by GPU telemetry
+# gpu_telemetry — local Lemonade vs frontier, as seen by device telemetry
 
-What does the gateway's GPU telemetry record when the same prompts are served
+What does the gateway's device telemetry (GPU, NPU, CPU) record when the same prompts are served
 locally on the Strix Halo iGPU versus by a frontier model in the cloud? Both
 telemetry paths in [`../../stack/`](../../stack/) are exercised in one run:
 
-- **`gpu_samples`** — continuous samples, every `GPU_SAMPLE_INTERVAL_MS`, whether
+- **`device_samples`** — continuous samples, every `DEVICE_SAMPLE_INTERVAL_MS`, whether
   or not a request is in flight (`TELEMETRY_CONTRACT.md` §9.3).
 - **`llm.request.gpu`** — the per-call block on each local `llm.request`,
   sampled at the start and end of the call (§9.2).
@@ -23,7 +23,7 @@ Two arms, run one after the other through the unified gateway, each with its own
 | Arm | Gateway config | Serves |
 |-----|----------------|--------|
 | `local` | `LEMON_TRANSLATE_LOCAL=1`, `LEMON_UPSTREAM` = local Lemonade | Lemonade on the iGPU |
-| `frontier` | `LEMON_FORCE_FRONTIER=1`, `FRONTIER_*` from `GW_ENV` | Anthropic-compatible frontier |
+| `frontier` | `LEMON_FORCE_FRONTIER=1`, `FRONTIER_*` from the environment or `GW_ENV` | Anthropic-compatible frontier |
 
 Each arm is `idle_pre` → `load` (N identical Anthropic `/v1/messages` calls,
 back to back) → `idle_post`. The idle windows give the device baseline in the
@@ -42,8 +42,10 @@ N=10 IDLE_S=30 INTERVAL_MS=500 GW_ENV=... bash run.sh
 node analyze.mjs out-<utc>                         # re-analyze a run
 ```
 
-`GW_ENV` must export `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`
-(`<header>: <key>`). Other knobs: `N`, `IDLE_S`, `MAX_TOKENS`, `INTERVAL_MS`,
+The frontier arm needs `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`
+(`<header>: <key>`), exported directly or from the `GW_ENV` file. Set
+`LEMON_MODEL` to the model Lemonade already has loaded; a different name makes
+Lemonade load that model. Other knobs: `N`, `IDLE_S`, `MAX_TOKENS`, `INTERVAL_MS`,
 `LEMON_UPSTREAM`, `LEMON_MODEL`, `FRONTIER_MODEL`, `PROMPT`, `PORT`, `OUT`; see
 the header of `run.sh`. The script only sends requests to Lemonade; it never
 restarts it or changes its model.

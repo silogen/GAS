@@ -143,7 +143,10 @@ stack/
       translate.js          Anthropic ⇄ OpenAI body translation for mixed upstreams
       otel.js               OTEL envelope + GenAI (gen_ai.*) span attributes
       gpu.js                amdgpu-sysfs GPU sampling for local inference (busy/mem/power/energy)
-      test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU)
+      gpu_metrics.js        APU gpu_metrics table: NPU, CPU power/clock, throttle
+      host_metrics.js       /proc + k10temp + statfs: CPU busy/temp, memory, disk, uptime
+      device_sampler.js     continuous device_samples ticks (unified daemon)
+      test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU, device)
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
@@ -351,8 +354,8 @@ This two-process seam is locked at the code level by
 | `FRONTIER_AUTH_HEADER` | `Ocp-Apim-Subscription-Key` | frontier auth header name (`x-api-key` for Anthropic direct) |
 | `FRONTIER_AUTH_KEY` | `$GATEWAY_KEY` | frontier key; **absent ⇒ frontier decisions serve local (fail-safe)** |
 | `FRONTIER_EXTRA_HEADERS` | `{}` | JSON of extra headers per frontier call. Anthropic-direct: `{"anthropic-version":"2023-06-01"}`. **Some gateways are account-dependent** — a few require extra headers, e.g. `{"anthropic-version":"vertex-2023-10-16","user":"<username>"}`; others need none. If escalation returns 4xx, set these. |
-| `GPU_TELEMETRY` | `on` | `off` disables GPU sampling: the `llm.request.gpu` block and the `gpu_samples` sampler |
-| `GPU_SAMPLE_INTERVAL_MS` | `30000` | continuous GPU sampling interval into the `gpu_samples` table; `0` disables it (see `TELEMETRY_CONTRACT.md` §9) |
+| `GPU_TELEMETRY` | `on` | `off` stops all amdgpu reads: no `llm.request.gpu` block, and the GPU/NPU/CPU-power columns of `device_samples` are NULL |
+| `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | continuous sampling interval into the `device_samples` table (GPU, NPU, CPU, memory, disk); `0` disables it (see `TELEMETRY_CONTRACT.md` §9) |
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
 | `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane |
 

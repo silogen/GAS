@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Analyze one run.sh output dir: per-arm, per-phase GPU stats from gpu_samples,
+// Analyze one run.sh output dir: per-arm, per-phase GPU and CPU stats from device_samples,
 // per-call stats from llm.request, and a timeline chart.
 //
 //   node analyze.mjs <out-dir>
@@ -47,6 +47,9 @@ function phaseStats(samples, p) {
     temp_max_c: max(nums(s, "temp_c")),
     sclk_avg_mhz: r1(mean(nums(s, "sclk_mhz")), 0),
     energy_j: r1(s.reduce((a, r) => a + (r.power_w ?? 0) * (r.interval_s ?? 0), 0), 0),
+    cpu_busy_avg: r1(mean(nums(s, "cpu_busy_percent"))),
+    cpu_power_avg_w: r1(mean(nums(s, "cpu_power_w")), 2),
+    cpu_temp_max_c: max(nums(s, "cpu_temp_c")),
   };
 }
 
@@ -55,7 +58,14 @@ const timeline = [];
 
 for (const arm of arms) {
   const db = new Database(join(out, `${arm}.db`), { readonly: true });
-  const samples = db.prepare("SELECT * FROM gpu_samples ORDER BY time").all();
+  const samples = db
+    .prepare(
+      `SELECT time, interval_s, gpu_busy_percent AS busy_percent, gpu_power_w AS power_w,
+              gpu_temp_c AS temp_c, gpu_sclk_mhz AS sclk_mhz,
+              cpu_busy_percent, cpu_power_w, cpu_temp_c
+       FROM device_samples ORDER BY time`,
+    )
+    .all();
   const reqs = db
     .prepare("SELECT data FROM events WHERE event = 'llm.request' ORDER BY id")
     .all()
@@ -91,7 +101,16 @@ for (const arm of arms) {
 
   const start = ph.idle_pre?.t0 ?? samples[0]?.time ?? 0;
   for (const s of samples) {
-    timeline.push({ arm, t: r1(s.time - start), busy: s.busy_percent, power: s.power_w, temp: s.temp_c, sclk: s.sclk_mhz });
+    timeline.push({
+      arm,
+      t: r1(s.time - start),
+      busy: s.busy_percent,
+      power: s.power_w,
+      temp: s.temp_c,
+      sclk: s.sclk_mhz,
+      cpu: s.cpu_busy_percent,
+      cpu_power: s.cpu_power_w,
+    });
   }
   summary.arms[arm].load_window = ph.load ? [r1(ph.load.t0 - start), r1(ph.load.t1 - start)] : null;
 }
@@ -99,19 +118,19 @@ for (const arm of arms) {
 writeFileSync(join(out, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
 writeFileSync(
   join(out, "timeline.csv"),
-  "arm,t_s,busy_percent,power_w,temp_c,sclk_mhz\n" +
-    timeline.map((r) => [r.arm, r.t, r.busy, r.power, r.temp, r.sclk].join(",")).join("\n") + "\n",
+  "arm,t_s,gpu_busy_percent,package_power_w,gpu_temp_c,gpu_sclk_mhz,cpu_busy_percent,cpu_power_w\n" +
+    timeline.map((r) => [r.arm, r.t, r.busy, r.power, r.temp, r.sclk, r.cpu, r.cpu_power].join(",")).join("\n") + "\n",
 );
 
 // --- summary.md ---------------------------------------------------------------
 const md = [];
-md.push(`# GPU telemetry A/B — ${meta.host ?? "?"} (${meta.started_utc ?? ""})`, "");
+md.push(`# Device telemetry A/B — ${meta.cpu ?? "?"} (${meta.started_utc ?? ""})`, "");
 md.push(`${meta.n} calls per arm, ${meta.max_tokens} max tokens, ${meta.interval_ms} ms sampling, ${meta.idle_s} s idle windows.`, "");
-md.push("| arm | phase | s | samples | busy avg % | busy max % | power avg W | power max W | temp max °C | sclk avg MHz | energy J |");
-md.push("|---|---|---|---|---|---|---|---|---|---|---|");
+md.push("| arm | phase | s | samples | gpu busy avg % | gpu busy max % | package power avg W | package power max W | gpu temp max °C | sclk avg MHz | energy J | cpu busy avg % | cpu power avg W | cpu temp max °C |");
+md.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
 for (const [arm, a] of Object.entries(summary.arms)) {
   for (const [phase, s] of Object.entries(a.phases)) {
-    md.push(`| ${arm} | ${phase} | ${s.seconds} | ${s.samples} | ${s.busy_avg} | ${s.busy_max} | ${s.power_avg_w} | ${s.power_max_w} | ${s.temp_max_c} | ${s.sclk_avg_mhz} | ${s.energy_j} |`);
+    md.push(`| ${arm} | ${phase} | ${s.seconds} | ${s.samples} | ${s.busy_avg} | ${s.busy_max} | ${s.power_avg_w} | ${s.power_max_w} | ${s.temp_max_c} | ${s.sclk_avg_mhz} | ${s.energy_j} | ${s.cpu_busy_avg} | ${s.cpu_power_avg_w} | ${s.cpu_temp_max_c} |`);
   }
 }
 md.push("", "| arm | calls | statuses | tier | model | in tok | out tok | avg call ms | calls with gpu block | Σ llm.request.gpu J | load excess J | excess J / out tok |");
@@ -126,18 +145,19 @@ console.log(md.join("\n"));
 // --- timeline.svg -------------------------------------------------------------
 const COLORS = { local: "#d9480f", frontier: "#1971c2" };
 const W = 900, PH = 170, ML = 56, MR = 20, MT = 56, GAP = 46;
-const H = MT + 2 * PH + GAP + 40;
+const H = MT + 3 * PH + 2 * GAP + 40;
 const tMax = Math.max(1, ...timeline.map((r) => r.t));
 const pMax = Math.max(20, Math.ceil(Math.max(...timeline.map((r) => r.power ?? 0)) / 20) * 20);
 const x = (t) => ML + (t / tMax) * (W - ML - MR);
 const panels = [
   { key: "busy", label: "GPU busy %", top: MT, yMax: 100 },
   { key: "power", label: "APU package power W", top: MT + PH + GAP, yMax: pMax },
+  { key: "cpu", label: "CPU busy %", top: MT + 2 * (PH + GAP), yMax: 100 },
 ];
 const svg = [];
 svg.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" font-family="sans-serif" font-size="12">`);
 svg.push(`<rect width="${W}" height="${H}" fill="#fff"/>`);
-svg.push(`<text x="${ML}" y="22" font-size="14" font-weight="bold">gpu_samples timeline — ${meta.host ?? ""}: local Lemonade vs frontier (${meta.n} calls each)</text>`);
+svg.push(`<text x="${ML}" y="22" font-size="14" font-weight="bold">device_samples timeline — ${meta.cpu ?? ""}: local Lemonade vs frontier (${meta.n} calls each)</text>`);
 for (const p of panels) {
   const y = (v) => p.top + PH - (v / p.yMax) * PH;
   svg.push(`<rect x="${ML}" y="${p.top}" width="${W - ML - MR}" height="${PH}" fill="none" stroke="#999"/>`);
@@ -157,7 +177,7 @@ for (const p of panels) {
     svg.push(`<polyline fill="none" stroke="${COLORS[arm] ?? "#888"}" stroke-width="1.8" points="${pts.join(" ")}"/>`);
   }
 }
-const axisY = MT + 2 * PH + GAP;
+const axisY = MT + 3 * PH + 2 * GAP;
 for (let i = 0; i <= 6; i++) {
   const t = Math.round((tMax * i) / 6);
   svg.push(`<text x="${x(t)}" y="${axisY + 16}" text-anchor="middle">${t}s</text>`);

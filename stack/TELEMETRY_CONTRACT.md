@@ -14,7 +14,7 @@ meanings, and privacy rules. There is **no** emitted `decision=deny`.
 **Producers:**
 - **Tool plane** — `gateway/tool_plane` (in the unified daemon, or a standalone stdio MCP server) emits `axis.*` events.
 - **Inference plane** — `gateway/inference_plane` (in the unified daemon, or a standalone reverse proxy) emits `llm.*` events.
-- **GPU sampler** — `gateway/inference_plane/gpu_sampler.js` (unified daemon only) appends `gpu_samples` and `npu_samples` rows through the ledger sink (§9.3): ledger tables with their own hash chains, not events. `lease_id` / `campaign_id` / `user` are derived attribution columns, same rule as `events.campaign_id`.
+- **Device sampler** — `gateway/inference_plane/device_sampler.js` (unified daemon only) appends one `device_samples` row per tick through the ledger sink (§9.3): a ledger table with its own hash chain, not events. `lease_id` / `campaign_id` / `user` are in the row's `data` and copied to indexed columns, same rule as `events.campaign_id`.
 
 **Transport:** SQLite database (`AUDIT_DB`, default `./audit.db`). Both planes write
 to the same file using `better-sqlite3` (synchronous, no network required).
@@ -73,21 +73,20 @@ CREATE TABLE IF NOT EXISTS handles (
   campaign_id TEXT,              -- acting lease's root
   command_id  TEXT UNIQUE
 );
-CREATE TABLE IF NOT EXISTS gpu_samples (  -- continuous GPU metrics, §9.3; own chain
+CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3; own chain
   id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
-  interval_s REAL, busy_percent INTEGER, vram_used_bytes INTEGER,
-  vram_total_bytes INTEGER, gtt_used_bytes INTEGER, gtt_total_bytes INTEGER,
-  power_w REAL, temp_c REAL, sclk_mhz INTEGER, throttle TEXT,
-  lease_id TEXT,          -- derived attribution; indexed join; not in data
-  campaign_id TEXT,       -- derived attribution; indexed join; not in data
-  user TEXT,              -- derived attribution; indexed join; not in data
-  data TEXT NOT NULL      -- metric JSON incl. prev_hash; attribution is columns only
-);
-CREATE TABLE IF NOT EXISTS npu_samples (  -- continuous NPU metrics, §9.3; own chain
-  id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
-  interval_s REAL, busy_percent INTEGER, power_w REAL,
-  lease_id TEXT, campaign_id TEXT, user TEXT,
-  data TEXT NOT NULL
+  interval_s REAL,
+  gpu_busy_percent INTEGER, gpu_vram_used_bytes INTEGER, gpu_vram_total_bytes INTEGER,
+  gpu_gtt_used_bytes INTEGER, gpu_gtt_total_bytes INTEGER, gpu_power_w REAL,
+  gpu_temp_c REAL, gpu_sclk_mhz INTEGER, throttle TEXT,
+  npu_busy_percent INTEGER, npu_power_w REAL,
+  cpu_busy_percent INTEGER, cpu_power_w REAL, cpu_temp_c REAL, cpu_mhz INTEGER,
+  mem_used_bytes INTEGER, mem_total_bytes INTEGER,
+  disk_used_bytes INTEGER, disk_total_bytes INTEGER, uptime_s INTEGER,
+  lease_id TEXT,          -- attribution; in data and an indexed join
+  campaign_id TEXT,       -- attribution; derived from the lease graph at write
+  user TEXT,              -- attribution; identity.user at the tick
+  data TEXT NOT NULL      -- every column above as JSON, plus prev_hash
 );
 ```
 
@@ -119,7 +118,7 @@ agent → run(command) → AXIS sandbox (sole enforcement) → SQLite audit even
 Lifecycle per session:
 
 ```
-axis.session_start   (once, on first tool call)
+axis.session_start   (once; unified daemon: first inference request or tool call, standalone: first tool call)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
@@ -553,9 +552,16 @@ prompt and completion text are **never** stored — only their character counts.
   "policy": { "id": "inference-proxy", "source": "local-control" },
   "campaign_id": "<root-lease-id>",
   "lease_id": "<acting-lease-id>",
+  "attributes": {
+    "gen_ai.operation.name": "chat", "gen_ai.provider.name": "lemonade",
+    "gen_ai.request.model": "Qwen3-8B-GGUF", "gen_ai.response.model": "Qwen3-8B-GGUF",
+    "gen_ai.usage.input_tokens": 41, "gen_ai.usage.output_tokens": 12,
+    "gen_ai.response.finish_reasons": ["end_turn"],
+    "execution_location": "deskside", "axis.turn": 3
+  },
   "request": { "seq": 0, "model": "Qwen3-8B-GGUF", "endpoint": "/v1/messages", "stream": true, "messages": 2, "prompt_chars": 148 },
   "decision": "allow",
-  "routing": null,
+  "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null },
   "gpu": null,
   "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "completion_chars": 63, "stop_reason": "end_turn" }
 }
@@ -565,22 +571,44 @@ prompt and completion text are **never** stored — only their character counts.
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `time` | number (epoch s) | written when the call ends; start is `time − result.duration_ms / 1000` |
 | `request.seq` | integer | 0-based per session |
-| `request.model` | string | model id served |
+| `request.model` | string | model sent upstream: `FRONTIER_MODEL` when escalated, `LEMON_MODEL` on the local translation path (`LEMON_TRANSLATE_LOCAL=1`), else the client's model |
 | `request.endpoint` | string | `/v1/messages` or `/v1/chat/completions` |
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
-| `decision` | string | `allow` \| `unknown` |
-| `result.status` | integer | upstream HTTP status |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) |
+| `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
-| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's GPU samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
-| `routing` | object \| null | semantic router decision (null when router disabled) |
+| `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
+| `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off |
+| `routing.enabled` | boolean | semantic router configured |
+| `routing.reachable` | boolean | router answered; `false` when off, on error or timeout, or with no prompt text |
+| `routing.selected_model` | string \| null | model the router recommended; kept when the call stayed local anyway |
+| `routing.decision`, `routing.complexity` | string \| null | router labels; `decision` is `forced-frontier` under `LEMON_FORCE_FRONTIER=1` |
+| `routing.upstream` | string | base URL the call was sent to |
+| `routing.classify_ms` | integer \| null | router round trip |
+| `attributes."gen_ai.request.model"` | string | model the client asked for |
+| `attributes."gen_ai.response.model"` | string | same as `request.model` |
+| `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` |
+| `attributes."gen_ai.usage.input_tokens"`, `…output_tokens` | integer \| null | same as `result.prompt_tokens` / `completion_tokens` |
+| `attributes.execution_location` | string | `deskside` \| `cloud`; follows `routing.tier` |
+| `attributes."axis.turn"` | integer \| null | turn within the session (§8) |
 | `gpu` | object \| null | GPU consumption of this call, local tier only (§9.2) |
+
+**Routing never retries.** The router fails open: off, unreachable, or erroring
+means `local`. A frontier recommendation without a frontier key also runs
+`local`; `routing.selected_model` still names the frontier model. A failed
+upstream call is not retried on the other tier; it is `decision=unknown`.
+
+**Tokens are measured, not estimated.** They are the upstream's reported
+usage; `null` when the upstream reports none (`0` on the opt-in local
+Anthropic→OpenAI translation path). Total is input + output and is not stored.
 
 ### 6.3 SQL queries — inference plane
 
@@ -604,7 +632,7 @@ FROM events WHERE session='cc-lemon' ORDER BY id;
 
 -- tier mix
 SELECT json_extract(data, '$.routing.tier'), COUNT(*)
-FROM events WHERE event='llm.request' AND json_extract(data, '$.routing') IS NOT NULL GROUP BY 1;
+FROM events WHERE event='llm.request' GROUP BY 1;
 ```
 
 ### 6.4 Routing response headers (`x-lemon-*`)
@@ -615,6 +643,30 @@ FROM events WHERE event='llm.request' AND json_extract(data, '$.routing') IS NOT
 | `x-lemon-tier` | `local` \| `frontier` |
 | `x-lemon-selected-model` | model name |
 | `x-lemon-complexity` | e.g. `needs_reasoning:hard` |
+
+### 6.5 Tokenomics record
+
+One `llm.request` is one measured request record. Where each item lives:
+
+| Item | Field |
+|------|-------|
+| Local or cloud execution | `routing.tier` / `attributes.execution_location` |
+| Requested / resolved model | `attributes."gen_ai.request.model"` / `request.model` |
+| Input / output / total tokens | `result.prompt_tokens` / `result.completion_tokens` / their sum |
+| User | `identity.user` (trust level in `identity.user_source`) |
+| Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
+| Outcome, error | `decision`, `result.status`, `result.stop_reason` |
+| Fallback | `routing.selected_model` is the frontier model while `routing.tier=local` (no frontier key). Router off, no prompt, or router error is `reachable=false` with `tier=local` — not a fallback (§6.2) |
+| Measurement source | `ingest_source`, `identity.device_id`; tokens are upstream-reported |
+| Sequence | `request.seq` (per session), `event_id` |
+| Schema version | `schema_version` |
+| Session, turn, piece of work | `identity.session`, `trace_id`, `campaign_id` |
+
+Not emitted: an agent or workload id, and an explicit fallback reason field.
+One gateway session serves one agent client: join `identity.session` to that
+session's `axis.toolcall` `harness.client` / `harness.client_version` (§4).
+An agent id can be added as a new field once its source is agreed, for
+example the id in the DefenseClaw agent inventory.
 
 ---
 
@@ -660,33 +712,44 @@ FROM events WHERE json_extract(data, '$.trace_id') = '4bf92f…' ORDER BY id;
 
 ---
 
-## 9. GPU telemetry (local AMD APU)
+## 9. Device telemetry (local AMD APU)
 
 ```
 amdgpu sysfs → sampleGpu() → llm.request.gpu (per local call, events)
-                           → gpu_samples     (every interval, own chain)
-amdgpu gpu_metrics (APU) → gpu_samples.throttle, npu_samples (same tick, own chain)
+                           → device_samples.gpu_*  (every interval, own chain)
+amdgpu gpu_metrics (APU)   → device_samples.npu_*, cpu_power_w, cpu_mhz, throttle
+k10temp, /proc, statfs     → device_samples.cpu_temp_c, cpu_busy_percent, mem_*, disk_*, uptime_s
 ```
 
 ### 9.1 Source
 
-Both read the same counters through `sampleGpu()` (`gateway/inference_plane/gpu.js`):
+GPU counters come from `sampleGpu()` (`gateway/inference_plane/gpu.js`):
 amdgpu **sysfs** under the card's `/sys/class/drm/cardN/device` (vendor
-`0x1002`). No ROCm, no root. An unreadable counter is `null`; no AMD GPU, or
-`GPU_TELEMETRY=off`, records nothing.
+`0x1002`). NPU, CPU power, CPU clock, and throttle come from the
+same card's `gpu_metrics` (`gpu_metrics.js`). Node counters, including CPU
+temperature (`k10temp`), come from `/proc`, hwmon and statfs
+(`host_metrics.js`). No ROCm, no root. An unreadable counter is `null`.
+`GPU_TELEMETRY=off` stops every amdgpu read; the node counters are still
+sampled.
 
-| Field | sysfs (hwmon label on Strix Halo) |
+| Field | Source (hwmon label on Strix Halo) |
 |-------|-----------------------------------|
 | `busy_percent` | `gpu_busy_percent` |
 | `vram_*_bytes` / `gtt_*_bytes` | `mem_info_vram_*` / `mem_info_gtt_*` |
 | `power_w` | `hwmon/power1_average` (`PPT`), µW ÷ 1e6 |
 | `temp_c` | `hwmon/temp1_input` (`edge`), m°C ÷ 1000 |
 | `sclk_mhz` | `hwmon/freq1_input` (`sclk`), Hz ÷ 1e6 |
-| `throttle`, `npu_samples.*` | `gpu_metrics`, APU layout (format 3.0) only |
+| `throttle`, `npu_*`, `cpu_power_w`, `cpu_mhz` | `gpu_metrics`, APU layout (format 3.0) only |
+| `cpu_temp_c` | `k10temp` hwmon `temp1_input` (Tctl); else the hottest `gpu_metrics` core temperature |
+| `cpu_busy_percent` | `/proc/stat` |
+| `mem_*_bytes` | `/proc/meminfo` |
+| `disk_*_bytes` | statfs of the ledger's directory |
+| `uptime_s` | `/proc/uptime` |
 
-**On an APU:** `power_w` is APU **package** power (GFX + CPU + SoC). Model
-weights live in **GTT** (shared memory); VRAM is the BIOS carve-out.
-`busy_percent` covers the whole GPU.
+**On an APU:** `power_w` is APU **package** power (GFX + CPU + SoC);
+`cpu_power_w` is the CPU cores' share of it. Model weights live in **GTT**
+(shared memory); VRAM is the BIOS carve-out. `busy_percent` covers the whole
+GPU.
 
 ### 9.2 `llm.request.gpu`
 
@@ -712,58 +775,62 @@ child is minted at classify, so this block is attributed to **this turn's** leas
 | `temp_c` | number \| null | °C at end |
 | `sclk_mhz` | integer \| null | GFX clock at end |
 
-### 9.3 `gpu_samples`, `npu_samples`
+### 9.3 `device_samples`
 
-One row per `GPU_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
-appended by the ledger sink. Ledger tables, not events, and **not** on the
-authority graph: a sample does not mint, bind, or attest a lease.
+One row per `DEVICE_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
+appended by the ledger sink: the whole node at that tick. A ledger table, not
+events, and **not** on the authority graph: a sample does not mint, bind, or
+attest a lease. A column whose source is missing on this node is NULL (no
+AMD GPU: `gpu_*`; no APU `gpu_metrics`: `npu_*`, `cpu_power_w`, `cpu_mhz`,
+`throttle`; no `k10temp` and no core temperature: `cpu_temp_c`).
 
-`lease_id`, `campaign_id`, and `user` are **derived attribution columns** —
-the same rule as `events.campaign_id` / `events.lease_id` (§10). They are an
-indexed join, not evidence. `prev_hash` hashes `data`; verification re-reads
-`data`. Unlike the event indexes (copied from JSON), these fields are **only**
-columns: they are never written into `data`, so a chain check cannot recover
-them. When a lease is bound, each tick copies `lease_id` (the acting turn child)
-and `user` from identity. On the unified daemon that child is minted at
-classify, before inference, so samples during a turn match that turn's
-`llm.request` and `axis.toolcall`. `campaign_id` is derived from the lease row
-(root `lease_id`), never from `AXIS_CAMPAIGN_ID`. Unbound ticks (idle before
-session start, standalone proxy) leave `lease_id` / `campaign_id` NULL; `user`
-may still be present. Per-call / per-turn energy is `llm.request.gpu` (§9.2),
-which carries the same join keys on the event once bound.
-Each table is its own append-only chain: `data` holds the metric JSON, and its
+The table is an append-only chain: `data` holds every column as JSON, and its
 `prev_hash` is sha256 of the previous row's `data` (genesis `null`), as in
 `events`. A lost sample is logged and skipped; it does not turn the sink's
 `ok()` false.
+
+`lease_id`, `campaign_id`, and `user` are attribution, written into `data`
+(so the chain covers them) and copied to indexed columns, the same rule as
+`events.campaign_id` / `events.lease_id` (§10). When a lease is bound, each
+tick copies `lease_id` (the acting turn child) and `user` from identity. On
+the unified daemon that child is minted at classify, before inference, so
+samples during a turn match that turn's `llm.request` and `axis.toolcall`.
+Idle ticks after bind keep that child until the next classify; still
+attribution, not a grant.
+`campaign_id` is derived from the lease row (root `lease_id`), never from
+`AXIS_CAMPAIGN_ID`. Unbound ticks (idle before session start, standalone
+proxy) leave `lease_id` / `campaign_id` NULL; `user` may still be present.
+Per-call / per-turn energy is `llm.request.gpu` (§9.2), which carries the same
+join keys on the event once bound.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `time` | number | epoch s |
 | `device_id` | string \| null | `identity.device_id` |
 | `interval_s` | number | sampling interval in force |
-| `busy_percent`, `vram_*`, `gtt_*`, `power_w`, `temp_c`, `sclk_mhz` | as §9.2 | at sample time |
+| `gpu_busy_percent`, `gpu_vram_*`, `gpu_gtt_*`, `gpu_power_w`, `gpu_temp_c`, `gpu_sclk_mhz` | as §9.2 | at sample time |
 | `throttle` | string \| null | reasons throttled since the previous row (on an APU, package-wide: power limits and CPU/GPU/SoC temperature), comma-separated (`prochot`, `spl`, `fppt`, `sppt`, `thm_core`, `thm_gfx`, `thm_soc`); `""` none; `null` on the first row or without `gpu_metrics` |
-| `lease_id` | string \| null | derived attribution column (this turn's child once classified; NULL if unbound) |
-| `campaign_id` | string \| null | derived attribution column (root `lease_id`); NULL if unbound or the lease row is missing |
-| `user` | string \| null | derived attribution column (`identity.user` at this tick) |
+| `npu_busy_percent` | integer \| null | NPU busy %, mean over NPU columns |
+| `npu_power_w` | number \| null | NPU power, W |
+| `cpu_busy_percent` | integer \| null | share of CPU time not idle since the previous row (OTel `system.cpu.utilization`); `null` on the first row |
+| `cpu_power_w` | number \| null | CPU cores' power, W |
+| `cpu_temp_c` | number \| null | CPU temperature (Tctl), °C |
+| `cpu_mhz` | integer \| null | mean CPU core clock, MHz |
+| `mem_used_bytes` / `mem_total_bytes` | integer \| null | system memory; used = total − available |
+| `disk_used_bytes` / `disk_total_bytes` | integer \| null | filesystem holding `AUDIT_DB` |
+| `uptime_s` | integer \| null | seconds since boot |
+| `lease_id` | string \| null | attribution (this turn's child once classified; NULL if unbound) |
+| `campaign_id` | string \| null | attribution (root `lease_id`); NULL if unbound or the lease row is missing |
+| `user` | string \| null | attribution (`identity.user` at this tick) |
 
-`npu_samples` is written on the same tick, on an APU only:
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `time`, `device_id`, `interval_s` | as `gpu_samples` | |
-| `busy_percent` | integer \| null | NPU busy %, mean over NPU columns |
-| `power_w` | number \| null | NPU power, W |
-| `lease_id`, `campaign_id`, `user` | as `gpu_samples` | same tick's attribution |
-
-Report and chain check: `AUDIT_DB=… node scripts/gpu_samples_report.mjs [minutes]`.
+Report and chain check: `AUDIT_DB=… node scripts/device_samples_report.mjs [minutes]`.
 
 ### 9.4 Configuration
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `GPU_TELEMETRY` | `on` | `off` disables both records |
-| `GPU_SAMPLE_INTERVAL_MS` | `30000` | sampler interval; `0` disables the sampler only |
+| `GPU_TELEMETRY` | `on` | `off` drops `llm.request.gpu` and every amdgpu read in `device_samples` (`gpu_*`, `npu_*`, `cpu_power_w`, `cpu_mhz`, `throttle` are NULL) |
+| `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | `device_samples` interval; `0` disables the sampler |
 | `GPU_SYSFS_PATH` | auto | pin the card `device/` dir |
 
 ### 9.5 SQL queries
@@ -775,21 +842,18 @@ SELECT json_extract(data, '$.routing.tier'),
        SUM(json_extract(data, '$.result.completion_tokens'))
 FROM events WHERE event='llm.request' GROUP BY 1;
 
--- device per minute, last hour
-SELECT CAST(time/60 AS INTEGER)*60, AVG(busy_percent), AVG(power_w), MAX(temp_c)
-FROM gpu_samples WHERE time > strftime('%s','now') - 3600 GROUP BY 1;
+-- node per minute, last hour
+SELECT CAST(time/60 AS INTEGER)*60, AVG(gpu_busy_percent), AVG(cpu_busy_percent),
+       AVG(npu_busy_percent), AVG(gpu_power_w), MAX(gpu_temp_c), MAX(cpu_temp_c)
+FROM device_samples WHERE time > strftime('%s','now') - 3600 GROUP BY 1;
 
--- device energy over a window (J)
-SELECT SUM(power_w * interval_s) FROM gpu_samples WHERE time BETWEEN :t0 AND :t1;
+-- package energy over a window (J)
+SELECT SUM(gpu_power_w * interval_s) FROM device_samples WHERE time BETWEEN :t0 AND :t1;
 
--- GPU and NPU side by side
-SELECT g.time, g.busy_percent, g.throttle, n.busy_percent AS npu_busy, n.power_w AS npu_w
-FROM gpu_samples g LEFT JOIN npu_samples n ON n.time = g.time;
-
--- utilization per campaign / lease / user (attribution columns, not a grant)
+-- utilization per campaign / lease / user (attribution, not a grant)
 SELECT campaign_id, lease_id, user,
-       AVG(busy_percent), SUM(power_w * interval_s)
-FROM gpu_samples WHERE campaign_id IS NOT NULL GROUP BY 1, 2, 3;
+       AVG(gpu_busy_percent), AVG(cpu_busy_percent), SUM(gpu_power_w * interval_s)
+FROM device_samples WHERE campaign_id IS NOT NULL GROUP BY 1, 2, 3;
 ```
 
 ---
@@ -798,7 +862,7 @@ FROM gpu_samples WHERE campaign_id IS NOT NULL GROUP BY 1, 2, 3;
 `stack/gateway/tool_plane/disposition.js` (`admission.*` + joint table),
 `stack/gateway/inference_plane/sqlite_events.js` (inference plane),
 `stack/gateway/inference_plane/gpu.js` (GPU counters, `llm.request.gpu`),
-`stack/gateway/inference_plane/gpu_sampler.js` + `stack/shared/device_samples.js` (`gpu_samples`, `npu_samples`),
+`stack/gateway/inference_plane/device_sampler.js` + `gpu_metrics.js` + `host_metrics.js` + `stack/shared/device_samples.js` (`device_samples`),
 `stack/shared/identity_utils.js` (identity),
 `stack/shared/lineage.js` / `stack/shared/sqlite_sink.js` (D1 references + prev_hash),
 `stack/shared/lease_authority.js` (D3 lease graph),
@@ -827,7 +891,7 @@ presented id is not in `leases`, the refuse is `unknown_lease` and
 `campaign_id` is NULL — there is no root to derive, so this is not a mismatch.
 
 On the unified daemon, `commitTurnChild` runs at classify (before route/upstream),
-so `llm.request`, GPU/NPU samples, and `axis.toolcall` share **this turn's**
+so `llm.request`, device samples, and `axis.toolcall` share **this turn's**
 child. `run` mints only if that turn has no child yet (classify off or failed).
 
 **On `axis.session_start` / `axis.session_end`:** the same §10 fields, once a
@@ -854,9 +918,13 @@ attestation re-read `data` (or walk `leases.parent_lease_id`).
 | `events` | `campaign_id`, `lease_id` | copied from event JSON |
 | `authority_history` | `campaign_id` | join copy; evidence is `data` |
 | STATE (`lease_commands`, `handles`, `envelopes`, `publish_grants`, `publish_exports`) | `campaign_id` | derived at write from the lease row; backfilled on open |
-| `gpu_samples`, `npu_samples` | `lease_id`, `campaign_id`, `user` | derived at write; **not** stored in `data` |
+| `device_samples` | `lease_id`, `campaign_id`, `user` | copied from the row's `data`, written at the tick |
 
-GPU/NPU ticks still do not mint or attest a lease. Idle ticks stay NULL.
+Device ticks still do not mint or attest a lease. Ticks before bind
+(and the standalone proxy) stay NULL. After bind they carry the
+currently bound lease: the root until the first classify, then this
+turn's child, including idle time until the next classify. That is
+correlation, not authority.
 Per-task GPU energy is `llm.request` (`gpu` + `attributes."axis.turn"`), which
 uses the event indexes once a lease is bound.
 
@@ -871,7 +939,8 @@ Open migrates NULL `events.campaign_id` / `events.lease_id` from
 | Key | Meaning |
 |-----|---------|
 | `campaign_id` | Whole piece of work (root `lease_id`) |
-| `lease_id` | Whose authority this row used |
+| `lease_id` | Acting lease on this row. On `axis.toolcall` and `llm.request`: whose authority ran (this turn's child on the unified daemon). On `device_samples`: attribution only — the lease bound at the tick, not a grant. |
+| `trace_id` | One user turn, both planes (§8) |
 | `command_id` | One apply-once action |
 | `handle_id` | One accepted run |
 | `identity.session` | Conversation, not a capability |
@@ -1009,6 +1078,12 @@ store with the same query.
   event, `source` = `ingest_source`, `host` = `identity.device_id`, and a
   sourcetype per family (`axis:toolcall`, `axis:session`, `axis:llm`,
   `axis:event`, and `axis:cc_hook` for the hook's events, §15).
+- **What reaches Splunk.** Only `events` rows (their `data`). `device_samples`,
+  `leases`, `authority_history`, and the other STATE tables stay in the ledger,
+  as do the derived attribution columns (§10). `campaign_id` / `lease_id` still
+  reach Splunk inside each `axis.toolcall` and `llm.request` `data`; per-call
+  GPU use is `llm.request.gpu` (§9.2). Which further ledger data to index is
+  the Splunk owner's choice.
 - **Delivered means accepted.** `flush()` sends the queued events in batches.
   With a token that has indexer acknowledgement, an event counts as delivered
   once Splunk says it is indexed. Transient failures are retried; a refused

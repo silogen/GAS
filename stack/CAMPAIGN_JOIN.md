@@ -24,7 +24,7 @@ leases (tree)                    events / STATE / GPU (rows)
 root L-ROOT  ← campaign_id       session_start.campaign_id = L-ROOT
   └─ L-CHILD                     toolcall.campaign_id      = L-ROOT
        └─ …                      llm.request.campaign_id   = L-ROOT
-                                 gpu_samples.campaign_id   = L-ROOT   (after bind)
+                                 device_samples.campaign_id = L-ROOT  (after bind)
 ```
 
 `lease_id` on a row is **who acted**. `campaign_id` is **which piece of work** that action belonged to. Several leases share one campaign. `identity.session` is the conversation, not a capability — do not use session as the campaign join.
@@ -54,8 +54,8 @@ SELECT writer_lease_id, name, campaign_id FROM envelopes WHERE campaign_id = :c;
 SELECT grant_id, lease_id, campaign_id FROM publish_grants WHERE campaign_id = :c;
 
 -- 5. Device utilization attributed to this campaign (NULL = unbound / idle)
-SELECT time, lease_id, campaign_id, user, busy_percent, power_w
-FROM gpu_samples WHERE campaign_id = :c ORDER BY id;
+SELECT time, lease_id, campaign_id, user, gpu_busy_percent, cpu_busy_percent, gpu_power_w
+FROM device_samples WHERE campaign_id = :c ORDER BY id;
 ```
 
 One campaign, one `WHERE campaign_id = :c`. That is the correlation.
@@ -72,9 +72,9 @@ Finer grain, still under that campaign:
 
 Do not collapse these. A campaign outlives a session. Several leases share a session.
 
-GPU/NPU ticks before a lease is bound have `campaign_id` NULL. They are still in the file; they are not part of a campaign until bind. `user` may be set anyway.
+Device ticks before a lease is bound have `campaign_id` NULL. They are still in the file; they are not part of a campaign until bind. `user` may be set anyway.
 
-Event integrity is `data` + `prev_hash`. GPU sample integrity is that table’s `data` + `prev_hash`. The `campaign_id` **column** is the join, not the proof. For events, new rows also put `campaign_id` in JSON `data`. For GPU samples, the field is columns only (`json_extract(data,'$.campaign_id')` is empty).
+Event integrity is `data` + `prev_hash`. Device sample integrity is that table’s `data` + `prev_hash`. The `campaign_id` **column** is the join, not the proof. Events and `device_samples` both put `campaign_id` in JSON `data` as well.
 
 ## Invariant
 
@@ -84,7 +84,7 @@ It is derived by walking `parent_lease_id` to the root. It is never taken from `
 
 A presented `lease_id` that is not in `leases` is `unknown_lease`: keep that id on the refused row, set `campaign_id` NULL. Do not store the claim and do not emit `campaign_mismatch` (there is no derived root). Every non-NULL `campaign_id` is graph-derived.
 
-On the unified daemon the turn child is minted at classify, before inference. `llm.request`, GPU/NPU samples, and `axis.toolcall` then share that child. `campaign_id` is still the root. `run` mints only if this turn has no child yet.
+On the unified daemon the turn child is minted at classify, before inference. `llm.request`, device samples, and `axis.toolcall` then share that child. `campaign_id` is still the root. `run` mints only if this turn has no child yet.
 
 The lease graph remains the source of authority and lineage. Join columns are not evidence. Attestation re-reads event `data` and/or walks `leases.parent_lease_id`. There is no separate campaign-verifier.
 
@@ -120,17 +120,17 @@ When minting under a parent:
 | `handles` | acting lease’s root |
 | `envelopes` | writer lease’s root |
 | `publish_grants`, `publish_exports` | from the lease row, not the caller |
-| `gpu_samples`, `npu_samples` | **columns only** — not in hashed `data` |
+| `device_samples` | in hashed `data`, copied to columns |
 
 The value always comes from the lease graph, never from `AXIS_CAMPAIGN_ID`.
 
 GPU/NPU telemetry remains observational and outside the authority graph. It does not mint, bind, or attest a lease. A caller-supplied campaign id is ignored; the sink derives `campaign_id` from the lease row.
 
-The **standalone** inference proxy (`inference_plane/server.js`) has no lease graph. `run.sh` Stage 5 `llm.request` with empty `campaign_id` is that path. The GPU sampler and `llm.request` campaign stamp run on the **unified** daemon after the work-root binds.
+The **standalone** inference proxy (`inference_plane/server.js`) has no lease graph. `run.sh` Stage 5 `llm.request` with empty `campaign_id` is that path. The device sampler and `llm.request` campaign stamp run on the **unified** daemon after the work-root binds.
 
 Historical hashed payloads are not rewritten. Open backfills NULL join columns from existing lease lineage (and, for events, from `json_extract(data, …)` once). Pre-lineage rows stay NULL.
 
-## Halo (2026-10-08, `amd-halo`, overlay only)
+## Halo (2026-10-08, Strix Halo, overlay only)
 
 | Check | Result |
 |---|---|
@@ -138,16 +138,18 @@ Historical hashed payloads are not rewritten. Open backfills NULL join columns f
 | Full `gateway/**/*.test.js` | 546 pass / 5 fail (`amd_rules` corpus, two publish-freeze tests, flask-5014) — unrelated |
 | `platforms/halo/run.sh` `RUN_CC=0` | **12/13** (the 1 fail is the full unit-suite check). Functional stages passed |
 
-**Tool plane** (`artifacts/audit.db`): `axis.session_start` and `axis.toolcall` share `41243473-0807-41dc-8b36-5da3babd5c18`. Stage 5 `llm.request` has no lease (standalone proxy). `gpu_samples` empty (no sampler).
+These two notes are from that overlay run, when samples still lived in `gpu_samples` and attribution was columns-only. Current schema is `device_samples` with `lease_id` / `campaign_id` / `user` in `data`.
 
-**Unified daemon** (`artifacts/lineage-gpu.db`, 1s sampler): `axis.session_start` and `llm.request` share `229f5199-d7fd-4fc4-8cc0-84857d070fbc`. GPU: early ticks unbound (`user=test`); after bind, ticks carry that root; `campaign_id` not in `data`; sample chain ok.
+**Tool plane** (`artifacts/audit.db`): `axis.session_start` and `axis.toolcall` share `41243473-0807-41dc-8b36-5da3babd5c18`. Stage 5 `llm.request` has no lease (standalone proxy). No device sampler on that path, so no sample rows.
+
+**Unified daemon** (`artifacts/lineage-gpu.db`, 1s sampler): `axis.session_start` and `llm.request` share `229f5199-d7fd-4fc4-8cc0-84857d070fbc`. GPU: early ticks unbound (`user=test`); after bind, ticks carry that root; sample chain ok.
 
 ## Aggregation example
 
 ```sql
 SELECT campaign_id, lease_id, user,
-       AVG(busy_percent), SUM(power_w * interval_s)
-FROM gpu_samples
+       AVG(gpu_busy_percent), AVG(cpu_busy_percent), SUM(gpu_power_w * interval_s)
+FROM device_samples
 WHERE campaign_id IS NOT NULL
 GROUP BY 1, 2, 3;
 ```
