@@ -17,6 +17,8 @@ import {
   SQL_BUSY_TIMEOUT_MS,
   loadSqlNative,
   issueSqlTicket,
+  prepareCatalogStatements,
+  provisionSqlDest,
   sqlApplierApply,
   sqlApplierResolve,
   sqlSlotsFromCatalog,
@@ -33,9 +35,9 @@ function insertEgress(slot, dest_root) {
     db: "effects.sqlite",
     statement: "INSERT INTO gas_effect (resource, body, version, last_lease_id) VALUES (?, ?, 1, ?)",
     params: [
-      { name: "resource", source: "dest" },
-      { name: "body", source: "caller" },
-      { name: "lease", source: "grant_id" },
+      { name: "resource", source: "dest", type: "text" },
+      { name: "body", source: "caller", type: "text" },
+      { name: "lease", source: "applier", type: "text" },
     ],
     scopes: ["sql.update"],
   };
@@ -50,10 +52,10 @@ function updateEgress(slot, dest_root) {
     statement:
       "UPDATE gas_effect SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ?",
     params: [
-      { name: "body", source: "caller" },
-      { name: "lease", source: "grant_id" },
-      { name: "resource", source: "dest" },
-      { name: "expected_version", source: "precondition" },
+      { name: "body", source: "caller", type: "text" },
+      { name: "lease", source: "applier", type: "text" },
+      { name: "resource", source: "dest", type: "text" },
+      { name: "expected_version", source: "precondition", type: "int" },
     ],
     scopes: ["sql.update"],
   };
@@ -117,8 +119,25 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
       ],
     }),
   );
+  assert.throws(() =>
+    normalizeEgress([
+      {
+        audience: "sql",
+        slot: "approve-order",
+        dest_root: "/var/gas/sql",
+        statement: "UPDATE gas_effect SET last_lease_id = ? WHERE resource = ?",
+        params: [
+          { name: "lease", source: "caller", type: "text" },
+          { name: "resource", source: "dest", type: "text" },
+        ],
+      },
+    ]),
+  );
   const slots = sqlSlotsFromCatalog(catalogFor("/var/gas/a", "/var/gas/b"));
   assert.equal(slots.get("approve-order").dest_root, "/var/gas/a");
+  assert.equal(slots.get("approve-order").params[0].type, "text");
+  assert.equal(slots.get("approve-order").params[0].position, 0);
+  assert.equal(slots.get("approve-order").params[3].type, "int");
   assert.equal(
     canonicalDest({
       dest: { resource: "orders", slot: "approve-order", sql: "UPDATE x" },
@@ -136,6 +155,10 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
   assert.match(src, /last_lease_id/);
   assert.match(src, /journal_mode = DELETE/);
   assert.match(src, /MIN_SQLITE_VERSION/);
+  assert.match(src, /prepareCatalogStatements/);
+  assert.match(src, /last_lease_id_not_allowed/);
+  assert.match(src, /Dest schema contract/);
+  assert.match(src, /startup failure/);
   assert.equal(src.includes("WITH upd"), false);
   assert.equal(SQL_BUSY_TIMEOUT_MS > 0, true);
   assert.equal(MIN_SQLITE_VERSION, "3.35.0");
@@ -157,7 +180,10 @@ test("sql hop apply, CAS reasons, registry, last_lease_id recovery", { skip: !ha
   const destB = join(dir, "b");
   mkdirSync(destA);
   mkdirSync(destB);
+  provisionSqlDest(destA);
+  provisionSqlDest(destB);
   const catalog = catalogFor(destA, destB);
+  await assert.rejects(() => startSqlApplier({ catalog: catalogFor(join(dir, "missing"), destB) }));
   const applier = await startSqlApplier({ catalog });
   try {
     const dest = { resource: "orders", slot: "approve-order" };
@@ -255,6 +281,49 @@ test("sql hop apply, CAS reasons, registry, last_lease_id recovery", { skip: !ha
       dest_root: destB,
     });
     assert.equal(bodyRoot.reason, "dest_root_not_allowed");
+    const forgedLease = await sqlApplierApply(applier.ticketSock, {
+      ticket: tkt.ticket,
+      resource: "orders",
+      from: "0",
+      grant_id: "77".repeat(32),
+      body: "x",
+      last_lease_id: "forged-lease",
+    });
+    assert.equal(forgedLease.reason, "last_lease_id_not_allowed");
+    assert.notEqual(forgedLease.reason, "stale");
+    assert.equal(forgedLease.ok, false);
+
+    const ident = {
+      source: "x",
+      rows: [
+        {
+          label: "Ident",
+          description: "x",
+          envelope: "WriteCapable",
+          authority_boundary: true,
+          approval: "require_approval",
+          egress: [
+            {
+              audience: "sql",
+              slot: "ident-order",
+              dest_root: destA,
+              statement:
+                "UPDATE ? SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ?",
+              params: [
+                { name: "tbl", source: "dest", type: "text" },
+                { name: "body", source: "caller", type: "text" },
+                { name: "lease", source: "applier", type: "text" },
+                { name: "resource", source: "dest", type: "text" },
+                { name: "expected_version", source: "precondition", type: "int" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const identSlots = sqlSlotsFromCatalog(ident);
+    assert.throws(() => prepareCatalogStatements(identSlots));
+    await assert.rejects(() => startSqlApplier({ catalog: ident }));
 
     const logPath = join(destA, ".gas-sql-journal", "log");
     const log = readFileSync(logPath, "utf8");
