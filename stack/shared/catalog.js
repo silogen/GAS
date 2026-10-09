@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
-const SQL_PARAM_SOURCES = new Set(["caller", "dest", "grant_id", "precondition"]);
+const SQL_PARAM_SOURCES = new Set(["caller", "dest", "precondition", "applier"]);
+const SQL_PARAM_TYPES = new Set(["text", "int"]);
 
 /** Operator-pinned dest-root. Absolute, no `..`. Not a ticket field. */
 export function isPinnedDestRoot(path) {
@@ -23,27 +24,38 @@ export function isPinnedDestRoot(path) {
   return false;
 }
 
-/** Named-operation bind list. source is dest/grant, never statement text. */
+/** Named-operation bind list. Array order is placeholder position. Values only;
+ *  identifiers cannot be bound (CVE-2025-59499). */
 export function normalizeSqlParams(raw) {
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new Error("catalog sql params required");
   }
   return raw.map((item, i) => {
     if (item == null || typeof item !== "object" || Array.isArray(item)) {
-      throw new Error(`catalog sql param ${i} needs name and source`);
+      throw new Error(`catalog sql param ${i} needs name, source, and type`);
     }
     const name = String(item.name || "").trim();
     const source = String(item.source || "").trim();
+    const type = String(item.type || "").trim();
     if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name)) {
       throw new Error(`catalog sql param ${i} name`);
     }
     if (!SQL_PARAM_SOURCES.has(source)) {
       throw new Error(`catalog sql param ${name} source`);
     }
-    if (source === "caller" && /^(version|sql|statement|query|text)$/i.test(name)) {
+    if (!SQL_PARAM_TYPES.has(type)) {
+      throw new Error(`catalog sql param ${name} type`);
+    }
+    if (source === "caller" && /^(version|sql|statement|query|text|lease|last_lease_id)$/i.test(name)) {
       throw new Error(`catalog sql param ${name} cannot be caller-supplied`);
     }
-    return { name, source };
+    if (source !== "applier" && /^(lease|last_lease_id)$/i.test(name)) {
+      throw new Error(`catalog sql last_lease_id must be applier-filled`);
+    }
+    if (source === "applier" && type !== "text") {
+      throw new Error(`catalog sql applier param type`);
+    }
+    return { name, source, type, position: i };
   });
 }
 

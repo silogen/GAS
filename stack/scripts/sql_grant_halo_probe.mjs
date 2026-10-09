@@ -23,6 +23,7 @@ import {
   loadSqlNative,
   sqlApplierApply,
   sqlApplierResolve,
+  provisionSqlDest,
   startSqlApplier,
 } from "../shared/sql_applier.js";
 
@@ -43,9 +44,9 @@ function insertEgress(slot, dest_root) {
     db: "effects.sqlite",
     statement: "INSERT INTO gas_effect (resource, body, version, last_lease_id) VALUES (?, ?, 1, ?)",
     params: [
-      { name: "resource", source: "dest" },
-      { name: "body", source: "caller" },
-      { name: "lease", source: "grant_id" },
+      { name: "resource", source: "dest", type: "text" },
+      { name: "body", source: "caller", type: "text" },
+      { name: "lease", source: "applier", type: "text" },
     ],
     scopes: ["sql.update"],
   };
@@ -60,10 +61,10 @@ function updateEgress(slot, dest_root) {
     statement:
       "UPDATE gas_effect SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ?",
     params: [
-      { name: "body", source: "caller" },
-      { name: "lease", source: "grant_id" },
-      { name: "resource", source: "dest" },
-      { name: "expected_version", source: "precondition" },
+      { name: "body", source: "caller", type: "text" },
+      { name: "lease", source: "applier", type: "text" },
+      { name: "resource", source: "dest", type: "text" },
+      { name: "expected_version", source: "precondition", type: "int" },
     ],
     scopes: ["sql.update"],
   };
@@ -76,6 +77,8 @@ const destA = join(isolate, "dest-a");
 const destB = join(isolate, "dest-b");
 mkdirSync(destA, { recursive: true });
 mkdirSync(destB, { recursive: true });
+provisionSqlDest(destA);
+provisionSqlDest(destB);
 
 const catalog = {
   source: "halo-sql-hop",
@@ -218,6 +221,16 @@ const destRootBody = await sqlApplierApply(applier.ticketSock, {
   dest_root: destB,
 });
 if (destRootBody.reason !== "dest_root_not_allowed") fail(`body dest_root ${destRootBody.reason}`);
+
+const forgedLease = await sqlApplierApply(applier.ticketSock, {
+  ticket: tktA.ticket,
+  resource: "orders",
+  from: "0",
+  grant_id: "99".repeat(32),
+  body: frozen.body,
+  last_lease_id: "forged-lease",
+});
+if (forgedLease.reason !== "last_lease_id_not_allowed") fail(`caller lease ${forgedLease.reason}`);
 
 const sqlBody = await sqlApplierApply(applier.ticketSock, {
   ticket: tktA.ticket,

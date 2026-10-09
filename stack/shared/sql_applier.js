@@ -12,9 +12,21 @@
 // SQLite cannot put UPDATE … RETURNING in a CTE (RETURNING is not a
 // subquery). Apply is one transaction: UPDATE … RETURNING, then SELECT
 // version/last_lease_id. SQLITE_BUSY is busy, not stale. The database is
-// opened and closed per apply. journal_mode=DELETE is asserted, not assumed.
-// Recovery matches last_lease_id, not version==expected+1. Same-uid is not
-// a boundary. SQLite 3.35.0+ (RETURNING).
+// opened and closed per apply; that is what makes journal_mode=DELETE
+// conversion reliable — do not hold a connection "for performance".
+// Exception: prepare() at load opens each dest to validate the live
+// schema, then closes before listen. That startup handle must not be
+// kept, or the DELETE assertion races a second connection. A missing
+// or renamed dest table is a startup failure (fail closed at deploy),
+// not not_found mid-apply — unlike the file applier.
+// Dest schema contract: every destination table has version and
+// last_lease_id. Recovery matches last_lease_id, not version==expected+1.
+// resource is a bound value, never an identifier. prepare() at load is
+// the identifier check (SQLite is the parser). last_lease_id is filled
+// from the redeemed ticket (source: applier), not from caller params.
+// One bad catalog row refuses to start (not skip → unknown_slot).
+// Same-uid is not a boundary.
+// SQLite 3.35.0+ (RETURNING).
 
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
@@ -81,12 +93,19 @@ function assertBoundStatement(statement, params, slot) {
   if (/\b(drop|alter|grant|revoke|attach|detach)\b/i.test(text)) {
     throw new Error(`catalog sql hygiene (${slot})`);
   }
+  if (/[:@$][A-Za-z_]/.test(text)) throw new Error(`catalog sql named params (${slot})`);
   const setPart = text.replace(/\bwhere\b[\s\S]*$/i, "");
   if (/version\s*=\s*\?/i.test(setPart)) throw new Error(`catalog sql version bind (${slot})`);
-  const placeholders = (text.match(/\?/g) || []).length;
-  if (placeholders !== params.length) throw new Error(`catalog sql param count (${slot})`);
+  for (const p of params) {
+    if (!p?.type || (p.type !== "text" && p.type !== "int")) {
+      throw new Error(`catalog sql param type (${slot})`);
+    }
+  }
   const sources = new Set(params.map((p) => p.source));
-  if (!sources.has("grant_id")) throw new Error(`catalog sql last_lease_id (${slot})`);
+  if (!sources.has("applier")) throw new Error(`catalog sql last_lease_id (${slot})`);
+  if (params.some((p) => p.source === "grant_id")) {
+    throw new Error(`catalog sql last_lease_id must be applier-filled (${slot})`);
+  }
   if (/^update\b/i.test(text) ? !/last_lease_id\s*=/i.test(text) : !/\blast_lease_id\b/i.test(text)) {
     throw new Error(`catalog sql last_lease_id (${slot})`);
   }
@@ -120,6 +139,68 @@ export function sqlSlotsFromCatalog(catalog) {
     }
   }
   return slots;
+}
+
+export const DEST_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS gas_effect (
+  resource TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  last_lease_id TEXT
+)`;
+
+/** Operator/test provision. Closes before return. Dest must exist before the applier starts. */
+export function provisionSqlDest(destRoot, dbName = SQL_DB_NAME) {
+  const Database = loadSqlNative();
+  if (!Database) throw new Error("no_sqlite");
+  mkdirSync(destRoot, { recursive: true, mode: 0o700 });
+  const db = new Database(join(destRoot, dbName), { timeout: SQL_BUSY_TIMEOUT_MS });
+  try {
+    db.pragma(`busy_timeout = ${SQL_BUSY_TIMEOUT_MS}`);
+    db.pragma("journal_mode = DELETE");
+    db.exec(DEST_SCHEMA_SQL);
+  } finally {
+    db.close();
+  }
+}
+
+function sqliteBindCount(stmt, statement) {
+  if (Number.isInteger(stmt.parameterCount)) return stmt.parameterCount;
+  return (String(statement).match(/\?/g) || []).length;
+}
+
+/** Live dest prepare at load, then close. Do not keep this connection. */
+export function prepareCatalogStatements(slots, Database = loadSqlNative()) {
+  if (!Database) throw new Error("no_sqlite");
+  for (const [slot, row] of slots) {
+    const dbPath = join(row.dest_root, row.db);
+    let db;
+    try {
+      db = new Database(dbPath, { timeout: SQL_BUSY_TIMEOUT_MS, fileMustExist: true });
+    } catch {
+      throw new Error(`catalog sql dest missing (${slot})`);
+    }
+    try {
+      db.pragma(`busy_timeout = ${SQL_BUSY_TIMEOUT_MS}`);
+      db.pragma("journal_mode = DELETE");
+      const mode = String(db.pragma("journal_mode")?.[0]?.journal_mode || "").toLowerCase();
+      if (mode !== "delete") throw new Error(`catalog sql journal_mode (${slot})`);
+      let stmt;
+      try {
+        stmt = db.prepare(row.statement);
+      } catch {
+        throw new Error(`catalog sql prepare (${slot})`);
+      }
+      if (sqliteBindCount(stmt, row.statement) !== row.params.length) {
+        throw new Error(`catalog sql param count (${slot})`);
+      }
+    } finally {
+      try {
+        db.close();
+      } catch {
+        /* closed */
+      }
+    }
+  }
 }
 
 export function writeRegistryFile(slots, path) {
@@ -190,6 +271,11 @@ function rejectSqlText(json) {
   return json.sql != null || json.statement != null || json.query != null || json.text != null;
 }
 
+function rejectLeaseId(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  return json.last_lease_id != null || json.lastLeaseId != null || json.lease_id != null || json.leaseId != null;
+}
+
 class SqlTickets {
   #tickets = new Map();
   #ttlMs;
@@ -201,7 +287,7 @@ class SqlTickets {
     if (!SLOT.test(s)) return { ok: false, reason: "unknown_slot", ticket: null };
     this.#gc();
     const ticket = `tkt_${randomBytes(24).toString("hex")}`;
-    this.#tickets.set(ticket, { slot: s, exp: Date.now() + this.#ttlMs });
+    this.#tickets.set(ticket, { slot: s, exp: Date.now() + this.#ttlMs, lease_id: ticket });
     return { ok: true, reason: null, ticket, slot: s };
   }
   redeem(ticket) {
@@ -212,7 +298,7 @@ class SqlTickets {
       this.#tickets.delete(t);
       return { ok: false, reason: "expired_ticket", slot: null };
     }
-    return { ok: true, reason: null, slot: row.slot };
+    return { ok: true, reason: null, slot: row.slot, lease_id: row.lease_id };
   }
   revoke(ticket) {
     return this.#tickets.delete(String(ticket || "").trim());
@@ -246,27 +332,57 @@ function parseLock(raw) {
   try {
     const json = JSON.parse(String(raw || ""));
     if (!json || json.kind !== "intent") return null;
-    if (!json.grant_id || json.from == null || json.to == null) return null;
+    if (!json.grant_id || json.from == null || json.to == null || !json.last_lease_id) return null;
     return json;
   } catch {
     return null;
   }
 }
 
+function leaseIdsForGrant(destRoot, grant_id) {
+  const ids = new Set();
+  const want = String(grant_id || "");
+  if (!want) return ids;
+  const log = journalPaths(destRoot).log;
+  if (existsSync(log)) {
+    for (const line of readFileSync(log, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        if (j.grant_id === want && j.last_lease_id) ids.add(String(j.last_lease_id));
+      } catch {
+        /* skip */
+      }
+    }
+  }
+  return ids;
+}
+
+function destHasOurLease(row, destRoot, grant_id) {
+  if (!row?.last_lease_id) return false;
+  return leaseIdsForGrant(destRoot, grant_id).has(String(row.last_lease_id));
+}
+
 function nextVersion(from) {
   return String((Number(from) || 0) + 1);
 }
 
-function bindParams(spec, { body, resource, grant_id, precondition }) {
+function bindParams(spec, { body, resource, lease_id, precondition }) {
   return spec.map((p) => {
+    let value;
     if (p.source === "caller") {
       if (p.name !== "body") throw new Error("bad_params");
-      return body;
+      value = body;
+    } else if (p.source === "dest") value = resource;
+    else if (p.source === "applier") value = lease_id;
+    else if (p.source === "precondition") value = precondition;
+    else throw new Error("bad_params");
+    if (p.type === "int") {
+      const n = Number(value);
+      if (!Number.isInteger(n)) throw new Error("bad_params");
+      return n;
     }
-    if (p.source === "dest") return resource;
-    if (p.source === "grant_id") return grant_id;
-    if (p.source === "precondition") return Number(precondition);
-    throw new Error("bad_params");
+    return String(value);
   });
 }
 
@@ -330,6 +446,7 @@ function openDest(Database, slotRow) {
       throw err;
     }
     db.pragma(`busy_timeout = ${SQL_BUSY_TIMEOUT_MS}`);
+    /* DELETE conversion is reliable because this connection is not held across applies. */
     db.pragma("journal_mode = DELETE");
     const modeRows = db.pragma("journal_mode");
     const mode = String(modeRows?.[0]?.journal_mode || "").toLowerCase();
@@ -339,14 +456,8 @@ function openDest(Database, slotRow) {
       err.reason = "journal_mode";
       throw err;
     }
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS gas_effect (
-        resource TEXT PRIMARY KEY,
-        body TEXT NOT NULL,
-        version INTEGER NOT NULL,
-        last_lease_id TEXT
-      )
-    `);
+    /* Dest schema contract: version + last_lease_id on every destination table. */
+    db.exec(DEST_SCHEMA_SQL);
   } catch (e) {
     try {
       db.close();
@@ -413,8 +524,8 @@ function hashDest(slotRow, resource) {
   }
 }
 
-function discriminate(row, grant_id, expected) {
-  if (row && String(row.last_lease_id || "") === grant_id) {
+function discriminate(row, expectedLease, expected) {
+  if (row && expectedLease && String(row.last_lease_id || "") === String(expectedLease)) {
     return { ok: true, reason: null, status: APPLY_STATUS.applied, dest_hash: String(row.version) };
   }
   if (!row) {
@@ -427,7 +538,13 @@ function discriminate(row, grant_id, expected) {
 }
 
 function resolveLock(slotRow, resource, grant_id, from) {
-  return withDest(slotRow, (db) => discriminate(readRow(db, resource), grant_id, from));
+  return withDest(slotRow, (db) => {
+    const row = readRow(db, resource);
+    if (destHasOurLease(row, slotRow.dest_root, grant_id)) {
+      return { ok: true, reason: null, status: APPLY_STATUS.applied, dest_hash: String(row.version) };
+    }
+    return discriminate(row, null, from);
+  });
 }
 
 function reapLock(destRoot) {
@@ -462,7 +579,7 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
       to: intent.to,
       dest_root: slotRow.dest_root,
       catalog_id: intent.catalog_id,
-      last_lease_id: intent.grant_id,
+      last_lease_id: intent.last_lease_id,
       status: APPLY_STATUS.applied,
     });
     reapLock(slotRow.dest_root);
@@ -475,7 +592,7 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
   return { ok: true, reason: null };
 }
 
-function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }) {
+function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_id, ttlMs }) {
   const destRoot = slotRow.dest_root;
   const lock = handleExistingLock(slotRow, resource, grant_id, from, ttlMs);
   if (lock.replay) return lock;
@@ -490,7 +607,7 @@ function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }
     to,
     dest_root: destRoot,
     catalog_id,
-    last_lease_id: grant_id,
+    last_lease_id: lease_id,
   };
   const paths = journalPaths(destRoot);
   mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
@@ -508,14 +625,20 @@ function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }
       }
       try {
         const existing = readRow(db, resource);
-        if (existing && String(existing.last_lease_id || "") === grant_id) {
+        if (destHasOurLease(existing, destRoot, grant_id)) {
           db.exec("COMMIT");
-          return discriminate(existing, grant_id, from);
+          return {
+            ok: true,
+            reason: null,
+            status: APPLY_STATUS.applied,
+            dest_hash: String(existing.version),
+            source: "applier",
+          };
         }
         const binds = bindParams(slotRow.params, {
           body,
           resource,
-          grant_id,
+          lease_id,
           precondition: from,
         });
         let rows;
@@ -527,7 +650,7 @@ function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }
           if (/constraint/i.test(msg) || e?.code === "SQLITE_CONSTRAINT") {
             const after = readRow(db, resource);
             db.exec("COMMIT");
-            return discriminate(after, grant_id, from);
+            return discriminate(after, lease_id, from);
           }
           throw e;
         }
@@ -543,7 +666,7 @@ function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }
         }
         const after = readRow(db, resource);
         db.exec("COMMIT");
-        return discriminate(after, grant_id, from);
+        return discriminate(after, lease_id, from);
       } catch (e) {
         try {
           db.exec("ROLLBACK");
@@ -567,7 +690,7 @@ function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }
       to,
       dest_root: destRoot,
       catalog_id,
-      last_lease_id: grant_id,
+      last_lease_id: lease_id,
       status: APPLY_STATUS.applied,
     });
   } else {
@@ -580,7 +703,7 @@ function runApply(slotRow, { resource, body, from, grant_id, catalog_id, ttlMs }
       to,
       dest_root: destRoot,
       catalog_id,
-      last_lease_id: grant_id,
+      last_lease_id: lease_id,
       status: out.reason,
     });
   }
@@ -601,7 +724,7 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
         to: nextVersion(from),
         dest_root: slotRow.dest_root,
         catalog_id,
-        last_lease_id: grant_id,
+        last_lease_id: [...leaseIdsForGrant(slotRow.dest_root, grant_id)][0] || null,
         status: APPLY_STATUS.applied,
       });
     }
@@ -631,6 +754,10 @@ async function handle(req, res, ctx) {
   }
   if (rejectSqlText(json)) {
     sendJson(res, 400, { ok: false, reason: "sql_not_allowed" });
+    return;
+  }
+  if (rejectLeaseId(json)) {
+    sendJson(res, 400, { ok: false, reason: "last_lease_id_not_allowed" });
     return;
   }
   if (json.version != null) {
@@ -685,11 +812,16 @@ async function handle(req, res, ctx) {
       sendJson(res, 400, { ok: false, reason: "invalid_grant" });
       return;
     }
+    if (!redeemed.lease_id) {
+      sendJson(res, 401, { ok: false, reason: "unknown_ticket" });
+      return;
+    }
     const out = runApply(slotRow, {
       resource,
       body,
       from,
       grant_id,
+      lease_id: redeemed.lease_id,
       catalog_id: ctx.catalog_id,
       ttlMs: ctx.ttlMs,
     });
@@ -719,7 +851,10 @@ async function handle(req, res, ctx) {
 
 export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS } = {}) {
   if (!loadSqlNative()) return Promise.reject(new Error("no_sqlite"));
+  /* One bad sql row throws here. Do not skip it into unknown_slot at apply. */
   const slots = sqlSlotsFromCatalog(catalog);
+  /* Opens dest, prepare()s, closes. No handle is kept into listen/apply. */
+  prepareCatalogStatements(slots);
   if (slots.size === 0) return Promise.reject(new Error("no_sql_slot"));
   const dir = join(tmpdir(), `gas-sql-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -841,6 +976,10 @@ export function sqlApplierApply(ticketSock, args = {}) {
     query: args.query,
     text: args.text,
     version: args.version,
+    last_lease_id: args.last_lease_id,
+    lastLeaseId: args.lastLeaseId,
+    lease_id: args.lease_id,
+    leaseId: args.leaseId,
     db: args.db,
     dbPath: args.dbPath,
     dsn: args.dsn,
