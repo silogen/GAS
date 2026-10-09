@@ -97,7 +97,7 @@ test("hole closed: guest lease_id, frontier audience, and held approval never un
   let unwraps = 0;
   const unwrap = () => {
     unwraps += 1;
-    return "pat-value";
+    return "tkt_value";
   };
   const githubLease = {
     lease_id: "L123",
@@ -145,9 +145,9 @@ test("hole closed: guest lease_id, frontier audience, and held approval never un
     unwrap,
   });
   assert.equal(ok.ok, true);
-  assert.equal(ok.token, "pat-value");
+  assert.equal(ok.token, "tkt_value");
   assert.equal(ok.cred_ref, "cred://github/R1");
-  assert.equal(String(ok.cred_ref).includes("pat-value"), false);
+  assert.equal(String(ok.cred_ref).includes("tkt_value"), false);
 });
 
 test("hole closed: empty egress stays block; github claim is gateway-only YAML", () => {

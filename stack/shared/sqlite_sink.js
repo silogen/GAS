@@ -41,6 +41,8 @@
 //   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
 //   verifiability / reversibility from the descriptor, not the caller.
 //   apply_receipt is apply outcome (applied|stale|rejected), not the run/MCP receipt.
+//   grant_id is a digest of the tuple. valid_until comes from the descriptor.
+//   credential_handle is the sealed audience name from the descriptor, not a PAT.
 //   device_samples — device sampler ticks (GPU, NPU, CPU, memory, disk,
 //     uptime); own chain; not events. lease_id / campaign_id / user are in
 //     data and copied to indexed columns, same rule as events.campaign_id.
@@ -49,7 +51,7 @@ import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
-import { descriptorFor, EFFECT_TYPE, parseApplyReceipt, stampApplyReceipt } from "./effect_grant.js";
+import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -131,6 +133,12 @@ function migratePublish(db) {
       reversibility TEXT,
       consumed_at REAL,
       apply_receipt TEXT,
+      grant_id TEXT,
+      valid_until REAL,
+      credential_handle TEXT,
+      dest TEXT,
+      effect_id TEXT,
+      named_approver TEXT,
       approval_latency_ms INTEGER,
       created_at REAL NOT NULL
     );
@@ -159,13 +167,38 @@ function migratePublish(db) {
     ["reversibility", "TEXT"],
     ["consumed_at", "REAL"],
     ["apply_receipt", "TEXT"],
+    ["grant_id", "TEXT"],
+    ["valid_until", "REAL"],
+    ["credential_handle", "TEXT"],
+    ["dest", "TEXT"],
+    ["effect_id", "TEXT"],
+    ["named_approver", "TEXT"],
     ["approval_latency_ms", "INTEGER"],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
   }
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS publish_grants_by_grant_id ON publish_grants(grant_id) WHERE grant_id IS NOT NULL",
+  );
 }
 
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
+
+function parseDest(row) {
+  if (!row) return null;
+  if (row.dest) {
+    try {
+      const dest = typeof row.dest === "string" ? JSON.parse(row.dest) : row.dest;
+      if (dest && typeof dest === "object" && !Array.isArray(dest)) return dest;
+    } catch {
+      /* fall through */
+    }
+  }
+  if (row.repo && row.remote && row.ref) {
+    return { repo: row.repo, remote: row.remote, ref: row.ref };
+  }
+  return null;
+}
 
 function parseGrantRow(row) {
   if (!row) return null;
@@ -185,6 +218,12 @@ function parseGrantRow(row) {
     precondition: row.precondition || row.expected_old || null,
     consumed_at: row.consumed_at ?? null,
     apply_receipt: parseApplyReceipt(row.apply_receipt),
+    grant_id: row.grant_id || null,
+    valid_until: Number(row.valid_until) || 0,
+    credential_handle: row.credential_handle || null,
+    dest: parseDest(row),
+    effect_id: row.effect_id || row.commit_sha || null,
+    named_approver: row.named_approver || null,
     approval_latency_ms: Number(row.approval_latency_ms) || 0,
   };
 }
@@ -442,17 +481,37 @@ export class SqliteSink {
     const command_id = String(grant?.command_id || "").trim();
     const publish_lease_id = String(grant?.publish_lease_id || grant?.lease_id || "").trim();
     const writer_lease_id = String(grant?.writer_lease_id || "").trim();
-    const repo = String(grant?.repo || "").trim();
-    const remote = String(grant?.remote || "").trim();
-    const ref = String(grant?.ref || "").trim();
+    const dest = canonicalDest(grant, desc);
     const approval = String(grant?.approval || "").trim();
-    const commit_sha = String(grant?.commit_sha || "").trim();
+    const commit_sha = String(grant?.commit_sha || grant?.effect_id || "").trim();
     const precondition = String(grant?.precondition || grant?.expected_old || "").trim();
     const manifest = Array.isArray(grant?.manifest) ? grant.manifest : null;
     const approval_latency_ms = Math.max(0, Math.round(Number(grant?.approval_latency_ms) || 0));
+    const created_at = Date.now() / 1000;
+    const named_approver = requiresNamedHuman(desc) ? String(grant?.named_approver || "").trim() : null;
+    const grant_id = grantIdFor({
+      writer_lease_id,
+      publish_lease_id,
+      repo: dest?.repo,
+      remote: dest?.remote,
+      ref: dest?.ref,
+      dest,
+      precondition,
+      commit_sha,
+      effect_id: grant?.effect_id || commit_sha,
+      effect_type: desc?.effect_type,
+      manifest,
+    });
+    const valid_until = stampValidity(grant?.frozen_at, desc, created_at);
+    const credential_handle = stampCredentialHandle(desc);
+    const git = desc?.effect_type === EFFECT_TYPE.gitPush;
+    const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.to || "";
+    const remote = git ? dest?.remote : desc?.effect_type || "";
+    const ref = git ? dest?.ref : "apply";
     if (
       !desc ||
-      desc.effect_type !== EFFECT_TYPE.gitPush ||
+      !dest ||
+      destLooksLikeSecret(JSON.stringify({ dest, precondition })) ||
       !command_id ||
       !publish_lease_id ||
       !writer_lease_id ||
@@ -461,9 +520,14 @@ export class SqliteSink {
       !remote ||
       !ref ||
       approval !== "approved" ||
-      !SAFE_SHA.test(commit_sha) ||
-      !SAFE_SHA.test(precondition) ||
-      !manifest?.length
+      (git && !SAFE_SHA.test(commit_sha)) ||
+      (git && !SAFE_SHA.test(precondition)) ||
+      (!git && !precondition) ||
+      (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
+      !manifest?.length ||
+      !SAFE_SHA.test(grant_id || "") ||
+      !valid_until ||
+      !credential_handle
     ) {
       return { ok: false, reason: "invalid_grant", grant: null };
     }
@@ -481,15 +545,21 @@ export class SqliteSink {
       ref,
       approval,
       manifest: JSON.stringify(manifest),
-      commit_sha,
+      commit_sha: git ? commit_sha : null,
       precondition,
       effect_type: desc.effect_type,
       verifiability: desc.verifiability,
       reversibility: desc.reversibility,
       consumed_at: null,
       apply_receipt: null,
+      grant_id,
+      valid_until,
+      credential_handle,
+      dest: JSON.stringify(dest),
+      effect_id: git ? commit_sha : String(grant?.effect_id || "") || null,
+      named_approver,
       approval_latency_ms,
-      created_at: Date.now() / 1000,
+      created_at,
     };
     try {
       this.#db.prepare(
@@ -497,18 +567,22 @@ export class SqliteSink {
            command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
            repo, remote, ref, approval, manifest, commit_sha, precondition,
            effect_type, verifiability, reversibility,
-           consumed_at, apply_receipt, approval_latency_ms, created_at
+           consumed_at, apply_receipt, grant_id, valid_until, credential_handle,
+           dest, effect_id, named_approver,
+           approval_latency_ms, created_at
          ) VALUES (
            @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
            @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
            @effect_type, @verifiability, @reversibility,
-           @consumed_at, @apply_receipt, @approval_latency_ms, @created_at
+           @consumed_at, @apply_receipt, @grant_id, @valid_until, @credential_handle,
+           @dest, @effect_id, @named_approver,
+           @approval_latency_ms, @created_at
          )`,
       ).run(row);
       return { ok: true, reason: null, grant: parseGrantRow(row) };
     } catch (e) {
       if (String(e.message || e).includes("UNIQUE")) {
-        const existing = this.publishGrant(command_id);
+        const existing = this.publishGrant(command_id) || this.publishGrantById(grant_id);
         return existing ? { ok: true, reason: "replay", grant: existing } : { ok: false, reason: "conflict", grant: null };
       }
       return { ok: false, reason: "store_unavailable", grant: null };
@@ -519,6 +593,16 @@ export class SqliteSink {
     if (!this.#db || !command_id) return null;
     try {
       const row = this.#db.prepare("SELECT * FROM publish_grants WHERE command_id = ?").get(String(command_id));
+      return parseGrantRow(row);
+    } catch {
+      return null;
+    }
+  }
+
+  publishGrantById(grant_id) {
+    if (!this.#db || !grant_id) return null;
+    try {
+      const row = this.#db.prepare("SELECT * FROM publish_grants WHERE grant_id = ?").get(String(grant_id));
       return parseGrantRow(row);
     } catch {
       return null;

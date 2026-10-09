@@ -32,7 +32,7 @@ import {
 } from "../../../shared/publish.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { githubPushForward } from "../../../shared/egress_inject.js";
-import { APPLY_STATUS, descriptorFor, EFFECT_TYPE, parseApplyReceipt, stampApplyReceipt, VERIFIABILITY } from "../../../shared/effect_grant.js";
+import { APPLY_STATUS, descriptorFor, EFFECT_TYPE, GIT_PUSH_VALID_FOR_MS, GITHUB_CREDENTIAL_HANDLE, grantIdFor, parseApplyReceipt, stampApplyReceipt, stampValidity, VERIFIABILITY } from "../../../shared/effect_grant.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 
 /** Export freeze joins on the derived root, not a caller campaign_id. */
@@ -288,6 +288,7 @@ test("grantMatches requires two leases, a SHA, and precondition", () => {
     remote: "origin",
     ref: "main",
     approval: "approved",
+    credential_handle: "cred://github",
     commit_sha: "a".repeat(40),
     precondition: "0".repeat(40),
   };
@@ -297,6 +298,8 @@ test("grantMatches requires two leases, a SHA, and precondition", () => {
   assert.equal(grantMatches({ ...grant, commit_sha: "not-a-sha" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, precondition: "" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, approval: "held" }, { publishLease, dest }), false);
+  assert.equal(grantMatches({ ...grant, credential_handle: "ghp_not_a_handle" }, { publishLease, dest }), false);
+  assert.equal(grantMatches({ ...grant, credential_handle: undefined }, { publishLease, dest }), false);
 });
 
 test("ledger grant and campaign export freeze a single writer", async () => {
@@ -388,6 +391,57 @@ test("ledger grant and campaign export freeze a single writer", async () => {
     assert.equal(sink.publishGrant("C1").reversibility, "recoverable_idempotent");
     assert.equal(sink.publishGrant("C1").consumed_at, null);
     assert.equal(sink.publishGrant("C1").apply_receipt, null);
+    assert.match(sink.publishGrant("C1").grant_id, /^[0-9a-f]{64}$/);
+    assert.ok(sink.publishGrant("C1").valid_until > Date.now() / 1000);
+    assert.equal(sink.publishGrant("C1").credential_handle, "cred://github");
+    assert.equal(
+      sink.publishGrant("C1").grant_id,
+      grantIdFor({
+        writer_lease_id: "L-TEST",
+        publish_lease_id: "L-PUB",
+        repo: "amd/foo",
+        remote: "origin",
+        ref: "main",
+        precondition,
+        commit_sha: sha,
+        manifest,
+      }),
+    );
+    const replayTuple = sink.recordPublishGrant({
+      command_id: "C1-dup",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest: [{ path: "MARKER", hash: "sha256:" + "c".repeat(64) }],
+      commit_sha: sha,
+      precondition,
+      valid_until: 1,
+      credential_handle: "cred://evil",
+    });
+    assert.equal(replayTuple.reason, "replay");
+    assert.equal(replayTuple.grant.command_id, "C1");
+    assert.equal(replayTuple.grant.credential_handle, "cred://github");
+    const old = sink.recordPublishGrant({
+      command_id: "C-old",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest,
+      commit_sha: "d".repeat(40),
+      precondition,
+      frozen_at: Date.now() / 1000 - 7200,
+      valid_until: Date.now() / 1000 + 99_999,
+      credential_handle: "cred://evil",
+    });
+    assert.equal(old.ok, true);
+    assert.ok(old.grant.valid_until < Date.now() / 1000);
+    assert.equal(old.grant.credential_handle, "cred://github");
     assert.equal(sink.consumePublishGrant("C1").ok, false);
     assert.equal(sink.publishGrant("C1").consumed_at, null);
     assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).ok, true);
@@ -462,7 +516,11 @@ test("expectedOldFromParent is zeros when dest is missing", () => {
 test("descriptorFor: git.push is adapter one; unknown type is closed", () => {
   assert.equal(descriptorFor().effect_type, EFFECT_TYPE.gitPush);
   assert.equal(descriptorFor("git.push").verifiability, VERIFIABILITY.verification);
-  assert.equal(descriptorFor("sql.update"), null);
+  assert.equal(descriptorFor("git.push").valid_for_ms, GIT_PUSH_VALID_FOR_MS);
+  assert.equal(descriptorFor("git.push").credential_handle, GITHUB_CREDENTIAL_HANDLE);
+  assert.equal(VERIFIABILITY.transition, "transition");
+  assert.equal(descriptorFor("sql.update").verifiability, VERIFIABILITY.transition);
+  assert.equal(descriptorFor("sql.drop"), null);
 });
 
 test("apply receipt: applied, stale, or rejected; stored at is required", () => {
@@ -483,6 +541,37 @@ test("apply receipt: applied, stale, or rejected; stored at is required", () => 
     parseApplyReceipt(JSON.stringify(rejected)).summary,
     "[remote rejected] (pre-receive hook declined)",
   );
+});
+
+test("grant id is a digest of the tuple; validity is descriptor-stamped", () => {
+  const manifest = [
+    { path: "b", hash: "sha256:b" },
+    { path: "a", hash: "sha256:a" },
+  ];
+  const tuple = {
+    writer_lease_id: "L-TEST",
+    publish_lease_id: "L-PUB",
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+    precondition: ZERO_OID,
+    commit_sha: "a".repeat(40),
+    manifest,
+  };
+  const id = grantIdFor(tuple);
+  assert.match(id, /^[0-9a-f]{64}$/);
+  assert.equal(grantIdFor({ ...tuple, manifest: [...manifest].reverse() }), id);
+  assert.equal(grantIdFor({ ...tuple, command_id: "other" }), id);
+  assert.notEqual(grantIdFor({ ...tuple, ref: "other" }), id);
+  const now = 1_700_000_000;
+  const until = stampValidity(now, descriptorFor("git.push"), now + 10);
+  assert.equal(until, now + GIT_PUSH_VALID_FOR_MS / 1000);
+  assert.equal(stampValidity(0, descriptorFor("git.push"), now), now + GIT_PUSH_VALID_FOR_MS / 1000);
+  assert.equal(
+    stampValidity(now + 10_000, descriptorFor("git.push"), now),
+    now + GIT_PUSH_VALID_FOR_MS / 1000,
+  );
+  assert.equal(stampValidity(now, {}), null);
 });
 
 function githubPublishLease() {
@@ -508,6 +597,8 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
     commit_sha: sha,
     precondition: ZERO_OID,
     consumed_at: null,
+    valid_until: Date.now() / 1000 + 3600,
+    credential_handle: GITHUB_CREDENTIAL_HANDLE,
   };
   let forwarded = 0;
   let consumed = 0;
@@ -519,7 +610,7 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
     lease: publishLease,
     audience: "github",
     request_id: "C-PUSH",
-    env: { GITHUB_PAT: "tok" },
+    env: { GITHUB_PAT: "must-not-unseal" },
     repoDir: "/tmp",
     consumeGrant: (_id, receipt) => {
       consumed += 1;
@@ -528,8 +619,10 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
       grant.apply_receipt = { status: APPLY_STATUS.applied, at: 1 };
       return { ok: true, reason: null };
     },
-    egressForward: async (_token, ctx) => {
+    egressForward: async (ticket, ctx) => {
       forwarded += 1;
+      assert.equal(ticket, "tkt_test");
+      assert.equal(ticket.includes("must-not-unseal"), false);
       assert.equal(ctx.sha, sha);
       assert.equal(ctx.expected_old, ZERO_OID);
       return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };
@@ -546,7 +639,7 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
     lease: publishLease,
     audience: "github",
     request_id: "C-PUSH",
-    env: { GITHUB_PAT: "tok" },
+    env: { GITHUB_PAT: "must-not-unseal" },
     repoDir: "/tmp",
     consumeGrant: () => {
       consumed += 1;
@@ -561,6 +654,49 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
   assert.equal(replay.reason, "replay");
   assert.equal(forwarded, 1);
   assert.equal(consumed, 1);
+});
+
+test("pushGrantedSha refuses an expired unspent grant and does not consume", async () => {
+  const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
+  const publishLease = githubPublishLease();
+  const sha = "a".repeat(40);
+  let forwarded = 0;
+  let consumed = 0;
+  const out = await pushGrantedSha({
+    grant: {
+      command_id: "C-EXP",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      commit_sha: sha,
+      precondition: ZERO_OID,
+      consumed_at: null,
+      valid_until: Date.now() / 1000 - 1,
+      credential_handle: GITHUB_CREDENTIAL_HANDLE,
+    },
+    publishLease,
+    dest,
+    builtSha: sha,
+    lease: publishLease,
+    audience: "github",
+    request_id: "C-EXP",
+    env: { GITHUB_PAT: "must-not-unseal" },
+    consumeGrant: () => {
+      consumed += 1;
+      return { ok: true, reason: null };
+    },
+    egressForward: async () => {
+      forwarded += 1;
+      return { code: 0, stdout: "pushed", stderr: "" };
+    },
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "grant_expired");
+  assert.equal(forwarded, 0);
+  assert.equal(consumed, 0);
 });
 
 test("pushGrantedSha spends the slot on stale dest and does not on network fail", async () => {
@@ -579,6 +715,8 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
       commit_sha: sha,
       precondition: "e".repeat(40),
       consumed_at: null,
+      valid_until: Date.now() / 1000 + 3600,
+      credential_handle: GITHUB_CREDENTIAL_HANDLE,
     };
   }
   let consumed = 0;
@@ -590,7 +728,7 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
     lease: publishLease,
     audience: "github",
     request_id: "C-STALE",
-    env: { GITHUB_PAT: "tok" },
+    env: { GITHUB_PAT: "must-not-unseal" },
     consumeGrant: (_id, receipt) => {
       consumed += 1;
       assert.equal(receipt.status, APPLY_STATUS.stale);
@@ -618,7 +756,7 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
     lease: publishLease,
     audience: "github",
     request_id: "C-NET",
-    env: { GITHUB_PAT: "tok" },
+    env: { GITHUB_PAT: "must-not-unseal" },
     consumeGrant: () => {
       consumed += 1;
       return { ok: true, reason: null };
@@ -648,7 +786,7 @@ test("pushGrantedSha spends the slot on stale dest and does not on network fail"
     lease: publishLease,
     audience: "github",
     request_id: "C-STALE-REPLAY",
-    env: { GITHUB_PAT: "tok" },
+    env: { GITHUB_PAT: "must-not-unseal" },
     consumeGrant: () => {
       consumed += 1;
       return { ok: false, reason: "already_consumed" };
@@ -774,7 +912,7 @@ test("githubPushForward: zeros create, stale expect refuses, same SHA is up-to-d
     const shaA = execFileSync("git", ["-C", work, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     execFileSync("git", ["-C", work, "remote", "add", "origin", dest]);
 
-    const created = await githubPushForward("tok", {
+    const created = await githubPushForward("tkt_local", {
       cwd: work,
       remote: "origin",
       ref: "main",
@@ -795,7 +933,7 @@ test("githubPushForward: zeros create, stale expect refuses, same SHA is up-to-d
     execFileSync("git", ["-C", other, "add", "OTHER"]);
     execFileSync("git", ["-C", other, "commit", "-m", "other"], { env: gitIdent() });
     const shaB = execFileSync("git", ["-C", other, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-    const otherLanded = await githubPushForward("tok", {
+    const otherLanded = await githubPushForward("tkt_local", {
       cwd: other,
       remote: "origin",
       ref: "main",
@@ -804,7 +942,7 @@ test("githubPushForward: zeros create, stale expect refuses, same SHA is up-to-d
     });
     assert.equal(otherLanded.code, 0, otherLanded.stderr);
 
-    const stale = await githubPushForward("tok", {
+    const stale = await githubPushForward("tkt_local", {
       cwd: work,
       remote: "origin",
       ref: "main",
@@ -818,7 +956,7 @@ test("githubPushForward: zeros create, stale expect refuses, same SHA is up-to-d
     }).trim();
     assert.equal(destStillB, shaB);
 
-    const replay = await githubPushForward("tok", {
+    const replay = await githubPushForward("tkt_local", {
       cwd: other,
       remote: "origin",
       ref: "main",

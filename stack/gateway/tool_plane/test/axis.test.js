@@ -84,6 +84,10 @@ test("redactCommand masks credentials in HTTP headers, -u and URLs", () => {
   );
   // Look-alikes that carry no secret stay as they are.
   assert.equal(redactCommand("git clone git@github.com:org/r.git"), "git clone git@github.com:org/r.git");
+  assert.match(
+    redactCommand("echo gho_abcdefghijklmnopqrstuvwxyz12 ghp_abcdefghijklmnopqrstuvwxyz12"),
+    /<redacted-github-token>/,
+  );
   assert.equal(redactCommand("curl http://localhost:8080/x"), "curl http://localhost:8080/x");
   assert.equal(redactCommand("tar -uf a.tar b"), "tar -uf a.tar b");
 });

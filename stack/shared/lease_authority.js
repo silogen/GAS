@@ -256,6 +256,7 @@ export function ensureCampaignJoin(db, table, leaseCol) {
   }
   if (!tableExists(db, table)) return;
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!cols.includes(leaseCol)) return;
   if (!cols.includes("campaign_id")) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN campaign_id TEXT`);
   }

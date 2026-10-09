@@ -174,7 +174,7 @@ export function redactCommand(command) {
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+):([^\s/@'"]+)@/gi, "$1:<redacted>@")
     // Known provider key shapes, wherever they appear in the command:
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "<redacted-aws-key>")
-    .replace(/\bghp_[A-Za-z0-9]{20,}\b/g, "<redacted-github-token>")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "<redacted-github-token>")
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "<redacted-github-token>")
     .replace(/\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, "<redacted-anthropic-key>")
     .replace(/\bsk-[A-Za-z0-9]{20,}\b/g, "<redacted-openai-key>")

@@ -29,7 +29,6 @@ import {
 import {
   decideEgressHop,
   githubFetchRef,
-  standingUnwrap,
 } from "../../shared/egress_inject.js";
 import {
   argvMatchesGrant,
@@ -46,6 +45,7 @@ import {
   verifyFrozenManifest,
 } from "../../shared/publish.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
+import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -171,8 +171,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   shareRequest?: { name: string, audience: string[], sourceRelPath?: string } | null,
  *   admissionEngine?: object | null,
  *   harness?: { client?: { name?: string, version?: string } | null, toolUseId?: string | null } | null,
- *   egressForward?: (token: string, ctx: object) => Promise<object>,
- *   destFetch?: (token: string, ctx: object) => Promise<object>,
+ *   egressForward?: (ticket: string, ctx: object) => Promise<object>,
+ *   destFetch?: (ticket: string, ctx: object) => Promise<object>,
+ *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  * }} args
  *   admissionEngine is the admission engine's record of this call
@@ -200,6 +201,7 @@ export async function handleRun({
   harness = null,
   egressForward = null,
   destFetch = null,
+  issueTicket = null,
   syncLease = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
@@ -545,13 +547,21 @@ export async function handleRun({
     if (!verified.ok) {
       return refuseMismatch();
     }
+    const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
+    const testSeam = Boolean(destFetch || egressForward);
+    const fetchIssued = await resolveApplyTicket(handle, env, { issueTicket, testSeam });
+    if (!fetchIssued.ok) {
+      return refuseEgress();
+    }
+    const proxyUrl = credentialProxyUrl(env) || undefined;
+    const ticketSock = credentialTicketSock(env) || undefined;
     const built = await buildPublishCommit({
       repoDir,
       dest,
       command_id: commandId,
       paths: frozen.manifest,
       fetchDest: (ctx) =>
-        (destFetch || githubFetchRef)(standingUnwrap(hop.audience, env), ctx),
+        (destFetch || githubFetchRef)(fetchIssued.ticket, { ...ctx, proxyUrl, ticketSock }),
     });
     if (!built.ok) {
       return refuseEgress();
@@ -568,13 +578,14 @@ export async function handleRun({
       manifest: frozen.manifest,
       commit_sha: built.sha,
       precondition: built.precondition || expectedOldFromParent(built.parent),
+      frozen_at: frozen.frozen_at,
       ...GIT_PUSH_DESCRIPTOR,
       approval_latency_ms:
         frozen.frozen_at > 0
           ? Math.max(0, Math.round(Date.now() - frozen.frozen_at * 1000))
           : 0,
     });
-    const grant = mintedGrant.ok ? sink.publishGrant(commandId) : null;
+    const grant = mintedGrant.ok ? mintedGrant.grant || sink.publishGrant(commandId) : null;
     const pushed = await pushGrantedSha({
       grant,
       publishLease: lease,
@@ -586,6 +597,8 @@ export async function handleRun({
       env,
       repoDir,
       egressForward,
+      issueTicket,
+      testSeam,
       consumeGrant: (id, receipt) => consumePublishGrant(sink, id, receipt),
     });
     if (!pushed.ok) {

@@ -5,12 +5,12 @@
 // Gateway egress hop. Derive after the run receipt, inject on the gateway,
 // then strip. The token never goes to AXIS env or MCP text.
 // Only a parsed `git push [remote] [ref]` is forwarded — never the raw agent
-// command. Standing unwrap reads daemon env (GITHUB_PAT / EGRESS_GITHUB_TOKEN),
-// not the sandbox.
+// command. Standing unwrap does not read GITHUB_PAT; the secret is not in
+// the gateway process. apply issues a synthetic ticket from the credential
+// proxy and githubPushForward hands that ticket to git, never the PAT.
 // Host inject is an interim bridge (Halo has no AXIS proxy / CAP_NET_ADMIN).
-// apply (githubPushForward) is the only unseal of the PAT. The grant names a
-// dest and handle, never the secret. Q3: same-identity extra process is not
-// isolation; deskside target is helper + microVM.
+// The grant names a dest and handle, never the secret. Q3: same-identity
+// extra process is not isolation; deskside target is helper + microVM.
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { egressHasAudience } from "./catalog.js";
+import { credentialTicketSock, revokeTicketHttp } from "./credential_proxy.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 
 const SAFE_REF = /^[A-Za-z0-9._/@:+~-]+$/;
@@ -67,11 +68,41 @@ export function decideEgressHop(command, egress) {
   return { action: "axis", reason: null, audience: null, parsed: null };
 }
 
-export function standingUnwrap(audience, env = process.env) {
-  if (audience === "github") {
-    return String(env.GITHUB_PAT || env.EGRESS_GITHUB_TOKEN || "").trim();
-  }
+/** PAT has left the gateway process. Remaining env values are not used. */
+export function standingUnwrap(_audience, _env = process.env) {
   return "";
+}
+
+function gitProxyArgs(proxyUrl) {
+  const url = String(proxyUrl || "").trim().replace(/\/$/, "");
+  if (!url) return [];
+  // insteadOf rewrites https://<host>/ to the proxy /tls/<host>/ path.
+  // Empty http(s).proxy clears a user/env proxy so git does not send
+  // absolute-form URLs through this process (double-pass 401). SSH remotes
+  // are not https:// and are not rewritten.
+  return [
+    "-c",
+    "http.proxy=",
+    "-c",
+    "https.proxy=",
+    "-c",
+    `url.${url}/tls/.insteadOf=https://`,
+  ];
+}
+
+function cleanupTicket(ticket, { revokeTicket, ticketSock } = {}) {
+  if (!String(ticket || "").startsWith("tkt_")) return Promise.resolve();
+  if (typeof revokeTicket === "function") return Promise.resolve(revokeTicket(ticket));
+  const sock = String(ticketSock || credentialTicketSock() || "").trim();
+  if (!sock) return Promise.resolve();
+  return revokeTicketHttp(sock, ticket);
+}
+
+function afterGit(ticket, opts, result) {
+  return cleanupTicket(ticket, opts).then(
+    () => result,
+    () => result,
+  );
 }
 
 function writeAskpass() {
@@ -151,11 +182,24 @@ export function interpretPushPorcelain({ code, stdout, stderr } = {}, ref) {
  * Fetch only the grant dest ref into `tipRef` (default `refs/gas-dest/tip`).
  * `remote` is the grant URL. The `+` updates that local pointer; it is not a force-push of dest.
  */
-export function githubFetchRef(token, { cwd, remote, ref, tipRef = DEFAULT_DEST_TIP, execFileImpl = execFile } = {}) {
+export function githubFetchRef(
+  ticket,
+  {
+    cwd,
+    remote,
+    ref,
+    tipRef = DEFAULT_DEST_TIP,
+    proxyUrl,
+    ticketSock,
+    revokeTicket,
+    execFileImpl = execFile,
+  } = {},
+) {
+  const opts = { ticketSock, revokeTicket };
   const dst = qualifyHeadsRef(ref);
   const tip = String(tipRef || DEFAULT_DEST_TIP);
   if (!remote || !SAFE_REF.test(String(remote)) || String(remote).startsWith("-")) {
-    return Promise.resolve({
+    return afterGit(ticket, opts, {
       code: 1,
       stdout: "",
       stderr: "publish grant dest missing",
@@ -163,8 +207,14 @@ export function githubFetchRef(token, { cwd, remote, ref, tipRef = DEFAULT_DEST_
       stderrRaw: "publish grant dest missing",
     });
   }
-  if (!SAFE_REF.test(dst) || dst.startsWith("-") || !SAFE_REF.test(tip) || tip.startsWith("-")) {
-    return Promise.resolve({
+  if (
+    !SAFE_REF.test(dst) ||
+    dst.startsWith("-") ||
+    !SAFE_REF.test(tip) ||
+    tip.startsWith("-") ||
+    !String(ticket || "").startsWith("tkt_")
+  ) {
+    return afterGit(ticket, opts, {
       code: 1,
       stdout: "",
       stderr: "publish grant dest missing",
@@ -177,12 +227,12 @@ export function githubFetchRef(token, { cwd, remote, ref, tipRef = DEFAULT_DEST_
   return new Promise((resolve) => {
     execFileImpl(
       "git",
-      ["-c", "credential.helper=", "fetch", "--no-tags", remote, spec],
+      ["-c", "credential.helper=", ...gitProxyArgs(proxyUrl), "fetch", "--no-tags", remote, spec],
       {
         cwd: cwd || process.cwd(),
         timeout: 120_000,
         maxBuffer: 16 * 1024 * 1024,
-        env: gitCredentialEnv(token, askpass),
+        env: gitCredentialEnv(ticket, askpass),
       },
       (err, stdout, stderr) => {
         try {
@@ -190,41 +240,54 @@ export function githubFetchRef(token, { cwd, remote, ref, tipRef = DEFAULT_DEST_
         } catch {
           /* already gone */
         }
-        resolve({
+        afterGit(ticket, opts, {
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
           stdout: stdout || "",
           stderr: stderr || "",
           stdoutRaw: stdout || "",
           stderrRaw: stderr || "",
-        });
+        }).then(resolve);
       },
     );
   });
 }
 
 export function githubPushForward(
-  token,
-  { cwd, remote, ref, sha, expected_old, execFileImpl = execFile } = {},
+  ticket,
+  {
+    cwd,
+    remote,
+    ref,
+    sha,
+    expected_old,
+    proxyUrl,
+    ticketSock,
+    revokeTicket,
+    execFileImpl = execFile,
+  } = {},
 ) {
+  const opts = { ticketSock, revokeTicket };
   const dst = qualifyHeadsRef(ref);
   const expect = String(expected_old || "");
-  // Explicit --force-with-lease=<ref>:<expect> only. Empty dest stores zeros on
-  // the grant (wire old-id); porcelain empty expect after the colon is the
-  // documented "ref must not exist" spelling of that CAS.
+  // Explicit --force-with-lease=<ref>:<expect> only. Never the bare form: a
+  // main-only clone has no tracking ref, so bare lease compares nothing and
+  // is disarmed. Empty dest stores zeros on the grant (wire old-id); porcelain
+  // empty expect after the colon is the documented "ref must not exist" CAS.
   const leaseExpect = /^0+$/.test(expect) ? "" : expect;
   if (
     !remote ||
     !SAFE_REF.test(dst) ||
     dst.startsWith("-") ||
     !SAFE_SHA.test(String(sha || "")) ||
-    !SAFE_SHA.test(expect)
+    !SAFE_SHA.test(expect) ||
+    !String(ticket || "").startsWith("tkt_")
   ) {
-    return Promise.resolve({
+    return afterGit(ticket, opts, {
       code: 1,
       stdout: "",
-      stderr: "publish grant dest, sha, or expected_old missing",
+      stderr: "publish grant dest, sha, expected_old, or ticket missing",
       stdoutRaw: "",
-      stderrRaw: "publish grant dest, sha, or expected_old missing",
+      stderrRaw: "publish grant dest, sha, expected_old, or ticket missing",
       timedOut: false,
       durationMs: 0,
     });
@@ -236,6 +299,7 @@ export function githubPushForward(
       [
         "-c",
         "credential.helper=",
+        ...gitProxyArgs(proxyUrl),
         "push",
         "--porcelain",
         `--force-with-lease=${dst}:${leaseExpect}`,
@@ -246,7 +310,7 @@ export function githubPushForward(
         cwd: cwd || process.cwd(),
         timeout: 120_000,
         maxBuffer: 16 * 1024 * 1024,
-        env: gitCredentialEnv(token, askpass),
+        env: gitCredentialEnv(ticket, askpass),
       },
       (err, stdout, stderr) => {
         try {
@@ -254,7 +318,7 @@ export function githubPushForward(
         } catch {
           /* already gone */
         }
-        resolve({
+        afterGit(ticket, opts, {
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
           stdout: stdout || "",
           stderr: stderr || "",
@@ -262,14 +326,14 @@ export function githubPushForward(
           stderrRaw: stderr || "",
           timedOut: Boolean(err && err.killed),
           durationMs: 0,
-        });
+        }).then(resolve);
       },
     );
   });
 }
 
 /**
- * Mint, hand the token only to `forward`, never return it.
+ * Mint a synthetic ticket, hand it only to `forward`, never return the standing secret.
  * @returns {{ ok: boolean, reason: string|null, result: object|null, cred_ref: string|null }}
  */
 export async function injectEgress({
