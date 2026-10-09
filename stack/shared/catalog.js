@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+const SQL_PARAM_SOURCES = new Set(["caller", "dest", "grant_id", "precondition"]);
+
 /** Operator-pinned dest-root. Absolute, no `..`. Not a ticket field. */
 export function isPinnedDestRoot(path) {
   const p = String(path || "").trim();
@@ -19,6 +21,30 @@ export function isPinnedDestRoot(path) {
   if (p.startsWith("/") && !p.startsWith("//")) return true;
   if (/^[A-Za-z]:[\\/]/.test(p)) return true;
   return false;
+}
+
+/** Named-operation bind list. source is dest/grant, never statement text. */
+export function normalizeSqlParams(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error("catalog sql params required");
+  }
+  return raw.map((item, i) => {
+    if (item == null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`catalog sql param ${i} needs name and source`);
+    }
+    const name = String(item.name || "").trim();
+    const source = String(item.source || "").trim();
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name)) {
+      throw new Error(`catalog sql param ${i} name`);
+    }
+    if (!SQL_PARAM_SOURCES.has(source)) {
+      throw new Error(`catalog sql param ${name} source`);
+    }
+    if (source === "caller" && /^(version|sql|statement|query|text)$/i.test(name)) {
+      throw new Error(`catalog sql param ${name} cannot be caller-supplied`);
+    }
+    return { name, source };
+  });
 }
 
 /** Authored remote audiences. Empty = no egress (default). Jev never sees this. */
@@ -33,6 +59,7 @@ export function normalizeEgress(raw) {
       const audience = item.trim();
       if (!audience) throw new Error("catalog egress audience required");
       if (audience === "file") throw new Error("catalog file egress needs slot and dest_root");
+      if (audience === "sql") throw new Error("catalog sql egress needs slot, dest_root, and statement");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -51,6 +78,25 @@ export function normalizeEgress(raw) {
         throw new Error(`catalog file dest_root must be absolute (${slot})`);
       }
       out.push({ audience, scopes, slot, dest_root });
+      continue;
+    }
+    if (audience === "sql") {
+      const slot = String(item?.slot || "").trim();
+      const dest_root = String(item?.dest_root || "").trim();
+      const statement = String(item?.statement || "").trim();
+      const db = String(item?.db || "effects.sqlite").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) {
+        throw new Error("catalog sql slot required");
+      }
+      if (!isPinnedDestRoot(dest_root)) {
+        throw new Error(`catalog sql dest_root must be absolute (${slot})`);
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sqlite$/.test(db)) {
+        throw new Error(`catalog sql db must be a basename (${slot})`);
+      }
+      if (!statement) throw new Error(`catalog sql statement required (${slot})`);
+      const params = normalizeSqlParams(item?.params);
+      out.push({ audience, scopes, slot, dest_root, db, statement, params });
       continue;
     }
     const dest = {};
