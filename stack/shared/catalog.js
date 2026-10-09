@@ -11,6 +11,16 @@ import { fileURLToPath } from "node:url";
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** Operator-pinned dest-root. Absolute, no `..`. Not a ticket field. */
+export function isPinnedDestRoot(path) {
+  const p = String(path || "").trim();
+  if (!p || p.includes("\0") || p.includes("..") || p.includes("\n") || p.includes("\t")) return false;
+  if (p === "/" || p === "//") return false;
+  if (p.startsWith("/") && !p.startsWith("//")) return true;
+  if (/^[A-Za-z]:[\\/]/.test(p)) return true;
+  return false;
+}
+
 /** Authored remote audiences. Empty = no egress (default). Jev never sees this. */
 export function normalizeEgress(raw) {
   if (raw == null || raw === "" || raw === "none") return [];
@@ -22,6 +32,7 @@ export function normalizeEgress(raw) {
     if (typeof item === "string") {
       const audience = item.trim();
       if (!audience) throw new Error("catalog egress audience required");
+      if (audience === "file") throw new Error("catalog file egress needs slot and dest_root");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -30,6 +41,18 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
+    if (audience === "file") {
+      const slot = String(item?.slot || "").trim();
+      const dest_root = String(item?.dest_root || "").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) {
+        throw new Error("catalog file slot required");
+      }
+      if (!isPinnedDestRoot(dest_root)) {
+        throw new Error(`catalog file dest_root must be absolute (${slot})`);
+      }
+      out.push({ audience, scopes, slot, dest_root });
+      continue;
+    }
     const dest = {};
     for (const key of ["repo", "remote", "ref"]) {
       const v = String(item[key] || "").trim();
