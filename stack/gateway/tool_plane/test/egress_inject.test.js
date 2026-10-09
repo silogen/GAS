@@ -163,6 +163,8 @@ test("githubPushForward uses explicit --force-with-lease=<ref>:<expect>", async 
     `${sha}:refs/heads/main`,
   ]);
   assert.equal(args.includes("--force"), false);
+  assert.equal(args.includes("--force-with-lease"), false);
+  assert.equal(args.some((a) => a.startsWith("--force-with-lease=")), true);
 });
 
 test("githubPushForward maps zeros expect to empty porcelain CAS", async () => {
@@ -256,7 +258,10 @@ test("githubPushForward git env has the ticket, not GITHUB_PAT", async () => {
     assert.equal(out.code, 0);
     assert.equal(env.EGRESS_ASKPASS_TOKEN, "tkt_abc");
     assert.equal(env.GITHUB_PAT, undefined);
-    assert.equal(args.includes("http.proxy=http://127.0.0.1:9"), true);
+    assert.equal(args.includes("http.proxy="), true);
+    assert.equal(args.includes("https.proxy="), true);
+    assert.equal(args.includes("http.proxy=http://127.0.0.1:9"), false);
+    assert.equal(args.includes("https.proxy=http://127.0.0.1:9"), false);
     assert.equal(
       args.includes("url.http://127.0.0.1:9/tls/.insteadOf=https://"),
       true,
@@ -265,6 +270,28 @@ test("githubPushForward git env has the ticket, not GITHUB_PAT", async () => {
     if (prev === undefined) delete process.env.GITHUB_PAT;
     else process.env.GITHUB_PAT = prev;
   }
+});
+
+test("killed git child still revokes the bearer ticket", async () => {
+  let revoked = "";
+  const sha = "a".repeat(40);
+  const out = await githubPushForward("tkt_abc", {
+    cwd: "/tmp",
+    remote: "origin",
+    ref: "main",
+    sha,
+    expected_old: "b".repeat(40),
+    revokeTicket: (t) => {
+      revoked = t;
+    },
+    execFileImpl: (_cmd, _argv, _opts, cb) => {
+      const err = new Error("killed");
+      err.killed = true;
+      cb(err, "", "");
+    },
+  });
+  assert.equal(out.timedOut, true);
+  assert.equal(revoked, "tkt_abc");
 });
 
 test("githubPushForward refuses a PAT-shaped first argument", async () => {

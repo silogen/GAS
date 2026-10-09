@@ -43,7 +43,7 @@ import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEgress } from "./egress_inject.js";
 import { APPLY_STATUS, EFFECT_TYPE, GITHUB_CREDENTIAL_HANDLE, grantExpired } from "./effect_grant.js";
-import { credentialProxyUrl, resolveApplyTicket } from "./credential_proxy.js";
+import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "./credential_proxy.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
@@ -531,6 +531,7 @@ export async function pushGrantedSha({
     return { ok: false, reason: issued.reason || "no_proxy", result: null };
   }
   const proxyUrl = credentialProxyUrl(env) || undefined;
+  const ticketSock = credentialTicketSock(env) || undefined;
   const injected = await injectEgress({
     lease,
     audience,
@@ -545,6 +546,7 @@ export async function pushGrantedSha({
         sha: grant.commit_sha,
         expected_old: grant.precondition,
         proxyUrl,
+        ticketSock,
       }),
   });
   if (!injected.ok) {

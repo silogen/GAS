@@ -6,18 +6,36 @@
 // handle; apply issues a short-lived synthetic ticket; git uses that ticket.
 // This process swaps ticket -> secret on the HTTP hop. Returning the secret
 // to the caller is not an API. Same-uid extra process is not Q3 isolation.
+//
+// /ticket and /revoke are unix-socket (mode 0600) only. The git hop is TCP
+// loopback /tls/github.com. A ticket is a bearer for its TTL: redeem does
+// not authenticate the git child. Exit-revoke is best-effort; TTL is the bound.
 
 import http from "node:http";
 import https from "node:https";
 import { randomBytes } from "node:crypto";
+import { chmodSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { GITHUB_CREDENTIAL_HANDLE } from "./effect_grant.js";
 
 export const TEST_TICKET = "tkt_test";
 const TICKET_TTL_MS = 60 * 1000;
 
+/** Compile-time. Not env, not a grant dest, not an allowlist. */
+export const PROXY_TLS_HOST = "github.com";
+
+export function isProxyTlsHost(host) {
+  return String(host || "").toLowerCase() === PROXY_TLS_HOST;
+}
+
 export function credentialProxyUrl(env = process.env) {
   return String(env?.GATEWAY_CREDENTIAL_PROXY || "").trim();
+}
+
+export function credentialTicketSock(env = process.env) {
+  return String(env?.GATEWAY_CREDENTIAL_TICKET_SOCK || "").trim();
 }
 
 export class CredentialVault {
@@ -61,6 +79,12 @@ export class CredentialVault {
       return { ok: false, reason: "expired_ticket", secret: null };
     }
     return { ok: true, reason: null, secret: row.secret, handle: row.handle };
+  }
+
+  revoke(ticket) {
+    const t = String(ticket || "").trim();
+    if (!t) return false;
+    return this.#tickets.delete(t);
   }
 
   #gc() {
@@ -165,6 +189,26 @@ function pipeUpstream(req, res, spec) {
   req.pipe(up);
 }
 
+function peerUid(socket) {
+  if (typeof socket?.getPeerCredentials === "function") {
+    try {
+      const cred = socket.getPeerCredentials();
+      if (cred && Number.isInteger(cred.uid)) return cred.uid;
+    } catch {
+      /* no SO_PEERCRED on this platform */
+    }
+  }
+  return null;
+}
+
+function ticketCallerAllowed(socket) {
+  const self = process.getuid?.();
+  if (typeof self !== "number") return true;
+  const peer = peerUid(socket);
+  if (peer == null) return true;
+  return peer === self;
+}
+
 async function handleTicket(req, res, vault) {
   if (req.method !== "POST") {
     sendJson(res, 405, { ok: false, reason: "method" });
@@ -186,51 +230,94 @@ async function handleTicket(req, res, vault) {
   sendJson(res, 200, { ok: true, ticket: issued.ticket, handle: issued.handle });
 }
 
-function handleProxy(req, res, vault) {
+async function handleRevoke(req, res, vault) {
+  if (req.method !== "POST") {
+    sendJson(res, 405, { ok: false, reason: "method" });
+    return;
+  }
+  let ticket = "";
+  try {
+    const json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+    ticket = String(json.ticket || "");
+  } catch {
+    sendJson(res, 400, { ok: false, reason: "invalid_ticket" });
+    return;
+  }
+  vault.revoke(ticket);
+  sendJson(res, 200, { ok: true });
+}
+
+function handleProxy(req, res, vault, pipeUpstreamFn) {
   const swapped = swapAuthHeader(req.headers.authorization, vault);
   if (req.headers.authorization && !swapped) {
     res.writeHead(401);
     res.end();
     return;
   }
-  if (req.url.startsWith("http://") || req.url.startsWith("https://")) {
-    let target;
-    try {
-      target = new URL(req.url);
-    } catch {
-      res.writeHead(400);
-      res.end();
-      return;
-    }
-    if (target.protocol !== "http:") {
-      res.writeHead(405);
-      res.end();
-      return;
-    }
-    pipeUpstream(req, res, {
-      protocol: "http:",
-      hostname: target.hostname,
-      port: target.port || 80,
-      path: `${target.pathname}${target.search}`,
-      headers: hopSafeHeaders(req.headers, { host: target.host, authorization: swapped }),
-    });
-    return;
-  }
-  const tls = req.url.match(/^\/tls\/([^/]+)(\/.*)?$/);
+  const tls = String(req.url || "").match(/^\/tls\/([^/]+)(\/.*)?$/);
   if (tls) {
     const host = tls[1];
+    if (!isProxyTlsHost(host)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
     const rest = tls[2] || "/";
-    pipeUpstream(req, res, {
+    pipeUpstreamFn(req, res, {
       protocol: "https:",
-      hostname: host,
+      hostname: PROXY_TLS_HOST,
       port: 443,
       path: rest,
-      headers: hopSafeHeaders(req.headers, { host, authorization: swapped }),
+      headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: swapped }),
     });
     return;
   }
   res.writeHead(404);
   res.end();
+}
+
+function ticketSockPath() {
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\gas-cred-${randomBytes(8).toString("hex")}`;
+  }
+  return join(tmpdir(), `gas-cred-${randomBytes(8).toString("hex")}.sock`);
+}
+
+function listenTicket(vault) {
+  const path = ticketSockPath();
+  if (process.platform !== "win32") {
+    try {
+      unlinkSync(path);
+    } catch {
+      /* fresh */
+    }
+  }
+  const server = http.createServer((req, res) => {
+    if (!ticketCallerAllowed(req.socket)) {
+      sendJson(res, 403, { ok: false, reason: "peer_uid" });
+      return;
+    }
+    const url = String(req.url || "");
+    const route = url === "/revoke" || url.startsWith("/revoke?") ? handleRevoke : handleTicket;
+    if (url === "/ticket" || url.startsWith("/ticket?") || url === "/revoke" || url.startsWith("/revoke?")) {
+      route(req, res, vault).catch(() => {
+        if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
+      });
+      return;
+    }
+    sendJson(res, 404, { ok: false, reason: "not_found" });
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      try {
+        chmodSync(path, 0o600);
+      } catch {
+        /* win32 named pipe */
+      }
+      resolve({ server, path });
+    });
+  });
 }
 
 export function startCredentialProxy({
@@ -239,60 +326,76 @@ export function startCredentialProxy({
   host = "127.0.0.1",
   port = 0,
   ttlMs = TICKET_TTL_MS,
+  pipeUpstream: pipeUpstreamFn = pipeUpstream,
 } = {}) {
   const vault = new CredentialVault({ ttlMs });
   const put = vault.put(handle, secret);
   if (!put.ok) {
     return Promise.reject(new Error(put.reason || "invalid_handle"));
   }
-  const server = http.createServer((req, res) => {
+  const gitServer = http.createServer((req, res) => {
     if (req.method === "CONNECT") {
       res.writeHead(405);
       res.end();
       return;
     }
     const url = String(req.url || "");
-    if (url === "/ticket" || url.startsWith("/ticket?")) {
-      handleTicket(req, res, vault).catch(() => {
-        if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
-      });
+    if (url === "/ticket" || url.startsWith("/ticket?") || url === "/revoke" || url.startsWith("/revoke?")) {
+      sendJson(res, 403, { ok: false, reason: "gateway_only" });
       return;
     }
-    handleProxy(req, res, vault);
+    handleProxy(req, res, vault, pipeUpstreamFn);
   });
   return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, () => {
-      const addr = server.address();
-      const url = `http://${host}:${addr.port}`;
-      resolve({
-        url,
-        handle,
-        close: () =>
-          new Promise((done) => {
-            server.close(() => done());
-          }),
-      });
+    gitServer.once("error", reject);
+    gitServer.listen(port, host, () => {
+      listenTicket(vault).then(
+        (ticket) => {
+          const addr = gitServer.address();
+          const url = `http://${host}:${addr.port}`;
+          resolve({
+            url,
+            ticketSock: ticket.path,
+            handle,
+            close: () =>
+              new Promise((done) => {
+                ticket.server.close(() => {
+                  if (process.platform !== "win32") {
+                    try {
+                      unlinkSync(ticket.path);
+                    } catch {
+                      /* already gone */
+                    }
+                  }
+                  gitServer.close(() => done());
+                });
+              }),
+          });
+        },
+        (err) => {
+          gitServer.close(() => reject(err));
+        },
+      );
     });
   });
 }
 
-export function issueTicketHttp(proxyUrl, handle) {
+function ticketRequest(ticketSock, path, payload) {
   return new Promise((resolve) => {
-    let target;
-    try {
-      const base = String(proxyUrl || "");
-      target = new URL("/ticket", base.endsWith("/") ? base : `${base}/`);
-    } catch {
+    const sock = String(ticketSock || "").trim();
+    if (sock.startsWith("http://") || sock.startsWith("https://")) {
+      resolve({ ok: false, reason: "gateway_only", ticket: null });
+      return;
+    }
+    if (!sock) {
       resolve({ ok: false, reason: "no_proxy", ticket: null });
       return;
     }
-    const body = JSON.stringify({ handle: String(handle || "") });
+    const body = JSON.stringify(payload);
     const req = http.request(
       {
-        hostname: target.hostname,
-        port: target.port || 80,
-        path: `${target.pathname}${target.search}`,
+        socketPath: sock,
+        path,
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -305,10 +408,14 @@ export function issueTicketHttp(proxyUrl, handle) {
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
           try {
-            const json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+            if (path === "/revoke") {
+              resolve({ ok: res.statusCode === 200, reason: json.reason || null });
+              return;
+            }
             const ticket = String(json.ticket || "");
             if (res.statusCode === 200 && ticket.startsWith("tkt_")) {
-              resolve({ ok: true, reason: null, ticket, handle: json.handle || handle });
+              resolve({ ok: true, reason: null, ticket, handle: json.handle || payload.handle });
               return;
             }
             resolve({ ok: false, reason: json.reason || "unwrap_empty", ticket: null });
@@ -327,6 +434,14 @@ export function issueTicketHttp(proxyUrl, handle) {
   });
 }
 
+export function issueTicketHttp(ticketSock, handle) {
+  return ticketRequest(ticketSock, "/ticket", { handle: String(handle || "") });
+}
+
+export function revokeTicketHttp(ticketSock, ticket) {
+  return ticketRequest(ticketSock, "/revoke", { ticket: String(ticket || "") });
+}
+
 export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = false } = {}) {
   if (typeof issueTicket === "function") {
     const out = await issueTicket(handle);
@@ -336,8 +451,9 @@ export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = 
     }
     return { ok: false, reason: out?.reason || "unwrap_empty", ticket: null };
   }
-  const url = credentialProxyUrl(env);
-  if (url) return issueTicketHttp(url, handle);
+  const sock = credentialTicketSock(env);
+  if (sock) return issueTicketHttp(sock, handle);
+  if (credentialProxyUrl(env)) return { ok: false, reason: "no_ticket_sock", ticket: null };
   if (testSeam) return { ok: true, reason: "test_seam", ticket: TEST_TICKET };
   return { ok: false, reason: "no_proxy", ticket: null };
 }

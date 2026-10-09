@@ -45,7 +45,7 @@ import {
   verifyFrozenManifest,
 } from "../../shared/publish.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
-import { credentialProxyUrl, resolveApplyTicket } from "../../shared/credential_proxy.js";
+import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
@@ -554,13 +554,14 @@ export async function handleRun({
       return refuseEgress();
     }
     const proxyUrl = credentialProxyUrl(env) || undefined;
+    const ticketSock = credentialTicketSock(env) || undefined;
     const built = await buildPublishCommit({
       repoDir,
       dest,
       command_id: commandId,
       paths: frozen.manifest,
       fetchDest: (ctx) =>
-        (destFetch || githubFetchRef)(fetchIssued.ticket, { ...ctx, proxyUrl }),
+        (destFetch || githubFetchRef)(fetchIssued.ticket, { ...ctx, proxyUrl, ticketSock }),
     });
     if (!built.ok) {
       return refuseEgress();

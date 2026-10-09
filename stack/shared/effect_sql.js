@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 // SQL adapter: freeze is a canonical statement plus bound params. Dest is a
-// resource name, never a DSN. apply CAS-updates a version token. The broker
-// does not parse SQL. The standing DSN (if any) stays in the credential proxy.
+// resource name, never a DSN. The broker mints sql.update grants and does not
+// parse SQL. apply is not wired. The standing DSN (if any) stays in the
+// credential proxy.
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 
-import { APPLY_STATUS, EFFECT_TYPE, canonicalDest, destLooksLikeSecret } from "./effect_grant.js";
+import { EFFECT_TYPE, canonicalDest, destLooksLikeSecret } from "./effect_grant.js";
 
 export const SQL_EMPTY = "0".repeat(40);
 
@@ -66,38 +67,7 @@ export function sqlPrecondition(dbPath, dest) {
   }
 }
 
-export function applySql({ dbPath, dest, precondition, sql, params = [], ticket }) {
-  if (!String(ticket || "").startsWith("tkt_")) {
-    return { ok: false, reason: "no_ticket", status: null };
-  }
-  const frozen = freezeSql({ sql, params });
-  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
-  const canon = canonicalDest({ dest, effect_type: EFFECT_TYPE.sqlUpdate }, null);
-  if (!canon) return { ok: false, reason: "bad_dest", status: null };
-  const db = openEffects(dbPath);
-  try {
-    const row = db.prepare("SELECT version FROM gas_effect WHERE resource = ?").get(canon.resource);
-    const have = row?.version || SQL_EMPTY;
-    if (have !== String(precondition || "")) {
-      return { ok: false, reason: "stale_dest", status: APPLY_STATUS.stale };
-    }
-    const next = sha256(`${frozen.canonical}|${have}`);
-    if (!row) {
-      db.prepare("INSERT INTO gas_effect(resource, body, version) VALUES(?, ?, ?)").run(
-        canon.resource,
-        frozen.canonical,
-        next,
-      );
-    } else {
-      const info = db
-        .prepare("UPDATE gas_effect SET body = ?, version = ? WHERE resource = ? AND version = ?")
-        .run(frozen.canonical, next, canon.resource, have);
-      if (info.changes !== 1) {
-        return { ok: false, reason: "stale_dest", status: APPLY_STATUS.stale };
-      }
-    }
-    return { ok: true, reason: null, status: APPLY_STATUS.applied, version: next };
-  } finally {
-    db.close();
-  }
+/** Broker mints sql.update grants. This adapter does not execute SQL. */
+export function applySql(_args = {}) {
+  return { ok: false, reason: "not_wired", status: null };
 }

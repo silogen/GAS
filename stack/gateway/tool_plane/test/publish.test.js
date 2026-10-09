@@ -567,6 +567,10 @@ test("grant id is a digest of the tuple; validity is descriptor-stamped", () => 
   const until = stampValidity(now, descriptorFor("git.push"), now + 10);
   assert.equal(until, now + GIT_PUSH_VALID_FOR_MS / 1000);
   assert.equal(stampValidity(0, descriptorFor("git.push"), now), now + GIT_PUSH_VALID_FOR_MS / 1000);
+  assert.equal(
+    stampValidity(now + 10_000, descriptorFor("git.push"), now),
+    now + GIT_PUSH_VALID_FOR_MS / 1000,
+  );
   assert.equal(stampValidity(now, {}), null);
 });
 

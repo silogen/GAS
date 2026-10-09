@@ -4,13 +4,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 
 import {
-  APPLY_STATUS,
   EFFECT_TYPE,
   FILE_WRITE_DESCRIPTOR,
   MAIL_SEND_DESCRIPTOR,
@@ -63,6 +62,11 @@ test("canonical dest refuses DSNs and git-shaped sql rows", () => {
   );
   assert.equal(destLooksLikeSecret("postgres://u:p@h/db"), true);
   assert.equal(destLooksLikeSecret("orders"), false);
+  assert.equal(destLooksLikeSecret("gho_standingtoken"), true);
+  assert.equal(destLooksLikeSecret("ghu_standingtoken"), true);
+  assert.equal(destLooksLikeSecret("ghs_standingtoken"), true);
+  assert.equal(destLooksLikeSecret("ghr_standingtoken"), true);
+  assert.equal(destLooksLikeSecret("github_pat_standing"), true);
 });
 
 test("ledger mints sql/file/mail; git-shaped sql and mail without a named human fail", async () => {
@@ -135,130 +139,59 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
   }
 });
 
-test("file apply CAS-writes; stale dest does not land", async () => {
+test("file/sql/mail apply is not_wired; freeze still hashes and DROP still refuses", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fx-file-"));
   try {
     const dest = { path: "out/MARKER" };
     const frozen = freezeFile("vm-only\n");
-    const first = applyFile({
+    assert.equal(frozen.ok, true);
+    const fileOut = applyFile({
       destRoot: dir,
       dest,
       precondition: FILE_EMPTY,
       bytes: "vm-only\n",
       ticket: "tkt_file",
     });
-    assert.equal(first.ok, true);
-    assert.equal(first.status, APPLY_STATUS.applied);
-    assert.equal(await readFile(join(dir, "out/MARKER"), "utf8"), "vm-only\n");
-    const stale = applyFile({
-      destRoot: dir,
-      dest,
-      precondition: FILE_EMPTY,
-      bytes: "other\n",
-      ticket: "tkt_file",
-    });
-    assert.equal(stale.ok, false);
-    assert.equal(stale.reason, "stale_dest");
-    assert.equal(await readFile(join(dir, "out/MARKER"), "utf8"), "vm-only\n");
-    const replay = applyFile({
-      destRoot: dir,
-      dest,
-      precondition: frozen.hash,
-      bytes: "vm-only\n",
-      ticket: "tkt_file",
-    });
-    assert.equal(replay.ok, true);
-    assert.equal(applyFile({ destRoot: dir, dest, precondition: FILE_EMPTY, bytes: "x", ticket: "ghp_no" }).ok, false);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("sql apply CAS-updates a version token; DSN dest and DROP refuse", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-sql-"));
-  const dbPath = join(dir, "dest.db");
-  try {
+    assert.equal(fileOut.ok, false);
+    assert.equal(fileOut.reason, "not_wired");
+    assert.notEqual(fileOut.reason, "no_ticket");
+    assert.equal(
+      applyFile({ destRoot: dir, dest, precondition: FILE_EMPTY, bytes: "x", ticket: "ghp_no" }).reason,
+      "not_wired",
+    );
     assert.equal(freezeSql({ sql: "DROP TABLE orders" }).ok, false);
     assert.equal(freezeSql({ sql: "UPDATE orders SET n=1; DROP TABLE x" }).ok, false);
-    const frozen = freezeSql({ sql: "UPDATE orders SET n = ?", params: [1] });
-    assert.equal(frozen.ok, true);
-    const dest = { resource: "orders" };
-    const pre = sqlPrecondition(dbPath, dest);
+    const sqlFrozen = freezeSql({ sql: "UPDATE orders SET n = ?", params: [1] });
+    assert.equal(sqlFrozen.ok, true);
+    const pre = sqlPrecondition(join(dir, "dest.db"), { resource: "orders" });
     assert.equal(pre.precondition, SQL_EMPTY);
-    const first = applySql({
-      dbPath,
-      dest,
+    const sqlOut = applySql({
+      dbPath: join(dir, "dest.db"),
+      dest: { resource: "orders" },
       precondition: SQL_EMPTY,
       sql: "UPDATE orders SET n = ?",
       params: [1],
       ticket: "tkt_sql",
     });
-    assert.equal(first.ok, true);
-    assert.equal(first.status, APPLY_STATUS.applied);
-    const stale = applySql({
-      dbPath,
-      dest,
-      precondition: SQL_EMPTY,
-      sql: "UPDATE orders SET n = ?",
-      params: [2],
-      ticket: "tkt_sql",
+    assert.equal(sqlOut.ok, false);
+    assert.equal(sqlOut.reason, "not_wired");
+    assert.notEqual(sqlOut.reason, "no_ticket");
+    const mailFrozen = freezeMail({ subject: "pub", body: "ok" });
+    assert.equal(mailFrozen.ok, true);
+    const mailOut = applyMail({
+      dest: { to: "alice@amd.com" },
+      named_approver: "alice@amd.com",
+      subject: "pub",
+      body: "ok",
+      ticket: "tkt_mail",
+      transport: () => ({ ok: true }),
     });
-    assert.equal(stale.reason, "stale_dest");
-    const next = sqlPrecondition(dbPath, dest);
-    const second = applySql({
-      dbPath,
-      dest,
-      precondition: next.precondition,
-      sql: "UPDATE orders SET n = ?",
-      params: [2],
-      ticket: "tkt_sql",
-    });
-    assert.equal(second.ok, true);
-    assert.equal(
-      applySql({
-        dbPath,
-        dest: { resource: "postgres://u:p@h/db" },
-        precondition: SQL_EMPTY,
-        sql: "UPDATE orders SET n = ?",
-        params: [1],
-        ticket: "tkt_sql",
-      }).ok,
-      false,
-    );
+    assert.equal(mailOut.ok, false);
+    assert.equal(mailOut.reason, "not_wired");
+    assert.notEqual(mailOut.reason, "no_ticket");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test("mail apply needs a named human and a ticket; transport never sees a password", async () => {
-  const frozen = freezeMail({ subject: "pub", body: "ok" });
-  assert.equal(frozen.ok, true);
-  let seen;
-  const refuse = applyMail({
-    dest: { to: "alice@amd.com" },
-    named_approver: "ops",
-    subject: "pub",
-    body: "ok",
-    ticket: "tkt_mail",
-    transport: () => ({ ok: true }),
-  });
-  assert.equal(refuse.reason, "named_human_required");
-  const sent = applyMail({
-    dest: { to: "alice@amd.com" },
-    named_approver: "alice@amd.com",
-    subject: "pub",
-    body: "ok",
-    ticket: "tkt_mail",
-    transport: (args) => {
-      seen = args;
-      return { ok: true };
-    },
-  });
-  assert.equal(sent.ok, true);
-  assert.equal(sent.status, APPLY_STATUS.applied);
-  assert.equal(seen.to, "alice@amd.com");
-  assert.equal(seen.ticket, "tkt_mail");
-  assert.equal(JSON.stringify(seen).includes("password"), false);
 });
 
 test("broker.js does not learn SQL or SMTP", () => {

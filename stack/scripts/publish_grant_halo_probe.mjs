@@ -88,11 +88,12 @@ function startProxy(secret) {
     child.stdout.on("data", (c) => {
       chunks.push(c);
       const text = Buffer.concat(chunks).toString("utf8");
-      const m = text.match(/PROXY_READY (\S+)/);
-      if (m && !ready) {
+      const url = text.match(/PROXY_READY (\S+)/);
+      const sock = text.match(/TICKET_SOCK (\S+)/);
+      if (url && sock && !ready) {
         ready = true;
         clearTimeout(timer);
-        resolve({ url: m[1], child });
+        resolve({ url: url[1], ticketSock: sock[1], child });
       }
     });
     child.stderr.on("data", (c) => process.stderr.write(c));
@@ -134,6 +135,7 @@ const env = {
   GATEWAY_PUBLISH_REF: "main",
   GATEWAY_PUBLISH_WORKDIR: workdir,
   GATEWAY_CREDENTIAL_PROXY: proxy.url,
+  GATEWAY_CREDENTIAL_TICKET_SOCK: proxy.ticketSock,
   AXIS_POLICY_DIR: POLICY.AXIS_POLICY_DIR,
 };
 delete env.GITHUB_PAT;

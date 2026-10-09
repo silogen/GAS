@@ -140,7 +140,7 @@ export function destLooksLikeSecret(value) {
     /mysql:\/\//i.test(s) ||
     /mongodb:\/\//i.test(s) ||
     /smtps?:\/\//i.test(s) ||
-    /\bghp_/i.test(s) ||
+    /\bgh[pousr]_/i.test(s) ||
     /github_pat_/i.test(s) ||
     /password=/i.test(s) ||
     /\/\/[^/\s]+:[^/\s]+@/i.test(s)
@@ -197,12 +197,15 @@ export function parseApplyReceipt(raw) {
   return out;
 }
 
-/** Window from freeze (or now). Caller-supplied valid_until is ignored. */
+/** Window from freeze (or now). Future frozen_at cannot extend past now.
+ *  Caller-supplied valid_until is ignored. Broker stamps this, not apply. */
 export function stampValidity(frozen_at, descriptor, now = Date.now() / 1000) {
   const ms = Number(descriptor?.valid_for_ms);
   if (!Number.isFinite(ms) || ms <= 0) return null;
-  const origin = Number(frozen_at) > 0 ? Number(frozen_at) : Number(now);
-  if (!Number.isFinite(origin) || origin <= 0) return null;
+  const clock = Number(now);
+  if (!Number.isFinite(clock) || clock <= 0) return null;
+  const frozen = Number(frozen_at);
+  const origin = Number.isFinite(frozen) && frozen > 0 ? Math.min(frozen, clock) : clock;
   return origin + ms / 1000;
 }
 

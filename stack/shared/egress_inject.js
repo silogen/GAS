@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { egressHasAudience } from "./catalog.js";
+import { credentialTicketSock, revokeTicketHttp } from "./credential_proxy.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 
 const SAFE_REF = /^[A-Za-z0-9._/@:+~-]+$/;
@@ -75,14 +76,33 @@ export function standingUnwrap(_audience, _env = process.env) {
 function gitProxyArgs(proxyUrl) {
   const url = String(proxyUrl || "").trim().replace(/\/$/, "");
   if (!url) return [];
+  // insteadOf rewrites https://<host>/ to the proxy /tls/<host>/ path.
+  // Empty http(s).proxy clears a user/env proxy so git does not send
+  // absolute-form URLs through this process (double-pass 401). SSH remotes
+  // are not https:// and are not rewritten.
   return [
     "-c",
-    `http.proxy=${url}`,
+    "http.proxy=",
     "-c",
-    `https.proxy=${url}`,
+    "https.proxy=",
     "-c",
     `url.${url}/tls/.insteadOf=https://`,
   ];
+}
+
+function cleanupTicket(ticket, { revokeTicket, ticketSock } = {}) {
+  if (!String(ticket || "").startsWith("tkt_")) return Promise.resolve();
+  if (typeof revokeTicket === "function") return Promise.resolve(revokeTicket(ticket));
+  const sock = String(ticketSock || credentialTicketSock() || "").trim();
+  if (!sock) return Promise.resolve();
+  return revokeTicketHttp(sock, ticket);
+}
+
+function afterGit(ticket, opts, result) {
+  return cleanupTicket(ticket, opts).then(
+    () => result,
+    () => result,
+  );
 }
 
 function writeAskpass() {
@@ -162,11 +182,24 @@ export function interpretPushPorcelain({ code, stdout, stderr } = {}, ref) {
  * Fetch only the grant dest ref into `tipRef` (default `refs/gas-dest/tip`).
  * `remote` is the grant URL. The `+` updates that local pointer; it is not a force-push of dest.
  */
-export function githubFetchRef(ticket, { cwd, remote, ref, tipRef = DEFAULT_DEST_TIP, proxyUrl, execFileImpl = execFile } = {}) {
+export function githubFetchRef(
+  ticket,
+  {
+    cwd,
+    remote,
+    ref,
+    tipRef = DEFAULT_DEST_TIP,
+    proxyUrl,
+    ticketSock,
+    revokeTicket,
+    execFileImpl = execFile,
+  } = {},
+) {
+  const opts = { ticketSock, revokeTicket };
   const dst = qualifyHeadsRef(ref);
   const tip = String(tipRef || DEFAULT_DEST_TIP);
   if (!remote || !SAFE_REF.test(String(remote)) || String(remote).startsWith("-")) {
-    return Promise.resolve({
+    return afterGit(ticket, opts, {
       code: 1,
       stdout: "",
       stderr: "publish grant dest missing",
@@ -181,7 +214,7 @@ export function githubFetchRef(ticket, { cwd, remote, ref, tipRef = DEFAULT_DEST
     tip.startsWith("-") ||
     !String(ticket || "").startsWith("tkt_")
   ) {
-    return Promise.resolve({
+    return afterGit(ticket, opts, {
       code: 1,
       stdout: "",
       stderr: "publish grant dest missing",
@@ -207,13 +240,13 @@ export function githubFetchRef(ticket, { cwd, remote, ref, tipRef = DEFAULT_DEST
         } catch {
           /* already gone */
         }
-        resolve({
+        afterGit(ticket, opts, {
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
           stdout: stdout || "",
           stderr: stderr || "",
           stdoutRaw: stdout || "",
           stderrRaw: stderr || "",
-        });
+        }).then(resolve);
       },
     );
   });
@@ -221,13 +254,25 @@ export function githubFetchRef(ticket, { cwd, remote, ref, tipRef = DEFAULT_DEST
 
 export function githubPushForward(
   ticket,
-  { cwd, remote, ref, sha, expected_old, proxyUrl, execFileImpl = execFile } = {},
+  {
+    cwd,
+    remote,
+    ref,
+    sha,
+    expected_old,
+    proxyUrl,
+    ticketSock,
+    revokeTicket,
+    execFileImpl = execFile,
+  } = {},
 ) {
+  const opts = { ticketSock, revokeTicket };
   const dst = qualifyHeadsRef(ref);
   const expect = String(expected_old || "");
-  // Explicit --force-with-lease=<ref>:<expect> only. Empty dest stores zeros on
-  // the grant (wire old-id); porcelain empty expect after the colon is the
-  // documented "ref must not exist" spelling of that CAS.
+  // Explicit --force-with-lease=<ref>:<expect> only. Never the bare form: a
+  // main-only clone has no tracking ref, so bare lease compares nothing and
+  // is disarmed. Empty dest stores zeros on the grant (wire old-id); porcelain
+  // empty expect after the colon is the documented "ref must not exist" CAS.
   const leaseExpect = /^0+$/.test(expect) ? "" : expect;
   if (
     !remote ||
@@ -237,7 +282,7 @@ export function githubPushForward(
     !SAFE_SHA.test(expect) ||
     !String(ticket || "").startsWith("tkt_")
   ) {
-    return Promise.resolve({
+    return afterGit(ticket, opts, {
       code: 1,
       stdout: "",
       stderr: "publish grant dest, sha, expected_old, or ticket missing",
@@ -273,7 +318,7 @@ export function githubPushForward(
         } catch {
           /* already gone */
         }
-        resolve({
+        afterGit(ticket, opts, {
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
           stdout: stdout || "",
           stderr: stderr || "",
@@ -281,7 +326,7 @@ export function githubPushForward(
           stderrRaw: stderr || "",
           timedOut: Boolean(err && err.killed),
           durationMs: 0,
-        });
+        }).then(resolve);
       },
     );
   });

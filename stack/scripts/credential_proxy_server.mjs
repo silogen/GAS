@@ -26,3 +26,4 @@ const proxy = await startCredentialProxy({
   handle: GITHUB_CREDENTIAL_HANDLE,
 });
 console.log(`PROXY_READY ${proxy.url}`);
+console.log(`TICKET_SOCK ${proxy.ticketSock}`);

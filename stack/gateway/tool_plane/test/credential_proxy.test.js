@@ -5,13 +5,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { readFileSync } from "node:fs";
 
 import { GITHUB_CREDENTIAL_HANDLE } from "../../../shared/effect_grant.js";
 import {
   CredentialVault,
+  PROXY_TLS_HOST,
   TEST_TICKET,
+  isProxyTlsHost,
   issueTicketHttp,
   resolveApplyTicket,
+  revokeTicketHttp,
   startCredentialProxy,
   swapAuthHeader,
 } from "../../../shared/credential_proxy.js";
@@ -31,6 +35,17 @@ test("vault issues tickets that are not the secret; redeem stays in the vault", 
   assert.equal(vault.issueTicket("cred://other").ok, false);
 });
 
+test("ticket is a bearer for its TTL; redeem does not authenticate the git child", () => {
+  const vault = new CredentialVault({ ttlMs: 60_000 });
+  vault.put(GITHUB_CREDENTIAL_HANDLE, "ghp_standing");
+  const issued = vault.issueTicket(GITHUB_CREDENTIAL_HANDLE);
+  assert.equal(vault.redeem(issued.ticket).ok, true);
+  assert.equal(vault.redeem(issued.ticket).ok, true);
+  vault.revoke(issued.ticket);
+  assert.equal(vault.redeem(issued.ticket).ok, false);
+  assert.equal(vault.redeem(issued.ticket).reason, "unknown_ticket");
+});
+
 test("swapAuthHeader rewrites Basic ticket to the standing secret", () => {
   const vault = new CredentialVault();
   vault.put(GITHUB_CREDENTIAL_HANDLE, "ghp_standing");
@@ -42,68 +57,144 @@ test("swapAuthHeader rewrites Basic ticket to the standing secret", () => {
   assert.equal(swapAuthHeader(junk, vault), null);
 });
 
-test("credential proxy issues tickets over HTTP and never returns the PAT", async () => {
+test("PROXY_TLS_HOST is a compile-time github.com with no env override", () => {
+  assert.equal(PROXY_TLS_HOST, "github.com");
+  process.env.GATEWAY_PROXY_TLS_HOST = "evil.example";
+  process.env.CREDENTIAL_PROXY_ALLOW = "evil.example";
+  try {
+    assert.equal(isProxyTlsHost("github.com"), true);
+    assert.equal(isProxyTlsHost("evil.example"), false);
+    assert.equal(isProxyTlsHost("www.github.com"), false);
+    const src = readFileSync(new URL("../../../shared/credential_proxy.js", import.meta.url), "utf8");
+    assert.match(src, /export const PROXY_TLS_HOST = "github.com"/);
+    assert.doesNotMatch(src, /GATEWAY_PROXY_TLS|ALLOWED_HOST|PROXY_ALLOW|TLS_HOST_OVERRIDE/);
+    const serverSrc = readFileSync(new URL("../../../scripts/credential_proxy_server.mjs", import.meta.url), "utf8");
+    assert.doesNotMatch(serverSrc, /lookup|ALLOWED_HOST|PROXY_ALLOW|pipeUpstream/);
+  } finally {
+    delete process.env.GATEWAY_PROXY_TLS_HOST;
+    delete process.env.CREDENTIAL_PROXY_ALLOW;
+  }
+});
+
+test("unix socket mints tickets; TCP /ticket does not", async () => {
   const proxy = await startCredentialProxy({ secret: "ghp_standing" });
   try {
-    const issued = await issueTicketHttp(proxy.url, GITHUB_CREDENTIAL_HANDLE);
+    const tcp = await issueTicketHttp(proxy.url, GITHUB_CREDENTIAL_HANDLE);
+    assert.equal(tcp.ok, false);
+    assert.equal(tcp.reason, "gateway_only");
+    const body = JSON.stringify({ handle: GITHUB_CREDENTIAL_HANDLE });
+    const tcpStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: new URL(proxy.url).port,
+          path: "/ticket",
+          method: "POST",
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        },
+      );
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(tcpStatus, 403);
+    const issued = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE);
     assert.equal(issued.ok, true);
     assert.match(issued.ticket, /^tkt_/);
     assert.equal(JSON.stringify(issued).includes("ghp_standing"), false);
-    const bad = await issueTicketHttp(proxy.url, "cred://evil");
+    const bad = await issueTicketHttp(proxy.ticketSock, "cred://evil");
     assert.equal(bad.ok, false);
   } finally {
     await proxy.close();
   }
 });
 
-test("HTTP proxy swaps ticket Authorization; origin sees PAT, caller does not", async () => {
-  const seen = [];
-  const origin = http.createServer((req, res) => {
-    seen.push(req.headers.authorization || "");
-    res.writeHead(200, { "content-type": "text/plain" });
-    res.end("ok");
+async function proxyHop(proxy, ticket, path) {
+  const auth = `Basic ${Buffer.from(`x-access-token:${ticket}`).toString("base64")}`;
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: new URL(proxy.url).port,
+        path,
+        method: "GET",
+        headers: { authorization: auth },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      },
+    );
+    req.on("error", reject);
+    req.end();
   });
-  await new Promise((resolve) => origin.listen(0, "127.0.0.1", resolve));
-  const originPort = origin.address().port;
-  const proxy = await startCredentialProxy({ secret: "ghp_standing" });
+}
+
+test("handleProxy forwards github.com and refuses another host on the same /tls/ path", async () => {
+  const seen = [];
+  const proxy = await startCredentialProxy({
+    secret: "ghp_standing",
+    pipeUpstream: (req, res, spec) => {
+      seen.push(spec);
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    },
+  });
   try {
-    const issued = await issueTicketHttp(proxy.url, GITHUB_CREDENTIAL_HANDLE);
-    const proxyPort = new URL(proxy.url).port;
-    const auth = `Basic ${Buffer.from(`x-access-token:${issued.ticket}`).toString("base64")}`;
-    await new Promise((resolve, reject) => {
-      const req = http.request(
-        {
-          hostname: "127.0.0.1",
-          port: proxyPort,
-          path: `http://127.0.0.1:${originPort}/info/refs`,
-          method: "GET",
-          headers: { authorization: auth, host: `127.0.0.1:${originPort}` },
-        },
-        (res) => {
-          res.resume();
-          res.on("end", resolve);
-        },
-      );
-      req.on("error", reject);
-      req.end();
-    });
+    const issued = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE);
+    assert.equal(await proxyHop(proxy, issued.ticket, "/tls/evil.test/info/refs"), 403);
+    assert.equal(seen.length, 0);
+    assert.equal(await proxyHop(proxy, issued.ticket, "/tls/github.com/info/refs"), 200);
     assert.equal(seen.length, 1);
+    assert.equal(seen[0].hostname, "github.com");
+    assert.equal(seen[0].port, 443);
     assert.equal(
-      seen[0],
+      seen[0].headers.authorization,
       `Basic ${Buffer.from("x-access-token:ghp_standing").toString("base64")}`,
     );
-    assert.equal(seen[0].includes(issued.ticket), false);
+    assert.equal(await proxyHop(proxy, issued.ticket, "http://127.0.0.1:9/info/refs"), 404);
+    assert.equal(seen.length, 1);
   } finally {
     await proxy.close();
-    await new Promise((resolve) => origin.close(resolve));
   }
 });
 
-test("resolveApplyTicket ignores GITHUB_PAT and requires a proxy unless test seam", async () => {
+test("same bearer ticket swaps on two github.com hops until revoke", async () => {
+  const seen = [];
+  const proxy = await startCredentialProxy({
+    secret: "ghp_standing",
+    pipeUpstream: (req, res, spec) => {
+      seen.push(spec.hostname);
+      res.writeHead(200);
+      res.end("ok");
+    },
+  });
+  try {
+    const issued = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE);
+    assert.equal(await proxyHop(proxy, issued.ticket, "/tls/github.com/info/refs"), 200);
+    assert.equal(await proxyHop(proxy, issued.ticket, "/tls/github.com/git-upload-pack"), 200);
+    await revokeTicketHttp(proxy.ticketSock, issued.ticket);
+    assert.equal(await proxyHop(proxy, issued.ticket, "/tls/github.com/info/refs"), 401);
+    assert.deepEqual(seen, ["github.com", "github.com"]);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("resolveApplyTicket ignores GITHUB_PAT and requires a ticket sock unless test seam", async () => {
   const env = { GITHUB_PAT: "ghp_standing" };
   const none = await resolveApplyTicket(GITHUB_CREDENTIAL_HANDLE, env);
   assert.equal(none.ok, false);
   assert.equal(none.reason, "no_proxy");
+  const httpOnly = await resolveApplyTicket(GITHUB_CREDENTIAL_HANDLE, {
+    ...env,
+    GATEWAY_CREDENTIAL_PROXY: "http://127.0.0.1:9",
+  });
+  assert.equal(httpOnly.ok, false);
+  assert.equal(httpOnly.reason, "no_ticket_sock");
   const seam = await resolveApplyTicket(GITHUB_CREDENTIAL_HANDLE, env, { testSeam: true });
   assert.equal(seam.ticket, TEST_TICKET);
   assert.notEqual(seam.ticket, "ghp_standing");
