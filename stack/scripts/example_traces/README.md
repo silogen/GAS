@@ -10,9 +10,9 @@ telemetry integration and testing; the gateway does not need it.
 | Scenario | Shows | Needs |
 |---|---|---|
 | `s3` revoke mid-task | the next call refused with `lease_revoked` | frontier key |
-| `s4` session microVM | tool calls in one Firecracker VM per session | frontier key, `--with-microvm` |
+| `s4` session microVM | tool calls in one Firecracker VM per session | frontier key, the session microVM |
 | `s6` admission refused | enforce vs observe on a pipe-to-shell rule | |
-| `s7` router mix and fallback | easy → local, hard → frontier; no key → local | Lemonade, `--with-router` |
+| `s7` router mix and fallback | easy → local, hard → frontier; no key → local | Lemonade, the semantic router |
 
 `s3` and `s4` run the Claude Code e2e scripts in `stack/scripts/`; `s6` runs
 the admission demo; `s7` uses a scripted agent (`drive.mjs`, prompts and tool
@@ -30,12 +30,11 @@ mode, the connector's AMD rules enforcing, and AXIS:
 
 `d2` scripts the model (`shared/testing/fake_anthropic.js`, calls and
 expected verdicts in `turns/d2.json`) and fails if a verdict differs. The hook
-index is a local HEC endpoint. Both need `./install.sh --with-defenseclaw`.
+index is a local HEC endpoint. Both need DefenseClaw.
 
 ## Run
 
-From the repo root, after `./install.sh` (plus `--with-router` and
-`--with-microvm` for the scenarios that need them):
+From the repo root, after `./install.sh`:
 
 ```bash
 source stack/platforms/halo/env.sh
