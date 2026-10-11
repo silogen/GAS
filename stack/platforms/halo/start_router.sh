@@ -46,7 +46,7 @@ case "${1:-}" in
   --stop) stop; echo "router stopped"; exit 0 ;;
 esac
 
-[ -x "$ROUTER_REPO_DIR/bin/router" ] || { echo "router not built; run ./install.sh --with-router" >&2; exit 2; }
+[ -x "$ROUTER_REPO_DIR/bin/router" ] || { echo "router not built; run ./install.sh" >&2; exit 2; }
 
 started=0
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then

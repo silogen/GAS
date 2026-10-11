@@ -13,7 +13,7 @@
 #
 # Scenarios, each skipped when what it needs is missing:
 #   local      router off, Lemonade                     needs Lemonade with a model loaded
-#   router     router on: easy -> local, hard -> claude-* needs ./install.sh --with-router
+#   router     router on: easy -> local, hard -> claude-* needs the router from ./install.sh
 #   frontier   LEMON_FORCE_FRONTIER=1                    needs a frontier key
 #
 # Frontier access (never printed): FRONTIER_UPSTREAM (https://api.anthropic.com),
@@ -77,7 +77,7 @@ for s in $SCENARIOS; do
       [ -n "$LOCAL_MODEL" ] || { echo "== local == skipped: no Lemonade model at $LEMON_UPSTREAM"; result[local]=SKIP; continue; }
       run_scenario local local LEMON_ROUTER=off ;;
     router)
-      [ -x "$ROUTER_REPO_DIR/bin/router" ] || { echo "== router == skipped: ./install.sh --with-router"; result[router]=SKIP; continue; }
+      [ -x "$ROUTER_REPO_DIR/bin/router" ] || { echo "== router == skipped: router not installed (./install.sh)"; result[router]=SKIP; continue; }
       [ -n "$LOCAL_MODEL" ] || { echo "== router == skipped: no Lemonade model"; result[router]=SKIP; continue; }
       out="$(bash "$HALO_DIR/start_router.sh")" || { echo "$out"; result[router]=FAIL; continue; }
       grep -q "already running" <<<"$out" || ROUTER_STARTED=1

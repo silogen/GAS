@@ -54,29 +54,62 @@ How the components fit together is in the
 
 Linux x86_64 (Ubuntu/Debian), no sudo. Tested on AMD Strix Halo (Ryzen AI Max+ 395).
 
-```bash
-git clone https://github.com/silogen/GAS.git && cd GAS
-./install.sh                      # Node 22, Claude Code 2.1.121, Go, Rust, AXIS, npm deps, unit tests
-./install.sh --with-router        # + vLLM Semantic Router and its embedding models (~20 min)
-./install.sh --with-defenseclaw   # + DefenseClaw 0.8.10, for the Claude Code hook
-./install.sh --with-microvm       # + Firecracker, guest kernel and rootfs (~30 min)
-./install.sh --check              # what is installed; installs nothing
-```
-
-`--all` is the three `--with-*` together. Re-running is safe. Node goes to
-`~/.nvm`, everything else to `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are
-not touched. Versions are pinned in
-[`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
-(Rust is rustup stable).
-
 What the box needs first:
 
 | Need | For | If missing |
 |------|-----|------------|
 | git, curl, python3 with venv, gcc, make, pkg-config | the build | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
 | outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
-| [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local tier | `install.sh --check` says whether it is up and which model is loaded |
-| `/dev/kvm` read/write, bubblewrap, docker or podman | `--with-microvm` only | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
+| `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+
+### Install with your coding agent
+
+Paste this into Cursor, Claude Code, Codex or another coding agent that can
+run commands on the machine:
+
+```text
+Install the AMD Deskside Agent Gateway from https://github.com/silogen/GAS on
+this machine. Clone it if it is not here yet, then read the "Install" section of
+its README.md and stack/SETUP.md, and follow them.
+- First run ./install.sh --check and tell me what is installed and what is missing.
+- Ask me one question at a time, e.g. which optional components I want
+  (semantic router, DefenseClaw, session microVM).
+- Run a command only after I approve it. Never run sudo yourself: show me the
+  command and let me run it.
+- Never ask me to paste an API key into the chat. If one is needed, have me
+  type it in my own terminal with `read -rs`.
+- When the install is done, run stack/platforms/halo/smoke.sh in a shell that
+  has sourced stack/platforms/halo/env.sh, and explain the result.
+```
+
+### Install in your terminal
+
+```bash
+git clone https://github.com/silogen/GAS.git && cd GAS
+./install.sh                              # everything; about 10 minutes on a Strix Halo
+source stack/platforms/halo/env.sh        # puts what it installed on PATH, in each new shell
+bash stack/platforms/halo/smoke.sh        # checks the gateway end to end
+```
+
+`install.sh` installs Node 22, Claude Code 2.1.121, Go, Rust, AXIS, the npm
+deps, the semantic router, DefenseClaw and the session microVM, then runs the
+unit tests. If the box lacks what an optional component needs (for the microVM,
+`/dev/kvm`), that component is skipped and the install says what to add.
+
+| Option | Effect |
+|--------|--------|
+| `--no-router` | skip the semantic router and its embedding models |
+| `--no-defenseclaw` | skip DefenseClaw |
+| `--no-microvm` | skip the session microVM (its kernel and rootfs builds take the longest) |
+| `--core` | skip all three |
+| `--check` | show what is installed; install nothing |
+
+Re-running is safe. Node goes to `~/.nvm`, everything else to
+`~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
+shell sources `env.sh`. Versions are pinned in
+[`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
+(Rust is rustup stable).
 
 AXIS is built from a fork (`amd-balatoth/axis` at `b121cf7`) that adds the
 `workspace_read_only` flag the ReadOnly envelope needs
@@ -88,11 +121,8 @@ What each step of the install does, and how to set it up by hand, is in
 
 ## Run it
 
-In every new shell, from the repo root:
-
-```bash
-source stack/platforms/halo/env.sh
-```
+Every command below assumes a shell that has sourced
+`stack/platforms/halo/env.sh`, from the repo root.
 
 **Check the gateway end to end.** `smoke.sh` starts the unified gateway once
 per setting, sends a governed `run` through AXIS and an inference call, and
@@ -143,7 +173,7 @@ Claude Code hook records DefenseClaw's verdict next to each tool call (see the
 [Claude Code test's README](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook)).
 DefenseClaw refuses a data directory with a group- or other-writable parent,
 `$HOME` included: `chmod go-w ~`, or set `DEFENSECLAW_HOME` elsewhere.
-`install.sh --with-defenseclaw` checks this before building.
+`install.sh` checks this, and skips DefenseClaw if it fails.
 
 **Session microVM.** `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/isolation_sandbox/scripts/e2e-firecracker.sh`
 boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and
@@ -272,8 +302,8 @@ This blueprint integrates the following open-source components, each governed by
 | [Lemonade SDK](https://github.com/lemonade-sdk/lemonade) | Local LLM inference server (CPU/APU, GGUF models) | Apache-2.0 |
 | [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) | Per-prompt difficulty-based routing (consult-only) | Apache-2.0 |
 | [gaia](https://github.com/amd/gaia) | AMD agent framework (second MCP host in the gaia demo) | MIT |
-| [DefenseClaw](https://github.com/cisco-ai-defense/defenseclaw) | Optional tool-call verdicts for the Claude Code hook (`--with-defenseclaw`) | Apache-2.0 |
-| [Firecracker](https://github.com/firecracker-microvm/firecracker) | Optional session microVM (`--with-microvm`) | Apache-2.0 |
+| [DefenseClaw](https://github.com/cisco-ai-defense/defenseclaw) | Optional tool-call verdicts for the Claude Code hook | Apache-2.0 |
+| [Firecracker](https://github.com/firecracker-microvm/firecracker) | Optional session microVM | Apache-2.0 |
 | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | Synchronous SQLite bindings for Node.js — audit event sink | MIT |
 
 ---

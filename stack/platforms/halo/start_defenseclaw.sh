@@ -65,7 +65,7 @@ case "${1:-}" in
   --check-perms) check_perms; exit $? ;;
 esac
 
-[ -x "$BIN" ] || { echo "defenseclaw-gateway not built; run ./install.sh --with-defenseclaw" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "defenseclaw-gateway not built; run ./install.sh" >&2; exit 2; }
 preflight || exit 2
 [ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"

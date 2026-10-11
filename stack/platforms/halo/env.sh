@@ -32,7 +32,7 @@ if [ -s "$NVM_DIR/nvm.sh" ]; then
   nvm use "$(. "$HALO_DIR/versions.env" && echo "$NODE_VERSION")" >/dev/null 2>&1 || true
 fi
 
-# Optional components, where install.sh --with-* puts them.
+# Optional components, where install.sh puts them.
 export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
 export MICROVM_ARTIFACTS="${MICROVM_ARTIFACTS:-$HALO_TOOLS/microvm}"
 export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
