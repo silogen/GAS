@@ -20,28 +20,16 @@ set -euo pipefail
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CSI="$(dirname "$(dirname "$HALO_DIR")")"   # .../stack (halo lives under platforms/)
 source "$HALO_DIR/env.sh"
+# Go, AXIS_REPO and AXIS_REF are pinned there; override from the environment.
+source "$HALO_DIR/versions.env"
 
-GO_VERSION="${GO_VERSION:-1.26.4}"
-# Build AXIS from a pinned, validated ref so the build is reproducible and never
-# tracks a moving branch. Override with AXIS_REF/AXIS_REPO.
-#
-# IMPORTANT: the ReadOnly envelope policy requires the `workspace_read_only`
-# FilesystemPolicy flag, which stock ROCm/axis (<=0.3.5) does NOT have — it always
-# grants the cwd read-write and rejects a read-only {workspace}. The flag is added
-# by the fork below (ROCm/axis PR #40, not yet merged upstream). We default to that
-# fork + its head commit so ReadOnly containment works out of the box. Once PR #40
-# merges, switch AXIS_REPO back to https://github.com/ROCm/axis.git and bump AXIS_REF.
-#     PR:     https://github.com/ROCm/axis/pull/40
-#     branch: feature/workspace-read-only
-AXIS_REPO="${AXIS_REPO:-https://github.com/amd-balatoth/axis.git}"
-AXIS_REF="${AXIS_REF:-b121cf7bf6cbeabdf88208285ab4032b9dd31acc}"
 say(){ printf '\n\033[1;36m[halo-setup]\033[0m %s\n' "$*"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 
 mkdir -p "$HALO_TOOLS"/{repos,bin,gopath,gocache}
 chmod 755 "$HALO_TOOLS" "$HALO_TOOLS/bin"   # axis rejects a group/world-writable launcher dir
 
-have node || { echo "FATAL: node not found (expected via nvm)"; exit 2; }
+have node || { echo "FATAL: node not found. Run ./install.sh from the repo root, which installs Node via nvm"; exit 2; }
 # npm ships WITH Node; if it is missing the box has a partial/system Node without
 # npm on PATH. Fail fast here rather than deep inside the first `npm install`.
 have npm || { echo "FATAL: npm not found. Install Node via nvm (bundles npm) so 'npm' is on PATH: https://github.com/nvm-sh/nvm"; exit 2; }

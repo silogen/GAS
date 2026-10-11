@@ -25,19 +25,30 @@ export GOMODCACHE="$HALO_TOOLS/gopath/pkg/mod"
 export RUSTUP_HOME="$HALO_TOOLS/rustup"
 export CARGO_HOME="$HALO_TOOLS/cargo"
 
-# node from nvm (already on the box).
+# Node 22 from nvm (install.sh installs both). Never the system Node.
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+  nvm use 22 >/dev/null 2>&1 || true
+fi
+
+# Optional components, where install.sh --with-* puts them.
+export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
+export MICROVM_ARTIFACTS="${MICROVM_ARTIFACTS:-$HALO_TOOLS/microvm}"
+export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
 
 # PATH: built axis bin dir first, then Go, then Rust/cargo, then the lemonade
 # venv bin (Lemonade is pip-installed into $HALO_TOOLS/lemon-venv on this box
 # because python3-venv/system packages need sudo; the venv provides
 # lemonade-server -> lemonade-server-dev).
-export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:$CARGO_HOME/bin:$HALO_TOOLS/lemon-venv/bin:$PATH"
+export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:$CARGO_HOME/bin:$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
 
-# Lemonade needs an exec-capable temp dir; /tmp is mounted noexec on this box.
-export TMPDIR="${TMPDIR:-$HALO_TOOLS/tmp}"
-mkdir -p "$TMPDIR" 2>/dev/null || true
+# Lemonade needs an exec-capable temp dir. Only when /tmp is noexec: a deep
+# TMPDIR pushes the microVM's unix sockets past the 108-byte limit.
+if [ -z "${TMPDIR:-}" ] && findmnt -no OPTIONS --target /tmp 2>/dev/null | grep -qw noexec; then
+  export TMPDIR="$HALO_TOOLS/tmp"
+  mkdir -p "$TMPDIR" 2>/dev/null || true
+fi
 
 # AXIS: the unprivileged native policy that ships with the repo (Halo target).
 export AXIS_BIN="axis"
