@@ -45,7 +45,7 @@ Validated on **AMD Strix Halo** (Ryzen AI Max+ 395), unprivileged.
 On a Strix Halo deskside (or any Ubuntu/Debian x86_64 box), no sudo:
 
 ```bash
-git clone git@github.com:silogen/GAS.git && cd GAS
+git clone https://github.com/silogen/GAS.git && cd GAS
 ./install.sh                      # Node 22, Claude Code 2.1.121, Go, Rust, AXIS, npm deps, unit tests
 ./install.sh --with-router        # + vLLM Semantic Router and its embedding models (~20 min)
 ./install.sh --with-defenseclaw   # + DefenseClaw 0.8.10, for the Claude Code hook
@@ -55,8 +55,9 @@ git clone git@github.com:silogen/GAS.git && cd GAS
 
 `--all` is the three `--with-*` together. Re-running is safe. Node goes to
 `~/.nvm`, everything else to `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are
-not touched. Every version is pinned in
-[`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env).
+not touched. Versions are pinned in
+[`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
+(Rust is rustup stable).
 
 What the box needs first:
 

@@ -24,7 +24,8 @@ ROUTER_METRICS_PORT="${ROUTER_METRICS_PORT:-18190}"
 CONFIG="${ROUTER_CONFIG:-$(cd "$HALO_DIR/../../.." && pwd)/tests/router_test/config.yaml}"
 RUN_DIR="$HALO_TOOLS/run"; mkdir -p "$RUN_DIR"
 # The router writes router-runtime.json beside its config; keep that out of the checkout.
-cp "$CONFIG" "$RUN_DIR/router-config.yaml"; CONFIG="$RUN_DIR/router-config.yaml"
+cp "$CONFIG" "$RUN_DIR/router-config.yaml" || { echo "cannot copy router config $CONFIG" >&2; exit 2; }
+CONFIG="$RUN_DIR/router-config.yaml"
 PIDFILE="$RUN_DIR/router.pid"; LOG="$RUN_DIR/router.log"
 URL="http://127.0.0.1:$ROUTER_API_PORT"
 

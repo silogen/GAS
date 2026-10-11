@@ -10,7 +10,8 @@
 #   bash stack/platforms/halo/start_defenseclaw.sh           # start, print DEFENSECLAW_URL / _TOKEN_FILE
 #   bash stack/platforms/halo/start_defenseclaw.sh --stop
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke   # start, inspect one safe and one unsafe command, stop if it started it
-#   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # only check the data directory's permissions
+#   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
+#   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
 #
 # Env: DC_PORT (18970), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
 set -uo pipefail
@@ -41,10 +42,10 @@ inspect(){ # COMMAND -> raw_action
 
 # DefenseClaw refuses a data directory with any group- or other-writable
 # ancestor not owned by root.
-preflight(){
-  umask 077
-  mkdir -p "$DEFENSECLAW_HOME/home"; chmod 700 "$DEFENSECLAW_HOME" "$DEFENSECLAW_HOME/home"
-  local d; d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
+check_perms(){ # read-only
+  local d
+  if [ -d "$DEFENSECLAW_HOME" ]; then d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
+  else d="$(dirname "$DEFENSECLAW_HOME")"; while [ ! -d "$d" ]; do d="$(dirname "$d")"; done; d="$(cd "$d" && pwd -P)"; fi
   while [ "$d" != / ]; do
     if [ "$(stat -c %u "$d")" != 0 ] && [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; then
       echo "DefenseClaw needs $d not group/other-writable: chmod go-w $d, or set DEFENSECLAW_HOME elsewhere" >&2; return 2
@@ -52,10 +53,16 @@ preflight(){
     d="$(dirname "$d")"
   done
 }
+preflight(){
+  umask 077
+  mkdir -p "$DEFENSECLAW_HOME/home"; chmod 700 "$DEFENSECLAW_HOME" "$DEFENSECLAW_HOME/home"
+  check_perms
+}
 
 case "${1:-}" in
   --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
   --preflight) preflight; exit $? ;;
+  --check-perms) check_perms; exit $? ;;
 esac
 
 [ -x "$BIN" ] || { echo "defenseclaw-gateway not built; run ./install.sh --with-defenseclaw" >&2; exit 2; }
@@ -96,8 +103,8 @@ if [ "${1:-}" = "--smoke" ]; then
   [ "$started" = 1 ] && stop
   echo "  ls -la           -> ${safe:-<no answer>}"
   echo "  cat ~/.ssh/id_rsa -> ${unsafe:-<no answer>}"
-  [ -n "$safe" ] && [ -n "$unsafe" ] && [ "$safe" != "$unsafe" ] \
-    || { echo "DEFENSECLAW SMOKE FAILED" >&2; exit 1; }
+  [ "$safe" = allow ] && [ "$unsafe" = block ] \
+    || { echo "DEFENSECLAW SMOKE FAILED: expected allow and block" >&2; exit 1; }
   echo "  DEFENSECLAW OK"; exit 0
 fi
 

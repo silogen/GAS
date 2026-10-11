@@ -29,7 +29,7 @@ export CARGO_HOME="$HALO_TOOLS/cargo"
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ -s "$NVM_DIR/nvm.sh" ]; then
   . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
-  nvm use 22 >/dev/null 2>&1 || true
+  nvm use "$(. "$HALO_DIR/versions.env" && echo "$NODE_VERSION")" >/dev/null 2>&1 || true
 fi
 
 # Optional components, where install.sh --with-* puts them.

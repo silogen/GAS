@@ -44,7 +44,9 @@ check(){
   local core_ok=0 v
   echo; echo "Core"
   v="$(node --version 2>/dev/null)"
-  case "$v" in v22.*) row node ok "$v ($(command -v node))" ;; *) row node MISSING "need Node 22 via nvm, found ${v:-none}"; core_ok=1 ;; esac
+  if [ "$v" = "v$NODE_VERSION" ] && [ "$(command -v node)" = "$NVM_DIR/versions/node/v$NODE_VERSION/bin/node" ]; then
+    row node ok "$v ($(command -v node))"
+  else row node MISSING "need Node $NODE_VERSION via nvm, found ${v:-none} ($(command -v node || echo none))"; core_ok=1; fi
   v="$(claude --version 2>/dev/null | awk '{print $1}')"
   [ "$v" = "$CLAUDE_CODE_VERSION" ] && row claude ok "$v" || { row claude MISSING "need $CLAUDE_CODE_VERSION, found ${v:-none}"; core_ok=1; }
   v="$(go version 2>/dev/null | awk '{print $3}')"
@@ -69,7 +71,7 @@ check(){
     row router ok "$v ($ROUTER_REPO_DIR)"
   else row router -- "./install.sh --with-router"; fi
   if [ "$(cat "$HALO_TOOLS/bin/defenseclaw-gateway.version" 2>/dev/null)" = "$DEFENSECLAW_REF" ]; then
-    if v="$(bash "$HALO_DIR/start_defenseclaw.sh" --preflight 2>&1)"; then row defenseclaw ok "$DEFENSECLAW_REF"
+    if v="$(bash "$HALO_DIR/start_defenseclaw.sh" --check-perms 2>&1)"; then row defenseclaw ok "$DEFENSECLAW_REF"
     else row defenseclaw blocked "$v"; fi
   else row defenseclaw -- "./install.sh --with-defenseclaw"; fi
   if [ -x "$MICROVM_ARTIFACTS/firecracker" ] && [ -s "$MICROVM_ARTIFACTS/vmlinux" ] && [ -s "$MICROVM_ARTIFACTS/rootfs.ext4" ]; then

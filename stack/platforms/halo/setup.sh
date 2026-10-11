@@ -87,7 +87,8 @@ say "running unit tests"
 
 # --- AXIS smoke test -------------------------------------------------------
 say "AXIS smoke test (expect ROCM_OK)"
-axis run --policy "$HALO_DIR/axis-policy-native.yaml" -- bash -c 'echo ROCM_OK' 2>/dev/null | grep -q ROCM_OK \
-  && echo "  AXIS OK" || echo "  AXIS SMOKE FAILED — check policy/perms"
+# A stale axisd under $XDG_RUNTIME_DIR/axis makes `axis run` wait forever.
+timeout 30 axis run --policy "$HALO_DIR/axis-policy-native.yaml" -- bash -c 'echo ROCM_OK' </dev/null 2>/dev/null | grep -q ROCM_OK \
+  && echo "  AXIS OK" || { echo "  AXIS SMOKE FAILED — check policy/perms, or a stale daemon in ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/axis" >&2; exit 1; }
 
 say "DONE. Now:  bash $HALO_DIR/run.sh"
