@@ -7,7 +7,8 @@
 // apply reserves a hold; confirm is a second channel; send does not need
 // a live ticket. Fake SMTP proves grant+hold+cap-To, not credential isolation.
 
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,8 +16,8 @@ import { fileURLToPath } from "node:url";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { ENVELOPE } from "../shared/envelope_policy.js";
-import { EFFECT_TYPE } from "../shared/effect_grant.js";
-import { applyMail, freezeMail } from "../shared/effect_mail.js";
+import { APPLY_STATUS, EFFECT_TYPE, MAIL_APPLY_STATUS } from "../shared/effect_grant.js";
+import { applyMail, executeMailGrant, freezeMail } from "../shared/effect_mail.js";
 import {
   exclusiveRename,
   issueMailTicket,
@@ -64,6 +65,13 @@ const catalog = {
   ],
 };
 
+try {
+  await startMailApplier({ catalog });
+  fail("auto smtp");
+} catch (e) {
+  if (!String(e?.message || e).includes("no_smtp")) fail(`no_smtp ${e}`);
+}
+
 const fake = await startFakeSmtp();
 const holdRoot = join(isolate, "hold");
 const applier = await startMailApplier({
@@ -73,6 +81,11 @@ const applier = await startMailApplier({
   holdRoot,
   autoDrain: false,
 });
+if (process.platform === "linux") {
+  if (applier.ticketSock !== join(holdRoot, "applier.sock")) fail("socket not in run dir");
+  if (applier.confirmSock !== join(holdRoot, "confirm.sock")) fail("confirm sock not in run dir");
+  if ((statSync(holdRoot).mode & 0o777) !== 0o700) fail("run dir mode");
+}
 const sink = new SqliteEventSink({ dbPath: join(isolate, "audit.db") });
 sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
 sink.applyLeaseCommand({
@@ -101,6 +114,8 @@ const callerTo = freezeMail({ dest, subject: "halo", body: "halo-mail-hop", to: 
 if (callerTo.reason !== "to_not_allowed") fail(`caller to ${callerTo.reason}`);
 const smtpFreeze = freezeMail({ dest, subject: "halo", body: "halo-mail-hop", smtp: "smtp://x" });
 if (smtpFreeze.reason !== "smtp_not_allowed") fail(`smtp freeze ${smtpFreeze.reason}`);
+const headerSub = freezeMail({ dest, subject: "halo\r\nBcc: eve@amd.com", body: "halo-mail-hop" });
+if (headerSub.reason !== "usage") fail(`subject header ${headerSub.reason}`);
 
 const minted = sink.recordPublishGrant({
   command_id: "C-mail",
@@ -132,17 +147,28 @@ const wrongSlot = sink.recordPublishGrant({
 if (wrongSlot.ok) fail("mint unchecked slot");
 
 const grant_id = minted.grant.grant_id;
-const held = await applyMail({
-  dest,
+const held = await executeMailGrant({
+  grant: minted.grant,
   subject: "halo",
   body: "halo-mail-hop",
-  grant_id,
+  ticketSock: applier.ticketSock,
+  consumeGrant: (id, receipt) => sink.consumePublishGrant(id, receipt),
+});
+if (!held.ok || held.status !== MAIL_APPLY_STATUS.held) fail(`hold ${held.reason}`);
+if (held.status === APPLY_STATUS.applied) fail("hold stamped applied");
+const spent = sink.publishGrant("C-mail");
+if (!spent?.consumed_at) fail("hold did not consume");
+if (spent.apply_receipt?.status !== MAIL_APPLY_STATUS.held) fail(`receipt ${spent.apply_receipt?.status}`);
+if (spent.apply_receipt?.status === APPLY_STATUS.applied) fail("receipt applied");
+if (fake.messages.length !== 0) fail("apply sent");
+const replayGrant = await executeMailGrant({
+  grant: sink.publishGrant("C-mail"),
+  subject: "halo",
+  body: "halo-mail-hop",
   ticketSock: applier.ticketSock,
 });
-if (!held.ok || held.status !== "held") fail(`hold ${held.reason}`);
-if (held.status === "applied") fail("hold stamped applied");
-if (sink.publishGrant("C-mail")?.consumed_at) fail("hold consumed grant");
-if (fake.messages.length !== 0) fail("apply sent");
+if (!replayGrant.ok || replayGrant.reason !== "replay") fail(`execute replay ${replayGrant.reason}`);
+if (replayGrant.status !== MAIL_APPLY_STATUS.held) fail("execute replay status");
 
 const rooted = await applyMail({
   dest,
@@ -163,8 +189,32 @@ const smtpBody = await mailApplierApply(applier.ticketSock, {
   smtp: "smtp://127.0.0.1:25",
 });
 if (smtpBody.reason !== "smtp_not_allowed") fail(`body smtp ${smtpBody.reason}`);
+const extra = await mailApplierApply(applier.ticketSock, {
+  ticket: tkt.ticket,
+  grant_id: "22".repeat(32),
+  subject: "x",
+  body: "y",
+  extra: true,
+});
+if (extra.reason !== "dest_root_not_allowed") fail(`extra key ${extra.reason}`);
 
-const confirmed = await mailApplierConfirm(applier.ticketSock, { grant_id, digest: held.digest });
+if (process.platform === "linux") {
+  const GRANT_F = "44".repeat(32);
+  execFileSync("mkfifo", [join(applier.dirs.held, GRANT_F)]);
+  const fifo = await Promise.race([
+    applyMail({
+      dest,
+      subject: "fifo",
+      body: "fifo",
+      grant_id: GRANT_F,
+      ticketSock: applier.ticketSock,
+    }),
+    new Promise((resolve) => setTimeout(() => resolve({ reason: "hung" }), 1500)),
+  ]);
+  if (fifo.reason !== "not_a_file") fail(`fifo ${fifo.reason}`);
+}
+
+const confirmed = await mailApplierConfirm(applier.confirmSock, { grant_id, digest: held.digest });
 if (!confirmed.ok || confirmed.status !== "confirmed") fail(`confirm ${confirmed.reason}`);
 
 const drained = await applier.drain();
@@ -183,7 +233,10 @@ if (!replaySent.ok || replaySent.status !== "receipted") fail(`replay ${replaySe
 if (replaySent.status === "held") fail("relabeled held");
 if (replaySent.status === "applied") fail("replay applied");
 if (fake.messages.length !== 1) fail("replay resent");
-const badDigest = await mailApplierConfirm(applier.ticketSock, { grant_id, digest: "00".repeat(31) + "\n0" });
+const afterSend = sink.publishGrant("C-mail");
+if (afterSend.apply_receipt?.status !== MAIL_APPLY_STATUS.held) fail("drain relabeled receipt");
+if (afterSend.apply_receipt?.status === APPLY_STATUS.applied) fail("drain stamped applied");
+const badDigest = await mailApplierConfirm(applier.confirmSock, { grant_id, digest: "00".repeat(31) + "\n0" });
 if (badDigest.reason !== "digest_mismatch") fail(`newline digest ${badDigest.reason}`);
 
 const GRANT_Q = "33".repeat(32);
@@ -195,7 +248,7 @@ const inflight = await applyMail({
   ticketSock: applier.ticketSock,
 });
 if (!inflight.ok) fail("inflight hold");
-await mailApplierConfirm(applier.ticketSock, { grant_id: GRANT_Q, digest: inflight.digest });
+await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_Q, digest: inflight.digest });
 exclusiveRename(join(applier.dirs.confirmed, GRANT_Q), join(applier.dirs.attempting, GRANT_Q));
 await applier.close();
 await fake.close();

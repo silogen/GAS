@@ -19,9 +19,10 @@
 //
 // Ticket TTL authorizes reserve only. Confirm converts the hold into
 // durably-recorded authority (occupancy of confirmed/). Send does not
-// redeem a live ticket.
+// redeem a live ticket. Confirm/cancel listen on a second unix socket
+// the gateway never receives. Apply-socket /confirm is operator_only.
 //
-// Four states, directory-per-state, rename the only transition:
+// Six directories, rename the only transition. Send path:
 //   held → confirmed → attempting → receipted
 // Cancel is held|confirmed → canceled. Attempting is the in-flight bucket:
 // the marker is renamed there and the directory fsynced BEFORE the SMTP
@@ -38,12 +39,14 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
   fsyncSync,
   linkSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -53,19 +56,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { assertCatalog, normalizeEgress } from "./catalog.js";
+import { MAIL_APPLY_STATUS } from "./effect_grant.js";
 export { mailSlotOnLease } from "./catalog.js";
 
 export const MAIL_TICKET_TTL_MS = 60 * 1000;
 export const MAIL_HOLD_MS = 30 * 1000;
 export const MAIL_SMTP_TIMEOUT_MS = 10_000;
-export const MAIL_STATES = Object.freeze({
-  held: "held",
-  confirmed: "confirmed",
-  attempting: "attempting",
-  receipted: "receipted",
-  canceled: "canceled",
-  quarantined: "quarantined",
-});
+export const MAIL_STATES = MAIL_APPLY_STATUS;
 
 const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const GRANT_ID = /^[a-f0-9]{64}$/;
@@ -124,11 +121,28 @@ export function holdDigest({ slot, from, to, subject, body, grant_id }) {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-function ticketSockPath() {
+function sockPath(dir, name) {
   if (process.platform === "win32") {
-    return `\\\\.\\pipe\\gas-mail-${randomBytes(8).toString("hex")}`;
+    return `\\\\.\\pipe\\gas-mail-${name.replace(".sock", "")}-${randomBytes(8).toString("hex")}`;
   }
-  return join(tmpdir(), `gas-mail-${randomBytes(8).toString("hex")}.sock`);
+  return join(dir, name);
+}
+
+/** RFC 5321 §4.5.2: a line that is only "." ends DATA. Refuse it at freeze. */
+export function mailBodyForbidden(body) {
+  return /(^|\r\n|\n|\r)\.(\r\n|\n|\r|$)/.test(String(body || ""));
+}
+
+/** RFC 5321 §4.5.2: prepend an extra "." to any line that starts with ".". */
+export function dotStuff(body) {
+  const crlf = String(body || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/\n/g, "\r\n");
+  return crlf
+    .split("\r\n")
+    .map((line) => (line.startsWith(".") ? `.${line}` : line))
+    .join("\r\n");
 }
 
 function sendJson(res, status, body) {
@@ -168,6 +182,26 @@ function rejectRecipients(json) {
 function rejectDestRoot(json) {
   if (!json || typeof json !== "object" || Array.isArray(json)) return false;
   return json.dest_root != null || json.destRoot != null || json.root != null;
+}
+
+const APPLY_KEYS = new Set(["ticket", "slot", "grant_id", "subject", "body"]);
+const TICKET_KEYS = new Set(["slot"]);
+const REVOKE_KEYS = new Set(["ticket"]);
+const CONFIRM_KEYS = new Set(["grant_id", "digest"]);
+const CANCEL_KEYS = new Set(["grant_id", "digest"]);
+
+function unexpectedFields(json, allowed) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return true;
+  return Object.keys(json).some((key) => !allowed.has(key));
+}
+
+function keysFor(url) {
+  if (url === "/ticket" || url.startsWith("/ticket")) return TICKET_KEYS;
+  if (url === "/revoke") return REVOKE_KEYS;
+  if (url === "/confirm") return CONFIRM_KEYS;
+  if (url === "/cancel") return CANCEL_KEYS;
+  if (url === "/apply") return APPLY_KEYS;
+  return null;
 }
 
 function fsyncPath(p) {
@@ -216,13 +250,61 @@ function findState(dirs, grant_id) {
   return null;
 }
 
+function holdOpenFlags() {
+  let flags = fsConstants.O_RDONLY;
+  if (fsConstants.O_NONBLOCK) flags |= fsConstants.O_NONBLOCK;
+  if (fsConstants.O_NOFOLLOW) flags |= fsConstants.O_NOFOLLOW;
+  if (fsConstants.O_CLOEXEC) flags |= fsConstants.O_CLOEXEC;
+  return flags;
+}
+
+function isRegularHold(st) {
+  return (st.mode & fsConstants.S_IFMT) === fsConstants.S_IFREG && st.nlink === 1;
+}
+
+function notAFile() {
+  const err = new Error("not_a_file");
+  err.reason = "not_a_file";
+  return err;
+}
+
+/** O_NONBLOCK + regular file + nlink 1. A FIFO named as grant_id must not hang. */
 function readHold(path) {
+  let fd;
   try {
-    const json = JSON.parse(readFileSync(path, "utf8"));
+    fd = openSync(path, holdOpenFlags());
+  } catch (e) {
+    if (e && (e.code === "ENOENT" || e.code === "ENOTDIR")) return null;
+    throw notAFile();
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!isRegularHold(st)) throw notAFile();
+    const n = Math.min(Number(st.size) || 0, MAX_BODY);
+    const buf = Buffer.alloc(n + 1);
+    const got = readSync(fd, buf, 0, buf.length, 0);
+    const json = JSON.parse(buf.slice(0, got).toString("utf8"));
     if (!json || json.kind !== "hold" || !json.grant_id) return null;
     return json;
-  } catch {
+  } catch (e) {
+    if (e?.reason === "not_a_file") throw e;
     return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      /* */
+    }
+  }
+}
+
+function loadHold(path) {
+  try {
+    const row = readHold(path);
+    return { row, reason: row ? null : "busy" };
+  } catch (e) {
+    if (e?.reason === "not_a_file") return { row: null, reason: "not_a_file" };
+    throw e;
   }
 }
 
@@ -313,7 +395,7 @@ class MailTickets {
 }
 
 function rfc822({ from, to, subject, body }) {
-  return `From: ${from}\r\nTo: ${to}\r\nSubject: ${subject}\r\n\r\n${body}`;
+  return `From: ${from}\r\nTo: ${to}\r\nSubject: ${subject}\r\n\r\n${dotStuff(body)}`;
 }
 
 function attachReplyReader(socket) {
@@ -514,17 +596,21 @@ export function startFakeSmtp(opts = {}) {
 }
 
 function reserveHold(ctx, { grant_id, slot, subject, body }) {
-  const spec = ctx.slots.get(slot);
-  if (!spec) return { ok: false, reason: "unknown_slot" };
-  const found = findState(ctx.dirs, grant_id);
-  if (found) {
-    const row = readHold(found.path);
-    if (!row) return { ok: false, reason: "busy" };
-    if (row.slot !== slot || row.subject !== subject || row.body !== body) {
-      return { ok: false, reason: "conflict" };
+    if (/[\r\n]/.test(String(subject || ""))) return { ok: false, reason: "usage" };
+    if (mailBodyForbidden(body)) return { ok: false, reason: "usage" };
+    const spec = ctx.slots.get(slot);
+    if (!spec) return { ok: false, reason: "unknown_slot" };
+    const found = findState(ctx.dirs, grant_id);
+    if (found) {
+      const loaded = loadHold(found.path);
+      if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
+      const row = loaded.row;
+      if (!row) return { ok: false, reason: "busy" };
+      if (row.slot !== slot || row.subject !== subject || row.body !== body) {
+        return { ok: false, reason: "conflict" };
+      }
+      return { ok: true, reason: null, status: found.state, digest: row.digest, grant_id };
     }
-    return { ok: true, reason: null, status: found.state, digest: row.digest, grant_id };
-  }
   const row = {
     kind: "hold",
     grant_id,
@@ -543,10 +629,11 @@ function reserveHold(ctx, { grant_id, slot, subject, body }) {
     if (e && e.code === "EEXIST") {
       const again = findState(ctx.dirs, grant_id);
       if (!again) return { ok: false, reason: "busy" };
-      const existing = readHold(again.path);
-      if (!existing) return { ok: false, reason: "busy" };
-      if (existing.digest !== row.digest) return { ok: false, reason: "conflict" };
-      return { ok: true, reason: null, status: again.state, digest: existing.digest, grant_id };
+      const existing = loadHold(again.path);
+        if (existing.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
+        if (!existing.row) return { ok: false, reason: "busy" };
+        if (existing.row.digest !== row.digest) return { ok: false, reason: "conflict" };
+        return { ok: true, reason: null, status: again.state, digest: existing.row.digest, grant_id };
     }
     throw e;
   }
@@ -566,7 +653,9 @@ function reserveHold(ctx, { grant_id, slot, subject, body }) {
 function confirmHold(ctx, { grant_id, digest }) {
   const found = findState(ctx.dirs, grant_id);
   if (!found) return { ok: false, reason: "not_found" };
-  const row = readHold(found.path);
+  const loaded = loadHold(found.path);
+  if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
+  const row = loaded.row;
   if (!row || row.digest !== String(digest || "")) {
     return { ok: false, reason: "digest_mismatch" };
   }
@@ -601,7 +690,9 @@ function confirmHold(ctx, { grant_id, digest }) {
 function cancelHold(ctx, { grant_id, digest }) {
   const found = findState(ctx.dirs, grant_id);
   if (!found) return { ok: false, reason: "not_found" };
-  const row = readHold(found.path);
+  const loaded = loadHold(found.path);
+  if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
+  const row = loaded.row;
   if (!row || row.digest !== String(digest || "")) {
     return { ok: false, reason: "digest_mismatch" };
   }
@@ -630,6 +721,7 @@ function eligibleConfirmed(ctx, grant_id) {
   if (!existsSync(p)) return false;
   try {
     const st = statSync(p);
+    if (!isRegularHold(st)) return false;
     return st.mtimeMs + ctx.holdMs <= Date.now();
   } catch {
     return false;
@@ -645,7 +737,16 @@ async function sendOne(ctx, grant_id) {
     return { ok: false, reason: e?.reason || "busy", grant_id };
   }
   fsyncDir(ctx.dirs[MAIL_STATES.attempting]);
-  const row = readHold(attempting);
+  const loaded = loadHold(attempting);
+  if (loaded.reason === "not_a_file") {
+    try {
+      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+    } catch {
+      /* */
+    }
+    return { ok: false, reason: "not_a_file", grant_id };
+  }
+  const row = loaded.row;
   if (!row) {
     try {
       exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
@@ -732,6 +833,14 @@ async function handle(req, res, ctx) {
     sendJson(res, 405, { ok: false, reason: "method" });
     return;
   }
+  if (ctx.channel === "apply" && (url === "/confirm" || url === "/cancel")) {
+    sendJson(res, 403, { ok: false, reason: "operator_only" });
+    return;
+  }
+  if (ctx.channel === "confirm" && url !== "/confirm" && url !== "/cancel") {
+    sendJson(res, 403, { ok: false, reason: "apply_only" });
+    return;
+  }
   let json = {};
   try {
     json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
@@ -748,6 +857,11 @@ async function handle(req, res, ctx) {
     return;
   }
   if (rejectDestRoot(json)) {
+    sendJson(res, 400, { ok: false, reason: "dest_root_not_allowed" });
+    return;
+  }
+  const allowed = keysFor(url);
+  if (allowed && unexpectedFields(json, allowed)) {
     sendJson(res, 400, { ok: false, reason: "dest_root_not_allowed" });
     return;
   }
@@ -821,8 +935,34 @@ async function handle(req, res, ctx) {
     sendJson(res, 400, { ok: false, reason: "no_message" });
     return;
   }
+  if (/[\r\n]/.test(subject) || mailBodyForbidden(body)) {
+    sendJson(res, 400, { ok: false, reason: "usage" });
+    return;
+  }
   const out = reserveHold(ctx, { grant_id, slot: redeemed.slot, subject, body });
   sendJson(res, out.ok ? 200 : 400, out);
+}
+
+function probeSmtp({ host, port, timeoutMs = 2000 }) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host, port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("no_smtp"));
+    }, timeoutMs);
+    const fail = () => {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(new Error("no_smtp"));
+    };
+    socket.once("error", fail);
+    socket.once("data", (chunk) => {
+      clearTimeout(timer);
+      socket.destroy();
+      if (String(chunk).startsWith("220")) resolve();
+      else reject(new Error("no_smtp"));
+    });
+  });
 }
 
 export async function startMailApplier({
@@ -839,12 +979,26 @@ export async function startMailApplier({
   if (slots.size === 0) return Promise.reject(new Error("no_mail_slot"));
   let ownedFake = null;
   let smtpConn = smtp;
-  if (!smtpConn) {
-    ownedFake = await startFakeSmtp(fakeSmtp || {});
+  if (!smtpConn && fakeSmtp) {
+    ownedFake = await startFakeSmtp(fakeSmtp === true ? {} : fakeSmtp);
     smtpConn = { host: ownedFake.host, port: ownedFake.port };
+  }
+  if (!smtpConn?.host || !Number(smtpConn.port)) {
+    return Promise.reject(new Error("no_smtp"));
+  }
+  try {
+    await probeSmtp({ host: smtpConn.host, port: Number(smtpConn.port) });
+  } catch (e) {
+    if (ownedFake) await ownedFake.close();
+    return Promise.reject(e instanceof Error ? e : new Error("no_smtp"));
   }
   const dir = holdRoot || join(tmpdir(), `gas-mail-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* win32 */
+  }
   const dirs = stateDirs(dir);
   const registryPath = join(dir, "registry");
   writeRegistryFile(slots, registryPath);
@@ -862,58 +1016,84 @@ export async function startMailApplier({
     smtp: smtpConn,
   };
   rescanAttempting(ctx);
-  const path = ticketSockPath();
-  if (process.platform !== "win32") {
+  const applyPath = sockPath(dir, "applier.sock");
+  const confirmPath = sockPath(dir, "confirm.sock");
+  const unlinkSock = (p) => {
+    if (process.platform === "win32") return;
     try {
-      unlinkSync(path);
+      unlinkSync(p);
     } catch {
       /* fresh */
     }
-  }
-  const server = http.createServer((req, res) => {
-    handle(req, res, ctx).catch(() => {
+  };
+  unlinkSock(applyPath);
+  unlinkSock(confirmPath);
+  const onRequest = (channel) => (req, res) => {
+    handle(req, res, { ...ctx, channel }).catch(() => {
       if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "applier_failed" });
     });
-  });
+  };
+  const applyServer = http.createServer(onRequest("apply"));
+  const confirmServer = http.createServer(onRequest("confirm"));
   let timer = null;
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(path, () => {
-      try {
-        chmodSync(path, 0o600);
-      } catch {
-        /* win32 */
-      }
-      if (autoDrain) {
-        timer = setInterval(() => {
-          drainMail(ctx).catch(() => {});
-        }, Math.max(20, Math.min(holdMs || 20, 250)));
-        if (typeof timer.unref === "function") timer.unref();
-      }
-      resolve({
-        ticketSock: path,
-        holdRoot: dir,
-        catalog_id,
-        dirs,
-        smtp: smtpConn,
-        fake: ownedFake,
-        drain: () => drainMail(ctx),
-        close: () =>
-          new Promise((done) => {
-            if (timer) clearInterval(timer);
-            server.close(async () => {
-              try {
-                unlinkSync(path);
-              } catch {
-                /* gone */
-              }
-              if (ownedFake) await ownedFake.close();
-              done();
-            });
-          }),
+  const prevUmask = process.platform === "win32" ? null : process.umask(0o077);
+  const listen = (server, path) =>
+    new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(path, () => {
+        try {
+          chmodSync(path, 0o600);
+        } catch {
+          /* win32 */
+        }
+        resolve();
       });
     });
-  });
+  try {
+    await listen(applyServer, applyPath);
+    await listen(confirmServer, confirmPath);
+  } catch (e) {
+    if (prevUmask != null) process.umask(prevUmask);
+    applyServer.close();
+    confirmServer.close();
+    if (ownedFake) await ownedFake.close();
+    return Promise.reject(e);
+  }
+  if (prevUmask != null) process.umask(prevUmask);
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* win32 */
+  }
+  if (autoDrain) {
+    timer = setInterval(() => {
+      drainMail(ctx).catch(() => {});
+    }, Math.max(20, Math.min(holdMs || 20, 250)));
+    if (typeof timer.unref === "function") timer.unref();
+  }
+  const closeOne = (server, path) =>
+    new Promise((done) => {
+      server.close(() => {
+        unlinkSock(path);
+        done();
+      });
+    });
+  return {
+    ticketSock: applyPath,
+    confirmSock: confirmPath,
+    holdRoot: dir,
+    catalog_id,
+    dirs,
+    smtp: smtpConn,
+    fake: ownedFake,
+    drain: () => drainMail(ctx),
+    close: async () => {
+      if (timer) clearInterval(timer);
+      await closeOne(applyServer, applyPath);
+      await closeOne(confirmServer, confirmPath);
+      if (ownedFake) await ownedFake.close();
+    },
+  };
 }
 
 function mailRequest(ticketSock, path, payload, timeout = 20_000) {
@@ -970,32 +1150,27 @@ export function revokeMailTicket(ticketSock, ticket) {
 }
 
 export function mailApplierApply(ticketSock, args = {}) {
-  return mailRequest(ticketSock, "/apply", {
+  const payload = {
     ticket: args.ticket,
     slot: args.slot,
     grant_id: args.grant_id,
     subject: args.subject,
     body: args.body,
-    to: args.to,
-    from: args.from,
-    cc: args.cc,
-    bcc: args.bcc,
-    smtp: args.smtp,
-    dsn: args.dsn,
-    relay: args.relay,
-    dest_root: args.dest_root,
-    destRoot: args.destRoot,
-  });
+  };
+  for (const key of ["to", "from", "cc", "bcc", "smtp", "dsn", "relay", "dest_root", "destRoot", "root", "extra"]) {
+    if (args[key] !== undefined) payload[key] = args[key];
+  }
+  return mailRequest(ticketSock, "/apply", payload);
 }
 
-/** Operator channel. Not called from effect_mail.js. No live ticket. */
-export function mailApplierConfirm(ticketSock, { grant_id, digest } = {}) {
-  return mailRequest(ticketSock, "/confirm", { grant_id, digest });
+/** Operator confirm sock. Not GATEWAY_MAIL_APPLIER_SOCK. Not called from effect_mail.js. */
+export function mailApplierConfirm(confirmSock, { grant_id, digest } = {}) {
+  return mailRequest(confirmSock, "/confirm", { grant_id, digest });
 }
 
-/** Operator channel. Not called from effect_mail.js. No live ticket. */
-export function mailApplierCancel(ticketSock, { grant_id, digest } = {}) {
-  return mailRequest(ticketSock, "/cancel", { grant_id, digest });
+/** Operator confirm sock. Not GATEWAY_MAIL_APPLIER_SOCK. Not called from effect_mail.js. */
+export function mailApplierCancel(confirmSock, { grant_id, digest } = {}) {
+  return mailRequest(confirmSock, "/cancel", { grant_id, digest });
 }
 
 export function mailApplierSock(env = process.env) {

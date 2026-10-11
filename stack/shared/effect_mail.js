@@ -11,11 +11,21 @@
 
 import { createHash } from "node:crypto";
 
-import { EFFECT_TYPE, MAIL_SEND_DESCRIPTOR, canonicalDest, destLooksLikeSecret } from "./effect_grant.js";
+import {
+  APPLY_STATUS,
+  EFFECT_TYPE,
+  MAIL_SEND_DESCRIPTOR,
+  canonicalDest,
+  destLooksLikeSecret,
+  grantExpired,
+  isMailApplyStatus,
+  stampApplyReceipt,
+} from "./effect_grant.js";
 import {
   issueMailTicket,
   mailApplierApply,
   mailApplierSock,
+  mailBodyForbidden,
   revokeMailTicket,
 } from "./mail_applier.js";
 
@@ -53,6 +63,7 @@ export function freezeMail(args = {}) {
   const subject = String(args.subject || "").trim();
   const body = String(args.body || "");
   if (!subject || !body) return { ok: false, reason: "no_message", manifest: [] };
+  if (/[\r\n]/.test(subject) || mailBodyForbidden(body)) return { ok: false, reason: "usage", manifest: [] };
   const canonical = JSON.stringify({ slot: dest.slot, subject, body });
   if (destLooksLikeSecret(canonical)) return { ok: false, reason: "secret_in_mail", manifest: [] };
   const hash = sha256(canonical);
@@ -97,8 +108,16 @@ export async function applyMail(args = {}) {
       subject: frozen.subject,
       body: frozen.body,
     });
-    if (!out?.ok) return { ok: false, reason: out?.reason || "io", status: out?.status || null };
-    if (!out.status) return { ok: false, reason: "unmatched", status: null };
+    if (!out?.ok) {
+      return {
+        ok: false,
+        reason: out?.reason || "io",
+        status: isMailApplyStatus(out?.status) ? out.status : null,
+      };
+    }
+    if (!isMailApplyStatus(out.status) || out.status === APPLY_STATUS.applied) {
+      return { ok: false, reason: "unmatched", status: null };
+    }
     return {
       ok: true,
       reason: null,
@@ -110,4 +129,56 @@ export async function applyMail(args = {}) {
   } finally {
     if (minted) await revokeMailTicket(sock, ticket);
   }
+}
+
+/** Gateway checks before hold. Confirm/send stay off this path.
+ *  Consume stamps a mail hold status, never applied. */
+export async function executeMailGrant({ grant, subject, body, ticketSock, env, consumeGrant } = {}) {
+  if (hasSmtp(grant) || hasSmtp(grant?.dest)) {
+    return { ok: false, reason: "smtp_not_allowed", status: null };
+  }
+  if (hasCallerRecipients(grant) || hasCallerRecipients(grant?.dest)) {
+    return { ok: false, reason: "to_not_allowed", status: null };
+  }
+  if (hasDestRoot(grant) || hasDestRoot(grant?.dest)) {
+    return { ok: false, reason: "dest_root_not_allowed", status: null };
+  }
+  const dest = canonicalDest(grant, MAIL_SEND_DESCRIPTOR);
+  if (!dest || (grant?.effect_type || EFFECT_TYPE.mailSend) !== EFFECT_TYPE.mailSend) {
+    return { ok: false, reason: "invalid_grant", status: null };
+  }
+  if (grant.approval !== "approved") {
+    return { ok: false, reason: "invalid_grant", status: null };
+  }
+  if (grant.consumed_at) {
+    const status = grant.apply_receipt?.status;
+    if (isMailApplyStatus(status)) {
+      return { ok: true, reason: "replay", status };
+    }
+    return { ok: false, reason: "already_consumed", status: null };
+  }
+  if (grantExpired(grant)) {
+    return { ok: false, reason: "grant_expired", status: null };
+  }
+  const frozen = freezeMail({ dest, subject, body });
+  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
+  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
+  if (!want || frozen.hash !== want) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  const held = await applyMail({
+    dest,
+    subject: frozen.subject,
+    body: frozen.body,
+    grant_id: grant.grant_id,
+    ticketSock,
+    env,
+  });
+  if (typeof consumeGrant === "function" && held.ok && isMailApplyStatus(held.status)) {
+    consumeGrant(grant.command_id, stampApplyReceipt(held.status, { summary: held.reason || held.status }));
+  }
+  return held;
 }

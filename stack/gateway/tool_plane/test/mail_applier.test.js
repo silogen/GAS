@@ -4,14 +4,22 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, linkSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { normalizeEgress, proposerView } from "../../../shared/catalog.js";
-import { APPLY_STATUS, EFFECT_TYPE, canonicalDest } from "../../../shared/effect_grant.js";
-import { applyMail, freezeMail } from "../../../shared/effect_mail.js";
+import {
+  APPLY_STATUS,
+  EFFECT_TYPE,
+  MAIL_APPLY_STATUS,
+  canonicalDest,
+  isMailApplyStatus,
+  stampApplyReceipt,
+} from "../../../shared/effect_grant.js";
+import { applyMail, executeMailGrant, freezeMail } from "../../../shared/effect_mail.js";
 import {
   MAIL_STATES,
   exclusiveRename,
@@ -57,6 +65,11 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.throws(() =>
     normalizeEgress([{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: ["a@amd.com", "b@amd.com"] }]),
   );
+  assert.throws(() =>
+    normalizeEgress([
+      { audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com\r\nBcc: eve@amd.com" },
+    ]),
+  );
   const slots = mailSlotsFromCatalog(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
   assert.equal(slots.get("ops-notice").to, "alice@amd.com");
   const mailEgress = [{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com" }];
@@ -75,6 +88,7 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.equal(freezeMail({ subject: "pub", body: "ok" }).reason, "bad_dest");
   assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok", to: "eve@amd.com" }).reason, "to_not_allowed");
   assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok", smtp: "smtp://x" }).reason, "smtp_not_allowed");
+  assert.equal(freezeMail({ dest: { slot: "ops-notice" }, subject: "pub\r\nBcc: eve@amd.com", body: "ok" }).reason, "usage");
   const frozen = freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok" });
   assert.equal(frozen.ok, true);
   assert.match(frozen.hash, /^sha256:/);
@@ -94,11 +108,14 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.equal(adapter.includes("mailApplierConfirm"), false);
   assert.equal(adapter.includes("/confirm"), false);
   assert.equal(adapter.includes("not_wired"), false);
-  assert.equal(adapter.includes("executeMailGrant"), false);
-  assert.equal(adapter.includes("consumeGrant"), false);
-  assert.equal(adapter.includes("APPLY_STATUS"), false);
-  assert.match(adapter, /status: out\.status/);
+  assert.match(adapter, /executeMailGrant/);
+  assert.match(adapter, /consumeGrant/);
+  assert.match(adapter, /isMailApplyStatus/);
   assert.equal(adapter.includes('status: "held"'), false);
+  assert.equal(isMailApplyStatus(APPLY_STATUS.applied), false);
+  assert.equal(isMailApplyStatus(MAIL_APPLY_STATUS.held), true);
+  assert.equal(stampApplyReceipt(MAIL_APPLY_STATUS.held).status, MAIL_APPLY_STATUS.held);
+  assert.equal(stampApplyReceipt(APPLY_STATUS.applied).status, APPLY_STATUS.applied);
   const sinkSrc = readFileSync(new URL("../../../shared/sqlite_sink.js", import.meta.url), "utf8");
   assert.match(sinkSrc, /mailSlotOnLease/);
   const view = proposerView(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
@@ -173,11 +190,11 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     });
     assert.equal(callerTo.reason, "to_not_allowed");
 
-    const wrong = await mailApplierConfirm(applier.ticketSock, { grant_id: GRANT_A, digest: "00".repeat(32) });
+    const wrong = await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: "00".repeat(32) });
     assert.equal(wrong.reason, "digest_mismatch");
     assert.equal(existsSync(join(applier.dirs.held, GRANT_A)), true);
 
-    const confirmed = await mailApplierConfirm(applier.ticketSock, { grant_id: GRANT_A, digest: wantDigest });
+    const confirmed = await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: wantDigest });
     assert.equal(confirmed.ok, true);
     assert.equal(confirmed.status, MAIL_STATES.confirmed);
     assert.equal(existsSync(join(applier.dirs.held, GRANT_A)), false);
@@ -205,7 +222,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     assert.notEqual(replaySent.status, APPLY_STATUS.applied);
     assert.equal(fake.messages.length, 1);
 
-    const newlineDigest = await mailApplierConfirm(applier.ticketSock, {
+    const newlineDigest = await mailApplierConfirm(applier.confirmSock, {
       grant_id: GRANT_A,
       digest: "00".repeat(31) + "\n0",
     });
@@ -228,7 +245,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
       grant_id: GRANT_B,
       ticketSock: applier.ticketSock,
     });
-    const cancel = await mailApplierCancel(applier.ticketSock, { grant_id: GRANT_B, digest: heldB.digest });
+    const cancel = await mailApplierCancel(applier.confirmSock, { grant_id: GRANT_B, digest: heldB.digest });
     assert.equal(cancel.status, MAIL_STATES.canceled);
     const replayCancel = await applyMail({
       dest: { slot: "other-notice" },
@@ -252,10 +269,10 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
       grant_id: GRANT_R,
       ticketSock: applier.ticketSock,
     });
-    await mailApplierConfirm(applier.ticketSock, { grant_id: GRANT_R, digest: raceHold.digest });
+    await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_R, digest: raceHold.digest });
     const beforeRace = fake.messages.length;
     const raced = await Promise.all([
-      mailApplierCancel(applier.ticketSock, { grant_id: GRANT_R, digest: raceHold.digest }),
+      mailApplierCancel(applier.confirmSock, { grant_id: GRANT_R, digest: raceHold.digest }),
       applier.drain(),
     ]);
     const cancelOut = raced[0];
@@ -304,7 +321,7 @@ test("attempting is quarantined on rescan and never resent", async () => {
       ticketSock: first.ticketSock,
     });
     assert.equal(held.ok, true);
-    await mailApplierConfirm(first.ticketSock, { grant_id: GRANT_A, digest: held.digest });
+    await mailApplierConfirm(first.confirmSock, { grant_id: GRANT_A, digest: held.digest });
     exclusiveRename(join(first.dirs.confirmed, GRANT_A), join(first.dirs.attempting, GRANT_A));
   } finally {
     await first.close();
@@ -353,7 +370,7 @@ test("fake SMTP hang after the dot is timeout_indeterminate; 5xx quarantines", a
       grant_id: GRANT_A,
       ticketSock: hanging.ticketSock,
     });
-    await mailApplierConfirm(hanging.ticketSock, { grant_id: GRANT_A, digest: held.digest });
+    await mailApplierConfirm(hanging.confirmSock, { grant_id: GRANT_A, digest: held.digest });
     const out = await hanging.drain();
     assert.equal(out[0].reason, "timeout_indeterminate");
     assert.equal(out[0].status, MAIL_STATES.quarantined);
@@ -382,7 +399,7 @@ test("fake SMTP hang after the dot is timeout_indeterminate; 5xx quarantines", a
       grant_id: GRANT_B,
       ticketSock: rejecting.ticketSock,
     });
-    await mailApplierConfirm(rejecting.ticketSock, { grant_id: GRANT_B, digest: held.digest });
+    await mailApplierConfirm(rejecting.confirmSock, { grant_id: GRANT_B, digest: held.digest });
     const out = await rejecting.drain();
     assert.equal(out[0].reason, "smtp_rejected");
     assert.equal(out[0].status, MAIL_STATES.quarantined);
@@ -403,4 +420,230 @@ test("exclusiveRename refuses to overwrite; no renameSync fallback", () => {
   writeFileSync(b, "two");
   assert.throws(() => exclusiveRename(a, b));
   assert.equal(readFileSync(b, "utf8"), "two");
+});
+
+const linux = process.platform === "linux";
+
+test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async () => {
+  const dest = { slot: "ops-notice" };
+  const frozen = freezeMail({ dest, subject: "pub", body: "gated-mail" });
+  const base = {
+    command_id: "C-mail-gated",
+    dest,
+    approval: "approved",
+    valid_until: Date.now() / 1000 + 60,
+    grant_id: "aa".repeat(32),
+    effect_type: EFFECT_TYPE.mailSend,
+    manifest: frozen.manifest,
+    effect_id: frozen.hash,
+  };
+  assert.equal(
+    (await executeMailGrant({ grant: { ...base, approval: "pending" }, subject: "pub", body: "gated-mail" })).reason,
+    "invalid_grant",
+  );
+  assert.equal(
+    (await executeMailGrant({ grant: { ...base, valid_until: 1 }, subject: "pub", body: "gated-mail" })).reason,
+    "grant_expired",
+  );
+  const replay = await executeMailGrant({
+    grant: {
+      ...base,
+      consumed_at: Date.now() / 1000,
+      apply_receipt: { status: MAIL_APPLY_STATUS.held },
+    },
+    subject: "pub",
+    body: "gated-mail",
+  });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.reason, "replay");
+  assert.equal(replay.status, MAIL_APPLY_STATUS.held);
+  assert.notEqual(replay.status, APPLY_STATUS.applied);
+  assert.equal(
+    (
+      await executeMailGrant({
+        grant: {
+          ...base,
+          consumed_at: Date.now() / 1000,
+          apply_receipt: { status: APPLY_STATUS.applied },
+        },
+        subject: "pub",
+        body: "gated-mail",
+      })
+    ).reason,
+    "already_consumed",
+  );
+  assert.equal(
+    (await executeMailGrant({ grant: base, subject: "pub", body: "other" })).reason,
+    "hash_mismatch",
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-exec-"));
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    let consumed = null;
+    const held = await executeMailGrant({
+      grant: base,
+      subject: "pub",
+      body: "gated-mail",
+      ticketSock: applier.ticketSock,
+      consumeGrant: (id, receipt) => {
+        consumed = { id, receipt };
+      },
+    });
+    assert.equal(held.ok, true);
+    assert.equal(held.status, MAIL_STATES.held);
+    assert.notEqual(held.status, APPLY_STATUS.applied);
+    assert.equal(consumed.id, "C-mail-gated");
+    assert.equal(consumed.receipt.status, MAIL_STATES.held);
+    assert.notEqual(consumed.receipt.status, APPLY_STATUS.applied);
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("start without smtp fails; extra apply keys and applied status are refused", async () => {
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  await assert.rejects(() => startMailApplier({ catalog }), /no_smtp/);
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-keys-"));
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    if (linux) {
+      assert.equal(applier.ticketSock, join(applier.holdRoot, "applier.sock"));
+      assert.equal(applier.confirmSock, join(applier.holdRoot, "confirm.sock"));
+      assert.equal(statSync(applier.holdRoot).mode & 0o777, 0o700);
+    }
+    const tkt = await issueMailTicket(applier.ticketSock, "ops-notice");
+    const extra = await mailApplierApply(applier.ticketSock, {
+      ticket: tkt.ticket,
+      grant_id: GRANT_A,
+      subject: "pub",
+      body: "ok",
+      extra: true,
+    });
+    assert.equal(extra.reason, "dest_root_not_allowed");
+    const src = readFileSync(new URL("../../../shared/effect_mail.js", import.meta.url), "utf8");
+    assert.match(src, /isMailApplyStatus\(out\.status\)/);
+    assert.match(src, /APPLY_STATUS\.applied/);
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("FIFO named as grant_id is not_a_file and does not hang", { skip: !linux }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-fifo-"));
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    const fifo = join(applier.dirs.held, GRANT_A);
+    execFileSync("mkfifo", [fifo]);
+    const raced = await Promise.race([
+      applyMail({
+        dest: { slot: "ops-notice" },
+        subject: "pub",
+        body: "fifo",
+        grant_id: GRANT_A,
+        ticketSock: applier.ticketSock,
+      }),
+      new Promise((resolve) => setTimeout(() => resolve({ reason: "hung" }), 1500)),
+    ]);
+    assert.equal(raced.reason, "not_a_file");
+    assert.notEqual(raced.reason, "hung");
+    assert.equal(raced.ok, false);
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("nlink > 1 hold file is not_a_file", { skip: !linux }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-nlink-"));
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "nlink",
+      grant_id: GRANT_A,
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(held.ok, true);
+    linkSync(join(applier.dirs.held, GRANT_A), join(applier.dirs.held, "alias"));
+    const again = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "nlink",
+      grant_id: GRANT_A,
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(again.reason, "not_a_file");
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("thirty concurrent same grant_id: one O_EXCL create, all replay held", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-cas-"));
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    const GRANT_C = "11".repeat(32);
+    const results = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        applyMail({
+          dest: { slot: "ops-notice" },
+          subject: "pub",
+          body: "same",
+          grant_id: GRANT_C,
+          ticketSock: applier.ticketSock,
+        }),
+      ),
+    );
+    assert.equal(results.every((r) => r.ok && r.status === MAIL_STATES.held), true);
+    assert.equal(results.some((r) => r.status === APPLY_STATUS.applied), false);
+    assert.equal(existsSync(join(applier.dirs.held, GRANT_C)), true);
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

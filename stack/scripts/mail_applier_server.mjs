@@ -11,6 +11,12 @@ import { startMailApplier } from "../shared/mail_applier.js";
 
 const catalogPath = String(process.env.MAIL_APPLIER_CATALOG || defaultCatalogPath()).trim();
 const catalog = loadCatalogFile(catalogPath);
-const applier = await startMailApplier({ catalog, autoDrain: true });
+const host = String(process.env.MAIL_APPLIER_SMTP_HOST || "").trim();
+const port = Number(process.env.MAIL_APPLIER_SMTP_PORT || 0);
+if (!host || !Number.isFinite(port) || port <= 0) {
+  throw new Error("no_smtp");
+}
+const applier = await startMailApplier({ catalog, smtp: { host, port }, autoDrain: true });
 console.log(`MAIL_APPLIER_SOCK ${applier.ticketSock}`);
+console.log(`MAIL_CONFIRM_SOCK ${applier.confirmSock}`);
 console.log(`MAIL_APPLIER_CATALOG_ID ${applier.catalog_id}`);

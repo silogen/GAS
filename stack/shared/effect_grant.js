@@ -48,18 +48,41 @@ export const REVERSIBILITY = Object.freeze({
 });
 
 /** Outcome of apply. Not a run receipt. Replay of applied is a no-op;
- *  stale (dest moved) and rejected (policy/hook) are not. */
+ *  stale (dest moved) and rejected (policy/hook) are not. Mail hold is
+ *  never applied: the grant is spent as one of MAIL_APPLY_STATUS. */
 export const APPLY_STATUS = Object.freeze({
   applied: "applied",
   stale: "stale",
   rejected: "rejected",
 });
 
+/** Directory-per-state mail outcomes. Not APPLY_STATUS.applied. */
+export const MAIL_APPLY_STATUS = Object.freeze({
+  held: "held",
+  confirmed: "confirmed",
+  attempting: "attempting",
+  receipted: "receipted",
+  canceled: "canceled",
+  quarantined: "quarantined",
+});
+
+export function isMailApplyStatus(status) {
+  return (
+    status === MAIL_APPLY_STATUS.held ||
+    status === MAIL_APPLY_STATUS.confirmed ||
+    status === MAIL_APPLY_STATUS.attempting ||
+    status === MAIL_APPLY_STATUS.receipted ||
+    status === MAIL_APPLY_STATUS.canceled ||
+    status === MAIL_APPLY_STATUS.quarantined
+  );
+}
+
 function isApplyStatus(status) {
   return (
     status === APPLY_STATUS.applied ||
     status === APPLY_STATUS.stale ||
-    status === APPLY_STATUS.rejected
+    status === APPLY_STATUS.rejected ||
+    isMailApplyStatus(status)
   );
 }
 

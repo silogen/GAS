@@ -127,6 +127,9 @@ export function normalizeEgress(raw) {
       if (item?.cc != null || item?.bcc != null || Array.isArray(item?.to) || Array.isArray(item?.from)) {
         throw new Error(`catalog mail To is a single pinned recipient (${slot})`);
       }
+      if (/[\r\n,]/.test(String(item?.from || "")) || /[\r\n,]/.test(String(item?.to || ""))) {
+        throw new Error(`catalog mail to must be a named mailbox (${slot})`);
+      }
       if (!isNamedHuman(from)) {
         throw new Error(`catalog mail from must be a named mailbox (${slot})`);
       }
