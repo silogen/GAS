@@ -13,13 +13,13 @@
 
 import http from "node:http";
 import { execFile, execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { assertCatalog, isPinnedDestRoot, normalizeEgress } from "./catalog.js";
+import { assertCatalog, fileSlotOnLease, isPinnedDestRoot, normalizeEgress } from "./catalog.js";
 import { APPLY_STATUS } from "./effect_grant.js";
 
 const ZEROS40 = "0".repeat(40);
@@ -29,8 +29,18 @@ export const FILE_APPLIER_SRC = join(dirname(fileURLToPath(import.meta.url)), "f
 
 const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RELPATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?:\/|$))[A-Za-z0-9._][A-Za-z0-9._/-]*$/;
+const FILE_HASH = /^(?:0{40}|sha256:[a-f0-9]{64})$/;
+const GRANT_HEX = /^[a-f0-9]{8,64}$/;
 
-export { isPinnedDestRoot };
+export { isPinnedDestRoot, fileSlotOnLease };
+
+function validFileHash(value) {
+  return FILE_HASH.test(String(value || ""));
+}
+
+function validGrantId(value) {
+  return GRANT_HEX.test(String(value || "").trim());
+}
 
 export function fileSlotsFromCatalog(catalog) {
   assertCatalog(catalog);
@@ -48,24 +58,41 @@ export function fileSlotsFromCatalog(catalog) {
   return slots;
 }
 
-export function fileSlotOnLease(egress, slot) {
-  const want = String(slot || "").trim();
-  if (!SLOT.test(want)) return false;
-  return normalizeEgress(egress).some((item) => item.audience === "file" && item.slot === want);
-}
-
 export function compileFileApplier(outPath, src = FILE_APPLIER_SRC) {
-  execFileSync("cc", ["-O2", "-std=c11", "-D_GNU_SOURCE", "-o", String(outPath), String(src)], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const srcHash = createHash("sha256").update(readFileSync(src)).digest("hex");
+  execFileSync(
+    "cc",
+    [
+      "-O2",
+      "-std=c11",
+      "-U_FORTIFY_SOURCE",
+      "-D_FORTIFY_SOURCE=2",
+      "-D_GNU_SOURCE",
+      "-fstack-protector-strong",
+      "-fPIE",
+      "-pie",
+      "-Wl,-z,relro,-z,now",
+      "-o",
+      String(outPath),
+      String(src),
+    ],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  writeFileSync(`${outPath}.src.sha256`, `${srcHash}\n`, { mode: 0o600 });
+  try {
+    chmodSync(outPath, 0o700);
+  } catch {
+    /* win32 */
+  }
   return String(outPath);
 }
 
-function ticketSockPath() {
-  if (process.platform === "win32") {
-    return `\\\\.\\pipe\\gas-file-${randomBytes(8).toString("hex")}`;
-  }
-  return join(tmpdir(), `gas-file-${randomBytes(8).toString("hex")}.sock`);
+function verifyCompiledSource(bin, src = FILE_APPLIER_SRC) {
+  const want = createHash("sha256").update(readFileSync(src)).digest("hex");
+  const got = String(readFileSync(`${bin}.src.sha256`, "utf8")).trim();
+  if (got !== want) throw new Error("helper_src_mismatch");
 }
 
 function sendJson(res, status, body) {
@@ -92,6 +119,17 @@ function readBody(req) {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+const APPLY_KEYS = new Set(["ticket", "path", "slot", "from", "precondition", "to", "grant_id", "bytes_b64"]);
+const RESOLVE_KEYS = new Set(["ticket", "path", "slot", "from", "to", "grant_id"]);
+const PRECONDITION_KEYS = new Set(["ticket", "path", "slot"]);
+const TICKET_KEYS = new Set(["slot"]);
+const REVOKE_KEYS = new Set(["ticket"]);
+
+function unexpectedFields(json, allowed) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return true;
+  return Object.keys(json).some((key) => !allowed.has(key));
 }
 
 function rejectDestRoot(json) {
@@ -194,6 +232,34 @@ async function handle(req, res, ctx) {
     sendJson(res, 400, { ok: false, reason: "dest_root_not_allowed" });
     return;
   }
+  const route =
+    url === "/ticket" || url.startsWith("/ticket")
+      ? "/ticket"
+      : url === "/revoke"
+        ? "/revoke"
+        : url === "/precondition"
+          ? "/precondition"
+          : url === "/apply"
+            ? "/apply"
+            : url === "/resolve"
+              ? "/resolve"
+              : null;
+  const allowed =
+    route === "/ticket"
+      ? TICKET_KEYS
+      : route === "/revoke"
+        ? REVOKE_KEYS
+        : route === "/precondition"
+          ? PRECONDITION_KEYS
+          : route === "/apply"
+            ? APPLY_KEYS
+            : route === "/resolve"
+              ? RESOLVE_KEYS
+              : null;
+  if (allowed && unexpectedFields(json, allowed)) {
+    sendJson(res, 400, { ok: false, reason: "dest_root_not_allowed" });
+    return;
+  }
   if (url === "/ticket" || url.startsWith("/ticket")) {
     const slot = String(json.slot || "").trim();
     if (!ctx.slots.has(slot)) {
@@ -251,24 +317,36 @@ async function handle(req, res, ctx) {
       sendJson(res, 400, { ok: false, reason: "no_bytes" });
       return;
     }
+    if (!validFileHash(from) || !validFileHash(to) || !validGrantId(grant)) {
+      sendJson(res, 400, { ok: false, reason: "usage" });
+      return;
+    }
     const out = await runHelper(
       ctx.bin,
       ctx.rootsPath,
       ["--op", "apply", "--slot", slot, "--path", path, "--from", from, "--to", to, "--grant-id", grant],
       { stdin: bytes },
     );
+    const applied = Boolean(out.ok) && out.status === APPLY_STATUS.applied && String(out.dest_hash || "") === to;
     const status =
       out.status === APPLY_STATUS.applied || out.status === APPLY_STATUS.stale ? out.status : null;
-    sendJson(res, out.ok ? 200 : out.reason === "stale" ? 409 : 400, {
-      ok: Boolean(out.ok),
-      reason: out.reason || null,
-      status,
+    sendJson(res, applied ? 200 : out.reason === "stale" ? 409 : 400, {
+      ok: applied,
+      reason: applied ? null : out.reason || "stale_lock",
+      status: applied ? APPLY_STATUS.applied : status === APPLY_STATUS.stale ? APPLY_STATUS.stale : null,
       source: out.source || "applier",
       dest_hash: out.dest_hash || null,
     });
     return;
   }
   if (url === "/resolve") {
+    const from = String(json.from || "");
+    const to = String(json.to || "");
+    const grant = String(json.grant_id || "").trim();
+    if (!validFileHash(from) || !validFileHash(to) || !validGrantId(grant)) {
+      sendJson(res, 400, { ok: false, reason: "usage" });
+      return;
+    }
     const out = await runHelper(ctx.bin, ctx.rootsPath, [
       "--op",
       "resolve",
@@ -277,13 +355,19 @@ async function handle(req, res, ctx) {
       "--path",
       path,
       "--from",
-      String(json.from || ""),
+      from,
       "--to",
-      String(json.to || ""),
+      to,
       "--grant-id",
-      String(json.grant_id || ""),
+      grant,
     ]);
-    sendJson(res, out.ok ? 200 : 400, out);
+    const applied = Boolean(out.ok) && out.status === APPLY_STATUS.applied && String(out.dest_hash || "") === to;
+    sendJson(res, applied ? 200 : 400, {
+      ...out,
+      ok: applied,
+      reason: applied ? null : out.reason || "stale_lock",
+      status: applied ? APPLY_STATUS.applied : null,
+    });
     return;
   }
   sendJson(res, 404, { ok: false, reason: "not_found" });
@@ -309,32 +393,44 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
   }
   const slots = fileSlotsFromCatalog(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_file_slot"));
-  const helper = bin || join(tmpdir(), `gas-file-applier-${randomBytes(6).toString("hex")}`);
-  if (!bin) compileFileApplier(helper);
   const dir = join(tmpdir(), `gas-file-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* win32 */
+  }
+  const helper = bin || join(dir, "applier");
+  if (!bin) {
+    compileFileApplier(helper);
+    verifyCompiledSource(helper);
+  }
   const rootsPath = join(dir, "roots");
   writeRootsFile(slots, rootsPath);
   const tickets = new FileTickets({ ttlMs });
   const ctx = { slots, bin: helper, rootsPath, tickets };
-  const path = ticketSockPath();
-  if (process.platform !== "win32") {
-    try {
-      unlinkSync(path);
-    } catch {
-      /* fresh */
-    }
+  const path = join(dir, "applier.sock");
+  try {
+    unlinkSync(path);
+  } catch {
+    /* fresh */
   }
   const server = http.createServer((req, res) => {
     handle(req, res, ctx).catch(() => {
       if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "applier_failed" });
     });
   });
+  const prevUmask = process.umask(0o077);
   return new Promise((resolve, reject) => {
-    server.once("error", reject);
+    server.once("error", (err) => {
+      process.umask(prevUmask);
+      reject(err);
+    });
     server.listen(path, () => {
+      process.umask(prevUmask);
       try {
         chmodSync(path, 0o600);
+        chmodSync(dir, 0o700);
       } catch {
         /* win32 */
       }
@@ -342,6 +438,7 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
         ticketSock: path,
         bin: helper,
         rootsPath,
+        runDir: dir,
         close: () =>
           new Promise((done) => {
             server.close(() => {
@@ -420,16 +517,13 @@ export function fileApplierPrecondition(ticketSock, { ticket, path, slot } = {})
 }
 
 export function fileApplierApply(ticketSock, args = {}) {
-  return fileRequest(ticketSock, "/apply", {
-    ticket: args.ticket,
-    path: args.path,
-    slot: args.slot,
-    from: args.from || args.precondition,
-    to: args.to,
-    grant_id: args.grant_id,
-    dest_root: args.dest_root,
-    destRoot: args.destRoot,
-  }, { bytes: args.bytes });
+  const { bytes, ...rest } = args;
+  return fileRequest(
+    ticketSock,
+    "/apply",
+    { ...rest, from: args.from || args.precondition },
+    { bytes },
+  );
 }
 
 export function fileApplierResolve(ticketSock, args = {}) {

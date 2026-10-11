@@ -67,6 +67,17 @@ export function egressHasAudience(egress, audience) {
   return normalizeEgress(egress).some((item) => item.audience === audience);
 }
 
+/** Mint-time: dest.slot must be a file audience on the publish lease. */
+export function fileSlotOnLease(egress, slot) {
+  const want = String(slot || "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(want)) return false;
+  try {
+    return normalizeEgress(egress).some((item) => item.audience === "file" && item.slot === want);
+  } catch {
+    return false;
+  }
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
@@ -80,6 +91,7 @@ export function assertCatalog(catalog) {
     throw new Error("catalog.rows required");
   }
   const seen = new Set();
+  const fileRoots = [];
   for (const row of catalog.rows) {
     if (!row?.label || !row.description) {
       throw new Error("catalog row needs label and description");
@@ -98,6 +110,17 @@ export function assertCatalog(catalog) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
     row.egress = normalizeEgress(row.egress);
+    for (const item of row.egress) {
+      if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
+    }
+  }
+  const sorted = fileRoots.map((p) => String(p).replaceAll("\\", "/").replace(/\/+$/, "")).sort();
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      if (sorted[j] === sorted[i] || sorted[j].startsWith(`${sorted[i]}/`)) {
+        throw new Error("catalog dest_root nested");
+      }
+    }
   }
   return catalog;
 }

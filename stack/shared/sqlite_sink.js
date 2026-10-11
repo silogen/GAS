@@ -51,6 +51,7 @@ import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
+import { fileSlotOnLease } from "./catalog.js";
 import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
@@ -535,6 +536,7 @@ export class SqliteSink {
       (file &&
         precondition_source !== PRECONDITION_SOURCE.applier &&
         precondition_source !== PRECONDITION_SOURCE.ledger) ||
+      (file && !fileSlotOnLease(this.#leases?.get(publish_lease_id)?.egress, dest.slot)) ||
       (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||

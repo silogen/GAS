@@ -7,7 +7,8 @@
  * Traversal/escape from the pinned dest_root is prevented by openat2
  * RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS (chosen
  * policy: no in-tree symlinks on a fresh dest-root) plus refusing
- * destinations with st_nlink > 1 before hashing. Same-uid is not a
+ * destinations with st_nlink > 1 before hashing. Dest open is O_NONBLOCK
+ * and S_ISREG so a FIFO does not hang the helper. Same-uid is not a
  * boundary: this does not make the gateway unable to write.
  *
  * Apply is reserve-then-act: intent leaf before rename, receipt after.
@@ -15,6 +16,11 @@
  * resolves dest before reaping. Journal records resolved dest_root and
  * catalog_id (hash of the roots file) so a later slot retarget cannot
  * rewrite history.
+ *
+ * CAS is per path, not per grant_id: a paths/ lock is held from dest hash
+ * through rename. Create (from empty) uses renameat2 RENAME_NOREPLACE so
+ * two grants cannot both report applied. from/to/grant_id are hex-shaped;
+ * resolve journals the lock's from/to, never the caller's raw strings.
  */
 
 #define _GNU_SOURCE
@@ -40,6 +46,9 @@
 #ifndef RESOLVE_BENEATH
 #define RESOLVE_BENEATH 0x08
 #endif
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
@@ -52,6 +61,9 @@
 #endif
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0200000
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 04000
 #endif
 
 #define JOURNAL_DIR ".gas-file-journal"
@@ -118,6 +130,9 @@ static int map_hash(int rc) {
   if (rc == -2) return fail("no_openat2");
   if (rc == -3) return fail("hardlink");
   if (rc == -4) return fail("not_a_file");
+  if (rc == -5) return fail("too_large");
+  if (rc == -7) return fail("permission");
+  if (rc == -8) return fail("not_a_file");
   return fail("escape");
 }
 
@@ -295,6 +310,25 @@ static int hexid(const char *s, char out[65]) {
   return 0;
 }
 
+static int valid_hash(const char *s) {
+  size_t n;
+  if (!s || strchr(s, '"') || strchr(s, '\\') || strchr(s, '\n') || strchr(s, '\r')) return 0;
+  n = strlen(s);
+  if (n == 40) {
+    for (size_t i = 0; i < 40; i++) {
+      if (s[i] != '0') return 0;
+    }
+    return 1;
+  }
+  if (n != 7 + HASH_LEN) return 0;
+  if (memcmp(s, "sha256:", 7) != 0) return 0;
+  for (size_t i = 7; i < n; i++) {
+    char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+  }
+  return 1;
+}
+
 static int openat2_rel(int dirfd, const char *rel, uint64_t flags, uint64_t mode) {
   struct open_how how;
   memset(&how, 0, sizeof(how));
@@ -388,7 +422,7 @@ static int fsync_fd(int fd) {
 }
 
 static int mkdir_journal(int rootfd) {
-  int d, t, l;
+  int d, t, l, p;
   if (mkdirat(rootfd, JOURNAL_DIR, 0700) < 0 && errno != EEXIST) return -1;
   d = openat2_rel(rootfd, JOURNAL_DIR, O_RDONLY | O_DIRECTORY, 0);
   if (d == -2) return -2;
@@ -401,22 +435,30 @@ static int mkdir_journal(int rootfd) {
     close(d);
     return -1;
   }
+  if (mkdirat(d, "paths", 0700) < 0 && errno != EEXIST) {
+    close(d);
+    return -1;
+  }
   t = openat2_rel(d, "tmp", O_RDONLY | O_DIRECTORY, 0);
   l = openat2_rel(d, "locks", O_RDONLY | O_DIRECTORY, 0);
-  if (t == -2 || l == -2) {
+  p = openat2_rel(d, "paths", O_RDONLY | O_DIRECTORY, 0);
+  if (t == -2 || l == -2 || p == -2) {
     if (t >= 0) close(t);
     if (l >= 0) close(l);
+    if (p >= 0) close(p);
     close(d);
     return -2;
   }
-  if (t < 0 || l < 0) {
+  if (t < 0 || l < 0 || p < 0) {
     if (t >= 0) close(t);
     if (l >= 0) close(l);
+    if (p >= 0) close(p);
     close(d);
     return -1;
   }
   close(t);
   close(l);
+  close(p);
   close(d);
   return 0;
 }
@@ -439,7 +481,7 @@ static int hash_fd(int fd, char out[MAX_HASH]) {
       ssize_t more = read(fd, &extra, 1);
       if (more > 0) {
         free(buf);
-        return -1;
+        return -5;
       }
       break;
     }
@@ -455,20 +497,23 @@ static int hash_fd(int fd, char out[MAX_HASH]) {
 
 static int hash_dest(int rootfd, const char *rel, char out[MAX_HASH]) {
   struct stat st;
-  int fd = openat2_rel(rootfd, rel, O_RDONLY, 0);
+  int hr;
+  int fd = openat2_rel(rootfd, rel, O_RDONLY | O_NONBLOCK, 0);
   if (fd == -2) return -2;
   if (fd < 0) {
     if (errno == ENOENT) {
       memcpy(out, EMPTY_PRE, sizeof(EMPTY_PRE));
       return 0;
     }
+    if (errno == EACCES || errno == EPERM) return -7;
+    if (errno == ENOTDIR) return -8;
     return -1;
   }
   if (fstat(fd, &st) < 0) {
     close(fd);
     return -1;
   }
-  if (S_ISDIR(st.st_mode)) {
+  if (!S_ISREG(st.st_mode)) {
     close(fd);
     return -4;
   }
@@ -476,11 +521,10 @@ static int hash_dest(int rootfd, const char *rel, char out[MAX_HASH]) {
     close(fd);
     return -3;
   }
-  if (hash_fd(fd, out) < 0) {
-    close(fd);
-    return -1;
-  }
+  hr = hash_fd(fd, out);
   close(fd);
+  if (hr == -5) return -5;
+  if (hr < 0) return -1;
   return 0;
 }
 
@@ -695,6 +739,90 @@ static int lock_unlink(int rootfd, const char *grant) {
   return rc;
 }
 
+static void path_lock_id(const char *rel, char out[65]) {
+  uint8_t d[32];
+  static const char *hex = "0123456789abcdef";
+  sha256((const uint8_t *)rel, strlen(rel), d);
+  for (int i = 0; i < 32; i++) {
+    out[i * 2] = hex[d[i] >> 4];
+    out[i * 2 + 1] = hex[d[i] & 0xf];
+  }
+  out[64] = 0;
+}
+
+static int open_paths_dir(int rootfd) {
+  int jdir, pdir;
+  jdir = open_journal_dir(rootfd);
+  if (jdir < 0) return jdir;
+  pdir = openat2_rel(jdir, "paths", O_RDONLY | O_DIRECTORY, 0);
+  close(jdir);
+  return pdir;
+}
+
+static int path_lock_unlink(int rootfd, const char *name) {
+  int pdir, rc;
+  pdir = open_paths_dir(rootfd);
+  if (pdir < 0) return pdir;
+  rc = unlinkat(pdir, name, 0);
+  fsync_fd(pdir);
+  close(pdir);
+  return rc;
+}
+
+static int path_lock_create(int rootfd, const char *name) {
+  int pdir, fd, attempt;
+  pdir = open_paths_dir(rootfd);
+  if (pdir < 0) return pdir;
+  for (attempt = 0; attempt < 2; attempt++) {
+    struct stat st;
+    struct timespec now;
+    long age;
+    int rfd;
+    fd = openat2_rel(pdir, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd == -2) {
+      close(pdir);
+      return -2;
+    }
+    if (fd >= 0) {
+      if (write(fd, "1\n", 2) != 2 || fsync_fd(fd) < 0) {
+        close(fd);
+        unlinkat(pdir, name, 0);
+        close(pdir);
+        return -1;
+      }
+      close(fd);
+      fsync_fd(pdir);
+      close(pdir);
+      return 0;
+    }
+    if (errno != EEXIST) {
+      close(pdir);
+      return -1;
+    }
+    rfd = openat2_rel(pdir, name, O_RDONLY, 0);
+    if (rfd < 0) {
+      close(pdir);
+      return -3;
+    }
+    if (fstat(rfd, &st) < 0) {
+      close(rfd);
+      close(pdir);
+      return -3;
+    }
+    close(rfd);
+    clock_gettime(CLOCK_REALTIME, &now);
+    age = (long)((now.tv_sec - st.st_mtime) * 1000);
+    if (age < 0) age = 0;
+    if (age < g_ttl_ms || attempt == 1) {
+      close(pdir);
+      return -3;
+    }
+    unlinkat(pdir, name, 0);
+  }
+  close(pdir);
+  return -3;
+}
+
 static int tmp_write(int rootfd, const char *grant, const uint8_t *bytes, size_t n) {
   int jdir, tdir, fd;
   jdir = open_journal_dir(rootfd);
@@ -736,9 +864,10 @@ static int tmp_unlink(int rootfd, const char *grant) {
   return rc;
 }
 
-static int rename_tmp_to_dest(int rootfd, const char *grant, const char *rel) {
+static int rename_tmp_to_dest(int rootfd, const char *grant, const char *rel, int noreplace) {
   char parent[MAX_PATH], base[MAX_PATH];
   int jdir, tdir, pdir, rc;
+  unsigned int flags = noreplace ? RENAME_NOREPLACE : 0;
   if (split_parent(rel, parent, base) < 0) return -1;
   if (ensure_parent(rootfd, parent) < 0) return -1;
   jdir = open_journal_dir(rootfd);
@@ -759,14 +888,27 @@ static int rename_tmp_to_dest(int rootfd, const char *grant, const char *rel) {
     close(tdir);
     return -1;
   }
+#ifdef SYS_renameat2
+  rc = (int)syscall(SYS_renameat2, tdir, grant, pdir, base, flags);
+#else
+  if (noreplace) {
+    close(pdir);
+    close(tdir);
+    return -6;
+  }
   rc = renameat(tdir, grant, pdir, base);
+#endif
   if (rc == 0) {
     fsync_fd(pdir);
     fsync_fd(rootfd);
+    close(pdir);
+    close(tdir);
+    return 0;
   }
   close(pdir);
   close(tdir);
-  return rc < 0 ? -1 : 0;
+  if (noreplace && errno == EEXIST) return -5;
+  return -1;
 }
 
 static int hashes_equal(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
@@ -854,8 +996,7 @@ static int handle_existing_lock(int rootfd, const char *grant, const char *rel, 
     lock_unlink(rootfd, grant);
     tmp_unlink(rootfd, grant);
     if (hashes_equal(req_from, lock_from) && hashes_equal(req_to, lock_to)) return 2;
-    emit(1, NULL, NULL, nowhash, "applier", nowhash);
-    return 0;
+    return fail("stale_lock");
   }
   return fail("stale_lock");
 }
@@ -864,10 +1005,11 @@ static int op_apply(int rootfd, const char *rel, const char *from, const char *t
                     const char *dest_root, const char *catalog_id) {
   char nowhash[MAX_HASH];
   char bytehash[MAX_HASH];
+  char pathkey[65];
   uint8_t *bytes = NULL;
   size_t n = 0;
   char intent[MAX_LINE], receipt[MAX_LINE], lockbody[MAX_LINE];
-  int hr, lk;
+  int hr, lk, rr;
   int mj = mkdir_journal(rootfd);
   if (mj == -2) return fail("no_openat2");
   if (mj < 0) return fail("journal_failed");
@@ -877,34 +1019,8 @@ static int op_apply(int rootfd, const char *rel, const char *from, const char *t
     free(bytes);
     return fail("hash_mismatch");
   }
-  hr = hash_dest(rootfd, rel, nowhash);
-  if (hr != 0) {
-    free(bytes);
-    return map_hash(hr);
-  }
-  if (!hashes_equal(nowhash, from)) {
-    free(bytes);
-    emit(0, "stale", "stale", nowhash, "applier", nowhash);
-    return 1;
-  }
-  if (format_intent(intent, sizeof(intent), grant, rel, from, to, dest_root, catalog_id) < 0 ||
-      journal_append(rootfd, intent) < 0) {
-    free(bytes);
-    return fail("journal_failed");
-  }
-  if (format_lock(lockbody, sizeof(lockbody), grant, rel, from, to, dest_root, catalog_id) < 0) {
-    free(bytes);
-    return fail("journal_failed");
-  }
-  lk = lock_create(rootfd, grant, lockbody);
-  if (lk == -3) {
-    int handled = handle_existing_lock(rootfd, grant, rel, from, to, dest_root, catalog_id);
-    if (handled != 2) {
-      free(bytes);
-      return handled;
-    }
-    lk = lock_create(rootfd, grant, lockbody);
-  }
+  path_lock_id(rel, pathkey);
+  lk = path_lock_create(rootfd, pathkey);
   if (lk == -2) {
     free(bytes);
     return fail("no_openat2");
@@ -913,27 +1029,84 @@ static int op_apply(int rootfd, const char *rel, const char *from, const char *t
     free(bytes);
     return fail("locked");
   }
+  hr = hash_dest(rootfd, rel, nowhash);
+  if (hr != 0) {
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    return map_hash(hr);
+  }
+  if (!hashes_equal(nowhash, from)) {
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    emit(0, "stale", "stale", nowhash, "applier", nowhash);
+    return 1;
+  }
+  if (format_intent(intent, sizeof(intent), grant, rel, from, to, dest_root, catalog_id) < 0 ||
+      journal_append(rootfd, intent) < 0) {
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    return fail("journal_failed");
+  }
+  if (format_lock(lockbody, sizeof(lockbody), grant, rel, from, to, dest_root, catalog_id) < 0) {
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    return fail("journal_failed");
+  }
+  lk = lock_create(rootfd, grant, lockbody);
+  if (lk == -3) {
+    int handled = handle_existing_lock(rootfd, grant, rel, from, to, dest_root, catalog_id);
+    if (handled != 2) {
+      free(bytes);
+      path_lock_unlink(rootfd, pathkey);
+      return handled;
+    }
+    lk = lock_create(rootfd, grant, lockbody);
+  }
+  if (lk == -2) {
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    return fail("no_openat2");
+  }
+  if (lk < 0) {
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    return fail("locked");
+  }
   if (tmp_write(rootfd, grant, bytes, n) < 0) {
     free(bytes);
     lock_unlink(rootfd, grant);
+    path_lock_unlink(rootfd, pathkey);
     return fail("io");
   }
   free(bytes);
-  if (rename_tmp_to_dest(rootfd, grant, rel) < 0) {
+  bytes = NULL;
+  rr = rename_tmp_to_dest(rootfd, grant, rel, hashes_equal(from, EMPTY_PRE));
+  if (rr == -5) {
     tmp_unlink(rootfd, grant);
     lock_unlink(rootfd, grant);
+    path_lock_unlink(rootfd, pathkey);
+    emit(0, "stale", "stale", nowhash, "applier", nowhash);
+    return 1;
+  }
+  if (rr < 0) {
+    tmp_unlink(rootfd, grant);
+    lock_unlink(rootfd, grant);
+    path_lock_unlink(rootfd, pathkey);
     return fail("io");
   }
   hr = hash_dest(rootfd, rel, nowhash);
   if (hr != 0 || !hashes_equal(nowhash, to)) {
     lock_unlink(rootfd, grant);
+    path_lock_unlink(rootfd, pathkey);
     return hr != 0 ? map_hash(hr) : fail("io");
   }
   if (format_receipt(receipt, sizeof(receipt), grant, rel, from, to, dest_root, catalog_id, nowhash) < 0 ||
       journal_append(rootfd, receipt) < 0) {
+    path_lock_unlink(rootfd, pathkey);
     return fail("journal_failed");
   }
   lock_unlink(rootfd, grant);
+  path_lock_unlink(rootfd, pathkey);
   emit(1, NULL, "applied", from, "applier", nowhash);
   return 0;
 }
@@ -942,26 +1115,50 @@ static int op_resolve(int rootfd, const char *rel, const char *from, const char 
                       const char *dest_root, const char *catalog_id) {
   char nowhash[MAX_HASH];
   char receipt[MAX_LINE];
-  int hr;
+  char body[MAX_LINE];
+  char lock_from[MAX_HASH], lock_to[MAX_HASH], lock_path[MAX_PATH];
+  const char *use_from = NULL;
+  const char *use_to = NULL;
+  long age = 0;
+  int hr, st, have_lock = 0;
   int mj = mkdir_journal(rootfd);
+  (void)from;
+  (void)age;
   if (mj == -2) return fail("no_openat2");
   if (mj < 0) return fail("journal_failed");
+  st = lock_stat_age_ms(rootfd, grant, &age, body, sizeof(body));
+  if (st == -4) return fail("stale_lock");
+  if (st == -2) return fail("no_openat2");
+  if (st == 0) {
+    if (json_str(body, "from", lock_from, sizeof(lock_from)) < 0 ||
+        json_str(body, "to", lock_to, sizeof(lock_to)) < 0) {
+      return fail("stale_lock");
+    }
+    if (json_str(body, "path", lock_path, sizeof(lock_path)) == 0 && lock_path[0] &&
+        strcmp(lock_path, rel) != 0) {
+      return fail("stale_lock");
+    }
+    if (!valid_hash(lock_from) || !valid_hash(lock_to)) return fail("stale_lock");
+    use_from = lock_from;
+    use_to = lock_to;
+    have_lock = 1;
+  }
   hr = hash_dest(rootfd, rel, nowhash);
   if (map_hash(hr)) return 1;
-  if ((hashes_equal(from, to) && hashes_equal(nowhash, to)) || hashes_equal(nowhash, to)) {
-    if (format_receipt(receipt, sizeof(receipt), grant, rel, from, to, dest_root, catalog_id, nowhash) < 0 ||
+  if (have_lock && hashes_equal(nowhash, use_to)) {
+    if (format_receipt(receipt, sizeof(receipt), grant, rel, use_from, use_to, dest_root, catalog_id,
+                       nowhash) < 0 ||
         journal_append(rootfd, receipt) < 0) {
       return fail("journal_failed");
     }
     lock_unlink(rootfd, grant);
     tmp_unlink(rootfd, grant);
-    emit(1, NULL, "applied", from, "applier", nowhash);
+    emit(1, NULL, "applied", use_from, "applier", nowhash);
     return 0;
   }
-  if (hashes_equal(nowhash, from)) {
-    lock_unlink(rootfd, grant);
-    tmp_unlink(rootfd, grant);
-    emit(1, NULL, NULL, nowhash, "applier", nowhash);
+  if (!have_lock && hashes_equal(nowhash, to) && valid_hash(to)) {
+    /* Already applied; dest observation only. Do not journal caller from/to. */
+    emit(1, NULL, "applied", nowhash, "applier", nowhash);
     return 0;
   }
   return fail("stale_lock");
@@ -1015,6 +1212,10 @@ int main(int argc, char **argv) {
       close(rootfd);
       return fail("usage");
     }
+    if (!valid_hash(from) || !valid_hash(to)) {
+      close(rootfd);
+      return fail("usage");
+    }
     rc = op_apply(rootfd, path, from, to, grant, dest, catalog_id);
     close(rootfd);
     return rc;
@@ -1022,6 +1223,10 @@ int main(int argc, char **argv) {
   if (strcmp(op, "resolve") == 0) {
     int rc;
     if (!path || !from || !to || !grant) {
+      close(rootfd);
+      return fail("usage");
+    }
+    if (!valid_hash(from) || !valid_hash(to)) {
       close(rootfd);
       return fail("usage");
     }

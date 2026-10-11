@@ -11,7 +11,7 @@
 
 import { createHash } from "node:crypto";
 
-import { APPLY_STATUS, EFFECT_TYPE, FILE_WRITE_DESCRIPTOR, PRECONDITION_SOURCE, canonicalDest, stampApplyReceipt } from "./effect_grant.js";
+import { APPLY_STATUS, EFFECT_TYPE, FILE_WRITE_DESCRIPTOR, PRECONDITION_SOURCE, canonicalDest, grantExpired, stampApplyReceipt } from "./effect_grant.js";
 import {
   fileApplierApply,
   fileApplierPrecondition,
@@ -33,14 +33,19 @@ export function freezeFile(bytes) {
   return { ok: true, reason: null, manifest: [{ path: "bytes", hash }], hash, bytes: buf };
 }
 
-function refuseDestRoot(args) {
+const APPLY_FILE_KEYS = new Set(["dest", "bytes", "to", "grant_id", "ticket", "ticketSock", "env", "precondition"]);
+const PRECONDITION_FILE_KEYS = new Set(["ticketSock", "ticket", "dest", "env"]);
+
+function refuseDestRoot(args, allowed) {
   if (!args || typeof args !== "object") return false;
-  return args.destRoot != null || args.dest_root != null || args.root != null;
+  if (args.destRoot != null || args.dest_root != null || args.root != null) return true;
+  if (allowed && Object.keys(args).some((key) => !allowed.has(key))) return true;
+  return false;
 }
 
 /** Mint-time dest hash. Observation is the applier, labeled as such. */
 export async function filePrecondition({ ticketSock, ticket, dest, env } = {}) {
-  if (refuseDestRoot(arguments[0]) || refuseDestRoot(dest)) {
+  if (refuseDestRoot(arguments[0], PRECONDITION_FILE_KEYS) || refuseDestRoot(dest)) {
     return { ok: false, reason: "dest_root_not_allowed", precondition: null, source: null };
   }
   const canon = canonicalDest({ dest, effect_type: EFFECT_TYPE.fileWrite }, FILE_WRITE_DESCRIPTOR);
@@ -74,7 +79,7 @@ export async function filePrecondition({ ticketSock, ticket, dest, env } = {}) {
 
 /** Broker mints file.write grants. Dest I/O is the applier, not this function. */
 export async function applyFile(args = {}) {
-  if (refuseDestRoot(args) || refuseDestRoot(args.dest)) {
+  if (refuseDestRoot(args, APPLY_FILE_KEYS) || refuseDestRoot(args.dest)) {
     return { ok: false, reason: "dest_root_not_allowed", status: null };
   }
   const sock = args.ticketSock || fileApplierSock(args.env);
@@ -110,12 +115,21 @@ export async function applyFile(args = {}) {
       return { ok: false, reason: "stale", status: APPLY_STATUS.stale, source: PRECONDITION_SOURCE.applier };
     }
     if (!out?.ok) return { ok: false, reason: out?.reason || "io", status: null };
+    if (out.status !== APPLY_STATUS.applied || String(out.dest_hash || "") !== to) {
+      return {
+        ok: false,
+        reason: out.reason || "stale_lock",
+        status: null,
+        source: PRECONDITION_SOURCE.applier,
+        dest_hash: out.dest_hash || null,
+      };
+    }
     return {
       ok: true,
       reason: null,
       status: APPLY_STATUS.applied,
       source: PRECONDITION_SOURCE.applier,
-      dest_hash: out.dest_hash || to,
+      dest_hash: out.dest_hash,
     };
   } finally {
     if (minted) await revokeFileTicket(sock, ticket);
@@ -130,14 +144,39 @@ export async function executeFileGrant({ grant, bytes, ticketSock, env, consumeG
   if (!dest || (grant?.effect_type || EFFECT_TYPE.fileWrite) !== EFFECT_TYPE.fileWrite) {
     return { ok: false, reason: "invalid_grant", status: null };
   }
+  if (grant.approval !== "approved") {
+    return { ok: false, reason: "invalid_grant", status: null };
+  }
+  if (grant.consumed_at) {
+    const status = grant.apply_receipt?.status;
+    if (status === APPLY_STATUS.applied) {
+      return { ok: true, reason: "replay", status: APPLY_STATUS.applied };
+    }
+    if (status === APPLY_STATUS.stale) {
+      return { ok: false, reason: "stale", status: APPLY_STATUS.stale };
+    }
+    return { ok: false, reason: "already_consumed", status: null };
+  }
+  if (grantExpired(grant)) {
+    return { ok: false, reason: "grant_expired", status: null };
+  }
   if (grant.precondition_source === PRECONDITION_SOURCE.ledger) {
     /* labeled fallback only; apply still re-hashes */
   } else if (grant.precondition_source && grant.precondition_source !== PRECONDITION_SOURCE.applier) {
     return { ok: false, reason: "invalid_grant", status: null };
   }
+  const frozen = freezeFile(bytes);
+  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
+  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
+  if (!want || frozen.hash !== want) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
   const applied = await applyFile({
     dest,
-    bytes,
+    bytes: frozen.bytes,
     precondition: grant.precondition,
     grant_id: grant.grant_id,
     ticketSock,

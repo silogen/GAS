@@ -27,6 +27,8 @@ import { applyFile, FILE_EMPTY, freezeFile } from "../../../shared/effect_file.j
 import { applySql, freezeSql, SQL_EMPTY, sqlPrecondition } from "../../../shared/effect_sql.js";
 import { applyMail, freezeMail } from "../../../shared/effect_mail.js";
 import { SqliteEventSink } from "../sqlite_events.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { ENVELOPE } from "../../../shared/envelope_policy.js";
 
 test("sql/file/mail descriptors stamp from the registry; unknown stays closed", () => {
   assert.equal(descriptorFor("sql.update").verifiability, VERIFIABILITY.transition);
@@ -89,6 +91,29 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
   const dir = await mkdtemp(join(tmpdir(), "fx-led-"));
   const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
   try {
+    assert.equal(sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok, true);
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-TEST",
+        op: LEASE_OP.mint,
+        lease_id: "L-TEST",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.ExecuteLocal,
+        egress: [],
+      }).ok,
+      true,
+    );
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-PUB",
+        op: LEASE_OP.mint,
+        lease_id: "L-PUB",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.WriteCapable,
+        egress: [{ audience: "file", slot: "publish-files", dest_root: "/tmp/gas-files", scopes: ["file.write"] }],
+      }).ok,
+      true,
+    );
     const statement = [{ path: "statement", hash: "sha256:" + "a".repeat(64) }];
     assert.equal(
       sink.recordPublishGrant({
@@ -178,6 +203,20 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
     assert.equal(fileGrant.ok, true);
     assert.equal(fileGrant.grant.precondition_source, PRECONDITION_SOURCE.applier);
     assert.deepEqual(fileGrant.grant.dest, { path: "out/MARKER", slot: "publish-files" });
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C-file-slot",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        dest: { path: "out/MARKER", slot: "other-files" },
+        approval: "approved",
+        manifest: files,
+        precondition: "0".repeat(40),
+        precondition_source: PRECONDITION_SOURCE.applier,
+        effect_type: EFFECT_TYPE.fileWrite,
+      }).ok,
+      false,
+    );
     assert.equal(
       sink.recordPublishGrant({
         command_id: "C-file-nosrc",
