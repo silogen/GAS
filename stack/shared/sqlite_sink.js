@@ -511,7 +511,7 @@ export class SqliteSink {
     const git = desc?.effect_type === EFFECT_TYPE.gitPush;
     const file = desc?.effect_type === EFFECT_TYPE.fileWrite;
     const sql = desc?.effect_type === EFFECT_TYPE.sqlUpdate;
-    const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.to || "";
+    const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.slot || "";
     const remote = git ? dest?.remote : dest?.slot || desc?.effect_type || "";
     const ref = git ? dest?.ref : "apply";
     const precondition_source = file || sql

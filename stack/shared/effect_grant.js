@@ -330,9 +330,24 @@ export function canonicalDest(grant, descriptor) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
     dest = { path, slot };
   } else if (desc.effect_type === EFFECT_TYPE.mailSend) {
-    const to = String(raw.to || "").trim();
-    if (!isNamedHuman(to)) return null;
-    dest = { to };
+    if (
+      raw.to != null ||
+      raw.from != null ||
+      raw.cc != null ||
+      raw.bcc != null ||
+      raw.smtp != null ||
+      raw.dsn != null ||
+      raw.relay != null ||
+      raw.host != null ||
+      raw.dest_root != null ||
+      raw.destRoot != null ||
+      raw.root != null
+    ) {
+      return null;
+    }
+    const slot = String(raw.slot || "").trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
+    dest = { slot };
   }
   if (!dest || destLooksLikeSecret(JSON.stringify(dest))) return null;
   return dest;

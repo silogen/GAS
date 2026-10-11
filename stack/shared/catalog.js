@@ -9,6 +9,8 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isNamedHuman } from "./effect_grant.js";
+
 const APPROVALS = new Set(["allow", "require_approval"]);
 
 const SQL_PARAM_SOURCES = new Set(["caller", "dest", "precondition", "applier"]);
@@ -72,6 +74,7 @@ export function normalizeEgress(raw) {
       if (!audience) throw new Error("catalog egress audience required");
       if (audience === "file") throw new Error("catalog file egress needs slot and dest_root");
       if (audience === "sql") throw new Error("catalog sql egress needs slot, dest_root, and statement");
+      if (audience === "mail") throw new Error("catalog mail egress needs slot, from, and to");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -109,6 +112,28 @@ export function normalizeEgress(raw) {
       if (!statement) throw new Error(`catalog sql statement required (${slot})`);
       const params = normalizeSqlParams(item?.params);
       out.push({ audience, scopes, slot, dest_root, db, statement, params });
+      continue;
+    }
+    if (audience === "mail") {
+      const slot = String(item?.slot || "").trim();
+      const from = String(item?.from || "").trim();
+      const to = String(item?.to || "").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) {
+        throw new Error("catalog mail slot required");
+      }
+      if (item?.smtp != null || item?.dsn != null || item?.relay != null || item?.host != null) {
+        throw new Error(`catalog mail smtp is not a catalog field (${slot})`);
+      }
+      if (item?.cc != null || item?.bcc != null || Array.isArray(item?.to) || Array.isArray(item?.from)) {
+        throw new Error(`catalog mail To is a single pinned recipient (${slot})`);
+      }
+      if (!isNamedHuman(from)) {
+        throw new Error(`catalog mail from must be a named mailbox (${slot})`);
+      }
+      if (!isNamedHuman(to)) {
+        throw new Error(`catalog mail to must be a named mailbox (${slot})`);
+      }
+      out.push({ audience, scopes, slot, from, to });
       continue;
     }
     const dest = {};

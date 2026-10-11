@@ -1,0 +1,1002 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Mail hop. Operator starts this process with a catalog. The catalog maps
+// slot → { from, to }. The unix-socket API accepts a slot index, subject,
+// and body — never a recipient, never SMTP. Caller to/from/cc/bcc is
+// to_not_allowed. Caller smtp/dsn/relay is smtp_not_allowed.
+//
+// Pinning To bounds the audience, not the content. Subject and body remain
+// caller-controlled; exfiltration to the pinned recipient is still possible.
+// The content control is a human reading the held bytes. That is confirm,
+// and it is why two-phase is load-bearing rather than ceremony.
+//
+// The confirm digest binds what was approved to what gets sent. It
+// authenticates nobody. Confirm does not check named_approver. A same-uid
+// process that can read the hold dir can compute the digest. Same-uid is
+// not a boundary: the gateway can finish the hop.
+//
+// Ticket TTL authorizes reserve only. Confirm converts the hold into
+// durably-recorded authority (occupancy of confirmed/). Send does not
+// redeem a live ticket.
+//
+// Four states, directory-per-state, rename the only transition:
+//   held → confirmed → attempting → receipted
+// Cancel is held|confirmed → canceled. Attempting is the in-flight bucket:
+// the marker is renamed there and the directory fsynced BEFORE the SMTP
+// conversation opens. A crash between the final dot and the receipt write
+// stays in attempting. Rescan quarantines attempting — never resends, never
+// discards. Resolve by querying the relay or by human reconciliation.
+// Claim-on-grant_id is O_EXCL create. Same-uid is not a boundary.
+
+import http from "node:http";
+import net from "node:net";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { assertCatalog, normalizeEgress } from "./catalog.js";
+
+export const MAIL_TICKET_TTL_MS = 60 * 1000;
+export const MAIL_HOLD_MS = 30 * 1000;
+export const MAIL_SMTP_TIMEOUT_MS = 10_000;
+export const MAIL_STATES = Object.freeze({
+  held: "held",
+  confirmed: "confirmed",
+  attempting: "attempting",
+  receipted: "receipted",
+  canceled: "canceled",
+  quarantined: "quarantined",
+});
+
+const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const GRANT_ID = /^[a-f0-9]{64}$/;
+const MAX_BODY = 12 * 1024 * 1024;
+const PRIMARY = [
+  MAIL_STATES.held,
+  MAIL_STATES.confirmed,
+  MAIL_STATES.attempting,
+  MAIL_STATES.receipted,
+  MAIL_STATES.canceled,
+  MAIL_STATES.quarantined,
+];
+
+export function mailSlotsFromCatalog(catalog) {
+  assertCatalog(catalog);
+  const slots = new Map();
+  for (const row of catalog.rows) {
+    for (const item of normalizeEgress(row.egress)) {
+      if (item.audience !== "mail") continue;
+      if (!SLOT.test(item.slot) || !item.from || !item.to) {
+        throw new Error(`catalog mail slot ${item.slot || "?"} needs from and to`);
+      }
+      if (slots.has(item.slot)) throw new Error(`duplicate mail slot ${item.slot}`);
+      slots.set(item.slot, { slot: item.slot, from: item.from, to: item.to });
+    }
+  }
+  return slots;
+}
+
+export function writeRegistryFile(slots, path) {
+  const lines = [];
+  for (const [slot, row] of slots) {
+    lines.push([slot, row.from, row.to].join("\t"));
+  }
+  const fd = openSync(path, fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY, 0o600);
+  try {
+    writeSync(fd, `${lines.join("\n")}${lines.length ? "\n" : ""}`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    /* win32 */
+  }
+  return path;
+}
+
+export function catalogIdOf(registryPath) {
+  return `sha256:${createHash("sha256").update(readFileSync(registryPath)).digest("hex")}`;
+}
+
+export function holdDigest({ slot, from, to, subject, body, grant_id }) {
+  const canonical = JSON.stringify({ slot, from, to, subject, body, grant_id });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function ticketSockPath() {
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\gas-mail-${randomBytes(8).toString("hex")}`;
+  }
+  return join(tmpdir(), `gas-mail-${randomBytes(8).toString("hex")}.sock`);
+}
+
+function sendJson(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
+  res.end(data);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let n = 0;
+    req.on("data", (c) => {
+      n += c.length;
+      if (n > MAX_BODY) {
+        req.destroy();
+        reject(new Error("too_large"));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function rejectSmtp(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  return json.smtp != null || json.dsn != null || json.relay != null || json.host != null || json.port != null;
+}
+
+function rejectRecipients(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  return json.to != null || json.from != null || json.cc != null || json.bcc != null;
+}
+
+function rejectDestRoot(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  return json.dest_root != null || json.destRoot != null || json.root != null;
+}
+
+function fsyncPath(p) {
+  const fd = openSync(p, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fsyncDir(p) {
+  try {
+    fsyncPath(p);
+  } catch {
+    /* win32 / some FS refuse directory fsync */
+  }
+}
+
+function mkdirState(root, name) {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function stateDirs(root) {
+  const dirs = {};
+  for (const name of PRIMARY) dirs[name] = mkdirState(root, name);
+  return dirs;
+}
+
+const LOOKUP = [
+  MAIL_STATES.receipted,
+  MAIL_STATES.quarantined,
+  MAIL_STATES.attempting,
+  MAIL_STATES.canceled,
+  MAIL_STATES.confirmed,
+  MAIL_STATES.held,
+];
+
+function findState(dirs, grant_id) {
+  for (const name of LOOKUP) {
+    const p = join(dirs[name], grant_id);
+    if (existsSync(p)) return { state: name, path: p };
+  }
+  return null;
+}
+
+function readHold(path) {
+  try {
+    const json = JSON.parse(readFileSync(path, "utf8"));
+    if (!json || json.kind !== "hold" || !json.grant_id) return null;
+    return json;
+  } catch {
+    return null;
+  }
+}
+
+/** Exclusive rename: dest must not exist. link+unlink so occupancy of the
+ *  destination directory is the state and a later file cannot be overwritten. */
+export function exclusiveRename(src, dst) {
+  try {
+    linkSync(src, dst);
+  } catch (e) {
+    if (e && e.code === "EEXIST") {
+      const err = new Error("busy");
+      err.reason = "busy";
+      throw err;
+    }
+    if (existsSync(dst)) {
+      const err = new Error("busy");
+      err.reason = "busy";
+      throw err;
+    }
+    renameSync(src, dst);
+    return dst;
+  }
+  try {
+    unlinkSync(src);
+  } catch {
+    /* src already gone */
+  }
+  return dst;
+}
+
+function appendJournal(root, leaf) {
+  const log = join(root, "log");
+  const fd = openSync(log, fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY, 0o600);
+  try {
+    writeSync(fd, `${JSON.stringify(leaf)}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeHoldExclusive(path, row) {
+  const data = `${JSON.stringify(row)}\n`;
+  const fd = openSync(path, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+  try {
+    writeSync(fd, data);
+    fsyncSync(fd);
+  } catch (e) {
+    try {
+      closeSync(fd);
+    } catch {
+      /* */
+    }
+    try {
+      unlinkSync(path);
+    } catch {
+      /* */
+    }
+    throw e;
+  }
+  closeSync(fd);
+}
+
+class MailTickets {
+  #tickets = new Map();
+  #ttlMs;
+  constructor({ ttlMs = MAIL_TICKET_TTL_MS } = {}) {
+    this.#ttlMs = ttlMs;
+  }
+  issue(slot) {
+    const s = String(slot || "").trim();
+    if (!SLOT.test(s)) return { ok: false, reason: "unknown_slot", ticket: null };
+    this.#gc();
+    const ticket = `tkt_${randomBytes(24).toString("hex")}`;
+    this.#tickets.set(ticket, { slot: s, exp: Date.now() + this.#ttlMs });
+    return { ok: true, reason: null, ticket, slot: s };
+  }
+  redeem(ticket) {
+    const t = String(ticket || "").trim();
+    const row = this.#tickets.get(t);
+    if (!row) return { ok: false, reason: "unknown_ticket", slot: null };
+    if (Date.now() > row.exp) {
+      this.#tickets.delete(t);
+      return { ok: false, reason: "expired_ticket", slot: null };
+    }
+    return { ok: true, reason: null, slot: row.slot };
+  }
+  revoke(ticket) {
+    return this.#tickets.delete(String(ticket || "").trim());
+  }
+  #gc() {
+    const now = Date.now();
+    for (const [k, v] of this.#tickets) {
+      if (now > v.exp) this.#tickets.delete(k);
+    }
+  }
+}
+
+function rfc822({ from, to, subject, body }) {
+  return `From: ${from}\r\nTo: ${to}\r\nSubject: ${subject}\r\n\r\n${body}`;
+}
+
+function attachReplyReader(socket) {
+  let buf = "";
+  const lines = [];
+  let waiter = null;
+  socket.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    for (;;) {
+      const i = buf.indexOf("\r\n");
+      if (i < 0) break;
+      lines.push(buf.slice(0, i));
+      buf = buf.slice(i + 2);
+    }
+    if (waiter) {
+      const got = takeReply(lines);
+      if (got != null) {
+        const w = waiter;
+        waiter = null;
+        w.resolve(got);
+      }
+    }
+  });
+  function nextReply(timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const got = takeReply(lines);
+      if (got != null) {
+        resolve(got);
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (waiter && waiter.reject === reject) waiter = null;
+        const err = new Error("timeout");
+        err.reason = "timeout";
+        reject(err);
+      }, timeoutMs);
+      waiter = {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject,
+      };
+    });
+  }
+  return { nextReply };
+}
+
+function takeReply(lines) {
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\d{3} /.test(lines[i])) {
+      const text = lines.slice(0, i + 1).join("\r\n");
+      lines.splice(0, i + 1);
+      return text;
+    }
+  }
+  return null;
+}
+
+export function sendSmtpMessage({ host, port, from, to, subject, body, timeoutMs = MAIL_SMTP_TIMEOUT_MS }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (out) => {
+      if (settled) return;
+      settled = true;
+      try {
+        socket.destroy();
+      } catch {
+        /* */
+      }
+      resolve(out);
+    };
+    const socket = net.connect({ host, port }, () => {});
+    const reader = attachReplyReader(socket);
+    socket.on("error", () => done({ ok: false, reason: "smtp_timeout" }));
+    socket.setTimeout(timeoutMs, () => {});
+    (async () => {
+      try {
+        const greet = await reader.nextReply(timeoutMs);
+        if (!String(greet).startsWith("220")) {
+          done({ ok: false, reason: "smtp_rejected", reply: greet });
+          return;
+        }
+        socket.write("EHLO gas.mail\r\n");
+        const ehlo = await reader.nextReply(timeoutMs);
+        if (!String(ehlo).startsWith("250")) {
+          done({ ok: false, reason: "smtp_rejected", reply: ehlo });
+          return;
+        }
+        socket.write(`MAIL FROM:<${from}>\r\n`);
+        const mf = await reader.nextReply(timeoutMs);
+        if (!String(mf).startsWith("250")) {
+          done({ ok: false, reason: "smtp_rejected", reply: mf });
+          return;
+        }
+        socket.write(`RCPT TO:<${to}>\r\n`);
+        const rt = await reader.nextReply(timeoutMs);
+        if (!String(rt).startsWith("250")) {
+          done({ ok: false, reason: "smtp_rejected", reply: rt });
+          return;
+        }
+        socket.write("DATA\r\n");
+        const go = await reader.nextReply(timeoutMs);
+        if (!String(go).startsWith("354")) {
+          done({ ok: false, reason: "smtp_rejected", reply: go });
+          return;
+        }
+        socket.write(rfc822({ from, to, subject, body }));
+        socket.write("\r\n.\r\n");
+        let rc;
+        try {
+          rc = await reader.nextReply(timeoutMs);
+        } catch (e) {
+          if (e?.reason === "timeout") {
+            done({ ok: false, reason: "timeout_indeterminate" });
+            return;
+          }
+          done({ ok: false, reason: "smtp_timeout" });
+          return;
+        }
+        if (String(rc).startsWith("250")) {
+          done({ ok: true, reason: null, reply: rc });
+          return;
+        }
+        done({ ok: false, reason: "smtp_rejected", reply: rc });
+      } catch (e) {
+        if (e?.reason === "timeout") done({ ok: false, reason: "smtp_timeout" });
+        else done({ ok: false, reason: "smtp_timeout" });
+      }
+    })();
+  });
+}
+
+export function startFakeSmtp(opts = {}) {
+  const hangAfterDot = Boolean(opts.hangAfterDot);
+  const dataCode = Number(opts.dataCode || 250);
+  const messages = [];
+  const server = net.createServer((sock) => {
+    let buf = "";
+    let inData = false;
+    let dataBuf = "";
+    const envelope = { from: "", to: [] };
+    sock.write("220 fake\r\n");
+    sock.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        if (inData) {
+          const end = buf.indexOf("\r\n.\r\n");
+          if (end < 0) return;
+          dataBuf += buf.slice(0, end);
+          buf = buf.slice(end + 5);
+          inData = false;
+          messages.push({ from: envelope.from, to: [...envelope.to], data: dataBuf });
+          if (hangAfterDot) return;
+          sock.write(`${dataCode} ${dataCode === 250 ? "ok" : "no"}\r\n`);
+          dataBuf = "";
+          continue;
+        }
+        const nl = buf.indexOf("\r\n");
+        if (nl < 0) return;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 2);
+        const u = line.toUpperCase();
+        if (u.startsWith("EHLO") || u.startsWith("HELO")) {
+          sock.write("250-FAKE\r\n250 HELP\r\n");
+        } else if (u.startsWith("MAIL FROM:")) {
+          envelope.from = line.slice(10).trim().replace(/^<|>$/g, "");
+          sock.write("250 ok\r\n");
+        } else if (u.startsWith("RCPT TO:")) {
+          envelope.to.push(line.slice(8).trim().replace(/^<|>$/g, ""));
+          sock.write("250 ok\r\n");
+        } else if (u === "DATA") {
+          inData = true;
+          sock.write("354 go\r\n");
+        } else if (u === "QUIT") {
+          sock.write("221 bye\r\n");
+          sock.end();
+        } else {
+          sock.write("250 ok\r\n");
+        }
+      }
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        host: "127.0.0.1",
+        port: addr.port,
+        messages,
+        close: () =>
+          new Promise((done) => {
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+function reserveHold(ctx, { grant_id, slot, subject, body }) {
+  const spec = ctx.slots.get(slot);
+  if (!spec) return { ok: false, reason: "unknown_slot" };
+  const found = findState(ctx.dirs, grant_id);
+  if (found) {
+    const row = readHold(found.path);
+    if (!row) return { ok: false, reason: "busy" };
+    if (row.slot !== slot || row.subject !== subject || row.body !== body) {
+      return { ok: false, reason: "conflict" };
+    }
+    return { ok: true, reason: null, status: found.state, digest: row.digest, grant_id };
+  }
+  const row = {
+    kind: "hold",
+    grant_id,
+    slot,
+    from: spec.from,
+    to: spec.to,
+    subject,
+    body,
+    catalog_id: ctx.catalog_id,
+  };
+  row.digest = holdDigest(row);
+  const path = join(ctx.dirs[MAIL_STATES.held], grant_id);
+  try {
+    writeHoldExclusive(path, row);
+  } catch (e) {
+    if (e && e.code === "EEXIST") {
+      const again = findState(ctx.dirs, grant_id);
+      if (!again) return { ok: false, reason: "busy" };
+      const existing = readHold(again.path);
+      if (!existing) return { ok: false, reason: "busy" };
+      if (existing.digest !== row.digest) return { ok: false, reason: "conflict" };
+      return { ok: true, reason: null, status: again.state, digest: existing.digest, grant_id };
+    }
+    throw e;
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.held]);
+  appendJournal(ctx.holdRoot, {
+    kind: "held",
+    grant_id,
+    slot,
+    digest: row.digest,
+    catalog_id: ctx.catalog_id,
+    from: spec.from,
+    to: spec.to,
+  });
+  return { ok: true, reason: null, status: MAIL_STATES.held, digest: row.digest, grant_id };
+}
+
+function confirmHold(ctx, { grant_id, digest }) {
+  const found = findState(ctx.dirs, grant_id);
+  if (!found) return { ok: false, reason: "not_found" };
+  const row = readHold(found.path);
+  if (!row || row.digest !== String(digest || "")) {
+    return { ok: false, reason: "digest_mismatch" };
+  }
+  if (found.state === MAIL_STATES.confirmed || found.state === MAIL_STATES.attempting || found.state === MAIL_STATES.receipted) {
+    return { ok: true, reason: null, status: found.state, digest: row.digest, grant_id };
+  }
+  if (found.state !== MAIL_STATES.held) {
+    return { ok: false, reason: found.state, status: found.state };
+  }
+  try {
+    exclusiveRename(found.path, join(ctx.dirs[MAIL_STATES.confirmed], grant_id));
+  } catch (e) {
+    return { ok: false, reason: e?.reason || "busy" };
+  }
+  const dst = join(ctx.dirs[MAIL_STATES.confirmed], grant_id);
+  const now = new Date();
+  try {
+    utimesSync(dst, now, now);
+  } catch {
+    /* occupancy is the authority */
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.confirmed]);
+  appendJournal(ctx.holdRoot, {
+    kind: "confirmed",
+    grant_id,
+    digest: row.digest,
+    catalog_id: row.catalog_id,
+  });
+  return { ok: true, reason: null, status: MAIL_STATES.confirmed, digest: row.digest, grant_id };
+}
+
+function cancelHold(ctx, { grant_id, digest }) {
+  const found = findState(ctx.dirs, grant_id);
+  if (!found) return { ok: false, reason: "not_found" };
+  const row = readHold(found.path);
+  if (!row || row.digest !== String(digest || "")) {
+    return { ok: false, reason: "digest_mismatch" };
+  }
+  if (found.state === MAIL_STATES.canceled) {
+    return { ok: true, reason: null, status: MAIL_STATES.canceled, digest: row.digest, grant_id };
+  }
+  if (found.state === MAIL_STATES.attempting || found.state === MAIL_STATES.receipted || found.state === MAIL_STATES.quarantined) {
+    return { ok: false, reason: found.state, status: found.state };
+  }
+  try {
+    exclusiveRename(found.path, join(ctx.dirs[MAIL_STATES.canceled], grant_id));
+  } catch (e) {
+    const again = findState(ctx.dirs, grant_id);
+    if (again?.state === MAIL_STATES.attempting || again?.state === MAIL_STATES.receipted) {
+      return { ok: false, reason: again.state, status: again.state };
+    }
+    return { ok: false, reason: e?.reason || "busy" };
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.canceled]);
+  appendJournal(ctx.holdRoot, { kind: "canceled", grant_id, digest: row.digest });
+  return { ok: true, reason: null, status: MAIL_STATES.canceled, digest: row.digest, grant_id };
+}
+
+function eligibleConfirmed(ctx, grant_id) {
+  const p = join(ctx.dirs[MAIL_STATES.confirmed], grant_id);
+  if (!existsSync(p)) return false;
+  try {
+    const st = statSync(p);
+    return st.mtimeMs + ctx.holdMs <= Date.now();
+  } catch {
+    return false;
+  }
+}
+
+async function sendOne(ctx, grant_id) {
+  const src = join(ctx.dirs[MAIL_STATES.confirmed], grant_id);
+  const attempting = join(ctx.dirs[MAIL_STATES.attempting], grant_id);
+  try {
+    exclusiveRename(src, attempting);
+  } catch (e) {
+    return { ok: false, reason: e?.reason || "busy", grant_id };
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.attempting]);
+  const row = readHold(attempting);
+  if (!row) {
+    try {
+      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+    } catch {
+      /* */
+    }
+    return { ok: false, reason: "unmatched", grant_id };
+  }
+  const smtp = ctx.smtp;
+  const out = await sendSmtpMessage({
+    host: smtp.host,
+    port: smtp.port,
+    from: row.from,
+    to: row.to,
+    subject: row.subject,
+    body: row.body,
+    timeoutMs: ctx.sendTimeoutMs,
+  });
+  if (out.ok) {
+    try {
+      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.receipted], grant_id));
+    } catch (e) {
+      return { ok: false, reason: e?.reason || "busy", grant_id };
+    }
+    fsyncDir(ctx.dirs[MAIL_STATES.receipted]);
+    appendJournal(ctx.holdRoot, {
+      kind: "receipted",
+      grant_id,
+      digest: row.digest,
+      catalog_id: row.catalog_id,
+      from: row.from,
+      to: row.to,
+    });
+    return { ok: true, reason: null, status: MAIL_STATES.receipted, digest: row.digest, grant_id };
+  }
+  try {
+    exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+  } catch {
+    /* already gone */
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.quarantined]);
+  appendJournal(ctx.holdRoot, {
+    kind: "quarantined",
+    grant_id,
+    digest: row.digest,
+    reason: out.reason,
+  });
+  return { ok: false, reason: out.reason, status: MAIL_STATES.quarantined, grant_id };
+}
+
+export async function drainMail(ctx) {
+  const names = readdirSync(ctx.dirs[MAIL_STATES.confirmed]).filter((n) => GRANT_ID.test(n));
+  const results = [];
+  for (const grant_id of names) {
+    if (!eligibleConfirmed(ctx, grant_id)) continue;
+    results.push(await sendOne(ctx, grant_id));
+  }
+  return results;
+}
+
+/** Quarantine in-flight holds. Never resend. Must run only after the
+ *  attempting directory exists. */
+export function rescanAttempting(ctx) {
+  const names = readdirSync(ctx.dirs[MAIL_STATES.attempting]).filter((n) => GRANT_ID.test(n));
+  const out = [];
+  for (const grant_id of names) {
+    const src = join(ctx.dirs[MAIL_STATES.attempting], grant_id);
+    try {
+      exclusiveRename(src, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+    } catch (e) {
+      out.push({ grant_id, reason: e?.reason || "busy" });
+      continue;
+    }
+    appendJournal(ctx.holdRoot, { kind: "quarantined", grant_id, reason: "rescan_attempting" });
+    out.push({ grant_id, reason: "rescan_attempting" });
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.quarantined]);
+  return out;
+}
+
+async function handle(req, res, ctx) {
+  const url = String(req.url || "").split("?")[0];
+  if (req.method !== "POST") {
+    sendJson(res, 405, { ok: false, reason: "method" });
+    return;
+  }
+  let json = {};
+  try {
+    json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+  } catch (e) {
+    sendJson(res, 400, { ok: false, reason: e?.message === "too_large" ? "too_large" : "invalid" });
+    return;
+  }
+  if (rejectSmtp(json)) {
+    sendJson(res, 400, { ok: false, reason: "smtp_not_allowed" });
+    return;
+  }
+  if (rejectRecipients(json)) {
+    sendJson(res, 400, { ok: false, reason: "to_not_allowed" });
+    return;
+  }
+  if (rejectDestRoot(json)) {
+    sendJson(res, 400, { ok: false, reason: "dest_root_not_allowed" });
+    return;
+  }
+  if (url === "/ticket" || url.startsWith("/ticket")) {
+    const slot = String(json.slot || "").trim();
+    if (!ctx.slots.has(slot)) {
+      sendJson(res, 403, { ok: false, reason: "unknown_slot" });
+      return;
+    }
+    const issued = ctx.tickets.issue(slot);
+    sendJson(res, issued.ok ? 200 : 403, issued);
+    return;
+  }
+  if (url === "/revoke") {
+    ctx.tickets.revoke(json.ticket);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (url === "/confirm") {
+    const grant_id = String(json.grant_id || "").trim();
+    if (!GRANT_ID.test(grant_id)) {
+      sendJson(res, 400, { ok: false, reason: "invalid_grant" });
+      return;
+    }
+    const out = confirmHold(ctx, { grant_id, digest: json.digest });
+    sendJson(res, out.ok ? 200 : 400, out);
+    return;
+  }
+  if (url === "/cancel") {
+    const grant_id = String(json.grant_id || "").trim();
+    if (!GRANT_ID.test(grant_id)) {
+      sendJson(res, 400, { ok: false, reason: "invalid_grant" });
+      return;
+    }
+    const out = cancelHold(ctx, { grant_id, digest: json.digest });
+    sendJson(res, out.ok ? 200 : 400, out);
+    return;
+  }
+  const redeemed = ctx.tickets.redeem(json.ticket);
+  if (!redeemed.ok) {
+    sendJson(res, 401, { ok: false, reason: redeemed.reason });
+    return;
+  }
+  if (url !== "/apply") {
+    sendJson(res, 404, { ok: false, reason: "not_found" });
+    return;
+  }
+  const grant_id = String(json.grant_id || "").trim();
+  if (!GRANT_ID.test(grant_id)) {
+    sendJson(res, 400, { ok: false, reason: "invalid_grant" });
+    return;
+  }
+  const slotFromBody = json.slot != null && String(json.slot).trim() !== "" ? String(json.slot).trim() : null;
+  if (slotFromBody && slotFromBody !== redeemed.slot) {
+    sendJson(res, 403, { ok: false, reason: "unknown_slot" });
+    return;
+  }
+  const subject = String(json.subject || "").trim();
+  const body = String(json.body || "");
+  if (!subject || !body) {
+    sendJson(res, 400, { ok: false, reason: "no_message" });
+    return;
+  }
+  const out = reserveHold(ctx, { grant_id, slot: redeemed.slot, subject, body });
+  sendJson(res, out.ok ? 200 : 400, out);
+}
+
+export async function startMailApplier({
+  catalog,
+  ttlMs = MAIL_TICKET_TTL_MS,
+  holdMs = MAIL_HOLD_MS,
+  sendTimeoutMs = MAIL_SMTP_TIMEOUT_MS,
+  holdRoot,
+  smtp,
+  fakeSmtp,
+  autoDrain = false,
+} = {}) {
+  const slots = mailSlotsFromCatalog(catalog);
+  if (slots.size === 0) return Promise.reject(new Error("no_mail_slot"));
+  let ownedFake = null;
+  let smtpConn = smtp;
+  if (!smtpConn) {
+    ownedFake = await startFakeSmtp(fakeSmtp || {});
+    smtpConn = { host: ownedFake.host, port: ownedFake.port };
+  }
+  const dir = holdRoot || join(tmpdir(), `gas-mail-run-${randomBytes(6).toString("hex")}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirs = stateDirs(dir);
+  const registryPath = join(dir, "registry");
+  writeRegistryFile(slots, registryPath);
+  const catalog_id = catalogIdOf(registryPath);
+  const tickets = new MailTickets({ ttlMs });
+  const ctx = {
+    slots,
+    dirs,
+    holdRoot: dir,
+    catalog_id,
+    tickets,
+    ttlMs,
+    holdMs,
+    sendTimeoutMs,
+    smtp: smtpConn,
+  };
+  rescanAttempting(ctx);
+  const path = ticketSockPath();
+  if (process.platform !== "win32") {
+    try {
+      unlinkSync(path);
+    } catch {
+      /* fresh */
+    }
+  }
+  const server = http.createServer((req, res) => {
+    handle(req, res, ctx).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "applier_failed" });
+    });
+  });
+  let timer = null;
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      try {
+        chmodSync(path, 0o600);
+      } catch {
+        /* win32 */
+      }
+      if (autoDrain) {
+        timer = setInterval(() => {
+          drainMail(ctx).catch(() => {});
+        }, Math.max(20, Math.min(holdMs || 20, 250)));
+        if (typeof timer.unref === "function") timer.unref();
+      }
+      resolve({
+        ticketSock: path,
+        holdRoot: dir,
+        catalog_id,
+        dirs,
+        smtp: smtpConn,
+        fake: ownedFake,
+        drain: () => drainMail(ctx),
+        close: () =>
+          new Promise((done) => {
+            if (timer) clearInterval(timer);
+            server.close(async () => {
+              try {
+                unlinkSync(path);
+              } catch {
+                /* gone */
+              }
+              if (ownedFake) await ownedFake.close();
+              done();
+            });
+          }),
+      });
+    });
+  });
+}
+
+function mailRequest(ticketSock, path, payload, timeout = 20_000) {
+  return new Promise((resolve) => {
+    const sock = String(ticketSock || "").trim();
+    if (sock.startsWith("http://") || sock.startsWith("https://")) {
+      resolve({ ok: false, reason: "gateway_only" });
+      return;
+    }
+    if (!sock) {
+      resolve({ ok: false, reason: "no_mail_applier" });
+      return;
+    }
+    const body = JSON.stringify(payload || {});
+    const req = http.request(
+      {
+        socketPath: sock,
+        path,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+        },
+        timeout,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+            resolve(json && typeof json === "object" ? json : { ok: false, reason: "io" });
+          } catch {
+            resolve({ ok: false, reason: "io" });
+          }
+        });
+      },
+    );
+    req.on("error", () => resolve({ ok: false, reason: "no_mail_applier" }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, reason: "no_mail_applier" });
+    });
+    req.end(body);
+  });
+}
+
+export function issueMailTicket(ticketSock, slot) {
+  return mailRequest(ticketSock, "/ticket", { slot: String(slot || "") });
+}
+
+export function revokeMailTicket(ticketSock, ticket) {
+  return mailRequest(ticketSock, "/revoke", { ticket: String(ticket || "") });
+}
+
+export function mailApplierApply(ticketSock, args = {}) {
+  return mailRequest(ticketSock, "/apply", {
+    ticket: args.ticket,
+    slot: args.slot,
+    grant_id: args.grant_id,
+    subject: args.subject,
+    body: args.body,
+    to: args.to,
+    from: args.from,
+    cc: args.cc,
+    bcc: args.bcc,
+    smtp: args.smtp,
+    dsn: args.dsn,
+    relay: args.relay,
+    dest_root: args.dest_root,
+    destRoot: args.destRoot,
+  });
+}
+
+/** Operator channel. Not called from effect_mail.js. No live ticket. */
+export function mailApplierConfirm(ticketSock, { grant_id, digest } = {}) {
+  return mailRequest(ticketSock, "/confirm", { grant_id, digest });
+}
+
+/** Operator channel. Not called from effect_mail.js. No live ticket. */
+export function mailApplierCancel(ticketSock, { grant_id, digest } = {}) {
+  return mailRequest(ticketSock, "/cancel", { grant_id, digest });
+}
+
+export function mailApplierSock(env = process.env) {
+  return String(env?.GATEWAY_MAIL_APPLIER_SOCK || "").trim();
+}

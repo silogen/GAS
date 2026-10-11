@@ -96,6 +96,15 @@ test("canonical dest refuses DSNs and git-shaped sql rows", () => {
     canonicalDest({ dest: { path: "out/MARKER" }, effect_type: EFFECT_TYPE.fileWrite }),
     null,
   );
+  assert.deepEqual(
+    canonicalDest({ dest: { slot: "ops-notice" }, effect_type: EFFECT_TYPE.mailSend }),
+    { slot: "ops-notice" },
+  );
+  assert.equal(
+    canonicalDest({ dest: { slot: "ops-notice", to: "alice@amd.com" }, effect_type: EFFECT_TYPE.mailSend }),
+    null,
+  );
+  assert.equal(canonicalDest({ dest: { to: "alice@amd.com" }, effect_type: EFFECT_TYPE.mailSend }), null);
   assert.equal(destLooksLikeSecret("postgres://u:p@h/db"), true);
   assert.equal(destLooksLikeSecret("orders"), false);
   assert.equal(destLooksLikeSecret("gho_standingtoken"), true);
@@ -214,7 +223,7 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
         command_id: "C-mail-ops",
         publish_lease_id: "L-PUB",
         writer_lease_id: "L-TEST",
-        dest: { to: "alice@amd.com" },
+        dest: { slot: "ops-notice" },
         approval: "approved",
         named_approver: "ops",
         manifest: [{ path: "message", hash: "sha256:" + "c".repeat(64) }],
@@ -227,7 +236,7 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
       command_id: "C-mail",
       publish_lease_id: "L-PUB",
       writer_lease_id: "L-TEST",
-      dest: { to: "alice@amd.com" },
+      dest: { slot: "ops-notice" },
       approval: "approved",
       named_approver: "alice@amd.com",
       manifest: [{ path: "message", hash: "sha256:" + "c".repeat(64) }],
@@ -299,7 +308,7 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
   }
 });
 
-test("file apply refuses dest_root; sql refuses caller SQL and dest_root; mail stays not_wired", async () => {
+test("file apply refuses dest_root; sql refuses caller SQL and dest_root; mail missing sock is no_mail_applier", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fx-file-"));
   try {
     const dest = { path: "out/MARKER", slot: "publish-files" };
@@ -372,19 +381,28 @@ test("file apply refuses dest_root; sql refuses caller SQL and dest_root; mail s
     assert.equal(sqlNeed.reason, "no_sql_applier");
     assert.notEqual(sqlNeed.reason, "not_wired");
     assert.notEqual(sqlNeed.reason, "no_ticket");
-    const mailFrozen = freezeMail({ subject: "pub", body: "ok" });
+    const mailFrozen = freezeMail({ dest: { slot: "ops-notice" }, subject: "pub", body: "ok" });
     assert.equal(mailFrozen.ok, true);
-    const mailOut = applyMail({
-      dest: { to: "alice@amd.com" },
+    const mailOut = await applyMail({
+      dest: { slot: "ops-notice" },
       named_approver: "alice@amd.com",
       subject: "pub",
       body: "ok",
       ticket: "tkt_mail",
-      transport: () => ({ ok: true }),
+      smtp: "smtp://127.0.0.1:25",
     });
     assert.equal(mailOut.ok, false);
-    assert.equal(mailOut.reason, "not_wired");
-    assert.notEqual(mailOut.reason, "no_ticket");
+    assert.equal(mailOut.reason, "smtp_not_allowed");
+    const mailNeed = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "ok",
+      ticket: "tkt_mail",
+    });
+    assert.equal(mailNeed.reason, "no_mail_applier");
+    assert.notEqual(mailNeed.reason, "not_wired");
+    assert.notEqual(mailNeed.reason, "no_ticket");
+    assert.equal(freezeMail({ subject: "pub", body: "ok" }).reason, "bad_dest");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
