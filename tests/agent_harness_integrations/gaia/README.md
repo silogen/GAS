@@ -141,7 +141,7 @@ Useful env overrides: `MODEL` (default `claude-opus-4-8`), `AUDIT_DB`, `AXIS_BIN
 
 - **`FATAL: axis binary not found`** — `axis` isn't on PATH. Run
   `source ../../../stack/platforms/halo/env.sh` first (adds `$HALO_TOOLS/bin` to PATH); if it's
-  still missing, build it with `bash ../../../stack/platforms/halo/setup.sh`.
+  still missing, run `./install.sh` from the repo root.
 - **gaia install fails** — the runner falls back to `pip install "amd-gaia[mcp]"`; check
   `gaia_install.log`. If neither works, Stage 0's "gaia importable" check fails fast.
 - **audit DB empty / probe can't confirm an event** — the connector writes to `AUDIT_DB`

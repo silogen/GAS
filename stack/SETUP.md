@@ -24,17 +24,12 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 
 ## 0. Prerequisites (fresh Halo node)
 
-`platforms/halo/setup.sh` builds Go, Rust and AXIS for you. You only need
-these on the box first:
-
-| Need | Why | Check / install |
-|------|-----|-----------------|
-| outbound internet | clone repos, download Go/Rust | `curl -sI https://github.com` |
-| **Node 22 + npm via [nvm](https://github.com/nvm-sh/nvm)** — `setup.sh` does **not** install Node | connector + proxy + Claude Code | `nvm install 22 && nvm use 22`, then `node --version && npm --version` |
-| nvm — only if you hit `npm: command not found` | provides Node + npm without sudo | `bash -c "$(curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh)"`, then re-open the shell |
-| `git`, `curl`, `python3` | clone/build | `git --version` |
-| `claude` (Claude Code CLI, **known-good 2.1.121**) — only for the `RUN_CC=1` Claude-Code-via-Lemonade stage | functional loop's optional agent stage | `claude --version` — newer builds defer MCP tool loading, which can break the `--allowedTools mcp__axis__run` gating |
-| `sqlite3` **CLI** — optional, only to hand-query the audit DB | the Python `sqlite3` **module** ships with Python and is used automatically (no install); the **`sqlite3` command-line tool** is a **separate** package, **not** installed by default on Debian/Ubuntu | `sqlite3 --version` — if missing: `sudo apt-get install sqlite3` |
+`../install.sh` installs everything the gateway needs: Node 22 via nvm,
+Claude Code 2.1.121, Go, Rust, AXIS, the npm deps; with `--with-*`, the
+semantic router, DefenseClaw and the microVM artifacts. The box needs the
+system packages and Lemonade listed in the [README](../README.md#install).
+The `sqlite3` command-line tool is optional, only to hand-query the audit DB
+(`sudo apt-get install sqlite3`); the gateway uses better-sqlite3 from npm.
 
 No `sudo`, no privileged sandbox: everything installs under `$HALO_TOOLS` and the
 policy is the unprivileged `platforms/halo/axis-policy-native.yaml`.
@@ -42,22 +37,15 @@ policy is the unprivileged `platforms/halo/axis-policy-native.yaml`.
 ## 1. Reproduce from scratch
 
 ```bash
-cd deskside-secure-agent-gateway/stack
-
-# a. deskside environment (native policy, ports, hardening). Self-locating.
-source platforms/halo/env.sh
-
-# b. one-time toolchain build: Go, Rust, AXIS from source, npm deps,
-#    unit tests, AXIS smoke test. Idempotent; installs into $HALO_TOOLS.
-bash platforms/halo/setup.sh
-
-# c. functional loop (both planes). Baseline expects 15/0 in artifacts/SUMMARY.txt.
-bash platforms/halo/run.sh
-RUN_CC=1 bash platforms/halo/run.sh          # + best-effort Claude-Code-via-Lemonade stage
+./install.sh                                 # from the repo root; --help lists the options
+source stack/platforms/halo/env.sh           # every new shell
+bash stack/platforms/halo/smoke.sh           # the unified gateway, once per switch setting
+bash stack/platforms/halo/run.sh             # functional loop; artifacts/SUMMARY.txt
+RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lemonade stage
 ```
 
-Steps a–c share one shell: `source platforms/halo/env.sh` once, then everything below
-inherits `HALO_TOOLS`, PATH, `AXIS_POLICY` and the hardening flags.
+`platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
+a box that already has Node 22.
 
 ## 2. Optional pieces
 

@@ -91,7 +91,7 @@ log "=== Stage 0: preconditions ==="
 command -v node >/dev/null 2>&1 || { log "FATAL: node not found"; exit 2; }
 log "node: $(node --version)"
 command -v "$AXIS_BIN" >/dev/null 2>&1 && log "axis: $(command -v "$AXIS_BIN")" \
-  || { log "FATAL: axis binary not found ($AXIS_BIN) — run platforms/halo/setup.sh first"; exit 2; }
+  || { log "FATAL: axis binary not found ($AXIS_BIN) — run ./install.sh from the repo root"; exit 2; }
 command -v git >/dev/null 2>&1   || { log "FATAL: git not found"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { log "FATAL: python3 not found"; exit 2; }
 
