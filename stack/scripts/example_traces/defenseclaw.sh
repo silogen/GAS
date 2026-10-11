@@ -16,7 +16,7 @@
 # (shared/testing/fake_anthropic.js) so each call is known in advance and
 # checked against turns/d2.json. d7 is a real frontier model and reads the
 # frontier settings run.sh reads; it is skipped without a key. The hook index
-# is a local fake HEC. Needs ./install.sh --with-defenseclaw.
+# is a local fake HEC. Needs DefenseClaw from ./install.sh.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +41,7 @@ dc="$(bash "$STACK/platforms/halo/start_defenseclaw.sh" 2>&1)"
 DC_URL="$(sed -n 's/^DEFENSECLAW_URL=//p' <<<"$dc")"
 DC_TOKEN_FILE="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
 DC_VERSION="$(sed -n 's/^DEFENSECLAW_VERSION=//p' <<<"$dc")"
-[ -n "$DC_URL" ] || { echo "DefenseClaw did not start (./install.sh --with-defenseclaw):"; echo "$dc"; exit 2; } >&2
+[ -n "$DC_URL" ] || { echo "DefenseClaw did not start (installed by ./install.sh):"; echo "$dc"; exit 2; } >&2
 DC_STARTED=1; grep -q "already running" <<<"$dc" && DC_STARTED=0
 
 HEC=""

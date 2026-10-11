@@ -93,7 +93,7 @@ for s in "${SCEN[@]}"; do
     [ -n "$LOCAL_MODEL" ] || { skip s7 "no Lemonade model at $LEMON_UPSTREAM"; continue; }
     out="$(bash "$STACK/platforms/halo/start_router.sh" 2>&1)"
     url="$(sed -n 's/^SEMANTIC_ROUTER_URL=//p' <<<"$out" | tail -1)"
-    [ -n "$url" ] || { skip s7 "router did not start (./install.sh --with-router)"; continue; }
+    [ -n "$url" ] || { skip s7 "router did not start (installed by ./install.sh)"; continue; }
     started=1; grep -q "already running" <<<"$out" && started=0
     d="$OUT/s7-router-mix-fallback"; rm -rf "$d"; mkdir -p "$d"
     R=(LEMON_ROUTER=on SEMANTIC_ROUTER_URL="$url" LEMON_ROUTER_CLASSIFY_INPUT=last_user)
