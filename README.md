@@ -18,31 +18,41 @@ that every action it takes is sandboxed and audited:
 - **Inference plane** — completions flow through a transparent **Lemonade
   proxy** that optionally consults a **semantic router** to keep cheap prompts
   on a local model and escalate hard ones to a frontier model, and emits an
-  `llm.request` audit event correlated to the tool plane by a shared session id.
+  `llm.request` audit event that shares a `trace_id` with the tool calls of
+  the same turn.
 
-All audit events land in a local **SQLite database** — no Splunk, no external
-service, no network dependency. The DB is queryable with any SQL tool or the
-bundled Python helper.
+All audit events land in a local, hash-chained **SQLite ledger**; nothing
+external is needed. The ledger can also be copied to Splunk. The event schema
+is [`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
 
-Validated on **AMD Strix Halo** (Ryzen AI Max+ 395), unprivileged.
+**Supported agents:** Claude Code, and any MCP host ([gaia](https://github.com/amd/gaia) is the second example).
 
 > **AXIS *contains* every call at execution time. SQLite records *what
-> happened*.** The deep-dive architecture reference is in
-> [`stack/README.md`](./stack/README.md).
+> happened*.**
 
-## What's here
+## What's in it
 
-| Path | What it is |
-|------|------------|
-| [`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md) | Walk-up proof of selective revocation, influence isolation, and work preservation, with explicit real/scripted/later boundaries. |
-| [`stack/`](./stack/) | The gateway itself — one unified daemon (`gateway/unified_server.js`) governing both the tool plane (AXIS-sandboxed `run`) and the inference plane (router + Lemonade), plus SQLite wiring and the Strix Halo bring-up. Start here. |
-| [`tests/agent_harness_integrations/`](./tests/agent_harness_integrations/) | End-to-end demos of the gateway driving real agents (Claude Code, gaia) on real tasks. |
-| [`tests/router_test/`](./tests/router_test/), [`tests/lemonade_test/`](./tests/lemonade_test/) | Inference-plane A/B and telemetry verification suites. |
-| [`experiments/`](./experiments/) | Benchmarks: isolation latency and router tokenomics. |
+| Component | What it does |
+|-----------|--------------|
+| [Unified gateway](./stack/README.md) | One daemon serving the MCP `run` tool and the inference proxy. |
+| [AXIS sandbox](./stack/README.md) | Runs every tool call under Landlock, seccomp and a network namespace. |
+| [SQLite ledger](./stack/TELEMETRY_CONTRACT.md) | Hash-chained record of every tool call, model call and decision. |
+| [Leases and revocation](./CAPABILITY_DEMO.md) | Grants an agent scoped authority and withdraws it mid-task. |
+| [Lemonade](./tests/lemonade_test/README.md) | Serves the local model. Installed separately. |
+| [Admission rules](./stack/demos/admission/README.md) | Refuses dangerous commands before they run; off by default. |
+| [Semantic router](./tests/router_test/README.md) | Keeps easy prompts local, sends hard ones to a frontier model. |
+| [DefenseClaw hook](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook) | Records DefenseClaw's verdict beside each Claude Code tool call. |
+| [Session microVM](./stack/isolation_sandbox/README.md) | One Firecracker microVM per agent session, AXIS enforcing inside. |
+| [Splunk shipper](./stack/TELEMETRY_CONTRACT.md#14-splunk-a-witness-copy-of-the-ledger) | Copies the ledger to Splunk HEC. |
+| [Agent integrations](./tests/agent_harness_integrations/README.md) | Claude Code and gaia on real tasks, end to end. |
+| Benchmarks | [Isolation latency](./experiments/latency_bench/README.md), [router tokenomics](./experiments/tokenomics_tau_bench/README.md), [GPU telemetry](./experiments/gpu_telemetry/README.md), [session replay](./experiments/session_replay/README.md). |
+
+How the components fit together is in the
+[architecture deep-dive](./stack/README.md).
 
 ## Install
 
-On a Strix Halo deskside (or any Ubuntu/Debian x86_64 box), no sudo:
+Linux x86_64 (Ubuntu/Debian), no sudo. Tested on AMD Strix Halo (Ryzen AI Max+ 395).
 
 ```bash
 git clone https://github.com/silogen/GAS.git && cd GAS
@@ -72,6 +82,9 @@ AXIS is built from a fork (`amd-balatoth/axis` at `b121cf7`) that adds the
 `workspace_read_only` flag the ReadOnly envelope needs
 ([ROCm/axis PR #40](https://github.com/ROCm/axis/pull/40)). Stock `ROCm/axis`
 ≤ 0.3.5 runs ReadOnly turns read-write.
+
+What each step of the install does, and how to set it up by hand, is in
+[`stack/SETUP.md`](./stack/SETUP.md).
 
 ## Run it
 
