@@ -44,7 +44,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  renameSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -54,6 +53,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { assertCatalog, normalizeEgress } from "./catalog.js";
+export { mailSlotOnLease } from "./catalog.js";
 
 export const MAIL_TICKET_TTL_MS = 60 * 1000;
 export const MAIL_HOLD_MS = 30 * 1000;
@@ -226,24 +226,15 @@ function readHold(path) {
   }
 }
 
-/** Exclusive rename: dest must not exist. link+unlink so occupancy of the
- *  destination directory is the state and a later file cannot be overwritten. */
+/** Exclusive rename: dest must not exist. link+unlink only — no renameSync
+ *  fallback (that is missing RENAME_NOREPLACE and can overwrite). */
 export function exclusiveRename(src, dst) {
   try {
     linkSync(src, dst);
-  } catch (e) {
-    if (e && e.code === "EEXIST") {
-      const err = new Error("busy");
-      err.reason = "busy";
-      throw err;
-    }
-    if (existsSync(dst)) {
-      const err = new Error("busy");
-      err.reason = "busy";
-      throw err;
-    }
-    renameSync(src, dst);
-    return dst;
+  } catch {
+    const err = new Error("busy");
+    err.reason = "busy";
+    throw err;
   }
   try {
     unlinkSync(src);
@@ -777,21 +768,31 @@ async function handle(req, res, ctx) {
   }
   if (url === "/confirm") {
     const grant_id = String(json.grant_id || "").trim();
+    const digest = String(json.digest || "").trim();
     if (!GRANT_ID.test(grant_id)) {
       sendJson(res, 400, { ok: false, reason: "invalid_grant" });
       return;
     }
-    const out = confirmHold(ctx, { grant_id, digest: json.digest });
+    if (!GRANT_ID.test(digest)) {
+      sendJson(res, 400, { ok: false, reason: "digest_mismatch" });
+      return;
+    }
+    const out = confirmHold(ctx, { grant_id, digest });
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
   if (url === "/cancel") {
     const grant_id = String(json.grant_id || "").trim();
+    const digest = String(json.digest || "").trim();
     if (!GRANT_ID.test(grant_id)) {
       sendJson(res, 400, { ok: false, reason: "invalid_grant" });
       return;
     }
-    const out = cancelHold(ctx, { grant_id, digest: json.digest });
+    if (!GRANT_ID.test(digest)) {
+      sendJson(res, 400, { ok: false, reason: "digest_mismatch" });
+      return;
+    }
+    const out = cancelHold(ctx, { grant_id, digest });
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }

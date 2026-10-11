@@ -4,13 +4,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { normalizeEgress, proposerView } from "../../../shared/catalog.js";
-import { EFFECT_TYPE, canonicalDest } from "../../../shared/effect_grant.js";
+import { APPLY_STATUS, EFFECT_TYPE, canonicalDest } from "../../../shared/effect_grant.js";
 import { applyMail, freezeMail } from "../../../shared/effect_mail.js";
 import {
   MAIL_STATES,
@@ -20,6 +20,7 @@ import {
   mailApplierApply,
   mailApplierCancel,
   mailApplierConfirm,
+  mailSlotOnLease,
   mailSlotsFromCatalog,
   rescanAttempting,
   startFakeSmtp,
@@ -58,6 +59,10 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   );
   const slots = mailSlotsFromCatalog(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
   assert.equal(slots.get("ops-notice").to, "alice@amd.com");
+  const mailEgress = [{ audience: "mail", slot: "ops-notice", from: "gas@amd.com", to: "alice@amd.com" }];
+  assert.equal(mailSlotOnLease(mailEgress, "ops-notice"), true);
+  assert.equal(mailSlotOnLease(mailEgress, "other-notice"), false);
+  assert.equal(mailSlotOnLease([], "ops-notice"), false);
   assert.deepEqual(
     canonicalDest({ dest: { slot: "ops-notice" }, effect_type: EFFECT_TYPE.mailSend }),
     { slot: "ops-notice" },
@@ -83,10 +88,19 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.match(src, /does not check named_approver/);
   assert.match(src, /Send does not/);
   assert.match(src, /redeem a live ticket/);
+  assert.match(src, /no renameSync/);
+  assert.equal(/\brenameSync\s*\(/.test(src), false);
   const adapter = readFileSync(new URL("../../../shared/effect_mail.js", import.meta.url), "utf8");
   assert.equal(adapter.includes("mailApplierConfirm"), false);
   assert.equal(adapter.includes("/confirm"), false);
   assert.equal(adapter.includes("not_wired"), false);
+  assert.equal(adapter.includes("executeMailGrant"), false);
+  assert.equal(adapter.includes("consumeGrant"), false);
+  assert.equal(adapter.includes("APPLY_STATUS"), false);
+  assert.match(adapter, /status: out\.status/);
+  assert.equal(adapter.includes('status: "held"'), false);
+  const sinkSrc = readFileSync(new URL("../../../shared/sqlite_sink.js", import.meta.url), "utf8");
+  assert.match(sinkSrc, /mailSlotOnLease/);
   const view = proposerView(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
   assert.equal(JSON.stringify(view).includes("alice@amd.com"), false);
 });
@@ -118,6 +132,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     });
     assert.equal(held.ok, true);
     assert.equal(held.status, MAIL_STATES.held);
+    assert.notEqual(held.status, APPLY_STATUS.applied);
     assert.equal(fake.messages.length, 0);
     const wantDigest = holdDigest({
       slot: "ops-notice",
@@ -177,6 +192,25 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     assert.match(fake.messages[0].data, /hello-mail/);
     assert.equal(existsSync(join(applier.dirs.receipted, GRANT_A)), true);
 
+    const replaySent = await applyMail({
+      dest,
+      subject: "pub",
+      body: "hello-mail",
+      grant_id: GRANT_A,
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(replaySent.ok, true);
+    assert.equal(replaySent.status, MAIL_STATES.receipted);
+    assert.notEqual(replaySent.status, MAIL_STATES.held);
+    assert.notEqual(replaySent.status, APPLY_STATUS.applied);
+    assert.equal(fake.messages.length, 1);
+
+    const newlineDigest = await mailApplierConfirm(applier.ticketSock, {
+      grant_id: GRANT_A,
+      digest: "00".repeat(31) + "\n0",
+    });
+    assert.equal(newlineDigest.reason, "digest_mismatch");
+
     const tkt = await issueMailTicket(applier.ticketSock, "ops-notice");
     const cross = await mailApplierApply(applier.ticketSock, {
       ticket: tkt.ticket,
@@ -196,6 +230,16 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     });
     const cancel = await mailApplierCancel(applier.ticketSock, { grant_id: GRANT_B, digest: heldB.digest });
     assert.equal(cancel.status, MAIL_STATES.canceled);
+    const replayCancel = await applyMail({
+      dest: { slot: "other-notice" },
+      subject: "n",
+      body: "b",
+      grant_id: GRANT_B,
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(replayCancel.ok, true);
+    assert.equal(replayCancel.status, MAIL_STATES.canceled);
+    assert.notEqual(replayCancel.status, MAIL_STATES.held);
     const afterCancel = await applier.drain();
     assert.equal(afterCancel.length, 0);
     assert.equal(fake.messages.length, 1);
@@ -222,6 +266,15 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     } else {
       assert.equal(["attempting", "receipted", "quarantined", "busy"].includes(cancelOut.reason || cancelOut.status), true);
       assert.equal(drainOut.length, 1);
+    }
+
+    const log = readFileSync(join(applier.holdRoot, "log"), "utf8");
+    assert.equal(log.includes("eve@amd.com"), false);
+    for (const line of log.split("\n").filter(Boolean)) {
+      const leaf = JSON.parse(line);
+      if (leaf.to) assert.equal(["alice@amd.com", "bob@amd.com"].includes(leaf.to), true);
+      if (leaf.digest) assert.match(leaf.digest, /^[a-f0-9]{64}$/);
+      if (leaf.grant_id) assert.match(leaf.grant_id, /^[a-f0-9]{64}$/);
     }
   } finally {
     await applier.close();
@@ -339,4 +392,15 @@ test("fake SMTP hang after the dot is timeout_indeterminate; 5xx quarantines", a
     await reject.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("exclusiveRename refuses to overwrite; no renameSync fallback", () => {
+  const dir = join(tmpdir(), `mail-excl-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  const a = join(dir, "a");
+  const b = join(dir, "b");
+  writeFileSync(a, "one");
+  writeFileSync(b, "two");
+  assert.throws(() => exclusiveRename(a, b));
+  assert.equal(readFileSync(b, "utf8"), "two");
 });

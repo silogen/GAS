@@ -53,6 +53,7 @@ import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./leas
 import { defaultEgressDerivation } from "./egress_mint.js";
 import { slotOnLease } from "./catalog.js";
 import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
+import { mailSlotOnLease } from "./catalog.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -511,6 +512,7 @@ export class SqliteSink {
     const git = desc?.effect_type === EFFECT_TYPE.gitPush;
     const file = desc?.effect_type === EFFECT_TYPE.fileWrite;
     const sql = desc?.effect_type === EFFECT_TYPE.sqlUpdate;
+    const mail = desc?.effect_type === EFFECT_TYPE.mailSend;
     const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.slot || "";
     const remote = git ? dest?.remote : dest?.slot || desc?.effect_type || "";
     const ref = git ? dest?.ref : "apply";
@@ -540,6 +542,7 @@ export class SqliteSink {
       (file && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "file", dest.slot)) ||
       (sql && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "sql", dest.slot)) ||
       (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
+      (mail && !mailSlotOnLease(this.#leases?.get(publish_lease_id)?.egress, dest.slot)) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||
       !valid_until ||

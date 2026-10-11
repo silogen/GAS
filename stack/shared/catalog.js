@@ -168,6 +168,10 @@ export function fileSlotOnLease(egress, slot) {
   return slotOnLease(egress, "file", slot);
 }
 
+export function mailSlotOnLease(egress, slot) {
+  return slotOnLease(egress, "mail", slot);
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }

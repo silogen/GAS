@@ -117,6 +117,19 @@ const minted = sink.recordPublishGrant({
 if (!minted.ok) fail(`grant ${minted.reason}`);
 if (JSON.stringify(minted.grant.dest).includes("alice@amd.com")) fail("grant dest leaked To");
 if (JSON.stringify(minted.grant.dest).includes("smtp")) fail("grant dest leaked smtp");
+const wrongSlot = sink.recordPublishGrant({
+  command_id: "C-mail-slot",
+  publish_lease_id: "L-PUB",
+  writer_lease_id: "L-TEST",
+  dest: { slot: "other-notice" },
+  approval: "approved",
+  named_approver: "alice@amd.com",
+  manifest: frozen.manifest,
+  effect_id: frozen.hash,
+  precondition: "0".repeat(40),
+  effect_type: EFFECT_TYPE.mailSend,
+});
+if (wrongSlot.ok) fail("mint unchecked slot");
 
 const grant_id = minted.grant.grant_id;
 const held = await applyMail({
@@ -127,6 +140,8 @@ const held = await applyMail({
   ticketSock: applier.ticketSock,
 });
 if (!held.ok || held.status !== "held") fail(`hold ${held.reason}`);
+if (held.status === "applied") fail("hold stamped applied");
+if (sink.publishGrant("C-mail")?.consumed_at) fail("hold consumed grant");
 if (fake.messages.length !== 0) fail("apply sent");
 
 const rooted = await applyMail({
@@ -157,6 +172,19 @@ if (!drained[0]?.ok || drained[0].status !== "receipted") fail(`send ${drained[0
 if (fake.messages.length !== 1) fail("cap To: extra send");
 if (fake.messages[0].to.join(",") !== "alice@amd.com") fail("recipient");
 if (fake.messages[0].to.length !== 1) fail("extra recipient");
+const replaySent = await applyMail({
+  dest,
+  subject: "halo",
+  body: "halo-mail-hop",
+  grant_id,
+  ticketSock: applier.ticketSock,
+});
+if (!replaySent.ok || replaySent.status !== "receipted") fail(`replay ${replaySent.status}`);
+if (replaySent.status === "held") fail("relabeled held");
+if (replaySent.status === "applied") fail("replay applied");
+if (fake.messages.length !== 1) fail("replay resent");
+const badDigest = await mailApplierConfirm(applier.ticketSock, { grant_id, digest: "00".repeat(31) + "\n0" });
+if (badDigest.reason !== "digest_mismatch") fail(`newline digest ${badDigest.reason}`);
 
 const GRANT_Q = "33".repeat(32);
 const inflight = await applyMail({

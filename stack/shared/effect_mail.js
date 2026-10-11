@@ -97,11 +97,12 @@ export async function applyMail(args = {}) {
       subject: frozen.subject,
       body: frozen.body,
     });
-    if (!out?.ok) return { ok: false, reason: out?.reason || "io", status: null };
+    if (!out?.ok) return { ok: false, reason: out?.reason || "io", status: out?.status || null };
+    if (!out.status) return { ok: false, reason: "unmatched", status: null };
     return {
       ok: true,
       reason: null,
-      status: "held",
+      status: out.status,
       digest: out.digest,
       grant_id,
       source: "applier",
