@@ -95,7 +95,7 @@ for _ in $(seq 1 100); do
   kill -0 "$(cat "$PIDFILE")" 2>/dev/null || { echo "defenseclaw exited; log: $LOG" >&2; tail -20 "$LOG" >&2; rm -f "$PIDFILE"; exit 1; }
   sleep 0.2
 done
-curl -sf -m 2 "$URL/health" >/dev/null 2>&1 || { echo "defenseclaw not healthy; log: $LOG" >&2; exit 1; }
+curl -sf -m 2 "$URL/health" >/dev/null 2>&1 || { echo "defenseclaw not healthy; log: $LOG" >&2; [ "$started" = 1 ] && stop; exit 1; }
 
 if [ "${1:-}" = "--smoke" ]; then
   safe="$(inspect "ls -la")"

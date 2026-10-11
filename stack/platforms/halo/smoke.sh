@@ -36,7 +36,9 @@ if [ -z "${FRONTIER_AUTH_KEY:-}${GATEWAY_KEY:-}" ] && [ -n "${ANTHROPIC_CUSTOM_H
   export FRONTIER_AUTH_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 fi
 [ -z "${FRONTIER_UPSTREAM:-}" ] && [ -n "${ANTHROPIC_BASE_URL:-}" ] && export FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
-[ -z "${FRONTIER_AUTH_KEY:-}${GATEWAY_KEY:-}" ] && [ -n "${ANTHROPIC_API_KEY:-}" ] && export FRONTIER_AUTH_KEY="$ANTHROPIC_API_KEY"
+# ANTHROPIC_API_KEY is an Anthropic key: only send it as x-api-key, as the proxy does.
+[ -z "${FRONTIER_AUTH_KEY:-}${GATEWAY_KEY:-}" ] && [ -n "${ANTHROPIC_API_KEY:-}" ] \
+  && [ "${FRONTIER_AUTH_HEADER:-x-api-key}" = x-api-key ] && export FRONTIER_AUTH_KEY="$ANTHROPIC_API_KEY"
 frontier_ready=0; [ -n "${FRONTIER_AUTH_KEY:-}${GATEWAY_KEY:-}" ] && frontier_ready=1
 [ -n "${FRONTIER_EXTRA_HEADERS:-}" ] || export FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}'
 
@@ -58,7 +60,8 @@ run_scenario(){ # NAME EXPECT [ENV...]
   if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "  port $PORT in use; set SMOKE_PORT"; result[$name]=FAIL; return; fi
   env AUDIT_DB="$db" AXIS_SESSION="smoke-$name" GATEWAY_PORT="$PORT" GATEWAY_MCP_TOKEN="$token" \
     LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" LEMON_TRANSLATE_LOCAL=1 \
-    LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 "$@" \
+    LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
+    LEMON_ROUTER=off LEMON_FORCE_FRONTIER=0 "$@" \
     bash "$STACK/gateway/run_unified.sh" >"$OUT/$name.gateway.log" 2>&1 &
   GW_PID=$!
   local up=0

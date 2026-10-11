@@ -23,9 +23,6 @@ ROUTER_EXTPROC_PORT="${ROUTER_EXTPROC_PORT:-18051}"
 ROUTER_METRICS_PORT="${ROUTER_METRICS_PORT:-18190}"
 CONFIG="${ROUTER_CONFIG:-$(cd "$HALO_DIR/../../.." && pwd)/tests/router_test/config.yaml}"
 RUN_DIR="$HALO_TOOLS/run"; mkdir -p "$RUN_DIR"
-# The router writes router-runtime.json beside its config; keep that out of the checkout.
-cp "$CONFIG" "$RUN_DIR/router-config.yaml" || { echo "cannot copy router config $CONFIG" >&2; exit 2; }
-CONFIG="$RUN_DIR/router-config.yaml"
 PIDFILE="$RUN_DIR/router.pid"; LOG="$RUN_DIR/router.log"
 URL="http://127.0.0.1:$ROUTER_API_PORT"
 
@@ -47,6 +44,9 @@ case "${1:-}" in
 esac
 
 [ -x "$ROUTER_REPO_DIR/bin/router" ] || { echo "router not built; run ./install.sh" >&2; exit 2; }
+# The router writes router-runtime.json beside its config; keep that out of the checkout.
+cp "$CONFIG" "$RUN_DIR/router-config.yaml" || { echo "cannot copy router config $CONFIG" >&2; exit 2; }
+CONFIG="$RUN_DIR/router-config.yaml"
 
 started=0
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -71,7 +71,7 @@ for _ in $(seq 1 90); do
   [ -n "$(classify "what is the capital of France" 2>/dev/null)" ] && { ready=1; break; }
   sleep 2
 done
-[ "$ready" = 1 ] || { echo "router classify not ready after 180 s; log: $LOG" >&2; exit 1; }
+[ "$ready" = 1 ] || { echo "router classify not ready after 180 s; log: $LOG" >&2; [ "$started" = 1 ] && stop; exit 1; }
 
 if [ "${1:-}" = "--smoke" ]; then
   easy="$(classify "what is the capital of France")"

@@ -70,15 +70,18 @@ check(){
 
   echo; echo "Optional"
   v="$(git -C "$ROUTER_REPO_DIR" describe --tags 2>/dev/null)"
-  if [ -x "$ROUTER_REPO_DIR/bin/router" ] && [ -d "$ROUTER_REPO_DIR/models/mom-embedding-light" ] && [ "$v" = "$ROUTER_REF" ]; then
+  if [ -x "$ROUTER_REPO_DIR/bin/router" ] && [ -d "$ROUTER_REPO_DIR/models/mom-embedding-light" ] \
+     && [ -d "$ROUTER_REPO_DIR/models/mmbert-embed-32k-2d-matryoshka" ] && [ "$v" = "$ROUTER_REF" ]; then
     row router ok "$v ($ROUTER_REPO_DIR)"
   else row router -- "not installed"; fi
   if [ "$(cat "$HALO_TOOLS/bin/defenseclaw-gateway.version" 2>/dev/null)" = "$DEFENSECLAW_REF" ]; then
     if v="$(bash "$HALO_DIR/start_defenseclaw.sh" --check-perms 2>&1)"; then row defenseclaw ok "$DEFENSECLAW_REF"
     else row defenseclaw blocked "$v"; fi
   else row defenseclaw -- "not installed"; fi
-  if [ -x "$MICROVM_ARTIFACTS/firecracker" ] && [ -s "$MICROVM_ARTIFACTS/vmlinux" ] && [ -s "$MICROVM_ARTIFACTS/rootfs.ext4" ]; then
-    row microvm ok "$(cat "$MICROVM_ARTIFACTS/vmlinux.tag" 2>/dev/null), $MICROVM_ARTIFACTS"
+  if [ -x "$MICROVM_ARTIFACTS/firecracker" ] && [ -s "$MICROVM_ARTIFACTS/vmlinux" ] && [ -s "$MICROVM_ARTIFACTS/rootfs.ext4" ] \
+     && [ "$(cat "$MICROVM_ARTIFACTS/vmlinux.tag" 2>/dev/null)" = "$GUEST_KERNEL_TAG" ]; then
+    row microvm ok "$GUEST_KERNEL_TAG, $MICROVM_ARTIFACTS"
+  elif [ -s "$MICROVM_ARTIFACTS/vmlinux" ]; then row microvm MISSING "kernel $(cat "$MICROVM_ARTIFACTS/vmlinux.tag" 2>/dev/null), need $GUEST_KERNEL_TAG"
   else row microvm -- "not installed"; fi
   echo
   set -e

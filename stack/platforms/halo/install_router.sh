@@ -40,9 +40,10 @@ if [ ! -x "$ROUTER_REPO_DIR/bin/router" ] || [ ! -e "$stamp" ]; then
 else say "router $ROUTER_REF present"; fi
 
 # The router's model download shells out to the Hugging Face CLI.
-if [ ! -x "$HALO_TOOLS/hf-venv/bin/hf" ]; then
+if [ ! -x "$HALO_TOOLS/hf-venv/bin/hf" ] \
+   || [ "$("$HALO_TOOLS/hf-venv/bin/python" -c 'import huggingface_hub; print(huggingface_hub.__version__)' 2>/dev/null)" != "$HF_HUB_VERSION" ]; then
   say "installing huggingface_hub $HF_HUB_VERSION -> $HALO_TOOLS/hf-venv"
-  python3 -m venv "$HALO_TOOLS/hf-venv"
+  [ -x "$HALO_TOOLS/hf-venv/bin/pip" ] || python3 -m venv "$HALO_TOOLS/hf-venv"
   "$HALO_TOOLS/hf-venv/bin/pip" install -q "huggingface_hub[cli]==$HF_HUB_VERSION"
 fi
 
