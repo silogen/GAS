@@ -74,6 +74,7 @@ test("catalog pins dest_root; ticket index is the slot; dest_root is not a grant
   assert.match(src, /too_large/);
   assert.match(src, /permission/);
   assert.equal(src.includes("intent") && src.includes("receipt"), true);
+  assert.match(src, /journal_has_grant/);
   assert.doesNotMatch(src, /realpath|lstat/);
   const js = readFileSync(FILE_APPLIER_SRC.replace(/\.c$/, ".js"), "utf8");
   assert.match(js, /fstack-protector-strong/);
@@ -138,6 +139,17 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
     });
     assert.equal(applied.ok, true);
     assert.equal(applied.status, APPLY_STATUS.applied);
+    assert.equal(readFileSync(join(destA, "out", "MARKER"), "utf8"), "hello-file\n");
+
+    const retrySame = await applyFile({
+      dest,
+      bytes: frozen.bytes,
+      precondition: pre.precondition,
+      ticketSock: applier.ticketSock,
+      grant_id: "aa".repeat(32),
+    });
+    assert.equal(retrySame.ok, true);
+    assert.equal(retrySame.status, APPLY_STATUS.applied);
     assert.equal(readFileSync(join(destA, "out", "MARKER"), "utf8"), "hello-file\n");
 
     const stale = await applyFile({
@@ -270,8 +282,8 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
       ticketSock: applier.ticketSock,
       grant_id: "22".repeat(32),
     });
-    assert.equal(same.ok, true);
-    assert.equal(same.status, APPLY_STATUS.applied);
+    assert.equal(same.reason, "stale");
+    assert.equal(same.status, APPLY_STATUS.stale);
 
     const logPath = join(destA, ".gas-file-journal", "log");
     const log = readFileSync(logPath, "utf8");
@@ -282,6 +294,15 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
     assert.equal(log.includes(destA), true);
     const intents = log.split("\n").filter((l) => l.includes('"kind":"intent"'));
     writeFileSync(logPath, intents.join("\n") + "\n");
+    const lostReceipt = await applyFile({
+      dest,
+      bytes: frozen.bytes,
+      precondition: pre.precondition,
+      ticketSock: applier.ticketSock,
+      grant_id: "aa".repeat(32),
+    });
+    assert.equal(lostReceipt.ok, true);
+    assert.equal(lostReceipt.status, APPLY_STATUS.applied);
     const tkt2 = await issueFileTicket(applier.ticketSock, "publish-files");
     const resolved = await fileApplierResolve(applier.ticketSock, {
       ticket: tkt2.ticket,
@@ -294,7 +315,23 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
     assert.equal(resolved.status, "applied");
     assert.equal(readFileSync(join(destA, "out", "MARKER"), "utf8"), "hello-file\n");
 
+    const skipped = await executeFileGrant({
+      grant: {
+        command_id: "C-skip",
+        dest: { path: "no-consume", slot: "publish-files" },
+        precondition: "0".repeat(40),
+        precondition_source: PRECONDITION_SOURCE.applier,
+        grant_id: "99".repeat(32),
+        effect_type: EFFECT_TYPE.fileWrite,
+      },
+      bytes: "nope\n",
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(skipped.reason, "grant_mismatch");
+    assert.equal(existsSync(join(destA, "no-consume")), false);
+
     const second = freezeFile("second\n");
+    const spent = [];
     const executed = await executeFileGrant({
       grant: {
         command_id: "C-exec",
@@ -310,9 +347,15 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
       },
       bytes: second.bytes,
       ticketSock: applier.ticketSock,
+      consumeGrant: (id, receipt) => {
+        spent.push({ id, receipt });
+        return { ok: true, reason: null };
+      },
     });
     assert.equal(executed.ok, true);
     assert.equal(readFileSync(join(destA, "second"), "utf8"), "second\n");
+    assert.equal(spent.length, 1);
+    assert.equal(spent[0].receipt.status, APPLY_STATUS.applied);
 
     const bodyA = freezeFile("A\n");
     const bodyB = freezeFile("B\n");
@@ -403,9 +446,52 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
   }
 });
 
+test("executeFileGrant refuses missing consumeGrant before the helper", async () => {
+  const out = await executeFileGrant({
+    grant: {
+      command_id: "C-exec",
+      dest: { path: "second", slot: "publish-files" },
+      precondition: "0".repeat(40),
+      precondition_source: PRECONDITION_SOURCE.applier,
+      grant_id: "ff".repeat(32),
+      effect_type: EFFECT_TYPE.fileWrite,
+    },
+    bytes: "second\n",
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "grant_mismatch");
+  assert.equal(out.status, null);
+});
+
+test("executeFileGrant replay of a spent applied grant does not call the helper", async () => {
+  const out = await executeFileGrant({
+    grant: {
+      command_id: "C-exec",
+      dest: { path: "second", slot: "publish-files" },
+      precondition: "0".repeat(40),
+      precondition_source: PRECONDITION_SOURCE.applier,
+      grant_id: "ff".repeat(32),
+      effect_type: EFFECT_TYPE.fileWrite,
+      approval: "approved",
+      consumed_at: 1,
+      apply_receipt: { status: APPLY_STATUS.applied, at: 1 },
+    },
+    bytes: "second\n",
+    consumeGrant: () => {
+      throw new Error("should not consume again");
+    },
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.reason, "replay");
+  assert.equal(out.status, APPLY_STATUS.applied);
+});
+
 test("executeFileGrant checks approval, expiry, consumed_at, and bytes", async () => {
   const frozen = freezeFile("gated\n");
   const dest = { path: "gated", slot: "publish-files" };
+  const consumeGrant = () => {
+    throw new Error("should not consume");
+  };
   const base = {
     command_id: "C-gated",
     dest,
@@ -419,16 +505,17 @@ test("executeFileGrant checks approval, expiry, consumed_at, and bytes", async (
     effect_id: frozen.hash,
   };
   assert.equal(
-    (await executeFileGrant({ grant: { ...base, approval: "pending" }, bytes: frozen.bytes })).reason,
+    (await executeFileGrant({ grant: { ...base, approval: "pending" }, bytes: frozen.bytes, consumeGrant })).reason,
     "invalid_grant",
   );
   assert.equal(
-    (await executeFileGrant({ grant: { ...base, valid_until: 1 }, bytes: frozen.bytes })).reason,
+    (await executeFileGrant({ grant: { ...base, valid_until: 1 }, bytes: frozen.bytes, consumeGrant })).reason,
     "grant_expired",
   );
   const replay = await executeFileGrant({
     grant: { ...base, consumed_at: Date.now() / 1000, apply_receipt: { status: APPLY_STATUS.applied } },
     bytes: frozen.bytes,
+    consumeGrant,
   });
   assert.equal(replay.ok, true);
   assert.equal(replay.reason, "replay");
@@ -437,11 +524,12 @@ test("executeFileGrant checks approval, expiry, consumed_at, and bytes", async (
       await executeFileGrant({
         grant: { ...base, consumed_at: Date.now() / 1000, apply_receipt: { status: APPLY_STATUS.rejected } },
         bytes: frozen.bytes,
+        consumeGrant,
       })
     ).reason,
     "already_consumed",
   );
-  assert.equal((await executeFileGrant({ grant: base, bytes: "other\n" })).reason, "hash_mismatch");
+  assert.equal((await executeFileGrant({ grant: base, bytes: "other\n", consumeGrant })).reason, "hash_mismatch");
 });
 
 test("compile helper rejects dest_root even before a socket exists", { skip: !linux }, () => {

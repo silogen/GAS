@@ -136,7 +136,27 @@ export async function applyFile(args = {}) {
   }
 }
 
-export async function executeFileGrant({ grant, bytes, ticketSock, env, consumeGrant } = {}) {
+/**
+ * Apply an approved file.write grant and spend the slot.
+ * @param {object} args
+ * @param {object} args.grant
+ * @param {Buffer|string} args.bytes
+ * @param {function(string, object): {ok?: boolean, reason?: string, grant?: object}} args.consumeGrant
+ *   Required. Invoked only for applied|stale. Replay of a spent grant must
+ *   return the recorded outcome (already_consumed / replay is not a failure).
+ *   Helper io/locked/journal_failed leaves the grant unspent.
+ * @param {string} [args.ticketSock]
+ * @param {NodeJS.ProcessEnv} [args.env]
+ */
+export async function executeFileGrant(args) {
+  const consumeGrant = args?.consumeGrant;
+  const grant = args?.grant;
+  const bytes = args?.bytes;
+  const ticketSock = args?.ticketSock;
+  const env = args?.env;
+  if (typeof consumeGrant !== "function") {
+    return { ok: false, reason: "grant_mismatch", status: null };
+  }
   if (refuseDestRoot(grant) || refuseDestRoot(grant?.dest)) {
     return { ok: false, reason: "dest_root_not_allowed", status: null };
   }
@@ -183,8 +203,22 @@ export async function executeFileGrant({ grant, bytes, ticketSock, env, consumeG
     env,
   });
   const status = applied.status || (applied.reason === "stale" ? APPLY_STATUS.stale : null);
-  if (typeof consumeGrant === "function" && status) {
-    consumeGrant(grant.command_id, stampApplyReceipt(status, { summary: applied.reason || status }));
+  if (status !== APPLY_STATUS.applied && status !== APPLY_STATUS.stale) {
+    return applied;
+  }
+  const spent = consumeGrant(grant.command_id, stampApplyReceipt(status, { summary: applied.reason || status }));
+  if (spent?.reason === "replay" || spent?.reason === "already_consumed") {
+    const recorded = spent.grant?.apply_receipt?.status || status;
+    if (recorded === APPLY_STATUS.applied) {
+      return { ok: true, reason: "replay", status: recorded };
+    }
+    if (recorded === APPLY_STATUS.stale) {
+      return { ok: false, reason: "stale", status: APPLY_STATUS.stale };
+    }
+    return { ok: false, reason: "already_consumed", status: null };
+  }
+  if (applied.ok && spent?.ok === false) {
+    return { ok: false, reason: spent?.reason || "consume_failed", status: null };
   }
   return applied;
 }

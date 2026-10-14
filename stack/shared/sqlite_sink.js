@@ -624,14 +624,17 @@ export class SqliteSink {
     }
   }
 
-  /** Spend the grant slot (CAS) and stamp apply outcome. already_consumed is not a second effect. */
+  /** Spend the grant slot (CAS) and stamp apply outcome. A retry of a spent
+   *  grant with a recorded receipt is replay of that outcome, not a failure. */
   consumePublishGrant(command_id, receipt) {
     if (!this.#db || !command_id) return { ok: false, reason: "invalid_grant", grant: null };
     try {
       const existing = this.publishGrant(command_id);
       if (!existing) return { ok: false, reason: "invalid_grant", grant: null };
       if (existing.consumed_at) {
-        return { ok: false, reason: "already_consumed", grant: existing };
+        return existing.apply_receipt
+          ? { ok: true, reason: "replay", grant: existing }
+          : { ok: false, reason: "already_consumed", grant: existing };
       }
       const stamped = stampApplyReceipt(receipt?.status, { summary: receipt?.summary });
       if (!stamped) {
@@ -647,7 +650,9 @@ export class SqliteSink {
       }
       const raced = this.publishGrant(command_id);
       if (raced?.consumed_at) {
-        return { ok: false, reason: "already_consumed", grant: raced };
+        return raced.apply_receipt
+          ? { ok: true, reason: "replay", grant: raced }
+          : { ok: false, reason: "already_consumed", grant: raced };
       }
       return { ok: false, reason: "invalid_grant", grant: raced };
     } catch {

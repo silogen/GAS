@@ -568,7 +568,12 @@ export async function pushGrantedSha({
       status,
       summary: verdict.summary,
     });
-    if (verdict.ok && spent?.ok === false && spent?.reason !== "already_consumed") {
+    if (
+      verdict.ok &&
+      spent?.ok === false &&
+      spent?.reason !== "already_consumed" &&
+      spent?.reason !== "replay"
+    ) {
       return { ok: false, reason: spent?.reason || "consume_failed", result };
     }
   }

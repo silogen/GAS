@@ -143,10 +143,15 @@ const wrongSlot = sink.recordPublishGrant({
 });
 if (wrongSlot.ok) fail("minted other-files on L-PUB");
 
+const noConsume = () => {
+  throw new Error("should not consume");
+};
+
 const ungated = await executeFileGrant({
   grant: { ...minted.grant, approval: "pending" },
   bytes: frozen.bytes,
   ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
 });
 if (ungated.ok || ungated.reason !== "invalid_grant") fail(`approval ${ungated.reason}`);
 
@@ -154,6 +159,7 @@ const expired = await executeFileGrant({
   grant: { ...minted.grant, valid_until: 1 },
   bytes: frozen.bytes,
   ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
 });
 if (expired.reason !== "grant_expired") fail(`expired ${expired.reason}`);
 
@@ -161,6 +167,7 @@ const mismatch = await executeFileGrant({
   grant: minted.grant,
   bytes: "other-bytes\n",
   ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
 });
 if (mismatch.reason !== "hash_mismatch") fail(`bytes ${mismatch.reason}`);
 
@@ -172,6 +179,7 @@ const replayed = await executeFileGrant({
   },
   bytes: frozen.bytes,
   ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
 });
 if (!replayed.ok || replayed.reason !== "replay") fail(`replay ${replayed.reason}`);
 
@@ -184,6 +192,54 @@ const applied = await executeFileGrant({
 if (!applied.ok || applied.status !== APPLY_STATUS.applied) fail(`apply ${applied.reason}`);
 const wrote = readFileSync(join(destA, "out", "MARKER"), "utf8");
 if (wrote !== "halo-file-hop\n") fail("dest bytes");
+
+const retrySame = await applyFile({
+  dest,
+  bytes: frozen.bytes,
+  precondition: pre.precondition,
+  grant_id: minted.grant.grant_id,
+  ticketSock: applier.ticketSock,
+});
+if (!retrySame.ok || retrySame.status !== APPLY_STATUS.applied) fail(`same-grant retry ${retrySame.reason}`);
+
+const logPathEarly = join(destA, ".gas-file-journal", "log");
+const intentsOnly =
+  readFileSync(logPathEarly, "utf8")
+    .split("\n")
+    .filter((l) => l.includes('"kind":"intent"'))
+    .join("\n") + "\n";
+writeFileSync(logPathEarly, intentsOnly);
+const lostReceipt = await applyFile({
+  dest,
+  bytes: frozen.bytes,
+  precondition: pre.precondition,
+  grant_id: minted.grant.grant_id,
+  ticketSock: applier.ticketSock,
+});
+if (!lostReceipt.ok || lostReceipt.status !== APPLY_STATUS.applied) fail(`lost receipt ${lostReceipt.reason}`);
+
+const ledgerRetry = await executeFileGrant({
+  grant: sink.publishGrant("C-file"),
+  bytes: frozen.bytes,
+  ticketSock: applier.ticketSock,
+  consumeGrant: (id, receipt) => sink.consumePublishGrant(id, receipt),
+});
+if (!ledgerRetry.ok || ledgerRetry.status !== APPLY_STATUS.applied) fail(`ledger retry ${ledgerRetry.reason}`);
+
+const skipped = await executeFileGrant({
+  grant: {
+    ...minted.grant,
+    command_id: "C-skip",
+    dest: { path: "no-consume", slot: "publish-files" },
+    grant_id: "99".repeat(32),
+    consumed_at: null,
+    apply_receipt: null,
+  },
+  bytes: "nope\n",
+  ticketSock: applier.ticketSock,
+});
+if (skipped.reason !== "grant_mismatch") fail(`missing consumeGrant ${skipped.reason}`);
+if (existsSync(join(destA, "no-consume"))) fail("wrote without consumeGrant");
 
 const stale = await applyFile({
   dest,
@@ -296,9 +352,10 @@ const same = await applyFile({
   dest,
   bytes: frozen.bytes,
   precondition: frozen.hash,
+  grant_id: "22".repeat(32),
   ticketSock: applier.ticketSock,
 });
-if (!same.ok || same.status !== APPLY_STATUS.applied) fail(`from==to ${same.reason}`);
+if (same.reason !== "stale" || same.status !== APPLY_STATUS.stale) fail(`from==to other grant ${same.reason}`);
 
 const log = readFileSync(join(destA, ".gas-file-journal", "log"), "utf8");
 if (!log.includes('"kind":"intent"') || !log.includes('"kind":"receipt"')) fail("journal");

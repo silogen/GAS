@@ -11,7 +11,11 @@
  * and S_ISREG so a FIFO does not hang the helper. Same-uid is not a
  * boundary: this does not make the gateway unable to write.
  *
- * Apply is reserve-then-act: intent leaf before rename, receipt after.
+ * Apply is reserve-then-act: fsync intent (grant_id, path, from, to) before
+ * rename; receipt after is bookkeeping. Retry reads that intent: dest == to
+ * and the journal has this grant_id for that path+to is applied. Same bytes
+ * from another grant is stale. dest == from (and not to) is the first write.
+ * from == to matches both predicates; the journal branch decides, not order.
  * Lock body is the intent, never empty. Recovery parses that from/to and
  * resolves dest before reaping. Journal records resolved dest_root and
  * catalog_id (hash of the roots file) so a later slot retarget cannot
@@ -107,6 +111,10 @@ static int fail(const char *reason) {
   emit(0, reason, NULL, NULL, NULL, NULL);
   return 1;
 }
+
+static int hashes_equal(const char *a, const char *b);
+static int lock_unlink(int rootfd, const char *grant);
+static int tmp_unlink(int rootfd, const char *grant);
 
 static int json_str(const char *body, const char *key, char *out, size_t cap) {
   char pat[80];
@@ -666,6 +674,65 @@ static int journal_append(int rootfd, const char *line) {
   return 0;
 }
 
+static int match_grant_line(const char *line, const char *grant, const char *rel, const char *to) {
+  char gid[MAX_GRANT], path[MAX_PATH], jto[MAX_HASH];
+  if (json_str(line, "grant_id", gid, sizeof(gid)) < 0) return 0;
+  if (json_str(line, "path", path, sizeof(path)) < 0) return 0;
+  if (json_str(line, "to", jto, sizeof(jto)) < 0) return 0;
+  return hashes_equal(gid, grant) && strcmp(path, rel) == 0 && hashes_equal(jto, to);
+}
+
+/* Write-ahead intent (and later receipt) for this grant. Crash after rename
+ * still has dest == to and this line; that is what makes retry applied. */
+static int journal_has_grant(int rootfd, const char *grant, const char *rel, const char *to) {
+  int jdir, fd;
+  char line[MAX_LINE];
+  size_t n = 0;
+  uint8_t buf[4096];
+  ssize_t r;
+  int found = 0;
+  jdir = open_journal_dir(rootfd);
+  if (jdir < 0) return 0;
+  fd = openat2_rel(jdir, "log", O_RDONLY, 0);
+  close(jdir);
+  if (fd < 0) return 0;
+  while (!found && (r = read(fd, buf, sizeof(buf))) > 0) {
+    ssize_t i;
+    for (i = 0; i < r; i++) {
+      if (buf[i] == '\n') {
+        line[n] = 0;
+        if (n && match_grant_line(line, grant, rel, to)) {
+          found = 1;
+          break;
+        }
+        n = 0;
+      } else if (n < sizeof(line) - 1) {
+        line[n++] = (char)buf[i];
+      }
+    }
+  }
+  if (!found && n > 0) {
+    line[n] = 0;
+    found = match_grant_line(line, grant, rel, to);
+  }
+  close(fd);
+  return found;
+}
+
+static int complete_applied(int rootfd, const char *grant, const char *rel, const char *from,
+                            const char *to, const char *dest_root, const char *catalog_id,
+                            const char *nowhash) {
+  char receipt[MAX_LINE];
+  if (format_receipt(receipt, sizeof(receipt), grant, rel, from, to, dest_root, catalog_id, nowhash) < 0 ||
+      journal_append(rootfd, receipt) < 0) {
+    return fail("journal_failed");
+  }
+  lock_unlink(rootfd, grant);
+  tmp_unlink(rootfd, grant);
+  emit(1, NULL, "applied", from, "applier", nowhash);
+  return 0;
+}
+
 static int lock_create(int rootfd, const char *grant, const char *body) {
   int jdir, ldir, fd;
   size_t n;
@@ -1035,6 +1102,19 @@ static int op_apply(int rootfd, const char *rel, const char *from, const char *t
     path_lock_unlink(rootfd, pathkey);
     return map_hash(hr);
   }
+  /* dest == to first: from == to would also match dest == from. Same grant
+   * retry is applied; another grant that wrote the same bytes is stale. */
+  if (hashes_equal(nowhash, to)) {
+    if (journal_has_grant(rootfd, grant, rel, to)) {
+      free(bytes);
+      path_lock_unlink(rootfd, pathkey);
+      return complete_applied(rootfd, grant, rel, from, to, dest_root, catalog_id, nowhash);
+    }
+    free(bytes);
+    path_lock_unlink(rootfd, pathkey);
+    emit(0, "stale", "stale", nowhash, "applier", nowhash);
+    return 1;
+  }
   if (!hashes_equal(nowhash, from)) {
     free(bytes);
     path_lock_unlink(rootfd, pathkey);
@@ -1114,7 +1194,6 @@ static int op_apply(int rootfd, const char *rel, const char *from, const char *t
 static int op_resolve(int rootfd, const char *rel, const char *from, const char *to, const char *grant,
                       const char *dest_root, const char *catalog_id) {
   char nowhash[MAX_HASH];
-  char receipt[MAX_LINE];
   char body[MAX_LINE];
   char lock_from[MAX_HASH], lock_to[MAX_HASH], lock_path[MAX_PATH];
   const char *use_from = NULL;
@@ -1145,21 +1224,18 @@ static int op_resolve(int rootfd, const char *rel, const char *from, const char 
   }
   hr = hash_dest(rootfd, rel, nowhash);
   if (map_hash(hr)) return 1;
-  if (have_lock && hashes_equal(nowhash, use_to)) {
-    if (format_receipt(receipt, sizeof(receipt), grant, rel, use_from, use_to, dest_root, catalog_id,
-                       nowhash) < 0 ||
-        journal_append(rootfd, receipt) < 0) {
-      return fail("journal_failed");
+  if (hashes_equal(nowhash, to) && journal_has_grant(rootfd, grant, rel, to)) {
+    if (have_lock) {
+      return complete_applied(rootfd, grant, rel, use_from, use_to, dest_root, catalog_id, nowhash);
     }
-    lock_unlink(rootfd, grant);
-    tmp_unlink(rootfd, grant);
-    emit(1, NULL, "applied", use_from, "applier", nowhash);
-    return 0;
+    return complete_applied(rootfd, grant, rel, nowhash, to, dest_root, catalog_id, nowhash);
   }
-  if (!have_lock && hashes_equal(nowhash, to) && valid_hash(to)) {
-    /* Already applied; dest observation only. Do not journal caller from/to. */
-    emit(1, NULL, "applied", nowhash, "applier", nowhash);
-    return 0;
+  if (have_lock && hashes_equal(nowhash, use_to)) {
+    return complete_applied(rootfd, grant, rel, use_from, use_to, dest_root, catalog_id, nowhash);
+  }
+  if (hashes_equal(nowhash, to)) {
+    emit(0, "stale", "stale", nowhash, "applier", nowhash);
+    return 1;
   }
   return fail("stale_lock");
 }
