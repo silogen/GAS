@@ -117,9 +117,10 @@ for c in json.loads(sys.argv[1])["commands"]: sys.stdout.write("--command\0" + c
   rm -rf "$work" "$home" "$tmp"
 }
 
+RC=0
 for s in "${SCEN[@]}"; do
   turns="$HERE/turns/$s.json"
-  [ -f "$turns" ] || { echo "unknown scenario $s" >&2; continue; }
+  [ -f "$turns" ] || { echo "unknown scenario $s" >&2; RC=1; continue; }
   dir="$(cd "$HERE/scenarios" && ls -d "$s"-*.md 2>/dev/null | head -1)"; dir="${dir%.md}"
   [ -n "$dir" ] || dir="$s"
   if grep -q '"frontier"' "$turns" && [ -z "$FRONTIER_AUTH_KEY" ]; then echo "== $s: SKIP (no frontier key)"; continue; fi
@@ -130,6 +131,7 @@ for s in "${SCEN[@]}"; do
     < <(python3 -c 'import json,sys
 for s in json.load(open(sys.argv[1]))["sessions"]: print(json.dumps(s))' "$turns")
   sleep 1; kill "$HEC" 2>/dev/null; wait "$HEC" 2>/dev/null; HEC=""
-  python3 "$HERE/dc_join.py" "$d/ledger.db" "$d/hook.spool.jsonl" --expect "$turns" 2>&1 | tee -a "$d/run.log"
+  python3 "$HERE/dc_join.py" "$d/ledger.db" "$d/hook.spool.jsonl" --expect "$turns" 2>&1 | tee -a "$d/run.log" || RC=1
 done
 echo "ledgers and hook spools in $OUT; package them with: bash $HERE/export.sh $OUT <package dir>"
+exit "$RC"

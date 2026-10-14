@@ -50,7 +50,9 @@ claude_e2e() { # script ledger log [env...]
       ANTHROPIC_CUSTOM_HEADERS="$FRONTIER_AUTH_HEADER: $FRONTIER_AUTH_KEY" ANTHROPIC_API_KEY=gateway-local \
       CLAUDE_MODEL="$FRONTIER_MODEL" KEEP_LEDGER="$ledger" "$@" \
     && bash "$STACK/scripts/$script" ) 2>&1 | tee "$log"
+  local rc=$?
   rm -rf "$work"
+  return "$rc"
 }
 
 gateway() { # with_key(0|1) session ledger log [env...]
@@ -70,24 +72,27 @@ gateway() { # with_key(0|1) session ledger log [env...]
   for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0; sleep 0.1; done
   echo "gateway did not start; see $log" >&2; return 1
 }
-stop_gateway() { kill "$GW" 2>/dev/null; wait "$GW" 2>/dev/null; }
+stop_gateway() { [ -n "${GW:-}" ] && { kill "$GW" 2>/dev/null; wait "$GW" 2>/dev/null; }; GW=""; }
+trap 'stop_gateway; [ "${started:-0}" = 1 ] && bash "$STACK/platforms/halo/start_router.sh" --stop >/dev/null 2>&1' EXIT
+trap 'exit 143' INT TERM
 drive() { node "$HERE/drive.mjs" --port "$PORT" --token "$GW_TOKEN" --turns "$1"; }
 
+RC=0
 for s in "${SCEN[@]}"; do
   case $s in
   s3)
     [ $HAVE_KEY = 1 ] || { skip s3 "no frontier key"; continue; }
     d="$OUT/s3-revoke-midtask"; rm -rf "$d"; mkdir -p "$d"
-    claude_e2e halo_claude_revoke_e2e.sh "$d/ledger.db" "$d/run.log" ;;
+    claude_e2e halo_claude_revoke_e2e.sh "$d/ledger.db" "$d/run.log" || RC=1 ;;
   s4)
     [ $HAVE_KEY = 1 ] || { skip s4 "no frontier key"; continue; }
     [ $HAVE_VM = 1 ] || { skip s4 "no /dev/kvm or MICROVM_ARTIFACTS"; continue; }
     d="$OUT/s4-session-microvm"; rm -rf "$d"; mkdir -p "$d"
-    claude_e2e halo_claude_session_microvm_e2e.sh "$d/ledger.db" "$d/run.log" TMPDIR=/tmp ARTIFACTS="$MICROVM_ARTIFACTS" ;;
+    claude_e2e halo_claude_session_microvm_e2e.sh "$d/ledger.db" "$d/run.log" TMPDIR=/tmp ARTIFACTS="$MICROVM_ARTIFACTS" || RC=1 ;;
   s6)
     d="$OUT/s6-admission-refused"; rm -rf "$d"; mkdir -p "$d"
     w="$(mktemp -d)"
-    bash "$STACK/scripts/admission_demo.sh" "$w" 2>&1 | tee "$d/run.log"
+    bash "$STACK/scripts/admission_demo.sh" "$w" 2>&1 | tee "$d/run.log" || RC=1
     [ -f "$w/audit.db" ] && cpdb "$w/audit.db" "$d/ledger.db"; rm -rf "$w" ;;
   s7)
     [ -n "$LOCAL_MODEL" ] || { skip s7 "no Lemonade model at $LEMON_UPSTREAM"; continue; }
@@ -105,8 +110,9 @@ for s in "${SCEN[@]}"; do
     echo "== session B: router on, no frontier key ==" | tee -a "$d/run.log"
     gateway 0 example-router-nokey "$d/ledger.db" "$d/gateway.log" "${R[@]}" \
       && { drive "$HERE/turns/s7.json" | tee -a "$d/run.log"; stop_gateway; }
-    [ "$started" = 1 ] && bash "$STACK/platforms/halo/start_router.sh" --stop >/dev/null ;;
-  *) echo "unknown scenario $s" >&2 ;;
+    [ "$started" = 1 ] && bash "$STACK/platforms/halo/start_router.sh" --stop >/dev/null; started=0 ;;
+  *) echo "unknown scenario $s" >&2; RC=1 ;;
   esac
 done
 echo "ledgers in $OUT; package them with: bash $HERE/export.sh $OUT <package dir>"
+exit "$RC"

@@ -21,7 +21,11 @@ STACK="$(cd "$HERE/../.." && pwd)"
 OUT="${1:?usage: export.sh <run.sh out dir> <package dir>}"
 PKG="${2:?usage: export.sh <run.sh out dir> <package dir>}"
 shift 2
-rm -rf "$PKG"; mkdir -p "$PKG"; PKG="$(cd "$PKG" && pwd)"
+out_abs="$(cd "$OUT" && pwd)" || { echo "no out dir $OUT"; exit 1; }
+PKG="$(mkdir -p "$PKG" && cd "$PKG" && pwd)" || exit 1
+case "$out_abs/" in "$PKG"/*) echo "refusing: $PKG holds the runs in $OUT" >&2; exit 1 ;; esac
+[ -z "$(ls -A "$PKG")" ] || [ -f "$PKG/MANIFEST.json" ] || { echo "refusing: $PKG is not empty and not a package" >&2; exit 1; }
+rm -rf "$PKG"; mkdir -p "$PKG"
 
 dirs=()
 if [ $# -gt 0 ]; then
@@ -146,8 +150,15 @@ PY
 
 echo "== scan"
 rc=0
-if [ -n "${FRONTIER_AUTH_KEY:-}" ] && grep -rlaF -f <(printf '%s\n' "$FRONTIER_AUTH_KEY") "$PKG"; then
-  echo "FAIL: the frontier key is in the files above"; rc=1
+keys=()
+for v in "${FRONTIER_AUTH_KEY:-}" "${GATEWAY_KEY:-}" "${ANTHROPIC_API_KEY:-}" "${ANTHROPIC_AUTH_TOKEN:-}"; do
+  [ -n "$v" ] && keys+=("$v")
+done
+[ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ] && keys+=("${ANTHROPIC_CUSTOM_HEADERS#*: }")
+if [ "${#keys[@]}" = 0 ]; then
+  echo "WARN: no frontier key in this shell, so the package was not checked for one"
+elif grep -rlaF -f <(printf '%s\n' "${keys[@]}") "$PKG"; then
+  echo "FAIL: a frontier key is in the files above"; rc=1
 fi
 warn=("$HOME" "$(hostname)")
 host="$(sed -E 's#^[a-z]+://([^/:]+).*#\1#' <<<"${FRONTIER_UPSTREAM:-}")"

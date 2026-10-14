@@ -69,7 +69,11 @@ def defenseclaw(h):
 
 
 def rows(events, hooks):
-    by_id = {(h.get("harness") or {}).get("tool_use_id"): h for h in hooks}
+    by_id = {}
+    for h in hooks:
+        hid = (h.get("harness") or {}).get("tool_use_id")
+        if hid is not None:
+            by_id.setdefault(hid, h)
     out = []
     for e in events:
         if e.get("event") != "axis.toolcall":
@@ -90,7 +94,7 @@ def rows(events, hooks):
             "same_argv": h is not None and (h.get("command") or {}).get("argv_redacted") == argv,
             "same_trace": h is not None and h.get("trace_id") == e.get("trace_id"),
         })
-    joined = {r["tool_use_id"] for r in out}
+    joined = {r["tool_use_id"] for r in out if r["tool_use_id"] is not None}
     orphans = [h for h in hooks if (h.get("harness") or {}).get("tool_use_id") not in joined]
     return out, orphans
 
