@@ -7,6 +7,10 @@
 // database. apply talks to the SQL applier unix socket. cred://sql is the
 // catalog audience name, not a DSN in the git proxy. canonicalSql DROP/;
 // checks are hygiene on catalog statements, not the hop.
+//
+// Hash definition: canonical JSON of { slot, resource, body }. Slot is the
+// catalog statement identity (caller SQL is refused). resource and body are
+// the bound parameters. Hashing statement text only would leave params free.
 
 import { createHash } from "node:crypto";
 
@@ -17,6 +21,7 @@ import {
   SQL_UPDATE_DESCRIPTOR,
   canonicalDest,
   destLooksLikeSecret,
+  grantExpired,
   stampApplyReceipt,
 } from "./effect_grant.js";
 import {
@@ -57,8 +62,11 @@ export function canonicalSql(sql, params = []) {
   if (!text) return { ok: false, reason: "no_sql", text: null };
   if (text.includes(";") || /--|\/\*/.test(text)) return { ok: false, reason: "multi_statement", text: null };
   if (!/^(insert|update)\b/i.test(text)) return { ok: false, reason: "not_update", text: null };
-  if (/\b(drop|alter|grant|revoke|attach|detach)\b/i.test(text)) {
+  if (/\b(create|drop|alter|grant|revoke|attach|detach)\b/i.test(text)) {
     return { ok: false, reason: "forbidden_sql", text: null };
+  }
+  if (/^insert\b/i.test(text) && /\bselect\b/i.test(text)) {
+    return { ok: false, reason: "multi_row", text: null };
   }
   if (!Array.isArray(params)) return { ok: false, reason: "bad_params", text: null };
   const payload = JSON.stringify({ sql: text, params });
@@ -175,7 +183,27 @@ export async function applySql(args = {}) {
   }
 }
 
-export async function executeSqlGrant({ grant, body, ticketSock, env, consumeGrant } = {}) {
+/**
+ * Apply an approved sql.update grant and spend the slot.
+ * @param {object} args
+ * @param {object} args.grant
+ * @param {string} args.body
+ * @param {function(string, object): {ok?: boolean, reason?: string, grant?: object}} args.consumeGrant
+ *   Required. Invoked only for applied|stale. Replay of a spent grant must
+ *   return the recorded outcome (already_consumed / replay is not a failure).
+ *   Helper io/locked/journal_failed leaves the grant unspent.
+ * @param {string} [args.ticketSock]
+ * @param {NodeJS.ProcessEnv} [args.env]
+ */
+export async function executeSqlGrant(args) {
+  const consumeGrant = args?.consumeGrant;
+  const grant = args?.grant;
+  const body = args?.body;
+  const ticketSock = args?.ticketSock;
+  const env = args?.env;
+  if (typeof consumeGrant !== "function") {
+    return { ok: false, reason: "grant_mismatch", status: null };
+  }
   if (hasSqlText(grant) || hasSqlText(grant?.dest)) {
     return { ok: false, reason: "sql_not_allowed", status: null };
   }
@@ -186,6 +214,31 @@ export async function executeSqlGrant({ grant, body, ticketSock, env, consumeGra
   if (!dest || (grant?.effect_type || EFFECT_TYPE.sqlUpdate) !== EFFECT_TYPE.sqlUpdate) {
     return { ok: false, reason: "invalid_grant", status: null };
   }
+  if (grant.approval !== "approved") {
+    return { ok: false, reason: "invalid_grant", status: null };
+  }
+  const frozen = freezeSql({ dest, body });
+  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
+  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
+  if (!want || frozen.hash !== want) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  if (grant.consumed_at) {
+    const status = grant.apply_receipt?.status;
+    if (status === APPLY_STATUS.applied) {
+      return { ok: true, reason: "replay", status: APPLY_STATUS.applied };
+    }
+    if (status === APPLY_STATUS.stale) {
+      return { ok: false, reason: "stale", status: APPLY_STATUS.stale };
+    }
+    return { ok: false, reason: "already_consumed", status: null };
+  }
+  if (grantExpired(grant)) {
+    return { ok: false, reason: "grant_expired", status: null };
+  }
   if (grant.precondition_source === PRECONDITION_SOURCE.ledger) {
     /* labeled fallback only; apply still re-reads */
   } else if (grant.precondition_source && grant.precondition_source !== PRECONDITION_SOURCE.applier) {
@@ -193,15 +246,29 @@ export async function executeSqlGrant({ grant, body, ticketSock, env, consumeGra
   }
   const applied = await applySql({
     dest,
-    body,
+    body: frozen.body,
     precondition: grant.precondition,
     grant_id: grant.grant_id,
     ticketSock,
     env,
   });
   const status = applied.status || (applied.reason === "stale" ? APPLY_STATUS.stale : null);
-  if (typeof consumeGrant === "function" && status) {
-    consumeGrant(grant.command_id, stampApplyReceipt(status, { summary: applied.reason || status }));
+  if (status !== APPLY_STATUS.applied && status !== APPLY_STATUS.stale) {
+    return applied;
+  }
+  const spent = consumeGrant(grant.command_id, stampApplyReceipt(status, { summary: applied.reason || status }));
+  if (spent?.reason === "replay" || spent?.reason === "already_consumed") {
+    const recorded = spent.grant?.apply_receipt?.status || status;
+    if (recorded === APPLY_STATUS.applied) {
+      return { ok: true, reason: "replay", status: recorded };
+    }
+    if (recorded === APPLY_STATUS.stale) {
+      return { ok: false, reason: "stale", status: APPLY_STATUS.stale };
+    }
+    return { ok: false, reason: "already_consumed", status: null };
+  }
+  if (applied.ok && spent?.ok === false) {
+    return { ok: false, reason: spent?.reason || "consume_failed", status: null };
   }
   return applied;
 }

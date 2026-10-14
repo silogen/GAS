@@ -125,15 +125,22 @@ export function egressHasAudience(egress, audience) {
   return normalizeEgress(egress).some((item) => item.audience === audience);
 }
 
-/** Mint-time: dest.slot must be a file audience on the publish lease. */
-export function fileSlotOnLease(egress, slot) {
+const SLOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** Mint-time: dest.slot must be this audience on the publish lease. */
+export function slotOnLease(egress, audience, slot) {
   const want = String(slot || "").trim();
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(want)) return false;
+  const aud = String(audience || "").trim();
+  if (!aud || !SLOT_NAME.test(want)) return false;
   try {
-    return normalizeEgress(egress).some((item) => item.audience === "file" && item.slot === want);
+    return normalizeEgress(egress).some((item) => item.audience === aud && item.slot === want);
   } catch {
     return false;
   }
+}
+
+export function fileSlotOnLease(egress, slot) {
+  return slotOnLease(egress, "file", slot);
 }
 
 export function defaultCatalogPath() {
@@ -144,12 +151,25 @@ export function loadCatalogFile(path) {
   return assertCatalog(JSON.parse(readFileSync(path, "utf8")));
 }
 
+function destRootKey(path) {
+  return String(path || "").replaceAll("\\", "/").replace(/\/+$/, "");
+}
+
+/** Equal or one dest_root is a prefix of the other. */
+function destRootsOverlap(a, b) {
+  const x = destRootKey(a);
+  const y = destRootKey(b);
+  if (!x || !y) return false;
+  return x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`);
+}
+
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
   }
   const seen = new Set();
   const fileRoots = [];
+  const sqlRoots = [];
   for (const row of catalog.rows) {
     if (!row?.label || !row.description) {
       throw new Error("catalog row needs label and description");
@@ -170,12 +190,30 @@ export function assertCatalog(catalog) {
     row.egress = normalizeEgress(row.egress);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
+      if (item.audience === "sql" && item.dest_root) sqlRoots.push(item.dest_root);
     }
   }
-  const sorted = fileRoots.map((p) => String(p).replaceAll("\\", "/").replace(/\/+$/, "")).sort();
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      if (sorted[j] === sorted[i] || sorted[j].startsWith(`${sorted[i]}/`)) {
+  const files = fileRoots.map(destRootKey);
+  for (let i = 0; i < files.length; i++) {
+    for (let j = i + 1; j < files.length; j++) {
+      if (destRootsOverlap(files[i], files[j])) {
+        throw new Error("catalog dest_root nested");
+      }
+    }
+  }
+  const uniqueSql = [...new Set(sqlRoots.map(destRootKey))];
+  for (let i = 0; i < uniqueSql.length; i++) {
+    for (let j = i + 1; j < uniqueSql.length; j++) {
+      const a = uniqueSql[i];
+      const b = uniqueSql[j];
+      if (a !== b && (b.startsWith(`${a}/`) || a.startsWith(`${b}/`))) {
+        throw new Error("catalog dest_root nested");
+      }
+    }
+  }
+  for (const fileRoot of files) {
+    for (const sqlRoot of sqlRoots) {
+      if (destRootsOverlap(fileRoot, sqlRoot)) {
         throw new Error("catalog dest_root nested");
       }
     }
