@@ -355,7 +355,7 @@ const same = await applyFile({
   grant_id: "22".repeat(32),
   ticketSock: applier.ticketSock,
 });
-if (same.reason !== "stale" || same.status !== APPLY_STATUS.stale) fail(`from==to other grant ${same.reason}`);
+if (!same.ok || same.status !== APPLY_STATUS.applied) fail(`from==to ${same.reason}`);
 
 const log = readFileSync(join(destA, ".gas-file-journal", "log"), "utf8");
 if (!log.includes('"kind":"intent"') || !log.includes('"kind":"receipt"')) fail("journal");

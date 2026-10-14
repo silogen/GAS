@@ -15,7 +15,7 @@
  * rename; receipt after is bookkeeping. Retry reads that intent: dest == to
  * and the journal has this grant_id for that path+to is applied. Same bytes
  * from another grant is stale. dest == from (and not to) is the first write.
- * from == to matches both predicates; the journal branch decides, not order.
+ * from == to matches both predicates and is applied: nothing to write.
  * Lock body is the intent, never empty. Recovery parses that from/to and
  * resolves dest before reaping. Journal records resolved dest_root and
  * catalog_id (hash of the roots file) so a later slot retarget cannot
@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -826,68 +827,33 @@ static int open_paths_dir(int rootfd) {
   return pdir;
 }
 
+/* The per-path lock is flock(2) on paths/<id>: the kernel drops it when the
+ * helper exits, so a killed helper leaves nothing to break. The file is never
+ * unlinked; unlinking a lock file lets two holders lock different inodes. */
+static int g_path_lock_fd = -1;
+
 static int path_lock_unlink(int rootfd, const char *name) {
-  int pdir, rc;
-  pdir = open_paths_dir(rootfd);
-  if (pdir < 0) return pdir;
-  rc = unlinkat(pdir, name, 0);
-  fsync_fd(pdir);
-  close(pdir);
-  return rc;
+  (void)rootfd;
+  (void)name;
+  if (g_path_lock_fd >= 0) close(g_path_lock_fd);
+  g_path_lock_fd = -1;
+  return 0;
 }
 
 static int path_lock_create(int rootfd, const char *name) {
-  int pdir, fd, attempt;
+  int pdir, fd;
   pdir = open_paths_dir(rootfd);
   if (pdir < 0) return pdir;
-  for (attempt = 0; attempt < 2; attempt++) {
-    struct stat st;
-    struct timespec now;
-    long age;
-    int rfd;
-    fd = openat2_rel(pdir, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd == -2) {
-      close(pdir);
-      return -2;
-    }
-    if (fd >= 0) {
-      if (write(fd, "1\n", 2) != 2 || fsync_fd(fd) < 0) {
-        close(fd);
-        unlinkat(pdir, name, 0);
-        close(pdir);
-        return -1;
-      }
-      close(fd);
-      fsync_fd(pdir);
-      close(pdir);
-      return 0;
-    }
-    if (errno != EEXIST) {
-      close(pdir);
-      return -1;
-    }
-    rfd = openat2_rel(pdir, name, O_RDONLY, 0);
-    if (rfd < 0) {
-      close(pdir);
-      return -3;
-    }
-    if (fstat(rfd, &st) < 0) {
-      close(rfd);
-      close(pdir);
-      return -3;
-    }
-    close(rfd);
-    clock_gettime(CLOCK_REALTIME, &now);
-    age = (long)((now.tv_sec - st.st_mtime) * 1000);
-    if (age < 0) age = 0;
-    if (age < g_ttl_ms || attempt == 1) {
-      close(pdir);
-      return -3;
-    }
-    unlinkat(pdir, name, 0);
-  }
+  fd = openat2_rel(pdir, name, O_WRONLY | O_CREAT, 0600);
   close(pdir);
-  return -3;
+  if (fd == -2) return -2;
+  if (fd < 0) return -1;
+  if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    close(fd);
+    return -3;
+  }
+  g_path_lock_fd = fd;
+  return 0;
 }
 
 static int tmp_write(int rootfd, const char *grant, const uint8_t *bytes, size_t n) {
@@ -1102,10 +1068,10 @@ static int op_apply(int rootfd, const char *rel, const char *from, const char *t
     path_lock_unlink(rootfd, pathkey);
     return map_hash(hr);
   }
-  /* dest == to first: from == to would also match dest == from. Same grant
-   * retry is applied; another grant that wrote the same bytes is stale. */
+  /* dest == to: nothing to write. Applied for from == to or a retry of this
+   * grant; another grant that wrote the same bytes is stale. */
   if (hashes_equal(nowhash, to)) {
-    if (journal_has_grant(rootfd, grant, rel, to)) {
+    if (hashes_equal(from, to) || journal_has_grant(rootfd, grant, rel, to)) {
       free(bytes);
       path_lock_unlink(rootfd, pathkey);
       return complete_applied(rootfd, grant, rel, from, to, dest_root, catalog_id, nowhash);

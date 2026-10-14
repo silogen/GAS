@@ -75,6 +75,8 @@ test("catalog pins dest_root; ticket index is the slot; dest_root is not a grant
   assert.match(src, /permission/);
   assert.equal(src.includes("intent") && src.includes("receipt"), true);
   assert.match(src, /journal_has_grant/);
+  assert.match(src, /flock/);
+  assert.match(src, /LOCK_EX/);
   assert.doesNotMatch(src, /realpath|lstat/);
   const js = readFileSync(FILE_APPLIER_SRC.replace(/\.c$/, ".js"), "utf8");
   assert.match(js, /fstack-protector-strong/);
@@ -282,8 +284,8 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
       ticketSock: applier.ticketSock,
       grant_id: "22".repeat(32),
     });
-    assert.equal(same.reason, "stale");
-    assert.equal(same.status, APPLY_STATUS.stale);
+    assert.equal(same.ok, true);
+    assert.equal(same.status, APPLY_STATUS.applied);
 
     const logPath = join(destA, ".gas-file-journal", "log");
     const log = readFileSync(logPath, "utf8");
@@ -374,6 +376,18 @@ test("file hop apply, CAS, catalog pin, escape, journal resolve", { skip: !linux
     assert.equal(raced.filter((row) => row.ok && row.status === APPLY_STATUS.applied).length, 1);
     const raceBody = readFileSync(join(destA, "race"), "utf8");
     assert.equal(raceBody === "A\n" || raceBody === "B\n", true);
+    const replaced = await Promise.all(
+      Array.from({ length: 30 }, (_, i) =>
+        applyFile({
+          dest: { path: "race", slot: "publish-files" },
+          bytes: `replace-${i}\n`,
+          precondition: freezeFile(raceBody).hash,
+          ticketSock: applier.ticketSock,
+          grant_id: createHash("sha256").update(`replace-${i}`).digest("hex"),
+        }),
+      ),
+    );
+    assert.equal(replaced.filter((row) => row.ok && row.status === APPLY_STATUS.applied).length, 1);
 
     const orphanGrant = "33".repeat(32);
     const orphanLockDir = join(destA, ".gas-file-journal", "locks");
