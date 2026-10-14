@@ -58,7 +58,7 @@ run_scenario(){ # NAME EXPECT [ENV...]
   local db="$OUT/$name.db" token; token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   echo "== $name =="
   if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "  port $PORT in use; set SMOKE_PORT"; result[$name]=FAIL; return; fi
-  env AUDIT_DB="$db" AXIS_SESSION="smoke-$name" GATEWAY_PORT="$PORT" GATEWAY_MCP_TOKEN="$token" \
+  GATEWAY_MCP_TOKEN="$token" env AUDIT_DB="$db" AXIS_SESSION="smoke-$name" GATEWAY_PORT="$PORT" \
     LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" LEMON_TRANSLATE_LOCAL=1 \
     LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
     LEMON_ROUTER=off LEMON_FORCE_FRONTIER=0 "$@" \
@@ -67,7 +67,7 @@ run_scenario(){ # NAME EXPECT [ENV...]
   local up=0
   for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { up=1; break; }; sleep 0.1; done
   if [ "$up" = 0 ]; then echo "  gateway did not start; log: $OUT/$name.gateway.log"; tail -5 "$OUT/$name.gateway.log"; result[$name]=FAIL; cleanup; return; fi
-  if node "$HALO_DIR/smoke_client.mjs" --port "$PORT" --token "$token" --db "$db" --session "smoke-$name" \
+  if SMOKE_MCP_TOKEN="$token" node "$HALO_DIR/smoke_client.mjs" --port "$PORT" --db "$db" --session "smoke-$name" \
        --model "${LOCAL_MODEL:-local}" --expect "$expect" --frontier-ready "$frontier_ready"; then
     result[$name]=PASS
   else result[$name]=FAIL; fi

@@ -5,7 +5,7 @@
 // One smoke.sh scenario against a running unified gateway: a governed `run`
 // over /mcp, then inference calls, then the ledger rows they must have left.
 //
-//   node smoke_client.mjs --port P --token T --db AUDIT_DB --session S \
+//   SMOKE_MCP_TOKEN=T node smoke_client.mjs --port P --db AUDIT_DB --session S \
 //     --model M --expect local|frontier|router [--frontier-ready 0|1]
 
 import Database from "better-sqlite3";
@@ -17,7 +17,7 @@ const arg = (k, d) => {
   return i > 0 ? process.argv[i + 1] : d;
 };
 const port = arg("port");
-const token = arg("token");
+const token = process.env.SMOKE_MCP_TOKEN || arg("token");
 const dbPath = arg("db");
 const session = arg("session");
 const model = arg("model");

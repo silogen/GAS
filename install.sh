@@ -56,8 +56,8 @@ check(){
   [ "$v" = "go$GO_VERSION" ] && row go ok "$v" || { row go MISSING "need go$GO_VERSION, found ${v:-none}"; core_ok=1; }
   v="$(cargo --version 2>/dev/null)"
   [ -n "$v" ] && row rust ok "$v" || { row rust MISSING ""; core_ok=1; }
-  v="$(git -C "$HALO_TOOLS/repos/axis" rev-parse HEAD 2>/dev/null)"
-  if [ -x "$HALO_TOOLS/bin/axis" ] && [ "$v" = "$AXIS_REF" ]; then row axis ok "$(axis --version 2>/dev/null) @ ${v:0:7}"
+  v="$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)"
+  if [ -x "$HALO_TOOLS/bin/axis" ] && [ "$v" = "$AXIS_REPO $AXIS_REF" ]; then row axis ok "$(axis --version 2>/dev/null) @ ${AXIS_REF:0:7}"
   else row axis MISSING "need $AXIS_REPO @ ${AXIS_REF:0:7}"; core_ok=1; fi
   [ -d "$ROOT/stack/node_modules/better-sqlite3" ] && row npm-deps ok "stack/node_modules" || { row npm-deps MISSING ""; core_ok=1; }
 
@@ -70,7 +70,8 @@ check(){
 
   echo; echo "Optional"
   v="$(git -C "$ROUTER_REPO_DIR" describe --tags 2>/dev/null)"
-  if [ -x "$ROUTER_REPO_DIR/bin/router" ] && [ -d "$ROUTER_REPO_DIR/models/mom-embedding-light" ] \
+  if [ -x "$ROUTER_REPO_DIR/bin/router" ] && [ -e "$ROUTER_REPO_DIR/bin/.built-$(git -C "$ROUTER_REPO_DIR" rev-parse HEAD 2>/dev/null)-loopback" ] \
+     && [ -d "$ROUTER_REPO_DIR/models/mom-embedding-light" ] \
      && [ -d "$ROUTER_REPO_DIR/models/mmbert-embed-32k-2d-matryoshka" ] && [ "$v" = "$ROUTER_REF" ]; then
     row router ok "$v ($ROUTER_REPO_DIR)"
   else row router -- "not installed"; fi
@@ -81,7 +82,10 @@ check(){
   if [ -x "$MICROVM_ARTIFACTS/firecracker" ] && [ -s "$MICROVM_ARTIFACTS/vmlinux" ] && [ -s "$MICROVM_ARTIFACTS/rootfs.ext4" ] \
      && [ "$(cat "$MICROVM_ARTIFACTS/vmlinux.tag" 2>/dev/null)" = "$GUEST_KERNEL_TAG" ]; then
     row microvm ok "$GUEST_KERNEL_TAG, $MICROVM_ARTIFACTS"
-  elif [ -s "$MICROVM_ARTIFACTS/vmlinux" ]; then row microvm MISSING "kernel $(cat "$MICROVM_ARTIFACTS/vmlinux.tag" 2>/dev/null), need $GUEST_KERNEL_TAG"
+  elif [ -s "$MICROVM_ARTIFACTS/vmlinux" ]; then
+    v="$(cat "$MICROVM_ARTIFACTS/vmlinux.tag" 2>/dev/null)"
+    if [ "$v" != "$GUEST_KERNEL_TAG" ]; then row microvm MISSING "kernel ${v:-unknown}, need $GUEST_KERNEL_TAG"
+    else row microvm MISSING "kernel ok; firecracker or rootfs.ext4 missing in $MICROVM_ARTIFACTS"; fi
   else row microvm -- "not installed"; fi
   echo
   set -e
@@ -94,7 +98,7 @@ if [ "$check_only" = 1 ]; then check; exit $?; fi
 [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || { echo "FATAL: Linux x86_64 only" >&2; exit 2; }
 missing=()
 for c in git curl tar python3 make gcc pkg-config; do command -v "$c" >/dev/null || missing+=("$c"); done
-python3 -c 'import venv, sqlite3' 2>/dev/null || missing+=("python3-venv")
+python3 -c 'import ensurepip, venv, sqlite3' 2>/dev/null || missing+=("python3-venv")
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "FATAL: missing system packages: ${missing[*]}" >&2
   echo "  Ubuntu/Debian: sudo apt-get install -y git curl tar python3 python3-venv build-essential pkg-config" >&2
@@ -106,6 +110,7 @@ curl -sfI -m 10 https://github.com >/dev/null || { echo "FATAL: no outbound HTTP
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ ! -s "$NVM_DIR/nvm.sh" ]; then
   say "installing nvm $NVM_VERSION -> $NVM_DIR"
+  mkdir -p "$NVM_DIR"
   curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/$NVM_VERSION/install.sh" | PROFILE=/dev/null bash
 fi
 set +u; . "$NVM_DIR/nvm.sh"
@@ -113,7 +118,7 @@ if [ "$(nvm version "$NODE_VERSION")" = "N/A" ]; then
   say "installing Node $NODE_VERSION"
   nvm install "$NODE_VERSION"
 fi
-nvm alias default "$NODE_VERSION" >/dev/null
+[ -e "$NVM_DIR/alias/default" ] || nvm alias default "$NODE_VERSION" >/dev/null
 nvm use "$NODE_VERSION" >/dev/null; set -u
 say "node $(node --version) / npm $(npm --version)"
 
@@ -145,7 +150,8 @@ if [ "$want_vm" = 1 ]; then
   m=()
   { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || m+=("needs /dev/kvm read/write (sudo usermod -aG kvm \$USER)")
   [ -x "${BWRAP:-/usr/bin/bwrap}" ] || m+=("needs bubblewrap (sudo apt-get install -y bubblewrap)")
-  command -v docker >/dev/null || m+=("needs docker or podman (sudo apt-get install -y podman-docker)")
+  { docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; } \
+    || m+=("needs docker or podman that can build and run containers (sudo apt-get install -y podman-docker)")
   optional microvm install_microvm.sh "${m[@]}"
 fi
 

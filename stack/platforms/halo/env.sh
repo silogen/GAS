@@ -31,6 +31,8 @@ if [ -s "$NVM_DIR/nvm.sh" ]; then
   . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
   nvm use "$(. "$HALO_DIR/versions.env" && echo "$NODE_VERSION")" >/dev/null 2>&1 || true
 fi
+# Claude Code stays at CLAUDE_CODE_VERSION: newer builds break the mcp__axis__run gating.
+export DISABLE_AUTOUPDATER=1
 
 # Optional components, where install.sh puts them.
 export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
@@ -43,11 +45,25 @@ export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
 # lemonade-server -> lemonade-server-dev).
 export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:$CARGO_HOME/bin:$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
 
-# Lemonade needs an exec-capable temp dir. Only when /tmp is noexec: a deep
-# TMPDIR pushes the microVM's unix sockets past the 108-byte limit.
-if [ -z "${TMPDIR:-}" ] && findmnt -no OPTIONS --target /tmp 2>/dev/null | grep -qw noexec; then
-  export TMPDIR="$HALO_TOOLS/tmp"
-  mkdir -p "$TMPDIR" 2>/dev/null || true
+# A private temp dir, so files with fixed names (the gateway's per-session
+# trace statefile) don't collide with other users of a shared /tmp. Kept
+# short: a deep TMPDIR pushes the microVM's unix sockets past the 108-byte
+# limit. Lemonade needs it exec-capable, so with /tmp noexec it goes under
+# $HALO_TOOLS instead.
+if [ -z "${TMPDIR:-}" ]; then
+  if findmnt -no OPTIONS --target /tmp 2>/dev/null | grep -qw noexec; then
+    export TMPDIR="$HALO_TOOLS/tmp"
+    mkdir -p "$TMPDIR" 2>/dev/null || true
+  else
+    _gas_tmp="/tmp/gas-$(id -u)"
+    mkdir -m 700 "$_gas_tmp" 2>/dev/null || true
+    # Only a real directory of ours that nobody else can write to.
+    if [ -d "$_gas_tmp" ] && [ ! -L "$_gas_tmp" ] && [ -O "$_gas_tmp" ] \
+       && [ "$(stat -c %a "$_gas_tmp" 2>/dev/null)" = 700 ]; then
+      export TMPDIR="$_gas_tmp"
+    fi
+    unset _gas_tmp
+  fi
 fi
 
 # AXIS: the unprivileged native policy that ships with the repo (Halo target).

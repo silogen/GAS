@@ -34,7 +34,7 @@ stop(){
 
 inspect(){ # COMMAND -> raw_action
   curl -sf -m 10 -X POST "$URL/api/v1/inspect/tool" \
-    -H "Authorization: Bearer $(cat "$TOKEN_FILE")" -H 'content-type: application/json' \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")") -H 'content-type: application/json' \
     -H 'x-defenseclaw-client: deskside-admission' \
     -d "$(python3 -c 'import json,sys; print(json.dumps({"tool": "Bash", "args": {"command": sys.argv[1]}}))' "$1")" \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("raw_action") or d.get("action") or "")'
