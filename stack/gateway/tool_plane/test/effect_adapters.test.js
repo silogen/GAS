@@ -128,7 +128,23 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
         lease_id: "L-PUB",
         parent_lease_id: "L-ROOT",
         envelope: ENVELOPE.WriteCapable,
-        egress: [{ audience: "file", slot: "publish-files", dest_root: "/tmp/gas-files", scopes: ["file.write"] }],
+        egress: [
+          { audience: "file", slot: "publish-files", dest_root: "/tmp/gas-files", scopes: ["file.write"] },
+          {
+            audience: "sql",
+            slot: "approve-order",
+            dest_root: "/tmp/gas-sql",
+            statement:
+              "UPDATE gas_effect SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ?",
+            params: [
+              { name: "body", source: "caller", type: "text" },
+              { name: "lease", source: "applier", type: "text" },
+              { name: "resource", source: "dest", type: "text" },
+              { name: "expected_version", source: "precondition", type: "int" },
+            ],
+            scopes: ["sql.update"],
+          },
+        ],
       }).ok,
       true,
     );
@@ -179,6 +195,20 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
     assert.equal(sql.grant.credential_handle, "cred://sql");
     assert.equal(sql.grant.precondition_source, PRECONDITION_SOURCE.applier);
     assert.deepEqual(sql.grant.dest, { slot: "approve-order", resource: "orders" });
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C-sql-slot",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        dest: { resource: "orders", slot: "other-order" },
+        approval: "approved",
+        manifest: statement,
+        precondition: "0",
+        precondition_source: PRECONDITION_SOURCE.applier,
+        effect_type: EFFECT_TYPE.sqlUpdate,
+      }).ok,
+      false,
+    );
     assert.equal(
       sink.recordPublishGrant({
         command_id: "C-mail-ops",

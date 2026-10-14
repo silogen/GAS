@@ -4,15 +4,16 @@
 // SPDX-License-Identifier: MIT
 
 // Halo: sql.update hop. Catalog owns the statement. Ticket is a slot index.
-// One transaction (not a CTE). Recovery matches last_lease_id. Not a
-// boundary: the gateway can still write. SQLite dest proves grant+CAS, not
+// One transaction (not a CTE). Replay is grant_id on dest, not last_lease_id.
+// Not a boundary: the gateway can still write. SQLite dest proves grant+CAS, not
 // credential isolation.
 
-import { mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { assertCatalog } from "../shared/catalog.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { ENVELOPE } from "../shared/envelope_policy.js";
@@ -22,6 +23,7 @@ import {
   issueSqlTicket,
   loadSqlNative,
   sqlApplierApply,
+  destIsAuditDb,
   sqlApplierResolve,
   provisionSqlDest,
   startSqlApplier,
@@ -70,6 +72,11 @@ function updateEgress(slot, dest_root) {
   };
 }
 
+if (canonicalSql("CREATE TABLE orders (id int)").reason !== "not_update") fail("create hygiene");
+if (canonicalSql("INSERT INTO gas_effect (resource, body, version, last_lease_id) SELECT 1, 2, 1, 3").reason !== "multi_row") {
+  fail("insert select hygiene");
+}
+
 const isolate = resolve(process.env.SQL_HALO_ISOLATE || join(STACK, "artifacts", "sql-hop-halo"));
 await rm(isolate, { recursive: true, force: true });
 await mkdir(isolate, { recursive: true });
@@ -103,7 +110,45 @@ const catalog = {
   ],
 };
 
-const applier = await startSqlApplier({ catalog });
+if (destIsAuditDb(destA, "effects.sqlite", { AUDIT_DB: join(destA, "effects.sqlite") }) !== true) {
+  fail("AUDIT_DB path");
+}
+try {
+  await startSqlApplier({ catalog, env: { AUDIT_DB: join(destA, "effects.sqlite") } });
+  fail("AUDIT_DB dest started");
+} catch (e) {
+  if (String(e.message || e).includes("started")) throw e;
+  if (!String(e.message || e).includes("AUDIT_DB")) fail(`AUDIT_DB dest ${e.message || e}`);
+}
+try {
+  assertCatalog({
+    source: "halo-sql-nested",
+    rows: [
+      {
+        label: "Files",
+        description: "x",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [{ audience: "file", slot: "publish-files", dest_root: destA }],
+      },
+      {
+        label: "Sql",
+        description: "x",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [updateEgress("approve-order", join(destA, "sql"))],
+      },
+    ],
+  });
+  fail("nested file/sql dest_root accepted");
+} catch (e) {
+  if (String(e.message || e).includes("accepted")) throw e;
+  if (!String(e.message || e).includes("nested")) fail(`nested file/sql ${e.message || e}`);
+}
+
+const applier = await startSqlApplier({ catalog, env: { AUDIT_DB: join(isolate, "audit.db") } });
 const sink = new SqliteEventSink({ dbPath: join(isolate, "audit.db") });
 sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
 sink.applyLeaseCommand({
@@ -165,14 +210,53 @@ if (!minted.ok) fail(`grant ${minted.reason}`);
 if (JSON.stringify(minted.grant.dest).includes("dest_root")) fail("grant dest leaked dest_root");
 if (JSON.stringify(minted.grant.dest).includes("UPDATE")) fail("grant dest leaked statement");
 
+const emptyLease = sink.recordPublishGrant({
+  command_id: "C-sql-empty",
+  publish_lease_id: "L-TEST",
+  writer_lease_id: "L-ROOT",
+  dest: seedDest,
+  approval: "approved",
+  manifest: frozen.manifest,
+  effect_id: frozen.hash,
+  precondition: pre.precondition,
+  precondition_source: pre.source,
+  effect_type: EFFECT_TYPE.sqlUpdate,
+});
+if (emptyLease.ok) fail("sql slot on empty lease");
+
+const consumeGrant = (id, receipt) => sink.consumePublishGrant(id, receipt);
+const swapped = await executeSqlGrant({
+  grant: minted.grant,
+  body: "attacker-body",
+  ticketSock: applier.ticketSock,
+  consumeGrant,
+});
+if (swapped.reason !== "hash_mismatch") fail(`swapped body ${swapped.reason}`);
+
+const pending = await executeSqlGrant({
+  grant: { ...minted.grant, approval: "pending" },
+  body: frozen.body,
+  ticketSock: applier.ticketSock,
+  consumeGrant,
+});
+if (pending.reason !== "invalid_grant") fail(`pending ${pending.reason}`);
+
 const applied = await executeSqlGrant({
   grant: minted.grant,
   body: frozen.body,
   ticketSock: applier.ticketSock,
-  consumeGrant: (id, receipt) => sink.consumePublishGrant(id, receipt),
+  consumeGrant,
 });
 if (!applied.ok || applied.status !== APPLY_STATUS.applied) fail(`apply ${applied.reason}`);
 if (applied.dest_hash !== "1") fail("seed version");
+
+const replayed = await executeSqlGrant({
+  grant: sink.publishGrant("C-sql"),
+  body: frozen.body,
+  ticketSock: applier.ticketSock,
+  consumeGrant,
+});
+if (!replayed.ok || replayed.reason !== "replay") fail(`replay ${replayed.reason}`);
 
 const stale = await applySql({
   dest,
@@ -192,14 +276,36 @@ const missing = await applySql({
 if (missing.reason !== "not_found") fail(`not_found ${missing.reason}`);
 if (missing.reason === "stale") fail("not_found collapsed into stale");
 
-const next = await applySql({
-  dest,
-  body: "next",
-  precondition: "1",
-  ticketSock: applier.ticketSock,
-  grant_id: "bb".repeat(32),
-});
+const shared = await issueSqlTicket(applier.ticketSock, "approve-order");
+const viaShared = (body, grant_id) =>
+  applySql({ dest, body, precondition: "1", ticket: shared.ticket, ticketSock: applier.ticketSock, grant_id });
+const next = await viaShared("shared-one", "e1".repeat(32));
 if (!next.ok) fail(`update ${next.reason}`);
+const sharedTwo = await viaShared("shared-two", "e2".repeat(32));
+if (sharedTwo.status !== APPLY_STATUS.stale) fail(`shared ticket ${sharedTwo.status}`);
+
+const lockPath = join(destA, ".gas-sql-journal", "lock");
+writeFileSync(
+  lockPath,
+  JSON.stringify({
+    kind: "intent",
+    grant_id: "e1".repeat(32),
+    slot: "approve-order",
+    resource: "orders",
+    from: "1",
+    to: "2",
+    dest_root: destA,
+    last_lease_id: "tkt_left",
+  }),
+);
+const afterLock = await applySql({
+  dest,
+  body: "after-lock",
+  precondition: "2",
+  ticketSock: applier.ticketSock,
+  grant_id: "c1".repeat(32),
+});
+if (afterLock.status !== APPLY_STATUS.applied) fail(`leftover lock ${afterLock.reason}`);
 
 const tktA = await issueSqlTicket(applier.ticketSock, "seed-order");
 const cross = await sqlApplierApply(applier.ticketSock, {
@@ -246,18 +352,35 @@ const Database = loadSqlNative();
 const db = new Database(join(destA, "effects.sqlite"));
 const mode = String(db.pragma("journal_mode")?.[0]?.journal_mode || "").toLowerCase();
 if (mode !== "delete") fail(`journal_mode ${mode}`);
-db.prepare("UPDATE gas_effect SET version = 3, last_lease_id = ? WHERE resource = ?").run("other-writer", "orders");
+const rec = db.prepare("SELECT to_version FROM gas_grant_receipt WHERE grant_id = ?").get("e1".repeat(32));
+if (String(rec?.to_version) !== "2") fail("grant_id receipt");
+db.prepare("UPDATE gas_effect SET version = 9, last_lease_id = ? WHERE resource = ?").run("other-writer", "orders");
 db.close();
 
+writeFileSync(
+  lockPath,
+  JSON.stringify({
+    kind: "intent",
+    grant_id: "cc".repeat(32),
+    slot: "approve-order",
+    resource: "orders",
+    from: "1",
+    to: "2",
+    dest_root: destA,
+    last_lease_id: "tkt_other",
+  }),
+);
 const tktB = await issueSqlTicket(applier.ticketSock, "approve-order");
 const resolved = await sqlApplierResolve(applier.ticketSock, {
   ticket: tktB.ticket,
   resource: "orders",
-  from: "2",
-  grant_id: "bb".repeat(32),
+  from: "41",
+  grant_id: "e1".repeat(32),
 });
-if (resolved.ok || resolved.status === APPLY_STATUS.applied) fail("recovery last_lease_id");
-if (resolved.reason !== "stale") fail(`recovery reason ${resolved.reason}`);
+if (!resolved.ok || resolved.status !== APPLY_STATUS.applied) fail(`recovery grant_id ${resolved.reason}`);
+if (!existsSync(lockPath)) fail("resolve stole foreign lock");
+if (readFileSync(join(destA, ".gas-sql-journal", "log"), "utf8").includes('"from":"41"')) fail("resolve forged from");
+unlinkSync(lockPath);
 
 const log = readFileSync(join(destA, ".gas-sql-journal", "log"), "utf8");
 if (!log.includes('"kind":"intent"') || !log.includes('"kind":"receipt"')) fail("journal");

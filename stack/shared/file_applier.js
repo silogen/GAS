@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { assertCatalog, fileSlotOnLease, isPinnedDestRoot, normalizeEgress } from "./catalog.js";
+import { assertCatalog, fileSlotOnLease, isPinnedDestRoot, normalizeEgress, slotOnLease } from "./catalog.js";
 import { APPLY_STATUS } from "./effect_grant.js";
 
 const ZEROS40 = "0".repeat(40);
@@ -32,7 +32,7 @@ const RELPATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?:\/|$))[A-Za-
 const FILE_HASH = /^(?:0{40}|sha256:[a-f0-9]{64})$/;
 const GRANT_HEX = /^[a-f0-9]{8,64}$/;
 
-export { isPinnedDestRoot, fileSlotOnLease };
+export { isPinnedDestRoot, fileSlotOnLease, slotOnLease };
 
 function validFileHash(value) {
   return FILE_HASH.test(String(value || ""));
