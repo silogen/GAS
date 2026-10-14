@@ -25,8 +25,8 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 ## 0. Prerequisites (fresh Halo node)
 
 `../install.sh` installs everything the gateway needs: Node 22 via nvm,
-Claude Code 2.1.121, Go, Rust, AXIS, the npm deps; with `--with-*`, the
-semantic router, DefenseClaw and the microVM artifacts. The box needs the
+Claude Code 2.1.121, Go, Rust, AXIS, the npm deps, the semantic router,
+DefenseClaw and the microVM artifacts (`--core` skips the last three; `--help` lists the options). The box needs the
 system packages and Lemonade listed in the [README](../README.md#install).
 The `sqlite3` command-line tool is optional, only to hand-query the audit DB
 (`sudo apt-get install sqlite3`); the gateway uses better-sqlite3 from npm.

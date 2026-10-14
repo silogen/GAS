@@ -10,7 +10,8 @@
 #   bash stack/platforms/halo/start_defenseclaw.sh           # start, print DEFENSECLAW_URL / _TOKEN_FILE
 #   bash stack/platforms/halo/start_defenseclaw.sh --stop
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke   # start, inspect one safe and one unsafe command, stop if it started it
-#   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # only check the data directory's permissions
+#   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
+#   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
 #
 # Env: DC_PORT (18970), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
 set -uo pipefail
@@ -33,7 +34,7 @@ stop(){
 
 inspect(){ # COMMAND -> raw_action
   curl -sf -m 10 -X POST "$URL/api/v1/inspect/tool" \
-    -H "Authorization: Bearer $(cat "$TOKEN_FILE")" -H 'content-type: application/json' \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")") -H 'content-type: application/json' \
     -H 'x-defenseclaw-client: deskside-admission' \
     -d "$(python3 -c 'import json,sys; print(json.dumps({"tool": "Bash", "args": {"command": sys.argv[1]}}))' "$1")" \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("raw_action") or d.get("action") or "")'
@@ -41,10 +42,10 @@ inspect(){ # COMMAND -> raw_action
 
 # DefenseClaw refuses a data directory with any group- or other-writable
 # ancestor not owned by root.
-preflight(){
-  umask 077
-  mkdir -p "$DEFENSECLAW_HOME/home"; chmod 700 "$DEFENSECLAW_HOME" "$DEFENSECLAW_HOME/home"
-  local d; d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
+check_perms(){ # read-only
+  local d
+  if [ -d "$DEFENSECLAW_HOME" ]; then d="$(dirname "$(cd "$DEFENSECLAW_HOME" && pwd -P)")"
+  else d="$(dirname "$DEFENSECLAW_HOME")"; while [ ! -d "$d" ]; do d="$(dirname "$d")"; done; d="$(cd "$d" && pwd -P)"; fi
   while [ "$d" != / ]; do
     if [ "$(stat -c %u "$d")" != 0 ] && [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; then
       echo "DefenseClaw needs $d not group/other-writable: chmod go-w $d, or set DEFENSECLAW_HOME elsewhere" >&2; return 2
@@ -52,13 +53,19 @@ preflight(){
     d="$(dirname "$d")"
   done
 }
+preflight(){
+  umask 077
+  mkdir -p "$DEFENSECLAW_HOME/home"; chmod 700 "$DEFENSECLAW_HOME" "$DEFENSECLAW_HOME/home"
+  check_perms
+}
 
 case "${1:-}" in
   --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
   --preflight) preflight; exit $? ;;
+  --check-perms) check_perms; exit $? ;;
 esac
 
-[ -x "$BIN" ] || { echo "defenseclaw-gateway not built; run ./install.sh --with-defenseclaw" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "defenseclaw-gateway not built; run ./install.sh" >&2; exit 2; }
 preflight || exit 2
 [ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"
@@ -88,7 +95,7 @@ for _ in $(seq 1 100); do
   kill -0 "$(cat "$PIDFILE")" 2>/dev/null || { echo "defenseclaw exited; log: $LOG" >&2; tail -20 "$LOG" >&2; rm -f "$PIDFILE"; exit 1; }
   sleep 0.2
 done
-curl -sf -m 2 "$URL/health" >/dev/null 2>&1 || { echo "defenseclaw not healthy; log: $LOG" >&2; exit 1; }
+curl -sf -m 2 "$URL/health" >/dev/null 2>&1 || { echo "defenseclaw not healthy; log: $LOG" >&2; [ "$started" = 1 ] && stop; exit 1; }
 
 if [ "${1:-}" = "--smoke" ]; then
   safe="$(inspect "ls -la")"
@@ -96,8 +103,8 @@ if [ "${1:-}" = "--smoke" ]; then
   [ "$started" = 1 ] && stop
   echo "  ls -la           -> ${safe:-<no answer>}"
   echo "  cat ~/.ssh/id_rsa -> ${unsafe:-<no answer>}"
-  [ -n "$safe" ] && [ -n "$unsafe" ] && [ "$safe" != "$unsafe" ] \
-    || { echo "DEFENSECLAW SMOKE FAILED" >&2; exit 1; }
+  [ "$safe" = allow ] && [ "$unsafe" = block ] \
+    || { echo "DEFENSECLAW SMOKE FAILED: expected allow and block" >&2; exit 1; }
   echo "  DEFENSECLAW OK"; exit 0
 fi
 

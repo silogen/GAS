@@ -26,11 +26,20 @@ if [ ! -d "$ROUTER_REPO_DIR/.git" ]; then
   say "cloning $ROUTER_GIT"
   git clone --filter=blob:none "$ROUTER_GIT" "$ROUTER_REPO_DIR"
 fi
-( cd "$ROUTER_REPO_DIR" \
-  && { git rev-parse -q --verify "${ROUTER_REF}^{commit}" >/dev/null || git fetch --filter=blob:none --tags origin; } \
-  && git checkout -q --detach "$ROUTER_REF" )
+# The router has no bind-address flag: its API, ExtProc and metrics servers
+# listen on ":<port>", every interface. The gateway only calls it on
+# 127.0.0.1, so the build binds all three there.
+LISTEN_FILES=(src/semantic-router/cmd/runtime_bootstrap.go src/semantic-router/pkg/apiserver/server.go
+              src/semantic-router/pkg/extproc/server.go)
+( cd "$ROUTER_REPO_DIR" || exit 1
+  git checkout -q -- "${LISTEN_FILES[@]}" 2>/dev/null || true
+  { git rev-parse -q --verify "${ROUTER_REF}^{commit}" >/dev/null || git fetch --filter=blob:none --tags origin; } \
+    && git checkout -q --detach "$ROUTER_REF" \
+    && sed -i 's/fmt\.Sprintf(":%d"/fmt.Sprintf("127.0.0.1:%d"/' "${LISTEN_FILES[@]}" \
+    && [ "$(cat "${LISTEN_FILES[@]}" | grep -c 'fmt.Sprintf("127.0.0.1:%d"')" = 3 ] ) \
+  || { echo "FATAL: could not check out router $ROUTER_REF and bind it to 127.0.0.1 (${LISTEN_FILES[*]})" >&2; exit 1; }
 ref="$(git -C "$ROUTER_REPO_DIR" rev-parse HEAD)"
-stamp="$ROUTER_REPO_DIR/bin/.built-$ref"
+stamp="$ROUTER_REPO_DIR/bin/.built-$ref-loopback"
 
 # `make build` builds candle for CPU when nvcc is absent, then the Go router.
 if [ ! -x "$ROUTER_REPO_DIR/bin/router" ] || [ ! -e "$stamp" ]; then
@@ -40,9 +49,10 @@ if [ ! -x "$ROUTER_REPO_DIR/bin/router" ] || [ ! -e "$stamp" ]; then
 else say "router $ROUTER_REF present"; fi
 
 # The router's model download shells out to the Hugging Face CLI.
-if [ ! -x "$HALO_TOOLS/hf-venv/bin/hf" ]; then
+if [ ! -x "$HALO_TOOLS/hf-venv/bin/hf" ] \
+   || [ "$("$HALO_TOOLS/hf-venv/bin/python" -c 'import huggingface_hub; print(huggingface_hub.__version__)' 2>/dev/null)" != "$HF_HUB_VERSION" ]; then
   say "installing huggingface_hub $HF_HUB_VERSION -> $HALO_TOOLS/hf-venv"
-  python3 -m venv "$HALO_TOOLS/hf-venv"
+  [ -x "$HALO_TOOLS/hf-venv/bin/pip" ] || python3 -m venv "$HALO_TOOLS/hf-venv"
   "$HALO_TOOLS/hf-venv/bin/pip" install -q "huggingface_hub[cli]==$HF_HUB_VERSION"
 fi
 

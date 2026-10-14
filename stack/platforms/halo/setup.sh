@@ -44,7 +44,7 @@ else say "Go ${GO_VERSION} present"; fi
 go version
 
 # --- Rust ------------------------------------------------------------------
-if ! have cargo; then
+if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
   say "installing Rust (rustup, minimal) -> $HALO_TOOLS/{rustup,cargo}"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
 else say "Rust present"; fi
@@ -58,13 +58,17 @@ fi
 # Always (re)pin to AXIS_REF, even on reruns or when AXIS_REF is overridden, so the
 # working tree matches the pinned commit rather than whatever it happened to be on.
 ( cd "$HALO_TOOLS/repos/axis" \
+  && git remote set-url origin "$AXIS_REPO" \
   && { git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null || git fetch --filter=blob:none origin "$AXIS_REF"; } \
   && git checkout --detach "$AXIS_REF" )
-if [ ! -x "$HALO_TOOLS/bin/axis" ]; then
+# bin/.axis-ref records what the binaries were built from, so a build from
+# another repo or ref is rebuilt rather than kept.
+if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)" != "$AXIS_REPO $AXIS_REF" ]; then
   say "building AXIS (cargo build --release; a few minutes)"
   ( cd "$HALO_TOOLS/repos/axis" && cargo build --release -p axis-cli -p axis-daemon -p axis-sandbox --bins )
   cp "$HALO_TOOLS/repos/axis/target/release/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$HALO_TOOLS/bin/"
   chmod 755 "$HALO_TOOLS/bin/"*
+  echo "$AXIS_REPO $AXIS_REF" > "$HALO_TOOLS/bin/.axis-ref"
 else say "AXIS present ($($HALO_TOOLS/bin/axis --version 2>/dev/null))"; fi
 
 # --- lemonade-sdk (public, fallback build source) --------------------------
@@ -87,7 +91,8 @@ say "running unit tests"
 
 # --- AXIS smoke test -------------------------------------------------------
 say "AXIS smoke test (expect ROCM_OK)"
-axis run --policy "$HALO_DIR/axis-policy-native.yaml" -- bash -c 'echo ROCM_OK' 2>/dev/null | grep -q ROCM_OK \
-  && echo "  AXIS OK" || echo "  AXIS SMOKE FAILED — check policy/perms"
+# A stale axisd under $XDG_RUNTIME_DIR/axis makes `axis run` wait forever.
+timeout 30 axis run --policy "$HALO_DIR/axis-policy-native.yaml" -- bash -c 'echo ROCM_OK' </dev/null 2>/dev/null | grep -q ROCM_OK \
+  && echo "  AXIS OK" || { echo "  AXIS SMOKE FAILED — check policy/perms, or a stale daemon in ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/axis" >&2; exit 1; }
 
 say "DONE. Now:  bash $HALO_DIR/run.sh"

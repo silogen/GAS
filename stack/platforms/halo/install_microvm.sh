@@ -42,9 +42,10 @@ if [ "$("$OUT/firecracker" --version 2>/dev/null | head -1 | awk '{print $2}')" 
 else say "Firecracker $FC_VERSION present"; fi
 
 if [ ! -s "$OUT/vmlinux" ] || ! grep -qx 'CONFIG_SECURITY_LANDLOCK=y' "$OUT/vmlinux.config" 2>/dev/null \
-   || ! grep -q "^microvm-kernel-${GUEST_KERNEL_SERIES}\." "$OUT/vmlinux.tag" 2>/dev/null; then
-  say "building guest kernel $GUEST_KERNEL_SERIES in a container (15-30 min)"
-  SERIES="$GUEST_KERNEL_SERIES" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" bash "$SBX/guest/build-kernel.sh" "$OUT"
+   || [ "$(cat "$OUT/vmlinux.tag" 2>/dev/null)" != "$GUEST_KERNEL_TAG" ]; then
+  say "building guest kernel $GUEST_KERNEL_TAG in a container (5-30 min)"
+  SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
+    bash "$SBX/guest/build-kernel.sh" "$OUT"
 else say "guest kernel $(cat "$OUT/vmlinux.tag") present"; fi
 
 # Rebuild the rootfs when AXIS or the guest sources change.
