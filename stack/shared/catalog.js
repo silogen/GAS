@@ -9,7 +9,33 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { catalogFullName, parseRepositoryId } from "./github_app_token.js";
+
 const APPROVALS = new Set(["allow", "require_approval"]);
+
+function githubDestFields(item) {
+  const dest = {};
+  for (const key of ["repo", "remote", "ref"]) {
+    const v = String(item?.[key] || "").trim();
+    if (v) dest[key] = v;
+  }
+  const hasId = item?.repository_id != null && item?.repository_id !== "";
+  const repository_id = hasId ? parseRepositoryId(item.repository_id) : null;
+  if (hasId && repository_id == null) {
+    throw new Error("catalog github repository_id");
+  }
+  if (repository_id != null) dest.repository_id = repository_id;
+  if (dest.repo) {
+    const nwo = catalogFullName(dest.repo);
+    if (!nwo) throw new Error("catalog github repo");
+    dest.repo = nwo;
+  }
+  const hasAny = Boolean(dest.repo || dest.remote || dest.ref || dest.repository_id);
+  if (hasAny && (!dest.repo || !dest.remote || !dest.ref || dest.repository_id == null)) {
+    throw new Error("catalog github dest needs repo, remote, ref, and repository_id");
+  }
+  return dest;
+}
 
 /** Authored remote audiences. Empty = no egress (default). Jev never sees this. */
 export function normalizeEgress(raw) {
@@ -30,14 +56,39 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
-    const dest = {};
-    for (const key of ["repo", "remote", "ref"]) {
-      const v = String(item[key] || "").trim();
-      if (v) dest[key] = v;
+    const dest = audience === "github" ? githubDestFields(item) : {};
+    if (audience !== "github") {
+      for (const key of ["repo", "remote", "ref"]) {
+        const v = String(item[key] || "").trim();
+        if (v) dest[key] = v;
+      }
     }
     out.push({ audience, scopes, ...dest });
   }
   return out;
+}
+
+/** Catalog-pinned GitHub dest. Numeric id is the pin; the nwo must agree at mint. */
+export function githubCatalogDest(catalog) {
+  const dests = [];
+  for (const row of catalog?.rows || []) {
+    for (const item of normalizeEgress(row.egress)) {
+      if (item.audience === "github" && item.repository_id != null) dests.push(item);
+    }
+  }
+  if (dests.length === 0) return { ok: false, reason: "no_github_repository_id" };
+  const ids = new Set(dests.map((d) => d.repository_id));
+  const names = new Set(dests.map((d) => String(d.repo || "").toLowerCase()));
+  if (ids.size !== 1 || names.size !== 1) return { ok: false, reason: "multiple_github_repository_ids" };
+  const d = dests[0];
+  return {
+    ok: true,
+    reason: null,
+    repository_id: d.repository_id,
+    repo: d.repo,
+    remote: d.remote,
+    ref: d.ref,
+  };
 }
 
 export function egressHasAudience(egress, audience) {

@@ -5,9 +5,9 @@
 // Gateway egress hop. Derive after the run receipt, inject on the gateway,
 // then strip. The token never goes to AXIS env or MCP text.
 // Only a parsed `git push [remote] [ref]` is forwarded — never the raw agent
-// command. Standing unwrap does not read GITHUB_PAT; the secret is not in
-// the gateway process. apply issues a synthetic ticket from the credential
-// proxy and githubPushForward hands that ticket to git, never the PAT.
+// command. Standing unwrap does not read GITHUB_PAT or an installation token;
+// the secret is not in the gateway process. apply issues a synthetic ticket
+// from the credential proxy and githubPushForward hands that ticket to git.
 // Host inject is an interim bridge (Halo has no AXIS proxy / CAP_NET_ADMIN).
 // The grant names a dest and handle, never the secret. Q3: same-identity
 // extra process is not isolation; deskside target is helper + microVM.

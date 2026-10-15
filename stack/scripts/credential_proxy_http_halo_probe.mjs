@@ -3,19 +3,33 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Halo: git HTTPS through the credential proxy. The dest hostname the proxy
-// sees is literal github.com (insteadOf /tls/github.com). No host allowlist.
-// Negative host uses the same git -c argv. Do not use bare --force-with-lease.
+// Halo: GitHub App installation token through the credential proxy.
+// Row 1 fail-closed: PAT-only must exit before listen.
+// Catalog dest fetch must succeed. A private same-org repo the App is not
+// installed on must 404 on the read (not a generic git fail; public repos
+// are invalid negatives).
+// Row 6: POST /invalidate-installation-token then fetch again — invalidation
+// standing in for expiry. Halo shows 401 → remint once → success. The second
+// 401 refusal is the stub unit test only (uninstalling the App would tear
+// down the other rows).
+// Dest hostname the proxy sees is literal github.com. Do not use a public
+// repo as the scope-deny target.
 
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 
-import { issueTicketHttp, revokeTicketHttp } from "../shared/credential_proxy.js";
+import {
+  invalidateInstallationTokenHttp,
+  issueTicketHttp,
+  revokeTicketHttp,
+} from "../shared/credential_proxy.js";
 import { GITHUB_CREDENTIAL_HANDLE } from "../shared/effect_grant.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
+import { parseRepositoryId } from "../shared/github_app_token.js";
 
 const STACK = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -24,20 +38,21 @@ function fail(msg) {
   process.exit(1);
 }
 
-function startProxy(secret) {
+function spawnProxy(env) {
   const child = spawn(process.execPath, [join(STACK, "scripts/credential_proxy_server.mjs")], {
-    env: { PATH: process.env.PATH, GITHUB_PAT: secret },
+    env: { PATH: process.env.PATH, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   return new Promise((resolveReady, reject) => {
     let ready = false;
+    const chunks = [];
+    const errChunks = [];
     const timer = setTimeout(() => {
       if (!ready) {
         child.kill();
         reject(new Error("proxy start timeout"));
       }
-    }, 10_000);
-    const chunks = [];
+    }, 15_000);
     child.stdout.on("data", (c) => {
       chunks.push(c);
       const text = Buffer.concat(chunks).toString("utf8");
@@ -46,14 +61,30 @@ function startProxy(secret) {
       if (url && sock && !ready) {
         ready = true;
         clearTimeout(timer);
-        resolveReady({ url: url[1], ticketSock: sock[1], child });
+        resolveReady({
+          url: url[1],
+          ticketSock: sock[1],
+          child,
+          stdout: text,
+          stderr: Buffer.concat(errChunks).toString("utf8"),
+        });
       }
     });
-    child.stderr.on("data", (c) => process.stderr.write(c));
+    child.stderr.on("data", (c) => {
+      errChunks.push(c);
+      process.stderr.write(c);
+    });
     child.on("exit", (code) => {
       if (!ready) {
         clearTimeout(timer);
-        reject(new Error(`proxy exit ${code}`));
+        resolveReady({
+          url: "",
+          ticketSock: "",
+          child: null,
+          code,
+          stdout: Buffer.concat(chunks).toString("utf8"),
+          stderr: Buffer.concat(errChunks).toString("utf8"),
+        });
       }
     });
   });
@@ -110,11 +141,58 @@ function gitThroughProxy(proxyUrl, ticket, remote) {
   }
 }
 
-const PROXY_SECRET = "proxy-only-pat";
-const proxy = await startProxy(PROXY_SECRET);
+const patOnly = await spawnProxy({ GITHUB_PAT: "ghp_must_not_start" });
+if (patOnly.child) {
+  patOnly.child.kill();
+  fail("PAT-only proxy listened");
+}
+if (/PROXY_READY/.test(patOnly.stdout)) fail("PAT-only printed PROXY_READY");
+if (`${patOnly.stdout}\n${patOnly.stderr}`.includes("ghp_must_not_start")) {
+  fail("PAT leaked on fail-closed start");
+}
+if (!/github_app_config/.test(patOnly.stderr)) fail("fail-closed reason missing");
+
+const appId = String(process.env.GITHUB_APP_ID || "").trim();
+const installationId = String(process.env.GITHUB_APP_INSTALLATION_ID || "").trim();
+const pemFile = String(process.env.GITHUB_APP_PRIVATE_KEY_FILE || "").trim();
+const pem = String(process.env.GITHUB_APP_PRIVATE_KEY || "").trim();
+const destRepo = String(process.env.GITHUB_APP_DEST_REPO || "").trim();
+const destId = parseRepositoryId(process.env.GITHUB_APP_DEST_REPOSITORY_ID);
+const destRef = String(process.env.GITHUB_APP_DEST_REF || "main").trim();
+const denyRemote = String(process.env.GITHUB_APP_SCOPE_DENY_REMOTE || "").trim();
+if (!appId || !installationId || (!pem && !pemFile) || !destRepo || destId == null || !denyRemote) {
+  fail(
+    "need GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY[_FILE], GITHUB_APP_DEST_REPO, GITHUB_APP_DEST_REPOSITORY_ID, GITHUB_APP_SCOPE_DENY_REMOTE",
+  );
+}
+
+const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+const pub = catalog.rows.find((row) => row.label === "Publish");
+if (!pub) fail("catalog Publish row");
+pub.egress = [
+  {
+    audience: "github",
+    scopes: ["repo.push"],
+    repo: destRepo,
+    remote: "origin",
+    ref: destRef,
+    repository_id: destId,
+  },
+];
+const catalogPath = join(tmpdir(), `gas-app-catalog-${randomUUID()}.json`);
+writeFileSync(catalogPath, JSON.stringify(catalog));
+
+const proxy = await spawnProxy({
+  GITHUB_APP_ID: appId,
+  GITHUB_APP_INSTALLATION_ID: installationId,
+  ...(pemFile ? { GITHUB_APP_PRIVATE_KEY_FILE: pemFile } : { GITHUB_APP_PRIVATE_KEY: pem }),
+  CATALOG_PATH: catalogPath,
+});
+if (!proxy.child) fail(`App proxy did not start: ${proxy.stderr}`);
 process.on("exit", () => {
   try {
     proxy.child.kill();
+    unlinkSync(catalogPath);
   } catch {
     /* already gone */
   }
@@ -123,9 +201,10 @@ process.on("exit", () => {
 const issued = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE);
 if (!issued.ok) fail(`ticket mint ${issued.reason}`);
 
-const github = gitThroughProxy(proxy.url, issued.ticket, "https://github.com/octocat/Hello-World.git");
+const destRemote = `https://github.com/${destRepo}.git`;
+const github = gitThroughProxy(proxy.url, issued.ticket, destRemote);
+const deny = gitThroughProxy(proxy.url, issued.ticket, denyRemote);
 const other = gitThroughProxy(proxy.url, issued.ticket, "https://example.com/not-a-repo.git");
-await revokeTicketHttp(proxy.ticketSock, issued.ticket);
 
 const otherText = `${other.stdout}\n${other.stderr}`;
 if (!/403/.test(otherText) && other.code === 0) {
@@ -136,16 +215,33 @@ if (!/403/.test(otherText)) {
 }
 
 const githubText = `${github.stdout}\n${github.stderr}`;
-if (/error: 403/.test(githubText) && github.code !== 0 && !/github\.com/.test(githubText)) {
-  fail(`github.com hop looked like the host refuse: ${githubText}`);
-}
-if (github.code === 0) {
-  if (!/refs\//.test(github.stdout)) fail(`github.com ls-remote empty: ${github.stdout}`);
-} else if (!/401|auth|unable to access|Could not resolve|failed/i.test(githubText)) {
-  fail(`github.com hop did not leave the proxy: ${githubText}`);
+if (github.code !== 0 || !/refs\//.test(github.stdout)) {
+  fail(`catalog dest fetch failed: ${githubText}`);
 }
 
+const denyText = `${deny.stdout}\n${deny.stderr}`;
+if (deny.code === 0) fail(`scope-deny remote succeeded (use a private non-install repo): ${denyText}`);
+if (!/not found|404/i.test(denyText)) {
+  fail(`scope-deny expected 404/not found, got: ${denyText}`);
+}
+
+const invalidated = await invalidateInstallationTokenHttp(proxy.ticketSock);
+if (!invalidated.ok) fail(`invalidate-installation-token ${invalidated.reason}`);
+const reminted = gitThroughProxy(proxy.url, issued.ticket, destRemote);
+const remintText = `${reminted.stdout}\n${reminted.stderr}`;
+if (reminted.code !== 0 || !/refs\//.test(reminted.stdout)) {
+  fail(`invalidation remint (standing in for expiry) failed: ${remintText}`);
+}
+
+await revokeTicketHttp(proxy.ticketSock, issued.ticket);
 proxy.child.kill();
-console.log("PASS credential-proxy-http github.com-forward example.com-403");
+try {
+  unlinkSync(catalogPath);
+} catch {
+  /* gone */
+}
+console.log("PASS credential-proxy-http fail-closed catalog-dest 404-scope-deny invalidation-remint");
 console.log(`github_exit ${github.code}`);
+console.log(`deny_exit ${deny.code}`);
+console.log(`remint_exit ${reminted.code}`);
 console.log(`other_exit ${other.code}`);

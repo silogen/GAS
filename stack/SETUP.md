@@ -105,6 +105,17 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
 for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 [Claude Code test's README](../tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook).
 
+**GitHub App publish.** The credential proxy mints an installation token scoped
+with `repository_ids` to the catalog dest (`repository_id` + `repo` on the
+Publish github egress row). Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
+and `GITHUB_APP_PRIVATE_KEY_FILE`. There is no `GITHUB_PAT` fallback; missing
+App material exits before the proxy listens. Fetch and push share that token,
+so the read leg carries `contents:write` — one mint, one expiry, by choice.
+Mint checks `full_name` against the catalog with an App JWT; a GitHub outage
+or rate-limit fails a mint that a standing PAT would have unwrapped.
+After this path is live, revoke any standing PAT in GitHub, CI, and this box —
+deleting the injection site does not revoke the credential.
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.

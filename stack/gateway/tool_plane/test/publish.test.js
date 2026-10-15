@@ -300,6 +300,41 @@ test("grantMatches requires two leases, a SHA, and precondition", () => {
   assert.equal(grantMatches({ ...grant, approval: "held" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, credential_handle: "ghp_not_a_handle" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, credential_handle: undefined }, { publishLease, dest }), false);
+  assert.equal(
+    grantMatches(grant, { publishLease, dest: { ...dest, repo: "amd/attacker" } }),
+    false,
+  );
+});
+
+test("dest pin does not inspect frozen bytes (not an exfil control)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-not-exfil-"));
+  try {
+    const ws = join(dir, "L-TEST");
+    const repo = join(dir, "publish-repo");
+    await mkdir(ws, { recursive: true });
+    const blob = `GASFAKE.${"x".repeat(48)}.nopattern\n`;
+    await writeFile(join(ws, "SECRET.txt"), blob);
+    assert.equal(ensurePublishRepo(repo, {}).ok, true);
+    const copied = copyExportPaths({ workspace: ws, paths: ["SECRET.txt"], repoDir: repo });
+    assert.equal(copied.ok, true);
+    assert.equal(verifyFrozenManifest(repo, copied.copied).ok, true);
+    assert.equal(readFileSync(join(repo, "SECRET.txt"), "utf8"), blob);
+    const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
+    const grant = {
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      credential_handle: "cred://github",
+      commit_sha: "a".repeat(40),
+      precondition: "0".repeat(40),
+    };
+    assert.equal(grantMatches(grant, { publishLease: { lease_id: "L-PUB" }, dest }), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("ledger grant and campaign export freeze a single writer", async () => {

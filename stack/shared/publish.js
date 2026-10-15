@@ -22,7 +22,9 @@
 // (apply_receipt.status=applied). Stale dest and remote reject both spend
 // the slot and do not land; replay of those rows is not "Everything up-to-date".
 // (GATEWAY_APPROVER / grant.approval). apply presents a handle and a
-// synthetic ticket; the standing PAT is not in this process. Q3 isolation
+// synthetic ticket. Dest pin is misuse control (wrong GitHub repo), not an
+// exfil control: frozen bytes are hashed, not inspected. Fetch and push share
+// one installation token, so the read leg carries contents:write. Q3 isolation
 // (unreachable stamper credential) is not this hop.
 
 import { execFileSync } from "node:child_process";
