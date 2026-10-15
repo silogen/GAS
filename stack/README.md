@@ -317,6 +317,7 @@ This two-process seam is locked at the code level by
 | `ADMISSION_ENGINE` | `none` | `amd`: the AMD rules judge each call before the broker commits it. `none` leaves the broker and AXIS as the gates |
 | `ADMISSION_MODE` | `observe` | `observe` records the verdict (`admission.engine`); `enforce` acts on it |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
+| `UPSTREAM_TIMEOUT_MS` | _(Node: 300000)_ | inference upstream idle timeout in ms (`0` = none). Raise it for a CPU-only local model (e.g. Lemonade in WSL2) whose prompt prefill outlasts 5 min. Needs the optional `undici` package |
 
 ### Splunk (`splunk/ship_ledger.mjs`, `scripts/audit_read.mjs`, optional)
 

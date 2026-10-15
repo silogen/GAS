@@ -42,6 +42,9 @@ import {
 import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
+import { applyUpstreamTimeout } from "./upstream_timeout.js";
+
+await applyUpstreamTimeout();
 
 function parseJsonEnv(v) {
   if (!v) return {};

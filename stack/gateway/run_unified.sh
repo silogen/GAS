@@ -31,6 +31,9 @@
 #                                          Ocp-Apim-Subscription-Key)
 #   FRONTIER_AUTH_KEY     -                upstream auth key
 #   FRONTIER_EXTRA_HEADERS {}              JSON of extra upstream headers
+#   UPSTREAM_TIMEOUT_MS   (Node: 300000)   upstream idle timeout; raise it (0 = none)
+#                                          for a CPU-only local model whose prefill
+#                                          outlasts 5 min (needs optional `undici`)
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's

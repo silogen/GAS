@@ -22,8 +22,14 @@ export HALO_TOOLS="${HALO_TOOLS:-$HOME/halo-toolchain}"
 export GOPATH="$HALO_TOOLS/gopath"
 export GOCACHE="$HALO_TOOLS/gocache"
 export GOMODCACHE="$HALO_TOOLS/gopath/pkg/mod"
-export RUSTUP_HOME="$HALO_TOOLS/rustup"
-export CARGO_HOME="$HALO_TOOLS/cargo"
+# Keep a Rust toolchain the machine already has (setup.sh treats a cargo on PATH
+# as "Rust present"; pointing RUSTUP_HOME at an empty dir breaks that rustup).
+if [ -n "${RUSTUP_HOME:-}" ] || { [ ! -d "$HALO_TOOLS/rustup" ] && command -v rustup >/dev/null 2>&1; }; then
+  :
+else
+  export RUSTUP_HOME="$HALO_TOOLS/rustup"
+  export CARGO_HOME="$HALO_TOOLS/cargo"
+fi
 
 # Node 22 from nvm (install.sh installs both). Never the system Node.
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
@@ -43,7 +49,7 @@ export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
 # venv bin (Lemonade is pip-installed into $HALO_TOOLS/lemon-venv on this box
 # because python3-venv/system packages need sudo; the venv provides
 # lemonade-server -> lemonade-server-dev).
-export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:$CARGO_HOME/bin:$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
+export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:${CARGO_HOME:+$CARGO_HOME/bin:}$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
 
 # A private temp dir, so files with fixed names (the gateway's per-session
 # trace statefile) don't collide with other users of a shared /tmp. Kept
