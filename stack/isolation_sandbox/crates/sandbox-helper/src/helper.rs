@@ -45,6 +45,10 @@ const MAX_RUNNER_FRAME: usize = 64 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 128;
 const RESPONSE_GRACE: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// Exports per sync_back when the archive arrives corrupt (seen on nested KVM
+/// under WSL2: a 32 KiB run of the vsock stream delivered twice).
+const SYNC_BACK_ATTEMPTS: u32 = 3;
+const STALE_DRAIN_IDLE: Duration = Duration::from_millis(500);
 
 struct RunnerChannel {
     stream: BufReader<UnixStream>,
@@ -345,12 +349,27 @@ impl Helper {
             target = real_dir_below(&target, relative)?;
         }
         let _host_tree = session.host_tree.lock().await;
-        let archive = self
-            .fetch_archive(&session, relative.map(|r| r.to_string_lossy().into_owned()))
-            .await?;
-        tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
-            .await
-            .map_err(|error| HelperError::Internal(error.to_string()))?
+        let path = relative.map(|r| r.to_string_lossy().into_owned());
+        let mut attempt = 1;
+        loop {
+            let archive = self.fetch_archive(&session, path.clone()).await?;
+            let (target, keep) = (target.clone(), keep.clone());
+            let result = tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
+                .await
+                .map_err(|error| HelperError::Internal(error.to_string()))?;
+            // A corrupt transfer fails extraction before the host tree is
+            // touched, and tools are stopped, so a fresh export is safe.
+            match result {
+                Err(HelperError::Internal(message))
+                    if message.starts_with("extract:") && attempt < SYNC_BACK_ATTEMPTS =>
+                {
+                    let stale = self.drain_stale(&session).await;
+                    tracing::warn!(sandbox = %sandbox_id, attempt, stale, %message, "sync_back archive did not extract; re-exporting");
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Copies `<workspace_source>/<path>` into the sandbox (see
@@ -413,6 +432,22 @@ impl Helper {
                 .poison(&session, format!("unexpected import response {other:?}"))
                 .await),
         }
+    }
+
+    /// Discards bytes left on the runner channel after a corrupt export. The
+    /// runner is idle between requests, so anything still arriving is the tail
+    /// of that export; returns how many bytes were dropped.
+    async fn drain_stale(&self, session: &Arc<Session>) -> usize {
+        let mut channel = session.channel.lock().await;
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut dropped = 0;
+        while let Ok(Ok(read)) = timeout(STALE_DRAIN_IDLE, channel.stream.read(&mut buf)).await {
+            if read == 0 {
+                break;
+            }
+            dropped += read;
+        }
+        dropped
     }
 
     async fn fetch_archive(
