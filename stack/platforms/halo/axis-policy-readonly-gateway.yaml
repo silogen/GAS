@@ -18,8 +18,14 @@ filesystem:
     - /lib64
     - /bin
     - /etc
+    # Entropy devices only; the rest of /dev stays denied.
+    - /dev/urandom
+    - /dev/random
   read_write:
     - "{tmpdir}"
+    # Sink devices: git, pytest and shells redirect output here.
+    - /dev/null
+    - /dev/zero
   workspace_read_only: true
   deny:
     - "~/.ssh"
