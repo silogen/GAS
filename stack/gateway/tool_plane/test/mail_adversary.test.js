@@ -181,6 +181,9 @@ test("CLOSED: expired executeMailGrant does not hold; apply sock cannot confirm 
       subject: "pub",
       body: "expired",
       ticketSock: applier.ticketSock,
+      consumeGrant: () => {
+        throw new Error("should not consume");
+      },
     });
     assert.equal(expired.reason, "grant_expired");
     const raw = await applyMail({
@@ -195,6 +198,32 @@ test("CLOSED: expired executeMailGrant does not hold; apply sock cannot confirm 
     assert.equal(stolen.reason, "operator_only");
     await applier.drain();
     assert.equal(fake.messages.length, 0);
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("NOTE: confirm.sock stays beside applier.sock; same-uid can finish the hop", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-sock-"));
+  const { fake, applier } = await boot(dir);
+  try {
+    if (process.platform === "linux") {
+      assert.equal(applier.ticketSock, join(applier.holdRoot, "applier.sock"));
+      assert.equal(applier.confirmSock, join(applier.holdRoot, "confirm.sock"));
+    }
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "adjacent-confirm",
+      grant_id: GRANT,
+      ticketSock: applier.ticketSock,
+    });
+    const confirmed = await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT, digest: held.digest });
+    assert.equal(confirmed.status, MAIL_STATES.confirmed);
+    await applier.drain();
+    assert.equal(fake.messages.length, 1);
   } finally {
     await applier.close();
     await fake.close();

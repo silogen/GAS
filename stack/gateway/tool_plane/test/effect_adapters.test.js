@@ -153,6 +153,13 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
             ],
             scopes: ["sql.update"],
           },
+          {
+            audience: "mail",
+            slot: "ops-notice",
+            from: "gas@amd.com",
+            to: "alice@amd.com",
+            scopes: ["mail.send"],
+          },
         ],
       }).ok,
       true,
@@ -204,31 +211,6 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
     assert.equal(sql.grant.credential_handle, "cred://sql");
     assert.equal(sql.grant.precondition_source, PRECONDITION_SOURCE.applier);
     assert.deepEqual(sql.grant.dest, { slot: "approve-order", resource: "orders" });
-    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
-    sink.applyLeaseCommand({
-      command_id: "mint:L-TEST",
-      op: LEASE_OP.mint,
-      lease_id: "L-TEST",
-      parent_lease_id: "L-ROOT",
-      envelope: ENVELOPE.ExecuteLocal,
-      egress: [],
-    });
-    sink.applyLeaseCommand({
-      command_id: "mint:L-PUB",
-      op: LEASE_OP.mint,
-      lease_id: "L-PUB",
-      parent_lease_id: "L-ROOT",
-      envelope: ENVELOPE.WriteCapable,
-      egress: [
-        {
-          audience: "mail",
-          slot: "ops-notice",
-          from: "gas@amd.com",
-          to: "alice@amd.com",
-          scopes: ["mail.send"],
-        },
-      ],
-    });
     assert.equal(
       sink.recordPublishGrant({
         command_id: "C-sql-slot",

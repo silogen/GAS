@@ -26,9 +26,23 @@
 //   held → confirmed → attempting → receipted
 // Cancel is held|confirmed → canceled. Attempting is the in-flight bucket:
 // the marker is renamed there and the directory fsynced BEFORE the SMTP
-// conversation opens. A crash between the final dot and the receipt write
-// stays in attempting. Rescan quarantines attempting — never resends, never
-// discards. Resolve by querying the relay or by human reconciliation.
+// conversation opens. terminator_armed is fsynced on the hold BEFORE `.\r\n`.
+// From that fsync onward the outcome is smtp_indeterminate. not_sent only
+// if the flag was never durable — those holds return to confirmed.
+//
+// confirm.sock stays next to applier.sock. Adjacency is not a boundary:
+// same-uid can open it. Relocating the inode does not add a uid boundary.
+//
+// holdRoot is required and lasting. A temp dir is not a pin. The digest is
+// { slot, from, to, subject, body, grant_id, valid_until } re-derived from
+// the bytes. Confirm compares the recomputed digest and now vs the stamp.
+// Expiry fails at confirm, not a startup sweep. Rescan quarantines leftover
+// attempting only — never held, never confirmed.
+//
+// Quarantine is a drain, not a resolve. Operator queries the relay or
+// reconciles by hand. This hop does not auto-retry quarantined holds.
+// STARTTLS/AUTH are network policy for the operator SMTP, not a hop
+// control. This process speaks cleartext to the catalog relay.
 // Claim-on-grant_id is O_EXCL create. Same-uid is not a boundary.
 
 import http from "node:http";
@@ -52,8 +66,7 @@ import {
   utimesSync,
   writeSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { assertCatalog, normalizeEgress } from "./catalog.js";
 import { MAIL_APPLY_STATUS } from "./effect_grant.js";
@@ -116,8 +129,17 @@ export function catalogIdOf(registryPath) {
   return `sha256:${createHash("sha256").update(readFileSync(registryPath)).digest("hex")}`;
 }
 
-export function holdDigest({ slot, from, to, subject, body, grant_id }) {
-  const canonical = JSON.stringify({ slot, from, to, subject, body, grant_id });
+function pinValidUntil(raw) {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n;
+}
+
+/** Pin of the held bytes, including the grant's valid_until ceiling. */
+export function holdDigest({ slot, from, to, subject, body, grant_id, valid_until }) {
+  const until = pinValidUntil(valid_until);
+  if (until == null) return null;
+  const canonical = JSON.stringify({ slot, from, to, subject, body, grant_id, valid_until: until });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
@@ -184,7 +206,7 @@ function rejectDestRoot(json) {
   return json.dest_root != null || json.destRoot != null || json.root != null;
 }
 
-const APPLY_KEYS = new Set(["ticket", "slot", "grant_id", "subject", "body"]);
+const APPLY_KEYS = new Set(["ticket", "slot", "grant_id", "subject", "body", "valid_until"]);
 const TICKET_KEYS = new Set(["slot"]);
 const REVOKE_KEYS = new Set(["ticket"]);
 const CONFIRM_KEYS = new Set(["grant_id", "digest"]);
@@ -359,6 +381,19 @@ function writeHoldExclusive(path, row) {
   closeSync(fd);
 }
 
+/** Replace an existing hold and fsync the file plus its directory. */
+function writeHoldReplace(path, row) {
+  const data = `${JSON.stringify(row)}\n`;
+  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_TRUNC);
+  try {
+    writeSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  fsyncDir(dirname(path));
+}
+
 class MailTickets {
   #tickets = new Map();
   #ttlMs;
@@ -455,9 +490,20 @@ function takeReply(lines) {
   return null;
 }
 
-export function sendSmtpMessage({ host, port, from, to, subject, body, timeoutMs = MAIL_SMTP_TIMEOUT_MS }) {
+export function sendSmtpMessage({
+  host,
+  port,
+  from,
+  to,
+  subject,
+  body,
+  timeoutMs = MAIL_SMTP_TIMEOUT_MS,
+  onBeforeTerminator,
+} = {}) {
   return new Promise((resolve) => {
     let settled = false;
+    let terminatorArmed = false;
+    const failIo = () => done({ ok: false, reason: terminatorArmed ? "smtp_indeterminate" : "not_sent" });
     const done = (out) => {
       if (settled) return;
       settled = true;
@@ -470,7 +516,7 @@ export function sendSmtpMessage({ host, port, from, to, subject, body, timeoutMs
     };
     const socket = net.connect({ host, port }, () => {});
     const reader = attachReplyReader(socket);
-    socket.on("error", () => done({ ok: false, reason: "smtp_timeout" }));
+    socket.on("error", failIo);
     socket.setTimeout(timeoutMs, () => {});
     (async () => {
       try {
@@ -504,16 +550,22 @@ export function sendSmtpMessage({ host, port, from, to, subject, body, timeoutMs
           return;
         }
         socket.write(rfc822({ from, to, subject, body }));
+        if (settled) return;
+        if (typeof onBeforeTerminator === "function") {
+          await onBeforeTerminator();
+        }
+        if (settled) return;
+        terminatorArmed = true;
         socket.write("\r\n.\r\n");
         let rc;
         try {
           rc = await reader.nextReply(timeoutMs);
         } catch (e) {
           if (e?.reason === "timeout") {
-            done({ ok: false, reason: "timeout_indeterminate" });
+            done({ ok: false, reason: "smtp_indeterminate" });
             return;
           }
-          done({ ok: false, reason: "smtp_timeout" });
+          failIo();
           return;
         }
         if (String(rc).startsWith("250")) {
@@ -522,8 +574,8 @@ export function sendSmtpMessage({ host, port, from, to, subject, body, timeoutMs
         }
         done({ ok: false, reason: "smtp_rejected", reply: rc });
       } catch (e) {
-        if (e?.reason === "timeout") done({ ok: false, reason: "smtp_timeout" });
-        else done({ ok: false, reason: "smtp_timeout" });
+        if (e?.reason === "timeout") failIo();
+        else failIo();
       }
     })();
   });
@@ -531,6 +583,7 @@ export function sendSmtpMessage({ host, port, from, to, subject, body, timeoutMs
 
 export function startFakeSmtp(opts = {}) {
   const hangAfterDot = Boolean(opts.hangAfterDot);
+  const resetAfterRcpt = Boolean(opts.resetAfterRcpt);
   const dataCode = Number(opts.dataCode || 250);
   const messages = [];
   const server = net.createServer((sock) => {
@@ -566,6 +619,10 @@ export function startFakeSmtp(opts = {}) {
           sock.write("250 ok\r\n");
         } else if (u.startsWith("RCPT TO:")) {
           envelope.to.push(line.slice(8).trim().replace(/^<|>$/g, ""));
+          if (resetAfterRcpt) {
+            sock.destroy();
+            return;
+          }
           sock.write("250 ok\r\n");
         } else if (u === "DATA") {
           inData = true;
@@ -595,9 +652,11 @@ export function startFakeSmtp(opts = {}) {
   });
 }
 
-function reserveHold(ctx, { grant_id, slot, subject, body }) {
+function reserveHold(ctx, { grant_id, slot, subject, body, valid_until }) {
     if (/[\r\n]/.test(String(subject || ""))) return { ok: false, reason: "usage" };
     if (mailBodyForbidden(body)) return { ok: false, reason: "usage" };
+    const until = pinValidUntil(valid_until);
+    if (until == null) return { ok: false, reason: "usage" };
     const spec = ctx.slots.get(slot);
     if (!spec) return { ok: false, reason: "unknown_slot" };
     const found = findState(ctx.dirs, grant_id);
@@ -619,9 +678,11 @@ function reserveHold(ctx, { grant_id, slot, subject, body }) {
     to: spec.to,
     subject,
     body,
+    valid_until: until,
     catalog_id: ctx.catalog_id,
   };
   row.digest = holdDigest(row);
+  if (!row.digest) return { ok: false, reason: "usage" };
   const path = join(ctx.dirs[MAIL_STATES.held], grant_id);
   try {
     writeHoldExclusive(path, row);
@@ -656,7 +717,9 @@ function confirmHold(ctx, { grant_id, digest }) {
   const loaded = loadHold(found.path);
   if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
   const row = loaded.row;
-  if (!row || row.digest !== String(digest || "")) {
+  const recomputed = row ? holdDigest(row) : null;
+  const want = String(digest || "");
+  if (!row || !recomputed || recomputed !== row.digest || recomputed !== want) {
     return { ok: false, reason: "digest_mismatch" };
   }
   if (found.state === MAIL_STATES.confirmed || found.state === MAIL_STATES.attempting || found.state === MAIL_STATES.receipted) {
@@ -664,6 +727,10 @@ function confirmHold(ctx, { grant_id, digest }) {
   }
   if (found.state !== MAIL_STATES.held) {
     return { ok: false, reason: found.state, status: found.state };
+  }
+  const until = pinValidUntil(row.valid_until);
+  if (until == null || Math.floor(Date.now() / 1000) > until) {
+    return { ok: false, reason: "grant_expired", status: found.state };
   }
   try {
     exclusiveRename(found.path, join(ctx.dirs[MAIL_STATES.confirmed], grant_id));
@@ -755,6 +822,22 @@ async function sendOne(ctx, grant_id) {
     }
     return { ok: false, reason: "unmatched", grant_id };
   }
+  const pin = holdDigest(row);
+  if (!pin || pin !== row.digest) {
+    try {
+      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
+    } catch {
+      /* */
+    }
+    fsyncDir(ctx.dirs[MAIL_STATES.quarantined]);
+    appendJournal(ctx.holdRoot, {
+      kind: "quarantined",
+      grant_id,
+      digest: row.digest,
+      reason: "digest_mismatch",
+    });
+    return { ok: false, reason: "digest_mismatch", status: MAIL_STATES.quarantined, grant_id };
+  }
   const smtp = ctx.smtp;
   const out = await sendSmtpMessage({
     host: smtp.host,
@@ -764,6 +847,10 @@ async function sendOne(ctx, grant_id) {
     subject: row.subject,
     body: row.body,
     timeoutMs: ctx.sendTimeoutMs,
+    onBeforeTerminator: () => {
+      row.terminator_armed = true;
+      writeHoldReplace(attempting, row);
+    },
   });
   if (out.ok) {
     try {
@@ -781,6 +868,20 @@ async function sendOne(ctx, grant_id) {
       to: row.to,
     });
     return { ok: true, reason: null, status: MAIL_STATES.receipted, digest: row.digest, grant_id };
+  }
+  if (out.reason === "not_sent") {
+    try {
+      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.confirmed], grant_id));
+    } catch (e) {
+      return { ok: false, reason: e?.reason || "busy", grant_id };
+    }
+    fsyncDir(ctx.dirs[MAIL_STATES.confirmed]);
+    appendJournal(ctx.holdRoot, {
+      kind: "not_sent",
+      grant_id,
+      digest: row.digest,
+    });
+    return { ok: false, reason: "not_sent", status: MAIL_STATES.confirmed, grant_id };
   }
   try {
     exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.quarantined], grant_id));
@@ -807,8 +908,8 @@ export async function drainMail(ctx) {
   return results;
 }
 
-/** Quarantine in-flight holds. Never resend. Must run only after the
- *  attempting directory exists. */
+/** Quarantine leftover attempting only. Never held, never confirmed.
+ *  Expiry is a confirm check, not a startup sweep. Never resend. */
 export function rescanAttempting(ctx) {
   const names = readdirSync(ctx.dirs[MAIL_STATES.attempting]).filter((n) => GRANT_ID.test(n));
   const out = [];
@@ -939,7 +1040,12 @@ async function handle(req, res, ctx) {
     sendJson(res, 400, { ok: false, reason: "usage" });
     return;
   }
-  const out = reserveHold(ctx, { grant_id, slot: redeemed.slot, subject, body });
+  const until = pinValidUntil(json.valid_until);
+  if (until == null) {
+    sendJson(res, 400, { ok: false, reason: "usage" });
+    return;
+  }
+  const out = reserveHold(ctx, { grant_id, slot: redeemed.slot, subject, body, valid_until: until });
   sendJson(res, out.ok ? 200 : 400, out);
 }
 
@@ -992,7 +1098,11 @@ export async function startMailApplier({
     if (ownedFake) await ownedFake.close();
     return Promise.reject(e instanceof Error ? e : new Error("no_smtp"));
   }
-  const dir = holdRoot || join(tmpdir(), `gas-mail-run-${randomBytes(6).toString("hex")}`);
+  const dir = String(holdRoot || "").trim();
+  if (!dir) {
+    if (ownedFake) await ownedFake.close();
+    return Promise.reject(new Error("no_hold_root"));
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     chmodSync(dir, 0o700);
@@ -1156,6 +1266,7 @@ export function mailApplierApply(ticketSock, args = {}) {
     grant_id: args.grant_id,
     subject: args.subject,
     body: args.body,
+    valid_until: args.valid_until,
   };
   for (const key of ["to", "from", "cc", "bcc", "smtp", "dsn", "relay", "dest_root", "destRoot", "root", "extra"]) {
     if (args[key] !== undefined) payload[key] = args[key];

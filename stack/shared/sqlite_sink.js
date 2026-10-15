@@ -53,7 +53,6 @@ import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./leas
 import { defaultEgressDerivation } from "./egress_mint.js";
 import { slotOnLease } from "./catalog.js";
 import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
-import { mailSlotOnLease } from "./catalog.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -541,8 +540,8 @@ export class SqliteSink {
         precondition_source !== PRECONDITION_SOURCE.ledger) ||
       (file && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "file", dest.slot)) ||
       (sql && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "sql", dest.slot)) ||
+      (mail && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "mail", dest.slot)) ||
       (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
-      (mail && !mailSlotOnLease(this.#leases?.get(publish_lease_id)?.egress, dest.slot)) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||
       !valid_until ||

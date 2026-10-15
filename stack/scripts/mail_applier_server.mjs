@@ -5,6 +5,9 @@
 
 // Operator-facing mail applier. Loads From/To from the catalog, not from
 // the gateway. Prints MAIL_APPLIER_SOCK. Same-uid is not a boundary.
+// MAIL_APPLIER_HOLD_ROOT is required and lasting. confirm.sock stays in
+// that directory next to applier.sock. STARTTLS/AUTH are operator SMTP
+// policy, not a hop control. Quarantine is a drain, not a resolve.
 
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
 import { startMailApplier } from "../shared/mail_applier.js";
@@ -16,7 +19,11 @@ const port = Number(process.env.MAIL_APPLIER_SMTP_PORT || 0);
 if (!host || !Number.isFinite(port) || port <= 0) {
   throw new Error("no_smtp");
 }
-const applier = await startMailApplier({ catalog, smtp: { host, port }, autoDrain: true });
+const holdRoot = String(process.env.MAIL_APPLIER_HOLD_ROOT || "").trim();
+if (!holdRoot) {
+  throw new Error("no_hold_root");
+}
+const applier = await startMailApplier({ catalog, smtp: { host, port }, holdRoot, autoDrain: true });
 console.log(`MAIL_APPLIER_SOCK ${applier.ticketSock}`);
 console.log(`MAIL_CONFIRM_SOCK ${applier.confirmSock}`);
 console.log(`MAIL_APPLIER_CATALOG_ID ${applier.catalog_id}`);

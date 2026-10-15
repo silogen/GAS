@@ -117,7 +117,14 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.equal(stampApplyReceipt(MAIL_APPLY_STATUS.held).status, MAIL_APPLY_STATUS.held);
   assert.equal(stampApplyReceipt(APPLY_STATUS.applied).status, APPLY_STATUS.applied);
   const sinkSrc = readFileSync(new URL("../../../shared/sqlite_sink.js", import.meta.url), "utf8");
-  assert.match(sinkSrc, /mailSlotOnLease/);
+  assert.match(sinkSrc, /slotOnLease\([\s\S]*?"mail"/);
+  assert.match(src, /terminator_armed/);
+  assert.match(src, /valid_until/);
+  assert.match(src, /no_hold_root/);
+  assert.match(src, /smtp_indeterminate/);
+  assert.match(src, /not_sent/);
+  const serverSrc = readFileSync(new URL("../../../scripts/mail_applier_server.mjs", import.meta.url), "utf8");
+  assert.match(serverSrc, /MAIL_APPLIER_HOLD_ROOT/);
   const view = proposerView(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
   assert.equal(JSON.stringify(view).includes("alice@amd.com"), false);
 });
@@ -140,11 +147,13 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
     const dest = { slot: "ops-notice" };
     const frozen = freezeMail({ dest, subject: "pub", body: "hello-mail" });
     assert.equal(frozen.ok, true);
+    const until = Math.floor(Date.now() / 1000) + 3600;
     const held = await applyMail({
       dest,
       subject: "pub",
       body: "hello-mail",
       grant_id: GRANT_A,
+      valid_until: until,
       ticketSock: applier.ticketSock,
     });
     assert.equal(held.ok, true);
@@ -158,6 +167,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
       subject: "pub",
       body: "hello-mail",
       grant_id: GRANT_A,
+      valid_until: until,
     });
     assert.equal(held.digest, wantDigest);
 
@@ -350,7 +360,7 @@ test("attempting is quarantined on rescan and never resent", async () => {
   }
 });
 
-test("fake SMTP hang after the dot is timeout_indeterminate; 5xx quarantines", async () => {
+test("fake SMTP hang after the dot is smtp_indeterminate; 5xx quarantines", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fx-mail-smtp-"));
   const hang = await startFakeSmtp({ hangAfterDot: true });
   const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
@@ -372,7 +382,7 @@ test("fake SMTP hang after the dot is timeout_indeterminate; 5xx quarantines", a
     });
     await mailApplierConfirm(hanging.confirmSock, { grant_id: GRANT_A, digest: held.digest });
     const out = await hanging.drain();
-    assert.equal(out[0].reason, "timeout_indeterminate");
+    assert.equal(out[0].reason, "smtp_indeterminate");
     assert.equal(out[0].status, MAIL_STATES.quarantined);
     assert.equal(existsSync(join(hanging.dirs.receipted, GRANT_A)), false);
     const again = await hanging.drain();
@@ -424,9 +434,34 @@ test("exclusiveRename refuses to overwrite; no renameSync fallback", () => {
 
 const linux = process.platform === "linux";
 
+test("executeMailGrant refuses missing consumeGrant before the helper", async () => {
+  const dest = { slot: "ops-notice" };
+  const frozen = freezeMail({ dest, subject: "pub", body: "gated-mail" });
+  const out = await executeMailGrant({
+    grant: {
+      command_id: "C-mail-gated",
+      dest,
+      approval: "approved",
+      valid_until: Date.now() / 1000 + 60,
+      grant_id: "aa".repeat(32),
+      effect_type: EFFECT_TYPE.mailSend,
+      manifest: frozen.manifest,
+      effect_id: frozen.hash,
+    },
+    subject: "pub",
+    body: "gated-mail",
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "grant_mismatch");
+  assert.equal(out.status, null);
+});
+
 test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async () => {
   const dest = { slot: "ops-notice" };
   const frozen = freezeMail({ dest, subject: "pub", body: "gated-mail" });
+  const consumeGrant = () => {
+    throw new Error("should not consume");
+  };
   const base = {
     command_id: "C-mail-gated",
     dest,
@@ -438,11 +473,11 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
     effect_id: frozen.hash,
   };
   assert.equal(
-    (await executeMailGrant({ grant: { ...base, approval: "pending" }, subject: "pub", body: "gated-mail" })).reason,
+    (await executeMailGrant({ grant: { ...base, approval: "pending" }, subject: "pub", body: "gated-mail", consumeGrant })).reason,
     "invalid_grant",
   );
   assert.equal(
-    (await executeMailGrant({ grant: { ...base, valid_until: 1 }, subject: "pub", body: "gated-mail" })).reason,
+    (await executeMailGrant({ grant: { ...base, valid_until: 1 }, subject: "pub", body: "gated-mail", consumeGrant })).reason,
     "grant_expired",
   );
   const replay = await executeMailGrant({
@@ -453,6 +488,7 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
     },
     subject: "pub",
     body: "gated-mail",
+    consumeGrant,
   });
   assert.equal(replay.ok, true);
   assert.equal(replay.reason, "replay");
@@ -468,12 +504,28 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
         },
         subject: "pub",
         body: "gated-mail",
+        consumeGrant,
       })
     ).reason,
     "already_consumed",
   );
   assert.equal(
-    (await executeMailGrant({ grant: base, subject: "pub", body: "other" })).reason,
+    (await executeMailGrant({ grant: base, subject: "pub", body: "other", consumeGrant })).reason,
+    "hash_mismatch",
+  );
+  assert.equal(
+    (
+      await executeMailGrant({
+        grant: {
+          ...base,
+          consumed_at: Date.now() / 1000,
+          apply_receipt: { status: MAIL_APPLY_STATUS.held },
+        },
+        subject: "pub",
+        body: "attacker",
+        consumeGrant,
+      })
+    ).reason,
     "hash_mismatch",
   );
 
@@ -515,6 +567,10 @@ test("start without smtp fails; extra apply keys and applied status are refused"
   await assert.rejects(() => startMailApplier({ catalog }), /no_smtp/);
   const dir = await mkdtemp(join(tmpdir(), "fx-mail-keys-"));
   const fake = await startFakeSmtp();
+  await assert.rejects(
+    () => startMailApplier({ catalog, smtp: { host: fake.host, port: fake.port } }),
+    /no_hold_root/,
+  );
   const applier = await startMailApplier({
     catalog,
     smtp: { host: fake.host, port: fake.port },
@@ -644,6 +700,137 @@ test("thirty concurrent same grant_id: one O_EXCL create, all replay held", asyn
   } finally {
     await applier.close();
     await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("late confirm of an expired hold fails; leftover held is not swept", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-late-"));
+  const holdRoot = join(dir, "hold");
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const fake1 = await startFakeSmtp();
+  const first = await startMailApplier({
+    catalog,
+    smtp: { host: fake1.host, port: fake1.port },
+    holdMs: 0,
+    holdRoot,
+    autoDrain: false,
+  });
+  try {
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "late",
+      grant_id: GRANT_A,
+      valid_until: 1,
+      ticketSock: first.ticketSock,
+    });
+    assert.equal(held.ok, true);
+    const late = await mailApplierConfirm(first.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    assert.equal(late.ok, false);
+    assert.equal(late.reason, "grant_expired");
+    assert.equal(existsSync(join(first.dirs.held, GRANT_A)), true);
+  } finally {
+    await first.close();
+    await fake1.close();
+  }
+  const fake2 = await startFakeSmtp();
+  const second = await startMailApplier({
+    catalog,
+    smtp: { host: fake2.host, port: fake2.port },
+    holdMs: 0,
+    holdRoot,
+    autoDrain: false,
+  });
+  try {
+    assert.equal(existsSync(join(second.dirs.held, GRANT_A)), true);
+    assert.equal(existsSync(join(second.dirs.quarantined, GRANT_A)), false);
+    const again = await mailApplierConfirm(second.confirmSock, {
+      grant_id: GRANT_A,
+      digest: holdDigest({
+        slot: "ops-notice",
+        from: "gas@amd.com",
+        to: "alice@amd.com",
+        subject: "pub",
+        body: "late",
+        grant_id: GRANT_A,
+        valid_until: 1,
+      }),
+    });
+    assert.equal(again.reason, "grant_expired");
+    const drained = await second.drain();
+    assert.equal(drained.length, 0);
+    assert.equal(fake2.messages.length, 0);
+  } finally {
+    await second.close();
+    await fake2.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("editing hold bytes without the digest fails confirm", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-edit-"));
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "pin",
+      grant_id: GRANT_A,
+      ticketSock: applier.ticketSock,
+    });
+    const path = join(applier.dirs.held, GRANT_A);
+    const row = JSON.parse(readFileSync(path, "utf8"));
+    row.body = "tampered";
+    writeFileSync(path, `${JSON.stringify(row)}\n`);
+    const out = await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    assert.equal(out.reason, "digest_mismatch");
+    assert.equal(existsSync(path), true);
+    await applier.drain();
+    assert.equal(fake.messages.length, 0);
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SMTP drop before the terminator is not_sent and returns to confirmed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-mail-nosend-"));
+  const drop = await startFakeSmtp({ resetAfterRcpt: true });
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const dropping = await startMailApplier({
+    catalog,
+    smtp: { host: drop.host, port: drop.port },
+    holdMs: 0,
+    holdRoot: join(dir, "drop"),
+    sendTimeoutMs: 200,
+    autoDrain: false,
+  });
+  try {
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "retry-me",
+      grant_id: GRANT_A,
+      ticketSock: dropping.ticketSock,
+    });
+    await mailApplierConfirm(dropping.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    const out = await dropping.drain();
+    assert.equal(out[0].reason, "not_sent");
+    assert.equal(out[0].status, MAIL_STATES.confirmed);
+    assert.equal(existsSync(join(dropping.dirs.confirmed, GRANT_A)), true);
+    assert.equal(existsSync(join(dropping.dirs.quarantined, GRANT_A)), false);
+  } finally {
+    await dropping.close();
+    await drop.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

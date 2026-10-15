@@ -73,6 +73,12 @@ try {
 }
 
 const fake = await startFakeSmtp();
+try {
+  await startMailApplier({ catalog, smtp: { host: fake.host, port: fake.port } });
+  fail("auto holdRoot");
+} catch (e) {
+  if (!String(e?.message || e).includes("no_hold_root")) fail(`no_hold_root ${e}`);
+}
 const holdRoot = join(isolate, "hold");
 const applier = await startMailApplier({
   catalog,
@@ -161,11 +167,37 @@ if (!spent?.consumed_at) fail("hold did not consume");
 if (spent.apply_receipt?.status !== MAIL_APPLY_STATUS.held) fail(`receipt ${spent.apply_receipt?.status}`);
 if (spent.apply_receipt?.status === APPLY_STATUS.applied) fail("receipt applied");
 if (fake.messages.length !== 0) fail("apply sent");
+const noConsume = () => {
+  throw new Error("should not consume");
+};
+const swapped = await executeMailGrant({
+  grant: sink.publishGrant("C-mail"),
+  subject: "halo",
+  body: "attacker",
+  ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
+});
+if (swapped.reason !== "hash_mismatch") fail(`hash-before-replay ${swapped.reason}`);
+const skipped = await executeMailGrant({
+  grant: {
+    ...minted.grant,
+    command_id: "C-skip",
+    grant_id: "99".repeat(32),
+    consumed_at: null,
+    apply_receipt: null,
+  },
+  subject: "halo",
+  body: "halo-mail-hop",
+  ticketSock: applier.ticketSock,
+});
+if (skipped.reason !== "grant_mismatch") fail(`missing consumeGrant ${skipped.reason}`);
+if (existsSync(join(applier.dirs.held, "99".repeat(32)))) fail("held without consumeGrant");
 const replayGrant = await executeMailGrant({
   grant: sink.publishGrant("C-mail"),
   subject: "halo",
   body: "halo-mail-hop",
   ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
 });
 if (!replayGrant.ok || replayGrant.reason !== "replay") fail(`execute replay ${replayGrant.reason}`);
 if (replayGrant.status !== MAIL_APPLY_STATUS.held) fail("execute replay status");
@@ -197,6 +229,20 @@ const extra = await mailApplierApply(applier.ticketSock, {
   extra: true,
 });
 if (extra.reason !== "dest_root_not_allowed") fail(`extra key ${extra.reason}`);
+
+const GRANT_LATE = "55".repeat(32);
+const lateHold = await applyMail({
+  dest,
+  subject: "late",
+  body: "late",
+  grant_id: GRANT_LATE,
+  valid_until: 1,
+  ticketSock: applier.ticketSock,
+});
+if (!lateHold.ok) fail("late hold");
+const late = await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_LATE, digest: lateHold.digest });
+if (late.reason !== "grant_expired") fail(`late confirm ${late.reason}`);
+if (!existsSync(join(applier.dirs.held, GRANT_LATE))) fail("late hold swept");
 
 if (process.platform === "linux") {
   const GRANT_F = "44".repeat(32);

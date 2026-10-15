@@ -107,6 +107,8 @@ export async function applyMail(args = {}) {
       grant_id,
       subject: frozen.subject,
       body: frozen.body,
+      valid_until:
+        args.valid_until != null ? args.valid_until : Math.floor(Date.now() / 1000) + 3600,
     });
     if (!out?.ok) {
       return {
@@ -131,9 +133,22 @@ export async function applyMail(args = {}) {
   }
 }
 
-/** Gateway checks before hold. Confirm/send stay off this path.
- *  Consume stamps a mail hold status, never applied. */
-export async function executeMailGrant({ grant, subject, body, ticketSock, env, consumeGrant } = {}) {
+/**
+ * Gateway checks before hold. Confirm/send stay off this path.
+ * Consume stamps a mail hold status, never applied.
+ * @param {function(string, object): {ok?: boolean, reason?: string, grant?: object}} args.consumeGrant
+ *   Required. Missing is grant_mismatch, not a skip. Hash runs before replay.
+ */
+export async function executeMailGrant(args) {
+  const consumeGrant = args?.consumeGrant;
+  const grant = args?.grant;
+  const subject = args?.subject;
+  const body = args?.body;
+  const ticketSock = args?.ticketSock;
+  const env = args?.env;
+  if (typeof consumeGrant !== "function") {
+    return { ok: false, reason: "grant_mismatch", status: null };
+  }
   if (hasSmtp(grant) || hasSmtp(grant?.dest)) {
     return { ok: false, reason: "smtp_not_allowed", status: null };
   }
@@ -150,6 +165,15 @@ export async function executeMailGrant({ grant, subject, body, ticketSock, env, 
   if (grant.approval !== "approved") {
     return { ok: false, reason: "invalid_grant", status: null };
   }
+  const frozen = freezeMail({ dest, subject, body });
+  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
+  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
+  if (!want || frozen.hash !== want) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
   if (grant.consumed_at) {
     const status = grant.apply_receipt?.status;
     if (isMailApplyStatus(status)) {
@@ -160,25 +184,28 @@ export async function executeMailGrant({ grant, subject, body, ticketSock, env, 
   if (grantExpired(grant)) {
     return { ok: false, reason: "grant_expired", status: null };
   }
-  const frozen = freezeMail({ dest, subject, body });
-  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
-  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
-  if (!want || frozen.hash !== want) {
-    return { ok: false, reason: "hash_mismatch", status: null };
-  }
-  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
-    return { ok: false, reason: "hash_mismatch", status: null };
-  }
   const held = await applyMail({
     dest,
     subject: frozen.subject,
     body: frozen.body,
     grant_id: grant.grant_id,
+    valid_until: grant.valid_until,
     ticketSock,
     env,
   });
-  if (typeof consumeGrant === "function" && held.ok && isMailApplyStatus(held.status)) {
-    consumeGrant(grant.command_id, stampApplyReceipt(held.status, { summary: held.reason || held.status }));
+  if (!held.ok || !isMailApplyStatus(held.status)) {
+    return held;
+  }
+  const spent = consumeGrant(grant.command_id, stampApplyReceipt(held.status, { summary: held.reason || held.status }));
+  if (spent?.reason === "replay" || spent?.reason === "already_consumed") {
+    const recorded = spent.grant?.apply_receipt?.status || held.status;
+    if (isMailApplyStatus(recorded)) {
+      return { ok: true, reason: "replay", status: recorded };
+    }
+    return { ok: false, reason: "already_consumed", status: null };
+  }
+  if (spent?.ok === false) {
+    return { ok: false, reason: spent?.reason || "consume_failed", status: null };
   }
   return held;
 }
