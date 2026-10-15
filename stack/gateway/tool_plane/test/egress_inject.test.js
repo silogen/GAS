@@ -63,6 +63,16 @@ test("decideEgressHop: malformed or unclaimed push refuses; curl stays AXIS", ()
   assert.equal(decideEgressHop("git push origin main", githubEgress).action, "inject");
   assert.equal(decideEgressHop("curl https://github.com", githubEgress).action, "axis");
   assert.equal(decideEgressHop("echo hi", []).action, "axis");
+  const gitUrlDest = [
+    {
+      audience: "github",
+      scopes: ["repo.push"],
+      repo: "git://example/dest.git",
+      remote: "origin",
+      ref: "main",
+    },
+  ];
+  assert.equal(decideEgressHop("git push origin main", gitUrlDest).action, "inject");
 });
 
 test("standingUnwrap does not read GITHUB_PAT", () => {

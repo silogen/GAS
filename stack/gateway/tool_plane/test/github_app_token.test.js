@@ -21,7 +21,7 @@ import {
   scrubStandingGithubEnv,
   signAppJwt,
 } from "../../../shared/github_app_token.js";
-import { githubCatalogDest, normalizeEgress } from "../../../shared/catalog.js";
+import { egressHasAudience, githubCatalogDest, normalizeEgress } from "../../../shared/catalog.js";
 import { hopWithRemint, CredentialVault } from "../../../shared/credential_proxy.js";
 import { GITHUB_CREDENTIAL_HANDLE } from "../../../shared/effect_grant.js";
 
@@ -335,4 +335,38 @@ test("catalog github dest requires repository_id with repo/remote/ref", () => {
     true,
   );
   assert.equal(githubCatalogDest({ rows: [{ egress: [{ audience: "github" }] }] }).ok, false);
+  assert.throws(
+    () =>
+      normalizeEgress([
+        {
+          audience: "github",
+          repo: "git://example/dest.git",
+          remote: "origin",
+          ref: "main",
+          repository_id: 99,
+        },
+      ]),
+    /catalog github repo/,
+  );
+});
+
+test("egressHasAudience does not apply catalog dest schema", () => {
+  assert.equal(
+    egressHasAudience(
+      [
+        {
+          audience: "github",
+          scopes: ["repo.push"],
+          repo: "git://example/dest.git",
+          remote: "origin",
+          ref: "main",
+        },
+      ],
+      "github",
+    ),
+    true,
+  );
+  assert.equal(egressHasAudience(["github"], "github"), true);
+  assert.equal(egressHasAudience([{ audience: "github" }], "github"), true);
+  assert.equal(egressHasAudience("github", "github"), false);
 });

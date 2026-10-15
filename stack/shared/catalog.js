@@ -91,8 +91,14 @@ export function githubCatalogDest(catalog) {
   };
 }
 
+/** Audience claim only. Dest schema (nwo + repository_id) is catalog load / App mint, not hop-check. Lease dest.repo is the git URL pin. */
 export function egressHasAudience(egress, audience) {
-  return normalizeEgress(egress).some((item) => item.audience === audience);
+  const want = String(audience || "").trim();
+  if (!want || !Array.isArray(egress)) return false;
+  return egress.some((item) => {
+    if (typeof item === "string") return item.trim() === want;
+    return String(item?.audience || "").trim() === want;
+  });
 }
 
 export function defaultCatalogPath() {
