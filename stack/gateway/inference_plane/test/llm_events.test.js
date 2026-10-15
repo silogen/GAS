@@ -58,6 +58,68 @@ test("session_end carries identity", () => {
   const e = buildLlmSessionEnd(id());
   assert.equal(e.event, "llm.session_end");
   assert.equal(e.identity.session, "cc-sess");
+  assert.equal(e.telemetry, undefined);
+});
+
+test("session_end stamps proxy coverage counts when given", () => {
+  const e = buildLlmSessionEnd(id(), undefined, {
+    llm_requests: 3,
+    llm_with_tokens: 2,
+    last_event_time: 1.5,
+  });
+  assert.deepEqual(e.telemetry, {
+    llm_requests: 3,
+    llm_with_tokens: 2,
+    last_event_time: 1.5,
+  });
+});
+
+test("session_end stamps campaign_id (root) and lease_id when lineage is bound", () => {
+  const e = buildLlmSessionEnd(id(), undefined, { llm_requests: 1, llm_with_tokens: 1, last_event_time: 1 }, {
+    lease_id: "L-CHILD",
+    campaign_id: "L-ROOT",
+  });
+  assert.equal(e.lease_id, "L-CHILD");
+  assert.equal(e.campaign_id, "L-ROOT");
+});
+
+test("llm.request stamps harness join and fallback_reason", () => {
+  const e = buildLlmRequest({
+    identity: id(),
+    seq: 0,
+    model: "Qwen3-8B-GGUF",
+    endpoint: "/v1/messages",
+    stream: false,
+    messages: 1,
+    promptChars: 4,
+    decision: "allow",
+    result: { status: 200, durationMs: 10, promptTokens: 1, completionTokens: 2, completionChars: 3, stopReason: "end_turn" },
+    routing: {
+      enabled: false,
+      reachable: false,
+      tier: "local",
+      fallbackReason: "router_off",
+    },
+    harness: { client: { name: "claude-code", version: "2.1.121" } },
+  });
+  assert.deepEqual(e.harness, { client: "claude-code", client_version: "2.1.121" });
+  assert.equal(e.routing.fallback_reason, "router_off");
+  assert.equal(e.result.tokens_measured, true);
+});
+
+test("llm.request tokens_measured is false when usage is missing", () => {
+  const e = buildLlmRequest({
+    identity: id(),
+    seq: 0,
+    model: "Qwen3-8B-GGUF",
+    endpoint: "/v1/messages",
+    stream: false,
+    messages: 1,
+    promptChars: 4,
+    decision: "unknown",
+    result: { status: 502, durationMs: 10 },
+  });
+  assert.equal(e.result.tokens_measured, false);
 });
 
 test("llm.request carries request/result/decision (no DC fields)", () => {
@@ -88,6 +150,8 @@ test("llm.request carries request/result/decision (no DC fields)", () => {
   assert.equal(e.result.status, 200);
   assert.equal(e.result.prompt_tokens, 11);
   assert.equal(e.result.completion_tokens, 7);
+  assert.equal(e.result.tokens_measured, true);
+  assert.deepEqual(e.harness, { client: null, client_version: null });
   // No DC fields in the event shape
   assert.ok(!("defenseclaw_request" in e), "no defenseclaw_request field");
   assert.ok(!("defenseclaw_response" in e), "no defenseclaw_response field");
@@ -189,6 +253,7 @@ test("llm.request with no result has null fields", () => {
     result: null,
   });
   assert.equal(e.result.status, null);
+  assert.equal(e.result.tokens_measured, false);
 });
 
 test("llm.request never carries raw prompt/completion text (metadata only)", () => {

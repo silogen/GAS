@@ -17,7 +17,7 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { BLOCK_REASON } from "../disposition.js";
+import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
@@ -75,6 +75,42 @@ test("handleRun: AXIS setup banners on stdoutRaw stay command_error", async () =
     assert.equal(out.event.admission.decision, "admit");
     assert.deepEqual(out.event.admission.evidence, []);
     assert.equal(out.event.schema_version, "1.2");
+    assert.ok(out.event.lease_id);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("handleRun: admission.evidence cites envelope/harness/chokepoint/policy when present", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "axis-run-handler-evidence-"));
+  try {
+    const sink = memSink();
+    const idn = identity("sess-evidence");
+    idn.lineage.envelope = "ReadOnly";
+    idn.lineage.policy_digest = "sha256:policy-pin";
+    const out = await handleRun({
+      command: "echo hi",
+      identity: idn,
+      seq: 0,
+      trace: null,
+      sink,
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fallback.jsonl") }),
+      env: { ATTESTATION_CHOKEPOINT: "verified" },
+      harness: { client: { name: "claude-code", version: "2.1.121" } },
+      exec: async () => ({
+        code: 0,
+        stdout: "hi",
+        stderr: "",
+        stderrRaw: "",
+        timedOut: false,
+        durationMs: 1,
+      }),
+    });
+    const kinds = out.event.admission.evidence.map((e) => e.kind);
+    assert.deepEqual(kinds, ["policy", "envelope", "chokepoint", "harness"]);
+    assert.equal(out.event.admission.evidence[0].digest, "sha256:policy-pin");
+    assert.equal(out.event.admission.evidence[1].digest, digestOf("ReadOnly"));
+    assert.ok(!kinds.includes("skill"));
     assert.ok(out.event.lease_id);
   } finally {
     await rm(dir, { recursive: true, force: true });

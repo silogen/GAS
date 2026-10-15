@@ -224,7 +224,7 @@ model list) are forwarded silently; only `POST /v1/messages` and
    and rewrite the body `model`. A frontier decision without a key is **recorded
    but served local** (fail-safe).
 4. **additive response headers** — `x-lemon-router`, `x-lemon-tier`,
-   `x-lemon-selected-model`, `x-lemon-complexity` (the body is never altered).
+   `x-lemon-selected-model`, `x-lemon-complexity`, `x-lemon-fallback-reason` (the body is never altered).
 5. **SQLite event** — build an `llm.request` event (identity + model + endpoint +
    timing + token counts + a **`routing` block**) into the same SQLite audit DB
    (`sourcetype=axis:llm`); `routing` is `null` on a plain passthrough build

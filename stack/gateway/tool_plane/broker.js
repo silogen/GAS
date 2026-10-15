@@ -77,6 +77,7 @@ function blockedAdmit(env, extra = {}) {
     crossLeaseState: extra.crossLeaseState === true,
     policyDigest: extra.policyDigest ?? null,
     approver: extra.approver ?? null,
+    evidence: extra.evidence ?? [],
   });
 }
 
@@ -202,6 +203,7 @@ export function commitRunAdmit(sink, args) {
     requireApproval = false,
     policyDigest = null,
     approver = null,
+    evidence = [],
   } = args;
   const command_id = runCommandId(identity.session, seq, identity.runNonce);
   const lease_id = identity.lineage.lease_id;
@@ -211,6 +213,7 @@ export function commitRunAdmit(sink, args) {
     requireApproval,
     policyDigest,
     approver,
+    evidence,
   };
 
   return sink.runInWriteTx(() => {
@@ -317,6 +320,7 @@ export function commitRunAdmit(sink, args) {
       crossLeaseState,
       policyDigest,
       approver,
+      evidence,
     });
 
     if (!admission.run) {

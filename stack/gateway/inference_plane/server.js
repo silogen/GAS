@@ -29,7 +29,7 @@
 import http from "node:http";
 
 import { ProxyIdentity } from "./identity.js";
-import { SemanticRouterClient } from "./router.js";
+import { SemanticRouterClient, applyFrontierKey, FALLBACK_REASON } from "./router.js";
 import { TraceState, newTraceId } from "./trace.js";
 import { sampleGpu, gpuBlock } from "./gpu.js";
 import {
@@ -63,6 +63,7 @@ function parseJsonEnv(v) {
  *   onTurnClassified?: ((session: string, turn: number, cls: object) => void|Promise<void>)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
+ *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -71,6 +72,7 @@ export function createInferenceProxy({
   onTurnClassified = null,
   onAuditedRequest = null,
   lineageOf = null,
+  harnessOf = null,
 } = {}) {
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
@@ -103,6 +105,25 @@ export function createInferenceProxy({
     } catch {
       return null;
     }
+  }
+
+  function requestHarness() {
+    if (typeof harnessOf !== "function") return null;
+    try {
+      return harnessOf();
+    } catch {
+      return null;
+    }
+  }
+
+  const telemetry = { llm_requests: 0, llm_with_tokens: 0, last_event_time: null };
+  function emitLlmRequest(args) {
+    const ev = buildLlmRequest({ ...args, harness: requestHarness() });
+    telemetry.llm_requests += 1;
+    if (ev.result?.tokens_measured) telemetry.llm_with_tokens += 1;
+    telemetry.last_event_time = ev.time;
+    theSink.emit(ev);
+    return ev;
   }
 
   const identity = new ProxyIdentity(env);
@@ -202,15 +223,24 @@ export function createInferenceProxy({
     // otherwise stay on local Lemonade. LEMON_FORCE_FRONTIER=1 bypasses the router.
     let routed;
     if (cfg.forceFrontier) {
-      routed = { enabled: false, reachable: false, tier: "frontier", decision: "forced-frontier", complexity: null, selectedModel: cfg.frontierModel, classifyMs: null };
+      routed = {
+        enabled: false,
+        reachable: false,
+        tier: "frontier",
+        decision: "forced-frontier",
+        complexity: null,
+        selectedModel: cfg.frontierModel,
+        classifyMs: null,
+        fallbackReason: FALLBACK_REASON.forced_frontier,
+      };
     } else {
       const classifyText = cfg.routerClassifyInput === "last_user" ? reqInfo.lastUserText : reqInfo.promptText;
       routed = await router.route(classifyText);
     }
+    routed = applyFrontierKey(routed, frontierReady);
     const escalate = routed.tier === "frontier" && frontierReady;
     const upstreamBase = escalate ? cfg.frontierUpstream : cfg.upstream;
     routed.upstream = upstreamBase;
-    if (routed.tier === "frontier" && !frontierReady) routed.tier = "local";
 
     // GPU consumption is only meaningful for LOCAL inference (frontier is cloud).
     const gpuStart = escalate ? null : sampleGpu();
@@ -252,24 +282,23 @@ export function createInferenceProxy({
     };
     if (routed.selectedModel) routeHeaders["x-lemon-selected-model"] = routed.selectedModel;
     if (routed.complexity) routeHeaders["x-lemon-complexity"] = routed.complexity;
+    if (routed.fallbackReason) routeHeaders["x-lemon-fallback-reason"] = routed.fallbackReason;
 
     let upstream;
     try {
       upstream = await fetch(targetUrl, { method: req.method, headers: fwdHeaders, body: fwdBody });
     } catch (err) {
       const durationMs = Date.now() - started;
-      theSink.emit(
-        buildLlmRequest({
-          identity, seq,
-          model: servedModel,
-          requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
-          messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
-          decision: "unknown", result: { status: 502, durationMs },
-          routing: routed, trace,
-          gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
-          lineage: requestLineage(),
-        }),
-      );
+      emitLlmRequest({
+        identity, seq,
+        model: servedModel,
+        requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+        messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+        decision: "unknown", result: { status: 502, durationMs },
+        routing: routed, trace,
+        gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
+        lineage: requestLineage(),
+      });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
       return;
@@ -323,22 +352,20 @@ export function createInferenceProxy({
     const decision = upstream.status < 400 ? "allow" : "unknown";
     const gpu = gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs);
 
-    theSink.emit(
-      buildLlmRequest({
-        identity, seq,
-        model: servedModel,
-        requestedModel: reqInfo.model, endpoint: url.split("?")[0],
-        stream: reqInfo.stream, messages: reqInfo.messages,
-        promptChars: reqInfo.promptText.length, decision,
-        result: {
-          status: upstream.status, durationMs,
-          promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
-          completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
-        },
-        routing: routed, trace, gpu,
-        lineage: requestLineage(),
-      }),
-    );
+    emitLlmRequest({
+      identity, seq,
+      model: servedModel,
+      requestedModel: reqInfo.model, endpoint: url.split("?")[0],
+      stream: reqInfo.stream, messages: reqInfo.messages,
+      promptChars: reqInfo.promptText.length, decision,
+      result: {
+        status: upstream.status, durationMs,
+        promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
+        completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
+      },
+      routing: routed, trace, gpu,
+      lineage: requestLineage(),
+    });
   }
 
   async function streamAndCollect(upstream, res) {
@@ -386,12 +413,22 @@ export function createInferenceProxy({
 
   function shutdown() {
     if (identity.end()) {
-      theSink.emit(buildLlmSessionEnd(identity, sessionTrace));
+      theSink.emit(buildLlmSessionEnd(identity, sessionTrace, telemetry, requestLineage()));
     }
     if (ownSink) theSink.close();
   }
 
-  return { handle, ensureStarted, shutdown, cfg, identity, traceState, sink: theSink, frontierReady };
+  return {
+    handle,
+    ensureStarted,
+    shutdown,
+    cfg,
+    identity,
+    traceState,
+    sink: theSink,
+    frontierReady,
+    telemetry: () => ({ ...telemetry }),
+  };
 }
 
 // ── Standalone default instance (two-process inference plane) ──

@@ -78,6 +78,7 @@ export class SessionIdentity {
     this.ended = false;
     this.seq = 0;
     this.catalogAdmit = null;
+    this.harness = null;
   }
 
   /** Bind a broker start/lookup return. Does not mint. */

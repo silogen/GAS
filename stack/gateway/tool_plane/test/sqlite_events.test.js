@@ -174,6 +174,12 @@ test("buildSessionEnd carries identity", () => {
   assert.equal(e.identity.session, "sess-sqlite-1");
   assert.equal(e.lease_id, "lease-stamp");
   assert.equal(e.campaign_id, "lease-stamp");
+  assert.equal(e.telemetry, undefined);
+});
+
+test("buildSessionEnd stamps proxy coverage when given", () => {
+  const e = buildSessionEnd(id(), { llm_requests: 2, llm_with_tokens: 1, last_event_time: 9 });
+  assert.deepEqual(e.telemetry, { llm_requests: 2, llm_with_tokens: 1, last_event_time: 9 });
 });
 
 test("buildToolCall carries admission.* and D1 lineage; never persists raw argv", () => {

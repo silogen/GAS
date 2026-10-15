@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { createHash } from "node:crypto";
+
 // Admission vs outcome for axis.toolcall (schema_version 1.2).
 //
 // axis.toolcall.decision  = did AXIS run (allow | block)
@@ -46,7 +48,9 @@
 // (never follows) so session-end still gets the rest of the tree.
 // export_too_many is the inode cap. These are not a generic tar failure.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
-// used. D2 emits []. Not a third identity namespace. Not ground truth.
+// used. Filled kinds today: policy, envelope, chokepoint, harness when those
+// sources exist. skill / retrieve / parent_skill / attach / base_model stay
+// unused until a skill store exists. Not a third identity namespace. Not ground truth.
 
 export const BLOCK_REASON = {
   policy: "policy",
@@ -70,7 +74,7 @@ export const ADMISSION_DECISION = {
 };
 
 /** Citations the gate actually used. Open set — add kinds, do not overload.
- *  D2 emits []. Filling later does not bump schema. Not "ground truth". */
+ *  Filling a kind does not bump schema. Not "ground truth". */
 export const EVIDENCE_KIND = {
   harness: "harness",
   skill: "skill",
@@ -82,6 +86,38 @@ export const EVIDENCE_KIND = {
   attach: "attach",
   base_model: "base_model",
 };
+
+export function digestOf(value) {
+  if (value == null || value === "") return null;
+  const s = typeof value === "string" ? value : JSON.stringify(value);
+  return `sha256:${createHash("sha256").update(s).digest("hex")}`;
+}
+
+/** Citations we can back from the live admit path. Omit kinds with no source.
+ *  Do not invent skill / retrieve / attach / base_model. */
+export function citeAdmissionEvidence({
+  policyDigest = null,
+  envelope = null,
+  chokepoint = null,
+  harness = null,
+} = {}) {
+  const out = [];
+  const policy = typeof policyDigest === "string" && policyDigest.trim() ? policyDigest.trim() : null;
+  if (policy) out.push({ kind: EVIDENCE_KIND.policy, digest: policy });
+  if (envelope) out.push({ kind: EVIDENCE_KIND.envelope, digest: digestOf(String(envelope)) });
+  if (chokepoint) out.push({ kind: EVIDENCE_KIND.chokepoint, digest: digestOf(String(chokepoint)) });
+  const client = harness?.client;
+  const name = typeof client === "string" ? client : client?.name;
+  const version =
+    (typeof client === "object" && client ? client.version : null) || harness?.client_version || null;
+  if (name) {
+    out.push({
+      kind: EVIDENCE_KIND.harness,
+      digest: digestOf(version ? `${name}@${version}` : String(name)),
+    });
+  }
+  return out;
+}
 
 const BLOCK_REASONS = new Set(Object.values(BLOCK_REASON));
 const ADMISSION_DECISIONS = new Set(Object.values(ADMISSION_DECISION));
@@ -129,7 +165,7 @@ function normalizeEvidence(evidence) {
 /**
  * Pre-execution policy object. Written once, before AXIS runs, by the admitting
  * component — not inferred from exit codes.
- * `evidence` is the citation list for this gate (admit and refuse). D2 = [].
+ * `evidence` is the citation list for this gate (admit and refuse).
  * `engine` is the admission engine's own record when one judged the call
  * (shared/admission/contract.js engineBlock); absent when none is configured.
  */
@@ -165,12 +201,13 @@ export function buildPolicyAdmission({
   return admission;
 }
 
-function infraAdmission(reason) {
+function infraAdmission(reason, evidence = []) {
   return buildPolicyAdmission({
     decision: ADMISSION_DECISION.admit,
     reason,
     policy_digest: null,
     approver: null,
+    evidence,
   });
 }
 
@@ -188,6 +225,7 @@ function infraAdmission(reason) {
  *   crossLeaseState?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
+ *   evidence?: Array<{kind: string, digest: string|null}>,
  * }} args
  */
 export function planAdmission({
@@ -202,6 +240,7 @@ export function planAdmission({
   crossLeaseState = false,
   policyDigest = null,
   approver = null,
+  evidence = [],
 }) {
   // audit_unavailable dominates: nothing runs unrecorded, and a policy claim
   // would not be durably witnessed. Do not stamp refuse.
@@ -211,7 +250,7 @@ export function planAdmission({
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.audit_unavailable,
-      policyAdmission: infraAdmission("audit_unavailable"),
+      policyAdmission: infraAdmission("audit_unavailable", evidence),
     };
   }
   if (guardUnavailable) {
@@ -220,7 +259,7 @@ export function planAdmission({
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.guard_unavailable,
-      policyAdmission: infraAdmission("guard_unavailable"),
+      policyAdmission: infraAdmission("guard_unavailable", evidence),
     };
   }
   if (leaseRevoked) {
@@ -234,6 +273,7 @@ export function planAdmission({
         reason: "lease_revoked",
         policy_digest: policyDigest,
         approver: null,
+        evidence,
       }),
     };
   }
@@ -248,6 +288,7 @@ export function planAdmission({
         reason: "unknown_lease",
         policy_digest: policyDigest,
         approver: null,
+        evidence,
       }),
     };
   }
@@ -262,6 +303,7 @@ export function planAdmission({
         reason: "stale_epoch",
         policy_digest: policyDigest,
         approver: null,
+        evidence,
       }),
     };
   }
@@ -276,6 +318,7 @@ export function planAdmission({
         reason: "cross_lease_state",
         policy_digest: policyDigest,
         approver: null,
+        evidence,
       }),
     };
   }
@@ -290,6 +333,7 @@ export function planAdmission({
         reason: "require_approval",
         policy_digest: policyDigest,
         approver,
+        evidence,
       }),
     };
   }
@@ -304,6 +348,7 @@ export function planAdmission({
         reason: "policy",
         policy_digest: policyDigest,
         approver: null,
+        evidence,
       }),
     };
   }
@@ -316,6 +361,7 @@ export function planAdmission({
       reason: null,
       policy_digest: policyDigest,
       approver: null,
+      evidence,
     }),
   };
 }

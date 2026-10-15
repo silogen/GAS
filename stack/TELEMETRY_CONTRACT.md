@@ -334,9 +334,12 @@ precedes this row: the broker never committed the call.
   "lease_id": "<acting-lease-id>",
   "lease_epoch": 1,
   "actor": "<your-user>",
-  "principal": "<your-user>"
+  "principal": "<your-user>",
+  "telemetry": { "llm_requests": 4, "llm_with_tokens": 4, "last_event_time": 1782887168.1 }
 }
 ```
+
+`telemetry` is **proxy coverage for this session**, omitted when the inference plane did not run (stdio connector). It is not “telemetry is complete on this node.” `campaign_id` / `lease_id` on this row are the same join as every other event (root work / acting lease).
 
 ### 3.3.1 `axis.lineage.campaign_mismatch`
 
@@ -476,7 +479,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. D2 emits `[]`. Kinds: `harness` \| `skill` \| `policy` \| `retrieve` \| `envelope` \| `chokepoint` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind later does not bump schema. Not ground truth. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema. Not ground truth. |
 | `admission.engine` | object \| absent | The admission engine's record of the call, present only with `ADMISSION_ENGINE` set (absent by default): `name`, `version`, `mode` (`observe` \| `enforce`), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`. In observe mode a would-refuse is recorded here and `admission.decision` stays `admit`. Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
@@ -561,9 +564,10 @@ prompt and completion text are **never** stored — only their character counts.
   },
   "request": { "seq": 0, "model": "Qwen3-8B-GGUF", "endpoint": "/v1/messages", "stream": true, "messages": 2, "prompt_chars": 148 },
   "decision": "allow",
-  "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null },
+  "harness": { "client": null, "client_version": null },
+  "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null, "fallback_reason": "router_off" },
   "gpu": null,
-  "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "completion_chars": 63, "stop_reason": "end_turn" }
+  "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "completion_chars": 63, "stop_reason": "end_turn", "tokens_measured": true }
 }
 ```
 
@@ -585,6 +589,8 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
+| `result.tokens_measured` | boolean | true when the upstream reported `prompt_tokens` and/or `completion_tokens`; false if both are null. This is **not** node coverage. |
+| `harness.client` / `harness.client_version` | string \| null | MCP client name/version when the unified daemon has seen initialize / a tool call. Join key, **not** a DefenseClaw agent inventory id. |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
 | `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off |
 | `routing.enabled` | boolean | semantic router configured |
@@ -593,6 +599,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `routing.decision`, `routing.complexity` | string \| null | router labels; `decision` is `forced-frontier` under `LEMON_FORCE_FRONTIER=1` |
 | `routing.upstream` | string | base URL the call was sent to |
 | `routing.classify_ms` | integer \| null | router round trip |
+| `routing.fallback_reason` | string \| null | Why this call did not follow a live classify: `null` (router answered) \| `router_off` \| `router_unreachable` \| `empty_prompt` \| `no_frontier_key` \| `forced_frontier`. Router-off and router-unreachable are distinct. |
 | `attributes."gen_ai.request.model"` | string | model the client asked for |
 | `attributes."gen_ai.response.model"` | string | same as `request.model` |
 | `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` |
@@ -603,8 +610,10 @@ prompt and completion text are **never** stored — only their character counts.
 
 **Routing never retries.** The router fails open: off, unreachable, or erroring
 means `local`. A frontier recommendation without a frontier key also runs
-`local`; `routing.selected_model` still names the frontier model. A failed
-upstream call is not retried on the other tier; it is `decision=unknown`.
+`local`; `routing.selected_model` still names the frontier model. Those cases
+are labelled in `routing.fallback_reason` so router-off and router-unreachable
+are not the same row. A failed upstream call is not retried on the other tier;
+it is `decision=unknown`.
 
 **Tokens are measured, not estimated.** They are the upstream's reported
 usage; `null` when the upstream reports none (`0` on the opt-in local
@@ -643,6 +652,7 @@ FROM events WHERE event='llm.request' GROUP BY 1;
 | `x-lemon-tier` | `local` \| `frontier` |
 | `x-lemon-selected-model` | model name |
 | `x-lemon-complexity` | e.g. `needs_reasoning:hard` |
+| `x-lemon-fallback-reason` | present only when `routing.fallback_reason` is non-null |
 
 ### 6.5 Tokenomics record
 
@@ -656,17 +666,15 @@ One `llm.request` is one measured request record. Where each item lives:
 | User | `identity.user` (trust level in `identity.user_source`) |
 | Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
 | Outcome, error | `decision`, `result.status`, `result.stop_reason` |
-| Fallback | `routing.selected_model` is the frontier model while `routing.tier=local` (no frontier key). Router off, no prompt, or router error is `reachable=false` with `tier=local` — not a fallback (§6.2) |
-| Measurement source | `ingest_source`, `identity.device_id`; tokens are upstream-reported |
+| Fallback | `routing.fallback_reason`. `no_frontier_key` keeps `routing.selected_model` as the frontier name while `routing.tier=local`. Router off is `router_off`; dead router is `router_unreachable` — those are not the same. |
+| Measurement source | `ingest_source`, `identity.device_id`; `result.tokens_measured`; tokens are upstream-reported (exact). GPU joules are `gpu.energy_kind=estimated`. No dollar spend. |
 | Sequence | `request.seq` (per session), `event_id` |
 | Schema version | `schema_version` |
 | Session, turn, piece of work | `identity.session`, `trace_id`, `campaign_id` |
+| Workload join | `harness.client` / `harness.client_version` on `llm.request` and `axis.toolcall` |
 
-Not emitted: an agent or workload id, and an explicit fallback reason field.
-One gateway session serves one agent client: join `identity.session` to that
-session's `axis.toolcall` `harness.client` / `harness.client_version` (§4).
-An agent id can be added as a new field once its source is agreed, for
-example the id in the DefenseClaw agent inventory.
+Not emitted: a DefenseClaw agent-inventory id, MCP-server inventory, spend, or node-level coverage.
+One gateway session serves one agent client. `harness.client` is that join, labelled as harness, not as CIS-AGT-01.
 
 ---
 
@@ -762,6 +770,7 @@ child is minted at classify, so this block is attributed to **this turn's** leas
          "vram_used_bytes": 389914624, "vram_total_bytes": 536870912,
          "gtt_used_bytes": 44854669312, "gtt_total_bytes": 101139496960,
          "power_w": 84.07, "power_avg_w": 84.076, "energy_joules": 526.06,
+         "energy_kind": "estimated",
          "temp_c": 46, "sclk_mhz": 2887 }
 ```
 
@@ -772,6 +781,7 @@ child is minted at classify, so this block is attributed to **this turn's** leas
 | `gtt_used_bytes` / `gtt_total_bytes` | integer \| null | GTT at end, bytes |
 | `power_w` / `power_avg_w` | number \| null | W at end / mean of start and end |
 | `energy_joules` | number \| null | J, `power_avg_w × duration` |
+| `energy_kind` | string \| null | `estimated` when `energy_joules` is present (avg power × duration, not a meter). No price-catalog dollars. |
 | `temp_c` | number \| null | °C at end |
 | `sclk_mhz` | integer \| null | GFX clock at end |
 

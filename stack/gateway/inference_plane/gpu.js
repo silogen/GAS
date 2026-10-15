@@ -140,6 +140,7 @@ export function gpuBlock(startSample, endSample, durationMs) {
     power_w: end.power_w,
     power_avg_w: powerAvgW != null ? Math.round(powerAvgW * 1000) / 1000 : null,
     energy_joules: energyJoules,
+    energy_kind: energyJoules != null ? "estimated" : null,
     temp_c: end.temp_c,
     sclk_mhz: end.sclk_mhz,
   };
