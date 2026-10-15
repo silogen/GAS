@@ -94,7 +94,7 @@ test("sandbox_release names the released lease, the sandbox and what sync-back r
 });
 
 test("buildSessionStart carries identity + policy", () => {
-  const e = buildSessionStart(id());
+  const e = buildSessionStart(id(), { platform: null });
   assert.equal(e.event, "axis.session_start");
   assert.equal(e.identity.session, "sess-sqlite-1");
   assert.equal(e.identity.user, "alice");
@@ -105,6 +105,21 @@ test("buildSessionStart carries identity + policy", () => {
   assert.equal(typeof e.time, "number");
   assert.ok(!("gating_attested" in e), "omit gating_attested when harness did not probe");
   assert.ok(!("attestation" in e), "omit chokepoint when harness did not probe");
+});
+
+test("buildSessionStart stamps platform snapshot on the session row (root join)", () => {
+  const platform = {
+    os: { type: "Linux", release: "6.8", pretty_name: "Ubuntu", id: "ubuntu", version_id: "24.04" },
+    dmi: { product_sku: "SKU-1", product_serial: null },
+    tpm: { present: true },
+    secure_boot: true,
+  };
+  const e = buildSessionStart(id(), { platform });
+  assert.equal(e.campaign_id, "lease-stamp");
+  assert.equal(e.platform.dmi.product_sku, "SKU-1");
+  assert.equal(e.platform.tpm.present, true);
+  assert.equal(e.platform.secure_boot, true);
+  assert.ok(!("identity_ek" in (e.platform.tpm || {})));
 });
 
 test("session bookends omit lineage until a lease_id is bound", () => {

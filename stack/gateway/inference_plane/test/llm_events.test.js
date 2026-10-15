@@ -47,11 +47,17 @@ test("identity block carries user + user_source, matching the tool plane shape",
 });
 
 test("session_start carries identity + inference policy provenance", () => {
-  const e = buildLlmSessionStart(id());
+  const e = buildLlmSessionStart(id(), undefined, null);
   assert.equal(e.event, "llm.session_start");
   assert.equal(e.identity.session, "cc-sess");
   assert.equal(e.policy.id, "inference-proxy");
   assert.equal(e.policy.source, "local-control");
+});
+
+test("session_start stamps platform snapshot when given", () => {
+  const e = buildLlmSessionStart(id(), undefined, { tpm: { present: true }, dmi: { product_sku: "S" } });
+  assert.equal(e.platform.tpm.present, true);
+  assert.equal(e.platform.dmi.product_sku, "S");
 });
 
 test("session_end carries identity", () => {
@@ -105,6 +111,7 @@ test("llm.request stamps harness join and fallback_reason", () => {
   assert.deepEqual(e.harness, { client: "claude-code", client_version: "2.1.121" });
   assert.equal(e.routing.fallback_reason, "router_off");
   assert.equal(e.result.tokens_measured, true);
+  assert.equal(e.result.total_tokens, 3);
 });
 
 test("llm.request tokens_measured is false when usage is missing", () => {
@@ -120,6 +127,7 @@ test("llm.request tokens_measured is false when usage is missing", () => {
     result: { status: 502, durationMs: 10 },
   });
   assert.equal(e.result.tokens_measured, false);
+  assert.equal(e.result.total_tokens, null);
 });
 
 test("llm.request carries request/result/decision (no DC fields)", () => {
@@ -150,6 +158,7 @@ test("llm.request carries request/result/decision (no DC fields)", () => {
   assert.equal(e.result.status, 200);
   assert.equal(e.result.prompt_tokens, 11);
   assert.equal(e.result.completion_tokens, 7);
+  assert.equal(e.result.total_tokens, 18);
   assert.equal(e.result.tokens_measured, true);
   assert.deepEqual(e.harness, { client: null, client_version: null });
   // No DC fields in the event shape
@@ -254,6 +263,7 @@ test("llm.request with no result has null fields", () => {
   });
   assert.equal(e.result.status, null);
   assert.equal(e.result.tokens_measured, false);
+  assert.equal(e.result.total_tokens, null);
 });
 
 test("llm.request never carries raw prompt/completion text (metadata only)", () => {

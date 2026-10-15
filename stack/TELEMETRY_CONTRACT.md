@@ -176,7 +176,23 @@ axis.session_end     (once, on shutdown)
   "actor": "<your-user>",
   "principal": "<your-user>",
   "gating_attested": true,
-  "attestation": { "chokepoint": "verified" }
+  "attestation": { "chokepoint": "verified" },
+  "platform": {
+    "os": { "type": "Linux", "release": "6.8.0", "pretty_name": "Ubuntu 24.04 LTS", "id": "ubuntu", "version_id": "24.04" },
+    "dmi": {
+      "sys_vendor": "AMD",
+      "product_name": "<board>",
+      "product_sku": "<sku-or-null>",
+      "product_serial": "<serial-or-null>",
+      "bios_version": "<bios-or-null>"
+    },
+    "cpu": { "model": "<cpu-or-null>" },
+    "gpu": { "vendor_id": "0x1002", "device_id": "<id-or-null>", "revision": null, "driver": "amdgpu" },
+    "tpm": { "present": true },
+    "secure_boot": true,
+    "disk": { "crypt_mapped": false },
+    "rocm": { "present": true, "version": "6.3.0", "path": "/opt/rocm" }
+  }
 }
 ```
 
@@ -189,6 +205,7 @@ axis.session_end     (once, on shutdown)
 | `attestation.expected_policy_digest` | `sha256:<hex>` \| omitted | Pin the operator agreed. Lives in `platforms/halo/axis-policy-native.digest`, **not** a hash of the live yaml at start (that would accept a swap). Production (`RUN_CC=1`) sets `POLICY_DIGEST_REQUIRED=1`. Missing pin is a skipped abort. Health-check `RUN_CC=0` does not require H0 (13/0). |
 | `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable`). |
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable`. |
+| `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
 ### 3.2 `axis.toolcall`
 
@@ -567,7 +584,7 @@ prompt and completion text are **never** stored — only their character counts.
   "harness": { "client": null, "client_version": null },
   "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null, "fallback_reason": "router_off" },
   "gpu": null,
-  "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "completion_chars": 63, "stop_reason": "end_turn", "tokens_measured": true }
+  "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "total_tokens": 53, "completion_chars": 63, "stop_reason": "end_turn", "tokens_measured": true }
 }
 ```
 
@@ -590,6 +607,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
 | `result.tokens_measured` | boolean | true when the upstream reported `prompt_tokens` and/or `completion_tokens`; false if both are null. This is **not** node coverage. |
+| `result.total_tokens` | integer \| null | `prompt_tokens + completion_tokens` treating a missing side as 0; **null** when neither was reported. |
 | `harness.client` / `harness.client_version` | string \| null | MCP client name/version when the unified daemon has seen initialize / a tool call. Join key, **not** a DefenseClaw agent inventory id. |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
 | `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off |

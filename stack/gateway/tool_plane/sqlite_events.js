@@ -11,6 +11,7 @@
 // Event schema (stable):
 //   axis.session_start  { event, time, identity{session,user,tenant,device_id},
 //                         policy{id, source}, D1 lineage when lease_id is bound,
+//                         platform? (unprivileged DMI/sysfs snapshot),
 //                         gating_attested?, attestation.chokepoint?,
 //                         attestation.policy_digest*? (H0 abort; not verified) }
 //   axis.toolcall       { event, time, identity, policy,
@@ -46,6 +47,7 @@ import {
   assertJointDisposition,
   buildPolicyAdmission,
 } from "./disposition.js";
+import { readPlatformSnapshot } from "../../shared/platform_snapshot.js";
 
 // Re-export the shared sink under the tool-plane name.
 export { SqliteSink as SqliteEventSink };
@@ -81,6 +83,7 @@ export function buildSessionStart(identity, {
   expected_policy_digest,
   policy_digest_match,
   policy_digest_reason,
+  platform,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -89,7 +92,9 @@ export function buildSessionStart(identity, {
     ...sessionLineageFields(identity),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
+    platform: platform === undefined ? readPlatformSnapshot() : platform,
   };
+  if (!ev.platform) delete ev.platform;
   if (gating_attested === true || gating_attested === false) {
     ev.gating_attested = gating_attested;
   }

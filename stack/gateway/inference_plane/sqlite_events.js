@@ -11,7 +11,7 @@
 // prompt/completion CHAR COUNTS. The raw prompt and completion text are never
 // stored. This plane has no guardrail integration. Rows go directly to SQLite.
 //
-//   llm.session_start { event, time, identity, policy{id,source} }
+//   llm.session_start { event, time, identity, policy{id,source}, platform? }
 //   llm.request       { event, time, identity, policy, campaign_id/lease_id when
 //                       bound, request{...}, decision, result{...}, routing{...}, gpu }
 //   llm.session_end   { event, time, identity }
@@ -24,6 +24,7 @@
 //            data TEXT)
 
 import { SqliteSink } from "../../shared/sqlite_sink.js";
+import { readPlatformSnapshot } from "../../shared/platform_snapshot.js";
 import { otelEnvelope, genAiAttributes } from "./otel.js";
 import { newSpanId, newTraceId } from "./trace.js";
 
@@ -88,14 +89,16 @@ function routingBlock(r) {
 // own span_id, and have no parent (root). Per TELEMETRY_CONTRACT §8, every event
 // must carry non-null trace_id/span_id. The caller passes a shared session trace
 // so start/end correlate; if omitted we mint one so the fields are never null.
-export function buildLlmSessionStart(identity, trace) {
+export function buildLlmSessionStart(identity, trace, platform) {
   const sessionTrace = trace ?? { trace_id: newTraceId() };
+  const snap = platform === undefined ? readPlatformSnapshot() : platform;
   return {
     event: "llm.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null }),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
+    ...(snap ? { platform: snap } : {}),
   };
 }
 
@@ -174,6 +177,10 @@ export function buildLlmRequest({
   const executionLocation = tier === "frontier" ? "cloud" : "deskside";
   const promptTokens = result?.promptTokens ?? null;
   const completionTokens = result?.completionTokens ?? null;
+  const tokensMeasured = promptTokens != null || completionTokens != null;
+  const totalTokens = tokensMeasured
+    ? (Number(promptTokens) || 0) + (Number(completionTokens) || 0)
+    : null;
   return {
     event: "llm.request",
     time: nowEpoch(),
@@ -217,15 +224,17 @@ export function buildLlmRequest({
           duration_ms: result.durationMs ?? null,
           prompt_tokens: promptTokens,
           completion_tokens: completionTokens,
+          total_tokens: totalTokens,
           completion_chars: result.completionChars ?? null,
           stop_reason: result.stopReason ?? null,
-          tokens_measured: promptTokens != null || completionTokens != null,
+          tokens_measured: tokensMeasured,
         }
       : {
           status: null,
           duration_ms: null,
           prompt_tokens: null,
           completion_tokens: null,
+          total_tokens: null,
           completion_chars: null,
           stop_reason: null,
           tokens_measured: false,

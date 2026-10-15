@@ -6,9 +6,12 @@ SPDX-License-Identifier: MIT
 
 # Telemetry still to wire (not this PR)
 
-PR1 only stamped fields GAS already had. Rows below need a **new source** (side
-process, authored file, Cisco product, or catalog/registry that does not exist
-today). Do not add SQLite columns for these until that source exists.
+Honesty stamps from live sensors (`fallback_reason`, `tokens_measured`,
+`total_tokens`, `energy_kind`, harness, `admission.evidence`, session-end
+coverage counts, `session_start.platform` sysfs snapshot) are in the ledger.
+Rows below still need a **new source** (side process, authored file, Cisco
+product, or catalog/registry that does not exist today). Do not add SQLite
+columns for these until that source exists.
 
 Join rule when they do land: `campaign_id` = root lease (the work);
 `lease_id` = who acted. Same as `CAMPAIGN_JOIN.md`. Never use `identity.session`
@@ -21,7 +24,7 @@ as the work key.
 | 1 | Managed Semantic Router as default | Run vLLM Semantic Router on the node; ship `LEMON_ROUTER=on`. Code path exists. | Product/perf default, not a missing field |
 | 2 | JOINT-INT-01 versioned export | Map local `axis.*` / `llm.*` / `device_samples` onto Keystone envelopes (device, user, agent, model, tool, MCP, destination, policy, event, token, diagnostic, action). Ship `device_samples` on the Splunk/export path (today only `events`). | New contract with Cisco |
 | 3 | Spend / savings (CIS-CC-12) | Author a **price catalog** (model → currency, source, date, unit price). Multiply existing `result.*_tokens`. | Not `deskside.catalog.json`. Inventing $ fails the PRD |
-| 4 | AMD-PLT-01..07 platform row | New sensors: SKU profile, OEM serial, firmware, ROCm, Secure Boot/TPM, supportability verdict. | `device_samples` is APU utilization only |
+| 4 | AMD-PLT-01 / -02 / -05 | Authored SKU capability profile; TPM EK→AK bind for Cloud Control enrollment; supportability verdict vs AMD baseline. Privileged DMI serial if `/sys/class/dmi/id/product_serial` is mode 400. | `session_start.platform` already has unprivileged DMI/os/cpu/gpu ids, `tpm.present`, Secure Boot, LUKS hint, ROCm path. Serial is null without read access. That is not enrollment identity. |
 | 5 | Human approval (CIS-AGT-03) | Approver UI/API: principal, latency, grant shown. Log on the same `axis.toolcall` with `campaign_id`. | `GATEWAY_APPROVER` is an env string; hold is a deny |
 
 ## Needs a registry / inventory GAS does not have
