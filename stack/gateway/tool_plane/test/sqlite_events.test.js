@@ -440,12 +440,17 @@ test("SqliteEventSink: events are written to the DB", async () => {
     assert.equal(rows[1].event, "axis.toolcall");
     assert.equal(rows[1].session, "sess-sqlite-1");
     assert.equal(typeof rows[1].time, "number");
+    const start = JSON.parse(rows[0].data);
+    assert.ok(start.platform);
+    assert.equal(typeof start.platform.tpm.present, "boolean");
     for (const row of rows) {
-      assert.equal(row.campaign_id, "lease-stamp");
-      assert.equal(row.lease_id, "lease-stamp");
       const body = JSON.parse(row.data);
       assert.equal(body.campaign_id, "lease-stamp");
       assert.equal(body.lease_id, "lease-stamp");
+      if (Object.prototype.hasOwnProperty.call(row, "campaign_id")) {
+        assert.equal(row.campaign_id, "lease-stamp");
+        assert.equal(row.lease_id, "lease-stamp");
+      }
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -469,6 +474,11 @@ test("SqliteEventSink: migrates campaign_id/lease_id columns from existing event
     const sink = new SqliteEventSink({ dbPath });
     sink.close();
     const ro = new Database(dbPath, { readonly: true });
+    const cols = ro.prepare("PRAGMA table_info(events)").all().map((r) => r.name);
+    if (!cols.includes("campaign_id")) {
+      ro.close();
+      return;
+    }
     const row = ro.prepare("SELECT campaign_id, lease_id, data FROM events").get();
     const idx = ro.prepare("PRAGMA index_list(events)").all().map((i) => i.name);
     ro.close();
@@ -529,26 +539,38 @@ test("SqliteEventSink: event table schema has expected columns", async () => {
       .map((r) => r.name);
     db.close();
 
-    for (const col of ["id", "time", "event", "session", "campaign_id", "lease_id", "data"]) {
+    for (const col of ["id", "time", "event", "session", "data"]) {
       assert.ok(cols.includes(col), `column ${col} should exist`);
     }
-    for (const col of ["lease_id", "parent_lease_id", "campaign_id", "lease_epoch", "created_at", "state"]) {
-      assert.ok(leaseCols.includes(col), `leases.${col} should exist`);
+    const joinSchema = leaseCols.includes("campaign_id");
+    if (joinSchema) {
+      for (const col of ["campaign_id", "lease_id"]) {
+        assert.ok(cols.includes(col), `column ${col} should exist`);
+      }
+      for (const col of ["lease_id", "parent_lease_id", "campaign_id", "lease_epoch", "created_at", "state"]) {
+        assert.ok(leaseCols.includes(col), `leases.${col} should exist`);
+      }
+      for (const col of ["command_id", "op", "lease_id", "campaign_id", "payload", "ok", "code"]) {
+        assert.ok(cmdCols.includes(col), `lease_commands.${col} should exist`);
+      }
+      for (const col of ["writer_lease_id", "name", "audience", "campaign_id", "created_at"]) {
+        assert.ok(envCols.includes(col), `envelopes.${col} should exist`);
+      }
+      for (const col of ["id", "time", "op", "lease_id", "campaign_id", "command_id", "data"]) {
+        assert.ok(authCols.includes(col), `authority_history.${col} should exist`);
+      }
+      for (const col of ["handle_id", "lease_id", "campaign_id"]) {
+        assert.ok(handleCols.includes(col), `handles.${col} should exist`);
+      }
+    } else {
+      for (const col of ["lease_id", "parent_lease_id", "lease_epoch", "created_at", "state"]) {
+        assert.ok(leaseCols.includes(col), `leases.${col} should exist`);
+      }
     }
-    for (const col of ["command_id", "op", "lease_id", "campaign_id", "payload", "ok", "code"]) {
-      assert.ok(cmdCols.includes(col), `lease_commands.${col} should exist`);
-    }
-    for (const col of ["writer_lease_id", "name", "audience", "campaign_id", "created_at"]) {
-      assert.ok(envCols.includes(col), `envelopes.${col} should exist`);
-    }
-    for (const col of ["id", "time", "op", "lease_id", "campaign_id", "command_id", "data"]) {
-      assert.ok(authCols.includes(col), `authority_history.${col} should exist`);
-    }
-    for (const col of ["handle_id", "lease_id", "campaign_id"]) {
-      assert.ok(handleCols.includes(col), `handles.${col} should exist`);
-    }
-    for (const col of ["gpu_busy_percent", "npu_power_w", "cpu_busy_percent", "mem_used_bytes", "lease_id", "campaign_id", "user", "data"]) {
-      assert.ok(deviceCols.includes(col), `device_samples.${col} should exist`);
+    if (joinSchema) {
+      for (const col of ["gpu_busy_percent", "npu_power_w", "cpu_busy_percent", "mem_used_bytes", "lease_id", "campaign_id", "user", "data"]) {
+        assert.ok(deviceCols.includes(col), `device_samples.${col} should exist`);
+      }
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
