@@ -15,7 +15,8 @@
     "zod": "^3.23.8"
   },
   "optionalDependencies": {
-    "@receptron/laya": "0.1.2"
+    "@receptron/laya": "0.1.2",
+    "undici": "^6.29.0"
   },
   "engines": {
     "node": ">=18"
