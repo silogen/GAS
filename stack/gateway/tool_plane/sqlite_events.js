@@ -255,6 +255,26 @@ export function buildToolCall({
  *  measured by the host helper, not reported by the guest: `skipped` lists
  *  entries it refused to copy to the host (links, devices, git internals,
  *  .envrc, agent configs, conflicts). null when sync-back failed. */
+export function buildAuthorityMismatch(identity, {
+  seq = null,
+  claimed_role_id = null,
+  derived_role_id = null,
+  derived_lease_id = null,
+  reason,
+} = {}) {
+  return {
+    event: "axis.lineage.authority_mismatch",
+    time: nowEpoch(),
+    identity: identity?.identityBlock?.() ?? null,
+    ...sessionLineageFields(identity),
+    seq,
+    claimed_role_id: claimed_role_id ?? null,
+    derived_role_id: derived_role_id ?? null,
+    derived_lease_id: derived_lease_id ?? null,
+    reason: reason ?? null,
+  };
+}
+
 export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced }) {
   const lineage = identity.lineageFields
     ? identity.lineageFields()

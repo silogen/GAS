@@ -17,6 +17,7 @@ import {
   buildToolCall,
   buildSandboxRelease,
   harnessBlock,
+  buildAuthorityMismatch,
 } from "../sqlite_events.js";
 import { hashEventData } from "../../../shared/sqlite_sink.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -73,6 +74,22 @@ test("toolcall names the session sandbox only when the call ran in one", () => {
     },
   });
   assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "firecracker", assurance: "high", reported_by: "sandbox" });
+});
+
+test("authority_mismatch records claimed vs derived role, never uses the claim as lease_id", () => {
+  const e = buildAuthorityMismatch(id(), {
+    seq: 3,
+    claimed_role_id: "Testing",
+    derived_role_id: 0,
+    derived_lease_id: "L102",
+    reason: "not_integer",
+  });
+  assert.equal(e.event, "axis.lineage.authority_mismatch");
+  assert.equal(e.claimed_role_id, "Testing");
+  assert.equal(e.derived_role_id, 0);
+  assert.equal(e.derived_lease_id, "L102");
+  assert.equal(e.reason, "not_integer");
+  assert.equal(e.lease_id, "lease-stamp");
 });
 
 test("sandbox_release names the released lease, the sandbox and what sync-back refused", () => {

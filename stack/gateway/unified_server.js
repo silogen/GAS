@@ -44,6 +44,9 @@ import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plan
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import { runCatalogAdmit } from "./tool_plane/catalog_session.js";
+import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
+import { catalogSessionView } from "../shared/run_authority.js";
+import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import {
   ENVELOPE,
   selectPolicyForEnvelope,
@@ -87,6 +90,13 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+  let gatewayCatalog = null;
+  try {
+    gatewayCatalog = loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
+  } catch (e) {
+    log("catalog load failed:", e.message || e);
+  }
+  const roleHelp = catalogRoleHelp(gatewayCatalog);
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -219,7 +229,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   // Tool plane: child is usually already minted at classify. Fallback mint
   // only when this turn has no child yet (classify off or failed).
-  async function runTool(command, execImpl = exec, harness = null) {
+  async function runTool(command, execImpl = exec, harness = null, authority = undefined) {
     if (harness) identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
@@ -227,66 +237,78 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     // the turn's llm.request (the proxy's traceState is in-process here).
     const trace = infProxy.traceState.ensure();
     mintTurnIfNeeded(currentTurn);
-    const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
-    const actingEnvelope = identity.lineage.envelope || null;
-    let leasePolicy = cfg.axisPolicy;
-    let deployDir = null;
-    if (actingEnvelope) {
-      // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
-      // the broad default. {deploy} only when the effective envelope is WriteCapable.
-      const sel = selectPolicyForEnvelope(actingEnvelope, env, {
-        defaultPolicy: cfg.axisPolicy,
-        networkMode: identity.lineage.network_mode,
-      });
-      leasePolicy = sel.policy || cfg.axisPolicy;
-      identity.lineage.policy_digest = sel.policyDigest;
-      if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
-      if (sel.envelope === ENVELOPE.WriteCapable) {
-        deployDir = deployPath(stateRoot, identity.lineage.lease_id);
-      }
-    }
-    const sandboxEnv = sandboxEnvAllowlist(env, {
-      ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
-      ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-    });
-    const runExec =
-      execImpl ||
-      ((cmd, ctx = {}) =>
-        routeExec(sandboxing, {
-          command: cmd,
-          cwd: ctx.cwd,
-          lease: identity.lineage,
-          policyPath: leasePolicy,
-          host: () =>
-            runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
-        }));
-    const out = await handleRun({
-      command,
-      identity,
-      seq,
-      trace,
-      sink,
-      fallback,
-      env,
-      stateRoot,
-      ...(await admission.judge({
-        command,
+    return withCatalogBind(
+      {
         identity,
-        trace,
-        cwd: admissionCwd(stateRoot, identity),
-        toolUseId: harness?.toolUseId ?? null,
-      })),
-      harness,
-      exec: runExec,
-      approver: env.GATEWAY_APPROVER || null,
-      syncLease: sandboxing.executor
-        ? (leaseId) => sandboxing.executor.syncLease(leaseId)
-        : null,
-    });
-    if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
-      await sandboxing.executor.release(identity.lineage.lease_id, { reason: out.event.block_reason });
-    }
-    return out;
+        sink,
+        catalog: gatewayCatalog,
+        catalogAdmit: identity.catalogAdmit,
+        claimedRaw: authority,
+        seq,
+      },
+      async () => {
+        const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
+        const actingEnvelope = identity.lineage.envelope || null;
+        let leasePolicy = cfg.axisPolicy;
+        let deployDir = null;
+        if (actingEnvelope) {
+          // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
+          // the broad default. {deploy} only when the effective envelope is WriteCapable.
+          const sel = selectPolicyForEnvelope(actingEnvelope, env, {
+            defaultPolicy: cfg.axisPolicy,
+            networkMode: identity.lineage.network_mode,
+          });
+          leasePolicy = sel.policy || cfg.axisPolicy;
+          identity.lineage.policy_digest = sel.policyDigest;
+          if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
+          if (sel.envelope === ENVELOPE.WriteCapable) {
+            deployDir = deployPath(stateRoot, identity.lineage.lease_id);
+          }
+        }
+        const sandboxEnv = sandboxEnvAllowlist(env, {
+          ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
+          ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
+        });
+        const runExec =
+          execImpl ||
+          ((cmd, ctx = {}) =>
+            routeExec(sandboxing, {
+              command: cmd,
+              cwd: ctx.cwd,
+              lease: identity.lineage,
+              policyPath: leasePolicy,
+              host: () =>
+                runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
+            }));
+        const out = await handleRun({
+          command,
+          identity,
+          seq,
+          trace,
+          sink,
+          fallback,
+          env,
+          stateRoot,
+          ...(await admission.judge({
+            command,
+            identity,
+            trace,
+            cwd: admissionCwd(stateRoot, identity),
+            toolUseId: harness?.toolUseId ?? null,
+          })),
+          harness,
+          exec: runExec,
+          approver: env.GATEWAY_APPROVER || null,
+          syncLease: sandboxing.executor
+            ? (leaseId) => sandboxing.executor.syncLease(leaseId)
+            : null,
+        });
+        if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
+          await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+        }
+        return out;
+      },
+    );
   }
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
@@ -294,14 +316,28 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
     mcp.tool(
       "run",
-      "Run a shell command inside an AXIS sandbox under the current turn's envelope policy.",
-      { command: z.string() },
-      async ({ command }, extra) => {
+      "Run a shell command inside an AXIS sandbox under the current turn's envelope policy. " +
+        `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
+      {
+        command: z.string(),
+        authority: z
+          .union([z.number(), z.string()])
+          .optional()
+          .describe(
+            `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+          ),
+      },
+      async ({ command, authority }, extra) => {
         // Claude Code stamps each call with the id its PreToolUse hook also sees.
-        const out = await runTool(command, exec, {
-          client: mcp.server.getClientVersion?.() ?? null,
-          toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
-        });
+        const out = await runTool(
+          command,
+          exec,
+          {
+            client: mcp.server.getClientVersion?.() ?? null,
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+          },
+          authority,
+        );
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
@@ -310,7 +346,11 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       return {
         content: [{ type: "text", text: JSON.stringify({
           ...identity.identityBlock(), turn: currentTurn, tool_calls: identity.seq,
-          catalog: identity.catalogAdmit,
+          catalog: catalogSessionView(
+            identity.catalogAdmit,
+            (id) => sink.leases?.()?.get?.(id) ?? null,
+            gatewayCatalog,
+          ),
         }, null, 2) }],
       };
     });

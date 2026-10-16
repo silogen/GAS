@@ -112,6 +112,26 @@ export class SessionIdentity {
     this.lineageBound = true;
   }
 
+  /** Process holder snapshot. Catalog bind is for the call, then restore. */
+  snapshotLineage() {
+    return {
+      lineageBound: this.lineageBound,
+      lineage: {
+        ...this.lineage,
+        egress: Array.isArray(this.lineage.egress) ? [...this.lineage.egress] : [],
+      },
+    };
+  }
+
+  restoreLineage(snap) {
+    if (!snap) return;
+    this.lineageBound = snap.lineageBound;
+    this.lineage = {
+      ...snap.lineage,
+      egress: Array.isArray(snap.lineage.egress) ? [...snap.lineage.egress] : [],
+    };
+  }
+
   /** D1 references stamped on every axis.toolcall. */
   lineageFields() {
     return lineageEventFields(this.lineage);
