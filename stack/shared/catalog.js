@@ -5,7 +5,7 @@
 // Authored catalog. Governance fields stay here. The proposer sees
 // label names and descriptions only.
 
-import { readFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -151,16 +151,124 @@ export function loadCatalogFile(path) {
   return assertCatalog(JSON.parse(readFileSync(path, "utf8")));
 }
 
-function destRootKey(path) {
-  return String(path || "").replaceAll("\\", "/").replace(/\/+$/, "");
+/** String pre-filter only. Collapses `//` and `/./` so a catalog cannot
+ *  spell the same tree two ways. Containment of live dests is
+ *  `assertHeldCatalogDests` (held dirfd, walk-up by inode). */
+export function destRootKey(path) {
+  let p = String(path || "").replaceAll("\\", "/");
+  for (let i = 0; i < 8; i++) {
+    const next = p.replace(/\/+/g, "/").replace(/\/\.(?=\/|$)/g, "");
+    if (next === p) break;
+    p = next;
+  }
+  return p.replace(/\/+$/, "");
 }
 
 /** Equal or one dest_root is a prefix of the other. */
-function destRootsOverlap(a, b) {
+export function destRootsOverlap(a, b) {
   const x = destRootKey(a);
   const y = destRootKey(b);
   if (!x || !y) return false;
   return x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`);
+}
+
+/** Hold dest_root as a directory inode. O_NOFOLLOW so the pin is not a symlink. */
+export function holdDestDir(destRoot) {
+  if (process.platform === "win32" || fsConstants.O_DIRECTORY == null || fsConstants.O_NOFOLLOW == null) {
+    return null;
+  }
+  return openSync(String(destRoot), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+}
+
+function sameInode(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** True if parentFd's directory is childFd's directory or an ancestor.
+ *  Walks `/proc/self/fd/<n>/..` so a symlink parent cannot hide nesting. */
+export function heldDirContains(parentFd, childFd) {
+  const parent = fstatSync(parentFd);
+  let fd = openSync(`/proc/self/fd/${childFd}`, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  try {
+    for (let i = 0; i < 64; i++) {
+      const st = fstatSync(fd);
+      if (sameInode(st, parent)) return true;
+      let up;
+      try {
+        up = openSync(`/proc/self/fd/${fd}/..`, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+      } catch {
+        return false;
+      }
+      const upSt = fstatSync(up);
+      if (sameInode(upSt, st)) {
+        closeSync(up);
+        return false;
+      }
+      closeSync(fd);
+      fd = up;
+    }
+    return false;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      /* closed */
+    }
+  }
+}
+
+function destAudienceRoots(catalog) {
+  const out = [];
+  for (const row of catalog.rows) {
+    for (const item of row.egress || []) {
+      if ((item.audience === "file" || item.audience === "sql") && item.dest_root) {
+        out.push({ audience: item.audience, dest_root: item.dest_root });
+      }
+    }
+  }
+  return out;
+}
+
+/** Live dest_root containment: hold each pin, refuse nested inodes.
+ *  Two SQL slots may share a dest (seed + approve). A file pin may not
+ *  share or nest with any other pin. Missing dests are skipped; load
+ *  prepare still fails closed if a SQL dest is absent. */
+export function assertHeldCatalogDests(catalog) {
+  if (process.platform === "win32") return catalog;
+  const held = [];
+  try {
+    for (const row of destAudienceRoots(catalog)) {
+      let fd;
+      try {
+        fd = holdDestDir(row.dest_root);
+      } catch {
+        continue;
+      }
+      if (fd == null) continue;
+      held.push({ ...row, fd });
+    }
+    for (let i = 0; i < held.length; i++) {
+      for (let j = i + 1; j < held.length; j++) {
+        const a = held[i];
+        const b = held[j];
+        const same = sameInode(fstatSync(a.fd), fstatSync(b.fd));
+        const nested = !same && (heldDirContains(a.fd, b.fd) || heldDirContains(b.fd, a.fd));
+        if (nested) throw new Error("catalog dest_root nested");
+        if (!same) continue;
+        if (a.audience === "sql" && b.audience === "sql") continue;
+        throw new Error("catalog dest_root nested");
+      }
+    }
+  } finally {
+    for (const row of held) {
+      try {
+        closeSync(row.fd);
+      } catch {
+        /* closed */
+      }
+    }
+  }
+  return catalog;
 }
 
 export function assertCatalog(catalog) {

@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { assertCatalog, fileSlotOnLease, isPinnedDestRoot, normalizeEgress, slotOnLease } from "./catalog.js";
+import { assertCatalog, assertHeldCatalogDests, fileSlotOnLease, isPinnedDestRoot, normalizeEgress, slotOnLease } from "./catalog.js";
 import { APPLY_STATUS } from "./effect_grant.js";
 
 const ZEROS40 = "0".repeat(40);
@@ -384,6 +384,7 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
     return Promise.reject(new Error("no_openat2"));
   }
   const slots = fileSlotsFromCatalog(catalog);
+  assertHeldCatalogDests(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_file_slot"));
   const dir = join(tmpdir(), `gas-file-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });

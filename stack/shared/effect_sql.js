@@ -68,6 +68,7 @@ export function canonicalSql(sql, params = []) {
   if (/^insert\b/i.test(text) && /\bselect\b/i.test(text)) {
     return { ok: false, reason: "multi_row", text: null };
   }
+  if (/\bon\s+conflict\b/i.test(text)) return { ok: false, reason: "on_conflict", text: null };
   if (!Array.isArray(params)) return { ok: false, reason: "bad_params", text: null };
   const payload = JSON.stringify({ sql: text, params });
   if (destLooksLikeSecret(payload)) return { ok: false, reason: "secret_in_sql", text: null };
@@ -146,9 +147,10 @@ export async function applySql(args = {}) {
   if (!dest) return { ok: false, reason: "bad_dest", status: null };
   const frozen = freezeSql({ dest, body: args.body });
   if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
-  const grant_id =
-    String(args.grant_id || "").trim() ||
-    createHash("sha256").update(dest.slot).update("\n").update(dest.resource).update("\n").update(frozen.hash).digest("hex");
+  const grant_id = String(args.grant_id || "").trim();
+  if (!/^[a-f0-9]{8,64}$/.test(grant_id)) {
+    return { ok: false, reason: "grant_mismatch", status: null };
+  }
   let ticket = args.ticket;
   let minted = false;
   if (!ticket) {
@@ -243,6 +245,9 @@ export async function executeSqlGrant(args) {
     /* labeled fallback only; apply still re-reads */
   } else if (grant.precondition_source && grant.precondition_source !== PRECONDITION_SOURCE.applier) {
     return { ok: false, reason: "invalid_grant", status: null };
+  }
+  if (!/^[a-f0-9]{8,64}$/.test(String(grant.grant_id || "").trim())) {
+    return { ok: false, reason: "grant_mismatch", status: null };
   }
   const applied = await applySql({
     dest,
