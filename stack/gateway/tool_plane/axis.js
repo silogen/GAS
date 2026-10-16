@@ -14,6 +14,7 @@
 // unit tests can inject a fake execFile.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 
 /** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
  *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
@@ -75,7 +76,14 @@ export function ulimitPrefix(env = process.env) {
  *  `bash -c` (not `-lc`) so the sandbox doesn't trip on profile scripts the
  *  landlock policy forbids. */
 export function buildAxisArgv({ axisBin, policy, command, env }) {
-  const wrapped = ulimitPrefix(env) + command;
+  const e = env ?? process.env;
+  const wrapped = ulimitPrefix(e) + command;
+  // This AXIS CLI talks to axisd first. `axis run` then waits for Ctrl+C.
+  // A dead --socket forces standalone: Landlock the command, exit with it.
+  const socket = String(e.AXIS_SOCKET || "").trim();
+  if (socket) {
+    return [axisBin, "--socket", socket, "run", "--policy", policy, "--", "bash", "-c", wrapped];
+  }
   return [axisBin, "run", "--policy", policy, "--", "bash", "-c", wrapped];
 }
 
@@ -142,13 +150,23 @@ export function stripAxisLogs(stderr) {
     .trim();
 }
 
-/** Format a sandbox result into the text returned to the agent. */
-export function formatToolResult({ code, stdout, stderr, timedOut }) {
-  const parts = [];
-  if (stdout) parts.push(stdout.trimEnd());
-  if (stderr) parts.push(`[stderr]\n${stderr.trimEnd()}`);
+export function sha256Text(s) {
+  return createHash("sha256").update(String(s ?? ""), "utf8").digest("hex");
+}
+
+/** Format a sandbox result for model context: exit, duration, hashes — not bodies. */
+export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}) {
+  const parts = [`[exit ${code ?? ""}]`];
+  if (durationMs != null) parts.push(`[duration_ms ${durationMs}]`);
   if (timedOut) parts.push("[command timed out]");
-  parts.push(`[exit ${code}]`);
+  parts.push(`[stdout_sha256 ${sha256Text(stdout)}]`);
+  parts.push(`[stderr_sha256 ${sha256Text(stderr)}]`);
+  if (Array.isArray(files)) {
+    for (const f of files) {
+      if (!f?.path || !f.sha256) continue;
+      parts.push(`[file ${f.path} sha256 ${f.sha256}]`);
+    }
+  }
   return parts.join("\n");
 }
 

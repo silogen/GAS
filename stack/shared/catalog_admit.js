@@ -55,6 +55,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         action: "skip",
         mint: false,
         reason: "below_threshold",
+        role_id: rows.get(label)?.role_id ?? null,
       });
       continue;
     }
@@ -68,6 +69,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         action: "require_approval",
         mint: false,
         reason: "unknown_catalog_row",
+        role_id: null,
       });
       continue;
     }
@@ -83,6 +85,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         egress: normalizeEgress(row.egress),
         authority_boundary: row.authority_boundary === true,
         reason: "catalog_require_approval",
+        role_id: row.role_id,
       });
       continue;
     }
@@ -99,6 +102,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         authority_boundary: false,
         fold_to: "parent",
         reason: "no_authority_boundary",
+        role_id: row.role_id,
       });
       continue;
     }
@@ -113,6 +117,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
       egress: normalizeEgress(row.egress),
       authority_boundary: true,
       reason: "catalog_allow",
+      role_id: row.role_id,
     });
   }
 
@@ -124,7 +129,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
   };
 }
 
-const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
+export const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
 
 /**
  * Collapse a decideBroker result into ONE envelope for a user turn. A turn gets

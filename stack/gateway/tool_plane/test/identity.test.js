@@ -140,3 +140,28 @@ test("bindLease overwrites a forged campaign claim with the lease row's campaign
   assert.equal(id.lineage.campaign_id, "lease-root");
   assert.equal(id.lineage.claimed_campaign_id, "forged-other-tree");
 });
+
+test("snapshotLineage / restoreLineage round-trips the process holder", () => {
+  const id = new SessionIdentity({
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: "lease-root",
+    AXIS_NODE_ID: "node-root",
+  });
+  id.bindLease({
+    lease_id: "lease-child",
+    parent_lease_id: "lease-root",
+    lease_epoch: 1,
+    envelope: "ExecuteLocal",
+  });
+  const snap = id.snapshotLineage();
+  id.bindLease({
+    lease_id: "other",
+    parent_lease_id: "lease-root",
+    lease_epoch: 2,
+    envelope: "ReadOnly",
+  });
+  assert.equal(id.lineage.lease_id, "other");
+  id.restoreLineage(snap);
+  assert.equal(id.lineage.lease_id, "lease-child");
+  assert.equal(id.lineage.envelope, "ExecuteLocal");
+});

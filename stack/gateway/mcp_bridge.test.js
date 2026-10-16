@@ -57,7 +57,9 @@ test("a stdio MCP host (gaia-class) drives the unified gateway via the stdio->HT
 
     const res = await client.callTool({ name: "run", arguments: { command: "echo GAIA_OK" } });
     const text = res.content.map((c) => c.text).join("\n");
-    assert.match(text, /ran: echo GAIA_OK/, "bridge forwarded the governed command output");
+    assert.match(text, /\[exit 0\]/, "bridge forwarded a governed run result");
+    assert.match(text, /stdout_sha256 /, "tool result is hashes, not command output");
+    assert.equal(text.includes("GAIA_OK"), false);
 
     const db = new Database(env.AUDIT_DB, { readonly: true });
     const n = db.prepare(

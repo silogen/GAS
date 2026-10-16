@@ -55,7 +55,9 @@ test("a generic MCP-over-HTTP host (gaia-class) drives the unified gateway's run
     // The host runs a command; it flows through the connector -> (fake) AXIS.
     const res = await client.callTool({ name: "run", arguments: { command: "echo HOST_OK" } });
     const text = res.content.map((c) => c.text).join("\n");
-    assert.match(text, /ran: echo HOST_OK/, "tool returned the governed command output");
+    assert.match(text, /\[exit 0\]/, "tool returned a governed run result");
+    assert.match(text, /stdout_sha256 /, "tool result is hashes, not command output");
+    assert.equal(text.includes("HOST_OK"), false);
 
     // And it was audited: an axis.toolcall landed under this host's session.
     const db = new Database(env.AUDIT_DB, { readonly: true });

@@ -37,6 +37,9 @@ import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
+import { withCatalogBind } from "./run_authority_bind.js";
+import { catalogSessionView } from "../../shared/run_authority.js";
+import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -71,6 +74,17 @@ const fallback = new JsonlFallbackSink({
 });
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
+
+function tryLoadCatalog(env) {
+  try {
+    return loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
+  } catch (e) {
+    log("catalog load failed:", e.message || e);
+    return null;
+  }
+}
+const gatewayCatalog = tryLoadCatalog(process.env);
+const roleHelp = catalogRoleHelp(gatewayCatalog);
 
 // SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
 // session-sandbox helper instead of host AXIS, each lease in its own
@@ -181,15 +195,34 @@ server.tool(
   "Run a shell command on the local machine inside an AXIS sandbox " +
     "(Landlock + seccomp + netns). Returns the command's stdout/stderr and " +
     "exit code. Every call is recorded as an audit event in the local SQLite " +
-    "database.",
-  { command: z.string().describe("The shell command to execute.") },
-  async ({ command }, extra) => {
+    "database. Pass authority as a catalog role_id " +
+    `integer (${roleHelp || "see catalog"}).`,
+  {
+    command: z.string().describe("The shell command to execute."),
+    authority: z
+      .union([z.number(), z.string()])
+      .optional()
+      .describe(
+        `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+      ),
+  },
+  async ({ command, authority }, extra) => {
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
     // New user turn → mint a child under the work-root at the turn's envelope and
     // switch the acting lease to it, before any lease-scoped work is computed.
     maybeMintTurnChild(trace);
+    return withCatalogBind(
+      {
+        identity,
+        sink,
+        catalog: gatewayCatalog,
+        catalogAdmit: identity.catalogAdmit,
+        claimedRaw: authority,
+        seq,
+      },
+      async () => {
     const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
     // Select the AXIS policy for the acting lease's envelope. Root / legacy
     // leases carry no envelope → keep the process-default policy (backward
@@ -255,17 +288,19 @@ server.tool(
         }),
     });
     if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
-      await sandboxing.executor.release(identity.lineage.lease_id, {
+      await sandboxing.executor.release(out.event.lease_id, {
         reason: out.event.block_reason,
       });
     }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
-        `lease=${identity.lineage.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
+        `lease=${out.event.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
         `decision=${out.event.decision} outcome=${out.event.outcome} ` +
         `admission=${out.event.admission.decision}`,
     );
     return { content: [{ type: "text", text: out.mcpText }] };
+      },
+    );
   },
 );
 
@@ -281,7 +316,11 @@ server.tool(
       policy: { id: identity.policyId, source: identity.policySource },
       tool_calls: identity.seq,
       audit_db: cfg.auditDb,
-      catalog: identity.catalogAdmit,
+      catalog: catalogSessionView(
+        identity.catalogAdmit,
+        (id) => sink.leases?.()?.get?.(id) ?? null,
+        gatewayCatalog,
+      ),
     };
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
   },

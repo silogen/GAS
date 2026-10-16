@@ -113,10 +113,12 @@ export async function runCatalogAdmit({
       replay: jev.replay === true,
       live: jev.live === true,
       authorities: authorities.map((a) => ({
+        role_id: a.role_id ?? null,
         label: a.label,
         action: a.action,
         mint: a.mint === true,
         lease_id: a.lease_id || null,
+        envelope: a.envelope ?? null,
         reason: a.reason || null,
       })),
     };
