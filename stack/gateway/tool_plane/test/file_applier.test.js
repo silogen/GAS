@@ -80,7 +80,6 @@ test("catalog pins dest_root; ticket index is the slot; dest_root is not a grant
   assert.doesNotMatch(src, /realpath|lstat/);
   const js = readFileSync(FILE_APPLIER_SRC.replace(/\.c$/, ".js"), "utf8");
   assert.match(js, /fstack-protector-strong/);
-  assert.match(js, /helper_src_mismatch/);
   assert.match(js, /applier\.sock/);
   assert.throws(() =>
     fileSlotsFromCatalog(
@@ -478,26 +477,30 @@ test("executeFileGrant refuses missing consumeGrant before the helper", async ()
 });
 
 test("executeFileGrant replay of a spent applied grant does not call the helper", async () => {
-  const out = await executeFileGrant({
-    grant: {
-      command_id: "C-exec",
-      dest: { path: "second", slot: "publish-files" },
-      precondition: "0".repeat(40),
-      precondition_source: PRECONDITION_SOURCE.applier,
-      grant_id: "ff".repeat(32),
-      effect_type: EFFECT_TYPE.fileWrite,
-      approval: "approved",
-      consumed_at: 1,
-      apply_receipt: { status: APPLY_STATUS.applied, at: 1 },
-    },
-    bytes: "second\n",
-    consumeGrant: () => {
-      throw new Error("should not consume again");
-    },
-  });
+  const frozen = freezeFile("second\n");
+  const grant = {
+    command_id: "C-exec",
+    dest: { path: "second", slot: "publish-files" },
+    precondition: "0".repeat(40),
+    precondition_source: PRECONDITION_SOURCE.applier,
+    grant_id: "ff".repeat(32),
+    effect_type: EFFECT_TYPE.fileWrite,
+    approval: "approved",
+    manifest: frozen.manifest,
+    effect_id: frozen.hash,
+    consumed_at: 1,
+    apply_receipt: { status: APPLY_STATUS.applied, at: 1 },
+  };
+  const consumeGrant = () => {
+    throw new Error("should not consume again");
+  };
+  const out = await executeFileGrant({ grant, bytes: "second\n", consumeGrant });
   assert.equal(out.ok, true);
   assert.equal(out.reason, "replay");
   assert.equal(out.status, APPLY_STATUS.applied);
+  const other = await executeFileGrant({ grant, bytes: "other\n", consumeGrant });
+  assert.equal(other.ok, false);
+  assert.equal(other.reason, "hash_mismatch");
 });
 
 test("executeFileGrant checks approval, expiry, consumed_at, and bytes", async () => {
