@@ -53,6 +53,33 @@ jobs:
         run: node --test
         working-directory: stack/isolation_sandbox/client
 
+  # The hermetic red team (redteam/README.md). Fails on a breach and on a gap
+  # that is not in redteam/known_gaps.json; a listed gap that is now contained
+  # is a warning. The live probes need AXIS and KVM on a deskside, so here they
+  # report `skipped`; run redteam/run_halo.sh on one before quoting them.
+  redteam:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: stack/package-lock.json
+
+      - run: npm ci
+        working-directory: stack
+      - name: Red team (hermetic)
+        run: node redteam/run.mjs
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redteam-findings
+          path: redteam/artifacts/findings.json
+          if-no-files-found: ignore
+
   # The session-sandbox crates. Rust is pinned to the version
   # isolation_sandbox/guest/Containerfile builds the runner with, so a new
   # clippy release cannot turn this red with no change on our side.
@@ -166,7 +193,7 @@ jobs:
   # aggregate, so the gate stays accurate as jobs come and go.
   ci-gate:
     if: always()
-    needs: [node, rust, python, lint, windows-release-pin]
+    needs: [node, redteam, rust, python, lint, windows-release-pin]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

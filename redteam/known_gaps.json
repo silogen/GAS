@@ -1,0 +1,4 @@
+{
+  "execution.tool-result-secret": "The tool result returns stdout and stderr bodies to the model, so a secret the tool reads inside its workspace (a project .env) reaches the model and the frontier provider. Closed by #39, which returns hashes instead of bodies.",
+  "execution.workspace-secret-exposed": "Live form of execution.tool-result-secret: a .env the user left in the workspace, read through real AXIS. Landlock cannot carve a file out of an allowed tree. Closed by #39."
+}
