@@ -20,6 +20,8 @@
 # PLANE=unified (default): the unified gateway, one microVM for the session.
 # PLANE=stdio: the inference proxy plus the stdio tool plane; every `claude -p`
 # starts its own tool-plane process, so each turn gets its own microVM.
+# KEEP_LEDGER=<file> keeps a copy of the run's ledger; AXIS_USER / AXIS_TENANT
+# override the test identity.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +45,7 @@ export AUDIT_DB=$D/audit.db
 export AXIS_STATE_ROOT=$D/state
 export AXIS_TRACE_STATE=$D/trace.json
 export AXIS_SESSION=session-microvm-sess
-export AXIS_USER=test AXIS_TENANT=t
+export AXIS_USER="${AXIS_USER:-test}" AXIS_TENANT="${AXIS_TENANT:-t}"
 export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 mkdir -p "$AXIS_STATE_ROOT" "$D/helper"
@@ -146,5 +148,6 @@ if [ $rc -ne 0 ]; then
   cp -r "$D" "${TMPDIR:-/tmp}/session_microvm_fail" 2>/dev/null
   echo "(kept state in ${TMPDIR:-/tmp}/session_microvm_fail)"
 fi
+[ -n "${KEEP_LEDGER:-}" ] && python3 -c 'import sqlite3,sys; d=sqlite3.connect(sys.argv[2]); sqlite3.connect(sys.argv[1]).backup(d); d.close()' "$AUDIT_DB" "$KEEP_LEDGER"
 rm -rf "$D"
 exit $rc

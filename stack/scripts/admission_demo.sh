@@ -37,7 +37,7 @@ stamp="$$-$(date +%s)"
 probe() { # MODE SESSION COMMAND OUT
   ADMISSION_ENGINE=amd ADMISSION_MODE="$1" AXIS_SESSION="$2" \
   AXIS_BIN="$AXIS_BIN" AXIS_POLICY="$AXIS_POLICY" AUDIT_DB="$AUDIT_DB" \
-  AXIS_TENANT=client-deskside AXIS_USER="${USER:-amd}" \
+  AXIS_TENANT="${AXIS_TENANT:-client-deskside}" AXIS_USER="${AXIS_USER:-${USER:-amd}}" \
     node "$STACK/mcp_probe.mjs" "$STACK/gateway/tool_plane/server.js" "$3" > "$4" 2> "$4.err" || true
 }
 

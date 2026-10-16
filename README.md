@@ -184,6 +184,10 @@ runs Claude Code with every tool call in one Firecracker VM per session
 **Functional loop** (the standalone inference proxy and the stdio tool plane):
 `bash stack/platforms/halo/run.sh`.
 
+**Example traces.** [`stack/scripts/example_traces/`](./stack/scripts/example_traces/README.md)
+runs short scenarios (routing, microVM, admission, revoke, DefenseClaw) and
+packages their ledgers for telemetry integration.
+
 ## Quick start A — Claude Code solves a SWE-bench issue, fully governed
 
 Drives **Claude Code** to solve the real SWE-bench instance `pallets__flask-5014`
