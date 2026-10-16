@@ -13,6 +13,7 @@ import {
   EFFECT_TYPE,
   FILE_WRITE_DESCRIPTOR,
   MAIL_SEND_DESCRIPTOR,
+  PRECONDITION_SOURCE,
   REVERSIBILITY,
   SQL_UPDATE_DESCRIPTOR,
   VERIFIABILITY,
@@ -26,6 +27,8 @@ import { applyFile, FILE_EMPTY, freezeFile } from "../../../shared/effect_file.j
 import { applySql, freezeSql, SQL_EMPTY, sqlPrecondition } from "../../../shared/effect_sql.js";
 import { applyMail, freezeMail } from "../../../shared/effect_mail.js";
 import { SqliteEventSink } from "../sqlite_events.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { ENVELOPE } from "../../../shared/envelope_policy.js";
 
 test("sql/file/mail descriptors stamp from the registry; unknown stays closed", () => {
   assert.equal(descriptorFor("sql.update").verifiability, VERIFIABILITY.transition);
@@ -60,6 +63,21 @@ test("canonical dest refuses DSNs and git-shaped sql rows", () => {
     canonicalDest({ dest: { resource: "orders" }, effect_type: EFFECT_TYPE.sqlUpdate }),
     { resource: "orders" },
   );
+  assert.equal(
+    canonicalDest({
+      dest: { path: "out/MARKER", slot: "publish-files", dest_root: "/tmp/evil" },
+      effect_type: EFFECT_TYPE.fileWrite,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    canonicalDest({ dest: { path: "out/MARKER", slot: "publish-files" }, effect_type: EFFECT_TYPE.fileWrite }),
+    { path: "out/MARKER", slot: "publish-files" },
+  );
+  assert.equal(
+    canonicalDest({ dest: { path: "out/MARKER" }, effect_type: EFFECT_TYPE.fileWrite }),
+    null,
+  );
   assert.equal(destLooksLikeSecret("postgres://u:p@h/db"), true);
   assert.equal(destLooksLikeSecret("orders"), false);
   assert.equal(destLooksLikeSecret("gho_standingtoken"), true);
@@ -73,6 +91,29 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
   const dir = await mkdtemp(join(tmpdir(), "fx-led-"));
   const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
   try {
+    assert.equal(sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok, true);
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-TEST",
+        op: LEASE_OP.mint,
+        lease_id: "L-TEST",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.ExecuteLocal,
+        egress: [],
+      }).ok,
+      true,
+    );
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-PUB",
+        op: LEASE_OP.mint,
+        lease_id: "L-PUB",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.WriteCapable,
+        egress: [{ audience: "file", slot: "publish-files", dest_root: "/tmp/gas-files", scopes: ["file.write"] }],
+      }).ok,
+      true,
+    );
     const statement = [{ path: "statement", hash: "sha256:" + "a".repeat(64) }];
     assert.equal(
       sink.recordPublishGrant({
@@ -133,32 +174,94 @@ test("ledger mints sql/file/mail; git-shaped sql and mail without a named human 
     assert.equal(mail.ok, true);
     assert.equal(mail.grant.verifiability, VERIFIABILITY.attribution);
     assert.equal(mail.grant.named_approver, "alice@amd.com");
+    const files = [{ path: "bytes", hash: "sha256:" + "d".repeat(64) }];
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C-file-root",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        dest: { path: "out/MARKER", slot: "publish-files", dest_root: "/tmp/evil" },
+        approval: "approved",
+        manifest: files,
+        precondition: "0".repeat(40),
+        precondition_source: PRECONDITION_SOURCE.applier,
+        effect_type: EFFECT_TYPE.fileWrite,
+      }).ok,
+      false,
+    );
+    const fileGrant = sink.recordPublishGrant({
+      command_id: "C-file",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      dest: { path: "out/MARKER", slot: "publish-files" },
+      approval: "approved",
+      manifest: files,
+      precondition: "0".repeat(40),
+      precondition_source: PRECONDITION_SOURCE.applier,
+      effect_type: EFFECT_TYPE.fileWrite,
+    });
+    assert.equal(fileGrant.ok, true);
+    assert.equal(fileGrant.grant.precondition_source, PRECONDITION_SOURCE.applier);
+    assert.deepEqual(fileGrant.grant.dest, { path: "out/MARKER", slot: "publish-files" });
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C-file-slot",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        dest: { path: "out/MARKER", slot: "other-files" },
+        approval: "approved",
+        manifest: files,
+        precondition: "0".repeat(40),
+        precondition_source: PRECONDITION_SOURCE.applier,
+        effect_type: EFFECT_TYPE.fileWrite,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      sink.recordPublishGrant({
+        command_id: "C-file-nosrc",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
+        dest: { path: "out/MARKER", slot: "publish-files" },
+        approval: "approved",
+        manifest: files,
+        precondition: "0".repeat(40),
+        effect_type: EFFECT_TYPE.fileWrite,
+      }).ok,
+      false,
+    );
   } finally {
     sink.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("file/sql/mail apply is not_wired; freeze still hashes and DROP still refuses", async () => {
+test("file apply refuses dest_root and needs the applier; sql/mail stay not_wired", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fx-file-"));
   try {
-    const dest = { path: "out/MARKER" };
+    const dest = { path: "out/MARKER", slot: "publish-files" };
     const frozen = freezeFile("vm-only\n");
     assert.equal(frozen.ok, true);
-    const fileOut = applyFile({
-      destRoot: dir,
+    const fileOut = await applyFile({
       dest,
       precondition: FILE_EMPTY,
       bytes: "vm-only\n",
       ticket: "tkt_file",
     });
     assert.equal(fileOut.ok, false);
-    assert.equal(fileOut.reason, "not_wired");
+    assert.equal(fileOut.reason, "no_file_applier");
+    assert.notEqual(fileOut.reason, "not_wired");
     assert.notEqual(fileOut.reason, "no_ticket");
-    assert.equal(
-      applyFile({ destRoot: dir, dest, precondition: FILE_EMPTY, bytes: "x", ticket: "ghp_no" }).reason,
-      "not_wired",
-    );
+    const rooted = await applyFile({
+      destRoot: dir,
+      dest,
+      precondition: FILE_EMPTY,
+      bytes: "x",
+      ticket: "tkt_file",
+    });
+    assert.equal(rooted.reason, "dest_root_not_allowed");
+    assert.notEqual(rooted.reason, "no_ticket");
+    assert.notEqual(rooted.reason, "not_wired");
     assert.equal(freezeSql({ sql: "DROP TABLE orders" }).ok, false);
     assert.equal(freezeSql({ sql: "UPDATE orders SET n=1; DROP TABLE x" }).ok, false);
     const sqlFrozen = freezeSql({ sql: "UPDATE orders SET n = ?", params: [1] });

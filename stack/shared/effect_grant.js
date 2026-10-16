@@ -68,7 +68,8 @@ const GRANT_ID_DOMAIN = "gas.effect_grant.v1";
 /** GitHub App installation tokens last 1h; grant must not outlive that class. */
 export const GIT_PUSH_VALID_FOR_MS = 60 * 60 * 1000;
 
-/** Sealed audience names. Not PAT / DSN / SMTP password. */
+/** Sealed audience names. Not PAT / DSN / SMTP password. cred://file is the
+ *  catalog slot audience, not a standing secret in the git proxy. */
 export const GITHUB_CREDENTIAL_HANDLE = "cred://github";
 export const SQL_CREDENTIAL_HANDLE = "cred://sql";
 export const FILE_CREDENTIAL_HANDLE = "cred://file";
@@ -96,6 +97,12 @@ export const FILE_WRITE_DESCRIPTOR = Object.freeze({
   reversibility: REVERSIBILITY.recoverableIdempotent,
   valid_for_ms: GIT_PUSH_VALID_FOR_MS,
   credential_handle: FILE_CREDENTIAL_HANDLE,
+});
+
+/** Where dest state was observed at mint. Applier-read, not a ledger cache. */
+export const PRECONDITION_SOURCE = Object.freeze({
+  applier: "applier",
+  ledger: "ledger",
 });
 
 export const MAIL_SEND_DESCRIPTOR = Object.freeze({
@@ -294,9 +301,13 @@ export function canonicalDest(grant, descriptor) {
     if (!/^[A-Za-z0-9._-]+$/.test(resource)) return null;
     dest = { resource };
   } else if (desc.effect_type === EFFECT_TYPE.fileWrite) {
+    if (raw.dest_root != null || raw.destRoot != null || raw.root != null) return null;
     const path = String(raw.path || "").trim().replaceAll("\\", "/");
+    const slot = String(raw.slot || "").trim();
     if (!path || path.startsWith("/") || path.includes("..") || path.includes("\\")) return null;
-    dest = { path };
+    if (path.split("/").includes(".gas-file-journal")) return null;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
+    dest = { path, slot };
   } else if (desc.effect_type === EFFECT_TYPE.mailSend) {
     const to = String(raw.to || "").trim();
     if (!isNamedHuman(to)) return null;
