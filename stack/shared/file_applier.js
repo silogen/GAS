@@ -13,8 +13,8 @@
 
 import http from "node:http";
 import { execFile, execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,7 +59,6 @@ export function fileSlotsFromCatalog(catalog) {
 }
 
 export function compileFileApplier(outPath, src = FILE_APPLIER_SRC) {
-  const srcHash = createHash("sha256").update(readFileSync(src)).digest("hex");
   execFileSync(
     "cc",
     [
@@ -80,19 +79,12 @@ export function compileFileApplier(outPath, src = FILE_APPLIER_SRC) {
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  writeFileSync(`${outPath}.src.sha256`, `${srcHash}\n`, { mode: 0o600 });
   try {
     chmodSync(outPath, 0o700);
   } catch {
     /* win32 */
   }
   return String(outPath);
-}
-
-function verifyCompiledSource(bin, src = FILE_APPLIER_SRC) {
-  const want = createHash("sha256").update(readFileSync(src)).digest("hex");
-  const got = String(readFileSync(`${bin}.src.sha256`, "utf8")).trim();
-  if (got !== want) throw new Error("helper_src_mismatch");
 }
 
 function sendJson(res, status, body) {
@@ -403,7 +395,6 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
   const helper = bin || join(dir, "applier");
   if (!bin) {
     compileFileApplier(helper);
-    verifyCompiledSource(helper);
   }
   const rootsPath = join(dir, "roots");
   writeRootsFile(slots, rootsPath);

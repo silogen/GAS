@@ -142,9 +142,11 @@ export async function applyFile(args = {}) {
  * @param {object} args.grant
  * @param {Buffer|string} args.bytes
  * @param {function(string, object): {ok?: boolean, reason?: string, grant?: object}} args.consumeGrant
- *   Required. Invoked only for applied|stale. Replay of a spent grant must
- *   return the recorded outcome (already_consumed / replay is not a failure).
- *   Helper io/locked/journal_failed leaves the grant unspent.
+ *   Required. Invoked only for applied|stale. Hash runs before replay:
+ *   re-freeze is the grant binding, not a second authorization. Matching
+ *   bytes on a spent applied grant stay idempotent success; other bytes
+ *   are hash_mismatch, not replay. Helper io/locked/journal_failed leaves
+ *   the grant unspent.
  * @param {string} [args.ticketSock]
  * @param {NodeJS.ProcessEnv} [args.env]
  */
@@ -167,6 +169,15 @@ export async function executeFileGrant(args) {
   if (grant.approval !== "approved") {
     return { ok: false, reason: "invalid_grant", status: null };
   }
+  const frozen = freezeFile(bytes);
+  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
+  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
+  if (!want || frozen.hash !== want) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
+  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
+    return { ok: false, reason: "hash_mismatch", status: null };
+  }
   if (grant.consumed_at) {
     const status = grant.apply_receipt?.status;
     if (status === APPLY_STATUS.applied) {
@@ -184,15 +195,6 @@ export async function executeFileGrant(args) {
     /* labeled fallback only; apply still re-hashes */
   } else if (grant.precondition_source && grant.precondition_source !== PRECONDITION_SOURCE.applier) {
     return { ok: false, reason: "invalid_grant", status: null };
-  }
-  const frozen = freezeFile(bytes);
-  if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
-  const want = String(grant.effect_id || grant.manifest?.[0]?.hash || "").trim();
-  if (!want || frozen.hash !== want) {
-    return { ok: false, reason: "hash_mismatch", status: null };
-  }
-  if (Array.isArray(grant.manifest) && grant.manifest[0]?.hash && grant.manifest[0].hash !== frozen.hash) {
-    return { ok: false, reason: "hash_mismatch", status: null };
   }
   const applied = await applyFile({
     dest,

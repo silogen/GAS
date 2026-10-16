@@ -183,6 +183,18 @@ const replayed = await executeFileGrant({
 });
 if (!replayed.ok || replayed.reason !== "replay") fail(`replay ${replayed.reason}`);
 
+const swapped = await executeFileGrant({
+  grant: {
+    ...minted.grant,
+    consumed_at: Date.now() / 1000,
+    apply_receipt: { status: APPLY_STATUS.applied },
+  },
+  bytes: "other-bytes\n",
+  ticketSock: applier.ticketSock,
+  consumeGrant: noConsume,
+});
+if (swapped.reason !== "hash_mismatch") fail(`hash-before-replay ${swapped.reason}`);
+
 const applied = await executeFileGrant({
   grant: minted.grant,
   bytes: frozen.bytes,
