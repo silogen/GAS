@@ -85,13 +85,10 @@ export async function applyMail(args = {}) {
   if (!sock) return { ok: false, reason: "no_mail_applier", status: null };
   const frozen = freezeMail(args);
   if (!frozen.ok) return { ok: false, reason: frozen.reason, status: null };
-  const grant_id =
-    String(args.grant_id || "").trim() ||
-    createHash("sha256")
-      .update(frozen.dest.slot)
-      .update("\n")
-      .update(frozen.hash)
-      .digest("hex");
+  const grant_id = String(args.grant_id || "").trim();
+  if (!/^[a-f0-9]{64}$/.test(grant_id)) {
+    return { ok: false, reason: "invalid_grant", status: null };
+  }
   let ticket = args.ticket;
   let minted = false;
   if (!ticket) {
@@ -108,7 +105,9 @@ export async function applyMail(args = {}) {
       subject: frozen.subject,
       body: frozen.body,
       valid_until:
-        args.valid_until != null ? args.valid_until : Math.floor(Date.now() / 1000) + 3600,
+        args.valid_until != null
+          ? args.valid_until
+          : Math.floor((Date.now() + MAIL_SEND_DESCRIPTOR.valid_for_ms) / 1000),
     });
     if (!out?.ok) {
       return {
@@ -163,6 +162,9 @@ export async function executeMailGrant(args) {
     return { ok: false, reason: "invalid_grant", status: null };
   }
   if (grant.approval !== "approved") {
+    return { ok: false, reason: "invalid_grant", status: null };
+  }
+  if (!/^[a-f0-9]{64}$/.test(String(grant.grant_id || "").trim())) {
     return { ok: false, reason: "invalid_grant", status: null };
   }
   const frozen = freezeMail({ dest, subject, body });

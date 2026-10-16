@@ -5,10 +5,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { normalizeEgress, proposerView } from "../../../shared/catalog.js";
 import {
@@ -35,6 +36,19 @@ import {
   startMailApplier,
 } from "../../../shared/mail_applier.js";
 
+if (typeof process.getuid === "function") {
+  process.env.CONFIRM_PEER_UID ??= String(process.getuid());
+} else {
+  process.env.CONFIRM_PEER_UID ??= "0";
+}
+
+const HOLD_BASE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "artifacts", "mail-test");
+
+async function mailHoldDir(prefix) {
+  mkdirSync(HOLD_BASE, { recursive: true });
+  return mkdtemp(join(HOLD_BASE, prefix));
+}
+
 function catalogFor(slots) {
   return {
     source: "test",
@@ -51,6 +65,7 @@ function catalogFor(slots) {
 
 const GRANT_A = "ab".repeat(32);
 const GRANT_B = "cd".repeat(32);
+const linux = process.platform === "linux";
 
 test("catalog pins From and To; ticket index is the slot; To is not a grant field", () => {
   const row = normalizeEgress([
@@ -108,9 +123,11 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.equal(adapter.includes("mailApplierConfirm"), false);
   assert.equal(adapter.includes("/confirm"), false);
   assert.equal(adapter.includes("not_wired"), false);
+  assert.equal(adapter.includes(".update(frozen.hash)"), false);
   assert.match(adapter, /executeMailGrant/);
   assert.match(adapter, /consumeGrant/);
   assert.match(adapter, /isMailApplyStatus/);
+  assert.match(adapter, /invalid_grant/);
   assert.equal(adapter.includes('status: "held"'), false);
   assert.equal(isMailApplyStatus(APPLY_STATUS.applied), false);
   assert.equal(isMailApplyStatus(MAIL_APPLY_STATUS.held), true);
@@ -123,14 +140,22 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.match(src, /no_hold_root/);
   assert.match(src, /smtp_indeterminate/);
   assert.match(src, /not_sent/);
+  assert.match(src, /CONFIRM_PEER_UID/);
+  assert.match(src, /SO_PEERCRED/);
+  assert.match(src, /hold_root_in_use/);
+  assert.match(src, /peer_uid/);
+  assert.match(src, /hold_root_not_private/);
+  assert.equal(src.includes("writeHoldReplace"), false);
   const serverSrc = readFileSync(new URL("../../../scripts/mail_applier_server.mjs", import.meta.url), "utf8");
   assert.match(serverSrc, /MAIL_APPLIER_HOLD_ROOT/);
+  assert.match(serverSrc, /CONFIRM_PEER_UID/);
+  assert.equal(existsSync(fileURLToPath(new URL("../../../shared/peercred.c", import.meta.url))), true);
   const view = proposerView(catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]));
   assert.equal(JSON.stringify(view).includes("alice@amd.com"), false);
 });
 
 test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-"));
+  const dir = await mailHoldDir("fx-mail-");
   const fake = await startFakeSmtp();
   const catalog = catalogFor([
     ["ops-notice", "gas@amd.com", "alice@amd.com"],
@@ -297,12 +322,22 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
 
     const log = readFileSync(join(applier.holdRoot, "log"), "utf8");
     assert.equal(log.includes("eve@amd.com"), false);
-    for (const line of log.split("\n").filter(Boolean)) {
-      const leaf = JSON.parse(line);
+    const leaves = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    for (const leaf of leaves) {
       if (leaf.to) assert.equal(["alice@amd.com", "bob@amd.com"].includes(leaf.to), true);
       if (leaf.digest) assert.match(leaf.digest, /^[a-f0-9]{64}$/);
       if (leaf.grant_id) assert.match(leaf.grant_id, /^[a-f0-9]{64}$/);
     }
+    const confirmedLeaf = leaves.find((leaf) => leaf.kind === "confirmed" && leaf.grant_id === GRANT_A);
+    assert.equal(Boolean(confirmedLeaf), true);
+    assert.equal(typeof confirmedLeaf.at, "number");
+    assert.equal(typeof confirmedLeaf.until, "number");
+    if (linux) {
+      assert.equal(typeof confirmedLeaf.peer_uid, "number");
+      assert.equal(typeof confirmedLeaf.peer_pid, "number");
+      assert.equal(confirmedLeaf.peer_uid, process.getuid());
+    }
+    assert.equal(leaves.some((leaf) => leaf.kind === "terminator_armed" && leaf.grant_id === GRANT_A), true);
   } finally {
     await applier.close();
     await fake.close();
@@ -311,7 +346,7 @@ test("mail hop hold, confirm authority, cap To, cancel, O_EXCL replay", async ()
 });
 
 test("attempting is quarantined on rescan and never resent", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-q-"));
+  const dir = await mailHoldDir("fx-mail-q-");
   const holdRoot = join(dir, "hold");
   const fake1 = await startFakeSmtp();
   const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
@@ -361,7 +396,7 @@ test("attempting is quarantined on rescan and never resent", async () => {
 });
 
 test("fake SMTP hang after the dot is smtp_indeterminate; 5xx quarantines", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-smtp-"));
+  const dir = await mailHoldDir("fx-mail-smtp-");
   const hang = await startFakeSmtp({ hangAfterDot: true });
   const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
   const hanging = await startMailApplier({
@@ -431,8 +466,6 @@ test("exclusiveRename refuses to overwrite; no renameSync fallback", () => {
   assert.throws(() => exclusiveRename(a, b));
   assert.equal(readFileSync(b, "utf8"), "two");
 });
-
-const linux = process.platform === "linux";
 
 test("executeMailGrant refuses missing consumeGrant before the helper", async () => {
   const dest = { slot: "ops-notice" };
@@ -529,7 +562,7 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
     "hash_mismatch",
   );
 
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-exec-"));
+  const dir = await mailHoldDir("fx-mail-exec-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
     catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
@@ -565,7 +598,7 @@ test("executeMailGrant checks approval, expiry, consumed_at, and bytes", async (
 test("start without smtp fails; extra apply keys and applied status are refused", async () => {
   const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
   await assert.rejects(() => startMailApplier({ catalog }), /no_smtp/);
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-keys-"));
+  const dir = await mailHoldDir("fx-mail-keys-");
   const fake = await startFakeSmtp();
   await assert.rejects(
     () => startMailApplier({ catalog, smtp: { host: fake.host, port: fake.port } }),
@@ -596,6 +629,7 @@ test("start without smtp fails; extra apply keys and applied status are refused"
     const src = readFileSync(new URL("../../../shared/effect_mail.js", import.meta.url), "utf8");
     assert.match(src, /isMailApplyStatus\(out\.status\)/);
     assert.match(src, /APPLY_STATUS\.applied/);
+    assert.equal(src.includes(".update(frozen.hash)"), false);
   } finally {
     await applier.close();
     await fake.close();
@@ -604,7 +638,7 @@ test("start without smtp fails; extra apply keys and applied status are refused"
 });
 
 test("FIFO named as grant_id is not_a_file and does not hang", { skip: !linux }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-fifo-"));
+  const dir = await mailHoldDir("fx-mail-fifo-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
     catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
@@ -637,7 +671,7 @@ test("FIFO named as grant_id is not_a_file and does not hang", { skip: !linux },
 });
 
 test("nlink > 1 hold file is not_a_file", { skip: !linux }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-nlink-"));
+  const dir = await mailHoldDir("fx-mail-nlink-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
     catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
@@ -672,7 +706,7 @@ test("nlink > 1 hold file is not_a_file", { skip: !linux }, async () => {
 });
 
 test("thirty concurrent same grant_id: one O_EXCL create, all replay held", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-cas-"));
+  const dir = await mailHoldDir("fx-mail-cas-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
     catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
@@ -705,7 +739,7 @@ test("thirty concurrent same grant_id: one O_EXCL create, all replay held", asyn
 });
 
 test("late confirm of an expired hold fails; leftover held is not swept", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-late-"));
+  const dir = await mailHoldDir("fx-mail-late-");
   const holdRoot = join(dir, "hold");
   const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
   const fake1 = await startFakeSmtp();
@@ -769,7 +803,7 @@ test("late confirm of an expired hold fails; leftover held is not swept", async 
 });
 
 test("editing hold bytes without the digest fails confirm", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-edit-"));
+  const dir = await mailHoldDir("fx-mail-edit-");
   const fake = await startFakeSmtp();
   const applier = await startMailApplier({
     catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
@@ -803,7 +837,7 @@ test("editing hold bytes without the digest fails confirm", async () => {
 });
 
 test("SMTP drop before the terminator is not_sent and returns to confirmed", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-nosend-"));
+  const dir = await mailHoldDir("fx-mail-nosend-");
   const drop = await startFakeSmtp({ resetAfterRcpt: true });
   const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
   const dropping = await startMailApplier({
@@ -831,6 +865,174 @@ test("SMTP drop before the terminator is not_sent and returns to confirmed", asy
   } finally {
     await dropping.close();
     await drop.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("applyMail requires ledger grant_id; valid_until above the descriptor ceiling is usage", async () => {
+  const dir = await mailHoldDir("fx-mail-gid-");
+  const fake = await startFakeSmtp();
+  const applier = await startMailApplier({
+    catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    const dest = { slot: "ops-notice" };
+    const missing = await applyMail({ dest, subject: "pub", body: "ok", ticketSock: applier.ticketSock });
+    assert.equal(missing.reason, "invalid_grant");
+    const far = await applyMail({
+      dest,
+      subject: "pub",
+      body: "ok",
+      grant_id: GRANT_A,
+      valid_until: Math.floor(Date.now() / 1000) + 86400 * 365,
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(far.reason, "usage");
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CONFIRM_PEER_UID is required; a mismatched peer is not confirm", async () => {
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const dir = await mailHoldDir("fx-mail-peer-");
+  const fake = await startFakeSmtp();
+  const saved = process.env.CONFIRM_PEER_UID;
+  try {
+    delete process.env.CONFIRM_PEER_UID;
+    await assert.rejects(
+      () =>
+        startMailApplier({
+          catalog,
+          smtp: { host: fake.host, port: fake.port },
+          holdRoot: join(dir, "missing-pin"),
+        }),
+      /no_confirm_peer_uid/,
+    );
+  } finally {
+    if (saved != null) process.env.CONFIRM_PEER_UID = saved;
+    else delete process.env.CONFIRM_PEER_UID;
+  }
+  const pin = typeof process.getuid === "function" ? process.getuid() + 1 : 1;
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+    confirmPeerUid: pin,
+  });
+  try {
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "peer",
+      grant_id: GRANT_A,
+      ticketSock: applier.ticketSock,
+    });
+    assert.equal(held.ok, true);
+    const out = await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    if (linux) {
+      assert.equal(out.reason, "peer_uid_mismatch");
+      assert.equal(existsSync(join(applier.dirs.held, GRANT_A)), true);
+    } else {
+      assert.equal(out.ok, true);
+    }
+  } finally {
+    await applier.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("second start on a live hold root is hold_root_in_use", { skip: !linux }, async () => {
+  const dir = await mailHoldDir("fx-mail-inuse-");
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const fake = await startFakeSmtp();
+  const first = await startMailApplier({
+    catalog,
+    smtp: { host: fake.host, port: fake.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    autoDrain: false,
+  });
+  try {
+    await assert.rejects(
+      () =>
+        startMailApplier({
+          catalog,
+          smtp: { host: fake.host, port: fake.port },
+          holdMs: 0,
+          holdRoot: join(dir, "hold"),
+          autoDrain: false,
+        }),
+      /hold_root_in_use/,
+    );
+  } finally {
+    await first.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hold root that is a symlink is hold_root_not_private", { skip: !linux }, async () => {
+  const dir = await mailHoldDir("fx-mail-sym-");
+  const real = join(dir, "real");
+  const link = join(dir, "link");
+  mkdirSync(real, { recursive: true });
+  symlinkSync(real, link);
+  const fake = await startFakeSmtp();
+  try {
+    await assert.rejects(
+      () =>
+        startMailApplier({
+          catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+          smtp: { host: fake.host, port: fake.port },
+          holdRoot: link,
+        }),
+      /hold_root_not_private/,
+    );
+  } finally {
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("4xx RCPT is not_sent and returns to confirmed", async () => {
+  const dir = await mailHoldDir("fx-mail-4xx-");
+  const greylist = await startFakeSmtp({ rcptCode: 450 });
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const applier = await startMailApplier({
+    catalog,
+    smtp: { host: greylist.host, port: greylist.port },
+    holdMs: 0,
+    holdRoot: join(dir, "hold"),
+    sendTimeoutMs: 1000,
+    autoDrain: false,
+  });
+  try {
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "greylist",
+      grant_id: GRANT_A,
+      ticketSock: applier.ticketSock,
+    });
+    await mailApplierConfirm(applier.confirmSock, { grant_id: GRANT_A, digest: held.digest });
+    const out = await applier.drain();
+    assert.equal(out[0].reason, "not_sent");
+    assert.equal(out[0].status, MAIL_STATES.confirmed);
+    assert.equal(existsSync(join(applier.dirs.confirmed, GRANT_A)), true);
+    assert.equal(greylist.messages.length, 0);
+  } finally {
+    await applier.close();
+    await greylist.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

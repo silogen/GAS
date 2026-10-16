@@ -26,16 +26,22 @@
 //   held → confirmed → attempting → receipted
 // Cancel is held|confirmed → canceled. Attempting is the in-flight bucket:
 // the marker is renamed there and the directory fsynced BEFORE the SMTP
-// conversation opens. terminator_armed is fsynced on the hold BEFORE `.\r\n`.
-// From that fsync onward the outcome is smtp_indeterminate. not_sent only
-// if the flag was never durable — those holds return to confirmed.
+// conversation opens. terminator_armed is fsynced to the journal BEFORE
+// `.\r\n`. The hold file is not rewritten. From that fsync onward the
+// outcome is smtp_indeterminate. not_sent only if the flag was never
+// durable — those holds return to confirmed, mtime touched so drain waits.
 //
-// confirm.sock stays next to applier.sock. Adjacency is not a boundary:
-// same-uid can open it. Relocating the inode does not add a uid boundary.
+// confirm.sock stays next to applier.sock. Adjacency is not a boundary
+// and is not reachability-as-authority. CONFIRM_PEER_UID is the pin;
+// SO_PEERCRED must match. Equal to the applier uid is an honest
+// degenerate: one startup line, the socket is not a boundary. Confirm is
+// journalled with peer uid/pid, recomputed digest, at, until.
 //
-// holdRoot is required and lasting. A temp dir is not a pin. The digest is
-// { slot, from, to, subject, body, grant_id, valid_until } re-derived from
-// the bytes. Confirm compares the recomputed digest and now vs the stamp.
+// holdRoot is required, lasting, and private (not a symlink, not tmpfs).
+// A second start while the socket answers is hold_root_in_use. The digest
+// is { slot, from, to, subject, body, grant_id, valid_until } re-derived
+// from the bytes. Confirm compares the recomputed digest and now vs the
+// stamp. valid_until is capped by the grant descriptor, not the caller.
 // Expiry fails at confirm, not a startup sweep. Rescan quarantines leftover
 // attempting only — never held, never confirmed.
 //
@@ -47,6 +53,7 @@
 
 import http from "node:http";
 import net from "node:net";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -56,26 +63,32 @@ import {
   fstatSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  statfsSync,
   statSync,
   unlinkSync,
   utimesSync,
   writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { assertCatalog, normalizeEgress } from "./catalog.js";
-import { MAIL_APPLY_STATUS } from "./effect_grant.js";
+import { MAIL_APPLY_STATUS, MAIL_SEND_DESCRIPTOR } from "./effect_grant.js";
 export { mailSlotOnLease } from "./catalog.js";
 
 export const MAIL_TICKET_TTL_MS = 60 * 1000;
 export const MAIL_HOLD_MS = 30 * 1000;
 export const MAIL_SMTP_TIMEOUT_MS = 10_000;
 export const MAIL_STATES = MAIL_APPLY_STATUS;
+export const PEERCRED_SRC = join(dirname(fileURLToPath(import.meta.url)), "peercred.c");
+const TMPFS_MAGIC = 0x01021994;
+const RAMFS_MAGIC = 0x858458f6;
 
 const SLOT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const GRANT_ID = /^[a-f0-9]{64}$/;
@@ -132,6 +145,15 @@ export function catalogIdOf(registryPath) {
 function pinValidUntil(raw) {
   const n = Math.floor(Number(raw));
   if (!Number.isFinite(n) || n <= 0) return null;
+  const ceiling = Math.ceil((Date.now() + MAIL_SEND_DESCRIPTOR.valid_for_ms) / 1000) + 60;
+  if (n > ceiling) return null;
+  return n;
+}
+
+function pinConfirmPeerUid(raw) {
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) return null;
   return n;
 }
 
@@ -381,17 +403,91 @@ function writeHoldExclusive(path, row) {
   closeSync(fd);
 }
 
-/** Replace an existing hold and fsync the file plus its directory. */
-function writeHoldReplace(path, row) {
-  const data = `${JSON.stringify(row)}\n`;
-  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_TRUNC);
+function compilePeercred(outPath) {
+  execFileSync("cc", ["-O2", "-std=c11", "-o", String(outPath), PEERCRED_SRC], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   try {
-    writeSync(fd, data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    chmodSync(outPath, 0o700);
+  } catch {
+    /* */
   }
-  fsyncDir(dirname(path));
+  return String(outPath);
+}
+
+function readPeerCred(socket, bin) {
+  if (process.platform !== "linux" || !bin) return { skipped: true, uid: null, pid: null };
+  const fd = Number.isInteger(socket?._handle?.fd) ? socket._handle.fd : socket?.fd;
+  if (!Number.isInteger(fd) || fd < 0) return null;
+  try {
+    const out = execFileSync(bin, {
+      encoding: "utf8",
+      stdio: [fd, "pipe", "pipe"],
+      timeout: 2000,
+    });
+    const [uid, gid, pid] = String(out || "")
+      .trim()
+      .split(/\s+/)
+      .map((n) => Number(n));
+    if (!Number.isInteger(uid) || !Number.isInteger(pid)) return null;
+    return { uid, gid, pid };
+  } catch {
+    return null;
+  }
+}
+
+function peerMatchesPin(peer, pin) {
+  if (peer?.skipped) return true;
+  return Boolean(peer) && Number.isInteger(peer.uid) && peer.uid === pin;
+}
+
+function sockInUse(path) {
+  if (process.platform === "win32") return Promise.resolve(false);
+  return new Promise((done) => {
+    let settled = false;
+    let socket = null;
+    const timer = setTimeout(() => finish(false), 500);
+    function finish(used) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket?.destroy();
+      } catch {
+        /* */
+      }
+      done(used);
+    }
+    socket = net.connect(path);
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+function assertHoldRootPrivate(dir) {
+  let st;
+  try {
+    st = lstatSync(dir);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    const err = new Error("hold_root_not_private");
+    err.reason = "hold_root_not_private";
+    throw err;
+  }
+  if (process.platform !== "linux" || typeof statfsSync !== "function") return;
+  try {
+    const fs = statfsSync(dir);
+    const type = Number(fs?.type);
+    if (type === TMPFS_MAGIC || type === RAMFS_MAGIC) {
+      const err = new Error("hold_root_not_private");
+      err.reason = "hold_root_not_private";
+      throw err;
+    }
+  } catch (e) {
+    if (e?.reason === "hold_root_not_private") throw e;
+  }
 }
 
 class MailTickets {
@@ -490,6 +586,18 @@ function takeReply(lines) {
   return null;
 }
 
+/** 4xx before the terminator is greylist/temp — not_sent, retry. After the
+ *  terminator a 4xx is indeterminate (the DATA may already be queued). */
+function smtpFail(reply, { afterTerminator = false } = {}) {
+  const text = String(reply || "");
+  if (afterTerminator) {
+    if (/^4\d\d/.test(text)) return { ok: false, reason: "smtp_indeterminate", reply: text };
+    return { ok: false, reason: "smtp_rejected", reply: text };
+  }
+  if (/^4\d\d/.test(text)) return { ok: false, reason: "not_sent", reply: text };
+  return { ok: false, reason: "smtp_rejected", reply: text };
+}
+
 export function sendSmtpMessage({
   host,
   port,
@@ -522,31 +630,31 @@ export function sendSmtpMessage({
       try {
         const greet = await reader.nextReply(timeoutMs);
         if (!String(greet).startsWith("220")) {
-          done({ ok: false, reason: "smtp_rejected", reply: greet });
+          done(smtpFail(greet));
           return;
         }
         socket.write("EHLO gas.mail\r\n");
         const ehlo = await reader.nextReply(timeoutMs);
         if (!String(ehlo).startsWith("250")) {
-          done({ ok: false, reason: "smtp_rejected", reply: ehlo });
+          done(smtpFail(ehlo));
           return;
         }
         socket.write(`MAIL FROM:<${from}>\r\n`);
         const mf = await reader.nextReply(timeoutMs);
         if (!String(mf).startsWith("250")) {
-          done({ ok: false, reason: "smtp_rejected", reply: mf });
+          done(smtpFail(mf));
           return;
         }
         socket.write(`RCPT TO:<${to}>\r\n`);
         const rt = await reader.nextReply(timeoutMs);
         if (!String(rt).startsWith("250")) {
-          done({ ok: false, reason: "smtp_rejected", reply: rt });
+          done(smtpFail(rt));
           return;
         }
         socket.write("DATA\r\n");
         const go = await reader.nextReply(timeoutMs);
         if (!String(go).startsWith("354")) {
-          done({ ok: false, reason: "smtp_rejected", reply: go });
+          done(smtpFail(go));
           return;
         }
         socket.write(rfc822({ from, to, subject, body }));
@@ -572,7 +680,7 @@ export function sendSmtpMessage({
           done({ ok: true, reason: null, reply: rc });
           return;
         }
-        done({ ok: false, reason: "smtp_rejected", reply: rc });
+        done(smtpFail(rc, { afterTerminator: true }));
       } catch (e) {
         if (e?.reason === "timeout") failIo();
         else failIo();
@@ -585,6 +693,7 @@ export function startFakeSmtp(opts = {}) {
   const hangAfterDot = Boolean(opts.hangAfterDot);
   const resetAfterRcpt = Boolean(opts.resetAfterRcpt);
   const dataCode = Number(opts.dataCode || 250);
+  const rcptCode = Number(opts.rcptCode || 250);
   const messages = [];
   const server = net.createServer((sock) => {
     let buf = "";
@@ -623,7 +732,7 @@ export function startFakeSmtp(opts = {}) {
             sock.destroy();
             return;
           }
-          sock.write("250 ok\r\n");
+          sock.write(`${rcptCode} ${rcptCode === 250 ? "ok" : "no"}\r\n`);
         } else if (u === "DATA") {
           inData = true;
           sock.write("354 go\r\n");
@@ -711,7 +820,7 @@ function reserveHold(ctx, { grant_id, slot, subject, body, valid_until }) {
   return { ok: true, reason: null, status: MAIL_STATES.held, digest: row.digest, grant_id };
 }
 
-function confirmHold(ctx, { grant_id, digest }) {
+function confirmHold(ctx, { grant_id, digest, peer }) {
   const found = findState(ctx.dirs, grant_id);
   if (!found) return { ok: false, reason: "not_found" };
   const loaded = loadHold(found.path);
@@ -750,6 +859,10 @@ function confirmHold(ctx, { grant_id, digest }) {
     grant_id,
     digest: row.digest,
     catalog_id: row.catalog_id,
+    peer_uid: Number.isInteger(peer?.uid) ? peer.uid : null,
+    peer_pid: Number.isInteger(peer?.pid) ? peer.pid : null,
+    at: Math.floor(Date.now() / 1000),
+    until,
   });
   return { ok: true, reason: null, status: MAIL_STATES.confirmed, digest: row.digest, grant_id };
 }
@@ -760,7 +873,8 @@ function cancelHold(ctx, { grant_id, digest }) {
   const loaded = loadHold(found.path);
   if (loaded.reason === "not_a_file") return { ok: false, reason: "not_a_file" };
   const row = loaded.row;
-  if (!row || row.digest !== String(digest || "")) {
+  const recomputed = row ? holdDigest(row) : null;
+  if (!row || !recomputed || recomputed !== row.digest || recomputed !== String(digest || "")) {
     return { ok: false, reason: "digest_mismatch" };
   }
   if (found.state === MAIL_STATES.canceled) {
@@ -848,8 +962,11 @@ async function sendOne(ctx, grant_id) {
     body: row.body,
     timeoutMs: ctx.sendTimeoutMs,
     onBeforeTerminator: () => {
-      row.terminator_armed = true;
-      writeHoldReplace(attempting, row);
+      appendJournal(ctx.holdRoot, {
+        kind: "terminator_armed",
+        grant_id,
+        digest: row.digest,
+      });
     },
   });
   if (out.ok) {
@@ -870,10 +987,17 @@ async function sendOne(ctx, grant_id) {
     return { ok: true, reason: null, status: MAIL_STATES.receipted, digest: row.digest, grant_id };
   }
   if (out.reason === "not_sent") {
+    const back = join(ctx.dirs[MAIL_STATES.confirmed], grant_id);
     try {
-      exclusiveRename(attempting, join(ctx.dirs[MAIL_STATES.confirmed], grant_id));
+      exclusiveRename(attempting, back);
     } catch (e) {
       return { ok: false, reason: e?.reason || "busy", grant_id };
+    }
+    const now = new Date();
+    try {
+      utimesSync(back, now, now);
+    } catch {
+      /* occupancy is the authority; mtime is the drain clock */
     }
     fsyncDir(ctx.dirs[MAIL_STATES.confirmed]);
     appendJournal(ctx.holdRoot, {
@@ -942,6 +1066,14 @@ async function handle(req, res, ctx) {
     sendJson(res, 403, { ok: false, reason: "apply_only" });
     return;
   }
+  let peer = { skipped: true, uid: null, pid: null };
+  if (ctx.channel === "confirm") {
+    peer = readPeerCred(req.socket, ctx.peercredBin);
+    if (!peerMatchesPin(peer, ctx.confirmPeerUid)) {
+      sendJson(res, 403, { ok: false, reason: "peer_uid_mismatch" });
+      return;
+    }
+  }
   let json = {};
   try {
     json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
@@ -992,7 +1124,7 @@ async function handle(req, res, ctx) {
       sendJson(res, 400, { ok: false, reason: "digest_mismatch" });
       return;
     }
-    const out = confirmHold(ctx, { grant_id, digest });
+    const out = confirmHold(ctx, { grant_id, digest, peer });
     sendJson(res, out.ok ? 200 : 400, out);
     return;
   }
@@ -1080,9 +1212,14 @@ export async function startMailApplier({
   smtp,
   fakeSmtp,
   autoDrain = false,
+  confirmPeerUid: confirmPeerUidOpt,
 } = {}) {
   const slots = mailSlotsFromCatalog(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_mail_slot"));
+  const confirmPeerUid = pinConfirmPeerUid(confirmPeerUidOpt ?? process.env.CONFIRM_PEER_UID);
+  if (confirmPeerUid == null) {
+    return Promise.reject(new Error("no_confirm_peer_uid"));
+  }
   let ownedFake = null;
   let smtpConn = smtp;
   if (!smtpConn && fakeSmtp) {
@@ -1109,6 +1246,34 @@ export async function startMailApplier({
   } catch {
     /* win32 */
   }
+  try {
+    assertHoldRootPrivate(dir);
+  } catch (e) {
+    if (ownedFake) await ownedFake.close();
+    return Promise.reject(e instanceof Error ? e : new Error("hold_root_not_private"));
+  }
+  const applyPath = sockPath(dir, "applier.sock");
+  const confirmPath = sockPath(dir, "confirm.sock");
+  if ((await sockInUse(applyPath)) || (await sockInUse(confirmPath))) {
+    if (ownedFake) await ownedFake.close();
+    const err = new Error("hold_root_in_use");
+    err.reason = "hold_root_in_use";
+    return Promise.reject(err);
+  }
+  let peercredBin = null;
+  if (process.platform === "linux") {
+    try {
+      peercredBin = compilePeercred(join(dir, "peercred"));
+    } catch {
+      if (ownedFake) await ownedFake.close();
+      return Promise.reject(new Error("peercred_compile"));
+    }
+  }
+  if (typeof process.getuid === "function" && confirmPeerUid === process.getuid()) {
+    process.stderr.write(
+      "mail applier: CONFIRM_PEER_UID equals applier uid; confirm.sock is not a uid boundary\n",
+    );
+  }
   const dirs = stateDirs(dir);
   const registryPath = join(dir, "registry");
   writeRegistryFile(slots, registryPath);
@@ -1124,10 +1289,10 @@ export async function startMailApplier({
     holdMs,
     sendTimeoutMs,
     smtp: smtpConn,
+    confirmPeerUid,
+    peercredBin,
   };
   rescanAttempting(ctx);
-  const applyPath = sockPath(dir, "applier.sock");
-  const confirmPath = sockPath(dir, "confirm.sock");
   const unlinkSock = (p) => {
     if (process.platform === "win32") return;
     try {

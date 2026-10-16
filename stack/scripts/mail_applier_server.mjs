@@ -5,8 +5,12 @@
 
 // Operator-facing mail applier. Loads From/To from the catalog, not from
 // the gateway. Prints MAIL_APPLIER_SOCK. Same-uid is not a boundary.
-// MAIL_APPLIER_HOLD_ROOT is required and lasting. confirm.sock stays in
-// that directory next to applier.sock. STARTTLS/AUTH are operator SMTP
+// MAIL_APPLIER_HOLD_ROOT is required, lasting, and private (not a
+// symlink, not tmpfs). confirm.sock stays in that directory next to
+// applier.sock. CONFIRM_PEER_UID is the confirm pin (SO_PEERCRED).
+// Missing is fatal. Equal to this process uid is an honest degenerate:
+// the socket is not a uid boundary. Signed confirm / a key outside this
+// uid is a follow-up, not this hop. STARTTLS/AUTH are operator SMTP
 // policy, not a hop control. Quarantine is a drain, not a resolve.
 
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";

@@ -29,6 +29,12 @@ import {
 
 const STACK = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
+if (typeof process.getuid === "function") {
+  process.env.CONFIRM_PEER_UID ||= String(process.getuid());
+} else {
+  process.env.CONFIRM_PEER_UID ||= "0";
+}
+
 function fail(msg) {
   console.error(`FAIL ${msg}`);
   process.exit(1);
@@ -80,6 +86,20 @@ try {
   if (!String(e?.message || e).includes("no_hold_root")) fail(`no_hold_root ${e}`);
 }
 const holdRoot = join(isolate, "hold");
+const savedPin = process.env.CONFIRM_PEER_UID;
+delete process.env.CONFIRM_PEER_UID;
+try {
+  await startMailApplier({
+    catalog,
+    smtp: { host: fake.host, port: fake.port },
+    holdRoot,
+  });
+  fail("auto confirm pin");
+} catch (e) {
+  if (!String(e?.message || e).includes("no_confirm_peer_uid")) fail(`no_confirm_peer_uid ${e}`);
+} finally {
+  if (savedPin != null) process.env.CONFIRM_PEER_UID = savedPin;
+}
 const applier = await startMailApplier({
   catalog,
   smtp: { host: fake.host, port: fake.port },
@@ -87,6 +107,20 @@ const applier = await startMailApplier({
   holdRoot,
   autoDrain: false,
 });
+if (process.platform === "linux") {
+  try {
+    await startMailApplier({
+      catalog,
+      smtp: { host: fake.host, port: fake.port },
+      holdMs: 0,
+      holdRoot,
+      autoDrain: false,
+    });
+    fail("second start");
+  } catch (e) {
+    if (!String(e?.message || e).includes("hold_root_in_use")) fail(`hold_root_in_use ${e}`);
+  }
+}
 if (process.platform === "linux") {
   if (applier.ticketSock !== join(holdRoot, "applier.sock")) fail("socket not in run dir");
   if (applier.confirmSock !== join(holdRoot, "confirm.sock")) fail("confirm sock not in run dir");
@@ -202,6 +236,13 @@ const replayGrant = await executeMailGrant({
 if (!replayGrant.ok || replayGrant.reason !== "replay") fail(`execute replay ${replayGrant.reason}`);
 if (replayGrant.status !== MAIL_APPLY_STATUS.held) fail("execute replay status");
 
+const noGid = await applyMail({
+  dest,
+  subject: "halo",
+  body: "halo-mail-hop",
+  ticketSock: applier.ticketSock,
+});
+if (noGid.reason !== "invalid_grant") fail(`grant_id required ${noGid.reason}`);
 const rooted = await applyMail({
   dest,
   subject: "halo",
@@ -317,6 +358,15 @@ const log = readFileSync(join(holdRoot, "log"), "utf8");
 if (!log.includes("held") || !log.includes("confirmed") || !log.includes("receipted")) fail("journal");
 if (!log.includes("rescan_attempting")) fail("rescan journal");
 if (!log.includes(applier.catalog_id) && !log.includes(second.catalog_id)) fail("catalog_id");
+const leaves = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const confirmedLeaf = leaves.find((leaf) => leaf.kind === "confirmed" && leaf.grant_id === grant_id);
+if (!confirmedLeaf) fail("confirm journal");
+if (typeof confirmedLeaf.at !== "number" || typeof confirmedLeaf.until !== "number") fail("confirm at/until");
+if (process.platform === "linux") {
+  if (confirmedLeaf.peer_uid !== process.getuid()) fail(`confirm peer_uid ${confirmedLeaf.peer_uid}`);
+  if (!Number.isInteger(confirmedLeaf.peer_pid)) fail("confirm peer_pid");
+}
+if (!leaves.some((leaf) => leaf.kind === "terminator_armed")) fail("terminator journal");
 
 await second.close();
 await fake2.close();

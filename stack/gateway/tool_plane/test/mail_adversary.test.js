@@ -8,9 +8,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { applyMail, executeMailGrant, freezeMail } from "../../../shared/effect_mail.js";
 import { EFFECT_TYPE } from "../../../shared/effect_grant.js";
@@ -22,6 +22,19 @@ import {
   startFakeSmtp,
   startMailApplier,
 } from "../../../shared/mail_applier.js";
+
+if (typeof process.getuid === "function") {
+  process.env.CONFIRM_PEER_UID ??= String(process.getuid());
+} else {
+  process.env.CONFIRM_PEER_UID ??= "0";
+}
+
+const HOLD_BASE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "artifacts", "mail-test");
+
+async function mailHoldDir(prefix) {
+  mkdirSync(HOLD_BASE, { recursive: true });
+  return mkdtemp(join(HOLD_BASE, prefix));
+}
 
 function catalogFor(to = "alice@amd.com") {
   return {
@@ -57,7 +70,7 @@ async function boot(dir, { to, holdMs = 0 } = {}) {
 }
 
 test("CLOSED: caller To / SMTP / extra keys cannot steer the relay", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-closed-"));
+  const dir = await mailHoldDir("fx-mail-adv-closed-");
   const { fake, applier } = await boot(dir);
   try {
     assert.equal(
@@ -78,7 +91,7 @@ test("CLOSED: caller To / SMTP / extra keys cannot steer the relay", async () =>
 });
 
 test("CLOSED: SMTP DATA terminator in body is usage; leading-dot lines are stuffed", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-dot-"));
+  const dir = await mailHoldDir("fx-mail-adv-dot-");
   const { fake, applier } = await boot(dir);
   try {
     const inject = await applyMail({
@@ -112,7 +125,7 @@ test("CLOSED: SMTP DATA terminator in body is usage; leading-dot lines are stuff
 });
 
 test("CLOSED: confirm on the apply sock is operator_only; digest is not enough", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-confirm-"));
+  const dir = await mailHoldDir("fx-mail-adv-confirm-");
   const { fake, applier } = await boot(dir);
   try {
     const held = await applyMail({
@@ -141,7 +154,7 @@ test("CLOSED: confirm on the apply sock is operator_only; digest is not enough",
 });
 
 test("CLOSED: applyMail + confirm on apply sock cannot send (no executeMailGrant)", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-nogrant-"));
+  const dir = await mailHoldDir("fx-mail-adv-nogrant-");
   const { fake, applier } = await boot(dir);
   try {
     const held = await applyMail({
@@ -162,7 +175,7 @@ test("CLOSED: applyMail + confirm on apply sock cannot send (no executeMailGrant
 });
 
 test("CLOSED: expired executeMailGrant does not hold; apply sock cannot confirm a raw hold", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-exp-"));
+  const dir = await mailHoldDir("fx-mail-adv-exp-");
   const { fake, applier } = await boot(dir);
   try {
     const dest = { slot: "ops-notice" };
@@ -205,8 +218,8 @@ test("CLOSED: expired executeMailGrant does not hold; apply sock cannot confirm 
   }
 });
 
-test("NOTE: confirm.sock stays beside applier.sock; same-uid can finish the hop", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-sock-"));
+test("NOTE: confirm.sock stays beside applier.sock; CONFIRM_PEER_UID equal to this uid is not a uid boundary", async () => {
+  const dir = await mailHoldDir("fx-mail-adv-sock-");
   const { fake, applier } = await boot(dir);
   try {
     if (process.platform === "linux") {
@@ -232,7 +245,7 @@ test("NOTE: confirm.sock stays beside applier.sock; same-uid can finish the hop"
 });
 
 test("NOTE: catalog swap does not rewrite a confirmed hold (freeze-at-reserve)", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "fx-mail-adv-cat-"));
+  const dir = await mailHoldDir("fx-mail-adv-cat-");
   const holdRoot = join(dir, "hold");
   const fake1 = await startFakeSmtp();
   const first = await startMailApplier({
