@@ -12,8 +12,11 @@ import { createHash } from "node:crypto";
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
 //                           lease_revoked | unknown_lease | stale_epoch |
-//                           cross_lease_state | egress_refused | publish_mismatch |
-//                           export_escape | export_symlink | export_too_many
+//                           cross_lease_state | writer_lease_revoked |
+//                           writer_ancestor_revoked | writer_walk_truncated |
+//                           writer_lease_stale_epoch | egress_refused |
+//                           publish_mismatch | export_escape | export_symlink |
+//                           export_too_many
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -47,6 +50,10 @@ import { createHash } from "node:crypto";
 // path is a symlink or crosses a recorded pack skip. The packer skips links
 // (never follows) so session-end still gets the rest of the tree.
 // export_too_many is the inode cap. These are not a generic tar failure.
+// writer_lease_revoked / writer_ancestor_revoked / writer_walk_truncated are
+// grant-mint liveness: the authority behind the freeze bytes, not the caller.
+// writer_lease_stale_epoch is reserved (retryable); freeze does not yet carry
+// epoch so it is not produced in this patch. Unmapped reasons are terminal.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. Filled kinds today: policy, envelope, chokepoint, harness when those
 // sources exist. skill / retrieve / parent_skill / attach / base_model stay
@@ -60,12 +67,36 @@ export const BLOCK_REASON = {
   unknown_lease: "unknown_lease",
   stale_epoch: "stale_epoch",
   cross_lease_state: "cross_lease_state",
+  writer_lease_revoked: "writer_lease_revoked",
+  writer_ancestor_revoked: "writer_ancestor_revoked",
+  writer_walk_truncated: "writer_walk_truncated",
+  writer_lease_stale_epoch: "writer_lease_stale_epoch",
   egress_refused: "egress_refused",
   publish_mismatch: "publish_mismatch",
   export_escape: "export_escape",
   export_symlink: "export_symlink",
   export_too_many: "export_too_many",
 };
+
+/** Retryability is a partition over reasons. Unmapped ⇒ terminal. */
+const RETRYABLE_REASONS = new Set([
+  BLOCK_REASON.stale_epoch,
+  BLOCK_REASON.writer_lease_stale_epoch,
+]);
+
+export function reasonIsRetryable(reason) {
+  return RETRYABLE_REASONS.has(reason);
+}
+
+export function isPublishLivenessReason(reason) {
+  return (
+    reason === BLOCK_REASON.lease_revoked ||
+    reason === BLOCK_REASON.writer_lease_revoked ||
+    reason === BLOCK_REASON.writer_ancestor_revoked ||
+    reason === BLOCK_REASON.writer_walk_truncated ||
+    reason === BLOCK_REASON.writer_lease_stale_epoch
+  );
+}
 
 export const ADMISSION_DECISION = {
   admit: "admit",

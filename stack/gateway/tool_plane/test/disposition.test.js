@@ -18,6 +18,7 @@ import {
   citeAdmissionEvidence,
   digestOf,
   EVIDENCE_KIND,
+  reasonIsRetryable,
 } from "../disposition.js";
 
 test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease, stale_epoch, cross_lease_state", () => {
@@ -46,7 +47,22 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "publish_mismatch",
     "stale_epoch",
     "unknown_lease",
+    "writer_ancestor_revoked",
+    "writer_lease_revoked",
+    "writer_lease_stale_epoch",
+    "writer_walk_truncated",
   ]);
+});
+
+test("reasonIsRetryable: explicit allow-list, unmapped writer_* is terminal", () => {
+  assert.equal(reasonIsRetryable(BLOCK_REASON.stale_epoch), true);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_lease_stale_epoch), true);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_lease_revoked), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_ancestor_revoked), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_walk_truncated), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.lease_revoked), false);
+  assert.equal(reasonIsRetryable("writer_mystery"), false);
+  assert.equal(reasonIsRetryable(undefined), false);
 });
 
 test("auditRequired is opt-in", () => {
@@ -539,6 +555,26 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.export_too_many,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_lease_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_ancestor_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_walk_truncated,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_lease_stale_epoch,
     },
   ];
   for (const row of legal) {

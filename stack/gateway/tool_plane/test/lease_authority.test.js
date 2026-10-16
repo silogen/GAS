@@ -14,6 +14,7 @@ import {
   LEASE_CODE,
   LEASE_OP,
   LEASE_STATE,
+  walkForPublish,
 } from "../../../shared/lease_authority.js";
 
 async function withStore(fn) {
@@ -381,5 +382,40 @@ test("failed command_id replays the first result", async () => {
     assert.equal(twice.ok, false);
     assert.equal(twice.replay, true);
     assert.equal(twice.code, LEASE_CODE.epoch_mismatch);
+  });
+});
+
+test("walkForPublish: missing row / cycle truncate; ancestors before self", async () => {
+  await withStore((store, db) => {
+    mint(store, "R");
+    mint(store, "P", "R");
+    mint(store, "W", "P");
+    const get = (id) => store.get(id);
+    const live = walkForPublish(get, "W");
+    assert.equal(live.ok, true);
+    assert.equal(live.reached_root, true);
+    assert.equal(live.walked_depth, 3);
+
+    const missing = walkForPublish(get, "NOPE");
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason, "writer_walk_truncated");
+    assert.equal(missing.reached_root, false);
+
+    store.apply({ command_id: "rev-W", op: LEASE_OP.revoke, lease_id: "W" });
+    const self = walkForPublish(get, "W");
+    assert.equal(self.ok, false);
+    assert.equal(self.reason, "writer_lease_revoked");
+    assert.equal(self.reached_root, true);
+
+    store.apply({ command_id: "rev-P", op: LEASE_OP.revoke, lease_id: "P" });
+    const parent = walkForPublish(get, "W");
+    assert.equal(parent.ok, false);
+    assert.equal(parent.reason, "writer_ancestor_revoked");
+
+    db.prepare("UPDATE leases SET parent_lease_id = 'W' WHERE lease_id = 'R'").run();
+    const cycle = walkForPublish(get, "W");
+    assert.equal(cycle.ok, false);
+    assert.equal(cycle.reason, "writer_walk_truncated");
+    assert.equal(cycle.reached_root, false);
   });
 });

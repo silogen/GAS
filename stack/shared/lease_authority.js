@@ -130,6 +130,84 @@ function walkRootId(get, lease) {
   return row?.lease_id ?? null;
 }
 
+/**
+ * Publish-time liveness walk. Sibling of walkRootId — do not fold this into
+ * mint. Fail-closed: missing row, cycle, or a broken parent pointer truncates.
+ * Ancestors are judged before the writer so a revoked parent is not reported
+ * as writer_lease_revoked. Non-ACTIVE (DRAINING, REVOKED, anything else) denies.
+ */
+export function walkForPublish(get, lease_id) {
+  const start = get(lease_id);
+  if (!start) {
+    return {
+      ok: false,
+      reason: "writer_walk_truncated",
+      walked_depth: 0,
+      reached_root: false,
+    };
+  }
+  const chain = [];
+  const seen = new Set();
+  let row = start;
+  while (row) {
+    if (seen.has(row.lease_id)) {
+      return {
+        ok: false,
+        reason: "writer_walk_truncated",
+        walked_depth: chain.length,
+        reached_root: false,
+      };
+    }
+    seen.add(row.lease_id);
+    chain.push(row);
+    if (!row.parent_lease_id) break;
+    const parent = get(row.parent_lease_id);
+    if (!parent) {
+      return {
+        ok: false,
+        reason: "writer_walk_truncated",
+        walked_depth: chain.length,
+        reached_root: false,
+      };
+    }
+    row = parent;
+  }
+  const walked_depth = chain.length;
+  const reached_root = chain.length > 0 && chain[chain.length - 1].parent_lease_id == null;
+  if (!reached_root) {
+    return {
+      ok: false,
+      reason: "writer_walk_truncated",
+      walked_depth,
+      reached_root: false,
+    };
+  }
+  for (let i = 1; i < chain.length; i++) {
+    if (chain[i].state !== LEASE_STATE.ACTIVE) {
+      return {
+        ok: false,
+        reason: "writer_ancestor_revoked",
+        walked_depth,
+        reached_root: true,
+      };
+    }
+  }
+  if (chain[0].state !== LEASE_STATE.ACTIVE) {
+    return {
+      ok: false,
+      reason: "writer_lease_revoked",
+      walked_depth,
+      reached_root: true,
+    };
+  }
+  return {
+    ok: true,
+    reason: null,
+    walked_depth,
+    reached_root: true,
+  };
+}
+
 export function migrateLeaseAuthority(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS leases (
