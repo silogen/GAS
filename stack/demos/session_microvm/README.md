@@ -63,6 +63,29 @@ the tests pass. The broker admits the call on both paths and the ledger alone
 sees `outcome=ok`. On host AXIS all three files reach the host; in the
 microVM none do, and the `axis.sandbox_release` row lists them as refused.
 
+## Live-A sibling revoke (`halo_claude_sibling_revoke_e2e.sh`)
+
+Two separate `claude -p` processes, one unified session, one microVM.
+Catalog admit mints Investigation (`role_id` 0) and Testing (`role_id` 1).
+Revoke Testing; Investigation continues; Testing's next call is
+`lease_revoked`. This is not one conversation.
+
+```bash
+ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS> \
+  bash scripts/halo_claude_sibling_revoke_e2e.sh
+```
+
+## Live-B sibling revoke (`halo_claude_sibling_revoke_liveb.sh`)
+
+One Claude conversation (`--session-id` then `--resume`), a no-revoke
+control, `LIVEB_N` trials. Prints counts, not percentages. Do not cite as
+selective or mid-job revocation.
+
+```bash
+ARTIFACTS=… GW_ENV=<file exporting ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS> \
+  [LIVEB_N=3] bash scripts/halo_claude_sibling_revoke_liveb.sh
+```
+
 ## Live e2e with Claude Code (`halo_claude_session_microvm_e2e.sh`)
 
 A real `claude -p`, two governed turns in one session, the tool plane backed
