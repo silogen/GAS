@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: MIT
 
 # Live-A: real Claude Code, one unified session, one Firecracker microVM,
+# two separate `claude -p` processes. Live-B (one conversation, control, n)
+# is halo_claude_sibling_revoke_liveb.sh.
 # catalog children Investigation (role_id 0) and Testing (role_id 1). The model
 # passes authority as an ordinal. revoke(Testing) mid-session; Investigation
 # continues; Testing's next call is lease_revoked; notes stay on the host.
