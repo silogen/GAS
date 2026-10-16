@@ -43,6 +43,7 @@ row(){ printf '  %-14s %-8s %s\n' "$1" "$2" "$3"; }
 
 check(){
   set +e
+  export TMPDIR="${TMPDIR:-/tmp}"
   source "$HALO_DIR/env.sh" >/dev/null 2>&1
   local core_ok=0 v
   echo; echo "Core"
