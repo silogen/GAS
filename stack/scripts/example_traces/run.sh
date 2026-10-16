@@ -75,7 +75,7 @@ gateway() { # with_key(0|1) session ledger log [env...]
 stop_gateway() { [ -n "${GW:-}" ] && { kill "$GW" 2>/dev/null; wait "$GW" 2>/dev/null; }; GW=""; }
 trap 'stop_gateway; [ "${started:-0}" = 1 ] && bash "$STACK/platforms/halo/start_router.sh" --stop >/dev/null 2>&1' EXIT
 trap 'exit 143' INT TERM
-drive() { node "$HERE/drive.mjs" --port "$PORT" --token "$GW_TOKEN" --turns "$1"; }
+drive() { DRIVE_MCP_TOKEN="$GW_TOKEN" node "$HERE/drive.mjs" --port "$PORT" --turns "$1"; }
 
 RC=0
 for s in "${SCEN[@]}"; do
@@ -104,12 +104,12 @@ for s in "${SCEN[@]}"; do
     R=(LEMON_ROUTER=on SEMANTIC_ROUTER_URL="$url" LEMON_ROUTER_CLASSIFY_INPUT=last_user)
     if [ $HAVE_KEY = 1 ]; then
       echo "== session A: router on, frontier key present ==" | tee "$d/run.log"
-      gateway 1 example-router-mix "$d/ledger.db" "$d/gateway.log" "${R[@]}" \
-        && { drive "$HERE/turns/s7.json" | tee -a "$d/run.log"; stop_gateway; }
+      { gateway 1 example-router-mix "$d/ledger.db" "$d/gateway.log" "${R[@]}" \
+        && drive "$HERE/turns/s7.json" | tee -a "$d/run.log"; } || RC=1; stop_gateway
     fi
     echo "== session B: router on, no frontier key ==" | tee -a "$d/run.log"
-    gateway 0 example-router-nokey "$d/ledger.db" "$d/gateway.log" "${R[@]}" \
-      && { drive "$HERE/turns/s7.json" | tee -a "$d/run.log"; stop_gateway; }
+    { gateway 0 example-router-nokey "$d/ledger.db" "$d/gateway.log" "${R[@]}" \
+      && drive "$HERE/turns/s7.json" | tee -a "$d/run.log"; } || RC=1; stop_gateway
     [ "$started" = 1 ] && bash "$STACK/platforms/halo/start_router.sh" --stop >/dev/null; started=0 ;;
   *) echo "unknown scenario $s" >&2; RC=1 ;;
   esac

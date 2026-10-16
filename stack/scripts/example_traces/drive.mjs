@@ -7,7 +7,7 @@
 // /v1/messages, makes the turn's tool calls over /mcp, then sends the
 // tool_result continuation, which stays in the same trace.
 //
-//   node drive.mjs --port P --token T --turns turns.json
+//   DRIVE_MCP_TOKEN=T node drive.mjs --port P --turns turns.json
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { readFileSync } from "node:fs";
@@ -24,13 +24,14 @@ async function complete(messages) {
     signal: AbortSignal.timeout(240_000),
   });
   await r.text();
+  if (!r.ok) process.exitCode = 1;
   return r.status;
 }
 
 const client = new Client({ name: "example-agent", version: "1.0.0" });
 await client.connect(
   new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
-    requestInit: { headers: { Authorization: `Bearer ${arg("token")}` } },
+    requestInit: { headers: { Authorization: `Bearer ${process.env.DRIVE_MCP_TOKEN}` } },
   }),
 );
 
