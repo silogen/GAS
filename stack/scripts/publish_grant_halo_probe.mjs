@@ -49,7 +49,7 @@ function childIdentity(session, lease_id, campaign) {
   });
 }
 
-function mintCampaign(sink) {
+function mintCampaign(sink, destRepo) {
   sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
   sink.applyLeaseCommand({
     command_id: "mint:L-TEST",
@@ -65,7 +65,7 @@ function mintCampaign(sink) {
     lease_id: "L-PUB",
     parent_lease_id: "L-ROOT",
     envelope: ENVELOPE.WriteCapable,
-    egress: [{ audience: "github", scopes: ["repo.push"] }],
+    egress: [{ audience: "github", scopes: ["repo.push"], repo: destRepo, remote: "origin", ref: "main" }],
   });
 }
 
@@ -115,7 +115,7 @@ delete env.GITHUB_TOKEN;
 delete env.GH_TOKEN;
 
 const sink = new SqliteEventSink({ dbPath });
-mintCampaign(sink);
+mintCampaign(sink, dest);
 const fallback = new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") });
 const sandboxing = sessionSandboxFromEnv(env, {
   sessionId: "halo-publish-grant",

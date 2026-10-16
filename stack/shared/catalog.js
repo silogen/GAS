@@ -91,7 +91,7 @@ export function githubCatalogDest(catalog) {
   };
 }
 
-/** Audience claim only. Dest schema (nwo + repository_id) is catalog load / App mint, not hop-check. Lease dest.repo is the git URL pin. */
+/** Audience claim only. Dest schema (nwo + repository_id) is catalog load / App mint, not hop-check. Lease dest.repo is owner/name; git HTTPS is derived at fetch/push. */
 export function egressHasAudience(egress, audience) {
   const want = String(audience || "").trim();
   if (!want || !Array.isArray(egress)) return false;

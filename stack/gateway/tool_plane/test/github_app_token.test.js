@@ -6,15 +6,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import {
   GithubAppMinter,
+  canonicalGithubNwo,
   catalogFullName,
+  gitRemoteForCatalogRepo,
   mintInstallationToken,
   namesMatch,
   parseRepositoryId,
+  pinMintedInstallation,
+  publishRepoAgrees,
   readGithubAppConfig,
   repositoryIdsOnCatalog,
   repositoryIdsRequired,
@@ -43,6 +49,25 @@ function scriptedFetch(replies) {
     },
   };
 }
+
+function mintOk(token, { id = 99, full_name = "amd/catalog" } = {}) {
+  return {
+    status: 201,
+    json: {
+      token,
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
+      permissions: { contents: "write" },
+      repositories: [{ id, full_name }],
+    },
+  };
+}
+
+test("mint path does not GET /repositories or keep a name cache", () => {
+  const src = readFileSync(new URL("../../../shared/github_app_token.js", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /\/repositories\//);
+  assert.doesNotMatch(src, /nameCache/);
+  assert.match(src, /permissions: \{ contents: "write" \}/);
+});
 
 test("parseRepositoryId rejects zero, floats, and non-digits", () => {
   assert.equal(parseRepositoryId(1), 1);
@@ -89,32 +114,52 @@ test("minting with an id not on the catalog row refuses", async () => {
   assert.equal(repositoryIdsOnCatalog([99, 100], 99).ok, false);
 });
 
-test("full_name disagreement with catalog dest refuses", async () => {
-  const fetch = scriptedFetch([{ status: 200, json: { full_name: "amd/other" } }]);
-  const out = await mintInstallationToken({
+test("canonicalGithubNwo normalizes https, ssh, .git, slash, and case", () => {
+  assert.equal(canonicalGithubNwo("amd/foo"), "amd/foo");
+  assert.equal(canonicalGithubNwo("AMD/Foo.git"), "amd/foo");
+  assert.equal(canonicalGithubNwo("https://github.com/amd/foo.git/"), "amd/foo");
+  assert.equal(canonicalGithubNwo("git@github.com:amd/foo.git"), "amd/foo");
+  assert.equal(canonicalGithubNwo("ssh://git@github.com/amd/foo"), "amd/foo");
+  assert.equal(canonicalGithubNwo("https://gist.github.com/amd/foo"), "");
+  assert.equal(canonicalGithubNwo("git://example/dest.git"), "");
+  assert.equal(gitRemoteForCatalogRepo("amd/foo"), "https://github.com/amd/foo.git");
+  assert.equal(gitRemoteForCatalogRepo("git://example/dest.git"), "git://example/dest.git");
+  assert.equal(publishRepoAgrees("amd/foo", ""), true);
+  assert.equal(publishRepoAgrees("amd/foo", "https://github.com/amd/foo.git"), true);
+  assert.equal(publishRepoAgrees("amd/foo", "amd/other"), false);
+  assert.equal(publishRepoAgrees("git://example/dest.git", "git://example/dest.git"), true);
+  assert.equal(publishRepoAgrees("git://example/dest.git", "git://example/other.git"), false);
+});
+
+test("201 repositories[] is the pin; GET /repositories is not used", async () => {
+  const fetch = scriptedFetch([
+    mintOk("ghs_minted"),
+    { status: 204, json: {} },
+  ]);
+  const mismatch = await mintInstallationToken({
     appId: "1",
     installationId: "2",
     privateKey: PEM,
     repositoryIds: [99],
     catalogRepositoryId: 99,
     catalogRepo: "amd/catalog",
-    fetchImpl: fetch.impl,
+    fetchImpl: scriptedFetch([
+      {
+        status: 201,
+        json: {
+          token: "ghs_bad",
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { contents: "write" },
+          repositories: [{ id: 99, full_name: "amd/other" }],
+        },
+      },
+      { status: 204, json: {} },
+    ]).impl,
   });
-  assert.equal(out.ok, false);
-  assert.equal(out.reason, "repository_id_name_mismatch");
-  assert.equal(fetch.calls.length, 1);
-  assert.equal(fetch.calls[0].method, "GET");
-  assert.equal(fetch.calls[0].path, "/repositories/99");
-});
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.reason, "repository_id_name_mismatch");
+  assert.equal(mismatch.token, null);
 
-test("POST always sends repository_ids and never omits them", async () => {
-  const fetch = scriptedFetch([
-    { status: 200, json: { full_name: "amd/catalog" } },
-    {
-      status: 201,
-      json: { token: "ghs_minted", expires_at: new Date(Date.now() + 3600_000).toISOString() },
-    },
-  ]);
   const out = await mintInstallationToken({
     appId: "1",
     installationId: "2",
@@ -126,22 +171,34 @@ test("POST always sends repository_ids and never omits them", async () => {
   });
   assert.equal(out.ok, true);
   assert.equal(out.token, "ghs_minted");
-  assert.equal(fetch.calls.length, 2);
-  assert.equal(fetch.calls[1].method, "POST");
-  assert.equal(fetch.calls[1].path, "/app/installations/2/access_tokens");
-  assert.deepEqual(fetch.calls[1].body, { repository_ids: [99] });
+  assert.equal(fetch.calls.length, 1);
+  assert.equal(fetch.calls[0].method, "POST");
+  assert.equal(fetch.calls[0].path, "/app/installations/2/access_tokens");
+  assert.deepEqual(fetch.calls[0].body, { repository_ids: [99], permissions: { contents: "write" } });
   assert.ok(signAppJwt("1", PEM));
   assert.equal(catalogFullName("amd/catalog"), "amd/catalog");
   assert.equal(namesMatch("AMD/Catalog", "amd/catalog"), true);
+  assert.equal(
+    pinMintedInstallation({
+      json: mintOk("ghs_x").json,
+      catalogRepositoryId: 99,
+      catalogRepo: "amd/catalog",
+    }).ok,
+    true,
+  );
 });
 
-test("id→full_name cache skips GET while the token lifetime is live", async () => {
-  const until = Date.now() + 3600_000;
+test("absent repositories[] is unscoped and deletes the minted token", async () => {
   const fetch = scriptedFetch([
     {
       status: 201,
-      json: { token: "ghs_cached", expires_at: new Date(until).toISOString() },
+      json: {
+        token: "ghs_open",
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        permissions: { contents: "write" },
+      },
     },
+    { status: 204, json: {} },
   ]);
   const out = await mintInstallationToken({
     appId: "1",
@@ -151,25 +208,47 @@ test("id→full_name cache skips GET while the token lifetime is live", async ()
     catalogRepositoryId: 99,
     catalogRepo: "amd/catalog",
     fetchImpl: fetch.impl,
-    nameCache: { id: 99, full_name: "amd/catalog", until },
   });
-  assert.equal(out.ok, true);
-  assert.equal(fetch.calls.length, 1);
-  assert.equal(fetch.calls[0].method, "POST");
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "repository_unscoped");
+  assert.equal(fetch.calls.length, 2);
+  assert.equal(fetch.calls[1].method, "DELETE");
+  assert.equal(fetch.calls[1].path, "/installation/token");
+  assert.match(fetch.calls[1].auth, /ghs_open/);
 });
 
-test("GithubAppMinter remint is one force mint, not a loop", async () => {
+test("201 without contents:write deletes the minted token", async () => {
   const fetch = scriptedFetch([
-    { status: 200, json: { full_name: "amd/catalog" } },
     {
       status: 201,
-      json: { token: "ghs_a", expires_at: new Date(Date.now() + 3600_000).toISOString() },
+      json: {
+        token: "ghs_read",
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        permissions: { contents: "read" },
+        repositories: [{ id: 99, full_name: "amd/catalog" }],
+      },
     },
-    { status: 200, json: { full_name: "amd/catalog" } },
-    {
-      status: 201,
-      json: { token: "ghs_b", expires_at: new Date(Date.now() + 3600_000).toISOString() },
-    },
+    { status: 204, json: {} },
+  ]);
+  const out = await mintInstallationToken({
+    appId: "1",
+    installationId: "2",
+    privateKey: PEM,
+    repositoryIds: [99],
+    catalogRepositoryId: 99,
+    catalogRepo: "amd/catalog",
+    fetchImpl: fetch.impl,
+  });
+  assert.equal(out.ok, false);
+  assert.equal(out.reason, "contents_write_required");
+  assert.equal(fetch.calls[1].method, "DELETE");
+});
+
+test("GithubAppMinter remint is one force mint, deletes the replaced token, and single-flights", async () => {
+  const fetch = scriptedFetch([
+    mintOk("ghs_a"),
+    mintOk("ghs_b"),
+    { status: 204, json: {} },
   ]);
   const minter = new GithubAppMinter({
     appId: "1",
@@ -183,6 +262,24 @@ test("GithubAppMinter remint is one force mint, not a loop", async () => {
   assert.equal((await minter.mint()).token, "ghs_a");
   assert.equal((await minter.mint({ force: true })).token, "ghs_b");
   assert.equal(fetch.calls.filter((c) => c.method === "POST").length, 2);
+  assert.equal(fetch.calls.filter((c) => c.method === "DELETE").length, 1);
+  assert.match(fetch.calls.find((c) => c.method === "DELETE").auth, /ghs_a/);
+});
+
+test("GithubAppMinter single-flights concurrent first mints", async () => {
+  const fetch = scriptedFetch([mintOk("ghs_one")]);
+  const minter = new GithubAppMinter({
+    appId: "1",
+    installationId: "2",
+    privateKey: PEM,
+    repositoryId: 99,
+    catalogRepo: "amd/catalog",
+    fetchImpl: fetch.impl,
+  });
+  const [a, b] = await Promise.all([minter.mint(), minter.mint()]);
+  assert.equal(a.token, "ghs_one");
+  assert.equal(b.token, "ghs_one");
+  assert.equal(fetch.calls.filter((c) => c.method === "POST").length, 1);
 });
 
 test("hopWithRemint remints once on 401 then refuses a second 401", async () => {
@@ -215,6 +312,48 @@ test("hopWithRemint remints once on 401 then refuses a second 401", async () => 
   assert.equal(first.status, 401);
   assert.equal(mints, 1);
   assert.deepEqual(statuses, [401, 401]);
+});
+
+test("hopWithRemint does not remint on an anonymous 401", async () => {
+  const vault = new CredentialVault();
+  vault.put(GITHUB_CREDENTIAL_HANDLE, "tok1");
+  let mints = 0;
+  const out = await hopWithRemint({
+    vault,
+    handle: GITHUB_CREDENTIAL_HANDLE,
+    minter: {
+      mint: async () => {
+        mints += 1;
+        return { ok: true, token: "tok2" };
+      },
+    },
+    requestUpstream: async () => ({ status: 401, headers: {}, body: Buffer.from("auth required") }),
+    spec: { hostname: "github.com", path: "/info/refs", headers: {} },
+    body: Buffer.alloc(0),
+  });
+  assert.equal(out.status, 401);
+  assert.equal(mints, 0);
+});
+
+test("hopWithRemint refuses the hop when a ticketed remint fails", async () => {
+  const vault = new CredentialVault();
+  vault.put(GITHUB_CREDENTIAL_HANDLE, "tok1");
+  const issued = vault.issueTicket(GITHUB_CREDENTIAL_HANDLE);
+  const auth = `Basic ${Buffer.from(`x-access-token:${issued.ticket}`).toString("base64")}`;
+  const out = await hopWithRemint({
+    vault,
+    handle: GITHUB_CREDENTIAL_HANDLE,
+    minter: {
+      mint: async () => ({ ok: false, reason: "github_app_mint", token: null }),
+    },
+    requestUpstream: async () => ({ status: 401, headers: {}, body: Buffer.from("expired") }),
+    spec: { hostname: "github.com", path: "/info/refs", headers: {} },
+    body: Buffer.alloc(0),
+    authorizationHeader: auth,
+  });
+  assert.equal(out.status, 502);
+  assert.match(out.body.toString("utf8"), /github_app_mint/);
+  assert.equal(vault.redeem(issued.ticket).secret, "tok1");
 });
 
 test("hopWithRemint does not remint on 404", async () => {
@@ -273,6 +412,31 @@ test("hopWithRemint 401 then success is invalidation standing in for expiry", as
     Buffer.from(String(auth || "").replace(/^Basic\s+/i, ""), "base64").toString("utf8");
   assert.equal(secret(seen[0]), "x-access-token:tok1");
   assert.equal(secret(seen[1]), "x-access-token:tok2");
+});
+
+test("GITHUB_APP_PRIVATE_KEY_FILE refuses group/other bits and symlinks", () => {
+  if (process.platform === "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "gas-app-key-"));
+  const file = join(dir, "app.pem");
+  try {
+    writeFileSync(file, PEM, { mode: 0o600 });
+    chmodSync(file, 0o600);
+    const ok = readGithubAppConfig({
+      GITHUB_APP_ID: "1",
+      GITHUB_APP_INSTALLATION_ID: "2",
+      GITHUB_APP_PRIVATE_KEY_FILE: file,
+    });
+    assert.equal(ok.ok, true);
+    chmodSync(file, 0o644);
+    const open = readGithubAppConfig({
+      GITHUB_APP_ID: "1",
+      GITHUB_APP_INSTALLATION_ID: "2",
+      GITHUB_APP_PRIVATE_KEY_FILE: file,
+    });
+    assert.equal(open.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("scrubStandingGithubEnv drops PAT before App config is read", () => {

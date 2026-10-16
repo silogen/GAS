@@ -66,18 +66,37 @@ test("parseWorkspaceExport is path-shaped, not shell export", () => {
   assert.equal(parseWorkspaceExport("echo export MARKER"), null);
 });
 
-test("publishDestFrom prefers operator pin; argv match does not invent dest", () => {
+test("publishDestFrom uses catalog dest; env must agree and is not a dest source", () => {
   const lease = {
-    egress: [{ audience: "github", scopes: ["repo.push"], repo: "from-catalog", remote: "origin", ref: "main" }],
+    egress: [{ audience: "github", scopes: ["repo.push"], repo: "amd/foo", remote: "origin", ref: "main" }],
   };
+  assert.deepEqual(publishDestFrom(lease, {}), {
+    ok: true,
+    reason: null,
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+  });
   assert.deepEqual(
     publishDestFrom(lease, {
-      GATEWAY_PUBLISH_REPO: "from-env",
+      GATEWAY_PUBLISH_REPO: "https://github.com/amd/foo.git",
       GATEWAY_PUBLISH_REMOTE: "origin",
       GATEWAY_PUBLISH_REF: "main",
     }),
-    { ok: true, reason: null, repo: "from-env", remote: "origin", ref: "main" },
+    { ok: true, reason: null, repo: "amd/foo", remote: "origin", ref: "main" },
   );
+  assert.deepEqual(
+    publishDestFrom(lease, { GATEWAY_PUBLISH_REPO: "amd/other" }),
+    { ok: false, reason: "publish_repo_mismatch", repo: "", remote: "", ref: "" },
+  );
+  assert.deepEqual(
+    publishDestFrom(
+      { egress: [{ audience: "github", scopes: ["repo.push"], repo: "from-catalog", remote: "origin", ref: "main" }] },
+      { GATEWAY_PUBLISH_REPO: "from-env", GATEWAY_PUBLISH_REMOTE: "origin", GATEWAY_PUBLISH_REF: "main" },
+    ),
+    { ok: false, reason: "publish_repo_mismatch", repo: "", remote: "", ref: "" },
+  );
+  assert.equal(publishDestFrom({ egress: [] }, { GATEWAY_PUBLISH_REPO: "amd/foo" }).ok, false);
   assert.equal(publishDestFrom({ egress: [] }, {}).ok, false);
   assert.equal(argvMatchesGrant({ remote: "", ref: "", argvRemote: false, argvRef: false }, { remote: "origin", ref: "main" }), true);
   assert.equal(argvMatchesGrant({ remote: "origin", ref: "main", argvRemote: true, argvRef: true }, { remote: "origin", ref: "main" }), true);
@@ -658,6 +677,7 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
       forwarded += 1;
       assert.equal(ticket, "tkt_test");
       assert.equal(ticket.includes("must-not-unseal"), false);
+      assert.equal(ctx.remote, "https://github.com/amd/foo.git");
       assert.equal(ctx.sha, sha);
       assert.equal(ctx.expected_old, ZERO_OID);
       return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };

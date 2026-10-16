@@ -5,15 +5,13 @@
 
 // Halo: GitHub App installation token through the credential proxy.
 // Row 1 fail-closed: PAT-only must exit before listen.
-// Catalog dest fetch must succeed. A private same-org repo the App is not
-// installed on must 404 on the read (not a generic git fail; public repos
-// are invalid negatives).
-// Row 6: POST /invalidate-installation-token then fetch again — invalidation
-// standing in for expiry. Halo shows 401 → remint once → success. The second
-// 401 refusal is the stub unit test only (uninstalling the App would tear
-// down the other rows).
-// Dest hostname the proxy sees is literal github.com. Do not use a public
-// repo as the scope-deny target.
+// Catalog dest fetch must succeed. GITHUB_APP_SCOPE_DENY_REMOTE must be a
+// second private repo on the same installation, omitted from repository_ids
+// (a repo the App is not installed on is the installation boundary, which
+// exists with or without repository_ids). Public repos are invalid negatives.
+// Invalidation: POST /invalidate-installation-token then fetch again with a
+// ticket — 401 on the ticketed hop remints once. Anonymous git 401 must not
+// mint. Dest hostname the proxy sees is literal github.com.
 
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";

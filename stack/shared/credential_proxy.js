@@ -10,8 +10,10 @@
 // private key is still standing.
 //
 // Fetch and push share one installation token (contents:write on the read
-// leg is a choice). 401 remints once per hop; a second 401 refuses (no spin).
-// 403/404 is out of scope and does not remint.
+// leg is a choice). Ticketed 401 remints once per hop; a second 401 refuses
+// (no spin). Anonymous 401 is git's first Basic probe and does not remint.
+// 403/404 is out of scope and does not remint. A mint failure refuses the
+// in-flight request; it does not forward anonymously or with a stale secret.
 //
 // /ticket, /revoke, and /invalidate-installation-token are unix-socket
 // (mode 0600) only. The git hop is TCP loopback /tls/github.com. A ticket is
@@ -159,7 +161,9 @@ function hopSafeHeaders(reqHeaders, { host, authorization }) {
 }
 
 const MAX_HOP_BODY = 32 * 1024 * 1024;
+export const HOP_TIMEOUT_MS = 120_000;
 export const INVALIDATE_INSTALLATION_TOKEN_PATH = "/invalidate-installation-token";
+const MINT_REFUSE_STATUS = 502;
 
 function readHopBody(req) {
   return new Promise((resolve, reject) => {
@@ -182,6 +186,7 @@ function readHopBody(req) {
 export function gitHttpsUpstream(spec) {
   return new Promise((resolve) => {
     const payload = spec.body && spec.body.length ? spec.body : null;
+    const streamTo = spec.streamTo;
     const req = https.request(
       {
         protocol: spec.protocol || "https:",
@@ -192,16 +197,28 @@ export function gitHttpsUpstream(spec) {
         headers: spec.headers,
       },
       (res) => {
+        const headers = { ...res.headers };
+        delete headers.connection;
+        const status = res.statusCode || 0;
+        // 401 is buffered: hopWithRemint may remint and replay. Anything else
+        // streams so a pack fetch does not sit in the proxy heap.
+        if (status !== 401 && streamTo && !streamTo.headersSent) {
+          delete headers["transfer-encoding"];
+          streamTo.writeHead(status, headers);
+          res.pipe(streamTo);
+          res.on("end", () => resolve({ status, headers, body: Buffer.alloc(0), streamed: true }));
+          res.on("error", () => resolve({ status: 502, headers: {}, body: Buffer.alloc(0) }));
+          return;
+        }
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
-          const headers = { ...res.headers };
-          delete headers.connection;
-          resolve({ status: res.statusCode || 0, headers, body: Buffer.concat(chunks) });
+          resolve({ status, headers, body: Buffer.concat(chunks) });
         });
       },
     );
     req.on("error", () => resolve({ status: 502, headers: {}, body: Buffer.alloc(0) }));
+    req.setTimeout(HOP_TIMEOUT_MS, () => req.destroy(new Error("timeout")));
     req.end(payload);
   });
 }
@@ -216,7 +233,16 @@ function writeHop(res, out) {
   res.end(body);
 }
 
-/** One remint on 401, then refuse. 403/404 does not remint. */
+function mintRefuse(reason) {
+  const text = `${String(reason || "github_app_mint")}\n`;
+  return {
+    status: MINT_REFUSE_STATUS,
+    headers: { "content-type": "text/plain", "content-length": Buffer.byteLength(text) },
+    body: Buffer.from(text),
+  };
+}
+
+/** Ticketed 401 remints once, then refuse. Anonymous 401 does not remint. */
 export async function hopWithRemint({
   vault,
   handle,
@@ -225,6 +251,7 @@ export async function hopWithRemint({
   spec,
   body,
   authorizationHeader,
+  streamTo,
 } = {}) {
   let authorization = swapAuthHeader(authorizationHeader, vault);
   if (authorizationHeader && !authorization) {
@@ -234,15 +261,16 @@ export async function hopWithRemint({
   let reminted = false;
   for (;;) {
     const headers = hopSafeHeaders(spec.headers, { host: spec.hostname, authorization });
-    const out = await upstream({ ...spec, headers, body, method: spec.method });
+    const out = await upstream({ ...spec, headers, body, method: spec.method, streamTo });
+    if (out?.streamed) return out;
     const status = out?.status || 0;
-    if (status !== 401 || reminted || !minter) return out;
+    if (status !== 401 || reminted || !minter || !authorization) return out;
     reminted = true;
     const minted = await minter.mint({ force: true });
-    if (!minted?.ok || !minted.token) return out;
+    if (!minted?.ok || !minted.token) return mintRefuse(minted?.reason);
     vault.put(handle, minted.token);
     authorization = swapAuthHeader(authorizationHeader, vault);
-    if (!authorization) return out;
+    if (!authorization) return mintRefuse("github_app_mint");
   }
 }
 
@@ -367,14 +395,28 @@ function handleProxy(req, res, vault, pipeUpstreamFn, hop = {}) {
     headers: req.headers,
   };
   if (hop.minter || hop.requestUpstream) {
+    if (!req.headers.authorization) {
+      // Git's first Basic probe has no ticket. No remint, nothing to replay.
+      pipeUpstreamFn(req, res, {
+        ...spec,
+        headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: null }),
+      });
+      return null;
+    }
+    const swapped = swapAuthHeader(req.headers.authorization, vault);
+    if (!swapped) {
+      res.writeHead(401);
+      res.end();
+      return null;
+    }
     return (async () => {
       let body = Buffer.alloc(0);
       try {
         body = await readHopBody(req);
       } catch {
         if (!res.headersSent) {
-          res.writeHead(413);
-          res.end();
+          res.writeHead(413, { "content-type": "text/plain" });
+          res.end("body_too_large\n");
         }
         return;
       }
@@ -386,7 +428,9 @@ function handleProxy(req, res, vault, pipeUpstreamFn, hop = {}) {
         spec,
         body,
         authorizationHeader: req.headers.authorization,
+        streamTo: hop.requestUpstream ? null : res,
       });
+      if (out?.streamed) return;
       writeHop(res, out);
     })();
   }

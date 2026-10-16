@@ -5,27 +5,32 @@
 // GitHub App installation tokens for the credential proxy. repository_ids is
 // fail-open at GitHub if omitted — this module refuses that. The numeric id is
 // authored on the catalog row; this file never resolves an id from a URL, lease,
-// or argv. GET /repositories/{id} with the App JWT checks full_name against the
-// catalog string (rename/transfer drift refuses). That GET+POST is a new
-// availability coupling: a GitHub outage or rate-limited JWT fails a mint that
-// a standing PAT would have unwrapped. id→full_name is cached for the token
-// TTL so both die together.
+// or argv. The mint 201 is the pin: repositories[] is this token's actual
+// scope (exactly one entry, catalog id and name), and permissions.contents
+// must be write. Absent repositories[] is an unscoped token — GitHub confirming
+// the fail-open — and is DELETE + refuse. The App JWT is not used on general
+// repository endpoints.
 //
 // One mint for fetch and push: the token carries contents:write on the read
 // leg by choice (simpler, one expiry). Blast radius is installation-scoped,
-// repo-pinned, one hour — not "no standing credential." The App private key is
-// still standing, same uid as the gateway.
+// repo-pinned, permission-pinned, one hour — not "no standing credential."
+// The App private key is still standing, same uid as the gateway, and still
+// sits in the Node heap after load; a mode-600 key file is a reduction, not
+// elimination (/proc/pid/environ is captured at exec).
 //
 // 401 after DELETE /installation/token is invalidation standing in for expiry
 // (GitHub will not mint a shorter token). Remint is once per hop attempt.
+// A hung mint must not wedge the proxy: githubApi times out.
 
 import https from "node:https";
 import { createSign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 
 export const GITHUB_APP_API_HOST = "api.github.com";
 export const GITHUB_APP_API_VERSION = "2022-11-28";
 export const GITHUB_APP_USER_AGENT = "gas-credential-proxy";
+export const GITHUB_API_TIMEOUT_MS = 15_000;
+export const GITHUB_HTTPS_REMOTE_PREFIX = "https://github.com/";
 
 const STANDING_ENV = Object.freeze([
   "GITHUB_PAT",
@@ -58,16 +63,83 @@ export function namesMatch(a, b) {
   return Boolean(x) && x === y;
 }
 
+function stripGitDecorations(value) {
+  let s = String(value || "").trim();
+  s = s.replace(/\/+$/g, "");
+  s = s.replace(/\.git$/i, "");
+  s = s.replace(/\/+$/g, "");
+  return s;
+}
+
+/** Lowercase owner/name, or empty if the string is not a github.com dest. */
+export function canonicalGithubNwo(value) {
+  const s = stripGitDecorations(value);
+  if (!s) return "";
+  const direct = catalogFullName(s);
+  if (direct) return direct.toLowerCase();
+  let owner = "";
+  let name = "";
+  const https = s.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)$/i);
+  const ssh = s.match(/^git@github\.com:([^/]+)\/([^/]+)$/i);
+  const sshUrl = s.match(/^ssh:\/\/git@github\.com\/([^/]+)\/([^/]+)$/i);
+  if (https) {
+    owner = https[1];
+    name = https[2];
+  } else if (ssh) {
+    owner = ssh[1];
+    name = ssh[2];
+  } else if (sshUrl) {
+    owner = sshUrl[1];
+    name = sshUrl[2];
+  }
+  const nwo = catalogFullName(`${owner}/${name}`);
+  return nwo ? nwo.toLowerCase() : "";
+}
+
+/** Catalog nwo → git remote. Non-nwo dests (local probes) pass through. */
+export function gitRemoteForCatalogRepo(repo) {
+  const nwo = catalogFullName(repo);
+  if (nwo) return `${GITHUB_HTTPS_REMOTE_PREFIX}${nwo}.git`;
+  return String(repo || "").trim();
+}
+
+export function publishRepoAgrees(catalogRepo, envRepo) {
+  const catalog = String(catalogRepo || "").trim();
+  const env = String(envRepo || "").trim();
+  if (!env) return true;
+  const a = canonicalGithubNwo(catalog);
+  const b = canonicalGithubNwo(env);
+  if (a && b) return a === b;
+  return catalog === env;
+}
+
 export function scrubStandingGithubEnv(env = process.env) {
   for (const key of STANDING_ENV) delete env[key];
   return env;
 }
 
+function readKeyFile(file) {
+  try {
+    const st = lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) return "";
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) return "";
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
 export function readGithubAppPrivateKey(env = process.env) {
-  let pem = String(env.GITHUB_APP_PRIVATE_KEY || "").trim();
-  if (pem) pem = pem.replace(/\\n/g, "\n");
   const file = String(env.GITHUB_APP_PRIVATE_KEY_FILE || "").trim();
-  if (!pem && file) pem = readFileSync(file, "utf8");
+  let pem = "";
+  if (file) {
+    pem = readKeyFile(file);
+  } else {
+    pem = String(env.GITHUB_APP_PRIVATE_KEY || "").trim();
+    if (pem) pem = pem.replace(/\\n/g, "\n");
+  }
+  // Unset is a reduction. /proc/pid/environ is captured at exec; the PEM
+  // remains in the Node heap for the process lifetime.
   delete env.GITHUB_APP_PRIVATE_KEY;
   return String(pem || "").trim();
 }
@@ -115,6 +187,7 @@ export async function githubApi({
   auth,
   body = null,
   fetchImpl = null,
+  timeoutMs = GITHUB_API_TIMEOUT_MS,
 } = {}) {
   if (typeof fetchImpl === "function") {
     return fetchImpl({ method, path, auth, body });
@@ -153,6 +226,7 @@ export async function githubApi({
       },
     );
     req.on("error", () => resolve({ status: 0, json: null, body: Buffer.alloc(0) }));
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout")));
     req.end(payload);
   });
 }
@@ -179,6 +253,34 @@ export function repositoryIdsOnCatalog(ids, catalogRepositoryId) {
   return { ok: true, reason: null };
 }
 
+/** 201 body is the pin. Token is returned on failure so the caller can DELETE it. */
+export function pinMintedInstallation({ json, catalogRepositoryId, catalogRepo } = {}) {
+  const token = String(json?.token || "").trim();
+  const expiresAt = Date.parse(String(json?.expires_at || "")) || 0;
+  if (!token || !expiresAt) {
+    return { ok: false, reason: "github_app_mint", token: "", expiresAt: 0, fullName: "" };
+  }
+  const repos = json?.repositories;
+  if (!Array.isArray(repos) || repos.length === 0) {
+    return { ok: false, reason: "repository_unscoped", token, expiresAt, fullName: "" };
+  }
+  if (repos.length !== 1) {
+    return { ok: false, reason: "repository_id_name_mismatch", token, expiresAt, fullName: "" };
+  }
+  const wantId = parseRepositoryId(catalogRepositoryId);
+  const wantName = catalogFullName(catalogRepo);
+  const gotId = parseRepositoryId(repos[0]?.id);
+  const gotName = catalogFullName(repos[0]?.full_name);
+  if (wantId == null || !wantName || gotId !== wantId || !namesMatch(gotName, wantName)) {
+    return { ok: false, reason: "repository_id_name_mismatch", token, expiresAt, fullName: gotName };
+  }
+  const contents = String(json?.permissions?.contents || "").trim().toLowerCase();
+  if (contents !== "write") {
+    return { ok: false, reason: "contents_write_required", token, expiresAt, fullName: gotName };
+  }
+  return { ok: true, reason: null, token, expiresAt, fullName: gotName };
+}
+
 export async function mintInstallationToken({
   appId,
   installationId,
@@ -188,69 +290,46 @@ export async function mintInstallationToken({
   catalogRepo,
   nowMs = Date.now(),
   fetchImpl = null,
-  nameCache = null,
 } = {}) {
   const parsed = repositoryIdsRequired(repositoryIds);
-  if (!parsed.ok) return { ok: false, reason: parsed.reason, token: null, expiresAt: 0, fullName: "", nameCache: null };
+  if (!parsed.ok) return { ok: false, reason: parsed.reason, token: null, expiresAt: 0, fullName: "" };
   const onCatalog = repositoryIdsOnCatalog(parsed.ids, catalogRepositoryId);
   if (!onCatalog.ok) {
-    return { ok: false, reason: onCatalog.reason, token: null, expiresAt: 0, fullName: "", nameCache: null };
+    return { ok: false, reason: onCatalog.reason, token: null, expiresAt: 0, fullName: "" };
   }
   const wantName = catalogFullName(catalogRepo);
   if (!wantName) {
-    return { ok: false, reason: "repository_id_name_mismatch", token: null, expiresAt: 0, fullName: "", nameCache: null };
+    return { ok: false, reason: "repository_id_name_mismatch", token: null, expiresAt: 0, fullName: "" };
   }
   const jwt = signAppJwt(appId, privateKey, nowMs);
   if (!jwt) {
-    return { ok: false, reason: "github_app_config", token: null, expiresAt: 0, fullName: "", nameCache: null };
-  }
-  const id = parsed.ids[0];
-  let fullName = "";
-  let nextCache = nameCache;
-  const cacheHit =
-    nameCache &&
-    parseRepositoryId(nameCache.id) === id &&
-    namesMatch(nameCache.full_name, wantName) &&
-    Number(nameCache.until) > nowMs;
-  if (cacheHit) {
-    fullName = nameCache.full_name;
-  } else {
-    const looked = await githubApi({
-      method: "GET",
-      path: `/repositories/${id}`,
-      auth: `Bearer ${jwt}`,
-      fetchImpl,
-    });
-    if (looked.status === 0) {
-      return { ok: false, reason: "github_app_unavailable", token: null, expiresAt: 0, fullName: "", nameCache: null };
-    }
-    fullName = catalogFullName(looked.json?.full_name);
-    if (!namesMatch(fullName, wantName)) {
-      return {
-        ok: false,
-        reason: "repository_id_name_mismatch",
-        token: null,
-        expiresAt: 0,
-        fullName,
-        nameCache: null,
-      };
-    }
+    return { ok: false, reason: "github_app_config", token: null, expiresAt: 0, fullName: "" };
   }
   const posted = await githubApi({
     method: "POST",
     path: `/app/installations/${installationId}/access_tokens`,
     auth: `Bearer ${jwt}`,
-    body: { repository_ids: parsed.ids },
+    body: { repository_ids: parsed.ids, permissions: { contents: "write" } },
     fetchImpl,
   });
-  const token = String(posted.json?.token || "").trim();
-  const expiresAt = Date.parse(String(posted.json?.expires_at || "")) || 0;
-  if (posted.status < 200 || posted.status >= 300 || !token || !expiresAt) {
-    const reason = posted.status === 0 ? "github_app_unavailable" : "github_app_mint";
-    return { ok: false, reason, token: null, expiresAt: 0, fullName, nameCache: null };
+  if (posted.status === 0) {
+    return { ok: false, reason: "github_app_unavailable", token: null, expiresAt: 0, fullName: "" };
   }
-  nextCache = { id, full_name: fullName, until: expiresAt };
-  return { ok: true, reason: null, token, expiresAt, fullName, nameCache: nextCache };
+  if (posted.status < 200 || posted.status >= 300) {
+    return { ok: false, reason: "github_app_mint", token: null, expiresAt: 0, fullName: "" };
+  }
+  const pinned = pinMintedInstallation({
+    json: posted.json,
+    catalogRepositoryId,
+    catalogRepo: wantName,
+  });
+  if (!pinned.ok) {
+    if (pinned.token) {
+      await invalidateInstallationToken(pinned.token, { fetchImpl });
+    }
+    return { ok: false, reason: pinned.reason, token: null, expiresAt: 0, fullName: pinned.fullName || "" };
+  }
+  return { ok: true, reason: null, token: pinned.token, expiresAt: pinned.expiresAt, fullName: pinned.fullName };
 }
 
 export async function invalidateInstallationToken(token, { fetchImpl = null } = {}) {
@@ -277,7 +356,8 @@ export class GithubAppMinter {
   #now;
   #token = "";
   #tokenUntil = 0;
-  #nameCache = null;
+  #mintGeneration = 0;
+  #mintChain = Promise.resolve();
 
   constructor({
     appId,
@@ -302,16 +382,29 @@ export class GithubAppMinter {
   }
 
   async mint({ force = false } = {}) {
+    const queuedGeneration = this.#mintGeneration;
+    const job = this.#mintChain.then(() => this.#mintLocked({ force, queuedGeneration }));
+    this.#mintChain = job.then(
+      () => {},
+      () => {},
+    );
+    return job;
+  }
+
+  async #mintLocked({ force, queuedGeneration }) {
     const nowMs = this.#now();
-    if (!force && this.#token && this.#tokenUntil > nowMs + 60_000) {
-      return { ok: true, reason: null, token: this.#token };
+    if (this.#token && this.#tokenUntil > nowMs + 60_000) {
+      if (!force) return { ok: true, reason: null, token: this.#token };
+      // Concurrent waiters queued before this successful mint reuse it.
+      // Sequential force after that mint has queuedGeneration === current.
+      if (this.#mintGeneration > queuedGeneration) {
+        return { ok: true, reason: null, token: this.#token };
+      }
     }
     if (this.#repositoryId == null) {
       return { ok: false, reason: "repository_ids_required", token: null };
     }
-    this.#token = "";
-    this.#tokenUntil = 0;
-    this.#nameCache = null;
+    const previous = this.#token;
     const minted = await mintInstallationToken({
       appId: this.#appId,
       installationId: this.#installationId,
@@ -321,12 +414,14 @@ export class GithubAppMinter {
       catalogRepo: this.#catalogRepo,
       nowMs,
       fetchImpl: this.#fetchImpl,
-      nameCache: this.#nameCache,
     });
     if (!minted.ok) return { ok: false, reason: minted.reason, token: null };
     this.#token = minted.token;
     this.#tokenUntil = minted.expiresAt;
-    this.#nameCache = minted.nameCache;
+    this.#mintGeneration += 1;
+    if (previous && previous !== minted.token) {
+      await invalidateInstallationToken(previous, { fetchImpl: this.#fetchImpl });
+    }
     return { ok: true, reason: null, token: minted.token };
   }
 
