@@ -20,28 +20,16 @@ set -euo pipefail
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CSI="$(dirname "$(dirname "$HALO_DIR")")"   # .../stack (halo lives under platforms/)
 source "$HALO_DIR/env.sh"
+# Go, AXIS_REPO and AXIS_REF are pinned there; override from the environment.
+source "$HALO_DIR/versions.env"
 
-GO_VERSION="${GO_VERSION:-1.26.4}"
-# Build AXIS from a pinned, validated ref so the build is reproducible and never
-# tracks a moving branch. Override with AXIS_REF/AXIS_REPO.
-#
-# IMPORTANT: the ReadOnly envelope policy requires the `workspace_read_only`
-# FilesystemPolicy flag, which stock ROCm/axis (<=0.3.5) does NOT have — it always
-# grants the cwd read-write and rejects a read-only {workspace}. The flag is added
-# by the fork below (ROCm/axis PR #40, not yet merged upstream). We default to that
-# fork + its head commit so ReadOnly containment works out of the box. Once PR #40
-# merges, switch AXIS_REPO back to https://github.com/ROCm/axis.git and bump AXIS_REF.
-#     PR:     https://github.com/ROCm/axis/pull/40
-#     branch: feature/workspace-read-only
-AXIS_REPO="${AXIS_REPO:-https://github.com/amd-balatoth/axis.git}"
-AXIS_REF="${AXIS_REF:-b121cf7bf6cbeabdf88208285ab4032b9dd31acc}"
 say(){ printf '\n\033[1;36m[halo-setup]\033[0m %s\n' "$*"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 
 mkdir -p "$HALO_TOOLS"/{repos,bin,gopath,gocache}
 chmod 755 "$HALO_TOOLS" "$HALO_TOOLS/bin"   # axis rejects a group/world-writable launcher dir
 
-have node || { echo "FATAL: node not found (expected via nvm)"; exit 2; }
+have node || { echo "FATAL: node not found. Run ./install.sh from the repo root, which installs Node via nvm"; exit 2; }
 # npm ships WITH Node; if it is missing the box has a partial/system Node without
 # npm on PATH. Fail fast here rather than deep inside the first `npm install`.
 have npm || { echo "FATAL: npm not found. Install Node via nvm (bundles npm) so 'npm' is on PATH: https://github.com/nvm-sh/nvm"; exit 2; }
@@ -56,7 +44,7 @@ else say "Go ${GO_VERSION} present"; fi
 go version
 
 # --- Rust ------------------------------------------------------------------
-if ! have cargo; then
+if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
   say "installing Rust (rustup, minimal) -> $HALO_TOOLS/{rustup,cargo}"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
 else say "Rust present"; fi
@@ -70,13 +58,17 @@ fi
 # Always (re)pin to AXIS_REF, even on reruns or when AXIS_REF is overridden, so the
 # working tree matches the pinned commit rather than whatever it happened to be on.
 ( cd "$HALO_TOOLS/repos/axis" \
+  && git remote set-url origin "$AXIS_REPO" \
   && { git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null || git fetch --filter=blob:none origin "$AXIS_REF"; } \
   && git checkout --detach "$AXIS_REF" )
-if [ ! -x "$HALO_TOOLS/bin/axis" ]; then
+# bin/.axis-ref records what the binaries were built from, so a build from
+# another repo or ref is rebuilt rather than kept.
+if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)" != "$AXIS_REPO $AXIS_REF" ]; then
   say "building AXIS (cargo build --release; a few minutes)"
   ( cd "$HALO_TOOLS/repos/axis" && cargo build --release -p axis-cli -p axis-daemon -p axis-sandbox --bins )
   cp "$HALO_TOOLS/repos/axis/target/release/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$HALO_TOOLS/bin/"
   chmod 755 "$HALO_TOOLS/bin/"*
+  echo "$AXIS_REPO $AXIS_REF" > "$HALO_TOOLS/bin/.axis-ref"
 else say "AXIS present ($($HALO_TOOLS/bin/axis --version 2>/dev/null))"; fi
 
 # --- lemonade-sdk (public, fallback build source) --------------------------
@@ -99,7 +91,8 @@ say "running unit tests"
 
 # --- AXIS smoke test -------------------------------------------------------
 say "AXIS smoke test (expect ROCM_OK)"
-axis run --policy "$HALO_DIR/axis-policy-native.yaml" -- bash -c 'echo ROCM_OK' 2>/dev/null | grep -q ROCM_OK \
-  && echo "  AXIS OK" || echo "  AXIS SMOKE FAILED — check policy/perms"
+# A stale axisd under $XDG_RUNTIME_DIR/axis makes `axis run` wait forever.
+timeout 30 axis run --policy "$HALO_DIR/axis-policy-native.yaml" -- bash -c 'echo ROCM_OK' </dev/null 2>/dev/null | grep -q ROCM_OK \
+  && echo "  AXIS OK" || { echo "  AXIS SMOKE FAILED — check policy/perms, or a stale daemon in ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/axis" >&2; exit 1; }
 
 say "DONE. Now:  bash $HALO_DIR/run.sh"
