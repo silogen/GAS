@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 // SQL hop. Operator starts this process with a catalog. The catalog maps
-// slot → bound statement + param schema + dest_root. The unix-socket API
-// accepts a slot index, a resource, and caller params — never statement
-// text, never a DSN. sql/statement/query on the request is sql_not_allowed.
-// dest_root/db/dsn is dest_root_not_allowed. version = ? is refused at
-// catalog load; the statement must use version = version + 1.
+// slot → named op (INSERT seed or UPDATE CAS) + param schema + dest_root.
+// The unix-socket API accepts a slot index, a resource, and caller params —
+// never statement text, never a DSN. sql/statement/query on the request is
+// sql_not_allowed. dest_root/db/dsn is dest_root_not_allowed.
+// Named ops: INSERT is seed-from-absent (from=0, version literal 1, no
+// ON CONFLICT, no expected_version bind). UPDATE is CAS (version =
+// version + 1 WHERE version = ?). RETURNING version must equal from+1;
+// unmatched rolls back — the receipt is not rewritten to match.
 //
 // SQLite cannot put UPDATE … RETURNING in a CTE (RETURNING is not a
 // subquery). Apply is one transaction: UPDATE … RETURNING, then SELECT
@@ -21,16 +24,17 @@
 // not not_found mid-apply — unlike the file applier.
 // Dest schema contract: the catalog statement names the table; every
 // destination table has version and last_lease_id. Reads use that table,
-// not a hardcoded gas_effect. CREATE and INSERT…SELECT are refused at
-// load. Replay identity is grant_id on gas_grant_receipt in the same dest
-// transaction as the UPDATE — SQL has no dest to-hash. A leftover lock is
-// a hint; unknown must not spend a grant. resource is a bound value, never
-// an identifier. prepare() at load is the identifier check (SQLite is the
-// parser). Startup refuses a dest whose sqlite path is AUDIT_DB. Nested
-// dest_root across file and SQL is refused so a file grant cannot rewrite
-// effects.sqlite.
-// last_lease_id is filled from the redeemed ticket (source: applier),
-// not from caller params, and is not the replay key.
+// not a hardcoded gas_effect. CREATE, INSERT…SELECT, and ON CONFLICT are
+// refused at load. Replay identity is ledger grant_id on gas_grant_receipt
+// (resource-matched) in the same dest transaction as the named op — SQL
+// has no dest to-hash. A leftover lock is a hint; unknown must not spend
+// a grant. resource is a bound value, never an identifier. prepare() at
+// load is the identifier check (SQLite is the parser). Sidecars are
+// refused on a held dest dirfd before journal_mode=DELETE. AUDIT_DB is
+// the same inode, not a string spelling. Nested dest_root is held-dirfd
+// walk-up so a file grant cannot rewrite effects.sqlite.
+// last_lease_id is an apply-scoped nonce (source: applier), not the
+// reusable ticket, not a caller param, and not the replay key.
 // One bad catalog row refuses to start (not skip → unknown_slot).
 // Same-uid is not a boundary.
 // SQLite 3.35.0+ (RETURNING).
@@ -44,17 +48,28 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve as pathResolve } from "node:path";
+import { dirname, join, resolve as pathResolve } from "node:path";
 
-import { assertCatalog, isPinnedDestRoot, normalizeEgress, slotOnLease } from "./catalog.js";
+import {
+  assertCatalog,
+  assertHeldCatalogDests,
+  holdDestDir,
+  isPinnedDestRoot,
+  normalizeEgress,
+  slotOnLease,
+} from "./catalog.js";
 import { APPLY_STATUS } from "./effect_grant.js";
 
 const require = createRequire(import.meta.url);
@@ -101,10 +116,41 @@ export function destDbPath(destRoot, dbName = SQL_DB_NAME) {
   return pathResolve(String(destRoot || ""), String(dbName || SQL_DB_NAME));
 }
 
-/** Startup: the SQL dest file must not be the ledger. */
+function destDbHeldSameFile(destRoot, dbName, otherPath) {
+  if (process.platform === "win32") return null;
+  let dirFd = null;
+  let destFd = null;
+  let otherFd = null;
+  try {
+    dirFd = holdDestDir(destRoot);
+    if (dirFd == null) return null;
+    destFd = openSync(`/proc/self/fd/${dirFd}/${dbName}`, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    otherFd = openSync(String(otherPath), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const dest = fstatSync(destFd);
+    const other = fstatSync(otherFd);
+    return dest.dev === other.dev && dest.ino === other.ino;
+  } catch {
+    return null;
+  } finally {
+    for (const fd of [otherFd, destFd, dirFd]) {
+      if (fd == null) continue;
+      try {
+        closeSync(fd);
+      } catch {
+        /* closed */
+      }
+    }
+  }
+}
+
+/** Startup: the SQL dest file must not be the ledger, under any name.
+ *  Live dests compare inodes through a held dirfd. Path equality is only
+ *  a pre-filter when the dest is not on disk yet. */
 export function destIsAuditDb(destRoot, dbName = SQL_DB_NAME, env = process.env) {
   const raw = String(env?.AUDIT_DB || "").trim();
   if (!raw) return false;
+  const held = destDbHeldSameFile(destRoot, dbName, raw);
+  if (held != null) return held;
   return destDbPath(destRoot, dbName) === pathResolve(raw);
 }
 
@@ -134,6 +180,7 @@ function assertBoundStatement(statement, params, slot) {
   if (/^insert\b/i.test(text) && /\bselect\b/i.test(text)) {
     throw new Error(`catalog sql multi_row (${slot})`);
   }
+  if (/\bon\s+conflict\b/i.test(text)) throw new Error(`catalog sql on_conflict (${slot})`);
   if (/^update\b/i.test(text) && !/\bwhere\b/i.test(text)) {
     throw new Error(`catalog sql where (${slot})`);
   }
@@ -153,11 +200,20 @@ function assertBoundStatement(statement, params, slot) {
   if (/^update\b/i.test(text) ? !/last_lease_id\s*=/i.test(text) : !/\blast_lease_id\b/i.test(text)) {
     throw new Error(`catalog sql last_lease_id (${slot})`);
   }
+  if (/^insert\b/i.test(text)) {
+    if (sources.has("precondition")) throw new Error(`catalog sql insert expected_version (${slot})`);
+    if (!/\bvalues\s*\(\s*\?\s*,\s*\?\s*,\s*1\s*,\s*\?\s*\)/i.test(text)) {
+      throw new Error(`catalog sql insert version (${slot})`);
+    }
+  }
   if (/^update\b/i.test(text)) {
     if (!/version\s*=\s*version\s*\+\s*1/i.test(text)) {
       throw new Error(`catalog sql version increment (${slot})`);
     }
-    if (!sources.has("precondition")) throw new Error(`catalog sql expected_version (${slot})`);
+    const wherePart = text.match(/\bwhere\b([\s\S]*)$/i)?.[1] || "";
+    if (!sources.has("precondition") || !/version\s*=\s*\?/i.test(wherePart)) {
+      throw new Error(`catalog sql expected_version (${slot})`);
+    }
   }
   tableFromStatement(text, slot);
   return text;
@@ -186,6 +242,7 @@ export function sqlSlotsFromCatalog(catalog, env = process.env) {
         statement,
         table,
         params: item.params,
+        op: /^insert\b/i.test(statement) ? "insert" : "update",
       });
     }
   }
@@ -228,18 +285,54 @@ function sqliteBindCount(stmt, statement) {
   return (String(statement).match(/\?/g) || []).length;
 }
 
-/** Live dest prepare at load, then close. Do not keep this connection. */
-export function prepareCatalogStatements(slots, Database = loadSqlNative()) {
+function sqlitePathThroughDir(dirFd, destRoot, dbName) {
+  if (dirFd == null) return join(destRoot, dbName);
+  return `/proc/self/fd/${dirFd}/${dbName}`;
+}
+
+function closeFd(fd) {
+  if (fd == null) return;
+  try {
+    closeSync(fd);
+  } catch {
+    /* closed */
+  }
+}
+
+function holdOrThrow(destRoot, slot) {
+  try {
+    return holdDestDir(destRoot);
+  } catch (e) {
+    if (e?.code === "ENOENT") throw new Error(`catalog sql dest missing (${slot})`);
+    if (e?.code === "ENOTDIR") throw new Error(`catalog sql dest not_a_dir (${slot})`);
+    throw new Error(`catalog sql dest symlink (${slot})`);
+  }
+}
+
+/** Live dest prepare at load, then close. Sidecars are refused on the held
+ *  dest dirfd before Database() / journal_mode=DELETE. Do not keep this
+ *  connection. */
+export function prepareCatalogStatements(slots, Database = loadSqlNative(), env = process.env) {
   if (!Database) throw new Error("no_sqlite");
   for (const [slot, row] of slots) {
-    const dbPath = join(row.dest_root, row.db);
+    let dirFd = null;
     let db;
     try {
-      db = new Database(dbPath, { timeout: SQL_BUSY_TIMEOUT_MS, fileMustExist: true });
-    } catch {
-      throw new Error(`catalog sql dest missing (${slot})`);
-    }
-    try {
+      dirFd = holdOrThrow(row.dest_root, slot);
+      const sidecar = refuseSidecarsHeld(dirFd, row.dest_root, row.db);
+      if (sidecar) throw new Error(`catalog sql dest ${sidecar} (${slot})`);
+      if (destIsAuditDb(row.dest_root, row.db, env)) {
+        throw new Error(`catalog sql dest is AUDIT_DB (${slot})`);
+      }
+      try {
+        db = new Database(sqlitePathThroughDir(dirFd, row.dest_root, row.db), {
+          timeout: SQL_BUSY_TIMEOUT_MS,
+          fileMustExist: true,
+        });
+      } catch (e) {
+        if (String(e?.message || e).startsWith("catalog sql")) throw e;
+        throw new Error(`catalog sql dest missing (${slot})`);
+      }
       db.pragma(`busy_timeout = ${SQL_BUSY_TIMEOUT_MS}`);
       db.pragma("journal_mode = DELETE");
       const mode = String(db.pragma("journal_mode")?.[0]?.journal_mode || "").toLowerCase();
@@ -261,10 +354,11 @@ export function prepareCatalogStatements(slots, Database = loadSqlNative()) {
       }
     } finally {
       try {
-        db.close();
+        db?.close();
       } catch {
         /* closed */
       }
+      closeFd(dirFd);
     }
   }
 }
@@ -491,58 +585,74 @@ function refuseSidecars(destRoot, dbName) {
   return null;
 }
 
+/** Sidecars relative to a held dest dirfd. Path lstat is the win32 fallback. */
+function refuseSidecarsHeld(dirFd, destRoot, dbName) {
+  if (dirFd == null) return refuseSidecars(destRoot, dbName);
+  for (const extra of [dbName, `${dbName}-wal`, `${dbName}-shm`, `${dbName}-journal`]) {
+    let fd = null;
+    try {
+      fd = openSync(`/proc/self/fd/${dirFd}/${extra}`, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      if (fstatSync(fd).nlink > 1) return "hardlink";
+    } catch (e) {
+      if (e?.code === "ENOENT") continue;
+      if (e?.code === "ELOOP" || e?.code === "EPERM") return "symlink";
+      try {
+        const st = lstatSync(`/proc/self/fd/${dirFd}/${extra}`);
+        if (st.isSymbolicLink()) return "symlink";
+        if (st.isFile() && st.nlink > 1) return "hardlink";
+      } catch {
+        continue;
+      }
+    } finally {
+      closeFd(fd);
+    }
+  }
+  return null;
+}
+
+function reasonError(reason) {
+  const err = new Error(reason);
+  err.reason = reason;
+  return err;
+}
+
 function openDest(Database, slotRow) {
   const destRoot = slotRow.dest_root;
   const dbName = slotRow.db;
-  const sidecar = refuseSidecars(destRoot, dbName);
-  if (sidecar) {
-    const err = new Error(sidecar);
-    err.reason = sidecar;
-    throw err;
-  }
   let dirFd = null;
   try {
-    if (process.platform !== "win32" && fsConstants.O_DIRECTORY && fsConstants.O_NOFOLLOW) {
-      dirFd = openSync(destRoot, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
-    }
+    dirFd = holdDestDir(destRoot);
   } catch (e) {
-    const err = new Error("symlink");
-    err.reason = "symlink";
-    throw err;
+    throw reasonError(e?.code === "ENOENT" ? "io" : e?.code === "ENOTDIR" ? "not_a_dir" : "symlink");
   }
-  const dbPath = join(destRoot, dbName);
+  const sidecar = refuseSidecarsHeld(dirFd, destRoot, dbName);
+  if (sidecar) {
+    closeFd(dirFd);
+    throw reasonError(sidecar);
+  }
   let db;
   try {
-    db = new Database(dbPath, { timeout: SQL_BUSY_TIMEOUT_MS });
+    db = new Database(sqlitePathThroughDir(dirFd, destRoot, dbName), {
+      timeout: SQL_BUSY_TIMEOUT_MS,
+      fileMustExist: true,
+    });
   } catch (e) {
-    if (dirFd != null) closeSync(dirFd);
-    if (isBusy(e)) {
-      const err = new Error("busy");
-      err.reason = "busy";
-      throw err;
-    }
+    closeFd(dirFd);
+    if (isBusy(e)) throw reasonError("busy");
     throw e;
   }
-  if (dirFd != null) closeSync(dirFd);
   try {
     const ver = String(db.prepare("select sqlite_version() as v").get()?.v || "");
     if (!sqliteVersionAtLeast(ver)) {
-      db.close();
-      const err = new Error("sqlite_version");
-      err.reason = "sqlite_version";
-      throw err;
+      throw reasonError("sqlite_version");
     }
     db.pragma(`busy_timeout = ${SQL_BUSY_TIMEOUT_MS}`);
-    /* DELETE conversion is reliable because this connection is not held across applies. */
+    /* DELETE conversion is reliable because this connection is not held across applies.
+     * Sidecars were refused on the held dirfd before this connection existed. */
     db.pragma("journal_mode = DELETE");
     const modeRows = db.pragma("journal_mode");
     const mode = String(modeRows?.[0]?.journal_mode || "").toLowerCase();
-    if (mode !== "delete") {
-      db.close();
-      const err = new Error("journal_mode");
-      err.reason = "journal_mode";
-      throw err;
-    }
+    if (mode !== "delete") throw reasonError("journal_mode");
     /* Dest table is validated at load prepare, not created here. Receipt
      * table is applier-owned. */
     db.exec(GRANT_RECEIPT_SQL);
@@ -552,42 +662,32 @@ function openDest(Database, slotRow) {
     } catch {
       /* closed */
     }
+    closeFd(dirFd);
     if (e?.reason) throw e;
-    if (isBusy(e)) {
-      const err = new Error("busy");
-      err.reason = "busy";
-      throw err;
-    }
+    if (isBusy(e)) throw reasonError("busy");
     throw e;
   }
-  return db;
+  return { db, dirFd };
 }
 
 function withDest(slotRow, fn) {
   const Database = loadSqlNative();
-  if (!Database) {
-    const err = new Error("no_sqlite");
-    err.reason = "no_sqlite";
-    throw err;
-  }
-  let db;
+  if (!Database) throw reasonError("no_sqlite");
+  let opened;
   try {
-    db = openDest(Database, slotRow);
-    return fn(db);
+    opened = openDest(Database, slotRow);
+    return fn(opened.db);
   } catch (e) {
     if (e?.reason) throw e;
-    if (isBusy(e)) {
-      const err = new Error("busy");
-      err.reason = "busy";
-      throw err;
-    }
+    if (isBusy(e)) throw reasonError("busy");
     throw e;
   } finally {
     try {
-      db?.close();
+      opened?.db?.close();
     } catch {
       /* closed */
     }
+    closeFd(opened?.dirFd);
   }
 }
 
@@ -633,6 +733,52 @@ function reapLock(destRoot) {
   }
 }
 
+/** Complete bytes, fsync, then link into the lock name. Crash between
+ *  create and write cannot leave an empty lock inode. */
+function writeLockExclusive(lockPath, payload) {
+  const dir = dirname(lockPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const body = JSON.stringify(payload);
+  if (process.platform === "win32") {
+    try {
+      writeFileSync(lockPath, body, { flag: "wx", mode: 0o600 });
+      return { ok: true };
+    } catch (e) {
+      if (e?.code === "EEXIST") return { ok: false, reason: "locked" };
+      throw e;
+    }
+  }
+  const tmp = join(dir, `.lock.${randomBytes(8).toString("hex")}`);
+  const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+  try {
+    writeSync(fd, body);
+    try {
+      fsyncSync(fd);
+    } catch {
+      /* some platforms */
+    }
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    linkSync(tmp, lockPath);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* tmp */
+    }
+    if (e?.code === "EEXIST") return { ok: false, reason: "locked" };
+    throw e;
+  }
+  try {
+    unlinkSync(tmp);
+  } catch {
+    /* tmp */
+  }
+  return { ok: true };
+}
+
 function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
   const lockPath = journalPaths(slotRow.dest_root).lock;
   if (!existsSync(lockPath)) return { ok: true, reason: null };
@@ -644,8 +790,12 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
   }
   const raw = readFileSync(lockPath, "utf8");
   const intent = parseLock(raw);
-  if (!intent) return { ok: false, reason: "stale_lock" };
   const age = Date.now() - Number(st.mtimeMs || 0);
+  if (!intent) {
+    if (age < ttlMs) return { ok: false, reason: "stale_lock" };
+    reapLock(slotRow.dest_root);
+    return { ok: true, reason: null };
+  }
   const lockResource = intent.resource || resource;
   const resolved = destGrantApplied(slotRow, intent.grant_id);
   if (resolved.ok && resolved.status === APPLY_STATUS.applied) {
@@ -671,16 +821,31 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
   return { ok: true, reason: null };
 }
 
+function receiptMatchesResource(rec, resource) {
+  return rec && rec.resource === resource;
+}
+
 function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_id, ttlMs }) {
   const destRoot = slotRow.dest_root;
+  if (slotRow.op === "insert" && String(from) !== SQL_EMPTY) {
+    return { ok: false, reason: "unmatched", status: null, source: "applier" };
+  }
   const already = destGrantApplied(slotRow, grant_id);
   if (already.ok && already.status === APPLY_STATUS.applied) {
+    if (!receiptMatchesResource(already, resource)) {
+      return { ok: false, reason: "unmatched", status: null, source: "applier" };
+    }
     const own = readOwnLock(slotRow, grant_id);
     if (own?.ours) reapLock(destRoot);
     return already;
   }
   const lock = handleExistingLock(slotRow, resource, grant_id, from, ttlMs);
-  if (lock.replay) return lock;
+  if (lock.replay) {
+    if (!receiptMatchesResource(lock, resource)) {
+      return { ok: false, reason: "unmatched", status: null, source: "applier" };
+    }
+    return lock;
+  }
   if (!lock.ok) return lock;
   const to = nextVersion(from);
   const intent = {
@@ -696,8 +861,8 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
   };
   const paths = journalPaths(destRoot);
   mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
-  if (existsSync(paths.lock)) return { ok: false, reason: "locked" };
-  writeFileSync(paths.lock, JSON.stringify(intent), { flag: "wx", mode: 0o600 });
+  const locked = writeLockExclusive(paths.lock, intent);
+  if (!locked.ok) return locked;
   appendLeaf(destRoot, intent);
   let out;
   try {
@@ -712,6 +877,9 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
         const prior = grantReceipt(db, grant_id);
         if (prior) {
           db.exec("COMMIT");
+          if (!receiptMatchesResource(prior, resource)) {
+            return { ok: false, reason: "unmatched", status: null };
+          }
           return {
             ok: true,
             reason: null,
@@ -728,6 +896,9 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
           if (isConstraint(e) && grantReceipt(db, grant_id)) {
             db.exec("COMMIT");
             const rec = grantReceipt(db, grant_id);
+            if (!receiptMatchesResource(rec, resource)) {
+              return { ok: false, reason: "unmatched", status: null };
+            }
             return {
               ok: true,
               reason: null,
@@ -755,7 +926,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
         if (rows.length === 1) {
           const ver = String(rows[0].version);
           if (ver !== String(to)) {
-            db.prepare("UPDATE gas_grant_receipt SET to_version = ? WHERE grant_id = ?").run(ver, grant_id);
+            throw Object.assign(new Error("unmatched"), { reason: "unmatched" });
           }
           db.exec("COMMIT");
           return {
@@ -835,6 +1006,9 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
     if (lock?.invalid) return { ok: false, reason: "stale_lock", source: "applier" };
     const applied = destGrantApplied(slotRow, grant_id);
     if (applied.ok && applied.status === APPLY_STATUS.applied) {
+      if (!receiptMatchesResource(applied, resource)) {
+        return { ok: false, reason: "unmatched", status: null, source: "applier" };
+      }
       if (lock?.ours) {
         appendLeaf(slotRow.dest_root, {
           kind: "receipt",
@@ -860,16 +1034,9 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
     }
     const hashed = hashDest(slotRow, resource);
     if (!hashed.ok) return { ...hashed, source: "applier" };
-    if (String(hashed.precondition) !== String(from)) {
-      return {
-        ok: false,
-        reason: "stale",
-        status: APPLY_STATUS.stale,
-        dest_hash: hashed.precondition,
-        source: "applier",
-      };
-    }
-    return { ok: false, reason: "stale_lock", source: "applier" };
+    /* Dest observation is not the caller's `from`. Lock and receipt are
+     * the resolve oracles; unmatched means this grant did not land. */
+    return { ok: false, reason: "unmatched", dest_hash: hashed.precondition, source: "applier" };
   } catch (e) {
     return { ok: false, reason: e?.reason || "io", source: "applier" };
   }
@@ -989,7 +1156,7 @@ async function handle(req, res, ctx) {
       body,
       from,
       grant_id,
-      lease_id: redeemed.lease_id,
+      lease_id: `lse_${randomBytes(16).toString("hex")}`,
       catalog_id: ctx.catalog_id,
       ttlMs: ctx.ttlMs,
     });
@@ -1021,8 +1188,9 @@ export async function startSqlApplier({ catalog, ttlMs = SQL_TICKET_TTL_MS, env 
   if (!loadSqlNative()) return Promise.reject(new Error("no_sqlite"));
   /* One bad sql row throws here. Do not skip it into unknown_slot at apply. */
   const slots = sqlSlotsFromCatalog(catalog, env);
-  /* Opens dest, prepare()s, closes. No handle is kept into listen/apply. */
-  prepareCatalogStatements(slots);
+  assertHeldCatalogDests(catalog);
+  /* Opens dest, prepare()s, closes. Sidecars refused before journal_mode. */
+  prepareCatalogStatements(slots, loadSqlNative(), env);
   if (slots.size === 0) return Promise.reject(new Error("no_sql_slot"));
   const dir = join(tmpdir(), `gas-sql-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });

@@ -26,6 +26,7 @@ import {
   destIsAuditDb,
   sqlApplierResolve,
   provisionSqlDest,
+  sqlSlotsFromCatalog,
   startSqlApplier,
 } from "../shared/sql_applier.js";
 
@@ -75,6 +76,13 @@ function updateEgress(slot, dest_root) {
 if (canonicalSql("CREATE TABLE orders (id int)").reason !== "not_update") fail("create hygiene");
 if (canonicalSql("INSERT INTO gas_effect (resource, body, version, last_lease_id) SELECT 1, 2, 1, 3").reason !== "multi_row") {
   fail("insert select hygiene");
+}
+if (
+  canonicalSql(
+    "INSERT INTO gas_effect (resource, body, version, last_lease_id) VALUES (?, ?, 1, ?) ON CONFLICT(resource) DO UPDATE SET body = 1",
+  ).reason !== "on_conflict"
+) {
+  fail("on conflict hygiene");
 }
 
 const isolate = resolve(process.env.SQL_HALO_ISOLATE || join(STACK, "artifacts", "sql-hop-halo"));
@@ -146,6 +154,65 @@ try {
 } catch (e) {
   if (String(e.message || e).includes("accepted")) throw e;
   if (!String(e.message || e).includes("nested")) fail(`nested file/sql ${e.message || e}`);
+}
+try {
+  assertCatalog({
+    source: "halo-sql-spelling",
+    rows: [
+      {
+        label: "Files",
+        description: "x",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [{ audience: "file", slot: "publish-files", dest_root: "/x/gas" }],
+      },
+      {
+        label: "Sql",
+        description: "x",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [insertEgress("seed-order", "/x//gas/sql"), updateEgress("approve-order", "/x/./gas/sql")],
+      },
+    ],
+  });
+  fail("nested dest_root spelling accepted");
+} catch (e) {
+  if (String(e.message || e).includes("accepted")) throw e;
+  if (!String(e.message || e).includes("nested")) fail(`nested spelling ${e.message || e}`);
+}
+try {
+  sqlSlotsFromCatalog({
+    source: "halo-sql-upsert",
+    rows: [
+      {
+        label: "Upsert",
+        description: "x",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [
+          {
+            audience: "sql",
+            slot: "upsert-order",
+            dest_root: destA,
+            statement:
+              "INSERT INTO gas_effect (resource, body, version, last_lease_id) VALUES (?, ?, 1, ?) ON CONFLICT(resource) DO UPDATE SET body = excluded.body",
+            params: [
+              { name: "resource", source: "dest", type: "text" },
+              { name: "body", source: "caller", type: "text" },
+              { name: "lease", source: "applier", type: "text" },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  fail("on_conflict catalog accepted");
+} catch (e) {
+  if (String(e.message || e).includes("accepted")) throw e;
+  if (!String(e.message || e).includes("on_conflict")) fail(`on_conflict catalog ${e.message || e}`);
 }
 
 const applier = await startSqlApplier({ catalog, env: { AUDIT_DB: join(isolate, "audit.db") } });
@@ -263,6 +330,7 @@ const stale = await applySql({
   body: "next",
   precondition: "0",
   ticketSock: applier.ticketSock,
+  grant_id: "b0".repeat(32),
 });
 if (stale.reason !== "stale" || stale.status !== APPLY_STATUS.stale) fail(`stale ${stale.reason}`);
 if (stale.reason === "busy") fail("stale must not be busy");
@@ -272,6 +340,7 @@ const missing = await applySql({
   body: "x",
   precondition: "0",
   ticketSock: applier.ticketSock,
+  grant_id: "b1".repeat(32),
 });
 if (missing.reason !== "not_found") fail(`not_found ${missing.reason}`);
 if (missing.reason === "stale") fail("not_found collapsed into stale");
@@ -388,11 +457,29 @@ if (!log.includes('"dest_root":') || !log.includes('"catalog_id":') || !log.incl
   fail("journal dest_root/catalog_id");
 }
 
+const noGrant = await applySql({
+  dest: { resource: "fourth", slot: "seed-order" },
+  body: "x",
+  precondition: "0",
+  ticketSock: applier.ticketSock,
+});
+if (noGrant.reason !== "grant_mismatch") fail(`missing grant_id ${noGrant.reason}`);
+
+const insertFrom = await applySql({
+  dest: { resource: "fifth", slot: "seed-order" },
+  body: "x",
+  precondition: "5",
+  ticketSock: applier.ticketSock,
+  grant_id: "b3".repeat(32),
+});
+if (insertFrom.ok || insertFrom.reason !== "unmatched") fail(`insert from ${insertFrom.reason}`);
+
 symlinkSync(destB, join(destA, "effects.sqlite-wal"));
 const viaWal = await applySql({
   dest: { resource: "third", slot: "seed-order" },
   body: "x",
   ticketSock: applier.ticketSock,
+  grant_id: "b2".repeat(32),
 });
 if (viaWal.ok || viaWal.reason !== "symlink") fail(`wal sidecar ${viaWal.reason}`);
 
