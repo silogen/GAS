@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"ovmm/guest"
 )
 
 // runSwebench runs the gold-patch session of one SWE-bench instance in fresh
@@ -43,38 +45,29 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 				errs = append(errs, err.Error())
 				return
 			}
-			defer g.close()
-			res["disk_prep_ms"], res["boot_to_hello_ms"] = g.diskMs, g.bootMs
+			defer g.Close()
+			res["disk_prep_ms"], res["boot_to_hello_ms"] = g.DiskMs, g.BootMs
 			lease := "L-swebench"
-			work := guestWork + "/" + lease
-			n := 0
-			id := func() string { n++; return fmt.Sprintf("r%d", n) }
+			work := guest.Workspace + "/" + lease
 			var calls []map[string]any
 			for i, s := range steps {
 				t := time.Now()
 				if i == 0 {
 					ti := time.Now()
-					if err := importTar(g.conn, g.r, id(), lease, ws); err != nil {
+					if _, err := g.Import(lease, ws); err != nil {
 						errs = append(errs, "import: "+err.Error())
 						return
 					}
 					res["import_ms"] = ms(time.Since(ti))
 				}
-				var out struct {
-					Status   string `json:"status"`
-					ExitCode int    `json:"exit_code"`
-					Stdout   string `json:"stdout"`
-					Stderr   string `json:"stderr"`
-				}
-				must(writeJSON(g.conn, map[string]any{"operation": "exec", "version": 1, "request_id": id(),
-					"argv": []string{"bash", "-c", s.cmd}, "cwd": work, "env": map[string]string{}, "timeout_ms": 300000, "policy": policy}))
-				if err := readJSON(g.r, &out); err != nil {
+				out, err := g.Exec([]string{"bash", "-c", s.cmd}, work, nil, 300*time.Second, policy)
+				if err != nil {
 					errs = append(errs, s.name+": "+err.Error())
 					return
 				}
 				calls = append(calls, map[string]any{"name": s.name, "ms": ms(time.Since(t))})
-				if out.Status != "executed" || out.ExitCode != 0 {
-					errs = append(errs, fmt.Sprintf("%s: status=%s exit=%d %s", s.name, out.Status, out.ExitCode, trunc(out.Stderr+out.Stdout, 300)))
+				if out.ExitCode != 0 {
+					errs = append(errs, fmt.Sprintf("%s: exit=%d %s", s.name, out.ExitCode, trunc(out.Stderr+out.Stdout, 300)))
 				}
 				if strings.HasPrefix(s.name, "run_tests") {
 					lines := strings.Split(strings.TrimSpace(out.Stdout), "\n")
@@ -83,7 +76,7 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 			}
 			res["calls"] = calls
 			te := time.Now()
-			body, err := exportTar(g.conn, g.r, id(), lease)
+			body, err := g.Export(lease, 64<<20)
 			if err != nil {
 				errs = append(errs, "export: "+err.Error())
 				return
@@ -94,7 +87,6 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 			if !ok {
 				errs = append(errs, "export does not carry the patch")
 			}
-			writeJSON(g.conn, map[string]any{"operation": "shutdown", "version": 1, "request_id": id()})
 		}()
 		res["errors"] = errs
 		b, _ := json.Marshal(res)

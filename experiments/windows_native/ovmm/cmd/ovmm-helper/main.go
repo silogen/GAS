@@ -1,0 +1,629 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//go:build windows
+
+// ovmm-helper is an experimental Windows stand-in for sandbox-helper: it
+// serves the helper's control protocol (sandbox-protocol/src/control.rs) on a
+// named pipe and runs each sandbox as an OpenVMM microVM booting the
+// unmodified GAS guest. The gateway's isolation_sandbox client connects to it
+// unchanged with SANDBOX_SOCKET=\\.\pipe\<name>.
+//
+// It is a feasibility probe for the Vmm / RunnerTransport / PeerAuth split in
+// MULTIPLATFORM.md, not a supported helper: no snapshot template, no idle
+// reaper, no lease epochs, no state recovery across restarts.
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+
+	"ovmm/guest"
+	"ovmm/hostfs"
+)
+
+const (
+	protocolVersion = 1
+	maxRequestBytes = 8 << 20
+	maxTimeoutMs    = 30 * 60 * 1000
+	syncAttempts    = 3
+)
+
+var (
+	pipeName    = flag.String("pipe", "", `pipe name (default \\.\pipe\gas-sandbox-<user>)`)
+	imageDir    = flag.String("dir", ".", "dir with openvmm.exe, vmlinux-6.18, rootfs.ext4, workspace.ext4")
+	vmRoot      = flag.String("vms", "", "per-VM state dir; keep it short, AF_UNIX allows 107 bytes (default <dir>\\vms)")
+	roots       = flag.String("roots", "", "workspace roots, ';'-separated: workspace_source must be below one")
+	exportDir   = flag.String("exports", "", "where export writes copies (default <dir>\\exports)")
+	maxSessions = flag.Int("max-sandboxes", 8, "concurrent sandboxes")
+	maxBytes    = flag.Int64("max-export-bytes", 1<<30, "import/export size limit")
+	mem         = flag.String("mem", "1G", "guest memory")
+	vcpus       = flag.Int("vcpus", 2, "guest vCPUs")
+	syncMode    = flag.String("sync", "swap", "sync_back: swap (whole tree, two renames, as on Linux) or inplace (changed files only)")
+)
+
+type helper struct {
+	img       guest.Image
+	digests   map[string]string
+	owner     *windows.SID
+	roots     []string
+	vms       string
+	exports   string
+	mu        sync.Mutex
+	sandboxes map[string]*sandbox
+}
+
+type sandbox struct {
+	handle map[string]any
+	g      *guest.Guest
+	source string // "" when created without a workspace_source
+	tree   sync.Mutex
+}
+
+type apiError struct{ kind, msg string }
+
+func (e *apiError) Error() string { return e.kind + ": " + e.msg }
+
+func invalid(f string, a ...any) error     { return &apiError{"invalid_request", fmt.Sprintf(f, a...)} }
+func notFound(f string, a ...any) error    { return &apiError{"not_found", fmt.Sprintf(f, a...)} }
+func rejected(f string, a ...any) error    { return &apiError{"rejected", fmt.Sprintf(f, a...)} }
+func unavailable(f string, a ...any) error { return &apiError{"unavailable", fmt.Sprintf(f, a...)} }
+
+func main() {
+	flag.Parse()
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	dir, err := filepath.Abs(*imageDir)
+	fatal(err)
+	sid, err := currentUser()
+	fatal(err)
+	h := &helper{img: guest.ImageIn(dir), owner: sid, sandboxes: map[string]*sandbox{},
+		vms: orDefault(*vmRoot, filepath.Join(dir, "vms")), exports: orDefault(*exportDir, filepath.Join(dir, "exports"))}
+	h.img.Mem, h.img.VCPUs = *mem, *vcpus
+	for _, r := range strings.Split(*roots, ";") {
+		if r = strings.TrimSpace(r); r != "" {
+			real, err := filepath.EvalSymlinks(r)
+			fatal(err)
+			h.roots = append(h.roots, real)
+		}
+	}
+	if len(h.roots) == 0 {
+		fatal(errors.New("-roots is required"))
+	}
+	if *syncMode != "swap" && *syncMode != "inplace" {
+		fatal(fmt.Errorf("-sync %q: want swap or inplace", *syncMode))
+	}
+	if n := len(filepath.Join(h.vms, "s000-sbx-0123456789abcdef", "vsock")) + 45; n > 107 {
+		fatal(fmt.Errorf("-vms %s makes vsock paths of %d bytes; AF_UNIX allows 107", h.vms, n))
+	}
+	fatal(os.MkdirAll(h.vms, 0o755))
+	fatal(os.MkdirAll(h.exports, 0o755))
+	h.digests = map[string]string{}
+	for key, path := range map[string]string{"kernel_sha256": h.img.Kernel, "rootfs_sha256": h.img.Rootfs} {
+		h.digests[key], err = sha256File(path)
+		fatal(err)
+	}
+
+	name := *pipeName
+	if name == "" {
+		u, err := user.Current()
+		fatal(err)
+		name = `\\.\pipe\gas-sandbox-` + sanitize(filepath.Base(u.Username))
+	}
+	ln, err := winio.ListenPipe(name, &winio.PipeConfig{SecurityDescriptor: pipeSDDL(sid), InputBufferSize: 1 << 16, OutputBufferSize: 1 << 16})
+	fatal(err)
+	log.Printf("listening on %s for %s; image kernel %.12s rootfs %.12s", name, sid, h.digests["kernel_sha256"], h.digests["rootfs_sha256"])
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Printf("accept: %v", err)
+			continue
+		}
+		go h.serve(conn)
+	}
+}
+
+func (h *helper) serve(conn net.Conn) {
+	defer conn.Close()
+	peer, pid, err := peerSID(conn)
+	if err != nil || !windows.EqualSid(peer, h.owner) {
+		log.Printf("refused client pid %d: %v", pid, err)
+		writeResponse(conn, nil, &apiError{"rejected", "caller is not the helper's user"})
+		return
+	}
+	line, err := bufio.NewReaderSize(io.LimitReader(conn, maxRequestBytes+1), 1<<16).ReadBytes('\n')
+	if err != nil && !(errors.Is(err, io.EOF) && len(line) > 0) {
+		writeResponse(conn, nil, invalid("request: %v", err))
+		return
+	}
+	var req struct {
+		Version int             `json:"version"`
+		Op      json.RawMessage `json:"op"`
+	}
+	if err := json.Unmarshal(line, &req); err != nil {
+		writeResponse(conn, nil, invalid("request: %v", err))
+		return
+	}
+	if req.Version != protocolVersion {
+		writeResponse(conn, nil, &apiError{"unsupported_version", fmt.Sprintf("version %d", req.Version)})
+		return
+	}
+	start := time.Now()
+	op, body, err := h.dispatch(req.Op)
+	log.Printf("pid %d %s %.1f ms err=%v", pid, op, float64(time.Since(start).Microseconds())/1000, err)
+	writeResponse(conn, body, err)
+}
+
+func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
+	var op struct {
+		Operation string `json:"operation"`
+	}
+	if err := json.Unmarshal(raw, &op); err != nil {
+		return "?", nil, invalid("op: %v", err)
+	}
+	strict := func(v any) error {
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(v); err != nil {
+			return invalid("%s: %v", op.Operation, err)
+		}
+		return nil
+	}
+	var body map[string]any
+	var err error
+	switch op.Operation {
+	case "create":
+		var r struct {
+			Operation string     `json:"operation"`
+			Spec      createSpec `json:"spec"`
+		}
+		if err = strict(&r); err == nil {
+			body, err = h.create(r.Spec)
+		}
+	case "exec":
+		var r struct {
+			Operation string   `json:"operation"`
+			Spec      execSpec `json:"spec"`
+		}
+		if err = strict(&r); err == nil {
+			body, err = h.exec(r.Spec)
+		}
+	case "import":
+		var r struct {
+			Operation string `json:"operation"`
+			SandboxID string `json:"sandbox_id"`
+			Path      string `json:"path"`
+		}
+		if err = strict(&r); err == nil {
+			body, err = h.importPath(r.SandboxID, r.Path)
+		}
+	case "sync_back":
+		var r struct {
+			Operation string   `json:"operation"`
+			SandboxID string   `json:"sandbox_id"`
+			Keep      []string `json:"keep"`
+			Path      *string  `json:"path"`
+		}
+		if err = strict(&r); err == nil {
+			body, err = h.syncBack(r.SandboxID, r.Keep, r.Path)
+		}
+	case "export", "destroy":
+		var r struct {
+			Operation string `json:"operation"`
+			SandboxID string `json:"sandbox_id"`
+		}
+		if err = strict(&r); err == nil {
+			if op.Operation == "export" {
+				body, err = h.export(r.SandboxID)
+			} else {
+				body, err = h.destroy(r.SandboxID)
+			}
+		}
+	case "list":
+		h.mu.Lock()
+		handles := []any{}
+		for _, s := range h.sandboxes {
+			handles = append(handles, s.handle)
+		}
+		h.mu.Unlock()
+		body = map[string]any{"kind": "listed", "handles": handles}
+	default:
+		err = invalid("unknown operation %q", op.Operation)
+	}
+	return op.Operation, body, err
+}
+
+type createSpec struct {
+	SessionID string `json:"session_id"`
+	Lease     *struct {
+		LeaseID    string  `json:"lease_id"`
+		CampaignID *string `json:"campaign_id,omitempty"`
+		LeaseEpoch *uint64 `json:"lease_epoch,omitempty"`
+	} `json:"lease,omitempty"`
+	WorkspaceSource string `json:"workspace_source,omitempty"`
+	EmptyWorkspace  bool   `json:"empty_workspace,omitempty"`
+}
+
+type execSpec struct {
+	SandboxID string            `json:"sandbox_id"`
+	Argv      []string          `json:"argv"`
+	Cwd       *string           `json:"cwd"`
+	Env       map[string]string `json:"env"`
+	TimeoutMs int64             `json:"timeout_ms"`
+	Policy    string            `json:"policy"`
+}
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,127}$`)
+
+func (h *helper) create(spec createSpec) (map[string]any, error) {
+	if !idPattern.MatchString(spec.SessionID) {
+		return nil, invalid("session_id must be 1..=128 of [A-Za-z0-9._:-]")
+	}
+	if spec.Lease != nil && !idPattern.MatchString(spec.Lease.LeaseID) {
+		return nil, invalid("lease_id must be 1..=128 of [A-Za-z0-9._:-]")
+	}
+	source := ""
+	if spec.WorkspaceSource != "" {
+		var err error
+		if source, err = h.workspaceSource(spec.WorkspaceSource); err != nil {
+			return nil, err
+		}
+	}
+	h.mu.Lock()
+	if len(h.sandboxes) >= *maxSessions {
+		h.mu.Unlock()
+		return nil, rejected("at most %d sandboxes", *maxSessions)
+	}
+	id := "sbx-" + randomHex(8)
+	h.sandboxes[id] = nil // reserve the slot while booting
+	h.mu.Unlock()
+
+	started := time.Now()
+	g, err := guest.Boot(h.img, filepath.Join(h.vms, id))
+	if err == nil && source != "" && !spec.EmptyWorkspace {
+		var archive []byte
+		if archive, _, err = hostfs.Pack(source, uint64(*maxBytes)); err == nil {
+			_, err = g.Import("", archive)
+		}
+		if err != nil {
+			g.Close()
+		}
+	}
+	if err != nil {
+		h.mu.Lock()
+		delete(h.sandboxes, id)
+		h.mu.Unlock()
+		return nil, unavailable("boot: %v", err)
+	}
+	handle := map[string]any{
+		"sandbox_id": id, "session_id": spec.SessionID, "backend": "openvmm", "assurance": "high",
+		// Windows has no uid; ownership is the pipe ACL plus the peer SID check.
+		"owner_uid": 0, "created_at_ms": time.Now().UnixMilli(), "boot_ms": time.Since(started).Milliseconds(),
+		"image":       h.digests,
+		"enforcement": g.Enforcement,
+	}
+	if spec.Lease != nil {
+		handle["lease"] = spec.Lease
+	}
+	if source != "" {
+		handle["workspace_source"] = source
+	}
+	h.mu.Lock()
+	h.sandboxes[id] = &sandbox{handle: handle, g: g, source: source}
+	h.mu.Unlock()
+	log.Printf("%s booted: disk %.0f ms, boot+probe %.0f ms", id, g.DiskMs, g.BootMs)
+	return map[string]any{"kind": "created", "handle": handle}, nil
+}
+
+// workspaceSource resolves links before checking the root, so a junction
+// cannot point the helper outside it, and requires the caller to own it.
+func (h *helper) workspaceSource(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		return "", invalid("workspace_source must be absolute")
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", invalid("workspace_source: %v", err)
+	}
+	if meta, err := os.Stat(real); err != nil || !meta.IsDir() {
+		return "", invalid("workspace_source is not a directory")
+	}
+	below := false
+	for _, root := range h.roots {
+		if rel, err := filepath.Rel(strings.ToLower(root), strings.ToLower(real)); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			below = true
+		}
+	}
+	if !below {
+		return "", rejected("workspace_source is not below a workspace root")
+	}
+	if ok, err := ownedBy(real, h.owner); err != nil || !ok {
+		return "", rejected("workspace_source is not owned by the caller")
+	}
+	return real, nil
+}
+
+func (h *helper) get(id string) (*sandbox, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.sandboxes[id]
+	if s == nil {
+		return nil, notFound("no sandbox %q", id)
+	}
+	return s, nil
+}
+
+func (h *helper) exec(spec execSpec) (map[string]any, error) {
+	s, err := h.get(spec.SandboxID)
+	if err != nil {
+		return nil, err
+	}
+	if len(spec.Argv) == 0 {
+		return nil, invalid("argv is empty")
+	}
+	if spec.TimeoutMs <= 0 || spec.TimeoutMs > maxTimeoutMs {
+		return nil, invalid("timeout_ms must be 1..=%d", maxTimeoutMs)
+	}
+	cwd, err := guestCwd(spec.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	started := time.Now()
+	out, err := s.g.Exec(spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy)
+	result := map[string]any{"exit_code": out.ExitCode, "stdout": out.Stdout, "stderr": out.Stderr, "timed_out": false,
+		"degraded": nonNil(out.Degraded), "duration_ms": time.Since(started).Milliseconds(), "reported_by": "sandbox"}
+	var re *guest.RunnerError
+	switch {
+	case err == nil:
+	case errors.As(err, &re) && re.Kind == "timed_out":
+		result["exit_code"], result["stdout"], result["stderr"], result["timed_out"] = -1, "", re.Message, true
+	case errors.As(err, &re) && re.Kind == "invalid_request":
+		return nil, invalid("%s", re.Message)
+	case errors.As(err, &re) && (re.Kind == "output_too_large" || re.Kind == "spawn_failed"):
+		return nil, rejected("%s", re.Message)
+	default:
+		return nil, unavailable("runner: %v", err)
+	}
+	return map[string]any{"kind": "executed", "result": result}, nil
+}
+
+// guestCwd mirrors helper.rs guest_cwd: relative paths are below the
+// workspace, absolute ones must already be.
+func guestCwd(cwd *string) (string, error) {
+	if cwd == nil || *cwd == "" {
+		return guest.Workspace, nil
+	}
+	p := *cwd
+	if strings.HasPrefix(p, "/") {
+		if p != guest.Workspace && !strings.HasPrefix(p, guest.Workspace+"/") {
+			return "", invalid("cwd %q is outside the workspace", p)
+		}
+		p = strings.TrimPrefix(strings.TrimPrefix(p, guest.Workspace), "/")
+	}
+	parts, ok := hostfs.SplitRelative(p)
+	if !ok {
+		return "", invalid("invalid cwd %q", *cwd)
+	}
+	return strings.Join(append([]string{guest.Workspace}, parts...), "/"), nil
+}
+
+// hostDirBelow resolves source/rel without following links on the way; the
+// final directory may be missing.
+func hostDirBelow(source, rel string) (string, []string, error) {
+	parts, ok := hostfs.SplitRelative(rel)
+	if !ok || len(parts) == 0 || hostfs.Refused(parts) {
+		return "", nil, invalid("invalid path %q", rel)
+	}
+	p := source
+	for i, part := range parts {
+		p = filepath.Join(p, part)
+		meta, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) && i == len(parts)-1 {
+			break
+		}
+		if err != nil {
+			return "", nil, invalid("path %q: %v", rel, err)
+		}
+		if !meta.IsDir() {
+			return "", nil, invalid("path %q crosses a link or file at %s", rel, part)
+		}
+	}
+	return p, parts, nil
+}
+
+func (h *helper) importPath(id, rel string) (map[string]any, error) {
+	s, err := h.get(id)
+	if err != nil {
+		return nil, err
+	}
+	if s.source == "" {
+		return nil, invalid("sandbox has no workspace_source")
+	}
+	dir, parts, err := hostDirBelow(s.source, rel)
+	if err != nil {
+		return nil, err
+	}
+	s.tree.Lock()
+	defer s.tree.Unlock()
+	archive, res, err := hostfs.Pack(dir, uint64(*maxBytes))
+	if errors.Is(err, hostfs.ErrTooLarge) {
+		return nil, rejected("%v", err)
+	}
+	if err != nil {
+		return nil, &apiError{"internal", "pack: " + err.Error()}
+	}
+	if _, err := s.g.Import(strings.Join(parts, "/"), archive); err != nil {
+		return nil, unavailable("import: %v", err)
+	}
+	return map[string]any{"kind": "imported", "import": map[string]any{"files": res.Files, "bytes": res.Bytes, "skipped": res.Skipped}}, nil
+}
+
+func (h *helper) syncBack(id string, keep []string, rel *string) (map[string]any, error) {
+	s, err := h.get(id)
+	if err != nil {
+		return nil, err
+	}
+	if s.source == "" {
+		return nil, invalid("sandbox has no workspace_source")
+	}
+	for _, k := range keep {
+		if parts, ok := hostfs.SplitRelative(k); !ok || len(parts) != 1 || hostfs.Refused(parts) {
+			return nil, invalid("keep entry %q must be one top-level name", k)
+		}
+	}
+	target, guestPath := s.source, ""
+	if rel != nil {
+		var parts []string
+		if target, parts, err = hostDirBelow(s.source, *rel); err != nil {
+			return nil, err
+		}
+		if meta, err := os.Lstat(target); err != nil || !meta.IsDir() {
+			return nil, invalid("sync_back path %q is not a directory on the host", *rel)
+		}
+		guestPath = strings.Join(parts, "/")
+	}
+	s.tree.Lock()
+	defer s.tree.Unlock()
+	for attempt := 1; ; attempt++ {
+		t := time.Now()
+		archive, err := s.g.Export(guestPath, *maxBytes)
+		if err != nil {
+			return nil, unavailable("export: %v", err)
+		}
+		exportMs := time.Since(t).Milliseconds()
+		t = time.Now()
+		var res hostfs.Result
+		if *syncMode == "inplace" {
+			res, err = hostfs.SyncInPlace(archive, target, keep)
+		} else {
+			var discard func()
+			res, discard, err = hostfs.SwapIn(archive, target, keep)
+			go discard()
+		}
+		log.Printf("%s sync_back (%s): guest export %d ms (%d bytes), host %d ms %v (%d files)", id, *syncMode, exportMs, len(archive), time.Since(t).Milliseconds(), res.Phases, res.Files)
+		if err != nil && strings.HasPrefix(err.Error(), "extract:") && attempt < syncAttempts {
+			log.Printf("%s sync_back attempt %d did not extract (%v); re-exporting", id, attempt, err)
+			continue
+		}
+		if err != nil {
+			return nil, &apiError{"internal", err.Error()}
+		}
+		return map[string]any{"kind": "synced", "export": res}, nil
+	}
+}
+
+func (h *helper) export(id string) (map[string]any, error) {
+	s, err := h.get(id)
+	if err != nil {
+		return nil, err
+	}
+	archive, err := s.g.Export("", *maxBytes)
+	if err != nil {
+		return nil, unavailable("export: %v", err)
+	}
+	dest := filepath.Join(h.exports, id+"-"+randomHex(4))
+	res, err := hostfs.Extract(archive, dest)
+	if err != nil {
+		os.RemoveAll(dest)
+		return nil, &apiError{"internal", "extract: " + err.Error()}
+	}
+	return map[string]any{"kind": "exported", "export": res}, nil
+}
+
+func (h *helper) destroy(id string) (map[string]any, error) {
+	h.mu.Lock()
+	s := h.sandboxes[id]
+	if s != nil {
+		delete(h.sandboxes, id)
+	}
+	h.mu.Unlock()
+	if s == nil {
+		return nil, notFound("no sandbox %q", id)
+	}
+	s.g.Close()
+	return map[string]any{"kind": "destroyed"}, nil
+}
+
+func writeResponse(conn net.Conn, body map[string]any, err error) {
+	var resp map[string]any
+	if err != nil {
+		var ae *apiError
+		if !errors.As(err, &ae) {
+			ae = &apiError{"internal", err.Error()}
+		}
+		resp = map[string]any{"status": "error", "version": protocolVersion, "error": map[string]any{"kind": ae.kind, "message": ae.msg}}
+	} else {
+		resp = map[string]any{"status": "ok", "version": protocolVersion, "body": body}
+	}
+	b, _ := json.Marshal(resp)
+	conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	conn.Write(append(b, '\n'))
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func sanitize(s string) string {
+	return strings.Map(func(c rune) rune {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			return c
+		}
+		return '-'
+	}, s)
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func orDefault(v, d string) string {
+	if v == "" {
+		return d
+	}
+	return v
+}
+
+func fatal(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fatal:", err)
+		os.Exit(2)
+	}
+}
