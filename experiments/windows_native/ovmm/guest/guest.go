@@ -37,6 +37,8 @@ type Image struct {
 	Workspace string // empty ext4 template, copied per VM
 	Mem       string // e.g. "1G"
 	VCPUs     int
+	// DenseDisk copies the workspace template byte for byte (for comparison).
+	DenseDisk bool
 }
 
 // ImageIn returns the image laid out as the experiment ships it in dir.
@@ -140,7 +142,11 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 	}()
 
 	tDisk := time.Now()
-	if err := copyFile(img.Workspace, filepath.Join(vmDir, "workspace.ext4")); err != nil {
+	copyDisk := copySparse
+	if img.DenseDisk {
+		copyDisk = copyDense
+	}
+	if err := copyDisk(img.Workspace, filepath.Join(vmDir, "workspace.ext4")); err != nil {
 		return nil, fmt.Errorf("workspace disk: %w", err)
 	}
 	tok := make([]byte, 32)
@@ -345,23 +351,6 @@ func writeJSON(w io.Writer, v any) error {
 	}
 	_, err = w.Write(append(b, '\n'))
 	return err
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

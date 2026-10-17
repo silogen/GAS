@@ -68,6 +68,7 @@ var (
 	patchP   = flag.String("patch", "gold.patch", "gold patch for -swebench")
 	wantStr  = flag.String("want", "may not be empty", "string the patched file must contain in the export")
 	reps     = flag.Int("reps", 1, "-swebench repetitions")
+	dense    = flag.Bool("dense-disk", false, "copy the workspace template byte for byte instead of sparse")
 )
 
 var (
@@ -159,7 +160,7 @@ func main() {
 
 func bootGuest(abs string, slot int) (*guest.Guest, error) {
 	img := guest.ImageIn(abs)
-	img.Mem, img.VCPUs = *mem, *vcpus
+	img.Mem, img.VCPUs, img.DenseDisk = *mem, *vcpus, *dense
 	return guest.Boot(img, filepath.Join(abs, "vms", fmt.Sprintf("s%d-%d", slot, nextID())))
 }
 
