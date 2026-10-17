@@ -53,7 +53,7 @@ test("policy digest demo refuses to run without a verified door", async () => {
   );
 });
 
-test("policy digest demo: v12 admits, v11 does not start", async () => {
+test("policy digest demo: v12 admits, v11 does not start", { skip: process.platform === "win32" && "the demo is a bash script" }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "policy-digest-demo-"));
   try {
     const out = await runPolicyDigestDemo({

@@ -39,7 +39,7 @@ test("findGpuDevice picks the AMD card, ignoring display connectors", async () =
   const root = await makeDrmFixture();
   try {
     const dev = findGpuDevice({}, root);
-    assert.ok(dev.endsWith("/card0/device"));
+    assert.ok(dev.endsWith(join("card0", "device")));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
