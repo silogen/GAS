@@ -10,8 +10,9 @@ call? Two ways in:
   booted by [OpenVMM](https://github.com/microsoft/openvmm) on the Windows
   Hypervisor Platform (WHP). No nested virtualization, no administrator rights.
 
-The guest image is byte-identical in all arms (same `rootfs.ext4`, same AXIS
-0.3.5). Only the VMM and the host-to-guest transport differ.
+WSL2 and native Windows boot the same guest image, byte for byte (kernel,
+`rootfs.ext4`, AXIS 0.3.5); only the VMM and the host-to-guest transport
+differ. The Linux reference used its own build of the same guest sources.
 
 `ovmm_replay/` is the native driver. It stands in for `sandbox-helper`'s VMM
 and transport only: it boots the VM, checks the runner's hello (token, AXIS
