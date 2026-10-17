@@ -18,6 +18,8 @@ import { stateRootFromAuditDb } from "../shared/state_namespace.js";
 const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../package.json"));
 const Database = require("better-sqlite3");
 const plane = process.env.PLANE || "unified";
+// microVM backends that count as the session sandbox (an OpenVMM helper reports "openvmm").
+const backends = (process.env.E2E_BACKENDS || "firecracker").split(",");
 
 const sr = stateRootFromAuditDb(process.env.AUDIT_DB, process.env);
 const db = new Database(process.env.AUDIT_DB, { readonly: true });
@@ -68,7 +70,7 @@ ck(classified.length >= 2, "the gateway classified >= 2 user turns");
 ck(ro && el && ro.lease_id !== el.lease_id, "one ReadOnly and one ExecuteLocal child lease, distinct");
 ck(ro && el && ro.policy_digest !== el.policy_digest, "the two leases have different policy digests");
 ck(roCalls.length > 0 && elCalls.length > 0, "both turns made tool calls");
-ck(governed.every((t) => t.sid && t.backend === "firecracker" && t.assurance === "high"), "every call ran in a Firecracker microVM (assurance high)");
+ck(governed.every((t) => t.sid && backends.includes(t.backend) && t.assurance === "high"), `every call ran in a microVM (${backends.join("/")}, assurance high)`);
 if (plane === "unified") ck(sandboxes.size === 1, `one microVM for the whole session (${[...sandboxes].join(",")})`);
 else ck(new Set(roCalls.map((t) => t.sid)).size === 1 && new Set(elCalls.map((t) => t.sid)).size === 1, "each tool-plane process kept one microVM");
 ck(!existsSync(join(sr, ro?.lease_id ?? "-", "audit.txt")), "ReadOnly turn: audit.txt write CONTAINED (absent on the host)");
