@@ -8,6 +8,12 @@ use serde::Deserialize;
 
 use crate::HelperError;
 
+/// `sun_path` holds 108 bytes including the terminating NUL, on Linux and Windows.
+pub(crate) const SOCKET_PATH_MAX: usize = 107;
+/// The longest socket the helper binds below `state_dir`: the runner's vsock
+/// listener, `/sbx-<16 hex>/vsock.sock_<port>`.
+pub(crate) const STATE_SOCKET_SUFFIX_MAX: usize = 38;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperConfig {
@@ -203,6 +209,14 @@ fn is_sha256(digest: &str) -> bool {
 }
 
 impl BackendConfig {
+    fn may_use_firecracker(&self) -> bool {
+        match self {
+            Self::Firecracker(_) => true,
+            Self::Auto(auto) => auto.prefer.iter().any(Self::may_use_firecracker),
+            Self::Oci(_) | Self::LocalDev(_) => false,
+        }
+    }
+
     fn validate(&self, profile: Profile) -> Result<(), HelperError> {
         match self {
             Self::Firecracker(fc) => {
@@ -297,6 +311,21 @@ impl HelperConfig {
                 return Err(HelperError::Config(format!("{name} must be absolute")));
             }
         }
+        // Otherwise binding fails only at the first create, as an opaque boot error.
+        let control = self.control_socket.as_os_str().len();
+        if control > SOCKET_PATH_MAX {
+            return Err(HelperError::Config(format!(
+                "control_socket is {control} bytes; AF_UNIX paths are limited to {SOCKET_PATH_MAX}"
+            )));
+        }
+        let state = self.state_dir.as_os_str().len();
+        if self.backend.may_use_firecracker() && state + STATE_SOCKET_SUFFIX_MAX > SOCKET_PATH_MAX {
+            return Err(HelperError::Config(format!(
+                "state_dir is {state} bytes; sandbox sockets below it need at most {} \
+                 (AF_UNIX paths are limited to {SOCKET_PATH_MAX}); use a shorter state_dir",
+                SOCKET_PATH_MAX - STATE_SOCKET_SUFFIX_MAX
+            )));
+        }
         if self.workspace_roots.iter().any(|root| !root.is_absolute()) {
             return Err(HelperError::Config(
                 "workspace_roots must be absolute".into(),
@@ -347,6 +376,36 @@ mod tests {
         );
         assert!(config(None, CONTAINER).is_err());
         assert!(config(Some("standard"), CONTAINER).is_ok());
+    }
+
+    #[test]
+    fn socket_paths_must_fit_af_unix() {
+        let with = |control: &str, state: &str| {
+            let text = format!(
+                r#"{{"control_socket": "{control}", "state_dir": "{state}", "export_root": "/e",
+                    "backend": {FIRECRACKER}}}"#
+            );
+            serde_json::from_str::<HelperConfig>(&text)
+                .unwrap()
+                .validate()
+        };
+        let fits = format!(
+            "/{}",
+            "s".repeat(SOCKET_PATH_MAX - STATE_SOCKET_SUFFIX_MAX - 1)
+        );
+        assert!(with("/s", &fits).is_ok());
+        let err = with("/s", &format!("{fits}x")).unwrap_err().to_string();
+        assert!(err.contains("state_dir"), "{err}");
+        let err = with(&format!("/{}", "c".repeat(SOCKET_PATH_MAX)), "/d")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("control_socket"), "{err}");
+        let oci = format!(
+            r#"{{"control_socket": "/s", "state_dir": "{fits}x", "export_root": "/e",
+                "profile": "standard", "backend": {CONTAINER}}}"#
+        );
+        let oci: HelperConfig = serde_json::from_str(&oci).unwrap();
+        assert!(oci.validate().is_ok(), "the budget is the vsock listener's");
     }
 
     #[test]

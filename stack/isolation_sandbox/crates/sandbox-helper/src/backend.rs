@@ -923,6 +923,16 @@ mod tests {
     }
 
     #[test]
+    fn runner_listener_fits_the_configured_socket_budget() {
+        let listener =
+            Path::new("/sbx-0123456789abcdef").join(format!("{VSOCK_SOCKET}_{RUNNER_VSOCK_PORT}"));
+        assert_eq!(
+            listener.as_os_str().len(),
+            crate::config::STATE_SOCKET_SUFFIX_MAX
+        );
+    }
+
+    #[test]
     fn jail_shows_the_vmm_only_its_own_files() {
         let mut config = fc_config();
         config.jail.enabled = true;
