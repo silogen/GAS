@@ -255,10 +255,7 @@ fn run_args(
             format!("{GUEST_TOOL_UID}:{GUEST_TOOL_GID}"),
         ),
         // The root filesystem is read-only; the runner makes this before any tool runs.
-        (
-            "SANDBOX_RUNNER_CALL_POLICY_DIR",
-            "/tmp/axis-call-policy".into(),
-        ),
+        ("SANDBOX_RUNNER_CALL_POLICY_DIR", "/tmp/axis-call-policy".into()),
         (
             "SANDBOX_RUNNER_CANARY",
             "/var/lib/session-sandbox/canary".into(),
@@ -359,7 +356,13 @@ mod tests {
     fn passes_runtime_and_runtime_flags() {
         let mut crun = oci(Some("crun"));
         crun.runtime_flags.push("--debug".into());
-        let line = joined(&run_args(&crun, "/s", "sbx-2", Path::new("/s/run"), false));
+        let line = joined(&run_args(
+            &crun,
+            "/s",
+            "sbx-2",
+            Path::new("/s/run"),
+            false,
+        ));
         assert!(line.contains("--runtime crun --runtime-flag debug"));
         assert!(line.contains("SANDBOX_SEED=0"));
     }
