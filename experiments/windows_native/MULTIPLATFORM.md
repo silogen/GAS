@@ -28,20 +28,46 @@ is the design: everything security-relevant inside the VM is shared.
 
 ## What varies per platform
 
-| Concern | Linux | WSL2 | Native Windows |
+| Concern | Linux | WSL2 | Native Windows (prototype, `ovmm/`) |
 |---|---|---|---|
-| VMM | Firecracker (KVM) | Firecracker (nested KVM) | OpenVMM (WHP) |
+| VMM | Firecracker (KVM) | Firecracker (nested KVM) | OpenVMM (WHP), no admin rights |
 | Snapshot restore | yes | yes | not used yet |
-| VMM confinement | bubblewrap jail | bubblewrap jail | none yet (job object / AppContainer to evaluate) |
+| VMM confinement | bubblewrap jail | bubblewrap jail | kill-on-close job object (lifetime only; no file-system confinement yet) |
 | Host-guest transport | vsock via Firecracker UDS | same | OpenVMM hybrid vsock (AF_UNIX) |
-| Control-socket caller auth | `SO_PEERCRED` uid | same | named pipe or AF_UNIX with a per-user ACL; caller SID |
+| Control-socket caller auth | `SO_PEERCRED` uid | same | named pipe with an owner-only DACL; caller SID read from the client's token |
 | Private files (0600/0700) | mode bits | mode bits | DACL on a per-user directory |
-| Ledger SQLite driver | `better-sqlite3` | same | needs a win32 binary, or `node:sqlite` |
-| Device metrics | `/proc`, `/sys` | partial | Windows counters, or none |
+| Ledger SQLite driver | `better-sqlite3` | same | `better-sqlite3` 12.x (has a win32 prebuilt for Node 22; the lockfile's 9.6.0 does not) |
+| Device metrics | `/proc`, `/sys` | partial | Windows performance counters (GPU engine, GPU memory, APU power), no admin |
 | AXIS on the host | yes | yes | no (Windows backend does not launch commands yet) |
+| Graceful stop | SIGTERM | SIGTERM | console Ctrl+C (SIGINT); `kill`/`taskkill /F` skip the session end |
+| Cost of a file create / delete | tens of µs | tens of µs | 1 to 4 ms with an endpoint filter on the file system |
 
 WSL2 is the Linux build unchanged; the only issue found there was socket path
 length (below). It needs no code of its own.
+
+## What native Windows adds to the shared host-side rules
+
+The Windows prototype ported the export filter and found that a faithful
+port is not enough on NTFS, which reads names differently from Linux:
+
+- **Case**: NTFS ignores case, so `.GIT/hooks/post-checkout` from the guest
+  is `.git/hooks/post-checkout` on the host. Refused-path checks must compare
+  without case, and two archive entries differing only in case conflict.
+- **Names NTFS reinterprets**: 8.3 short names (`GIT~1` resolves to `.git`
+  once that exists), alternate data streams (`file:stream`), device names
+  (`NUL`, `con.txt`, `COM1`), trailing dots and spaces. These are refused.
+- **Junctions**: an unprivileged Windows user cannot create symlinks but can
+  create junctions, so junctions are the links a Windows workspace holds.
+  Import does not follow them; sync-back replaces one where the guest has an
+  entry instead of writing through it.
+- **No executable bit**: import marks a file executable when it starts with
+  `#!`.
+
+These rules belong in the shared module and should apply on every host, not
+only Windows: the prototype's `hostfs` package does, and its tests run on
+Linux and on NTFS. A Linux helper writing into a case-insensitive directory
+(for example a WSL2 workspace under `/mnt/c`) needs them too; whether that
+case arises in practice was not checked.
 
 ## Structure in `sandbox-helper`
 
@@ -101,34 +127,64 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
 2. **A fresh VM pays a cold page cache**: the first test run takes 1.6 to 2.5
    times the second. A snapshot template per toolchain, taken after warming
    its dependencies, removes most of it.
-3. **Native startup is 1.7 s**: 643 ms of it is copying a 256 MiB empty
-   workspace image. A sparse image or a differencing disk removes that;
-   OpenVMM save/restore is the path to snapshot-speed starts.
+3. **Native startup**: copying the 256 MiB empty workspace image densely cost
+   0.65 s per VM. A sparse copy (0.3 MB of it is data) brings startup p50 from
+   1.64-1.78 s to 1.00-1.04 s. OpenVMM save/restore is the path to
+   snapshot-speed starts.
 4. **WSL2 cold boots have a long tail** under concurrency (p95 1.8 s, nested
    virtualization). Use snapshot restore there by default.
 5. **Socket paths**: AF_UNIX paths are limited to 108 bytes on Linux and on
    Windows. A long `TMPDIR` made sessions fail at their first boot with an
    opaque error. The helper now rejects a `state_dir` that cannot hold its
    sockets at startup, with a message that names the limit.
+6. **Per-file cost on Windows**: with an endpoint filter installed, every file
+   create, link, rename or delete costs 1 to 4 ms; reads and stats are cheap.
+   Sync-back by whole-tree swap rewrites every file (759 files: 2.7 to 3.0 s).
+   Writing only the files that differ ("in-place" sync-back, `hostfs.SyncInPlace`)
+   takes 0.5 to 0.8 s when the session changed few files. It gives up the
+   swap's all-or-nothing view for per-file atomic replacement; the archive is
+   still checked completely before the host is touched.
+7. **Build caches dominate what changes**: in the SWE-bench session, 187 of
+   the 189 files that differ after the tests are Python bytecode caches.
+   Whether sync-back should carry `__pycache__` (or tools should run with
+   `PYTHONDONTWRITEBYTECODE`) is a product decision; without bytecode the
+   second test run is slower (about 2.0 s instead of 1.0 s).
+8. **Session end on Windows must fit the client's grace period**. The MCP
+   SDK closes a stdio server's stdin, waits 2 s, then sends SIGTERM, which on
+   Windows terminates at once. Any sync-back longer than that is cut off:
+   no `axis.sandbox_release` row, and the VM is left running. The unified
+   gateway has no such limit, but must be stopped with a console Ctrl+C.
+9. **VMM child processes**: OpenVMM runs a worker process beside the VMM.
+   Killing the VMM alone left the worker running with the VM's disks open,
+   and a helper that crashed left its VMs running. The prototype starts each
+   VM suspended inside a kill-on-close job object.
 
 ## Portability findings in the current code
 
-Running the gateway's unit tests under Node 22 on native Windows (no native
-modules installed): 245 pass, 38 fail, 4 skipped.
+Gateway unit tests under Node 22 on native Windows, with `better-sqlite3`
+12.11.1 (its win32 prebuilt): 605 of 626 pass. Of the 14 failures, 11 are
+tests that delete a SQLite file the test still has open (Windows refuses with
+EBUSY; close first), 1 needs symlink privilege, 2 need `python3`.
 
-- 37 failures are one cause: the ledger (`shared/sqlite_sink.js`) imports
-  `better-sqlite3`, a native module. Either ship its win32 binary, or put the
-  ledger behind a small driver interface with `node:sqlite` as the second
-  implementation.
-- 1 failure is a fixture the test copy did not include.
 - Fixed on this branch, without changing Linux behaviour: three tests compared
   paths as POSIX strings; one checked POSIX mode bits (now Linux only, since
   Windows relies on the directory's ACL); one bash-script demo is skipped on
   Windows.
+- The launch scripts (`run_unified.sh`, `run_integration.sh`,
+  `require_policy_digest.sh`, `claude_job.sh`) are bash. On Windows the
+  gateway was started directly with `node`; the start-up digest check those
+  scripts run has no Windows equivalent yet (the per-lease digest check in
+  the gateway itself ran and passed).
+- The GPU and power sampler reads `/proc` and `/sys` and does not start on
+  Windows; Windows performance counters provide the same quantities.
+- Claude Code 2.1.220 connects MCP servers in the background in `-p` mode;
+  without `MCP_CONNECTION_NONBLOCKING=false` the first turn can start before
+  the `run` tool exists.
 
-The product code under test was portable apart from SQLite: trace-state
-paths already use `os.tmpdir()`, and the GPU sampler works against a fixture
-tree on Windows.
+The rest of the product code ran unchanged: tool plane, inference plane,
+envelope classification, lease lineage, the ledger, and the
+`isolation_sandbox` client, which connects to a named pipe through the same
+`net.createConnection` call.
 
 ## Keeping platforms from breaking each other
 
@@ -154,7 +210,10 @@ tree on Windows.
    tests must stay green with no behaviour change.
 3. Ledger driver interface (`better-sqlite3` and `node:sqlite`).
 4. OpenVMM backend in the helper for `cfg(windows)`, with Windows caller
-   authentication and ACL-protected state, plus the Windows CI jobs.
+   authentication and ACL-protected state, plus the Windows CI jobs. The Go
+   prototype in `ovmm/` is the reference for what this needs (named pipe,
+   peer SID, job objects, NTFS name rules, in-place sync-back), not a
+   second helper to maintain.
 5. Performance: lease as a block image, warmed templates, OpenVMM
    save/restore.
 6. Xen through AXIS's VXN tier, once a dedicated Windows test machine is

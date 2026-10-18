@@ -14,12 +14,25 @@ WSL2 and native Windows boot the same guest image, byte for byte (kernel,
 `rootfs.ext4`, AXIS 0.3.5); only the VMM and the host-to-guest transport
 differ. The Linux reference used its own build of the same guest sources.
 
-`ovmm_replay/` is the native driver. It stands in for `sandbox-helper`'s VMM
-and transport only: it boots the VM, checks the runner's hello (token, AXIS
-probed, canary blocked, nothing degraded), and speaks the runner protocol over
-OpenVMM's hybrid vsock (an AF_UNIX socket on Windows). It does not implement
-the helper's export filter and never writes an export to disk, so it is a
-measurement tool, not a helper.
+`ovmm/` is a Go prototype of the native Windows host side (Go because it
+cross-compiles to Windows without extra toolchains; the product helper stays
+the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
+
+- `guest/`: boots the VM under OpenVMM, checks the runner's hello (token,
+  AXIS probed, canary blocked, nothing degraded) and speaks the runner
+  protocol over OpenVMM's hybrid vsock (an AF_UNIX socket on Windows). Each
+  VM gets a sparse copy of the workspace template and runs inside a
+  kill-on-close job object.
+- `hostfs/`: the host-side file rules on NTFS: import packing, and sync-back
+  with the export filter (refused paths compared without case, NTFS names
+  refused, junctions never followed), either by whole-tree swap or in place.
+- `cmd/ovmm-helper`: speaks `sandbox-helper`'s control protocol on a named
+  pipe that only the desk user can open, and checks the caller's SID. The
+  gateway's `isolation_sandbox` client talks to it unchanged.
+- `cmd/ovmm-replay`: the measurement driver used for the tables below; it
+  calls `guest/` directly and never writes an export to disk.
+- `cmd/console-interrupt`: sends a console Ctrl+C to a process, which is how
+  the gateway is stopped gracefully on Windows.
 
 ## Results
 
@@ -36,11 +49,14 @@ runs, 0 errors in every arm). WSL2 and native Windows ran on the same laptop
 | WSL2, host AXIS (no VM) | — | 20.4 ms | 20.6 / 23.2 ms | — |
 | WSL2, Firecracker cold | 499 / 1837 ms | 31.4 ms | 21.7 / 30.8 ms | 8.4 ms |
 | WSL2, Firecracker snapshot | 175 / 208 ms | 115 ms | 23.5 / 31.5 ms | 8.1 ms |
-| Native, OpenVMM (no snapshot) | 1735 / 1840 ms | 31.3 ms | 14.2 / 27.2 ms | 1.9 ms |
+| Native, OpenVMM, dense disk | 1735 / 1840 ms | 31.3 ms | 14.2 / 27.2 ms | 1.9 ms |
+| Native, OpenVMM, sparse disk | 1032 / 1179 ms | 31.7 ms | 14.3 / 28.0 ms | 2.1 ms |
 
-Native startup is 643 ms of disk preparation (copying a 256 MiB empty
-workspace image per session) plus 1.10 s from process start to the runner's
-hello. Native Windows has no host AXIS arm: AXIS's Windows backend does not
+Native startup with a dense disk is about 0.65 s of copying a 256 MiB empty
+workspace image per session plus 1.0 to 1.1 s from process start to the
+runner's hello. The image holds 0.3 MB of data; copying it sparse takes 9 ms
+(a rerun of both, 3 runs each on an otherwise idle machine: dense 1.64 to
+1.78 s, sparse 1.00 to 1.04 s). Native Windows has no host AXIS arm: AXIS's Windows backend does not
 launch user commands yet, so on native Windows the guest is the only place
 AXIS can enforce.
 
@@ -60,7 +76,7 @@ of 5 sessions per arm; every session resolved.
 | WSL2, host AXIS | — | 44 ms | 396 / 388 ms | 27 ms | — |
 | WSL2, Firecracker cold | 400 ms | 748 ms | 1008 / 422 ms | 21 ms | 201 ms |
 | WSL2, Firecracker snapshot | 147 ms | 776 ms | 1115 / 398 ms | 29 ms | 237 ms |
-| Native, OpenVMM | 1533 ms | 115 ms (import 86 ms) | 951 / 402 ms | 16 ms | 98 ms (export only) |
+| Native, OpenVMM (dense disk) | 1533 ms | 115 ms (import 86 ms) | 951 / 402 ms | 16 ms | 98 ms (export only) |
 
 Through the helper, the 24 MB import alone takes about 260 ms on Linux and
 510 ms on WSL2 (Firecracker vsock); the same tar over OpenVMM's vsock takes
@@ -81,19 +97,96 @@ A steady tool call inside the microVM costs about the same as host AXIS on
 every platform: the call is dominated by AXIS setting up its sandbox, and the
 VM boundary adds 0 to 6 ms.
 
+### The same session through the gateway on native Windows
+
+The gateway's tool plane under Node 22 on Windows, its `isolation_sandbox`
+client connected to `ovmm-helper` over the named pipe, `high_assurance`
+profile. The client is the MCP stdio client the gold-patch agent uses on
+Linux. Every run resolved under the official grading (FAIL_TO_PASS 1/1,
+PASS_TO_PASS 59/59), medians of 3:
+
+| Sync-back | Bytecode | First call | Tests, cold / warm | Small call | Host sync-back | Client close | Release in ledger |
+|---|---|---|---|---|---|---|---|
+| swap | written | 1264 ms | 1208 / 536 ms | 38 ms | 2.76-2.95 s | 2.0 s (killed) | no |
+| in place | written | 1241 ms | 1152 / 520 ms | 33 ms | 1.63-1.68 s | 1.9 s | yes |
+| swap | `PYTHONDONTWRITEBYTECODE` | 1329 ms | 1102 / 1235 ms | 44 ms | 2.44-2.60 s | 2.0 s (killed) | no |
+| in place | `PYTHONDONTWRITEBYTECODE` | 1224 ms | 1009 / 1015 ms | 44 ms | 0.34-0.39 s | 0.6-0.7 s | yes |
+
+The first call is the helper's create (0.76 to 1.06 s, of which boot about
+0.75 s) plus the 24 MB import (0.32 to 0.38 s, packing the host tree
+included). The guest's export takes 120 to 180 ms in every arm; what differs
+is the host side:
+
+- Windows charges 1 to 4 ms per file create, link, rename or delete here
+  (an endpoint filter is installed); reads and stats are cheap. Swap rewrites
+  all 759 files.
+- In place compares the archive with the host tree and writes only what
+  differs: 189 files when the tests wrote bytecode (187 of them `.pyc`),
+  2 without.
+- The MCP SDK gives a stdio server 2 s after closing its stdin, then
+  terminates it (Windows has no SIGTERM to catch). The swap arms were cut off
+  inside sync-back: the host tree was left as before the session, nothing was
+  recorded in the ledger, and the VM kept running until removed by hand.
+  In place with bytecode finishes about 0.1 s inside the limit.
+
+Without bytecode the warm test run is no faster than the cold one.
+
+### Claude Code on native Windows
+
+Claude Code 2.1.220 (native Windows build), the unified gateway (inference
+and tool plane in one process), Lemonade serving Qwen3-8B on the laptop's
+Radeon 780M (Vulkan), and `ovmm-helper`: the two-turn session-microVM check
+from `stack/scripts/verify_claude_session_microvm.mjs` with
+`E2E_BACKENDS=openvmm` passes 12 of 12. Turn 1 is classified as an
+investigation: a write lands in the session VM and is not synced back.
+Turn 2 is classified ExecuteLocal: its result file is synced back to the
+host. Both turns end with an `axis.sandbox_release` of reason `session_end`,
+and no VM is left. In the guest, `uname` reports the GAS guest kernel.
+Helper operations in that session: create 1.45 s (the session's first VM,
+with the model loaded on the same machine), exec 18 to 38 ms, import 8 to
+11 ms, sync-back 8 to 13 ms, destroy 19 ms. The turns took 170 s and 56 s,
+nearly all of it the model. A console Ctrl+C stopped the gateway, with
+sync-back and destroy, in 0.9 s.
+
+## What runs on native Windows
+
+| Component | Native Windows | Notes |
+|---|---|---|
+| Gateway inference plane | works | Node 22, unchanged |
+| Gateway tool plane (stdio and unified `/mcp`) | works | unchanged; sandbox socket is a named pipe path |
+| Ledger (SQLite) | works | `better-sqlite3` 12.11.1; the lockfile's 9.6.0 has no win32 prebuilt for Node 22 |
+| Runtime policy digests (per lease) | works | |
+| Start-up digest gate, launch scripts | no | bash scripts (`run_unified.sh`, `run_integration.sh`, `require_policy_digest.sh`, `claude_job.sh`) |
+| Session microVM | works | OpenVMM on WHP, no admin rights; same guest image as Linux |
+| AXIS inside the guest | works | same binary and policies; enforcement hello checked at every boot |
+| AXIS on the host | no | AXIS's Windows backend does not launch commands yet |
+| `sandbox-helper` (Rust) | no | Linux-only today (28 compile errors for a Windows target); the Go prototype stands in |
+| Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
+| VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
+| Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
+| Claude Code | works | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode |
+| Claude Code hook | not run live | unit tests pass; the live hook needs DefenseClaw |
+| DefenseClaw, semantic router | not tried | |
+| Lemonade | works | Vulkan on the 780M |
+| Gateway unit tests | 605 of 626 pass | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
+
 ## Running it
 
 Build on any machine with Go 1.22 or later:
 
 ```bash
-cd ovmm_replay
-GOOS=windows GOARCH=amd64 go build -o ovmm-replay.exe .
+cd ovmm
+for c in ovmm-helper ovmm-replay console-interrupt; do
+  GOOS=windows GOARCH=amd64 go build -o $c.exe ./cmd/$c
+done
+go test ./...    # hostfs and guest tests; also run them on Windows
 ```
 
 Put these in one Windows directory: `openvmm.exe`, the guest kernel as
-`vmlinux-6.18`, the GAS `rootfs.ext4`, an empty ext4 `workspace.ext4`,
-`../session_replay/inputs/trace.jsonl` and an AXIS policy. Then, from
-PowerShell in that directory:
+`vmlinux-6.18`, the GAS `rootfs.ext4` and an empty ext4 `workspace.ext4`.
+
+Replay (from PowerShell in that directory), with
+`../session_replay/inputs/trace.jsonl` and an AXIS policy:
 
 ```powershell
 .\ovmm-replay.exe -dir . -trace trace.jsonl -policy axis-policy-execlocal.yaml -concurrency 4 -run 1 -out run1.json
@@ -106,5 +199,12 @@ repository with its dependencies in `flask/.deps`) and `run_tests.sh`:
 .\ovmm-replay.exe -dir . -policy axis-swebench.yaml -swebench flask_ws.tar -patch gold.patch -reps 5
 ```
 
-Keep the directory path short: AF_UNIX paths are limited to 108 bytes on
-Windows too, and OpenVMM appends a 45-byte port suffix to the vsock path.
+The helper, for the gateway (`SANDBOX_SOCKET` set to the pipe name):
+
+```powershell
+.\ovmm-helper.exe -pipe \\.\pipe\gas-sandbox -dir . -vms C:\gv -roots C:\work -exports C:\gas-exports -sync inplace
+```
+
+Keep `-vms` short: AF_UNIX paths are limited to 108 bytes on Windows too, and
+OpenVMM appends a 45-byte port suffix to the vsock path; the helper refuses a
+VM directory that would not fit.
