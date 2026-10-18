@@ -42,8 +42,9 @@ is the design: everything security-relevant inside the VM is shared.
 | Graceful stop | SIGTERM | SIGTERM | console Ctrl+C (SIGINT); `kill`/`taskkill /F` skip the session end |
 | Cost of a file create / delete | tens of µs | tens of µs | 1 to 4 ms with an endpoint filter on the file system |
 
-WSL2 is the Linux build unchanged; the only issue found there was socket path
-length (below). It needs no code of its own.
+WSL2 is the Linux build unchanged and needs no code of its own. The issues
+found there were socket path length and a Firecracker vsock bug (items 5 and
+10 below); both are fixed for every Linux host, not only WSL2.
 
 ## What native Windows adds to the shared host-side rules
 
@@ -121,9 +122,13 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
 ## Engineering items the measurements point to
 
 1. **Bulk import over Firecracker vsock is slow**: 24 MB takes about 260 ms on
-   Linux and 510 ms on WSL2, against 86 ms over OpenVMM's vsock. Options:
-   attach the lease as a prepared block image (ext4 or erofs) instead of
-   streaming a tar, or compress the tar.
+   Linux and 510 ms on WSL2, against 86 ms over OpenVMM's vsock. Most of it
+   was the runner reading the whole archive into memory before unpacking.
+   The runner now unpacks while the archive arrives (64 KiB chunks through a
+   bounded queue): on WSL2 with Firecracker 1.17.0 a 23 MB import takes
+   128 ms into a cold-booted VM and 265 ms into a snapshot clone, against
+   286 and 536 ms before. Further options: attach the lease as a prepared
+   block image (ext4 or erofs) instead of streaming a tar, or compress it.
 2. **A fresh VM pays a cold page cache**: the first test run takes 1.6 to 2.5
    times the second. A snapshot template per toolchain, taken after warming
    its dependencies, removes most of it.
@@ -131,12 +136,26 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
    0.65 s per VM. A sparse copy (0.3 MB of it is data) brings startup p50 from
    1.64-1.78 s to 1.00-1.04 s. OpenVMM save/restore is the path to
    snapshot-speed starts.
-4. **WSL2 cold boots have a long tail** under concurrency (p95 1.8 s, nested
-   virtualization). Use snapshot restore there by default.
+4. **Under nested virtualization, touching fresh guest memory is what costs.**
+   On WSL2 the first write to a guest page costs about 9 µs in a cold-booted
+   VM and 12 to 14 µs in a snapshot clone (whose memory is a private mapping
+   of the template's), against well under 1 µs once mapped. Writing 256 MB
+   of new memory takes 0.7 s cold, 0.9 to 1.0 s in a clone, 0.1 s warm.
+   Backing guest memory with transparent huge pages (Firecracker 1.17.0
+   `huge_pages: "Transparent"`, helper option `huge_pages = "transparent"`)
+   cuts cold-boot startup p50 from 471 to 309 ms and the first call of a
+   SWE-bench session from 588 to 410 ms. Snapshot clones are loaded without
+   huge pages, where they did not help. With huge pages and a lease import,
+   a cold boot reaches its first result sooner than a snapshot clone on
+   WSL2 (410 against 515 ms); for a session with no import the clone is
+   still about 60 ms ahead. The earlier p95 tail of 1.8 s was not seen again
+   once host memory was not exhausted.
 5. **Socket paths**: AF_UNIX paths are limited to 108 bytes on Linux and on
-   Windows. A long `TMPDIR` made sessions fail at their first boot with an
-   opaque error. The helper now rejects a `state_dir` that cannot hold its
-   sockets at startup, with a message that names the limit.
+   Windows. With a long `TMPDIR` on WSL2 every snapshot clone failed to start
+   (the shorter-named template still booted). The Linux helper now binds and
+   connects through `/proc/self/fd/<dir>/<name>`, so `state_dir` can be any
+   length. On Windows the prototype refuses a VM directory that would not fit;
+   OpenVMM takes the full path.
 6. **Per-file cost on Windows**: with an endpoint filter installed, every file
    create, link, rename or delete costs 1 to 4 ms; reads and stats are cheap.
    Sync-back by whole-tree swap rewrites every file (759 files: 2.7 to 3.0 s).
@@ -158,6 +177,19 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
    Killing the VMM alone left the worker running with the VM's disks open,
    and a helper that crashed left its VMs running. The prototype starts each
    VM suspended inside a kill-on-close job object.
+10. **Firecracker 1.13.1 corrupts vsock data** with guest kernels from 6.17
+    (Firecracker issue 5485, fixed in 1.14.0): a read or write is duplicated
+    when an error arrives on any iovec but the first. The guest kernel here
+    is 6.18. On WSL2 it showed as sync-back archives with repeated 32 KiB
+    blocks; in 40 back-to-back 23 MB exports with the host loaded, 33 failed
+    on 1.13.1 and none on 1.17.0 (none in 80 more runs, and none unloaded).
+    `guest/fetch-firecracker.sh` should move to 1.17.0 after a rerun of the
+    Linux end-to-end tests on bare metal; the timings above use 1.17.0 with
+    the same kernel and an unchanged rootfs apart from the runner.
+11. **The snapshot template is built before the control socket exists**:
+    1.5 to 1.8 s normally, over 10 s when the host is short of memory.
+    Anything waiting for a snapshot helper should wait for the socket for
+    longer than that and stop waiting if the helper exits.
 
 ## Portability findings in the current code
 

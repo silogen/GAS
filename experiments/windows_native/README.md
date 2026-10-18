@@ -84,6 +84,30 @@ Through the helper, the 24 MB import alone takes about 260 ms on Linux and
 guest page cache and Python compiles every module; the second run is as fast
 as on the host.
 
+### WSL2 after the fixes
+
+The WSL2 rows above use Firecracker 1.13.1 and a runner that buffers the whole
+import before unpacking. Rerun on the same laptop with each change added in
+turn (replay: median of 3 runs; SWE-bench session: median of 5, every session
+resolved):
+
+| WSL2 configuration | Replay startup p50 / p95, cold | Replay startup p50, snapshot | SWE boot, cold | SWE import, cold / snapshot | SWE first call, cold / snapshot |
+|---|---|---|---|---|---|
+| Firecracker 1.13.1 (before) | 471 / 530 ms | 163 ms | 384 ms | 300 / 555 ms | 739 / 789 ms |
+| Firecracker 1.17.0 | 479 / 530 ms | 170 ms | 393 ms | 286 / 536 ms | 731 / 782 ms |
+| + runner unpacks while receiving | 474 / 897 ms | 171 ms | 399 ms | 128 / 265 ms | 588 / 504 ms |
+| + transparent huge pages | 309 / 417 ms | 166 ms | 275 ms | 89 / 278 ms | 410 / 515 ms |
+
+Steady calls did not change (20.6 ms cold, 23.3 ms snapshot). The cold test
+run fell from 958 to 851 ms with huge pages; in snapshot clones it stays
+about 1.1 s. Firecracker 1.17.0 is a correctness fix rather than a speed-up:
+1.13.1 corrupts vsock data with this guest kernel, and in 40 back-to-back
+23 MB exports with the host loaded 33 failed on 1.13.1 and none with all
+changes above (see `MULTIPLATFORM.md`, item 10).
+
+To reproduce, set `HUGE_PAGES=transparent` for `../session_replay/run.sh`
+with a Firecracker 1.17.0 binary in the artifacts directory.
+
 ### AXIS cost per call
 
 `bash -c true` against `axis run --policy <p> -- bash -c true`, 100 runs:
