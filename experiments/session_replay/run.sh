@@ -92,10 +92,13 @@ EOF
 # Each Firecracker is confined with bubblewrap (the helper's default); JAIL=0 turns that off.
 jail="$(printf ', "jail": {"bwrap": "%s"}' "$(command -v bwrap)")"
 if [ "${JAIL:-1}" = 0 ]; then jail=', "jail": {"enabled": false}'; fi
+# HUGE_PAGES=transparent backs guest memory with THP (Firecracker 1.17 or later).
+huge=""
+if [ -n "${HUGE_PAGES:-}" ]; then huge="$(printf ', "huge_pages": "%s"' "$HUGE_PAGES")"; fi
 firecracker() {
   printf '{"kind": "firecracker", "firecracker_bin": "%s", "kernel": "%s", "rootfs": "%s",
-    "vcpus": %s, "mem_mib": %s, "workspace_size_mib": 2048, "snapshot_template": %s%s}' \
-    "$ARTIFACTS/firecracker" "$ARTIFACTS/vmlinux" "$ARTIFACTS/rootfs.ext4" "$VCPUS" "$MEM_MIB" "$1" "$jail"
+    "vcpus": %s, "mem_mib": %s, "workspace_size_mib": 2048, "snapshot_template": %s%s%s}' \
+    "$ARTIFACTS/firecracker" "$ARTIFACTS/vmlinux" "$ARTIFACTS/rootfs.ext4" "$VCPUS" "$MEM_MIB" "$1" "$jail" "$huge"
 }
 oci() {
   printf '{"kind": "oci", "engine": "%s", "image": "%s", "vcpus": %s, "mem_mib": %s}' \
@@ -115,7 +118,7 @@ if want_arm session_container; then start_helper helper-container standard "$(oc
   echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')"
   echo "memavailable=$(grep MemAvailable /proc/meminfo | awk '{print $2" kB"}')"
   echo "loadavg=$(cat /proc/loadavg)"
-  echo "runs=$RUNS concurrency=$CONCURRENCY vcpus=$VCPUS mem_mib=$MEM_MIB jail=${JAIL:-1} arms=${ARMS[*]}"
+  echo "runs=$RUNS concurrency=$CONCURRENCY vcpus=$VCPUS mem_mib=$MEM_MIB jail=${JAIL:-1} huge_pages=${HUGE_PAGES:-none} arms=${ARMS[*]}"
   echo "node=$(node --version)"
   if [ "$need_podman" = 1 ]; then
     echo "podman=$(podman --version) image=$(podman image inspect -f '{{.Id}}' "$IMAGE")"
