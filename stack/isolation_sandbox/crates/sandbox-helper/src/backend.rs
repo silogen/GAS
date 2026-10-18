@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{BackendConfig, FirecrackerConfig, LocalDevConfig, OciConfig, Profile},
+    config::{BackendConfig, FirecrackerConfig, HugePages, LocalDevConfig, OciConfig, Profile},
     oci, sha256_file, HelperError,
 };
 
@@ -359,11 +359,17 @@ async fn restore_firecracker(
     } else {
         (template.snapshot.clone(), template.memory.clone())
     };
-    let load = json!({
+    let mut load = json!({
         "snapshot_path": snapshot,
         "mem_backend": {"backend_type": "File", "backend_path": memory},
         "resume_vm": true,
     });
+    // A clone's memory is a private mapping of the template's memory file,
+    // which transparent huge pages cannot back; advising it only slowed the
+    // clone's first touches (WSL2, Firecracker 1.17).
+    if config.huge_pages == HugePages::Transparent {
+        load["huge_pages"] = "None".into();
+    }
     let api = sockets.path("api.sock");
     let loaded = async {
         wait_for_api(&api, &mut process, request.boot_timeout).await?;
@@ -694,9 +700,19 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
             {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
             {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
         ],
-        "machine-config": {"vcpu_count": config.vcpus, "mem_size_mib": config.mem_mib, "smt": false},
+        "machine-config": machine_config(config),
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
     })
+}
+
+fn machine_config(config: &FirecrackerConfig) -> serde_json::Value {
+    let mut machine =
+        json!({"vcpu_count": config.vcpus, "mem_size_mib": config.mem_mib, "smt": false});
+    // Left out by default: Firecracker before 1.17 rejects the field.
+    if config.huge_pages == HugePages::Transparent {
+        machine["huge_pages"] = "Transparent".into();
+    }
+    machine
 }
 
 async fn build_workspace_image(
@@ -912,6 +928,7 @@ mod tests {
                 enabled: false,
                 ..Default::default()
             },
+            huge_pages: HugePages::None,
         }
     }
 
@@ -950,6 +967,19 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(TEMPLATE_BOOT_ARGS));
+    }
+
+    #[test]
+    fn huge_pages_reach_firecracker_only_when_asked_for() {
+        let mut config = fc_config();
+        assert!(vm_config(&config, false)["machine-config"]
+            .get("huge_pages")
+            .is_none());
+        config.huge_pages = HugePages::Transparent;
+        assert_eq!(
+            vm_config(&config, false)["machine-config"]["huge_pages"],
+            "Transparent"
+        );
     }
 
     #[tokio::test]

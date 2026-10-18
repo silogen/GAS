@@ -128,6 +128,21 @@ pub struct FirecrackerConfig {
     /// On unless `"jail": {"enabled": false}`.
     #[serde(default)]
     pub jail: JailConfig,
+    #[serde(default)]
+    pub huge_pages: HugePages,
+}
+
+/// Host pages behind guest memory. Under nested virtualization (WSL2) the
+/// first touch of each 4 KiB guest page is a costly fault; 2 MiB pages take
+/// 512 times fewer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HugePages {
+    #[default]
+    None,
+    /// `madvise(MADV_HUGEPAGE)` on guest memory; needs Firecracker 1.17 or
+    /// later and `mem_mib` a multiple of 2.
+    Transparent,
 }
 
 /// Rootless stand-in for Firecracker's jailer, which needs root.
@@ -212,6 +227,11 @@ impl BackendConfig {
                 if fc.vcpus == 0 || fc.mem_mib < 128 || fc.workspace_size_mib < 16 {
                     return Err(HelperError::Config(
                         "firecracker needs vcpus>=1, mem_mib>=128, workspace_size_mib>=16".into(),
+                    ));
+                }
+                if fc.huge_pages == HugePages::Transparent && fc.mem_mib % 2 != 0 {
+                    return Err(HelperError::Config(
+                        "huge_pages needs mem_mib to be a multiple of 2".into(),
                     ));
                 }
                 for digest in [&fc.kernel_sha256, &fc.rootfs_sha256].into_iter().flatten() {
