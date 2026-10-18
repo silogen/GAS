@@ -157,7 +157,9 @@ impl Helper {
                 sandbox_id: &sandbox_id,
                 dir: &dir,
                 token: &token,
-                workspace_source: workspace_source.as_deref().filter(|_| !spec.empty_workspace),
+                workspace_source: workspace_source
+                    .as_deref()
+                    .filter(|_| !spec.empty_workspace),
                 boot_timeout: Duration::from_millis(self.config.boot_timeout_ms),
             })
             .await;
@@ -341,8 +343,12 @@ impl Helper {
             .as_deref()
             .map(|path| {
                 relative_normal(Path::new(path))
-                    .filter(|relative| !relative.as_os_str().is_empty() && !is_refused_path(relative))
-                    .ok_or_else(|| HelperError::InvalidRequest(format!("invalid sync_back path {path:?}")))
+                    .filter(|relative| {
+                        !relative.as_os_str().is_empty() && !is_refused_path(relative)
+                    })
+                    .ok_or_else(|| {
+                        HelperError::InvalidRequest(format!("invalid sync_back path {path:?}"))
+                    })
             })
             .transpose()?;
         if let Some(relative) = &relative {
@@ -354,9 +360,10 @@ impl Helper {
         loop {
             let archive = self.fetch_archive(&session, path.clone()).await?;
             let (target, keep) = (target.clone(), keep.clone());
-            let result = tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
-                .await
-                .map_err(|error| HelperError::Internal(error.to_string()))?;
+            let result =
+                tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
+                    .await
+                    .map_err(|error| HelperError::Internal(error.to_string()))?;
             // A corrupt transfer fails extraction before the host tree is
             // touched, and tools are stopped, so a fresh export is safe.
             match result {
@@ -387,6 +394,7 @@ impl Helper {
         let source = workspace_source(&session)?.join(&relative);
         let limit = self.config.max_export_bytes;
         let _host_tree = session.host_tree.lock().await;
+        let started = Instant::now();
         let (archive, result) = tokio::task::spawn_blocking(move || pack_tree(&source, limit))
             .await
             .map_err(|error| HelperError::Internal(error.to_string()))??;
@@ -402,12 +410,23 @@ impl Helper {
         if channel.broken {
             return Err(HelperError::Unavailable("runner channel is broken".into()));
         }
+        let packed = started.elapsed();
+        let mut written = packed;
         let sent = timeout(deadline, async {
             write_json_line(&mut channel.stream, &request).await?;
             channel.stream.get_mut().write_all(&archive).await?;
+            written = started.elapsed();
             read_json_line(&mut channel.stream, MAX_RUNNER_FRAME).await
         })
         .await;
+        tracing::debug!(
+            sandbox = %sandbox_id,
+            bytes = archive.len(),
+            pack_ms = packed.as_millis(),
+            send_ms = written.saturating_sub(packed).as_millis(),
+            reply_ms = started.elapsed().saturating_sub(written).as_millis(),
+            "import"
+        );
         let Ok(Ok(line)) = sent else {
             channel.broken = true;
             let error = HelperError::Unavailable("import stream failed".into());
@@ -787,7 +806,12 @@ fn guest_cwd(workspace: &str, cwd: Option<&str>) -> Result<String, HelperError> 
         Some(cwd) if cwd.starts_with('/') => Ok(cwd.to_owned()),
         Some(cwd) => relative_normal(Path::new(cwd))
             .filter(|relative| !relative.as_os_str().is_empty())
-            .map(|relative| Path::new(workspace).join(relative).to_string_lossy().into_owned())
+            .map(|relative| {
+                Path::new(workspace)
+                    .join(relative)
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .ok_or_else(|| HelperError::InvalidRequest(format!("invalid cwd {cwd:?}"))),
     }
 }
@@ -795,7 +819,12 @@ fn guest_cwd(workspace: &str, cwd: Option<&str>) -> Result<String, HelperError> 
 /// `base/relative`, which must be a directory not reached through a symlink.
 fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> {
     let target = base.join(relative);
-    let invalid = || HelperError::InvalidRequest(format!("{} is not a directory of the workspace source", relative.display()));
+    let invalid = || {
+        HelperError::InvalidRequest(format!(
+            "{} is not a directory of the workspace source",
+            relative.display()
+        ))
+    };
     let real_base = std::fs::canonicalize(base).map_err(|_| invalid())?;
     let real_target = std::fs::canonicalize(&target).map_err(|_| invalid())?;
     if real_target != real_base.join(relative) || !real_target.is_dir() {
@@ -893,9 +922,15 @@ mod tests {
         let ws = "/work/session";
         assert_eq!(guest_cwd(ws, None).unwrap(), ws);
         assert_eq!(guest_cwd(ws, Some("L1")).unwrap(), "/work/session/L1");
-        assert_eq!(guest_cwd(ws, Some("./L1/sub")).unwrap(), "/work/session/L1/sub");
+        assert_eq!(
+            guest_cwd(ws, Some("./L1/sub")).unwrap(),
+            "/work/session/L1/sub"
+        );
         // Absolute paths go to the runner, which checks they are inside.
-        assert_eq!(guest_cwd(ws, Some("/work/session/L1")).unwrap(), "/work/session/L1");
+        assert_eq!(
+            guest_cwd(ws, Some("/work/session/L1")).unwrap(),
+            "/work/session/L1"
+        );
         for bad in ["", ".", "../x", "L1/../../x"] {
             assert!(guest_cwd(ws, Some(bad)).is_err(), "{bad}");
         }
@@ -910,7 +945,10 @@ mod tests {
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("state/L2")).unwrap();
         std::fs::write(root.join("state/file"), "x").unwrap();
         let state = root.join("state");
-        assert_eq!(real_dir_below(&state, Path::new("L1")).unwrap(), state.join("L1"));
+        assert_eq!(
+            real_dir_below(&state, Path::new("L1")).unwrap(),
+            state.join("L1")
+        );
         for bad in ["L2", "file", "missing"] {
             assert!(real_dir_below(&state, Path::new(bad)).is_err(), "{bad}");
         }

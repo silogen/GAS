@@ -21,7 +21,7 @@ use tokio::{process::Command, time::timeout};
 use crate::{
     backend::{
         accept_runner, bind_private, console_log, internal, write_private, LaunchRequest, Launched,
-        GUEST_WORKSPACE,
+        SocketDir, GUEST_WORKSPACE,
     },
     config::OciConfig,
     HelperError,
@@ -110,7 +110,7 @@ pub async fn launch(
     // The runner deletes the token after reading it, before any tool runs.
     write_private(&run.join("token"), request.token.as_bytes())?;
     let listener_path = run.join("runner.sock");
-    let listener = bind_private(&listener_path)?;
+    let listener = bind_private(&SocketDir::open(&run)?.path("runner.sock"))?;
     let console = console_log(dir)?;
 
     let seed = match request.workspace_source {
@@ -255,7 +255,10 @@ fn run_args(
             format!("{GUEST_TOOL_UID}:{GUEST_TOOL_GID}"),
         ),
         // The root filesystem is read-only; the runner makes this before any tool runs.
-        ("SANDBOX_RUNNER_CALL_POLICY_DIR", "/tmp/axis-call-policy".into()),
+        (
+            "SANDBOX_RUNNER_CALL_POLICY_DIR",
+            "/tmp/axis-call-policy".into(),
+        ),
         (
             "SANDBOX_RUNNER_CANARY",
             "/var/lib/session-sandbox/canary".into(),
@@ -356,13 +359,7 @@ mod tests {
     fn passes_runtime_and_runtime_flags() {
         let mut crun = oci(Some("crun"));
         crun.runtime_flags.push("--debug".into());
-        let line = joined(&run_args(
-            &crun,
-            "/s",
-            "sbx-2",
-            Path::new("/s/run"),
-            false,
-        ));
+        let line = joined(&run_args(&crun, "/s", "sbx-2", Path::new("/s/run"), false));
         assert!(line.contains("--runtime crun --runtime-flag debug"));
         assert!(line.contains("SANDBOX_SEED=0"));
     }
