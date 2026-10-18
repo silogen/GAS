@@ -78,9 +78,16 @@ start_helper() {
 }
 EOF
   RUST_LOG="${RUST_LOG:-warn}" "$BIN/sandbox-helper" --config "$work/$name.json" 2>"$OUT_DIR/$name.log" &
-  helper_pids+=($!)
-  for _ in $(seq 1 100); do [ -S "$work/$name.sock" ] && return; sleep 0.1; done
-  echo "$name did not start" >&2; exit 1
+  local pid=$!
+  helper_pids+=("$pid")
+  # A snapshot helper builds its template before it listens: a cold boot plus
+  # writing the guest's memory, which takes seconds under nested KVM.
+  for _ in $(seq 1 1200); do
+    [ -S "$work/$name.sock" ] && return
+    kill -0 "$pid" 2>/dev/null || { echo "$name exited; see $OUT_DIR/$name.log" >&2; exit 1; }
+    sleep 0.1
+  done
+  echo "$name did not start within 120 s" >&2; exit 1
 }
 # Each Firecracker is confined with bubblewrap (the helper's default); JAIL=0 turns that off.
 jail="$(printf ', "jail": {"bwrap": "%s"}' "$(command -v bwrap)")"
