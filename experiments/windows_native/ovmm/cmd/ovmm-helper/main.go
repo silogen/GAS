@@ -116,6 +116,13 @@ func main() {
 		fatal(fmt.Errorf("-vms %s makes vsock paths of %d bytes; AF_UNIX allows 107", h.vms, n))
 	}
 	fatal(os.MkdirAll(h.vms, 0o755))
+	// Sandboxes do not survive a helper restart (their VMs died with the
+	// previous helper's job objects), so what is left in -vms is stale.
+	if stale, err := filepath.Glob(filepath.Join(h.vms, "sbx-*")); err == nil {
+		for _, dir := range stale {
+			os.RemoveAll(dir)
+		}
+	}
 	fatal(os.MkdirAll(h.exports, 0o755))
 	h.digests = map[string]string{}
 	for key, path := range map[string]string{"kernel_sha256": h.img.Kernel, "rootfs_sha256": h.img.Rootfs} {

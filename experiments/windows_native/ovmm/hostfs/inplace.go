@@ -50,11 +50,15 @@ func SyncInPlace(archive []byte, source string, keep []string) (Result, error) {
 	kept := func(parts []string) bool {
 		return len(parts) > 0 && anyFold(keep, parts[0])
 	}
+	t = time.Now()
+	same := compareAll(source, entries)
+	res.Phases["compare"] = time.Since(t).Milliseconds()
+
 	want := map[string]*inEntry{}
 	dirs := map[string]bool{}
 	t = time.Now()
 	var written, unchanged int64
-	for _, e := range entries {
+	for i, e := range entries {
 		if kept(e.parts) {
 			continue
 		}
@@ -89,11 +93,17 @@ func SyncInPlace(archive []byte, source string, keep []string) (Result, error) {
 			}
 			continue
 		}
-		same, err := sameFile(target, e)
-		if err != nil {
-			return res, fmt.Errorf("apply: %w", err)
+		// same[i] was decided before any write; recheck it against what is
+		// there now only when it said "unchanged", so a stale guess can cost
+		// a write but never skip one.
+		unchangedNow := same[i]
+		if unchangedNow {
+			var err error
+			if unchangedNow, err = sameMeta(target, e); err != nil {
+				return res, fmt.Errorf("apply: %w", err)
+			}
 		}
-		if same {
+		if unchangedNow {
 			unchanged++
 		} else {
 			if err := replaceFile(target, e); err != nil {
@@ -219,7 +229,57 @@ func ensureDir(p string, dirs map[string]bool) error {
 	return nil
 }
 
-func sameFile(target string, e *inEntry) (bool, error) {
+// compareAll reports, per entry, whether the host already holds that file
+// with the same bytes, reading host files in parallel. It only reads: a host
+// path that crosses a link or is not a regular file counts as different.
+func compareAll(source string, entries []*inEntry) []bool {
+	same := make([]bool, len(entries))
+	jobs := make(chan int)
+	done := make(chan struct{})
+	for w := 0; w < packReaders; w++ {
+		go func() {
+			for i := range jobs {
+				e := entries[i]
+				same[i] = !crossesLink(source, e.parts) && sameBytes(filepath.Join(append([]string{source}, e.parts...)...), e)
+			}
+			done <- struct{}{}
+		}()
+	}
+	for i, e := range entries {
+		if !e.dir {
+			jobs <- i
+		}
+	}
+	close(jobs)
+	for w := 0; w < packReaders; w++ {
+		<-done
+	}
+	return same
+}
+
+func crossesLink(source string, parts []string) bool {
+	p := source
+	for _, part := range parts[:len(parts)-1] {
+		p = filepath.Join(p, part)
+		if meta, err := os.Lstat(p); err != nil || !meta.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func sameBytes(target string, e *inEntry) bool {
+	ok, err := sameMeta(target, e)
+	if err != nil || !ok {
+		return false
+	}
+	have, err := os.ReadFile(target)
+	return err == nil && bytes.Equal(have, e.body)
+}
+
+// sameMeta is the cheap part of the comparison: a regular file of the same
+// size (and, off Windows, executable bit).
+func sameMeta(target string, e *inEntry) (bool, error) {
 	meta, err := os.Lstat(target)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -233,11 +293,7 @@ func sameFile(target string, e *inEntry) (bool, error) {
 	if runtime.GOOS != "windows" && (meta.Mode()&0o100 != 0) != e.executable {
 		return false, nil
 	}
-	have, err := os.ReadFile(target)
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(have, e.body), nil
+	return true, nil
 }
 
 // replaceFile writes a temporary sibling and renames it over target, which

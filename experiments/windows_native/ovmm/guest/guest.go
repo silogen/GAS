@@ -134,7 +134,7 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 			cleanups[i]()
 		}
 	}
-	cleanups = append(cleanups, func() { os.RemoveAll(vmDir) })
+	cleanups = append(cleanups, func() { removeDir(vmDir) })
 	defer func() {
 		if err != nil {
 			cleanup()
@@ -183,11 +183,12 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 		return nil, err
 	}
 	vm.Stdout, vm.Stderr = logf, logf
-	if err := vm.Start(); err != nil {
+	stopVM, err := startContained(vm)
+	if err != nil {
 		logf.Close()
 		return nil, fmt.Errorf("openvmm: %w", err)
 	}
-	cleanups = append(cleanups, func() { vm.Process.Kill(); vm.Wait(); logf.Close() })
+	cleanups = append(cleanups, func() { stopVM(); logf.Close() })
 
 	type accepted struct {
 		c   net.Conn
@@ -351,6 +352,17 @@ func writeJSON(w io.Writer, v any) error {
 	}
 	_, err = w.Write(append(b, '\n'))
 	return err
+}
+
+// removeDir retries for a moment: Windows releases a dead process's file
+// handles asynchronously.
+func removeDir(dir string) {
+	for i := 0; i < 20; i++ {
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

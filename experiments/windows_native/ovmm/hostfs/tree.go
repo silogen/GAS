@@ -6,7 +6,6 @@ package hostfs
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -41,10 +40,13 @@ var ErrTooLarge = errors.New("tree exceeds the byte limit")
 //
 // NTFS keeps no executable bit, so on Windows a file is packed executable
 // when it starts with "#!"; on other hosts the owner's x bit decides.
+//
+// The tree is walked first, then files are read in parallel: opening a file
+// under a Windows endpoint filter is slow but not CPU-bound. The archive
+// lists entries in the walk's order either way.
 func Pack(root string, limit uint64) ([]byte, Result, error) {
 	res := Result{Skipped: []string{}}
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+	var entries []packEntry
 	meta, err := os.Lstat(root)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -53,7 +55,24 @@ func Pack(root string, limit uint64) ([]byte, Result, error) {
 	case !meta.IsDir():
 		res.Skipped = append(res.Skipped, root+" (not a directory)")
 	default:
-		if err := packDir(tw, root, "", limit, &res); err != nil {
+		if err := walkPack(root, "", limit, &res, &entries); err != nil {
+			return nil, res, err
+		}
+	}
+	if err := readPack(root, entries); err != nil {
+		return nil, res, err
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		h := &tar.Header{Name: e.name + "/", Typeflag: tar.TypeDir, Mode: 0o755}
+		if !e.dir {
+			h = &tar.Header{Name: e.name, Typeflag: tar.TypeReg, Mode: e.mode, Size: int64(len(e.body))}
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			return nil, res, err
+		}
+		if _, err := tw.Write(e.body); err != nil {
 			return nil, res, err
 		}
 	}
@@ -63,7 +82,16 @@ func Pack(root string, limit uint64) ([]byte, Result, error) {
 	return buf.Bytes(), res, nil
 }
 
-func packDir(tw *tar.Writer, root, rel string, limit uint64, res *Result) error {
+type packEntry struct {
+	name string
+	dir  bool
+	size int64
+	exec bool // owner x bit (not used on Windows)
+	mode int64
+	body []byte
+}
+
+func walkPack(root, rel string, limit uint64, res *Result, out *[]packEntry) error {
 	entries, err := os.ReadDir(filepath.Join(root, filepath.FromSlash(rel)))
 	if err != nil {
 		return err
@@ -71,17 +99,14 @@ func packDir(tw *tar.Writer, root, rel string, limit uint64, res *Result) error 
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
 		child := path.Join(rel, entry.Name())
-		full := filepath.Join(root, filepath.FromSlash(child))
-		meta, err := os.Lstat(full)
+		meta, err := os.Lstat(filepath.Join(root, filepath.FromSlash(child)))
 		if err != nil {
 			return err
 		}
 		switch {
 		case meta.Mode().IsDir():
-			if err := tw.WriteHeader(&tar.Header{Name: child + "/", Typeflag: tar.TypeDir, Mode: 0o755}); err != nil {
-				return err
-			}
-			if err := packDir(tw, root, child, limit, res); err != nil {
+			*out = append(*out, packEntry{name: child, dir: true})
+			if err := walkPack(root, child, limit, res, out); err != nil {
 				return err
 			}
 		case meta.Mode().IsRegular():
@@ -89,9 +114,7 @@ func packDir(tw *tar.Writer, root, rel string, limit uint64, res *Result) error 
 			if res.Bytes > limit {
 				return fmt.Errorf("%w (%d)", ErrTooLarge, limit)
 			}
-			if err := packFile(tw, full, child, meta); err != nil {
-				return err
-			}
+			*out = append(*out, packEntry{name: child, size: meta.Size(), exec: meta.Mode()&0o100 != 0})
 			res.Files++
 		default:
 			res.Skipped = append(res.Skipped, child+" (not a regular file)")
@@ -100,29 +123,54 @@ func packDir(tw *tar.Writer, root, rel string, limit uint64, res *Result) error 
 	return nil
 }
 
-func packFile(tw *tar.Writer, full, name string, meta fs.FileInfo) error {
-	f, err := os.Open(full)
+const packReaders = 8
+
+func readPack(root string, entries []packEntry) error {
+	jobs := make(chan int)
+	errs := make(chan error, packReaders)
+	for w := 0; w < packReaders; w++ {
+		go func() {
+			var first error
+			for i := range jobs {
+				if first == nil {
+					first = readEntry(root, &entries[i])
+				}
+			}
+			errs <- first
+		}()
+	}
+	for i := range entries {
+		if !entries[i].dir {
+			jobs <- i
+		}
+	}
+	close(jobs)
+	var first error
+	for w := 0; w < packReaders; w++ {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func readEntry(root string, e *packEntry) error {
+	body, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(e.name)))
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	r := bufio.NewReader(f)
-	mode := int64(0o644)
+	if int64(len(body)) != e.size {
+		return fmt.Errorf("%s changed while packing", e.name)
+	}
+	e.body, e.mode = body, 0o644
 	if runtime.GOOS == "windows" {
-		if head, _ := r.Peek(2); string(head) == "#!" {
-			mode = 0o755
+		if bytes.HasPrefix(body, []byte("#!")) {
+			e.mode = 0o755
 		}
-	} else if meta.Mode()&0o100 != 0 {
-		mode = 0o755
+	} else if e.exec {
+		e.mode = 0o755
 	}
-	if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Size: meta.Size()}); err != nil {
-		return err
-	}
-	n, err := io.Copy(tw, r)
-	if err == nil && n != meta.Size() {
-		err = fmt.Errorf("%s changed while packing", name)
-	}
-	return err
+	return nil
 }
 
 // Extract writes an untrusted archive into dest, which must not exist. Only
