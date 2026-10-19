@@ -11,9 +11,11 @@ import { createHash } from "node:crypto";
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
-//                           lease_revoked | unknown_lease | stale_epoch |
-//                           cross_lease_state | egress_refused | publish_mismatch |
-//                           export_escape | export_symlink | export_too_many
+//                           conflicting_intent | lease_revoked | lease_expired |
+//                           lease_completed | unknown_lease | resume_unresolved |
+//                           stale_epoch | cross_lease_state | egress_refused |
+//                           publish_mismatch | export_escape | export_symlink |
+//                           export_too_many
 // outcome                 = what happened in the box (not_run iff it never ran)
 //
 // Joint invariant (normative; asserted in tests):
@@ -21,8 +23,9 @@ import { createHash } from "node:crypto";
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > guard_unavailable > lease_revoked > unknown_lease >
-//   stale_epoch > cross_lease_state > require_approval > policy
+//   audit_unavailable > guard_unavailable > conflicting_intent >
+//   lease_revoked > lease_expired > lease_completed > unknown_lease >
+//   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
@@ -56,8 +59,12 @@ export const BLOCK_REASON = {
   policy: "policy",
   audit_unavailable: "audit_unavailable",
   guard_unavailable: "guard_unavailable",
+  conflicting_intent: "conflicting_intent",
   lease_revoked: "lease_revoked",
+  lease_expired: "lease_expired",
+  lease_completed: "lease_completed",
   unknown_lease: "unknown_lease",
+  resume_unresolved: "resume_unresolved",
   stale_epoch: "stale_epoch",
   cross_lease_state: "cross_lease_state",
   egress_refused: "egress_refused",
@@ -66,6 +73,21 @@ export const BLOCK_REASON = {
   export_symlink: "export_symlink",
   export_too_many: "export_too_many",
 };
+
+export const STANDING_INTENT_KEYS = ["AXIS_NEW_WORK", "AXIS_COMPLETE"];
+
+/** Strip per-invocation intent flags from standing connector env. Mutates `env`. */
+export function stripStandingIntentFlags(env) {
+  if (!env) return [];
+  const stripped = [];
+  for (const k of STANDING_INTENT_KEYS) {
+    if (envFlag(env, k)) {
+      stripped.push(k);
+      delete env[k];
+    }
+  }
+  return stripped;
+}
 
 export const ADMISSION_DECISION = {
   admit: "admit",
@@ -220,7 +242,11 @@ function infraAdmission(reason, evidence = []) {
  *   guardUnavailable?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   leaseExpired?: boolean,
+ *   leaseCompleted?: boolean,
  *   unknownLease?: boolean,
+ *   resumeUnresolved?: boolean,
+ *   conflictingIntent?: boolean,
  *   staleEpoch?: boolean,
  *   crossLeaseState?: boolean,
  *   policyDigest?: string | null,
@@ -235,7 +261,11 @@ export function planAdmission({
   guardUnavailable = false,
   requireApproval = false,
   leaseRevoked = false,
+  leaseExpired = false,
+  leaseCompleted = false,
   unknownLease = false,
+  resumeUnresolved = false,
+  conflictingIntent = false,
   staleEpoch = false,
   crossLeaseState = false,
   policyDigest = null,
@@ -262,6 +292,20 @@ export function planAdmission({
       policyAdmission: infraAdmission("guard_unavailable", evidence),
     };
   }
+  if (conflictingIntent) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.conflicting_intent,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "conflicting_intent",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
   if (leaseRevoked) {
     return {
       run: false,
@@ -277,6 +321,34 @@ export function planAdmission({
       }),
     };
   }
+  if (leaseExpired) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.lease_expired,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "lease_expired",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  if (leaseCompleted) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.lease_completed,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "lease_completed",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
   if (unknownLease) {
     return {
       run: false,
@@ -289,6 +361,20 @@ export function planAdmission({
         policy_digest: policyDigest,
         approver: null,
         evidence,
+      }),
+    };
+  }
+  if (resumeUnresolved) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.resume_unresolved,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "resume_unresolved",
+        policy_digest: policyDigest,
+        approver: null,
       }),
     };
   }

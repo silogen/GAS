@@ -23,18 +23,17 @@ function parseEpoch(raw) {
   return Number.isFinite(n) && n >= 1 ? n : 1;
 }
 
-/** Resolve lineage from env. Wallet may re-present a root; it does not mint.
- *  Omitted lease_id stays null until the broker allocates. */
+/** Resolve lineage from env. Wallet is discovery only — it does not attach.
+ *  Omitted lease_id stays null until the broker allocates or the caller names one. */
 export function resolveLineage(env = {}, { user, wallet } = {}) {
   const parent_lease_id = trimOrNull(env.AXIS_PARENT_LEASE_ID);
   const parent_node_id = trimOrNull(env.AXIS_PARENT_NODE_ID);
   const fromEnv = trimOrNull(env.AXIS_LEASE_ID);
-  const fromWallet = trimOrNull(wallet?.lease_id);
-  const lease_id = fromEnv || fromWallet || null;
+  const lease_id = fromEnv || null;
   const node_id = trimOrNull(env.AXIS_NODE_ID) || randomUUID();
   const campaignEnv = trimOrNull(env.AXIS_CAMPAIGN_ID);
   const claimed_campaign_id =
-    campaignEnv || trimOrNull(wallet?.campaign_id) || null;
+    campaignEnv || (fromEnv ? trimOrNull(wallet?.campaign_id) : null);
   // Provisional only. The broker overwrites campaign_id from the lease row
   // (root id, written at mint). A child may omit the claim; a mismatch is
   // recorded, not stored.

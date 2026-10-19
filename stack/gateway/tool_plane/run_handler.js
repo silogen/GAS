@@ -67,7 +67,7 @@ const BLOCKED_EXPORT_SYMLINK =
 const BLOCKED_EXPORT_TOO_MANY =
   "[blocked] export too many; command was not run";
 
-function blockedText(blockReason, admissionDecision, engine = null) {
+function blockedText(blockReason, admissionDecision, engine = null, extra = {}) {
   // An enforcing admission engine says which rule stopped the call, so the
   // agent is told why rather than only that.
   if (blockReason === "policy" && engine?.mode === "enforce" && engine.would_block && engine.reason) {
@@ -94,12 +94,22 @@ function blockedText(blockReason, admissionDecision, engine = null) {
   if (blockReason === BLOCK_REASON.export_too_many) {
     return BLOCKED_EXPORT_TOO_MANY;
   }
+  if (blockReason === BLOCK_REASON.resume_unresolved) {
+    const ids = (extra.candidates || [])
+      .map((c) => c.lease_id)
+      .filter(Boolean);
+    const named = ids.length ? ` (${ids.join(", ")})` : "";
+    return `[blocked] resume unresolved${named}; set AXIS_LEASE_ID or AXIS_NEW_WORK=1; command was not run`;
+  }
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
     blockReason === "unknown_lease" ||
     blockReason === "stale_epoch" ||
-    blockReason === "cross_lease_state"
+    blockReason === "cross_lease_state" ||
+    blockReason === BLOCK_REASON.conflicting_intent ||
+    blockReason === BLOCK_REASON.lease_expired ||
+    blockReason === BLOCK_REASON.lease_completed
   ) {
     return BLOCKED_POLICY;
   }
@@ -144,10 +154,16 @@ function renewOrDie({ sink, identity, seq, env }) {
   }
   if (!renew.ok) {
     const missing = renew.code === LEASE_CODE.not_found;
+    const expired = renew.code === LEASE_CODE.lease_expired;
+    const completed = renew.code === LEASE_CODE.lease_completed;
+    const stale = renew.code === LEASE_CODE.epoch_mismatch;
     return {
       authorityStoreOk: true,
-      leaseRevoked: !missing && renew.code !== LEASE_CODE.epoch_mismatch,
+      leaseRevoked: !missing && !expired && !completed && !stale,
       unknownLease: missing,
+      leaseExpired: expired,
+      leaseCompleted: completed,
+      staleEpoch: stale,
     };
   }
   identity.lineage.lease_epoch = renew.lease.lease_epoch;
@@ -219,6 +235,10 @@ export async function handleRun({
   let leaseRevoked;
   let unknownLease = false;
   let staleEpoch = false;
+  let leaseExpired = false;
+  let leaseCompleted = false;
+  let resumeUnresolved = false;
+  let conflictingIntent = false;
   let crossLeaseState = false;
   let admission = null;
 
@@ -239,13 +259,27 @@ export async function handleRun({
         evidence,
       });
     } else {
-      unknownLease = true;
       authorityStoreOk = true;
-      leaseRevoked = false;
+      leaseRevoked =
+        started.code === LEASE_CODE.not_active ||
+        started.code === LEASE_CODE.parent_not_active;
+      unknownLease =
+        started.code === LEASE_CODE.not_found ||
+        started.code === LEASE_CODE.invalid_op ||
+        started.code === LEASE_CODE.invalid_state;
+      leaseExpired = started.code === LEASE_CODE.lease_expired;
+      leaseCompleted = started.code === LEASE_CODE.lease_completed;
+      resumeUnresolved = started.code === LEASE_CODE.resume_unresolved;
+      conflictingIntent = started.code === LEASE_CODE.conflicting_intent;
       admission = planAdmission({
         sinkOk: true,
         auditRequired: auditRequired(env),
-        unknownLease: true,
+        leaseRevoked,
+        unknownLease,
+        leaseExpired,
+        leaseCompleted,
+        resumeUnresolved,
+        conflictingIntent,
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
         requireApproval:
@@ -255,12 +289,31 @@ export async function handleRun({
         evidence,
       });
     }
-  } else if (started?.ok && typeof identity.rememberWallet === "function") {
+  } else if (started?.ok && started.completed) {
+    authorityStoreOk = true;
+    leaseCompleted = true;
+    admission = planAdmission({
+      sinkOk: true,
+      auditRequired: auditRequired(env),
+      leaseCompleted: true,
+      policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      policyDigest,
+      approver,
+    });
+  } else if (
+    started?.ok &&
+    !started.completed &&
+    typeof identity.rememberWallet === "function"
+  ) {
     identity.rememberWallet({ lease_id: identity.lineage.lease_id });
   }
 
-  const brokered = sinkOk && !unknownLease && !(started && !started.ok)
-    ? commitRunAdmit(sink, {
+  const brokered =
+    sinkOk && !unknownLease && !(started && !started.ok) && !started?.completed
+      ? commitRunAdmit(sink, {
         identity,
         seq,
         env,
@@ -282,11 +335,20 @@ export async function handleRun({
     leaseRevoked = brokered.leaseRevoked;
     unknownLease = brokered.unknownLease === true;
     staleEpoch = brokered.staleEpoch === true;
+    leaseExpired = brokered.leaseExpired === true;
+    leaseCompleted = brokered.leaseCompleted === true;
     crossLeaseState = brokered.crossLeaseState;
     receipt = brokered.receipt;
     admission = brokered.admission;
   } else if (!admission) {
-    ({ authorityStoreOk, leaseRevoked, unknownLease = false } = sinkOk
+    ({
+      authorityStoreOk,
+      leaseRevoked,
+      unknownLease = false,
+      leaseExpired = false,
+      leaseCompleted = false,
+      staleEpoch = false,
+    } = sinkOk
       ? renewOrDie({ sink, identity, seq, env })
       : { authorityStoreOk: false, leaseRevoked: false, unknownLease: false });
 
@@ -326,6 +388,10 @@ export async function handleRun({
       leaseRevoked,
       unknownLease,
       staleEpoch,
+      leaseExpired,
+      leaseCompleted,
+      resumeUnresolved,
+      conflictingIntent,
       crossLeaseState,
       policyDigest,
       approver,
@@ -366,6 +432,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
+        { candidates: started?.candidates },
       ),
     };
   };

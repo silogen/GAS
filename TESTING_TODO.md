@@ -89,7 +89,7 @@ Wallet beside `AUDIT_DB`. Pointer only. Not a grant.
 
 ### A. Node
 
-Same `npm test` as PR 1. Extra: `wallet.test.js` — second process with unset `AXIS_LEASE_ID` reuses the stored root; revoked wallet hit still refuses (no remint).
+Same `npm test` as PR 1. Extra: `wallet.test.js` / `resume_explicit.test.js` — unset `AXIS_LEASE_ID` with a live wallet candidate is `resume_unresolved` (anti-attach); presented id resumes; `AXIS_NEW_WORK` mints a clean root; revoked presented id is `lease_revoked`.
 
 ### B. Halo
 
@@ -98,7 +98,7 @@ make wiring
 make act1
 ```
 
-Then a reopen check: unset `AXIS_LEASE_ID`, new connector process, same `AUDIT_DB` + same user/tenant/workspace → same `lease_id` in the next `axis.toolcall`. Wallet file sits next to the db (`*.wallet.json`).
+Then a reopen check: unset `AXIS_LEASE_ID`, new connector process, same `AUDIT_DB` + same user/tenant/workspace → `resume_unresolved` naming the live root (no exec). Present that `AXIS_LEASE_ID` → same `lease_id` in the next `axis.toolcall`. Wallet file sits next to the db (`*.wallet.json`).
 
 ---
 

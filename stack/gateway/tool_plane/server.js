@@ -36,6 +36,7 @@ import {
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
+import { stripStandingIntentFlags } from "./disposition.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
@@ -54,6 +55,8 @@ import {
   selectPolicyForEnvelope,
 } from "../../shared/envelope_policy.js";
 
+const standingIntent = stripStandingIntentFlags(process.env);
+
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
   axisPolicy: axisPolicyArg(process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
@@ -71,6 +74,12 @@ const fallback = new JsonlFallbackSink({
 });
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
+if (standingIntent.length) {
+  log(
+    "ignored standing intent flags (unsupported in connector config):",
+    standingIntent.join(","),
+  );
+}
 
 // SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
 // session-sandbox helper instead of host AXIS, each lease in its own

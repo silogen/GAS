@@ -15,7 +15,7 @@ import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameS
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
 import { networkModeForEgress } from "../../shared/network_mode.js";
 import {
-  lookup as walletLookup,
+  listCandidates as walletListCandidates,
   remember as walletRemember,
   walletKey,
   walletPathFromAuditDb,
@@ -65,13 +65,8 @@ export class SessionIdentity {
       tenant: this.tenant,
       workspace: this.workspace,
     });
-    const envLease = String(env.AXIS_LEASE_ID || "").trim();
-    const wallet =
-      envLease || !this.walletPath
-        ? null
-        : walletLookup(this.walletPath, this.walletKey);
-    this.walletHit = Boolean(wallet);
-    this.lineage = resolveLineage(env, { user: this.user, wallet });
+    this.lineage = resolveLineage(env, { user: this.user });
+    this.walletHit = this.walletCandidates().length > 0;
     this.lineageBound = false;
     this.leaseCreatedAt = Date.now() / 1000;
     this.started = false;
@@ -131,6 +126,12 @@ export class SessionIdentity {
       tenant: this.tenant,
       device_id: this.deviceId,
     };
+  }
+
+  /** Wallet-seeded roots for this user×tenant×workspace. Not a grant. */
+  walletCandidates() {
+    if (!this.walletPath) return [];
+    return walletListCandidates(this.walletPath, this.walletKey);
   }
 
   /** Persist last-used durable work-ROOT. Not a grant.

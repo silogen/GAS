@@ -282,7 +282,11 @@ test("forged AXIS_CAMPAIGN_ID is not the join key; mismatch is recorded once", a
     db.close();
     sink.close();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
   }
 });
 

@@ -16,11 +16,11 @@ import {
   LEASE_STATE,
 } from "../../../shared/lease_authority.js";
 
-async function withStore(fn) {
+async function withStore(fn, opts = {}) {
   const dir = await mkdtemp(join(tmpdir(), "lease-auth-"));
   const db = new Database(join(dir, "audit.db"));
   try {
-    const store = new LeaseAuthority(db);
+    const store = new LeaseAuthority(db, opts);
     await fn(store, db);
   } finally {
     db.close();
@@ -41,17 +41,17 @@ test("lease snapshot carries id/parent/epoch/state + envelope/policy_digest; new
   await withStore((store) => {
     const r = mint(store, "L1");
     assert.equal(r.ok, true);
-    assert.deepEqual(r.lease, {
-      lease_id: "L1",
-      parent_lease_id: null,
-      campaign_id: "L1",
-      lease_epoch: 1,
-      state: LEASE_STATE.ACTIVE,
-      envelope: null,
-      policy_digest: null,
-      egress: [],
-      cred_ref: null,
-    });
+    assert.equal(r.lease.lease_id, "L1");
+    assert.equal(r.lease.parent_lease_id, null);
+    assert.equal(r.lease.campaign_id, "L1");
+    assert.equal(r.lease.lease_epoch, 1);
+    assert.equal(r.lease.state, LEASE_STATE.ACTIVE);
+    assert.equal(r.lease.envelope, null);
+    assert.equal(r.lease.policy_digest, null);
+    assert.deepEqual(r.lease.egress, []);
+    assert.equal(r.lease.cred_ref, null);
+    assert.equal(typeof r.lease.expiry, "number");
+    assert.ok(r.lease.expiry > Date.now() / 1000);
   });
 });
 
@@ -382,4 +382,121 @@ test("failed command_id replays the first result", async () => {
     assert.equal(twice.replay, true);
     assert.equal(twice.code, LEASE_CODE.epoch_mismatch);
   });
+});
+
+test("child mint has null expiry; root has a future expiry", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    assert.equal(store.get("L2").expiry, null);
+    assert.ok(store.get("L1").expiry > Date.now() / 1000);
+  });
+});
+
+test("complete idle root; live descendant refuses", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    const busy = store.apply({
+      command_id: "complete-busy",
+      op: LEASE_OP.complete,
+      lease_id: "L1",
+    });
+    assert.equal(busy.ok, false);
+    assert.equal(busy.code, LEASE_CODE.invalid_state);
+    store.apply({ command_id: "rev-child", op: LEASE_OP.revoke, lease_id: "L2" });
+    store.apply({
+      command_id: "drain-child",
+      op: LEASE_OP.complete_drain,
+      lease_id: "L2",
+    });
+    const done = store.apply({
+      command_id: "complete-idle",
+      op: LEASE_OP.complete,
+      lease_id: "L1",
+    });
+    assert.equal(done.ok, true);
+    assert.equal(done.lease.state, LEASE_STATE.COMPLETED);
+    const renew = store.apply({
+      command_id: "renew-done",
+      op: LEASE_OP.renew,
+      lease_id: "L1",
+      expected_epoch: 1,
+    });
+    assert.equal(renew.ok, false);
+    assert.equal(renew.code, LEASE_CODE.lease_completed);
+    assert.notEqual(renew.code, LEASE_CODE.not_active);
+  });
+});
+
+test("complete requires a root", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    const child = store.apply({
+      command_id: "complete-child",
+      op: LEASE_OP.complete,
+      lease_id: "L2",
+    });
+    assert.equal(child.ok, false);
+    assert.equal(child.code, LEASE_CODE.invalid_op);
+  });
+});
+
+test("sliding ttl: admit inside window; idle past ttl expires, not revoke", async () => {
+  let now = 1_000;
+  await withStore(
+    (store) => {
+      const minted = store.apply({
+        command_id: "mint:Lttl",
+        op: LEASE_OP.mint,
+        lease_id: "Lttl",
+      });
+      assert.equal(minted.ok, true);
+      now = 1_005;
+      const renew = store.apply({
+        command_id: "renew-in-window",
+        op: LEASE_OP.renew,
+        lease_id: "Lttl",
+        expected_epoch: 1,
+      });
+      assert.equal(renew.ok, true);
+      assert.equal(renew.lease.state, LEASE_STATE.ACTIVE);
+      now = 1_020;
+      const late = store.apply({
+        command_id: "renew-late",
+        op: LEASE_OP.renew,
+        lease_id: "Lttl",
+        expected_epoch: 1,
+      });
+      assert.equal(late.ok, false);
+      assert.equal(late.code, LEASE_CODE.lease_expired);
+      assert.notEqual(late.code, LEASE_CODE.not_active);
+      assert.equal(store.get("Lttl").state, LEASE_STATE.EXPIRED);
+    },
+    { clock: () => now, ttlSec: 10 },
+  );
+});
+
+test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () => {
+  let now = 10_000;
+  const dir = await mkdtemp(join(tmpdir(), "lease-legacy-"));
+  const db = new Database(join(dir, "audit.db"));
+  try {
+    const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
+    mint(store, "Llegacy");
+    db.prepare("UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'").run();
+    assert.equal(store.get("Llegacy").expiry, null);
+    now = 10_000;
+    store.touchRootExpiry("Llegacy");
+    const touched = store.get("Llegacy");
+    assert.equal(touched.state, LEASE_STATE.ACTIVE);
+    assert.equal(touched.expiry, 10_010);
+    now = 10_011;
+    const late = store.evaluateExpiry("Llegacy");
+    assert.equal(late.state, LEASE_STATE.EXPIRED);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

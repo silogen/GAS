@@ -2,15 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-// D3 runtime authority graph. Same AUDIT_DB as events. Not a TTL.
+// D3 runtime authority graph. Same AUDIT_DB as events.
 //
 // Snapshot (source of authority): lease_id, parent_lease_id, campaign_id,
-// lease_epoch, state. campaign_id is the root lease_id, written at mint from a
-// parent-chain walk (not copied from the parent's column) and never updated.
-// Extending a parent whose campaign_id disagrees with that walk is campaign_drift.
-// The parent chain remains the ground truth; the column is a derived join key.
-// States: ACTIVE → DRAINING → REVOKED. EXPIRED is not implemented.
-// Commands: mint | renew | authority_change | revoke | complete_drain.
+// lease_epoch, state, expiry. campaign_id is the root lease_id, written at mint
+// from a parent-chain walk (not copied from the parent's column) and never
+// updated. Extending a parent whose campaign_id disagrees with that walk is
+// campaign_drift. The parent chain remains the ground truth; the column is a
+// derived join key.
+// States: ACTIVE → DRAINING → REVOKED. COMPLETED (explicit harness complete).
+// EXPIRED is root-only sliding TTL (default 7d), not nested min(parent, child)
+// attenuation. AXIS_NEW_WORK / AXIS_COMPLETE are per-invocation, not connector
+// config. Kill-on-expiry and COMPLETING join are not here.
+// Commands: mint | renew | authority_change | revoke | complete_drain | complete.
 // Replay: command_id apply-once. Payload mismatch on the same id is fail-closed.
 // Fencing: renew and authority_change CAS on expected_epoch.
 // authority_change bumps lease_epoch. revoke does not.
@@ -26,6 +30,8 @@ export const LEASE_STATE = {
   ACTIVE: "ACTIVE",
   DRAINING: "DRAINING",
   REVOKED: "REVOKED",
+  COMPLETED: "COMPLETED",
+  EXPIRED: "EXPIRED",
 };
 
 export const LEASE_OP = {
@@ -34,6 +40,7 @@ export const LEASE_OP = {
   authority_change: "authority_change",
   revoke: "revoke",
   complete_drain: "complete_drain",
+  complete: "complete",
 };
 
 export const LEASE_CODE = {
@@ -46,7 +53,23 @@ export const LEASE_CODE = {
   invalid_op: "invalid_op",
   invalid_state: "invalid_state",
   campaign_drift: "campaign_drift",
+  lease_expired: "lease_expired",
+  lease_completed: "lease_completed",
+  resume_unresolved: "resume_unresolved",
+  conflicting_intent: "conflicting_intent",
 };
+
+/** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
+export const DEFAULT_LEASE_TTL_SEC = 7 * 24 * 3600;
+
+export function leaseTtlSec(env = {}) {
+  const n = Number.parseInt(env.AXIS_LEASE_TTL_SEC ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_LEASE_TTL_SEC;
+}
+
+export function isResumable(row) {
+  return Boolean(row) && row.state === LEASE_STATE.ACTIVE;
+}
 
 const OPS = new Set(Object.values(LEASE_OP));
 
@@ -84,6 +107,12 @@ function egressPayload(raw) {
   return list.length === 0 ? null : JSON.stringify(list);
 }
 
+function parseExpiry(raw) {
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 function snapshot(row) {
   if (!row) return null;
   return {
@@ -92,6 +121,7 @@ function snapshot(row) {
     campaign_id: row.campaign_id ?? (row.parent_lease_id ? null : row.lease_id),
     lease_epoch: row.lease_epoch,
     state: row.state,
+    expiry: parseExpiry(row.expiry),
     envelope: row.envelope ?? null,
     policy_digest: row.policy_digest ?? null,
     egress: parseEgress(row.egress),
@@ -106,6 +136,7 @@ function fail(code, extra = {}) {
     code,
     lease: extra.lease ?? null,
     error: extra.error ?? code,
+    candidates: extra.candidates ?? null,
   };
 }
 
@@ -302,30 +333,39 @@ export class LeaseAuthority {
   #getLease;
   #insertLease;
   #updateLease;
+  #setExpiry;
   #getCommand;
   #insertCommand;
   #authority;
   #tx;
+  #clock;
+  #ttlSec;
 
-  constructor(db) {
+  constructor(db, { clock, ttlSec } = {}) {
     if (!db) {
       throw new Error("LeaseAuthority requires a sqlite handle");
     }
     migrateLeaseAuthority(db);
     this.#db = db;
+    this.#clock = typeof clock === "function" ? clock : nowEpoch;
+    this.#ttlSec =
+      Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : DEFAULT_LEASE_TTL_SEC;
     this.#getLease = db.prepare(
-      "SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases WHERE lease_id = ?",
+      "SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, cred_ref FROM leases WHERE lease_id = ?",
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
-        lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, envelope, policy_digest, egress, cred_ref
+        lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry, envelope, policy_digest, egress, cred_ref
       ) VALUES (
-        @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest, @egress, @cred_ref
+        @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry, @envelope, @policy_digest, @egress, @cred_ref
       )
     `);
     this.#updateLease = db.prepare(`
       UPDATE leases SET lease_epoch = @lease_epoch, state = @state WHERE lease_id = @lease_id
     `);
+    this.#setExpiry = db.prepare(
+      "UPDATE leases SET expiry = @expiry WHERE lease_id = @lease_id",
+    );
     this.#getCommand = db.prepare(
       "SELECT command_id, op, lease_id, payload, resulting_epoch, resulting_state, ok, code FROM lease_commands WHERE command_id = ?",
     );
@@ -340,9 +380,67 @@ export class LeaseAuthority {
     this.#tx = db.transaction((cmd) => this.#applyInner(cmd));
   }
 
+  #now() {
+    return this.#clock();
+  }
+
   get(lease_id) {
     if (!lease_id) return null;
     return snapshot(this.#getLease.get(lease_id));
+  }
+
+  /**
+   * Persist EXPIRED when ACTIVE and broker now is past expiry.
+   * Legacy expiry=null is not expired here; first bind/admit touches it.
+   */
+  evaluateExpiry(lease_id) {
+    return this.#expireIfDue(this.get(lease_id));
+  }
+
+  /**
+   * First-touch (legacy expiry=null) or sliding renew.
+   * Lookup binds with sliding=false so only null expiry is filled.
+   * Successful admit passes sliding=true.
+   */
+  touchRootExpiry(lease_id, { sliding = false } = {}) {
+    const row = this.get(lease_id);
+    if (!row) return null;
+    const rootId = walkRootId((id) => this.get(id), row) || (row.parent_lease_id ? null : row.lease_id);
+    if (!rootId) return row;
+    const root = this.#expireIfDue(this.get(rootId));
+    if (!root || root.state !== LEASE_STATE.ACTIVE) return root;
+    if (!sliding && root.expiry != null) return root;
+    this.#setExpiry.run({
+      lease_id: rootId,
+      expiry: this.#now() + this.#ttlSec,
+    });
+    return this.get(rootId);
+  }
+
+  #expireIfDue(row) {
+    if (!row || row.state !== LEASE_STATE.ACTIVE) return row;
+    if (row.expiry == null) return row;
+    if (this.#now() < row.expiry) return row;
+    this.#updateLease.run({
+      lease_id: row.lease_id,
+      lease_epoch: row.lease_epoch,
+      state: LEASE_STATE.EXPIRED,
+    });
+    return this.get(row.lease_id);
+  }
+
+  #refuseNonActive(row) {
+    if (!row) return fail(LEASE_CODE.not_found);
+    if (row.state === LEASE_STATE.EXPIRED) {
+      return fail(LEASE_CODE.lease_expired, { lease: row });
+    }
+    if (row.state === LEASE_STATE.COMPLETED) {
+      return fail(LEASE_CODE.lease_completed, { lease: row });
+    }
+    if (row.state !== LEASE_STATE.ACTIVE) {
+      return fail(LEASE_CODE.not_active, { lease: row });
+    }
+    return null;
   }
 
   /** Writer + descendants. Used by M1 envelopes; not a new id namespace. */
@@ -442,6 +540,8 @@ export class LeaseAuthority {
         return this.#record(cmd, this.#revoke(cmd));
       case LEASE_OP.complete_drain:
         return this.#record(cmd, this.#completeDrain(cmd));
+      case LEASE_OP.complete:
+        return this.#record(cmd, this.#complete(cmd));
       default:
         return fail(LEASE_CODE.invalid_op);
     }
@@ -460,10 +560,16 @@ export class LeaseAuthority {
     }
     let campaign_id = lease_id;
     if (parent_lease_id) {
-      const parent = this.get(parent_lease_id);
+      const parent = this.#expireIfDue(this.get(parent_lease_id));
       if (!parent) return fail(LEASE_CODE.not_found, { error: "parent lease not found" });
-      if (parent.state !== LEASE_STATE.ACTIVE) {
-        return fail(LEASE_CODE.parent_not_active, { lease: parent });
+      const parentRefused = this.#refuseNonActive(parent);
+      if (parentRefused) {
+        return fail(
+          parentRefused.code === LEASE_CODE.not_active
+            ? LEASE_CODE.parent_not_active
+            : parentRefused.code,
+          { lease: parent },
+        );
       }
       const root_id = walkRootId((id) => this.get(id), parent);
       if (!root_id) {
@@ -477,13 +583,15 @@ export class LeaseAuthority {
       }
       campaign_id = root_id;
     }
+    const created_at = this.#now();
     this.#insertLease.run({
       lease_id,
       parent_lease_id,
       campaign_id,
       lease_epoch: 1,
-      created_at: nowEpoch(),
+      created_at,
       state: LEASE_STATE.ACTIVE,
+      expiry: parent_lease_id ? null : created_at + this.#ttlSec,
       envelope: cmd.envelope ?? null,
       policy_digest: cmd.policy_digest ?? null,
       egress: egressPayload(cmd.egress),
@@ -493,19 +601,26 @@ export class LeaseAuthority {
   }
 
   #casActive(cmd) {
-    const row = this.get(cmd.lease_id);
+    let row = this.#expireIfDue(this.get(cmd.lease_id));
     if (!row) return { row: null, err: fail(LEASE_CODE.not_found) };
     if (cmd.expected_epoch == null || cmd.expected_epoch !== row.lease_epoch) {
       return { row, err: fail(LEASE_CODE.epoch_mismatch, { lease: row }) };
     }
-    if (row.state !== LEASE_STATE.ACTIVE) {
-      return { row, err: fail(LEASE_CODE.not_active, { lease: row }) };
-    }
+    const refused = this.#refuseNonActive(row);
+    if (refused) return { row, err: refused };
     if (row.parent_lease_id) {
-      const parent = this.get(row.parent_lease_id);
+      let parent = this.#expireIfDue(this.get(row.parent_lease_id));
       if (!parent) return { row, err: fail(LEASE_CODE.not_found, { error: "parent lease not found" }) };
-      if (parent.state !== LEASE_STATE.ACTIVE) {
-        return { row, err: fail(LEASE_CODE.parent_not_active, { lease: row }) };
+      const parentRefused = this.#refuseNonActive(parent);
+      if (parentRefused) {
+        const code =
+          parentRefused.code === LEASE_CODE.not_active
+            ? LEASE_CODE.parent_not_active
+            : parentRefused.code;
+        return {
+          row,
+          err: fail(code, { lease: row, error: code }),
+        };
       }
     }
     return { row, err: null };
@@ -515,7 +630,8 @@ export class LeaseAuthority {
     if (!cmd.lease_id) return fail(LEASE_CODE.invalid_op, { error: "renew requires lease_id" });
     const { row, err } = this.#casActive(cmd);
     if (err) return err;
-    return okResult(row);
+    this.touchRootExpiry(row.lease_id, { sliding: true });
+    return okResult(this.get(row.lease_id));
   }
 
   #authorityChange(cmd) {
@@ -565,5 +681,42 @@ export class LeaseAuthority {
       });
     }
     return okResult(this.get(cmd.lease_id));
+  }
+
+  #complete(cmd) {
+    if (!cmd.lease_id) {
+      return fail(LEASE_CODE.invalid_op, { error: "complete requires lease_id" });
+    }
+    const row = this.#expireIfDue(this.get(cmd.lease_id));
+    if (!row) return fail(LEASE_CODE.not_found);
+    if (row.parent_lease_id) {
+      return fail(LEASE_CODE.invalid_op, {
+        lease: row,
+        error: "complete requires a root",
+      });
+    }
+    if (row.state === LEASE_STATE.COMPLETED) return okResult(row);
+    if (row.state !== LEASE_STATE.ACTIVE) {
+      return fail(LEASE_CODE.invalid_state, { lease: row });
+    }
+    for (const id of this.cone(row.lease_id)) {
+      if (id === row.lease_id) continue;
+      const child = this.#expireIfDue(this.get(id));
+      if (
+        child &&
+        (child.state === LEASE_STATE.ACTIVE || child.state === LEASE_STATE.DRAINING)
+      ) {
+        return fail(LEASE_CODE.invalid_state, {
+          lease: row,
+          error: "complete requires an idle cone",
+        });
+      }
+    }
+    this.#updateLease.run({
+      lease_id: row.lease_id,
+      lease_epoch: row.lease_epoch,
+      state: LEASE_STATE.COMPLETED,
+    });
+    return okResult(this.get(row.lease_id));
   }
 }

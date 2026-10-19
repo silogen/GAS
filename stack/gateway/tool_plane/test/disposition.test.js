@@ -18,6 +18,7 @@ import {
   citeAdmissionEvidence,
   digestOf,
   EVIDENCE_KIND,
+  stripStandingIntentFlags,
 } from "../disposition.js";
 
 test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease, stale_epoch, cross_lease_state", () => {
@@ -33,20 +34,40 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.export_escape, "export_escape");
   assert.equal(BLOCK_REASON.export_symlink, "export_symlink");
   assert.equal(BLOCK_REASON.export_too_many, "export_too_many");
+  assert.equal(BLOCK_REASON.conflicting_intent, "conflicting_intent");
+  assert.equal(BLOCK_REASON.lease_expired, "lease_expired");
+  assert.equal(BLOCK_REASON.lease_completed, "lease_completed");
+  assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
+    "conflicting_intent",
     "cross_lease_state",
     "egress_refused",
     "export_escape",
     "export_symlink",
     "export_too_many",
     "guard_unavailable",
+    "lease_completed",
+    "lease_expired",
     "lease_revoked",
     "policy",
     "publish_mismatch",
+    "resume_unresolved",
     "stale_epoch",
     "unknown_lease",
   ]);
+});
+
+test("stripStandingIntentFlags removes AXIS_NEW_WORK and AXIS_COMPLETE", () => {
+  const env = { AXIS_NEW_WORK: "1", AXIS_COMPLETE: "true", AXIS_LEASE_ID: "L1" };
+  assert.deepEqual(stripStandingIntentFlags(env).sort(), [
+    "AXIS_COMPLETE",
+    "AXIS_NEW_WORK",
+  ]);
+  assert.equal(env.AXIS_NEW_WORK, undefined);
+  assert.equal(env.AXIS_COMPLETE, undefined);
+  assert.equal(env.AXIS_LEASE_ID, "L1");
+  assert.deepEqual(stripStandingIntentFlags({}), []);
 });
 
 test("auditRequired is opt-in", () => {
@@ -146,6 +167,52 @@ test("planAdmission: unknown_lease is refuse, not lease_revoked", () => {
   assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
   assert.equal(blocked.policyAdmission.reason, "unknown_lease");
   assert.notEqual(blocked.block_reason, BLOCK_REASON.lease_revoked);
+});
+
+test("planAdmission: conflicting_intent beats lease_revoked; lease_expired is not lease_revoked", () => {
+  const conflict = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    conflictingIntent: true,
+    leaseRevoked: true,
+  });
+  assert.equal(conflict.block_reason, BLOCK_REASON.conflicting_intent);
+  const expired = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseExpired: true,
+    leaseRevoked: true,
+  });
+  assert.equal(expired.block_reason, BLOCK_REASON.lease_revoked);
+  const onlyExpired = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseExpired: true,
+  });
+  assert.equal(onlyExpired.block_reason, BLOCK_REASON.lease_expired);
+  assert.notEqual(onlyExpired.block_reason, BLOCK_REASON.lease_revoked);
+});
+
+test("planAdmission: lease_completed, resume_unresolved; unknown_lease beats resume_unresolved", () => {
+  const done = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseCompleted: true,
+  });
+  assert.equal(done.block_reason, BLOCK_REASON.lease_completed);
+  const unresolved = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    resumeUnresolved: true,
+  });
+  assert.equal(unresolved.block_reason, BLOCK_REASON.resume_unresolved);
+  const unknown = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    unknownLease: true,
+    resumeUnresolved: true,
+  });
+  assert.equal(unknown.block_reason, BLOCK_REASON.unknown_lease);
 });
 
 test("planAdmission: lease_revoked beats unknown_lease; unknown_lease beats stale_epoch", () => {

@@ -39,6 +39,7 @@ import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/a
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
+import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
@@ -66,6 +67,7 @@ import { startDeviceSampler } from "./inference_plane/device_sampler.js";
  * `createSandbox` replaces the session-sandbox helper client the same way.
  */
 export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null } = {}) {
+  const standingIntent = stripStandingIntentFlags(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
     axisPolicy: axisPolicyArg(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
@@ -87,6 +89,12 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+  if (standingIntent.length) {
+    log(
+      "ignored standing intent flags (unsupported in connector config):",
+      standingIntent.join(","),
+    );
+  }
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
