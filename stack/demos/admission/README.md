@@ -60,6 +60,11 @@ Real AXIS, from `stack/`:
 AXIS_POLICY=platforms/halo/axis-policy-native.yaml bash scripts/admission_demo.sh ./artifacts/admission
 ```
 
+`ADMISSION_ENGINE=defenseclaw` runs the same checks with DefenseClaw judging
+(`platforms/halo/start_defenseclaw.sh`, started and stopped by the script),
+and also checks the record names DefenseClaw's evaluation and policy digest.
+Its AMD rule pack uses the AMD rules' ids.
+
 With a Splunk set up as [SETUP.md](../../SETUP.md) describes, add the shipper's
 settings (`SPLUNK_HEC_URL`, `SPLUNK_HEC_TOKEN_FILE`, `SPLUNK_HEC_ACK`) and the
 reader's (`SPLUNK_SEARCH_URL`, `SPLUNK_SEARCH_USER`,

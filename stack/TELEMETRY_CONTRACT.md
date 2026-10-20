@@ -497,7 +497,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema. Not ground truth. |
-| `admission.engine` | object \| absent | The admission engine's record of the call, present only with `ADMISSION_ENGINE` set (absent by default): `name`, `version`, `mode` (`observe` \| `enforce`), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`. In observe mode a would-refuse is recorded here and `admission.decision` stays `admit`. Additive: no schema bump. |
+| `admission.engine` | object \| absent | The admission engine's record of the call, present only with `ADMISSION_ENGINE` set (absent by default): `name`, `version`, `mode` (`observe` \| `enforce`), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). In observe mode a would-refuse is recorded here and `admission.decision` stays `admit`. Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
 `admission.decision = 'refuse'` vs `outcome = 'command_error'`.
@@ -508,9 +508,13 @@ Containment during an already-admitted call stays `decision=allow` +
 **Admission engines.** `ADMISSION_ENGINE=amd` asks the AMD rules
 (`platforms/halo/admission-rules.yaml`, `ADMISSION_RULES` to override) about each
 call before the broker commits it; `ADMISSION_MODE=observe` (the default) only
-records the verdict, `enforce` acts on it. `none`, the default, leaves the
-broker and AXIS as the gates. DefenseClaw is not a connector engine: it only
-logs, from the optional Claude Code hook (§15).
+records the verdict, `enforce` acts on it. `ADMISSION_ENGINE=defenseclaw` asks
+a DefenseClaw gateway instead, on its Claude Code PreToolUse route; its
+`policy_digest` is `sha256:` and the content hash of DefenseClaw's running
+configuration (`/health` `provenance.content_hash`), which pins the rule pack.
+`none`, the default, leaves the broker and AXIS as the gates. Whatever the
+engine, the lease checks and their precedence above are the connector's own.
+The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
 
 ### `harness`
 

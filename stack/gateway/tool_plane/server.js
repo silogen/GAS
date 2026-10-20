@@ -232,7 +232,7 @@ server.tool(
       fallback,
       env: process.env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace })),
+      ...(await admission.judge({ command, identity, trace, toolUseId })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor

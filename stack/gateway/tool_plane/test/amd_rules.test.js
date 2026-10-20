@@ -112,8 +112,8 @@ test("ADMISSION_ENGINE=amd with a built-in AXIS policy name refuses to start", (
   assert.throws(() => admissionFromEnv({ ADMISSION_ENGINE: "amd", AXIS_POLICY: "coding-agent" }), /AXIS_POLICY/);
 });
 
-test("the settings name the engines the connector can run, and DefenseClaw is not one", () => {
-  assert.throws(() => admissionFromEnv({ ADMISSION_ENGINE: "defenseclaw" }), /only behind the optional Claude Code hook/);
+test("the settings name the engines the connector can run", () => {
+  assert.throws(() => admissionFromEnv({ ADMISSION_ENGINE: "cisco" }), /not one of none, amd, defenseclaw/);
   assert.throws(() => admissionFromEnv({ ADMISSION_MODE: "strict" }), /ADMISSION_MODE=strict/);
   assert.throws(
     () => admissionFromEnv({ ADMISSION_ENGINE: "amd", ADMISSION_RULES: "/no/rules.yaml", AXIS_POLICY }),

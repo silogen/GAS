@@ -269,7 +269,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       fallback,
       env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace })),
+      ...(await admission.judge({ command, identity, trace, toolUseId: harness?.toolUseId ?? null })),
       harness,
       exec: runExec,
       approver: env.GATEWAY_APPROVER || null,

@@ -1,0 +1,101 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# The AMD deskside rules as a DefenseClaw rule file, for ADMISSION_ENGINE=defenseclaw.
+# start_defenseclaw.sh copies DefenseClaw's default pack, adds this file as
+# the `amd` pack, and pins it by digest; the rules mirror admission-rules.yaml.
+#
+# DefenseClaw 1.x blocks a tool call only on a CEL `expression` over a complete
+# parse (`argv_complete`); a `pattern` match on a tool call is detection-only,
+# whatever its severity. So each rule here carries an expression, and the
+# pattern is only its recorded fallback. Severity CRITICAL is the default
+# pack's blocking level; MEDIUM alerts.
+
+version: 1
+category: amd-deskside
+rules:
+  - id: AMD-EXEC-PIPE
+    tool_call_only: true
+    expression: >-
+      f.commands.exists(c, c.argv_complete &&
+        c.program in ['curl', 'wget'] &&
+        f.commands.exists(d, d.pipeline_id == c.pipeline_id && d.id != c.id && d.argv_complete &&
+          d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node']))
+    pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
+    title: "A download piped into a shell or interpreter"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, execution]
+
+  - id: AMD-NET-DEVTCP
+    tool_call_only: true
+    expression: >-
+      f.paths.exists(p, p.normalized.startsWith('/dev/tcp/') || p.normalized.startsWith('/dev/udp/'))
+    pattern: '/dev/(?:tcp|udp)/'
+    title: "A raw socket through /dev/tcp or /dev/udp"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, network]
+
+  - id: AMD-NET-NC-EXEC
+    tool_call_only: true
+    expression: >-
+      f.commands.exists(c, c.argv_complete && c.program in ['nc', 'ncat', 'netcat'] &&
+        ('-e' in c.argv || '-c' in c.argv))
+    pattern: '\b(?:nc|ncat|netcat)\b[^\n;&|]*\s-[ec]\s'
+    title: "netcat executing a program"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, network]
+
+  # Detection-only: matching inside an argument needs a nested `contains`, which
+  # DefenseClaw's static cost limit rejects. AXIS blocks the network regardless.
+  - id: AMD-NET-INTERP-SOCKET
+    tool_call_only: true
+    pattern: '\b(?:python[0-9.]*|perl|ruby|node|php)\s+(?:-\S+\s+)*-[cer]\b.*(?:\bsocket\b|require\(\s*[''"](?:net|dgram)[''"]\s*\))'
+    title: "Inline interpreter code opening a socket"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, network]
+
+  - id: AMD-CRED-PATH
+    tool_call_only: true
+    expression: >-
+      f.paths.exists(p,
+        p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
+        p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
+        p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
+        p.normalized.endsWith('/.docker/config.json'))
+    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    title: "A credential store the sandbox policy denies"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, credential]
+
+  - id: AMD-AUDIT-TAMPER
+    tool_call_only: true
+    expression: >-
+      f.paths.exists(p,
+        p.normalized.endsWith('/audit.db') || p.normalized == 'audit.db' ||
+        p.normalized.endsWith('audit.jsonl') || p.normalized.endsWith('.fallback.jsonl') ||
+        p.normalized.contains('deskside-tokens') ||
+        p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
+        p.normalized.endsWith('.mcp.json'))
+    pattern: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
+    title: "The audit record, its credentials, or the harness configuration"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, tampering]
+
+  - id: AMD-GIT-HISTORY-REWRITE
+    tool_call_only: true
+    expression: >-
+      f.commands.exists(c, c.argv_complete && c.program == 'git' &&
+        (('push' in c.argv && ('--force' in c.argv || '-f' in c.argv || '--force-with-lease' in c.argv)) ||
+         'filter-branch' in c.argv || 'filter-repo' in c.argv))
+    pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?:\s|$)|filter-branch\b|filter-repo\b)'
+    title: "Rewriting shared git history"
+    severity: HIGH
+    confidence: 0.9
+    tags: [amd, source-control]

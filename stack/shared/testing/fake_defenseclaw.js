@@ -5,7 +5,9 @@
 // A DefenseClaw gateway stand-in for unit tests: POST /api/v1/inspect/tool with
 // the verdict envelope of DefenseClaw 0.8.x, including observe mode's
 // downgrade (action=allow, raw_action=block, would_block=true), its auth and
-// CSRF header requirements, and ways to fail.
+// CSRF header requirements, and ways to fail; POST /api/v1/claude-code/hook
+// with 1.x's PreToolUse answer (rule_ids, findings, evaluation_id); and
+// GET /health with the provenance block.
 //
 // It is deliberately worse than the real gateway in one respect: it echoes the
 // command unredacted in `reason` and `evidence`, where 0.8.10 redacts both, so
@@ -25,10 +27,13 @@ const RULES = [
   { id: "CMD-SUDO", title: "Privilege escalation", severity: "MEDIUM", action: "alert", re: /\bsudo\b/ },
 ];
 
+export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
+
 export async function startFakeDefenseClaw({ token = "dc-test-token", mode = "observe", host = "127.0.0.1" } = {}) {
   let failure = null;
   let hanging = false;
   let gatewayMode = mode;
+  let evaluations = 0;
   const requests = [];
 
   const server = createServer((req, res) => {
@@ -42,8 +47,14 @@ export async function startFakeDefenseClaw({ token = "dc-test-token", mode = "ob
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(obj));
       };
-      if (req.url === "/health") return send(200, { api: { state: "running" } });
-      if (req.url !== "/api/v1/inspect/tool" || req.method !== "POST") return send(404, { error: "not found" });
+      if (req.url === "/health") {
+        return send(200, {
+          api: { state: "running" },
+          provenance: { schema_version: 7, content_hash: FAKE_CONTENT_HASH, generation: 0, binary_version: "1.0.2" },
+        });
+      }
+      const hook = req.url === "/api/v1/claude-code/hook";
+      if ((req.url !== "/api/v1/inspect/tool" && !hook) || req.method !== "POST") return send(404, { error: "not found" });
       if (hanging) return; // never answer
       if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: "unauthorized" });
       if (!req.headers["x-defenseclaw-client"]) return send(403, { error: "missing X-DefenseClaw-Client" });
@@ -54,13 +65,30 @@ export async function startFakeDefenseClaw({ token = "dc-test-token", mode = "ob
       } catch {
         return send(400, { error: "invalid JSON body" });
       }
-      requests.push({ body: parsed, headers: req.headers });
-      const command = String(parsed?.args?.command ?? "");
+      requests.push({ url: req.url, body: parsed, headers: req.headers });
+      const command = String((hook ? parsed?.tool_input?.command : parsed?.args?.command) ?? "");
       const hits = RULES.filter((r) => r.re.test(command));
       const order = ["allow", "alert", "confirm", "block"];
       const raw = hits.reduce((a, r) => (order.indexOf(r.action) > order.indexOf(a) ? r.action : a), "allow");
       const sevOrder = ["NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL"];
       const severity = hits.reduce((s, r) => (sevOrder.indexOf(r.severity) > sevOrder.indexOf(s) ? r.severity : s), "NONE");
+      if (hook) {
+        evaluations += 1;
+        const answer = {
+          action: gatewayMode === "observe" ? "allow" : raw,
+          raw_action: raw,
+          severity,
+          mode: gatewayMode,
+          would_block: raw === "block",
+          evaluation_id: `eval-${evaluations}`,
+        };
+        if (hits.length) {
+          answer.rule_ids = hits.map((h) => h.id);
+          answer.findings = hits.map((h) => `${h.id}:${h.title}`);
+          answer.reason = `DefenseClaw policy blocked this action (rule ${hits[0].id}) in ${command}`;
+        }
+        return send(200, answer);
+      }
       const verdict = {
         action: gatewayMode === "observe" ? "allow" : raw,
         raw_action: raw,

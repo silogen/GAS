@@ -21,14 +21,18 @@
 //
 //   close() -> Promise    Idempotent.
 //
-//   call    = { tool, command, argvRedacted, cwd, identity, trace }
+//   call    = { tool, command, argvRedacted, cwd, identity, trace, toolUseId }
 //             `command` is the raw command: an engine has to see what it
-//             judges. It must not echo it back.
+//             judges. It must not echo it back. `toolUseId` is the harness's
+//             id for the call, or null.
 //   Verdict = { decision: admit | refuse | require_approval,
 //               reachable: boolean,
 //               reason: string | null,
 //               policyDigest: string | null,
-//               engine: { name, version, mode, severity, ruleIds, latencyMs } }
+//               engine: { name, version, mode, severity, ruleIds, latencyMs,
+//                         evaluationId? } }
+//             evaluationId is the engine's own id for the judgement, for an
+//             engine that keeps an audit record of its own.
 //
 // A verdict is the engine's judgement, independent of enforcement: an engine
 // running in observe mode still says "refuse" when it would refuse. Whether
@@ -43,7 +47,7 @@ export const ADMISSION_MODES = Object.freeze(["observe", "enforce"]);
 export const SEVERITIES = Object.freeze(["NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 
 /** The call handed to an engine. */
-export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace }) {
+export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId }) {
   return {
     tool: "run",
     command,
@@ -51,6 +55,7 @@ export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace
     cwd: cwd ?? null,
     identity: identity ?? null,
     trace: trace ?? null,
+    toolUseId: toolUseId ?? null,
   };
 }
 
@@ -93,6 +98,9 @@ export function validateVerdict(v) {
   }
   if (typeof e.latencyMs !== "number" || !Number.isFinite(e.latencyMs) || e.latencyMs < 0) {
     problems.push("engine.latencyMs must be a finite non-negative number");
+  }
+  if (e.evaluationId !== undefined && e.evaluationId !== null && typeof e.evaluationId !== "string") {
+    problems.push("engine.evaluationId must be a string when present");
   }
   return problems;
 }
@@ -142,5 +150,6 @@ export function engineBlock(verdict, { mode }) {
     rule_ids: [...e.ruleIds],
     would_block: !verdict.reachable || verdict.decision !== "admit",
     latency_ms: Math.round(e.latencyMs * 1000) / 1000,
+    ...(e.evaluationId ? { evaluation_id: e.evaluationId } : {}),
   };
 }

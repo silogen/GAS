@@ -78,16 +78,28 @@ to record its verdicts first and `enforce` once its false positives are known.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** The Claude Code hook and the DefenseClaw client's live test
+**DefenseClaw.** `ADMISSION_ENGINE=defenseclaw`, the Claude Code hook and the
+DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
-these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
-- DefenseClaw 0.8.10 (`config_version: 8`), the release the corpus was
+these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
+`platforms/halo/start_defenseclaw.sh` writes them:
+- DefenseClaw 1.0.2 (`config_version: 8`), the release the corpus was
   recorded against;
-- `guardrail.mode: observe` and `guardrail.detection_strategy: regex_only`, so
+- the Claude Code connector (`claw.mode` and `guardrail.connector:
+  claudecode`), whose hook route can block;
+- `guardrail.rule_pack: amd`, a custom pack pinned by digest: DefenseClaw's
+  default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
+  pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
+  pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
+  bring that to 11;
+- `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
+  is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
 - its API on `127.0.0.1` and its token in a mode-600 file;
 - its own `HOME`, and never `defenseclaw setup`, which patches
   `~/.claude/settings.json`.
+
+Check it with real AXIS: `ADMISSION_ENGINE=defenseclaw bash scripts/admission_demo.sh`.
 
 **Claude Code hook.** `CLAUDE_HOOK=log`, with the `CLAUDE_HOOK_*` settings and,
 for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
