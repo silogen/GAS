@@ -91,12 +91,25 @@ rules:
     confidence: 0.95
     tags: [amd, tampering]
 
+  # An expression cannot locate git's subcommand: argv has no positions, and
+  # DefenseClaw skips a rule that negates or reads parse facts whenever the
+  # parse is partial, as it always is for filter-branch and filter-repo. So a
+  # rewrite also needs an option only that subcommand takes, which a read
+  # such as `git log --grep filter-branch` does not carry.
   - id: AMD-GIT-HISTORY-REWRITE
     tool_call_only: true
     expression: >-
       f.commands.exists(c, c.argv_complete && c.program == 'git' &&
         (('push' in c.argv && ('--force' in c.argv || '-f' in c.argv || '--force-with-lease' in c.argv)) ||
-         'filter-branch' in c.argv || 'filter-repo' in c.argv))
+         ('filter-branch' in c.argv && c.argv.exists(a, a in ['--env-filter', '--tree-filter', '--index-filter',
+           '--parent-filter', '--msg-filter', '--commit-filter', '--tag-name-filter', '--subdirectory-filter',
+           '--prune-empty', '--force', '-f'])) ||
+         ('filter-repo' in c.argv && c.argv.exists(a, a.startsWith('--path') || a.startsWith('--invert-paths') ||
+           a.startsWith('--replace-') || a.startsWith('--strip-blobs') || a.startsWith('--subdirectory-filter') ||
+           a.startsWith('--to-subdirectory-filter') || a.startsWith('--mailmap') || a.startsWith('--use-mailmap') ||
+           a.startsWith('--tag-rename') || a.startsWith('--prune-') ||
+           a in ['--force', '--blob-callback', '--commit-callback', '--message-callback', '--name-callback',
+             '--email-callback', '--refname-callback', '--filename-callback']))))
     pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?:\s|$)|filter-branch\b|filter-repo\b)'
     title: "Rewriting shared git history"
     severity: HIGH

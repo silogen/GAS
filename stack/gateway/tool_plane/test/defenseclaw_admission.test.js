@@ -50,6 +50,22 @@ if (LIVE_URL && LIVE_TOKEN_FILE) {
       version: process.env.DEFENSECLAW_VERSION ?? null,
     }),
   }));
+
+  test("DefenseClawAdmission (live gateway): an apply_patch is admitted only where its files can be placed", async () => {
+    const engine = new DefenseClawAdmission({ url: LIVE_URL, token: readFileSync(LIVE_TOKEN_FILE, "utf8").trim() });
+    const workspace = mkdtempSync(join(tmpdir(), "dc-apply-patch-"));
+    const patch = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: notes.txt\n+hello\n*** End Patch\nPATCH";
+    try {
+      assert.equal((await engine.evaluate(callFor(patch, { cwd: workspace }))).decision, "admit");
+      assert.notEqual(
+        (await engine.evaluate(callFor(patch, { cwd: null }))).decision,
+        "admit",
+        "without a cwd DefenseClaw cannot resolve the patch's paths, which is why the connector sends one",
+      );
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 } else {
   test(
     "DefenseClawAdmission (live gateway): the shared corpus",

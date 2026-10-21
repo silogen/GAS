@@ -37,7 +37,7 @@ import {
 } from "./tool_plane/sqlite_events.js";
 import { runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
-import { connectorAdmission } from "./tool_plane/admission.js";
+import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
@@ -269,7 +269,13 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       fallback,
       env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace, toolUseId: harness?.toolUseId ?? null })),
+      ...(await admission.judge({
+        command,
+        identity,
+        trace,
+        cwd: admissionCwd(stateRoot, identity),
+        toolUseId: harness?.toolUseId ?? null,
+      })),
       harness,
       exec: runExec,
       approver: env.GATEWAY_APPROVER || null,

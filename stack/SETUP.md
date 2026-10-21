@@ -73,8 +73,10 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 to the main index. Nothing in this repository runs it: the orchestrator runs it
 after each session, or a timer does.
 
-**Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
-to record its verdicts first and `enforce` once its false positives are known.
+**Admission engine.** DefenseClaw enforcing is the default (below).
+`ADMISSION_ENGINE=amd` runs the AMD rules instead; `ADMISSION_MODE=observe`
+only records an engine's verdicts, to measure its false positives before it
+decides.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
@@ -114,9 +116,11 @@ tldr and 2,180 TerminalBench agent trajectories):
   contain the rest.
 - 29 of the 2,180 agent trajectories have a call refused or held. 35 of the
   46 calls are one DefenseClaw rule's: `persistence.ssh_authorized_keys_command`
-  blocks `apply_patch <<'PATCH' … PATCH`, whatever file the patch edits. An
-  agent that edits files that way through `run` (Codex does) is refused;
-  Claude Code's heredoc writes are not affected.
+  refuses an `apply_patch <<'PATCH' … PATCH` whose relative file paths it
+  cannot resolve, which is every one asked without a working directory, as the
+  benchmark asked. The connector sends the lease's workspace, an existing
+  absolute directory, so such a patch is admitted and one that writes
+  `~/.ssh/authorized_keys` is still refused.
 - DefenseClaw's LLM judge (`detection_strategy_tool_call`) raises the attacks
   caught to about a third, but also holds 2% of agent calls and 8% of
   nl2bash, at several seconds per call, so it stays off here.

@@ -50,7 +50,7 @@ in enforce mode a hold also blocks, since there is no approval step yet.
 apart. The rules match text, so an obfuscated command gets past them and AXIS
 still contains it: on the corpus (`tests/admission/fixtures.json`) they refuse
 14 of the 16 dangerous commands, hold all 3 that need approval and flag none of
-the 11 safe ones.
+the 13 safe ones.
 
 ## Run
 

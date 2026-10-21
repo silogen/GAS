@@ -318,7 +318,7 @@ This two-process seam is locked at the code level by
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
 | `ADMISSION_ENGINE` | `defenseclaw` | `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below); without its token the connector does not start. `amd`: the AMD rules judge it. `none` leaves the broker and AXIS as the gates |
-| `ADMISSION_MODE` | `observe` | `observe` records the verdict (`admission.engine`); `enforce` acts on it |
+| `ADMISSION_MODE` | `enforce` | `enforce`: the engine's verdict decides, and no verdict refuses (`guard_unavailable`). `observe` only records it (`admission.engine`) and runs the call |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 | `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks |
 | `DEFENSECLAW_TOKEN_FILE` | _(required; Halo's `env.sh`: `$DEFENSECLAW_HOME/token`)_ | file holding its API token, written by `platforms/halo/start_defenseclaw.sh` |

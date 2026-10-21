@@ -505,14 +505,14 @@ Operator filter (D2.2): `scripts/query_refusals.py` —
 Containment during an already-admitted call stays `decision=allow` +
 `outcome=command_error`.
 
-**Admission engines.** `ADMISSION_ENGINE=amd` asks the AMD rules
-(`platforms/halo/admission-rules.yaml`, `ADMISSION_RULES` to override) about each
-call before the broker commits it; `ADMISSION_MODE=observe` (the default) only
-records the verdict, `enforce` acts on it. `ADMISSION_ENGINE=defenseclaw` asks
-a DefenseClaw gateway instead, on its Claude Code PreToolUse route; its
-`policy_digest` is `sha256:` and the content hash of DefenseClaw's running
-configuration (`/health` `provenance.content_hash`), which pins the rule pack.
-`none`, the default, leaves the broker and AXIS as the gates. Whatever the
+**Admission engines.** `ADMISSION_ENGINE=defenseclaw`, the default, asks a
+DefenseClaw gateway about each call before the broker commits it, on its Claude
+Code PreToolUse route; its `policy_digest` is `sha256:` and the content hash of
+DefenseClaw's running configuration (`/health` `provenance.content_hash`),
+which pins the rule pack. `ADMISSION_ENGINE=amd` asks the AMD rules
+(`platforms/halo/admission-rules.yaml`, `ADMISSION_RULES` to override) instead.
+`ADMISSION_MODE=enforce` (the default) acts on the verdict; `observe` only
+records it. `none` leaves the broker and AXIS as the gates. Whatever the
 engine, the lease checks and their precedence above are the connector's own.
 The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
 

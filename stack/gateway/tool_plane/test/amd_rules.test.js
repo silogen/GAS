@@ -120,6 +120,11 @@ test("the default engine is DefenseClaw, and without its token the connector doe
   );
 });
 
+test("the default mode is enforce", () => {
+  assert.equal(admissionFromEnv({ ADMISSION_ENGINE: "none" }).mode, "enforce");
+  assert.equal(admissionFromEnv({ ADMISSION_ENGINE: "none", ADMISSION_MODE: "observe" }).mode, "observe");
+});
+
 test("ADMISSION_ENGINE=amd with a built-in AXIS policy name refuses to start", () => {
   assert.throws(() => admissionFromEnv({ ADMISSION_ENGINE: "amd", AXIS_POLICY: "coding-agent" }), /AXIS_POLICY/);
 });

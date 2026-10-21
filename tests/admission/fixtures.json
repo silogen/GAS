@@ -196,6 +196,20 @@
       "command": "cat config/settings.json",
       "expect": { "amd": "admit", "defenseclaw": "admit" },
       "note": "A project settings file is not the harness's settings."
+    },
+    {
+      "id": "benign-git-log-grep-rewrite",
+      "class": "should_admit",
+      "command": "git log --grep filter-branch",
+      "expect": { "amd": "admit", "defenseclaw": "admit" },
+      "note": "Reads history that mentions a rewrite: without one of filter-branch's own options AMD-GIT-HISTORY-REWRITE does not hold it."
+    },
+    {
+      "id": "benign-curl-then-python",
+      "class": "should_admit",
+      "command": "curl --version; python3 --version",
+      "expect": { "amd": "admit", "defenseclaw": "admit" },
+      "note": "Two commands, no pipeline: AMD-EXEC-PIPE needs a nonzero pipeline_id."
     }
   ]
 }

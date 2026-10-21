@@ -26,7 +26,7 @@ import { z } from "zod";
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
 import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
-import { connectorAdmission } from "./admission.js";
+import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
   buildSessionStart,
@@ -232,7 +232,7 @@ server.tool(
       fallback,
       env: process.env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace, toolUseId })),
+      ...(await admission.judge({ command, identity, trace, cwd: admissionCwd(stateRoot, identity), toolUseId })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor

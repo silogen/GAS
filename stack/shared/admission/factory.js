@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The connector's admission engine, from ADMISSION_ENGINE, ADMISSION_MODE and
+// The connector's admission engine, from ADMISSION_ENGINE, ADMISSION_MODE
+// (default enforce: the engine's verdict decides; observe only records it) and
 // the engine's own settings, at startup. A setting that cannot be used stops
 // the connector, rather than turning into a per-call surprise. The default is
 // DefenseClaw, so a machine without it does not start until it is set up or
@@ -32,7 +33,7 @@ const looksLikePath = (v) => v.includes("/") || /\.ya?ml$/i.test(v);
  */
 export function admissionFromEnv(env = process.env, opts = {}) {
   const name = (env.ADMISSION_ENGINE || DEFAULT_ENGINE).trim();
-  const mode = (env.ADMISSION_MODE || "observe").trim();
+  const mode = (env.ADMISSION_MODE || "enforce").trim();
   const problems = [];
   if (!ADMISSION_ENGINES.includes(name)) {
     problems.push(`ADMISSION_ENGINE=${name} is not one of ${ADMISSION_ENGINES.join(", ")}`);

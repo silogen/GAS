@@ -8,9 +8,21 @@
 // (shared/admission/amd_rules.js) or DefenseClaw (shared/admission/
 // defenseclaw.js). DefenseClaw unless ADMISSION_ENGINE names another.
 
+import { resolve } from "node:path";
+
 import { admissionFromEnv } from "../../shared/admission/factory.js";
 import { buildAdmissionCall, judgeCall } from "../../shared/admission/contract.js";
+import { ensureLeaseWorkspace } from "../../shared/state_namespace.js";
 import { redactCommand } from "./axis.js";
+
+/** The directory the command runs in, as handleRun picks it (the lease's
+ *  workspace, else the gateway's own), absolute and existing: DefenseClaw
+ *  resolves relative paths against it, and refuses an apply_patch whose files
+ *  it cannot place. */
+export function admissionCwd(stateRoot, identity) {
+  const lease = identity?.lineage?.lease_id;
+  return resolve((stateRoot && lease && ensureLeaseWorkspace(stateRoot, lease)) || process.cwd());
+}
 
 /**
  * The configured engine. Throws on a setting that cannot be used, so a bad

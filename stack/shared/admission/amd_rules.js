@@ -21,7 +21,7 @@
 //     policies block the network and deny credential stores, so AXIS also
 //     contains what the download, socket and credential rules refuse.
 // It runs with ADMISSION_ENGINE=amd (the default engine is DefenseClaw), and
-// only records until ADMISSION_MODE=enforce.
+// with ADMISSION_MODE=observe only records.
 //
 // No daemon, no network and no model, so it answers in microseconds and works
 // on an offline box, and the same command always gets the same verdict, which

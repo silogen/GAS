@@ -10,9 +10,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createUnifiedGateway } from "./unified_server.js";
@@ -96,14 +97,33 @@ async function withDefenseClaw(fn) {
   }
 }
 
-test("unified gateway: with no ADMISSION_ENGINE, DefenseClaw judges the call", async () => {
-  await withDefenseClaw(async (dc, { ADMISSION_ENGINE, ...dcEnv }) => {
+test("unified gateway: with no ADMISSION_ENGINE or ADMISSION_MODE, DefenseClaw decides the call", async () => {
+  await withDefenseClaw(async (dc, { ADMISSION_ENGINE, ADMISSION_MODE, ...dcEnv }) => {
     assert.equal(ADMISSION_ENGINE, "defenseclaw");
+    assert.equal(ADMISSION_MODE, "enforce");
     await withGateway(dcEnv, async ({ gw, execCalls }) => {
       const out = await gw.runTool(PIPE);
       assert.equal(execCalls(), 0);
+      assert.equal(out.event.decision, "block");
       assert.equal(out.event.admission.engine.name, "defenseclaw");
+      assert.equal(out.event.admission.engine.mode, "enforce");
       assert.equal(dc.requests.length, 1);
+      const { cwd } = dc.requests[0].body;
+      assert.ok(isAbsolute(cwd) && statSync(cwd).isDirectory(), `DefenseClaw was asked with cwd ${cwd}`);
+      assert.ok(cwd.includes(gw.identity.lineage.lease_id), `cwd ${cwd} is not the lease's workspace`);
+    });
+  });
+});
+
+test("unified gateway: by default, an unreachable DefenseClaw refuses the call", async () => {
+  await withDefenseClaw(async (dc, { ADMISSION_ENGINE, ADMISSION_MODE, ...dcEnv }) => {
+    await dc.close();
+    await withGateway(dcEnv, async ({ gw, execCalls }) => {
+      const out = await gw.runTool("echo hi");
+      assert.equal(execCalls(), 0, "a call with no verdict reached exec");
+      assert.equal(out.event.decision, "block");
+      assert.equal(out.event.admission.reason, "guard_unavailable");
+      assert.equal(out.event.admission.engine.reachable, false);
     });
   });
 });
