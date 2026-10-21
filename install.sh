@@ -6,11 +6,13 @@
 # install.sh — from a fresh clone to a working deskside gateway, no sudo.
 #
 #   ./install.sh                     everything: Node 22, Claude Code, Go, Rust, AXIS, npm deps,
-#                                    unit tests, the semantic router, DefenseClaw, the session microVM
+#                                    unit tests, the semantic router, DefenseClaw, the session microVM,
+#                                    and the device sampler service
 #   ./install.sh --no-router         skip the semantic router (and its embedding models)
 #   ./install.sh --no-defenseclaw    skip DefenseClaw
 #   ./install.sh --no-microvm        skip the session microVM (kernel and rootfs builds)
-#   ./install.sh --core              skip all three
+#   ./install.sh --no-service        skip the device sampler user service (systemd --user)
+#   ./install.sh --core              skip all four
 #   ./install.sh --check             report what is installed; install nothing
 #
 # An optional component whose prerequisites are missing is skipped with the
@@ -25,15 +27,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HALO_DIR="$ROOT/stack/platforms/halo"
 source "$HALO_DIR/versions.env"
 
-want_router=1 want_dc=1 want_vm=1 check_only=0
+want_router=1 want_dc=1 want_vm=1 want_svc=1 check_only=0
 for a in "$@"; do
   case "$a" in
     --no-router) want_router=0 ;;
     --no-defenseclaw) want_dc=0 ;;
     --no-microvm) want_vm=0 ;;
-    --core) want_router=0 want_dc=0 want_vm=0 ;;
+    --no-service) want_svc=0 ;;
+    --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
-    -h|--help) sed -n '6,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '6,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -88,6 +91,8 @@ check(){
     if [ "$v" != "$GUEST_KERNEL_TAG" ]; then row microvm MISSING "kernel ${v:-unknown}, need $GUEST_KERNEL_TAG"
     else row microvm MISSING "kernel ok; firecracker or rootfs.ext4 missing in $MICROVM_ARTIFACTS"; fi
   else row microvm -- "not installed"; fi
+  if bash "$HALO_DIR/install_service.sh" --check >/dev/null 2>&1; then row service ok "gas-device-sampler (systemctl --user)"
+  else row service -- "not running"; fi
   echo
   set -e
   return "$core_ok"
@@ -154,6 +159,12 @@ if [ "$want_vm" = 1 ]; then
   { docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; } \
     || m+=("needs docker or podman that can build and run containers (sudo apt-get install -y podman-docker)")
   optional microvm install_microvm.sh "${m[@]}"
+fi
+
+if [ "$want_svc" = 1 ]; then
+  m=()
+  systemctl --user show-environment >/dev/null 2>&1 || m+=("needs a systemd user manager (systemctl --user)")
+  optional service install_service.sh "${m[@]}"
 fi
 
 say "installed"

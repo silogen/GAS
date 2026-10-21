@@ -59,6 +59,7 @@ import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
 import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
+import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
@@ -200,6 +201,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   const deviceSampler = startDeviceSampler({
     sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),
+    health: createRuntimeHealth({ env }),
   });
 
   // Programmatic/test entry point: classify a request body directly (the real

@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS handles (
 );
 CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3; own chain
   id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
-  interval_s REAL,
+  interval_s REAL, source TEXT,  -- 'gateway' | 'service'
   gpu_busy_percent INTEGER, gpu_vram_used_bytes INTEGER, gpu_vram_total_bytes INTEGER,
   gpu_gtt_used_bytes INTEGER, gpu_gtt_total_bytes INTEGER, gpu_power_w REAL,
   gpu_temp_c REAL, gpu_sclk_mhz INTEGER, throttle TEXT,
@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3;
   cpu_busy_percent INTEGER, cpu_power_w REAL, cpu_temp_c REAL, cpu_mhz INTEGER,
   mem_used_bytes INTEGER, mem_total_bytes INTEGER,
   disk_used_bytes INTEGER, disk_total_bytes INTEGER, uptime_s INTEGER,
+  gpu_ras_ue INTEGER, gpu_ras_ce INTEGER,  -- totals since driver load
+  gpu_aer_cor INTEGER, gpu_aer_nonfatal INTEGER, gpu_aer_fatal INTEGER,  -- totals since boot
+  lemonade_up INTEGER, lemonade_ms REAL, lemonade_model TEXT,
+  router_up INTEGER, router_ms REAL,
   lease_id TEXT,          -- attribution; in data and an indexed join
   campaign_id TEXT,       -- attribution; derived from the lease graph at write
   user TEXT,              -- attribution; identity.user at the tick
@@ -745,6 +749,8 @@ amdgpu sysfs → sampleGpu() → llm.request.gpu (per local call, events)
                            → device_samples.gpu_*  (every interval, own chain)
 amdgpu gpu_metrics (APU)   → device_samples.npu_*, cpu_power_w, cpu_mhz, throttle
 k10temp, /proc, statfs     → device_samples.cpu_temp_c, cpu_busy_percent, mem_*, disk_*, uptime_s
+amdgpu ras/, PCIe AER      → device_samples.gpu_ras_*, gpu_aer_*
+Lemonade / router /health  → device_samples.lemonade_*, router_*
 ```
 
 ### 9.1 Source
@@ -771,6 +777,10 @@ sampled.
 | `mem_*_bytes` | `/proc/meminfo` |
 | `disk_*_bytes` | statfs of the ledger's directory |
 | `uptime_s` | `/proc/uptime` |
+| `gpu_ras_ue` / `gpu_ras_ce` | sum of `ras/<block>_err_count` (`ue:` / `ce:`) over IP blocks; only where amdgpu RAS is enabled |
+| `gpu_aer_cor` / `gpu_aer_nonfatal` / `gpu_aer_fatal` | `TOTAL_ERR_*` in the card's `aer_dev_correctable` / `aer_dev_nonfatal` / `aer_dev_fatal` |
+| `lemonade_*` | `GET <LEMON_UPSTREAM>/api/v1/health` (`model_loaded`) |
+| `router_*` | `GET <SEMANTIC_ROUTER_URL>/health`, only with `LEMON_ROUTER=on` |
 
 **On an APU:** `power_w` is APU **package** power (GFX + CPU + SoC);
 `cpu_power_w` is the CPU cores' share of it. Model weights live in **GTT**
@@ -806,7 +816,11 @@ child is minted at classify, so this block is attributed to **this turn's** leas
 ### 9.3 `device_samples`
 
 One row per `DEVICE_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
-appended by the ledger sink: the whole node at that tick. A ledger table, not
+appended by the ledger sink: the whole node at that tick. The node service
+(`gateway/device_daemon.js`, installed by `platforms/halo/install_service.sh`)
+writes the same rows while no gateway runs, with `source=service` and no lease
+attribution. While both run, the node is sampled twice: a node-level series or
+energy total uses one `source` (`service` when installed). A ledger table, not
 events, and **not** on the authority graph: a sample does not mint, bind, or
 attest a lease. A column whose source is missing on this node is NULL (no
 AMD GPU: `gpu_*`; no APU `gpu_metrics`: `npu_*`, `cpu_power_w`, `cpu_mhz`,
@@ -836,6 +850,7 @@ join keys on the event once bound.
 | `time` | number | epoch s |
 | `device_id` | string \| null | `identity.device_id` |
 | `interval_s` | number | sampling interval in force |
+| `source` | string \| null | `gateway` (unified gateway) or `service` (node service); NULL on rows written before the column existed |
 | `gpu_busy_percent`, `gpu_vram_*`, `gpu_gtt_*`, `gpu_power_w`, `gpu_temp_c`, `gpu_sclk_mhz` | as §9.2 | at sample time |
 | `throttle` | string \| null | reasons throttled since the previous row (on an APU, package-wide: power limits and CPU/GPU/SoC temperature), comma-separated (`prochot`, `spl`, `fppt`, `sppt`, `thm_core`, `thm_gfx`, `thm_soc`); `""` none; `null` on the first row or without `gpu_metrics` |
 | `npu_busy_percent` | integer \| null | NPU busy %, mean over NPU columns |
@@ -847,6 +862,12 @@ join keys on the event once bound.
 | `mem_used_bytes` / `mem_total_bytes` | integer \| null | system memory; used = total − available |
 | `disk_used_bytes` / `disk_total_bytes` | integer \| null | filesystem holding `AUDIT_DB` |
 | `uptime_s` | integer \| null | seconds since boot |
+| `gpu_ras_ue` / `gpu_ras_ce` | integer \| null | uncorrectable / correctable GPU RAS errors, total since the driver loaded; NULL without RAS (most APUs) |
+| `gpu_aer_cor` / `gpu_aer_nonfatal` / `gpu_aer_fatal` | integer \| null | PCIe AER errors reported by the GPU, total since boot; NULL without AER |
+| `lemonade_up` | integer \| null | `1` the local runtime answered its health check this tick, `0` it did not (refused, timeout, non-2xx); NULL with `RUNTIME_HEALTH=off` |
+| `lemonade_ms` | number \| null | health check latency, ms; NULL when down |
+| `lemonade_model` | string \| null | `model_loaded` from the health answer; NULL when none is loaded |
+| `router_up` / `router_ms` | integer / number \| null | the same for the semantic router; NULL when `LEMON_ROUTER` is not `on` (not configured is not down) |
 | `lease_id` | string \| null | attribution (this turn's child once classified; NULL if unbound) |
 | `campaign_id` | string \| null | attribution (root `lease_id`); NULL if unbound or the lease row is missing |
 | `user` | string \| null | attribution (`identity.user` at this tick) |
@@ -860,6 +881,9 @@ Report and chain check: `AUDIT_DB=… node scripts/device_samples_report.mjs [mi
 | `GPU_TELEMETRY` | `on` | `off` drops `llm.request.gpu` and every amdgpu read in `device_samples` (`gpu_*`, `npu_*`, `cpu_power_w`, `cpu_mhz`, `throttle` are NULL) |
 | `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | `device_samples` interval; `0` disables the sampler |
 | `GPU_SYSFS_PATH` | auto | pin the card `device/` dir |
+| `RUNTIME_HEALTH` | `on` | `off`: no health checks; `lemonade_*` and `router_*` are NULL |
+| `LEMONADE_HEALTH_URL` | `<LEMON_UPSTREAM>/api/v1/health` | Lemonade health URL |
+| `RUNTIME_HEALTH_TIMEOUT_MS` | `2000` | per health check; a check still out at the next tick skips that tick |
 
 ### 9.5 SQL queries
 

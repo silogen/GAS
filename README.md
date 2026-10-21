@@ -93,8 +93,8 @@ bash stack/platforms/halo/smoke.sh        # checks the gateway end to end
 ```
 
 `install.sh` installs Node 22, Claude Code 2.1.121, Go, Rust, AXIS, the npm
-deps, the semantic router, DefenseClaw and the session microVM, then runs the
-unit tests. If the box lacks what an optional component needs (for the microVM,
+deps, the semantic router, DefenseClaw, the session microVM and the device
+sampler service, then runs the unit tests. If the box lacks what an optional component needs (for the microVM,
 `/dev/kvm`), that component is skipped and the install says what to add.
 
 | Option | Effect |
@@ -102,7 +102,8 @@ unit tests. If the box lacks what an optional component needs (for the microVM,
 | `--no-router` | skip the semantic router and its embedding models |
 | `--no-defenseclaw` | skip DefenseClaw |
 | `--no-microvm` | skip the session microVM (its kernel and rootfs builds take the longest) |
-| `--core` | skip all three |
+| `--no-service` | skip the device sampler user service, which records `device_samples` and runtime health while no agent session runs |
+| `--core` | skip all four |
 | `--check` | show what is installed; install nothing |
 
 Re-running is safe. Node goes to `~/.nvm`, everything else to

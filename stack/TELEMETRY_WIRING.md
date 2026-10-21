@@ -8,7 +8,11 @@ SPDX-License-Identifier: MIT
 
 Honesty stamps from live sensors (`fallback_reason`, `tokens_measured`,
 `total_tokens`, `energy_kind`, harness, `admission.evidence`, session-end
-coverage counts, `session_start.platform` sysfs snapshot) are in the ledger.
+coverage counts, `session_start.platform` sysfs snapshot) are in the ledger,
+and so is node health (AMD-PLT-04): `device_samples` carries GPU RAS and PCIe
+AER error totals and a Lemonade / router health check per tick, and a user
+service (`platforms/halo/install_service.sh`) keeps sampling while no agent
+session runs.
 Rows below still need a **new source** (side process, authored file, Cisco
 product, or catalog/registry that does not exist today). Do not add SQLite
 columns for these until that source exists.

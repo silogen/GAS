@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 // Summarize the continuous device samples (`device_samples` in AUDIT_DB):
-// coverage, the latest sample, per-minute averages, the window energy, and
-// the hash chain. Exits non-zero when there are no samples or the chain is
+// coverage, the latest sample (including hardware error totals and runtime
+// health), per-minute averages, the window energy, and the hash chain. Exits non-zero when there are no samples or the chain is
 // broken, so it doubles as a functional check.
 //
 //   AUDIT_DB=./audit.db node scripts/device_samples_report.mjs [minutes=10]
@@ -29,6 +29,7 @@ if (!hasTable) {
   process.exit(1);
 }
 
+const cols = new Set(db.prepare("PRAGMA table_info(device_samples)").all().map((c) => c.name));
 const span = db.prepare("SELECT COUNT(*) AS n, MIN(time) AS t0, MAX(time) AS t1 FROM device_samples").get();
 if (!span.n) {
   console.log(`device_samples is empty in ${dbPath}`);
@@ -56,17 +57,36 @@ console.log(
   `mem: ${gib(last.mem_used_bytes)}/${gib(last.mem_total_bytes)}GiB  ` +
     `disk: ${gib(last.disk_used_bytes)}/${gib(last.disk_total_bytes)}GiB`,
 );
+const up = (v) => (v == null ? "-" : v ? "up" : "DOWN");
+if (cols.has("source")) {
+  const bySource = db.prepare("SELECT source, COUNT(*) AS n FROM device_samples GROUP BY source").all();
+  console.log(`sources: ${bySource.map((r) => `${r.source ?? "(before source)"}=${r.n}`).join(" ")}`);
+  console.log(
+    `errors (totals): gpu_ras ue=${or(last.gpu_ras_ue)} ce=${or(last.gpu_ras_ce)}  ` +
+      `pcie_aer cor=${or(last.gpu_aer_cor)} nonfatal=${or(last.gpu_aer_nonfatal)} fatal=${or(last.gpu_aer_fatal)}`,
+  );
+  console.log(
+    `runtime: lemonade=${up(last.lemonade_up)} ${fix(last.lemonade_ms)}ms model=${or(last.lemonade_model)}  ` +
+      `router=${up(last.router_up)} ${fix(last.router_ms)}ms`,
+  );
+}
 
 const since = span.t1 - minutes * 60;
+// The service and a gateway can both sample the node; count one of them.
+const one = cols.has("source")
+  ? db.prepare("SELECT source FROM device_samples WHERE time >= ? GROUP BY source ORDER BY source = 'service' DESC LIMIT 1").get(since)
+  : null;
+const pick = one ? (one.source == null ? " AND source IS NULL" : " AND source = @source") : "";
+const args = one?.source != null ? { since, source: one.source } : { since };
 const perMinute = db
   .prepare(
     `SELECT CAST(time / 60 AS INTEGER) * 60 AS minute, COUNT(*) AS n,
             AVG(gpu_busy_percent) AS gpu, AVG(cpu_busy_percent) AS cpu,
             AVG(gpu_power_w) AS power, MAX(gpu_temp_c) AS temp_max, AVG(mem_used_bytes) AS mem
-     FROM device_samples WHERE time >= ? GROUP BY minute ORDER BY minute`,
+     FROM device_samples WHERE time >= @since${pick} GROUP BY minute ORDER BY minute`,
   )
-  .all(since);
-console.log(`\nlast ${minutes} min, per minute:`);
+  .all(args);
+console.log(`\nlast ${minutes} min, per minute${one ? ` (source=${one.source ?? "none"})` : ""}:`);
 console.log("minute (UTC)          n  gpu%avg  cpu%avg  power_W  gpu_temp_max  mem_GiB");
 for (const r of perMinute) {
   console.log(
@@ -75,7 +95,7 @@ for (const r of perMinute) {
   );
 }
 
-const energy = db.prepare("SELECT SUM(gpu_power_w * interval_s) AS j FROM device_samples WHERE time >= ?").get(since).j;
+const energy = db.prepare(`SELECT SUM(gpu_power_w * interval_s) AS j FROM device_samples WHERE time >= @since${pick}`).get(args).j;
 console.log(`\nenergy over the window: ${fix(energy, 0)} J (${fix((energy ?? 0) / 3600, 2)} Wh)`);
 
 let prev = null;
