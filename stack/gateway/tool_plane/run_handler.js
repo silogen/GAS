@@ -16,8 +16,10 @@ import {
   envFlag,
   planAdmission,
   classifyToolCall,
+  citeAdmissionEvidence,
   BLOCK_REASON,
 } from "./disposition.js";
+import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
@@ -205,6 +207,12 @@ export async function handleRun({
   syncLease = null,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
+  const evidence = citeAdmissionEvidence({
+    policyDigest: policyDigest || identity.lineage?.policy_digest || env.EXPECTED_POLICY_DIGEST || null,
+    envelope: identity.lineage?.envelope || null,
+    chokepoint: resolveChokepoint(env),
+    harness,
+  });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;
   let authorityStoreOk;
@@ -228,6 +236,7 @@ export async function handleRun({
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
         approver,
+        evidence,
       });
     } else {
       unknownLease = true;
@@ -243,6 +252,7 @@ export async function handleRun({
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
         approver,
+        evidence,
       });
     }
   } else if (started?.ok && typeof identity.rememberWallet === "function") {
@@ -263,6 +273,7 @@ export async function handleRun({
         requireApproval,
         policyDigest,
         approver,
+        evidence,
       })
     : null;
 
@@ -318,6 +329,7 @@ export async function handleRun({
       crossLeaseState,
       policyDigest,
       approver,
+      evidence,
     });
   }
 

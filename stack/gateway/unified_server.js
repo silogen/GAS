@@ -195,6 +195,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       identity.lineageBound
         ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
         : null,
+    harnessOf: () => identity.harness || null,
   });
 
   const deviceSampler = startDeviceSampler({
@@ -219,6 +220,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   // Tool plane: child is usually already minted at classify. Fallback mint
   // only when this turn has no child yet (classify off or failed).
   async function runTool(command, execImpl = exec, harness = null) {
+    if (harness) identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
     // Stamp the current turn's OTEL trace on the tool call so it correlates with
@@ -365,7 +367,11 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
     }
-    try { if (sessionStart && identity.end?.()) sink.emit(buildSessionEnd(identity)); } catch { /* best-effort */ }
+    try {
+      if (sessionStart && identity.end?.()) {
+        sink.emit(buildSessionEnd(identity, infProxy.telemetry?.() ?? null));
+      }
+    } catch { /* best-effort */ }
     sink.close();
   }
 

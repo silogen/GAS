@@ -11,6 +11,7 @@
 // Event schema (stable):
 //   axis.session_start  { event, time, identity{session,user,tenant,device_id},
 //                         policy{id, source}, D1 lineage when lease_id is bound,
+//                         platform? (unprivileged DMI/sysfs snapshot),
 //                         gating_attested?, attestation.chokepoint?,
 //                         attestation.policy_digest*? (H0 abort; not verified) }
 //   axis.toolcall       { event, time, identity, policy,
@@ -23,7 +24,8 @@
 //                         sandbox?{id, backend, assurance, reported_by} }
 //   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
 //                         sync_back{files, bytes, skipped[]} | null }
-//   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound }
+//   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound,
+//                         telemetry? { llm_requests, llm_with_tokens, last_event_time } }
 //   axis.lineage.campaign_mismatch { claimed_campaign_id, derived_campaign_id }
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //   handle_id on intent/outcome once the broker allocates a run handle
@@ -45,6 +47,7 @@ import {
   assertJointDisposition,
   buildPolicyAdmission,
 } from "./disposition.js";
+import { readPlatformSnapshot } from "../../shared/platform_snapshot.js";
 
 // Re-export the shared sink under the tool-plane name.
 export { SqliteSink as SqliteEventSink };
@@ -80,6 +83,7 @@ export function buildSessionStart(identity, {
   expected_policy_digest,
   policy_digest_match,
   policy_digest_reason,
+  platform,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -88,7 +92,9 @@ export function buildSessionStart(identity, {
     ...sessionLineageFields(identity),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
+    platform: platform === undefined ? readPlatformSnapshot() : platform,
   };
+  if (!ev.platform) delete ev.platform;
   if (gating_attested === true || gating_attested === false) {
     ev.gating_attested = gating_attested;
   }
@@ -116,15 +122,24 @@ export function buildSessionStart(identity, {
   return ev;
 }
 
-/** session_end — emitted once per session. */
-export function buildSessionEnd(identity) {
-  return {
+/** session_end — emitted once per session. `telemetry` is proxy coverage for
+ *  this session (llm.request counts), not node-level completeness. */
+export function buildSessionEnd(identity, telemetry = null) {
+  const ev = {
     event: "axis.session_end",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
     ...sessionLineageFields(identity),
     identity: identity.identityBlock(),
   };
+  if (telemetry && typeof telemetry === "object") {
+    ev.telemetry = {
+      llm_requests: Number(telemetry.llm_requests) || 0,
+      llm_with_tokens: Number(telemetry.llm_with_tokens) || 0,
+      last_event_time: telemetry.last_event_time ?? null,
+    };
+  }
+  return ev;
 }
 
 /** What the MCP client said about itself and this call. Every value is

@@ -11,7 +11,7 @@
 // prompt/completion CHAR COUNTS. The raw prompt and completion text are never
 // stored. This plane has no guardrail integration. Rows go directly to SQLite.
 //
-//   llm.session_start { event, time, identity, policy{id,source} }
+//   llm.session_start { event, time, identity, policy{id,source}, platform? }
 //   llm.request       { event, time, identity, policy, campaign_id/lease_id when
 //                       bound, request{...}, decision, result{...}, routing{...}, gpu }
 //   llm.session_end   { event, time, identity }
@@ -24,8 +24,34 @@
 //            data TEXT)
 
 import { SqliteSink } from "../../shared/sqlite_sink.js";
+import { readPlatformSnapshot } from "../../shared/platform_snapshot.js";
 import { otelEnvelope, genAiAttributes } from "./otel.js";
 import { newSpanId, newTraceId } from "./trace.js";
+
+function clipHarness(v) {
+  return typeof v === "string" && v !== "" ? v.slice(0, 256) : null;
+}
+
+/** Harness join on llm.request. Same client/version as axis.toolcall.harness;
+ *  not a DefenseClaw agent inventory id. tool_use_id is a tool-call join only. */
+function llmHarnessBlock(harness) {
+  const client = harness?.client;
+  return {
+    client: clipHarness(typeof client === "string" ? client : client?.name),
+    client_version:
+      clipHarness(typeof client === "object" && client ? client.version : null) ||
+      clipHarness(harness?.client_version),
+  };
+}
+
+function sessionTelemetry(t) {
+  if (!t) return undefined;
+  return {
+    llm_requests: Number(t.llm_requests) || 0,
+    llm_with_tokens: Number(t.llm_with_tokens) || 0,
+    last_event_time: t.last_event_time ?? null,
+  };
+}
 
 // Re-export the shared sink under the inference-plane name. The shared sink is
 // fail-soft (a bad AUDIT_DB path degrades to a no-op instead of crashing the
@@ -53,6 +79,7 @@ function routingBlock(r) {
     tier: r.tier ?? null,
     upstream: r.upstream ?? null,
     classify_ms: r.classifyMs ?? null,
+    fallback_reason: r.fallbackReason ?? null,
   };
 }
 
@@ -62,24 +89,29 @@ function routingBlock(r) {
 // own span_id, and have no parent (root). Per TELEMETRY_CONTRACT §8, every event
 // must carry non-null trace_id/span_id. The caller passes a shared session trace
 // so start/end correlate; if omitted we mint one so the fields are never null.
-export function buildLlmSessionStart(identity, trace) {
+export function buildLlmSessionStart(identity, trace, platform) {
   const sessionTrace = trace ?? { trace_id: newTraceId() };
+  const snap = platform === undefined ? readPlatformSnapshot() : platform;
   return {
     event: "llm.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null }),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
+    ...(snap ? { platform: snap } : {}),
   };
 }
 
-export function buildLlmSessionEnd(identity, trace) {
+export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = null) {
   const sessionTrace = trace ?? { trace_id: newTraceId() };
+  const stats = sessionTelemetry(telemetry);
   return {
     event: "llm.session_end",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: sessionTrace, spanId: newSpanId(), parentSpanId: null }),
+    ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
+    ...(stats ? { telemetry: stats } : {}),
   };
 }
 
@@ -137,11 +169,18 @@ export function buildLlmRequest({
   trace,
   gpu,
   lineage,
+  harness = null,
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
   const provider = tier === "frontier" ? "frontier" : "lemonade";
   const executionLocation = tier === "frontier" ? "cloud" : "deskside";
+  const promptTokens = result?.promptTokens ?? null;
+  const completionTokens = result?.completionTokens ?? null;
+  const tokensMeasured = promptTokens != null || completionTokens != null;
+  const totalTokens = tokensMeasured
+    ? (Number(promptTokens) || 0) + (Number(completionTokens) || 0)
+    : null;
   return {
     event: "llm.request",
     time: nowEpoch(),
@@ -158,14 +197,15 @@ export function buildLlmRequest({
         servedModel: model,
         provider,
         executionLocation,
-        inputTokens: result?.promptTokens ?? null,
-        outputTokens: result?.completionTokens ?? null,
+        inputTokens: promptTokens,
+        outputTokens: completionTokens,
         stopReason: result?.stopReason ?? null,
       }),
       "axis.turn": trace?.turn ?? null,
     },
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
+    harness: llmHarnessBlock(harness),
     request: {
       seq,
       model,
@@ -182,18 +222,22 @@ export function buildLlmRequest({
       ? {
           status: result.status ?? null,
           duration_ms: result.durationMs ?? null,
-          prompt_tokens: result.promptTokens ?? null,
-          completion_tokens: result.completionTokens ?? null,
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: totalTokens,
           completion_chars: result.completionChars ?? null,
           stop_reason: result.stopReason ?? null,
+          tokens_measured: tokensMeasured,
         }
       : {
           status: null,
           duration_ms: null,
           prompt_tokens: null,
           completion_tokens: null,
+          total_tokens: null,
           completion_chars: null,
           stop_reason: null,
+          tokens_measured: false,
         },
   };
 }

@@ -177,6 +177,8 @@ test("non-streaming: forwards body verbatim and emits llm.request(allow)", async
       assert.equal(call.result.status, 200);
       assert.equal(call.result.prompt_tokens, 12);
       assert.equal(call.result.completion_tokens, 3);
+      assert.equal(call.result.tokens_measured, true);
+      assert.equal(call.routing.fallback_reason, "router_off");
       // No DC fields
       assert.ok(!("defenseclaw_request" in call), "no defenseclaw_request");
       assert.ok(!("defenseclaw_response" in call), "no defenseclaw_response");
@@ -336,6 +338,8 @@ test("router-on: simple prompt stays LOCAL (Lemonade), routing block recorded", 
       assert.equal(call.routing.tier, "local");
       assert.equal(call.routing.selected_model, "lemonade-local");
       assert.equal(call.routing.complexity, "needs_reasoning:easy");
+      assert.equal(call.routing.fallback_reason, null);
+      assert.equal(call.result.tokens_measured, true);
     },
   });
 });
@@ -404,6 +408,8 @@ test("router-on but NO frontier key: frontier decision falls back to local", asy
       const call = (await readEvents()).find((e) => e.event === "llm.request");
       assert.equal(call.routing.tier, "local");
       assert.equal(call.routing.selected_model, "claude-opus-4-8"); // router still said frontier
+      assert.equal(call.routing.fallback_reason, "no_frontier_key");
+      assert.equal(resp.headers["x-lemon-fallback-reason"], "no_frontier_key");
     },
   });
 });
@@ -430,6 +436,7 @@ test("router down: fail-open, request served locally", async () => {
       assert.equal(call.routing.enabled, true);
       assert.equal(call.routing.reachable, false); // couldn't reach the router
       assert.equal(call.routing.tier, "local");
+      assert.equal(call.routing.fallback_reason, "router_unreachable");
     },
   });
 });
@@ -468,6 +475,7 @@ test("LEMON_FORCE_FRONTIER=1: every call escalates to frontier, router bypassed"
       const call = (await readEvents()).find((e) => e.event === "llm.request");
       assert.equal(call.routing.tier, "frontier");
       assert.equal(call.routing.decision, "forced-frontier");
+      assert.equal(call.routing.fallback_reason, "forced_frontier");
     },
   });
 });

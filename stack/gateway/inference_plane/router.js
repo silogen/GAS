@@ -27,6 +27,28 @@
 // Fail-OPEN by default: a router
 // hiccup must never take inference down — an unreachable/slow router just means
 // the request stays on the local tier.
+//
+// routing.fallback_reason is why the call did *not* follow a live classify.
+// null means the router answered. Router-off and router-unreachable must not
+// look the same.
+
+export const FALLBACK_REASON = Object.freeze({
+  router_off: "router_off",
+  router_unreachable: "router_unreachable",
+  empty_prompt: "empty_prompt",
+  no_frontier_key: "no_frontier_key",
+  forced_frontier: "forced_frontier",
+});
+
+/** After route(): demote a frontier pick that cannot leave the box, and keep
+ *  the reason that is actually why it ran local. */
+export function applyFrontierKey(routed, frontierReady) {
+  if (!routed) return routed;
+  if (routed.tier === "frontier" && !frontierReady) {
+    return { ...routed, tier: "local", fallbackReason: FALLBACK_REASON.no_frontier_key };
+  }
+  return routed;
+}
 
 export class SemanticRouterClient {
   constructor({ enabled, apiUrl, frontierModel, timeoutMs, fetchImpl } = {}) {
@@ -56,11 +78,29 @@ export class SemanticRouterClient {
   /** Ask the router which tier should serve this prompt. Never throws. */
   async route(promptText) {
     if (!this.enabled) {
-      return { enabled: false, reachable: false, tier: "local", decision: null, complexity: null, selectedModel: null, classifyMs: null };
+      return {
+        enabled: false,
+        reachable: false,
+        tier: "local",
+        decision: null,
+        complexity: null,
+        selectedModel: null,
+        classifyMs: null,
+        fallbackReason: FALLBACK_REASON.router_off,
+      };
     }
     if (!promptText) {
       // Nothing to classify -> keep it local (cheap, transparent).
-      return { enabled: true, reachable: false, tier: "local", decision: null, complexity: null, selectedModel: null, classifyMs: null };
+      return {
+        enabled: true,
+        reachable: false,
+        tier: "local",
+        decision: null,
+        complexity: null,
+        selectedModel: null,
+        classifyMs: null,
+        fallbackReason: FALLBACK_REASON.empty_prompt,
+      };
     }
     const started = Date.now();
     const ctrl = new AbortController();
@@ -86,6 +126,7 @@ export class SemanticRouterClient {
         complexity,
         selectedModel,
         classifyMs: Date.now() - started,
+        fallbackReason: null,
       };
     } catch (err) {
       // Fail open: on any error/timeout, keep the request on the local tier.
@@ -98,6 +139,7 @@ export class SemanticRouterClient {
         selectedModel: null,
         classifyMs: Date.now() - started,
         error: String(err && err.message ? err.message : err),
+        fallbackReason: FALLBACK_REASON.router_unreachable,
       };
     } finally {
       clearTimeout(timer);
