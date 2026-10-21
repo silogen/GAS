@@ -106,23 +106,38 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 
 Check it with real AXIS: `GAS_POLICY_AUTHORITY=defenseclaw bash scripts/admission_demo.sh`.
 
-What to expect from it, measured on public data DefenseClaw's own benchmark
-pins (94,310 commands: Atomic Red Team's Linux tests, labeled-bashBench, nl2bash,
-tldr and 2,180 TerminalBench agent trajectories):
-- It refuses or holds 6% of Atomic Red Team's Linux attacks and 3% of
-  labeled-bashBench's; the AMD engine alone refuses 2.3% and 2.5%, and it and
-  DefenseClaw's default pack catch almost disjoint sets. A command-level
-  engine is a filter: AXIS, the lease and the fail-closed connector are what
-  contain the rest.
-- 29 of the 2,180 agent trajectories have a call refused or held. 35 of the
-  46 calls are one DefenseClaw rule's: `persistence.ssh_authorized_keys_command`
-  refuses an `apply_patch <<'PATCH' … PATCH` whose relative file paths it
-  cannot resolve, which is every one asked without a working directory, as the
-  benchmark asked. The connector sends the lease's workspace, an existing
-  absolute directory, so such a patch is admitted and one that writes
-  `~/.ssh/authorized_keys` is still refused.
-- DefenseClaw's LLM judge (`detection_strategy_tool_call`) raises the attacks
-  caught to about a third, but also holds 2% of agent calls and 8% of
+What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
+partition and scorer, and on one third-party benchmark (Halo, October 2026):
+- Ordinary commands. Of DefenseClaw's validation and test partitions of nl2bash
+  and tldr (7,744 and 7,741 commands), the pack here blocks or holds 5 and 1,
+  DefenseClaw's default pack 4 and 1 (the 4 are `secretsdump.py`, a
+  credential-dumping tool), and the AMD rules engine 8 and 1. DefenseClaw's
+  published attacks come from a dataset that is no longer public, so its
+  recall cannot be reproduced.
+- [ShellRisk-Bench](https://github.com/kontext-security/shellrisk-bench)
+  (Kontext Security): 4,194 single commands, 193 risky from Atomic Red Team,
+  GTFOBins and PayloadsAllTheThings and 4,001 from agent trajectories and
+  nl2bash, in the published split. Asked live with a real workspace, the pack
+  here refuses 2 risky commands (1.0%) and 11 ordinary ones (0.27%); the AMD
+  rules engine 7 (3.6%) and 9 (0.22%). For comparison, the benchmark reports
+  Claude Opus 4.8 at 55% recall and 52% precision. Most of the risky set is
+  GTFOBins one-liners such as `nsenter /bin/sh -p` that prove nothing on their
+  own: neither engine is a recall filter, and AXIS, the lease and the
+  fail-closed connector contain what they admit.
+- 9 of those 11 are `persistence.ssh_authorized_keys_command` on one command
+  that extracts an archive and then writes (`tar -xzf … && …`), since the
+  archive could plant a link the write follows; DefenseClaw tells the agent to
+  run the two separately. An `apply_patch <<'PATCH' … PATCH` with relative
+  paths is admitted: the connector sends the lease's workspace, an existing
+  absolute directory, and a patch that writes `~/.ssh/authorized_keys` is still
+  refused.
+- Cloud, database, Kubernetes and infrastructure destruction (DefenseClaw's own
+  77 conformance cases): neither the pack here nor the AMD rules refuse any.
+  DefenseClaw's opt-in packs (`policies/guardrail-use-cases/`) refuse 42 of
+  the 44 with no false block; they are not enabled here.
+- DefenseClaw's LLM judge (`detection_strategy_tool_call`), with Qwen3-8B,
+  raised the Atomic Red Team and labeled-bashBench commands caught to about a
+  third by their sources' labels, but held 2% of agent calls and 8% of
   nl2bash, at several seconds per call, so it stays off here.
 
 **Claude Code hook.** `CLAUDE_HOOK=log`, with the `CLAUDE_HOOK_*` settings and,
