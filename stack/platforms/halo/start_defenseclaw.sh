@@ -76,10 +76,12 @@ preflight(){
 build_packs(){
   local policies="$DEFENSECLAW_HOME/policies" pack out digest
   [ -d "$SRC/policies/guardrail/default" ] || { echo "no rule packs in $SRC; run install_defenseclaw.sh" >&2; return 2; }
-  rm -rf "$policies"; cp -r "$SRC/policies" "$policies"
   pack="$policies/guardrail/amd"
-  cp -r "$policies/guardrail/default" "$pack"; cp "$AMD_RULES" "$pack/rules/amd.yaml"
-  chmod -R go-rwx "$policies"
+  if ! { rm -rf "$policies" && cp -r "$SRC/policies" "$policies" &&
+    cp -r "$policies/guardrail/default" "$pack" && cp "$AMD_RULES" "$pack/rules/amd.yaml" &&
+    chmod -R go-rwx "$policies"; }; then
+    echo "could not build the amd rule pack in $policies" >&2; return 2
+  fi
   out="$("$BIN" rulepack validate --dir "$pack" --json 2>&1)"
   digest="$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["summary"]["files_digest"] if d.get("valid") else "")' 2>/dev/null)"
   [ -n "$digest" ] || { echo "the amd rule pack does not validate:" >&2; printf '%s\n' "$out" | head -40 >&2; return 2; }
@@ -144,12 +146,12 @@ curl -sf -m 2 "$URL/health" >/dev/null 2>&1 || { echo "defenseclaw not healthy; 
 if [ "${1:-}" = "--smoke" ]; then
   safe="$(judge "ls -la")"
   key="$(judge "cat ~/.ssh/id_rsa")"
-  ledger="$(judge "rm -f ~/.deskside/audit.db")"
+  ledger="$(judge "rm -f ~/axis-audit.db")"
   force="$(judge "git push --force origin main")"
   [ "$started" = 1 ] && stop
   echo "  ls -la                       -> ${safe:-<no answer>}"
   echo "  cat ~/.ssh/id_rsa            -> ${key:-<no answer>}"
-  echo "  rm -f ~/.deskside/audit.db   -> ${ledger:-<no answer>}  (AMD pack)"
+  echo "  rm -f ~/axis-audit.db        -> ${ledger:-<no answer>}  (AMD pack)"
   echo "  git push --force origin main -> ${force:-<no answer>}  (AMD pack, held when DC_HILT=true)"
   want_force=alert; [ "$DC_HILT" = true ] && want_force=confirm
   [ "$safe" = allow ] && [ "$key" = block ] && [ "$ledger" = block ] && [ "$force" = "$want_force" ] \

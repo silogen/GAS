@@ -29,11 +29,17 @@ const RULES = [
 
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
 
-export async function startFakeDefenseClaw({ token = "dc-test-token", mode = "observe", host = "127.0.0.1" } = {}) {
+export async function startFakeDefenseClaw({
+  token = "dc-test-token",
+  mode = "observe",
+  host = "127.0.0.1",
+  healthDelayMs = 0,
+} = {}) {
   let failure = null;
   let hanging = false;
   let gatewayMode = mode;
   let evaluations = 0;
+  let healthRequests = 0;
   const requests = [];
 
   const server = createServer((req, res) => {
@@ -48,10 +54,12 @@ export async function startFakeDefenseClaw({ token = "dc-test-token", mode = "ob
         res.end(JSON.stringify(obj));
       };
       if (req.url === "/health") {
-        return send(200, {
+        healthRequests += 1;
+        const health = {
           api: { state: "running" },
           provenance: { schema_version: 7, content_hash: FAKE_CONTENT_HASH, generation: 0, binary_version: "1.0.2" },
-        });
+        };
+        return void setTimeout(() => send(200, health), healthDelayMs);
       }
       const hook = req.url === "/api/v1/claude-code/hook";
       if ((req.url !== "/api/v1/inspect/tool" && !hook) || req.method !== "POST") return send(404, { error: "not found" });
@@ -117,6 +125,7 @@ export async function startFakeDefenseClaw({ token = "dc-test-token", mode = "ob
     url: `http://${host}:${server.address().port}`,
     token,
     requests,
+    healthRequests: () => healthRequests,
     failWith: (status) => {
       failure = status;
     },

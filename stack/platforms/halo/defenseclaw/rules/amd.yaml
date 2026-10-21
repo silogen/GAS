@@ -20,6 +20,7 @@ rules:
     expression: >-
       f.commands.exists(c, c.argv_complete &&
         c.program in ['curl', 'wget'] &&
+        c.pipeline_id != 0 &&
         f.commands.exists(d, d.pipeline_id == c.pipeline_id && d.id != c.id && d.argv_complete &&
           d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node']))
     pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
@@ -77,11 +78,13 @@ rules:
     tool_call_only: true
     expression: >-
       f.paths.exists(p,
-        p.normalized.endsWith('/audit.db') || p.normalized == 'audit.db' ||
+        p.normalized.endsWith('audit.db') ||
         p.normalized.endsWith('audit.jsonl') || p.normalized.endsWith('.fallback.jsonl') ||
         p.normalized.contains('deskside-tokens') ||
         p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
-        p.normalized.endsWith('.mcp.json'))
+        p.normalized.endsWith('.mcp.json')) ||
+      f.commands.exists(c, c.argv_complete &&
+        c.argv.exists(a, a.endsWith('audit.db') || a.endsWith('audit.jsonl')))
     pattern: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
     title: "The audit record, its credentials, or the harness configuration"
     severity: CRITICAL

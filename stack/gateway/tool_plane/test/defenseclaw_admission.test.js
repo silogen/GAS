@@ -146,6 +146,14 @@ test("a verdict names the policy that judged it and DefenseClaw's own evaluation
   });
 });
 
+test("concurrent first verdicts share one /health read and all name the policy", async () => {
+  await withGateway(async (dc, engine) => {
+    const vs = await Promise.all(["ls", "cat ~/.ssh/id_rsa", "ls -la"].map((c) => engine.evaluate(callFor(c))));
+    assert.deepEqual(vs.map((v) => v.policyDigest), Array(3).fill(`sha256:${FAKE_CONTENT_HASH}`));
+    assert.equal(dc.healthRequests(), 1);
+  }, { healthDelayMs: 100 });
+});
+
 test("a refused credential is unreachable with the status, and health recovers on the next good call", async () => {
   await withGateway(async (dc) => {
     const wrong = new DefenseClawAdmission({ url: dc.url, token: "wrong" });

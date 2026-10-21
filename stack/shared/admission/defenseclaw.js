@@ -65,6 +65,7 @@ export class DefenseClawAdmission {
   #route;
   #provenance = null;
   #provenanceAt = -Infinity;
+  #provenancePending = null;
   #ok = true;
   #lastError = null;
 
@@ -211,13 +212,31 @@ export class DefenseClawAdmission {
     return body;
   }
 
-  /** Keep the gateway's configuration hash and version current. Never
-   *  throws: without it a verdict still stands, with policyDigest null. */
-  async #refreshProvenance(signal) {
-    if (performance.now() - this.#provenanceAt < PROVENANCE_TTL_MS) return;
-    this.#provenanceAt = performance.now();
+  /** Keep the gateway's configuration hash and version current. Concurrent
+   *  evaluations share one /health request, each waiting at most until its
+   *  own signal aborts. Never throws: without it a verdict still stands, with
+   *  policyDigest null. */
+  #refreshProvenance(signal) {
+    if (!this.#provenancePending && performance.now() - this.#provenanceAt >= PROVENANCE_TTL_MS) {
+      this.#provenancePending = this.#readProvenance().finally(() => {
+        this.#provenanceAt = performance.now();
+        this.#provenancePending = null;
+      });
+    }
+    const pending = this.#provenancePending;
+    if (!pending || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      signal.addEventListener("abort", resolve, { once: true });
+      pending.then(() => {
+        signal.removeEventListener("abort", resolve);
+        resolve();
+      });
+    });
+  }
+
+  async #readProvenance() {
     try {
-      const res = await this.#fetch(`${this.#url}/health`, { signal });
+      const res = await this.#fetch(`${this.#url}/health`, { signal: AbortSignal.timeout(this.#timeoutMs) });
       const p = res.ok ? (await res.json())?.provenance : null;
       const hash = typeof p?.content_hash === "string" && /^[0-9a-f]{64}$/.test(p.content_hash) ? p.content_hash : null;
       this.#provenance = hash
