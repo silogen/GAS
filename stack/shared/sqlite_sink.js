@@ -51,7 +51,7 @@ import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
-import { fileSlotOnLease } from "./catalog.js";
+import { slotOnLease } from "./catalog.js";
 import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
@@ -510,10 +510,11 @@ export class SqliteSink {
     const credential_handle = stampCredentialHandle(desc);
     const git = desc?.effect_type === EFFECT_TYPE.gitPush;
     const file = desc?.effect_type === EFFECT_TYPE.fileWrite;
+    const sql = desc?.effect_type === EFFECT_TYPE.sqlUpdate;
     const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.to || "";
     const remote = git ? dest?.remote : dest?.slot || desc?.effect_type || "";
     const ref = git ? dest?.ref : "apply";
-    const precondition_source = file
+    const precondition_source = file || sql
       ? String(grant?.precondition_source || "").trim()
       : grant?.precondition_source
         ? String(grant.precondition_source).trim()
@@ -533,10 +534,11 @@ export class SqliteSink {
       (git && !SAFE_SHA.test(commit_sha)) ||
       (git && !SAFE_SHA.test(precondition)) ||
       (!git && !precondition) ||
-      (file &&
+      ((file || sql) &&
         precondition_source !== PRECONDITION_SOURCE.applier &&
         precondition_source !== PRECONDITION_SOURCE.ledger) ||
-      (file && !fileSlotOnLease(this.#leases?.get(publish_lease_id)?.egress, dest.slot)) ||
+      (file && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "file", dest.slot)) ||
+      (sql && !slotOnLease(this.#leases?.get(publish_lease_id)?.egress, "sql", dest.slot)) ||
       (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||

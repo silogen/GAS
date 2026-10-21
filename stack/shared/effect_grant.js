@@ -297,9 +297,30 @@ export function canonicalDest(grant, descriptor) {
   const raw = grant?.dest && typeof grant.dest === "object" && !Array.isArray(grant.dest) ? grant.dest : {};
   let dest = null;
   if (desc.effect_type === EFFECT_TYPE.sqlUpdate) {
+    if (
+      raw.dest_root != null ||
+      raw.destRoot != null ||
+      raw.root != null ||
+      raw.db != null ||
+      raw.dbPath != null ||
+      raw.dsn != null
+    ) {
+      return null;
+    }
+    if (
+      raw.sql != null ||
+      raw.statement != null ||
+      raw.query != null ||
+      raw.text != null ||
+      raw.version != null
+    ) {
+      return null;
+    }
     const resource = String(raw.resource || "").trim();
+    const slot = String(raw.slot || "").trim();
     if (!/^[A-Za-z0-9._-]+$/.test(resource)) return null;
-    dest = { resource };
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
+    dest = { slot, resource };
   } else if (desc.effect_type === EFFECT_TYPE.fileWrite) {
     if (raw.dest_root != null || raw.destRoot != null || raw.root != null) return null;
     const path = String(raw.path || "").trim().replaceAll("\\", "/");

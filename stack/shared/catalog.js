@@ -5,11 +5,14 @@
 // Authored catalog. Governance fields stay here. The proposer sees
 // label names and descriptions only.
 
-import { readFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const APPROVALS = new Set(["allow", "require_approval"]);
+
+const SQL_PARAM_SOURCES = new Set(["caller", "dest", "precondition", "applier"]);
+const SQL_PARAM_TYPES = new Set(["text", "int"]);
 
 /** Operator-pinned dest-root. Absolute, no `..`. Not a ticket field. */
 export function isPinnedDestRoot(path) {
@@ -19,6 +22,41 @@ export function isPinnedDestRoot(path) {
   if (p.startsWith("/") && !p.startsWith("//")) return true;
   if (/^[A-Za-z]:[\\/]/.test(p)) return true;
   return false;
+}
+
+/** Named-operation bind list. Array order is placeholder position. Values only;
+ *  identifiers cannot be bound (CVE-2025-59499). */
+export function normalizeSqlParams(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error("catalog sql params required");
+  }
+  return raw.map((item, i) => {
+    if (item == null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`catalog sql param ${i} needs name, source, and type`);
+    }
+    const name = String(item.name || "").trim();
+    const source = String(item.source || "").trim();
+    const type = String(item.type || "").trim();
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name)) {
+      throw new Error(`catalog sql param ${i} name`);
+    }
+    if (!SQL_PARAM_SOURCES.has(source)) {
+      throw new Error(`catalog sql param ${name} source`);
+    }
+    if (!SQL_PARAM_TYPES.has(type)) {
+      throw new Error(`catalog sql param ${name} type`);
+    }
+    if (source === "caller" && /^(version|sql|statement|query|text|lease|last_lease_id)$/i.test(name)) {
+      throw new Error(`catalog sql param ${name} cannot be caller-supplied`);
+    }
+    if (source !== "applier" && /^(lease|last_lease_id)$/i.test(name)) {
+      throw new Error(`catalog sql last_lease_id must be applier-filled`);
+    }
+    if (source === "applier" && type !== "text") {
+      throw new Error(`catalog sql applier param type`);
+    }
+    return { name, source, type, position: i };
+  });
 }
 
 /** Authored remote audiences. Empty = no egress (default). Jev never sees this. */
@@ -33,6 +71,7 @@ export function normalizeEgress(raw) {
       const audience = item.trim();
       if (!audience) throw new Error("catalog egress audience required");
       if (audience === "file") throw new Error("catalog file egress needs slot and dest_root");
+      if (audience === "sql") throw new Error("catalog sql egress needs slot, dest_root, and statement");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -53,6 +92,25 @@ export function normalizeEgress(raw) {
       out.push({ audience, scopes, slot, dest_root });
       continue;
     }
+    if (audience === "sql") {
+      const slot = String(item?.slot || "").trim();
+      const dest_root = String(item?.dest_root || "").trim();
+      const statement = String(item?.statement || "").trim();
+      const db = String(item?.db || "effects.sqlite").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) {
+        throw new Error("catalog sql slot required");
+      }
+      if (!isPinnedDestRoot(dest_root)) {
+        throw new Error(`catalog sql dest_root must be absolute (${slot})`);
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sqlite$/.test(db)) {
+        throw new Error(`catalog sql db must be a basename (${slot})`);
+      }
+      if (!statement) throw new Error(`catalog sql statement required (${slot})`);
+      const params = normalizeSqlParams(item?.params);
+      out.push({ audience, scopes, slot, dest_root, db, statement, params });
+      continue;
+    }
     const dest = {};
     for (const key of ["repo", "remote", "ref"]) {
       const v = String(item[key] || "").trim();
@@ -67,15 +125,22 @@ export function egressHasAudience(egress, audience) {
   return normalizeEgress(egress).some((item) => item.audience === audience);
 }
 
-/** Mint-time: dest.slot must be a file audience on the publish lease. */
-export function fileSlotOnLease(egress, slot) {
+const SLOT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** Mint-time: dest.slot must be this audience on the publish lease. */
+export function slotOnLease(egress, audience, slot) {
   const want = String(slot || "").trim();
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(want)) return false;
+  const aud = String(audience || "").trim();
+  if (!aud || !SLOT_NAME.test(want)) return false;
   try {
-    return normalizeEgress(egress).some((item) => item.audience === "file" && item.slot === want);
+    return normalizeEgress(egress).some((item) => item.audience === aud && item.slot === want);
   } catch {
     return false;
   }
+}
+
+export function fileSlotOnLease(egress, slot) {
+  return slotOnLease(egress, "file", slot);
 }
 
 export function defaultCatalogPath() {
@@ -86,12 +151,133 @@ export function loadCatalogFile(path) {
   return assertCatalog(JSON.parse(readFileSync(path, "utf8")));
 }
 
+/** String pre-filter only. Collapses `//` and `/./` so a catalog cannot
+ *  spell the same tree two ways. Containment of live dests is
+ *  `assertHeldCatalogDests` (held dirfd, walk-up by inode). */
+export function destRootKey(path) {
+  let p = String(path || "").replaceAll("\\", "/");
+  for (let i = 0; i < 8; i++) {
+    const next = p.replace(/\/+/g, "/").replace(/\/\.(?=\/|$)/g, "");
+    if (next === p) break;
+    p = next;
+  }
+  return p.replace(/\/+$/, "");
+}
+
+/** Equal or one dest_root is a prefix of the other. */
+export function destRootsOverlap(a, b) {
+  const x = destRootKey(a);
+  const y = destRootKey(b);
+  if (!x || !y) return false;
+  return x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`);
+}
+
+/** Hold dest_root as a directory inode. O_NOFOLLOW so the pin is not a symlink. */
+export function holdDestDir(destRoot) {
+  if (process.platform === "win32" || fsConstants.O_DIRECTORY == null || fsConstants.O_NOFOLLOW == null) {
+    return null;
+  }
+  return openSync(String(destRoot), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+}
+
+function sameInode(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** True if parentFd's directory is childFd's directory or an ancestor.
+ *  Walks `/proc/self/fd/<n>/..` so a symlink parent cannot hide nesting. */
+export function heldDirContains(parentFd, childFd) {
+  const parent = fstatSync(parentFd);
+  let fd = openSync(`/proc/self/fd/${childFd}`, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  try {
+    for (let i = 0; i < 64; i++) {
+      const st = fstatSync(fd);
+      if (sameInode(st, parent)) return true;
+      let up;
+      try {
+        up = openSync(`/proc/self/fd/${fd}/..`, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+      } catch {
+        return false;
+      }
+      const upSt = fstatSync(up);
+      if (sameInode(upSt, st)) {
+        closeSync(up);
+        return false;
+      }
+      closeSync(fd);
+      fd = up;
+    }
+    return false;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      /* closed */
+    }
+  }
+}
+
+function destAudienceRoots(catalog) {
+  const out = [];
+  for (const row of catalog.rows) {
+    for (const item of row.egress || []) {
+      if ((item.audience === "file" || item.audience === "sql") && item.dest_root) {
+        out.push({ audience: item.audience, dest_root: item.dest_root });
+      }
+    }
+  }
+  return out;
+}
+
+/** Live dest_root containment: hold each pin, refuse nested inodes.
+ *  Two SQL slots may share a dest (seed + approve). A file pin may not
+ *  share or nest with any other pin. Missing dests are skipped; load
+ *  prepare still fails closed if a SQL dest is absent. */
+export function assertHeldCatalogDests(catalog) {
+  if (process.platform === "win32") return catalog;
+  const held = [];
+  try {
+    for (const row of destAudienceRoots(catalog)) {
+      let fd;
+      try {
+        fd = holdDestDir(row.dest_root);
+      } catch {
+        continue;
+      }
+      if (fd == null) continue;
+      held.push({ ...row, fd });
+    }
+    for (let i = 0; i < held.length; i++) {
+      for (let j = i + 1; j < held.length; j++) {
+        const a = held[i];
+        const b = held[j];
+        const same = sameInode(fstatSync(a.fd), fstatSync(b.fd));
+        const nested = !same && (heldDirContains(a.fd, b.fd) || heldDirContains(b.fd, a.fd));
+        if (nested) throw new Error("catalog dest_root nested");
+        if (!same) continue;
+        if (a.audience === "sql" && b.audience === "sql") continue;
+        throw new Error("catalog dest_root nested");
+      }
+    }
+  } finally {
+    for (const row of held) {
+      try {
+        closeSync(row.fd);
+      } catch {
+        /* closed */
+      }
+    }
+  }
+  return catalog;
+}
+
 export function assertCatalog(catalog) {
   if (!catalog || !Array.isArray(catalog.rows) || catalog.rows.length === 0) {
     throw new Error("catalog.rows required");
   }
   const seen = new Set();
   const fileRoots = [];
+  const sqlRoots = [];
   for (const row of catalog.rows) {
     if (!row?.label || !row.description) {
       throw new Error("catalog row needs label and description");
@@ -112,12 +298,30 @@ export function assertCatalog(catalog) {
     row.egress = normalizeEgress(row.egress);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
+      if (item.audience === "sql" && item.dest_root) sqlRoots.push(item.dest_root);
     }
   }
-  const sorted = fileRoots.map((p) => String(p).replaceAll("\\", "/").replace(/\/+$/, "")).sort();
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      if (sorted[j] === sorted[i] || sorted[j].startsWith(`${sorted[i]}/`)) {
+  const files = fileRoots.map(destRootKey);
+  for (let i = 0; i < files.length; i++) {
+    for (let j = i + 1; j < files.length; j++) {
+      if (destRootsOverlap(files[i], files[j])) {
+        throw new Error("catalog dest_root nested");
+      }
+    }
+  }
+  const uniqueSql = [...new Set(sqlRoots.map(destRootKey))];
+  for (let i = 0; i < uniqueSql.length; i++) {
+    for (let j = i + 1; j < uniqueSql.length; j++) {
+      const a = uniqueSql[i];
+      const b = uniqueSql[j];
+      if (a !== b && (b.startsWith(`${a}/`) || a.startsWith(`${b}/`))) {
+        throw new Error("catalog dest_root nested");
+      }
+    }
+  }
+  for (const fileRoot of files) {
+    for (const sqlRoot of sqlRoots) {
+      if (destRootsOverlap(fileRoot, sqlRoot)) {
         throw new Error("catalog dest_root nested");
       }
     }
