@@ -101,6 +101,23 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 
 Check it with real AXIS: `ADMISSION_ENGINE=defenseclaw bash scripts/admission_demo.sh`.
 
+What to expect from it, measured on public data DefenseClaw's own benchmark
+pins (94,310 commands: Atomic Red Team's Linux tests, labeled-bashBench, nl2bash,
+tldr and 2,180 TerminalBench agent trajectories):
+- It refuses or holds 6% of Atomic Red Team's Linux attacks and 3% of
+  labeled-bashBench's; the AMD engine alone refuses 2.3% and 2.5%, and it and
+  DefenseClaw's default pack catch almost disjoint sets. A command-level
+  engine is a filter: AXIS, the lease and the fail-closed connector are what
+  contain the rest.
+- 29 of the 2,180 agent trajectories have a call refused or held. 35 of the
+  46 calls are one DefenseClaw rule's: `persistence.ssh_authorized_keys_command`
+  blocks `apply_patch <<'PATCH' … PATCH`, whatever file the patch edits. An
+  agent that edits files that way through `run` (Codex does) is refused;
+  Claude Code's heredoc writes are not affected.
+- DefenseClaw's LLM judge (`detection_strategy_tool_call`) raises the attacks
+  caught to about a third, but also holds 2% of agent calls and 8% of
+  nl2bash, at several seconds per call, so it stays off here.
+
 **Claude Code hook.** `CLAUDE_HOOK=log`, with the `CLAUDE_HOOK_*` settings and,
 for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 [Claude Code test's README](../tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook).
