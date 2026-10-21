@@ -27,7 +27,9 @@
  * resolve journals the lock's from/to, never the caller's raw strings.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -83,7 +85,9 @@
 #define DEFAULT_TTL_MS 60000
 #define RESOLVE_FLAGS (RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)
 
-struct open_how {
+/* struct open_how from linux/openat2.h, under our own name: newer glibc
+ * headers define open_how themselves and older ones do not. */
+struct gas_open_how {
   uint64_t flags;
   uint64_t mode;
   uint64_t resolve;
@@ -339,7 +343,7 @@ static int valid_hash(const char *s) {
 }
 
 static int openat2_rel(int dirfd, const char *rel, uint64_t flags, uint64_t mode) {
-  struct open_how how;
+  struct gas_open_how how;
   memset(&how, 0, sizeof(how));
   how.flags = flags | (uint64_t)O_CLOEXEC;
   how.mode = mode;
