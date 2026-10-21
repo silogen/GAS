@@ -6,7 +6,8 @@
 // standalone server.js) ask about each `run` call before the broker commits it.
 // It is the one gate that reads what a command does: the AMD rules
 // (shared/admission/amd_rules.js) or DefenseClaw (shared/admission/
-// defenseclaw.js). DefenseClaw unless ADMISSION_ENGINE names another.
+// defenseclaw.js), whichever GAS_POLICY_AUTHORITY names; DefenseClaw by
+// default.
 
 import { resolve } from "node:path";
 

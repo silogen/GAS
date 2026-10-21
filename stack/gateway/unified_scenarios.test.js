@@ -29,7 +29,7 @@ async function withGateway(fn) {
   const dir = await mkdtemp(join(tmpdir(), "uni-scn-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
-    ADMISSION_ENGINE: "none",
+    GAS_POLICY_AUTHORITY: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-scn",

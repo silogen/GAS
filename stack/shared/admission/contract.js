@@ -135,13 +135,16 @@ export async function judgeCall(engine, mode, call) {
 }
 
 /** The `admission.engine` block recorded on axis.toolcall, in the event's
- *  snake_case. `verdict` is what the engine judged; `would_block` is whether
- *  enforcing it would have stopped the call; `mode` is whether it did. */
+ *  snake_case. `name` is the policy authority; `verdict` is what it judged;
+ *  `would_block` is whether enforcing it would have stopped the call; `mode`
+ *  is whether it did; `policy_digest` is the policy that judged, on every
+ *  verdict, admit included. */
 export function engineBlock(verdict, { mode }) {
   const e = verdict.engine;
   return {
     name: e.name,
     version: e.version ?? null,
+    policy_digest: verdict.policyDigest ?? null,
     mode,
     verdict: verdict.decision,
     reason: verdict.reason,

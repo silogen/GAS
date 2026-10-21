@@ -195,11 +195,12 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
    DB.
 4. return stdout/stderr/exit to Claude Code.
 
-With `ADMISSION_ENGINE=amd`, the AMD rules judge each call before the broker
-commits it; in enforce mode a refused call never reaches AXIS. With
-`ADMISSION_ENGINE=defenseclaw`, DefenseClaw judges it instead, on its Claude
-Code hook route with the AMD rule pack; the connector still enforces the
-verdict, and still refuses a revoked lease whatever DefenseClaw says. The
+`GAS_POLICY_AUTHORITY` names the one policy authority that judges each call
+before the broker commits it. `defenseclaw`, the default, is Cisco DefenseClaw,
+on its Claude Code hook route with the AMD rule pack; `amd` is the AMD rules,
+in process, with no DefenseClaw anywhere. Either way the verdict is enforced, a
+refused call never reaches AXIS, and the connector still refuses a revoked
+lease whatever the authority says. The
 rules and a demo: [`demos/admission/`](./demos/admission/README.md).
 
 On shutdown (stdin close / SIGTERM): emit `axis.session_end`.
@@ -317,13 +318,12 @@ This two-process seam is locked at the code level by
 | `SANDBOX_PROFILE` | `standard` | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. |
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
-| `ADMISSION_ENGINE` | `defenseclaw` | `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below); without its token the connector does not start. `amd`: the AMD rules judge it. `none` leaves the broker and AXIS as the gates |
-| `ADMISSION_MODE` | `enforce` | `enforce`: the engine's verdict decides, and no verdict refuses (`guard_unavailable`). `observe` only records it (`admission.engine`) and runs the call |
+| `GAS_POLICY_AUTHORITY` | `defenseclaw` | Who decides policy, read once at start. `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules judge it, in process. `none`: no policy check, for tests; the lease and AXIS are the only gates. The verdict is always enforced. `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 | `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks |
 | `DEFENSECLAW_TOKEN_FILE` | _(required; Halo's `env.sh`: `$DEFENSECLAW_HOME/token`)_ | file holding its API token, written by `platforms/halo/start_defenseclaw.sh` |
 | `DEFENSECLAW_ROUTE` | `claudecode-hook` | `claudecode-hook` asks its Claude Code PreToolUse route, which blocks; `inspect` its generic route, which only advises on reads |
-| `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, refused in enforce mode |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, and refused |
 | `DEFENSECLAW_VERSION` | _(from `/health`)_ | the version recorded on `admission.engine` |
 
 ### Splunk (`splunk/ship_ledger.mjs`, `scripts/audit_read.mjs`, optional)
@@ -381,15 +381,16 @@ This two-process seam is locked at the code level by
   when a hook fails, times out or is missing, and the hook runs in the agent's
   own process tree. See
   [`HOOK_EVALUATION.md`](../tests/agent_harness_integrations/claude_code/HOOK_EVALUATION.md).
-- **The admission engine is a gate of its own.** The broker checks the
-  caller's authority and AXIS contains what a command can touch; only the
-  engine reads what the command does. A refused command never runs and its
-  record names the rule. It is off by default.
-- **DefenseClaw can be the engine, not the authority.** With
-  `ADMISSION_ENGINE=defenseclaw` it decides what a command may do; the
-  connector enforces that, refuses when DefenseClaw does not answer, and
-  keeps the lease checks and the record. The Claude Code hook's call to
-  DefenseClaw still only logs.
+- **The policy authority is a gate of its own.** The broker checks the
+  caller's lease and AXIS contains what a command can touch; only the policy
+  authority reads what the command does. A refused command never runs and its
+  record names the authority, the rule and the policy digest.
+- **DefenseClaw is the policy authority by default.** With
+  `GAS_POLICY_AUTHORITY=defenseclaw` it alone decides what a command may do;
+  the AMD rules are not loaded. The connector enforces its verdict, refuses
+  when it does not answer, and keeps the lease checks and the record: it can
+  add a refusal for the lease, never admit what DefenseClaw refused. The
+  Claude Code hook's call to DefenseClaw still only logs.
 
 ## Quick start
 

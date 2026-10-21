@@ -196,12 +196,12 @@ test("without a token nothing is sent", async () => {
   assert.match(v.reason, /no DefenseClaw gateway token/);
 });
 
-test("ADMISSION_ENGINE=defenseclaw needs a readable token file and known settings", () => {
+test("GAS_POLICY_AUTHORITY=defenseclaw needs a readable token file and known settings", () => {
   const dir = mkdtempSync(join(tmpdir(), "dc-factory-"));
   try {
     const tokenFile = join(dir, "token");
     writeFileSync(tokenFile, "secret-token\n", { mode: 0o600 });
-    const dc = (env) => admissionFromEnv({ ADMISSION_ENGINE: "defenseclaw", ...env });
+    const dc = (env) => admissionFromEnv({ GAS_POLICY_AUTHORITY: "defenseclaw", ...env });
     assert.throws(() => dc({}), /needs DEFENSECLAW_TOKEN_FILE/);
     assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: join(dir, "missing") }), /cannot be read: ENOENT/);
     writeFileSync(join(dir, "empty"), "");
@@ -213,7 +213,6 @@ test("ADMISSION_ENGINE=defenseclaw needs a readable token file and known setting
     const { name, engine, mode } = dc({
       DEFENSECLAW_TOKEN_FILE: tokenFile,
       DEFENSECLAW_URL: "http://127.0.0.1:18990/",
-      ADMISSION_MODE: "enforce",
     });
     assert.equal(name, "defenseclaw");
     assert.equal(mode, "enforce");

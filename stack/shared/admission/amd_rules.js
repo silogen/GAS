@@ -20,8 +20,8 @@
 //   - A gate that still holds if a policy opens the network. Today's AXIS
 //     policies block the network and deny credential stores, so AXIS also
 //     contains what the download, socket and credential rules refuse.
-// It runs with ADMISSION_ENGINE=amd (the default engine is DefenseClaw), and
-// with ADMISSION_MODE=observe only records.
+// It decides with GAS_POLICY_AUTHORITY=amd (the default authority is
+// DefenseClaw, which runs the same rules as its `amd` pack).
 //
 // No daemon, no network and no model, so it answers in microseconds and works
 // on an offline box, and the same command always gets the same verdict, which
