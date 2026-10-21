@@ -67,7 +67,13 @@ const KEYS = ["time", "device_id", "interval_s", "source"];
 const METRICS = DEVICE_SAMPLE_COLUMNS.map(([name]) => name);
 const HASHED = [...KEYS, ...METRICS, ...SAMPLE_ATTRIBUTION_FIELDS];
 
+/** The gateway and the sampler service may open the same ledger at once, so
+ *  the schema is read and extended under the write lock. */
 export function migrateDeviceSamples(db) {
+  db.transaction(() => migrate(db)).immediate();
+}
+
+function migrate(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS device_samples (
       id               INTEGER PRIMARY KEY AUTOINCREMENT,

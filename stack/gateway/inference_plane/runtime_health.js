@@ -46,8 +46,8 @@ async function probe(fetchImpl, url, timeoutMs, clock) {
     let body = null;
     try {
       body = await res.json();
-    } catch {
-      body = null;
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
     }
     return { up: res.ok, ms: res.ok ? ms : null, body };
   } catch {

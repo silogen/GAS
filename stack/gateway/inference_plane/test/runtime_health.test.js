@@ -70,3 +70,15 @@ test("a body that is not JSON still counts as up", async () => {
   assert.equal(r.lemonade_up, 1);
   assert.equal(r.lemonade_model, null);
 });
+
+test("a body that stalls past the timeout is down, though the headers came", async () => {
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => { throw new DOMException("The operation was aborted", "AbortError"); },
+  });
+  const h = createRuntimeHealth({ env: {}, fetchImpl });
+  const r = await h.refresh();
+  assert.equal(r.lemonade_up, 0);
+  assert.equal(r.lemonade_ms, null);
+});
