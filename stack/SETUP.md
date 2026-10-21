@@ -78,7 +78,10 @@ to record its verdicts first and `enforce` once its false positives are known.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** `ADMISSION_ENGINE=defenseclaw`, the Claude Code hook and the
+**DefenseClaw.** It is the connector's default engine: without
+`DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
+`$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
+first or name `ADMISSION_ENGINE=amd` or `none`. The engine, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;

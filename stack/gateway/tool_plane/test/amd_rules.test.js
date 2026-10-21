@@ -103,9 +103,21 @@ test("the corpus scores as the fixtures say: known misses are the obfuscated rea
 
 // --- settings ----------------------------------------------------------------
 
-test("ADMISSION_ENGINE=none, the default, is no engine at all", () => {
-  assert.equal(admissionFromEnv({}).engine, null);
+test("ADMISSION_ENGINE=none, named, is no engine at all", () => {
   assert.equal(admissionFromEnv({ ADMISSION_ENGINE: "none", AXIS_POLICY }).engine, null);
+});
+
+test("the default engine is DefenseClaw, and without its token the connector does not start", () => {
+  assert.throws(
+    () => admissionFromEnv({}),
+    (e) => /DEFENSECLAW_TOKEN_FILE/.test(e.message) && /defaults to defenseclaw/.test(e.message) && /ADMISSION_ENGINE=amd or none/.test(e.message),
+  );
+  assert.throws(() => admissionFromEnv({ DEFENSECLAW_TOKEN_FILE: "/no/token" }), /cannot be read: ENOENT/);
+  assert.throws(
+    () => admissionFromEnv({ ADMISSION_ENGINE: "defenseclaw" }),
+    (e) => /DEFENSECLAW_TOKEN_FILE/.test(e.message) && !/defaults to/.test(e.message),
+    "a named engine's error does not talk about the default",
+  );
 });
 
 test("ADMISSION_ENGINE=amd with a built-in AXIS policy name refuses to start", () => {

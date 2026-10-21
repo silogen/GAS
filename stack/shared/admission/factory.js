@@ -4,11 +4,14 @@
 
 // The connector's admission engine, from ADMISSION_ENGINE, ADMISSION_MODE and
 // the engine's own settings, at startup. A setting that cannot be used stops
-// the connector, rather than turning into a per-call surprise.
+// the connector, rather than turning into a per-call surprise. The default is
+// DefenseClaw, so a machine without it does not start until it is set up or
+// another engine is named.
 //
-//   amd          ADMISSION_RULES (default platforms/halo/admission-rules.yaml)
-//   defenseclaw  DEFENSECLAW_URL, DEFENSECLAW_TOKEN_FILE (required),
+//   defenseclaw  (default) DEFENSECLAW_URL, DEFENSECLAW_TOKEN_FILE (required),
 //                DEFENSECLAW_TIMEOUT_MS, DEFENSECLAW_VERSION, DEFENSECLAW_ROUTE
+//   amd          ADMISSION_RULES (default platforms/halo/admission-rules.yaml)
+//   none         no engine
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -16,6 +19,7 @@ import { AmdRulesAdmission } from "./amd_rules.js";
 import { DefenseClawAdmission, ROUTES } from "./defenseclaw.js";
 
 export const ADMISSION_ENGINES = Object.freeze(["none", "amd", "defenseclaw"]);
+export const DEFAULT_ENGINE = "defenseclaw";
 export const DEFAULT_RULES = fileURLToPath(new URL("../../platforms/halo/admission-rules.yaml", import.meta.url));
 
 /** True if an AXIS_POLICY value names a file rather than a built-in policy. */
@@ -23,11 +27,11 @@ const looksLikePath = (v) => v.includes("/") || /\.ya?ml$/i.test(v);
 
 /**
  * @returns {{ name: string, engine: object|null, mode: "observe"|"enforce" }}
- *   engine is null for ADMISSION_ENGINE=none
+ *   engine is null only for an explicit ADMISSION_ENGINE=none
  * @throws {Error} naming every setting that cannot be used
  */
 export function admissionFromEnv(env = process.env, opts = {}) {
-  const name = (env.ADMISSION_ENGINE || "none").trim();
+  const name = (env.ADMISSION_ENGINE || DEFAULT_ENGINE).trim();
   const mode = (env.ADMISSION_MODE || "observe").trim();
   const problems = [];
   if (!ADMISSION_ENGINES.includes(name)) {
@@ -36,7 +40,17 @@ export function admissionFromEnv(env = process.env, opts = {}) {
   if (!["observe", "enforce"].includes(mode)) problems.push(`ADMISSION_MODE=${mode} must be observe or enforce`);
   if (problems.length) throw new Error(`invalid admission configuration:\n  - ${problems.join("\n  - ")}`);
   if (name === "none") return { name, engine: null, mode };
-  if (name === "defenseclaw") return { name, engine: defenseClawFromEnv(env, mode, opts), mode };
+  if (name === "defenseclaw") {
+    try {
+      return { name, engine: defenseClawFromEnv(env, mode, opts), mode };
+    } catch (e) {
+      if (env.ADMISSION_ENGINE) throw e;
+      throw new Error(
+        `${e.message}\nADMISSION_ENGINE defaults to defenseclaw: start it with platforms/halo/start_defenseclaw.sh, ` +
+          "or name another engine (ADMISSION_ENGINE=amd or none)",
+      );
+    }
+  }
 
   const rulesPath = env.ADMISSION_RULES || DEFAULT_RULES;
   const axisPolicy = env.AXIS_POLICY || "";

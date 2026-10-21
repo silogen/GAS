@@ -8,7 +8,8 @@
 #   ./install.sh                     everything: Node 22, Claude Code, Go, Rust, AXIS, npm deps,
 #                                    unit tests, the semantic router, DefenseClaw, the session microVM
 #   ./install.sh --no-router         skip the semantic router (and its embedding models)
-#   ./install.sh --no-defenseclaw    skip DefenseClaw
+#   ./install.sh --no-defenseclaw    skip DefenseClaw; the connector, whose default admission
+#                                    engine it is, then needs ADMISSION_ENGINE=amd or none
 #   ./install.sh --no-microvm        skip the session microVM (kernel and rootfs builds)
 #   ./install.sh --core              skip all three
 #   ./install.sh --check             report what is installed; install nothing

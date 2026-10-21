@@ -23,6 +23,7 @@ test("unified gateway: axis.toolcall carries the harness's tool_use_id, nulls wh
   const gw = createUnifiedGateway({
     env: {
       AUDIT_DB: join(dir, "audit.db"),
+      ADMISSION_ENGINE: "none",
       AXIS_WORKSPACE: dir,
       AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "gw-harness",

@@ -6,7 +6,7 @@
 // standalone server.js) ask about each `run` call before the broker commits it.
 // It is the one gate that reads what a command does: the AMD rules
 // (shared/admission/amd_rules.js) or DefenseClaw (shared/admission/
-// defenseclaw.js). Off unless ADMISSION_ENGINE is set.
+// defenseclaw.js). DefenseClaw unless ADMISSION_ENGINE names another.
 
 import { admissionFromEnv } from "../../shared/admission/factory.js";
 import { buildAdmissionCall, judgeCall } from "../../shared/admission/contract.js";

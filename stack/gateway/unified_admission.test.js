@@ -62,12 +62,19 @@ test("unified gateway: an enforcing AMD engine refuses before exec and names the
   });
 });
 
-test("unified gateway: without ADMISSION_ENGINE the call runs and records no engine", async () => {
-  await withGateway({}, async ({ gw, execCalls }) => {
+test("unified gateway: ADMISSION_ENGINE=none runs the call and records no engine", async () => {
+  await withGateway({ ADMISSION_ENGINE: "none" }, async ({ gw, execCalls }) => {
     const out = await gw.runTool(PIPE);
     assert.equal(execCalls(), 1);
     assert.equal(out.event.admission.engine, undefined);
   });
+});
+
+test("unified gateway: without ADMISSION_ENGINE or a DefenseClaw token it does not start", () => {
+  assert.throws(
+    () => createUnifiedGateway({ env: { AXIS_SESSION: "gw-admission", AXIS_POLICY } }),
+    (e) => /DEFENSECLAW_TOKEN_FILE/.test(e.message) && /defaults to defenseclaw/.test(e.message),
+  );
 });
 
 async function withDefenseClaw(fn) {
@@ -88,6 +95,18 @@ async function withDefenseClaw(fn) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+test("unified gateway: with no ADMISSION_ENGINE, DefenseClaw judges the call", async () => {
+  await withDefenseClaw(async (dc, { ADMISSION_ENGINE, ...dcEnv }) => {
+    assert.equal(ADMISSION_ENGINE, "defenseclaw");
+    await withGateway(dcEnv, async ({ gw, execCalls }) => {
+      const out = await gw.runTool(PIPE);
+      assert.equal(execCalls(), 0);
+      assert.equal(out.event.admission.engine.name, "defenseclaw");
+      assert.equal(dc.requests.length, 1);
+    });
+  });
+});
 
 test("unified gateway: an enforcing DefenseClaw refuses before exec, and the record names its rule and policy", async () => {
   await withDefenseClaw(async (dc, dcEnv) => {

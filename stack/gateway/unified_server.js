@@ -79,14 +79,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     mcpToken: String(env.GATEWAY_MCP_TOKEN || "").trim() || randomUUID(),
     mcpTokenMinted: !String(env.GATEWAY_MCP_TOKEN || "").trim(),
   };
+  const admission = connectorAdmission(env);
+  cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
-  const admission = connectorAdmission(env);
-  cfg.admission = admission.label;
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
