@@ -96,7 +96,7 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
   default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
   pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
   pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
-  bring that to 11;
+  bring that to 10;
 - `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
   is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
