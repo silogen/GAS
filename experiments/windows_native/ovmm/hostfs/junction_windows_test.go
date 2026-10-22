@@ -51,3 +51,26 @@ func TestJunctionsAreReplacedNotFollowed(t *testing.T) {
 		}
 	}
 }
+
+func TestSwapInDoesNotLinkThroughJunction(t *testing.T) {
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "x"), []byte("secret"), 0o644)
+	src := filepath.Join(t.TempDir(), "lease")
+	os.MkdirAll(src, 0o755)
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(src, "j"), outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v %s", err, out)
+	}
+	res, discard, err := SwapIn(archive(t, entry{name: "j/x", body: "secret"}), src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discard()
+	in, err := os.Stat(filepath.Join(src, "j", "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := os.Stat(filepath.Join(outside, "x"))
+	if os.SameFile(in, out) || res.Phases["linked_files"] != 0 {
+		t.Errorf("j/x linked to the file outside the lease (linked=%d)", res.Phases["linked_files"])
+	}
+}
