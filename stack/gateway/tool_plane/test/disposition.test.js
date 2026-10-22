@@ -15,6 +15,9 @@ import {
   BLOCK_REASON,
   ADMISSION_DECISION,
   buildPolicyAdmission,
+  citeAdmissionEvidence,
+  digestOf,
+  EVIDENCE_KIND,
 } from "../disposition.js";
 
 test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease, stale_epoch, cross_lease_state", () => {
@@ -258,6 +261,38 @@ test("buildPolicyAdmission REJECTS unknown evidence.kind", () => {
       }),
     /harness\|skill\|policy/,
   );
+});
+
+test("citeAdmissionEvidence fills policy/envelope/chokepoint/harness and skips skill", () => {
+  assert.deepEqual(citeAdmissionEvidence({}), []);
+  const cited = citeAdmissionEvidence({
+    policyDigest: "sha256:pin",
+    envelope: "ReadOnly",
+    chokepoint: "verified",
+    harness: { client: { name: "claude-code", version: "2.1.121" } },
+  });
+  assert.equal(cited.length, 4);
+  assert.equal(cited[0].kind, EVIDENCE_KIND.policy);
+  assert.equal(cited[0].digest, "sha256:pin");
+  assert.equal(cited[1].kind, EVIDENCE_KIND.envelope);
+  assert.equal(cited[1].digest, digestOf("ReadOnly"));
+  assert.equal(cited[2].kind, EVIDENCE_KIND.chokepoint);
+  assert.equal(cited[3].kind, EVIDENCE_KIND.harness);
+  assert.equal(cited[3].digest, digestOf("claude-code@2.1.121"));
+  assert.ok(!cited.some((c) => c.kind === "skill"));
+});
+
+test("planAdmission carries evidence on admit and refuse", () => {
+  const evidence = [{ kind: "envelope", digest: digestOf("WriteCapable") }];
+  const ok = planAdmission({ sinkOk: true, auditRequired: true, evidence });
+  assert.deepEqual(ok.policyAdmission.evidence, evidence);
+  const refused = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseRevoked: true,
+    evidence,
+  });
+  assert.deepEqual(refused.policyAdmission.evidence, evidence);
 });
 
 test("planAdmission allows run when sink is ok", () => {

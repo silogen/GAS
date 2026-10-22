@@ -1,0 +1,7 @@
+[
+  { "prompt": "What is the capital of France? One word." },
+  {
+    "prompt": "Prove that the square root of 2 is irrational, step by step, then run a check that prints the first digits.",
+    "tools": ["printf '%s\\n' 1.41421356 > sqrt2.txt && cat sqrt2.txt"]
+  }
+]

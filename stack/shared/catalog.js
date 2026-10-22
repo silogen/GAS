@@ -13,6 +13,16 @@ import { catalogFullName, parseRepositoryId } from "./github_app_token.js";
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
+/** Operator-pinned dest-root. Absolute, no `..`. Not a ticket field. */
+export function isPinnedDestRoot(path) {
+  const p = String(path || "").trim();
+  if (!p || p.includes("\0") || p.includes("..") || p.includes("\n") || p.includes("\t")) return false;
+  if (p === "/" || p === "//") return false;
+  if (p.startsWith("/") && !p.startsWith("//")) return true;
+  if (/^[A-Za-z]:[\\/]/.test(p)) return true;
+  return false;
+}
+
 function githubDestFields(item) {
   const dest = {};
   for (const key of ["repo", "remote", "ref"]) {
@@ -48,6 +58,7 @@ export function normalizeEgress(raw) {
     if (typeof item === "string") {
       const audience = item.trim();
       if (!audience) throw new Error("catalog egress audience required");
+      if (audience === "file") throw new Error("catalog file egress needs slot and dest_root");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -56,6 +67,18 @@ export function normalizeEgress(raw) {
     const scopes = Array.isArray(item.scopes)
       ? item.scopes.map((s) => String(s))
       : [];
+    if (audience === "file") {
+      const slot = String(item?.slot || "").trim();
+      const dest_root = String(item?.dest_root || "").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) {
+        throw new Error("catalog file slot required");
+      }
+      if (!isPinnedDestRoot(dest_root)) {
+        throw new Error(`catalog file dest_root must be absolute (${slot})`);
+      }
+      out.push({ audience, scopes, slot, dest_root });
+      continue;
+    }
     const dest = audience === "github" ? githubDestFields(item) : {};
     if (audience !== "github") {
       for (const key of ["repo", "remote", "ref"]) {
@@ -101,6 +124,17 @@ export function egressHasAudience(egress, audience) {
   });
 }
 
+/** Mint-time: dest.slot must be a file audience on the publish lease. */
+export function fileSlotOnLease(egress, slot) {
+  const want = String(slot || "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(want)) return false;
+  try {
+    return normalizeEgress(egress).some((item) => item.audience === "file" && item.slot === want);
+  } catch {
+    return false;
+  }
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
@@ -114,6 +148,7 @@ export function assertCatalog(catalog) {
     throw new Error("catalog.rows required");
   }
   const seen = new Set();
+  const fileRoots = [];
   for (const row of catalog.rows) {
     if (!row?.label || !row.description) {
       throw new Error("catalog row needs label and description");
@@ -132,6 +167,17 @@ export function assertCatalog(catalog) {
       throw new Error(`catalog ${row.label} approval must be allow|require_approval`);
     }
     row.egress = normalizeEgress(row.egress);
+    for (const item of row.egress) {
+      if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
+    }
+  }
+  const sorted = fileRoots.map((p) => String(p).replaceAll("\\", "/").replace(/\/+$/, "")).sort();
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      if (sorted[j] === sorted[i] || sorted[j].startsWith(`${sorted[i]}/`)) {
+        throw new Error("catalog dest_root nested");
+      }
+    }
   }
   return catalog;
 }

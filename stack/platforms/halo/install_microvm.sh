@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# install_microvm.sh — produce the session microVM artifacts (Firecracker,
+# a guest kernel AXIS can enforce on, the rootfs with this AXIS build), build
+# sandbox-helper, and boot a sandbox end to end. Idempotent; artifacts land in
+# $MICROVM_ARTIFACTS, nothing is installed on the host.
+#
+#   bash stack/platforms/halo/install_microvm.sh
+#
+# Needs: /dev/kvm read/write, bubblewrap (/usr/bin/bwrap) for the VMM jail,
+# and docker or podman for the kernel and rootfs builds (no root).
+set -euo pipefail
+
+HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HALO_DIR/env.sh"
+source "$HALO_DIR/versions.env"
+SBX="$(cd "$HALO_DIR/../../isolation_sandbox" && pwd)"
+OUT="$MICROVM_ARTIFACTS"
+say(){ printf '\n\033[1;36m[microvm]\033[0m %s\n' "$*"; }
+
+missing=()
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || missing+=("/dev/kvm read/write (add the user to the kvm group)")
+[ -x "${BWRAP:-/usr/bin/bwrap}" ] || missing+=("bubblewrap (apt install bubblewrap)")
+command -v docker >/dev/null || missing+=("docker or podman-docker")
+command -v axis >/dev/null || missing+=("axis (run ./install.sh first)")
+if [ "${#missing[@]}" -gt 0 ]; then
+  printf 'FATAL: missing for the microVM:\n' >&2; printf '  - %s\n' "${missing[@]}" >&2; exit 2
+fi
+mkdir -p "$OUT"
+
+# fetch-firecracker.sh also writes a CI kernel without Landlock; keep only
+# the VMM from it.
+if [ "$("$OUT/firecracker" --version 2>/dev/null | head -1 | awk '{print $2}')" != "$FC_VERSION" ]; then
+  say "fetching Firecracker $FC_VERSION"
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/fc.XXXXXX")"
+  FC_VERSION="$FC_VERSION" bash "$SBX/guest/fetch-firecracker.sh" "$tmp" >/dev/null
+  install -m 0755 "$tmp/firecracker" "$OUT/firecracker"
+  rm -rf "$tmp"
+else say "Firecracker $FC_VERSION present"; fi
+
+if [ ! -s "$OUT/vmlinux" ] || ! grep -qx 'CONFIG_SECURITY_LANDLOCK=y' "$OUT/vmlinux.config" 2>/dev/null \
+   || [ "$(cat "$OUT/vmlinux.tag" 2>/dev/null)" != "$GUEST_KERNEL_TAG" ]; then
+  say "building guest kernel $GUEST_KERNEL_TAG in a container (5-30 min)"
+  SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
+    bash "$SBX/guest/build-kernel.sh" "$OUT"
+else say "guest kernel $(cat "$OUT/vmlinux.tag") present"; fi
+
+# Rebuild the rootfs when AXIS or the guest sources change.
+axis_dir="$(dirname "$(command -v axis)")"
+want="$(cat "$axis_dir/axis" "$SBX/Cargo.lock" "$SBX"/guest/* | sha256sum | cut -d' ' -f1)
+$(find "$SBX/crates" -type f -print0 | sort -z | xargs -0 cat | sha256sum | cut -d' ' -f1)"
+if [ ! -s "$OUT/rootfs.ext4" ] || [ "$(cat "$OUT/rootfs.inputs" 2>/dev/null)" != "$want" ]; then
+  say "building rootfs with $(axis --version 2>/dev/null) (5-10 min)"
+  AXIS_DIR="$axis_dir" bash "$SBX/guest/build-rootfs.sh" "$OUT"
+  printf '%s\n' "$want" > "$OUT/rootfs.inputs"
+else say "rootfs present ($(cut -d' ' -f1 "$OUT/rootfs.ext4.sha256"))"; fi
+sha256sum "$OUT/vmlinux" | cut -d' ' -f1 > "$OUT/vmlinux.sha256"
+
+say "building sandbox-helper"
+cargo build -q --release --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper
+
+say "boot smoke test (5 calls in a Firecracker sandbox)"
+# The helper's unix sockets live under TMPDIR and must stay under 108 bytes.
+TMPDIR=/tmp ARTIFACTS="$OUT" N=5 bash "$SBX/scripts/e2e-firecracker.sh"
+say "DONE. ARTIFACTS=$OUT"

@@ -111,6 +111,7 @@ test("gpuBlock estimates energy as avg_power * duration", () => {
   const b = gpuBlock(start, end, 2000); // 2s, avg power (10+30)/2 = 20 W -> 40 J
   assert.equal(b.power_avg_w, 20);
   assert.equal(b.energy_joules, 40);
+  assert.equal(b.energy_kind, "estimated");
   assert.equal(b.busy_percent, 90); // end value
   assert.equal(b.busy_percent_avg, 50);
   assert.equal(b.vram_used_bytes, 5); // end value
@@ -126,4 +127,5 @@ test("gpuBlock works with only one sample (no energy without power pair still ok
   assert.equal(b.power_w, 12);
   assert.equal(b.power_avg_w, 12);
   assert.equal(b.energy_joules, 12); // 12 W * 1 s
+  assert.equal(b.energy_kind, "estimated");
 });

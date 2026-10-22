@@ -83,6 +83,19 @@ curl -sf "$HEALTH" >/dev/null 2>&1 || { echo "[lemonade] FATAL: server not healt
 say "server healthy ($HEALTH)"
 
 # --- 3. pull + load the 7B GGUF (CPU) -------------------------------------
+# A /load of a model that is already loaded restarts its backend, which drops
+# every other client of a shared server.
+if curl -sf "$HEALTH" 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+names = {d.get("model_loaded")} | {m.get("model_name") for m in d.get("all_models_loaded") or []}
+sys.exit(0 if sys.argv[1] in names else 1)' "$LEMON_MODEL"; then
+  say "$LEMON_MODEL already loaded; leaving it as it is"
+  say "READY"
+  echo "ANTHROPIC_BASE_URL=http://127.0.0.1:$LEMONADE_PORT"
+  echo "LEMON_MODEL=$LEMON_MODEL"
+  exit 0
+fi
 say "pulling + loading $LEMON_MODEL on CPU (first pull downloads weights; slow)"
 LEMONADE_PORT="$LEMONADE_PORT" "$CLI_BIN" pull "$LEMON_MODEL" >>"$LEMON_LOG" 2>&1 || \
   say "pull returned non-zero (model may already be present); continuing"

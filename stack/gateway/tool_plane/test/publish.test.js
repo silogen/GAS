@@ -501,7 +501,10 @@ test("ledger grant and campaign export freeze a single writer", async () => {
     assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).ok, true);
     assert.ok(sink.publishGrant("C1").consumed_at);
     assert.equal(sink.publishGrant("C1").apply_receipt.status, APPLY_STATUS.applied);
-    assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).reason, "already_consumed");
+    const again = sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied });
+    assert.equal(again.ok, true);
+    assert.equal(again.reason, "replay");
+    assert.equal(again.grant.apply_receipt.status, APPLY_STATUS.applied);
     assert.equal(
       sink.recordPublishExport({
         command_id: "E1",

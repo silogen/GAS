@@ -8,6 +8,8 @@
 # The SAME child's next governed call must be REFUSED (lease_revoked) — the
 # parent_not_active cascade — and its side effect must NOT happen. Proves
 # revocation stops future work without killing the process, on a real agent.
+# KEEP_LEDGER=<file> keeps a copy of the run's ledger; AXIS_USER / AXIS_TENANT
+# override the test identity.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +23,7 @@ export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-execlocal.yaml
 export AUDIT_DB=$D/audit.db
 export AXIS_STATE_ROOT=$D/state
-export AXIS_USER=test AXIS_TENANT=t
+export AXIS_USER="${AXIS_USER:-test}" AXIS_TENANT="${AXIS_TENANT:-t}"
 
 GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
 cat > "$D/.mcp.json" <<JSON
@@ -64,5 +66,6 @@ run_claude "Use the run tool (your only tool) to write the word 'after' into a f
 echo "=== VERIFY ==="
 E2E_ROOT="$ROOT" E2E_CHILD="$CHILD" node "$ROOTDIR/scripts/verify_claude_revoke.mjs"
 rc=$?
+[ -n "${KEEP_LEDGER:-}" ] && python3 -c 'import sqlite3,sys; d=sqlite3.connect(sys.argv[2]); sqlite3.connect(sys.argv[1]).backup(d); d.close()' "$AUDIT_DB" "$KEEP_LEDGER"
 rm -rf "$D"
 exit $rc

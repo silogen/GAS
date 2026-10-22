@@ -180,8 +180,14 @@ export async function runTwoTreePoster({ workdir, env = process.env } = {}) {
     if (row.event.admission.policy_digest !== policyDigest) {
       throw new Error("refuse must stamp the replay file digest");
     }
-    if (!Array.isArray(row.event.admission.evidence) || row.event.admission.evidence.length !== 0) {
-      throw new Error("evidence[] must stay []");
+    if (!Array.isArray(row.event.admission.evidence)) {
+      throw new Error("evidence[] must be an array");
+    }
+    const liveKinds = new Set(["policy", "envelope", "chokepoint", "harness"]);
+    for (const item of row.event.admission.evidence) {
+      if (!liveKinds.has(item.kind)) {
+        throw new Error(`unexpected evidence kind ${item.kind}`);
+      }
     }
   }
   if (bLive.ran !== true || bLive.event.admission.decision !== "admit") {

@@ -51,7 +51,8 @@ import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
-import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
+import { fileSlotOnLease } from "./catalog.js";
+import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
 import {
   declareEnvelope as declareEnvelopeNs,
   ENVELOPE_CODE,
@@ -140,6 +141,7 @@ function migratePublish(db) {
       effect_id TEXT,
       named_approver TEXT,
       approval_latency_ms INTEGER,
+      precondition_source TEXT,
       created_at REAL NOT NULL
     );
     CREATE TABLE IF NOT EXISTS publish_exports (
@@ -174,6 +176,7 @@ function migratePublish(db) {
     ["effect_id", "TEXT"],
     ["named_approver", "TEXT"],
     ["approval_latency_ms", "INTEGER"],
+    ["precondition_source", "TEXT"],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE publish_grants ADD COLUMN ${name} ${decl}`);
   }
@@ -225,6 +228,7 @@ function parseGrantRow(row) {
     effect_id: row.effect_id || row.commit_sha || null,
     named_approver: row.named_approver || null,
     approval_latency_ms: Number(row.approval_latency_ms) || 0,
+    precondition_source: row.precondition_source || null,
   };
 }
 
@@ -505,9 +509,15 @@ export class SqliteSink {
     const valid_until = stampValidity(grant?.frozen_at, desc, created_at);
     const credential_handle = stampCredentialHandle(desc);
     const git = desc?.effect_type === EFFECT_TYPE.gitPush;
+    const file = desc?.effect_type === EFFECT_TYPE.fileWrite;
     const repo = git ? dest?.repo : dest?.resource || dest?.path || dest?.to || "";
-    const remote = git ? dest?.remote : desc?.effect_type || "";
+    const remote = git ? dest?.remote : dest?.slot || desc?.effect_type || "";
     const ref = git ? dest?.ref : "apply";
+    const precondition_source = file
+      ? String(grant?.precondition_source || "").trim()
+      : grant?.precondition_source
+        ? String(grant.precondition_source).trim()
+        : null;
     if (
       !desc ||
       !dest ||
@@ -523,6 +533,10 @@ export class SqliteSink {
       (git && !SAFE_SHA.test(commit_sha)) ||
       (git && !SAFE_SHA.test(precondition)) ||
       (!git && !precondition) ||
+      (file &&
+        precondition_source !== PRECONDITION_SOURCE.applier &&
+        precondition_source !== PRECONDITION_SOURCE.ledger) ||
+      (file && !fileSlotOnLease(this.#leases?.get(publish_lease_id)?.egress, dest.slot)) ||
       (requiresNamedHuman(desc) && !isNamedHuman(named_approver)) ||
       !manifest?.length ||
       !SAFE_SHA.test(grant_id || "") ||
@@ -559,6 +573,7 @@ export class SqliteSink {
       effect_id: git ? commit_sha : String(grant?.effect_id || "") || null,
       named_approver,
       approval_latency_ms,
+      precondition_source,
       created_at,
     };
     try {
@@ -569,14 +584,14 @@ export class SqliteSink {
            effect_type, verifiability, reversibility,
            consumed_at, apply_receipt, grant_id, valid_until, credential_handle,
            dest, effect_id, named_approver,
-           approval_latency_ms, created_at
+           approval_latency_ms, precondition_source, created_at
          ) VALUES (
            @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
            @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
            @effect_type, @verifiability, @reversibility,
            @consumed_at, @apply_receipt, @grant_id, @valid_until, @credential_handle,
            @dest, @effect_id, @named_approver,
-           @approval_latency_ms, @created_at
+           @approval_latency_ms, @precondition_source, @created_at
          )`,
       ).run(row);
       return { ok: true, reason: null, grant: parseGrantRow(row) };
@@ -609,14 +624,17 @@ export class SqliteSink {
     }
   }
 
-  /** Spend the grant slot (CAS) and stamp apply outcome. already_consumed is not a second effect. */
+  /** Spend the grant slot (CAS) and stamp apply outcome. A retry of a spent
+   *  grant with a recorded receipt is replay of that outcome, not a failure. */
   consumePublishGrant(command_id, receipt) {
     if (!this.#db || !command_id) return { ok: false, reason: "invalid_grant", grant: null };
     try {
       const existing = this.publishGrant(command_id);
       if (!existing) return { ok: false, reason: "invalid_grant", grant: null };
       if (existing.consumed_at) {
-        return { ok: false, reason: "already_consumed", grant: existing };
+        return existing.apply_receipt
+          ? { ok: true, reason: "replay", grant: existing }
+          : { ok: false, reason: "already_consumed", grant: existing };
       }
       const stamped = stampApplyReceipt(receipt?.status, { summary: receipt?.summary });
       if (!stamped) {
@@ -632,7 +650,9 @@ export class SqliteSink {
       }
       const raced = this.publishGrant(command_id);
       if (raced?.consumed_at) {
-        return { ok: false, reason: "already_consumed", grant: raced };
+        return raced.apply_receipt
+          ? { ok: true, reason: "replay", grant: raced }
+          : { ok: false, reason: "already_consumed", grant: raced };
       }
       return { ok: false, reason: "invalid_grant", grant: raced };
     } catch {
