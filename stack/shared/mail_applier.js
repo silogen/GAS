@@ -30,6 +30,14 @@
 // `.\r\n`. The hold file is not rewritten. From that fsync onward the
 // outcome is smtp_indeterminate. not_sent only if the flag was never
 // durable — those holds return to confirmed, mtime touched so drain waits.
+// exclusiveRename is link+unlink. link is the commit; unlink is cleanup.
+// A crash between them leaves one hold under two state names (nlink 2),
+// which every reader refuses. After this process owns the sockets,
+// repairTwoNames journals intent, then keeps the unique forward dest
+// (held→confirmed, confirmed→attempting, …). An unordered pair
+// (receipted+canceled, or nlink 2 with no unique dest) quarantines —
+// never a coin flip. Re-run on an already-repaired hold is a no-op.
+// Leftover attempting/ still goes to rescanAttempting and never resends.
 //
 // confirm.sock stays next to applier.sock. Adjacency is not a boundary
 // and is not reachability-as-authority. CONFIRM_PEER_UID is the pin;
@@ -37,8 +45,13 @@
 // degenerate: one startup line, the socket is not a boundary. Confirm is
 // journalled with peer uid/pid, recomputed digest, at, until.
 //
-// holdRoot is required, lasting, and private (not a symlink, not tmpfs).
-// A second start while the socket answers is hold_root_in_use. The digest
+// holdRoot is required, lasting, and private: open O_DIRECTORY|O_NOFOLLOW,
+// fchmod+fstat that fd, euid owner, no group/other bits, not tmpfs.
+// Path chmod is not the pin. A world-writable ancestor can still rename
+// the root away; this check is only as strong as the path above it.
+// registry and log are O_NOFOLLOW on the final component (backstop).
+// ELOOP is fatal. Listen on both sockets is the hold_root_in_use lock;
+// repair runs after that, not on the connect probe. The digest
 // is { slot, from, to, subject, body, grant_id, valid_until } re-derived
 // from the bytes. Confirm compares the recomputed digest and now vs the
 // stamp. valid_until is capped by the grant descriptor, not the caller.
@@ -60,10 +73,10 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fchmodSync,
   fstatSync,
   fsyncSync,
   linkSync,
-  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -101,6 +114,15 @@ const PRIMARY = [
   MAIL_STATES.canceled,
   MAIL_STATES.quarantined,
 ];
+/** Unique dest of a known exclusiveRename. Pairs not in this list quarantine. */
+const FORWARD_DEST = [
+  [MAIL_STATES.held, MAIL_STATES.confirmed],
+  [MAIL_STATES.held, MAIL_STATES.canceled],
+  [MAIL_STATES.confirmed, MAIL_STATES.attempting],
+  [MAIL_STATES.confirmed, MAIL_STATES.canceled],
+  [MAIL_STATES.attempting, MAIL_STATES.receipted],
+  [MAIL_STATES.attempting, MAIL_STATES.quarantined],
+];
 
 export function mailSlotsFromCatalog(catalog) {
   assertCatalog(catalog);
@@ -123,17 +145,19 @@ export function writeRegistryFile(slots, path) {
   for (const [slot, row] of slots) {
     lines.push([slot, row.from, row.to].join("\t"));
   }
-  const fd = openSync(path, fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY, 0o600);
+  let flags = fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY;
+  if (fsConstants.O_NOFOLLOW) flags |= fsConstants.O_NOFOLLOW;
+  const fd = openSync(path, flags, 0o600);
   try {
     writeSync(fd, `${lines.join("\n")}${lines.length ? "\n" : ""}`);
     fsyncSync(fd);
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      /* win32 */
+    }
   } finally {
     closeSync(fd);
-  }
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    /* win32 */
   }
   return path;
 }
@@ -353,7 +377,8 @@ function loadHold(path) {
 }
 
 /** Exclusive rename: dest must not exist. link+unlink only — no renameSync
- *  fallback (that is missing RENAME_NOREPLACE and can overwrite). */
+ *  fallback (that is missing RENAME_NOREPLACE and can overwrite). A crash
+ *  between link and unlink is repairTwoNames at startup. */
 export function exclusiveRename(src, dst) {
   try {
     linkSync(src, dst);
@@ -372,10 +397,17 @@ export function exclusiveRename(src, dst) {
 
 function appendJournal(root, leaf) {
   const log = join(root, "log");
-  const fd = openSync(log, fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY, 0o600);
+  let flags = fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY;
+  if (fsConstants.O_NOFOLLOW) flags |= fsConstants.O_NOFOLLOW;
+  const fd = openSync(log, flags, 0o600);
   try {
     writeSync(fd, `${JSON.stringify(leaf)}\n`);
     fsyncSync(fd);
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      /* already 0600 */
+    }
   } finally {
     closeSync(fd);
   }
@@ -464,30 +496,61 @@ function sockInUse(path) {
   });
 }
 
-function assertHoldRootPrivate(dir) {
+function holdRootNotPrivate() {
+  const err = new Error("hold_root_not_private");
+  err.reason = "hold_root_not_private";
+  return err;
+}
+
+function ownerUid() {
+  if (typeof process.geteuid === "function") return process.geteuid();
+  if (typeof process.getuid === "function") return process.getuid();
+  return null;
+}
+
+/** Pin the hold root inode. Path lstat/chmod is not the check. */
+function pinHoldRoot(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32" || fsConstants.O_DIRECTORY == null || fsConstants.O_NOFOLLOW == null) {
+    return null;
+  }
+  let fd;
+  try {
+    fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  } catch {
+    throw holdRootNotPrivate();
+  }
+  try {
+    fchmodSync(fd, 0o700);
+  } catch {
+    closeSync(fd);
+    throw holdRootNotPrivate();
+  }
   let st;
   try {
-    st = lstatSync(dir);
-  } catch {
-    return;
-  }
-  if (st.isSymbolicLink()) {
-    const err = new Error("hold_root_not_private");
-    err.reason = "hold_root_not_private";
-    throw err;
-  }
-  if (process.platform !== "linux" || typeof statfsSync !== "function") return;
-  try {
-    const fs = statfsSync(dir);
-    const type = Number(fs?.type);
-    if (type === TMPFS_MAGIC || type === RAMFS_MAGIC) {
-      const err = new Error("hold_root_not_private");
-      err.reason = "hold_root_not_private";
-      throw err;
-    }
+    st = fstatSync(fd);
   } catch (e) {
-    if (e?.reason === "hold_root_not_private") throw e;
+    closeSync(fd);
+    throw e;
   }
+  const uid = ownerUid();
+  if (!st.isDirectory() || (uid != null && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+    closeSync(fd);
+    throw holdRootNotPrivate();
+  }
+  if (typeof statfsSync === "function") {
+    try {
+      const fsinfo = statfsSync(`/proc/self/fd/${fd}`);
+      const type = Number(fsinfo?.type);
+      if (type === TMPFS_MAGIC || type === RAMFS_MAGIC) throw holdRootNotPrivate();
+    } catch (e) {
+      if (e?.reason === "hold_root_not_private") {
+        closeSync(fd);
+        throw e;
+      }
+    }
+  }
+  return fd;
 }
 
 class MailTickets {
@@ -1032,6 +1095,86 @@ export async function drainMail(ctx) {
   return results;
 }
 
+function uniqueForwardDest(a, b) {
+  const hits = [];
+  for (const [src, dst] of FORWARD_DEST) {
+    if ((a === src && b === dst) || (a === dst && b === src)) hits.push(dst);
+  }
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function namesForGrant(ctx, grant_id) {
+  const found = [];
+  for (const state of PRIMARY) {
+    const p = join(ctx.dirs[state], grant_id);
+    try {
+      const st = statSync(p);
+      if (st.isFile()) found.push({ state, path: p, st });
+    } catch {
+      /* missing */
+    }
+  }
+  return found;
+}
+
+function dropStateName(ctx, row) {
+  unlinkSync(row.path);
+  fsyncDir(ctx.dirs[row.state]);
+}
+
+function quarantineTwoNames(ctx, grant_id, found) {
+  appendJournal(ctx.holdRoot, { kind: "repair_intent", grant_id, keep: MAIL_STATES.quarantined, reason: "two_names_unordered" });
+  const q = join(ctx.dirs[MAIL_STATES.quarantined], grant_id);
+  if (!found.some((f) => f.state === MAIL_STATES.quarantined)) {
+    try {
+      linkSync(found[0].path, q);
+    } catch {
+      /* dest exists */
+    }
+  }
+  for (const row of found) {
+    if (row.state === MAIL_STATES.quarantined) continue;
+    try {
+      dropStateName(ctx, row);
+    } catch {
+      /* already gone */
+    }
+  }
+  fsyncDir(ctx.dirs[MAIL_STATES.quarantined]);
+  appendJournal(ctx.holdRoot, { kind: "quarantined", grant_id, reason: "two_names_unordered" });
+}
+
+/** A crash between link() and unlink() in exclusiveRename leaves one hold
+ *  under two state names, which every reader refuses (nlink 2). Unique
+ *  forward dest is kept; anything else quarantines. Journal intent first. */
+export function repairTwoNames(ctx) {
+  const ids = new Set();
+  for (const state of PRIMARY) {
+    for (const n of readdirSync(ctx.dirs[state]).filter((name) => GRANT_ID.test(name))) ids.add(n);
+  }
+  const out = [];
+  for (const grant_id of ids) {
+    const found = namesForGrant(ctx, grant_id);
+    if (found.length <= 1) continue;
+    const dest =
+      found.length === 2 && found[0].st.ino === found[1].st.ino
+        ? uniqueForwardDest(found[0].state, found[1].state)
+        : null;
+    if (dest) {
+      const drop = found.find((f) => f.state !== dest);
+      const keep = found.find((f) => f.state === dest);
+      appendJournal(ctx.holdRoot, { kind: "repair_intent", grant_id, keep: dest, drop: drop.state });
+      dropStateName(ctx, drop);
+      appendJournal(ctx.holdRoot, { kind: "repaired", grant_id, dropped: drop.state, kept: keep.state });
+      out.push({ grant_id, kept: dest });
+      continue;
+    }
+    quarantineTwoNames(ctx, grant_id, found);
+    out.push({ grant_id, kept: MAIL_STATES.quarantined });
+  }
+  return out;
+}
+
 /** Quarantine leftover attempting only. Never held, never confirmed.
  *  Expiry is a confirm check, not a startup sweep. Never resend. */
 export function rescanAttempting(ctx) {
@@ -1240,59 +1383,36 @@ export async function startMailApplier({
     if (ownedFake) await ownedFake.close();
     return Promise.reject(new Error("no_hold_root"));
   }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let dirFd = null;
   try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* win32 */
-  }
-  try {
-    assertHoldRootPrivate(dir);
+    dirFd = pinHoldRoot(dir);
   } catch (e) {
     if (ownedFake) await ownedFake.close();
     return Promise.reject(e instanceof Error ? e : new Error("hold_root_not_private"));
   }
+  const releaseRoot = () => {
+    if (dirFd == null) return;
+    try {
+      closeSync(dirFd);
+    } catch {
+      /* */
+    }
+    dirFd = null;
+  };
   const applyPath = sockPath(dir, "applier.sock");
   const confirmPath = sockPath(dir, "confirm.sock");
   if ((await sockInUse(applyPath)) || (await sockInUse(confirmPath))) {
+    releaseRoot();
     if (ownedFake) await ownedFake.close();
     const err = new Error("hold_root_in_use");
     err.reason = "hold_root_in_use";
     return Promise.reject(err);
-  }
-  let peercredBin = null;
-  if (process.platform === "linux") {
-    try {
-      peercredBin = compilePeercred(join(dir, "peercred"));
-    } catch {
-      if (ownedFake) await ownedFake.close();
-      return Promise.reject(new Error("peercred_compile"));
-    }
   }
   if (typeof process.getuid === "function" && confirmPeerUid === process.getuid()) {
     process.stderr.write(
       "mail applier: CONFIRM_PEER_UID equals applier uid; confirm.sock is not a uid boundary\n",
     );
   }
-  const dirs = stateDirs(dir);
-  const registryPath = join(dir, "registry");
-  writeRegistryFile(slots, registryPath);
-  const catalog_id = catalogIdOf(registryPath);
-  const tickets = new MailTickets({ ttlMs });
-  const ctx = {
-    slots,
-    dirs,
-    holdRoot: dir,
-    catalog_id,
-    tickets,
-    ttlMs,
-    holdMs,
-    sendTimeoutMs,
-    smtp: smtpConn,
-    confirmPeerUid,
-    peercredBin,
-  };
-  rescanAttempting(ctx);
   const unlinkSock = (p) => {
     if (process.platform === "win32") return;
     try {
@@ -1303,7 +1423,25 @@ export async function startMailApplier({
   };
   unlinkSock(applyPath);
   unlinkSock(confirmPath);
+  const ctx = {
+    slots,
+    dirs: null,
+    holdRoot: dir,
+    catalog_id: "",
+    tickets: null,
+    ttlMs,
+    holdMs,
+    sendTimeoutMs,
+    smtp: smtpConn,
+    confirmPeerUid,
+    peercredBin: null,
+  };
+  let serving = false;
   const onRequest = (channel) => (req, res) => {
+    if (!serving) {
+      sendJson(res, 503, { ok: false, reason: "starting" });
+      return;
+    }
     handle(req, res, { ...ctx, channel }).catch(() => {
       if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "applier_failed" });
     });
@@ -1331,15 +1469,51 @@ export async function startMailApplier({
     if (prevUmask != null) process.umask(prevUmask);
     applyServer.close();
     confirmServer.close();
+    unlinkSock(applyPath);
+    unlinkSock(confirmPath);
+    releaseRoot();
     if (ownedFake) await ownedFake.close();
-    return Promise.reject(e);
+    const err = new Error("hold_root_in_use");
+    err.reason = "hold_root_in_use";
+    return Promise.reject(err);
   }
   if (prevUmask != null) process.umask(prevUmask);
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* win32 */
+  let peercredBin = null;
+  if (process.platform === "linux") {
+    try {
+      peercredBin = compilePeercred(join(dir, "peercred"));
+    } catch {
+      applyServer.close();
+      confirmServer.close();
+      unlinkSock(applyPath);
+      unlinkSock(confirmPath);
+      releaseRoot();
+      if (ownedFake) await ownedFake.close();
+      return Promise.reject(new Error("peercred_compile"));
+    }
   }
+  const dirs = stateDirs(dir);
+  let catalog_id;
+  try {
+    writeRegistryFile(slots, join(dir, "registry"));
+    catalog_id = catalogIdOf(join(dir, "registry"));
+  } catch (e) {
+    applyServer.close();
+    confirmServer.close();
+    unlinkSock(applyPath);
+    unlinkSock(confirmPath);
+    releaseRoot();
+    if (ownedFake) await ownedFake.close();
+    return Promise.reject(e instanceof Error ? e : new Error("registry"));
+  }
+  const tickets = new MailTickets({ ttlMs });
+  ctx.dirs = dirs;
+  ctx.catalog_id = catalog_id;
+  ctx.tickets = tickets;
+  ctx.peercredBin = peercredBin;
+  repairTwoNames(ctx);
+  rescanAttempting(ctx);
+  serving = true;
   if (autoDrain) {
     timer = setInterval(() => {
       drainMail(ctx).catch(() => {});
@@ -1364,8 +1538,10 @@ export async function startMailApplier({
     drain: () => drainMail(ctx),
     close: async () => {
       if (timer) clearInterval(timer);
+      serving = false;
       await closeOne(applyServer, applyPath);
       await closeOne(confirmServer, confirmPath);
+      releaseRoot();
       if (ownedFake) await ownedFake.close();
     },
   };

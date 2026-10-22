@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -145,6 +145,13 @@ test("catalog pins From and To; ticket index is the slot; To is not a grant fiel
   assert.match(src, /hold_root_in_use/);
   assert.match(src, /peer_uid/);
   assert.match(src, /hold_root_not_private/);
+  assert.match(src, /repairTwoNames/);
+  assert.match(src, /repair_intent/);
+  assert.match(src, /two_names_unordered/);
+  assert.match(src, /mode & 0o077/);
+  assert.match(src, /geteuid/);
+  assert.match(src, /O_DIRECTORY/);
+  assert.ok(src.indexOf("await listen(confirmServer") < src.indexOf("repairTwoNames(ctx);"));
   assert.equal(src.includes("writeHoldReplace"), false);
   const serverSrc = readFileSync(new URL("../../../scripts/mail_applier_server.mjs", import.meta.url), "utf8");
   assert.match(serverSrc, /MAIL_APPLIER_HOLD_ROOT/);
@@ -976,6 +983,92 @@ test("second start on a live hold root is hold_root_in_use", { skip: !linux }, a
     );
   } finally {
     await first.close();
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mail hop: one applier per hold root, two names repaired, registry is not followed", { skip: !linux }, async () => {
+  const dir = await mailHoldDir("fx-mail-root-");
+  const fake = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const smtp = { host: fake.host, port: fake.port };
+  const root = join(dir, "hold");
+  const until = Math.floor(Date.now() / 1000) + 3600;
+  try {
+    const first = await startMailApplier({ catalog, smtp, holdMs: 0, holdRoot: root, autoDrain: false });
+    await assert.rejects(() => startMailApplier({ catalog, smtp, holdMs: 0, holdRoot: root, autoDrain: false }), /hold_root_in_use/);
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "hello-mail",
+      grant_id: GRANT_A,
+      valid_until: until,
+      ticketSock: first.ticketSock,
+    });
+    assert.equal(held.ok, true);
+    await first.close();
+
+    linkSync(join(root, "held", GRANT_A), join(root, "confirmed", GRANT_A));
+    const second = await startMailApplier({ catalog, smtp, holdMs: 0, holdRoot: root, autoDrain: false });
+    try {
+      assert.equal(existsSync(join(root, "held", GRANT_A)), false);
+      const [sent] = await second.drain();
+      assert.equal(sent.status, MAIL_STATES.receipted);
+      assert.equal(fake.messages.length, 1);
+      const log = readFileSync(join(root, "log"), "utf8");
+      assert.match(log, /"kind":"repair_intent"/);
+      assert.match(log, /"kind":"repaired"/);
+      assert.ok(log.indexOf('"kind":"repair_intent"') < log.indexOf('"kind":"repaired"'));
+      assert.match(log, /"kind":"terminator_armed"/);
+    } finally {
+      await second.close();
+    }
+
+    const linked = join(dir, "linked");
+    mkdirSync(linked, { mode: 0o700 });
+    chmodSync(linked, 0o700);
+    writeFileSync(join(dir, "victim"), "keep\n");
+    symlinkSync(join(dir, "victim"), join(linked, "registry"));
+    await assert.rejects(() => startMailApplier({ catalog, smtp, holdMs: 0, holdRoot: linked, autoDrain: false }));
+    assert.equal(readFileSync(join(dir, "victim"), "utf8"), "keep\n");
+  } finally {
+    await fake.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unordered two names quarantine, they are not sent", { skip: !linux }, async () => {
+  const dir = await mailHoldDir("fx-mail-unordered-");
+  const fake = await startFakeSmtp();
+  const catalog = catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]);
+  const smtp = { host: fake.host, port: fake.port };
+  const root = join(dir, "hold");
+  try {
+    const first = await startMailApplier({ catalog, smtp, holdMs: 0, holdRoot: root, autoDrain: false });
+    const held = await applyMail({
+      dest: { slot: "ops-notice" },
+      subject: "pub",
+      body: "unordered",
+      grant_id: GRANT_B,
+      ticketSock: first.ticketSock,
+    });
+    assert.equal(held.ok, true);
+    await first.close();
+    linkSync(join(root, "held", GRANT_B), join(root, "receipted", GRANT_B));
+    const second = await startMailApplier({ catalog, smtp, holdMs: 0, holdRoot: root, autoDrain: false });
+    try {
+      assert.equal(existsSync(join(root, "held", GRANT_B)), false);
+      assert.equal(existsSync(join(root, "receipted", GRANT_B)), false);
+      assert.equal(existsSync(join(root, "quarantined", GRANT_B)), true);
+      assert.deepEqual(await second.drain(), []);
+      assert.equal(fake.messages.length, 0);
+      const log = readFileSync(join(root, "log"), "utf8");
+      assert.match(log, /two_names_unordered/);
+    } finally {
+      await second.close();
+    }
+  } finally {
     await fake.close();
     await rm(dir, { recursive: true, force: true });
   }

@@ -8,7 +8,7 @@
 // a live ticket. Fake SMTP proves grant+hold+cap-To, not credential isolation.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -370,6 +370,102 @@ if (!leaves.some((leaf) => leaf.kind === "terminator_armed")) fail("terminator j
 
 await second.close();
 await fake2.close();
+
+if (process.platform === "linux") {
+  const repairRoot = join(isolate, "repair");
+  await mkdir(repairRoot, { recursive: true });
+  const fake3 = await startFakeSmtp();
+  const GRANT_R = "66".repeat(32);
+  const firstR = await startMailApplier({
+    catalog,
+    smtp: { host: fake3.host, port: fake3.port },
+    holdMs: 0,
+    holdRoot: repairRoot,
+    autoDrain: false,
+  });
+  const heldR = await applyMail({
+    dest,
+    subject: "repair",
+    body: "two-names",
+    grant_id: GRANT_R,
+    ticketSock: firstR.ticketSock,
+  });
+  if (!heldR.ok) fail(`repair hold ${heldR.reason}`);
+  await firstR.close();
+  linkSync(join(repairRoot, "held", GRANT_R), join(repairRoot, "confirmed", GRANT_R));
+  const secondR = await startMailApplier({
+    catalog,
+    smtp: { host: fake3.host, port: fake3.port },
+    holdMs: 0,
+    holdRoot: repairRoot,
+    autoDrain: false,
+  });
+  if (existsSync(join(repairRoot, "held", GRANT_R))) fail("two names not repaired");
+  const sentR = await secondR.drain();
+  if (sentR[0]?.status !== "receipted") fail(`repair send ${sentR[0]?.reason}`);
+  if (fake3.messages.length !== 1) fail("repair extra send");
+  const logR = readFileSync(join(repairRoot, "log"), "utf8");
+  if (!logR.includes('"kind":"repair_intent"')) fail("repair intent");
+  if (!logR.includes('"kind":"repaired"')) fail("repair journal");
+  if (logR.indexOf('"kind":"repair_intent"') > logR.indexOf('"kind":"repaired"')) fail("repair journal order");
+  if (!logR.includes('"kind":"terminator_armed"')) fail("repair terminator");
+
+  const GRANT_U = "77".repeat(32);
+  const firstU = await startMailApplier({
+    catalog,
+    smtp: { host: fake3.host, port: fake3.port },
+    holdMs: 0,
+    holdRoot: join(isolate, "unordered"),
+    autoDrain: false,
+  });
+  const heldU = await applyMail({
+    dest,
+    subject: "unordered",
+    body: "two-names",
+    grant_id: GRANT_U,
+    ticketSock: firstU.ticketSock,
+  });
+  if (!heldU.ok) fail(`unordered hold ${heldU.reason}`);
+  await firstU.close();
+  const unorderedRoot = join(isolate, "unordered");
+  linkSync(join(unorderedRoot, "held", GRANT_U), join(unorderedRoot, "receipted", GRANT_U));
+  const secondU = await startMailApplier({
+    catalog,
+    smtp: { host: fake3.host, port: fake3.port },
+    holdMs: 0,
+    holdRoot: unorderedRoot,
+    autoDrain: false,
+  });
+  if (existsSync(join(unorderedRoot, "held", GRANT_U))) fail("unordered held remained");
+  if (!existsSync(join(unorderedRoot, "quarantined", GRANT_U))) fail("unordered not quarantined");
+  if ((await secondU.drain()).length !== 0) fail("unordered resent");
+  if (fake3.messages.length !== 1) fail("unordered extra send");
+  const logU = readFileSync(join(unorderedRoot, "log"), "utf8");
+  if (!logU.includes("two_names_unordered")) fail("unordered journal");
+  await secondU.close();
+  await secondR.close();
+  await fake3.close();
+
+  const linked = join(isolate, "linked");
+  await mkdir(linked, { recursive: true, mode: 0o700 });
+  chmodSync(linked, 0o700);
+  writeFileSync(join(isolate, "victim"), "keep\n");
+  symlinkSync(join(isolate, "victim"), join(linked, "registry"));
+  const fake4 = await startFakeSmtp();
+  try {
+    await startMailApplier({
+      catalog,
+      smtp: { host: fake4.host, port: fake4.port },
+      holdRoot: linked,
+      autoDrain: false,
+    });
+    fail("registry follow");
+  } catch {
+    /* ELOOP — registry was a symlink */
+  }
+  if (readFileSync(join(isolate, "victim"), "utf8") !== "keep\n") fail("registry overwrote victim");
+  await fake4.close();
+}
 
 console.log("PASS mail hop");
 console.log(`HOLD ${holdRoot}`);
