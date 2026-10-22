@@ -56,9 +56,14 @@ function hasDestRoot(args) {
   );
 }
 
+function hasCallerNonce(args) {
+  if (!args || typeof args !== "object") return false;
+  return args.last_lease_id != null || args.lastLeaseId != null;
+}
+
 function hasLeaseId(args) {
   if (!args || typeof args !== "object") return false;
-  return args.last_lease_id != null || args.lastLeaseId != null || args.lease_id != null || args.leaseId != null;
+  return hasCallerNonce(args) || args.lease_id != null || args.leaseId != null;
 }
 
 /** Hygiene only. Not an allowlist. Catalog load uses this; caller SQL does not. */
@@ -226,7 +231,7 @@ export async function executeSqlGrant(args) {
   if (hasDestRoot(grant) || hasDestRoot(grant?.dest)) {
     return { ok: false, reason: "dest_root_not_allowed", status: null };
   }
-  if (hasLeaseId(grant) || hasLeaseId(grant?.dest) || hasLeaseId(args)) {
+  if (hasCallerNonce(grant) || hasLeaseId(grant?.dest) || hasLeaseId(args)) {
     return { ok: false, reason: "last_lease_id_not_allowed", status: null };
   }
   const dest = canonicalDest(grant, SQL_UPDATE_DESCRIPTOR);

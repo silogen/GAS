@@ -35,6 +35,13 @@
 // walk-up so a file grant cannot rewrite effects.sqlite.
 // last_lease_id is an apply-scoped nonce (source: applier), not the
 // reusable ticket, not a caller param, and not the replay key.
+// RETURNING is appended when the prepared statement is not a reader —
+// a quoted 'returning' literal is not a clause. Intent carries db so
+// lock recovery opens the database that committed, not the caller's.
+// Crash between link(lock) and unlink(tmp) is repairLockStaging before
+// the hardlink sidecar check. destGrantApplied failures other than
+// unmatched abort apply (symlink/busy), including a journal replaced
+// after start.
 // One bad catalog row refuses to start (not skip → unknown_slot).
 // Same-uid is not a boundary.
 // SQLite 3.35.0+ (RETURNING).
@@ -54,6 +61,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   unlinkSync,
@@ -326,6 +334,7 @@ export function prepareCatalogStatements(slots, Database = loadSqlNative(), env 
     let db;
     try {
       dirFd = holdOrThrow(row.dest_root, slot);
+      repairLockStaging(dirFd, row.dest_root);
       const sidecar = refuseSidecarsHeld(dirFd, row.dest_root, row.db);
       if (sidecar) throw new Error(`catalog sql dest ${sidecar} (${slot})`);
       if (destIsAuditDb(row.dest_root, row.db, env)) {
@@ -616,6 +625,7 @@ function parseLock(raw) {
     if (!json || json.kind !== "intent") return null;
     if (!json.grant_id || json.from == null || json.to == null) return null;
     if (!GRANT_ID.test(String(json.grant_id))) return null;
+    if (json.db != null && !DB_BASENAME.test(String(json.db))) return null;
     return json;
   } catch {
     return null;
@@ -674,9 +684,74 @@ function bindParams(spec, { body, resource, lease_id, precondition }) {
   });
 }
 
-function withReturning(statement) {
-  if (/\breturning\b/i.test(statement)) return statement;
+function returningStatement(db, statement) {
+  const stmt = db.prepare(statement);
+  if (stmt.reader) return statement;
   return `${statement} RETURNING resource, version, last_lease_id`;
+}
+
+const DB_BASENAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sqlite$/;
+const LOCK_STAGING = /^\.lock\.[a-f0-9]{16}$/;
+
+function lockDestRow(slotRow, intent) {
+  const db = String(intent?.db || "").trim();
+  if (!DB_BASENAME.test(db)) return slotRow;
+  return { ...slotRow, db };
+}
+
+function dropLockStaging(journal) {
+  let names;
+  try {
+    names = readdirSync(journal);
+  } catch {
+    return;
+  }
+  let lockSt;
+  try {
+    lockSt = lstatSync(join(journal, "lock"));
+  } catch {
+    return;
+  }
+  if (!lockSt.isFile()) return;
+  for (const name of names) {
+    if (!LOCK_STAGING.test(name)) continue;
+    const p = join(journal, name);
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.dev !== lockSt.dev || st.ino !== lockSt.ino) continue;
+    try {
+      unlinkSync(p);
+    } catch {
+      /* still nlink>1; sidecar refuse will fail closed */
+    }
+  }
+}
+
+/** Crash between link(lock) and unlink(tmp) leaves nlink 2. Drop the
+ *  staging name so startup hardlink refuse is not a manual cleanup. */
+function repairLockStaging(dirFd, destRoot) {
+  if (dirFd != null) {
+    let journalFd = null;
+    try {
+      journalFd = openSync(
+        journalRelPath(dirFd, JOURNAL_DIR),
+        fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+      );
+    } catch {
+      return;
+    }
+    try {
+      dropLockStaging(`/proc/self/fd/${journalFd}`);
+    } finally {
+      closeFd(journalFd);
+    }
+    return;
+  }
+  dropLockStaging(join(destRoot, JOURNAL_DIR));
 }
 
 function refuseSidecars(destRoot, dbName) {
@@ -755,6 +830,7 @@ function openDest(Database, slotRow) {
   } catch (e) {
     throw reasonError(e?.code === "ENOENT" ? "io" : e?.code === "ENOTDIR" ? "not_a_dir" : "symlink");
   }
+  repairLockStaging(dirFd, destRoot);
   const sidecar = refuseSidecarsHeld(dirFd, destRoot, dbName);
   if (sidecar) {
     closeFd(dirFd);
@@ -934,7 +1010,7 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
     return { ok: true, reason: null };
   }
   const lockResource = intent.resource || resource;
-  const resolved = destGrantApplied(slotRow, intent.grant_id);
+  const resolved = destGrantApplied(lockDestRow(slotRow, intent), intent.grant_id);
   if (resolved.ok && resolved.status === APPLY_STATUS.applied) {
     appendLeaf(slotRow.dest_root, {
       kind: "receipt",
@@ -944,6 +1020,7 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
       from: intent.from,
       to: intent.to,
       dest_root: slotRow.dest_root,
+      db: intent.db,
       catalog_id: intent.catalog_id,
       last_lease_id: intent.last_lease_id,
       status: APPLY_STATUS.applied,
@@ -951,6 +1028,9 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
     reapLock(slotRow.dest_root);
     if (intent.grant_id === grant_id) return { ...resolved, replay: true };
     return { ok: true, reason: null };
+  }
+  if (!resolved.ok && resolved.reason && resolved.reason !== "unmatched") {
+    return resolved;
   }
   if (age < ttlMs) return { ok: false, reason: "locked" };
   reapLock(slotRow.dest_root);
@@ -978,6 +1058,9 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
     }
     return already;
   }
+  if (!already.ok && already.reason && already.reason !== "unmatched") {
+    return { ...already, source: "applier" };
+  }
   const lock = handleExistingLock(slotRow, resource, grant_id, from, ttlMs);
   if (lock.replay) {
     if (!receiptMatchesResource(lock, resource)) {
@@ -995,10 +1078,16 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
     from: String(from),
     to,
     dest_root: destRoot,
+    db: slotRow.db,
     catalog_id,
     last_lease_id: lease_id,
   };
-  const locked = writeLockExclusive(destRoot, intent);
+  let locked;
+  try {
+    locked = writeLockExclusive(destRoot, intent);
+  } catch (e) {
+    return { ok: false, reason: e?.reason || "io", status: null, source: "applier" };
+  }
   if (!locked.ok) return locked;
   appendLeaf(destRoot, intent);
   let out;
@@ -1054,7 +1143,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
         });
         let rows;
         try {
-          rows = db.prepare(withReturning(slotRow.statement)).all(...binds);
+          rows = db.prepare(returningStatement(db, slotRow.statement)).all(...binds);
         } catch (e) {
           if (isBusy(e)) throw Object.assign(new Error("busy"), { reason: "busy" });
           if (isConstraint(e)) throw Object.assign(new Error("cas"), { reason: "cas" });
@@ -1168,6 +1257,7 @@ function runResolve(slotRow, { resource, from, grant_id, catalog_id }) {
           from: lock.intent.from,
           to: lock.intent.to,
           dest_root: slotRow.dest_root,
+          db: lock.intent.db,
           catalog_id: lock.intent.catalog_id || catalog_id,
           last_lease_id: lock.intent.last_lease_id,
           status: APPLY_STATUS.applied,

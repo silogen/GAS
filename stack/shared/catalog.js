@@ -185,7 +185,8 @@ function sameInode(a, b) {
 }
 
 /** True if parentFd's directory is childFd's directory or an ancestor.
- *  Walks `/proc/self/fd/<n>/..` so a symlink parent cannot hide nesting. */
+ *  Walks `/proc/self/fd/<n>/..` so a symlink parent cannot hide nesting.
+ *  Exhausting 64 steps is dest_root walk (fail closed), not "unrelated". */
 export function heldDirContains(parentFd, childFd) {
   const parent = fstatSync(parentFd);
   let fd = openSync(`/proc/self/fd/${childFd}`, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
@@ -207,7 +208,7 @@ export function heldDirContains(parentFd, childFd) {
       closeSync(fd);
       fd = up;
     }
-    return false;
+    throw new Error("catalog dest_root walk");
   } finally {
     try {
       closeSync(fd);

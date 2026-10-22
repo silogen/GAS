@@ -4,12 +4,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { assertCatalog, normalizeEgress, proposerView, slotOnLease } from "../../../shared/catalog.js";
+import { assertCatalog, heldDirContains, holdDestDir, normalizeEgress, proposerView, slotOnLease } from "../../../shared/catalog.js";
 import { APPLY_STATUS, EFFECT_TYPE, PRECONDITION_SOURCE, canonicalDest } from "../../../shared/effect_grant.js";
 import { applySql, canonicalSql, executeSqlGrant, freezeSql, sqlPrecondition } from "../../../shared/effect_sql.js";
 import {
@@ -27,12 +27,12 @@ import {
 
 const haveSqlite = Boolean(loadSqlNative());
 
-function insertEgress(slot, dest_root, table = "gas_effect") {
+function insertEgress(slot, dest_root, table = "gas_effect", db = "effects.sqlite") {
   return {
     audience: "sql",
     slot,
     dest_root,
-    db: "effects.sqlite",
+    db,
     statement: `INSERT INTO ${table} (resource, body, version, last_lease_id) VALUES (?, ?, 1, ?)`,
     params: [
       { name: "resource", source: "dest", type: "text" },
@@ -43,12 +43,12 @@ function insertEgress(slot, dest_root, table = "gas_effect") {
   };
 }
 
-function updateEgress(slot, dest_root, table = "gas_effect") {
+function updateEgress(slot, dest_root, table = "gas_effect", db = "effects.sqlite") {
   return {
     audience: "sql",
     slot,
     dest_root,
-    db: "effects.sqlite",
+    db,
     statement: `UPDATE ${table} SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ?`,
     params: [
       { name: "body", source: "caller", type: "text" },
@@ -423,7 +423,10 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
   assert.match(src, /insert version/);
   assert.match(src, /refuseSidecarsHeld/);
   assert.match(src, /writeLockExclusive/);
+  assert.match(src, /repairLockStaging/);
+  assert.match(src, /returningStatement/);
   assert.match(src, /assertHeldCatalogDests/);
+  assert.match(readFileSync(new URL("../../../shared/catalog.js", import.meta.url), "utf8"), /dest_root walk/);
   assert.equal(src.includes("UPDATE gas_grant_receipt SET to_version"), false);
   assert.match(readFileSync(new URL("../../../shared/sqlite_sink.js", import.meta.url), "utf8"), /slotOnLease/);
   assert.match(readFileSync(new URL("../../../shared/catalog.js", import.meta.url), "utf8"), /destRootsOverlap/);
@@ -740,6 +743,9 @@ test("sql hop apply, CAS reasons, registry, grant_id recovery", { skip: !haveSql
         precondition: "0",
         precondition_source: PRECONDITION_SOURCE.applier,
         grant_id: "99".repeat(32),
+        lease_id: "L-PUB",
+        publish_lease_id: "L-PUB",
+        writer_lease_id: "L-TEST",
         effect_type: EFFECT_TYPE.sqlUpdate,
         approval: "approved",
         valid_until: Date.now() / 1000 + 60,
@@ -826,6 +832,14 @@ test("executeSqlGrant checks approval, expiry, consumed_at, and body hash", asyn
       })
     ).reason,
     "already_consumed",
+  );
+  assert.equal(
+    (await executeSqlGrant({ grant: { ...base, last_lease_id: "forged" }, body: frozen.body, consumeGrant })).reason,
+    "last_lease_id_not_allowed",
+  );
+  assert.notEqual(
+    (await executeSqlGrant({ grant: { ...base, lease_id: "L-PUB" }, body: frozen.body, consumeGrant })).reason,
+    "last_lease_id_not_allowed",
   );
   assert.equal((await executeSqlGrant({ grant: base, body: "attacker-body", consumeGrant })).reason, "hash_mismatch");
   assert.equal(
@@ -1224,4 +1238,242 @@ test("sql hop: caller lease id, audit symlink, journal no-follow, RETURNING re-r
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("heldDirContains fails closed at the walk limit", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-walk-"));
+  let deep = dir;
+  for (let i = 0; i < 65; i++) {
+    deep = join(deep, `d${i}`);
+    mkdirSync(deep);
+  }
+  let parentFd = null;
+  let childFd = null;
+  try {
+    parentFd = holdDestDir(dir);
+    childFd = holdDestDir(deep);
+    assert.ok(parentFd != null && childFd != null);
+    assert.throws(() => heldDirContains(parentFd, childFd), /dest_root walk/);
+  } finally {
+    if (childFd != null) closeSync(childFd);
+    if (parentFd != null) closeSync(parentFd);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("executeSqlGrant accepts ledger lease_id; quoted returning still CAS", { skip: !haveSqlite }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-sink-"));
+  const destA = join(dir, "a");
+  const destB = join(dir, "b");
+  mkdirSync(destA);
+  mkdirSync(destB);
+  provisionSqlDest(destA);
+  provisionSqlDest(destB);
+  const quoted = {
+    source: "test",
+    rows: [
+      {
+        label: "SqlA",
+        description: "Named approve-order.",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [
+          insertEgress("seed-order", destA),
+          {
+            audience: "sql",
+            slot: "approve-order",
+            dest_root: destA,
+            db: "effects.sqlite",
+            statement:
+              "UPDATE gas_effect SET body = ?, last_lease_id = ?, version = version + 1 WHERE resource = ? AND version = ? AND body <> 'returning'",
+            params: [
+              { name: "body", source: "caller", type: "text" },
+              { name: "lease", source: "applier", type: "text" },
+              { name: "resource", source: "dest", type: "text" },
+              { name: "expected_version", source: "precondition", type: "int" },
+            ],
+            scopes: ["sql.update"],
+          },
+        ],
+      },
+      {
+        label: "SqlB",
+        description: "Other dest.",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [updateEgress("other-order", destB)],
+      },
+    ],
+  };
+  const { SqliteEventSink } = await import("../sqlite_events.js");
+  const { LEASE_OP } = await import("../../../shared/lease_authority.js");
+  const { ENVELOPE } = await import("../../../shared/envelope_policy.js");
+  const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+  const applier = await startSqlApplier({ catalog: quoted });
+  try {
+    assert.equal(sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" }).ok, true);
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-TEST",
+        op: LEASE_OP.mint,
+        lease_id: "L-TEST",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.ExecuteLocal,
+        egress: [],
+      }).ok,
+      true,
+    );
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-PUB",
+        op: LEASE_OP.mint,
+        lease_id: "L-PUB",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.WriteCapable,
+        egress: quoted.rows[0].egress,
+      }).ok,
+      true,
+    );
+    const dest = { resource: "orders", slot: "seed-order" };
+    const frozen = freezeSql({ dest, body: "seed-body" });
+    const minted = sink.recordPublishGrant({
+      command_id: "C-sql-exec",
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      dest,
+      approval: "approved",
+      manifest: frozen.manifest,
+      effect_id: frozen.hash,
+      precondition: "0",
+      precondition_source: PRECONDITION_SOURCE.applier,
+      effect_type: EFFECT_TYPE.sqlUpdate,
+    });
+    assert.equal(minted.ok, true);
+    assert.equal(Boolean(minted.grant.lease_id), true);
+    const executed = await executeSqlGrant({
+      grant: minted.grant,
+      body: frozen.body,
+      ticketSock: applier.ticketSock,
+      consumeGrant: () => ({ ok: true }),
+    });
+    assert.equal(executed.ok, true);
+    assert.equal(executed.status, APPLY_STATUS.applied);
+
+    const updated = await applySql({
+      dest: { resource: "orders", slot: "approve-order" },
+      body: "next",
+      precondition: "1",
+      ticketSock: applier.ticketSock,
+      grant_id: "e2".repeat(32),
+    });
+    assert.equal(updated.status, APPLY_STATUS.applied);
+  } finally {
+    await applier.close();
+    sink.close?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sql hop: lock staging hardlink is repaired; lock db identity is recovered", { skip: !haveSqlite }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fx-sql-lock-"));
+  const dest = join(dir, "shared");
+  const destB = join(dir, "b");
+  mkdirSync(dest);
+  mkdirSync(destB);
+  provisionSqlDest(dest, "a.sqlite");
+  provisionSqlDest(dest, "b.sqlite");
+  provisionSqlDest(destB);
+  const catalog = {
+    source: "test",
+    rows: [
+      {
+        label: "SqlA",
+        description: "db a.",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [insertEgress("seed-a", dest, "gas_effect", "a.sqlite")],
+      },
+      {
+        label: "SqlB",
+        description: "db b.",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [insertEgress("seed-b", dest, "gas_effect", "b.sqlite")],
+      },
+      {
+        label: "SqlC",
+        description: "other dest.",
+        envelope: "WriteCapable",
+        authority_boundary: true,
+        approval: "require_approval",
+        egress: [updateEgress("other-order", destB)],
+      },
+    ],
+  };
+  const first = await startSqlApplier({ catalog, ttlMs: 50 });
+  try {
+    const seeded = await applySql({
+      dest: { resource: "orders", slot: "seed-a" },
+      body: "a-row",
+      precondition: "0",
+      ticketSock: first.ticketSock,
+      grant_id: "a1".repeat(32),
+    });
+    assert.equal(seeded.status, APPLY_STATUS.applied);
+    const lockPath = join(dest, ".gas-sql-journal", "lock");
+    const logPath = join(dest, ".gas-sql-journal", "log");
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        kind: "intent",
+        grant_id: "a1".repeat(32),
+        slot: "seed-a",
+        resource: "orders",
+        from: "0",
+        to: "1",
+        dest_root: dest,
+        db: "a.sqlite",
+        catalog_id: "recovered-a",
+        last_lease_id: "nonce-a",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const other = await applySql({
+      dest: { resource: "other", slot: "seed-b" },
+      body: "b-row",
+      precondition: "0",
+      ticketSock: first.ticketSock,
+      grant_id: "b1".repeat(32),
+    });
+    assert.equal(other.status, APPLY_STATUS.applied);
+    const log = readFileSync(logPath, "utf8");
+    assert.equal(log.includes('"catalog_id":"recovered-a"'), true);
+    assert.equal(log.includes('"db":"a.sqlite"'), true);
+  } finally {
+    await first.close();
+  }
+
+  if (process.platform !== "win32") {
+    const destH = join(dir, "hard");
+    mkdirSync(destH);
+    provisionSqlDest(destH);
+    mkdirSync(join(destH, ".gas-sql-journal"), { mode: 0o700 });
+    const lock = join(destH, ".gas-sql-journal", "lock");
+    const staging = join(destH, ".gas-sql-journal", `.lock.${"ab".repeat(8)}`);
+    writeFileSync(lock, JSON.stringify({ kind: "intent", grant_id: "c1".repeat(32), from: "0", to: "1" }));
+    linkSync(lock, staging);
+    assert.equal(lstatSync(lock).nlink, 2);
+    const repaired = await startSqlApplier({ catalog: catalogFor(destH, destB) });
+    try {
+      assert.equal(existsSync(staging), false);
+      assert.equal(lstatSync(lock).nlink, 1);
+    } finally {
+      await repaired.close();
+    }
+  }
+  await rm(dir, { recursive: true, force: true });
 });
