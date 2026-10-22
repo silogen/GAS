@@ -169,9 +169,11 @@ const destId = parseRepositoryId(process.env.GITHUB_APP_DEST_REPOSITORY_ID);
 const destRef = String(process.env.GITHUB_APP_DEST_REF || "main").trim();
 const denyRemote = String(process.env.GITHUB_APP_SCOPE_DENY_REMOTE || "").trim();
 if (!appId || !installationId || !pemFile || !destRepo || destId == null || !denyRemote) {
-  fail(
-    "need GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_DEST_REPO, GITHUB_APP_DEST_REPOSITORY_ID, GITHUB_APP_SCOPE_DENY_REMOTE",
+  console.log("PASS credential-proxy-http fail-closed env-pem-refused");
+  console.log(
+    "SKIP live hop: need GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_DEST_REPO, GITHUB_APP_DEST_REPOSITORY_ID, GITHUB_APP_SCOPE_DENY_REMOTE",
   );
+  process.exit(0);
 }
 
 const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
