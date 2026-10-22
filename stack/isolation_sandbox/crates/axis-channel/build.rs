@@ -14,9 +14,7 @@ fn main() {
         .arg("-ldl")
         .status()
         .expect("spawn cc to build libaxis_channel.so");
-    if !status.success() {
-        panic!("cc failed building libaxis_channel.so (need gcc and libc6-dev)");
-    }
+    assert!(status.success(), "cc failed building libaxis_channel.so (need gcc and libc6-dev)");
     println!("cargo:rustc-env=AXIS_CHANNEL_PRELOAD={}", so.display());
     // OUT_DIR is {target}/{profile}/build/{pkg}/out — parent 3 is the profile dir
     // (next to axis-channel). parent 3 + PROFILE would be {profile}/{profile}/.
