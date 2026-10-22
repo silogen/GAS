@@ -16,7 +16,8 @@
 // repo-pinned, permission-pinned, one hour — not "no standing credential."
 // The App private key is still standing, same uid as the gateway, and still
 // sits in the Node heap after load; a mode-600 key file is a reduction, not
-// elimination (/proc/pid/environ is captured at exec).
+// elimination. GITHUB_APP_PRIVATE_KEY (env PEM) is refused: fail-closed at
+// start. Deleting it from process.env does not clear /proc/pid/environ.
 //
 // 401 after DELETE /installation/token is invalidation standing in for expiry
 // (GitHub will not mint a shorter token). Remint is once per hop attempt.
@@ -37,6 +38,7 @@ const STANDING_ENV = Object.freeze([
   "EGRESS_GITHUB_TOKEN",
   "GITHUB_TOKEN",
   "GH_TOKEN",
+  "GITHUB_APP_PRIVATE_KEY",
 ]);
 
 export function parseRepositoryId(value) {
@@ -131,15 +133,7 @@ function readKeyFile(file) {
 
 export function readGithubAppPrivateKey(env = process.env) {
   const file = String(env.GITHUB_APP_PRIVATE_KEY_FILE || "").trim();
-  let pem = "";
-  if (file) {
-    pem = readKeyFile(file);
-  } else {
-    pem = String(env.GITHUB_APP_PRIVATE_KEY || "").trim();
-    if (pem) pem = pem.replace(/\\n/g, "\n");
-  }
-  // Unset is a reduction. /proc/pid/environ is captured at exec; the PEM
-  // remains in the Node heap for the process lifetime.
+  const pem = file ? readKeyFile(file) : "";
   delete env.GITHUB_APP_PRIVATE_KEY;
   return String(pem || "").trim();
 }

@@ -5,10 +5,9 @@
 
 // Operator-facing credential proxy. Mints a GitHub App installation token
 // scoped with repository_ids and contents:write to the catalog dest, pins
-// the 201 repositories[] + permissions, then drops the App private key from
-// process.env (heap and /proc environ remain). No GITHUB_PAT fallback:
-// missing App material exits before listen. Gateway processes talk only in
-// handles and tickets.
+// the 201 repositories[] + permissions. Key file only (mode 600); env PEM
+// is refused. No GITHUB_PAT fallback: missing App material exits before
+// listen. Gateway processes talk only in handles and tickets.
 
 import { GITHUB_CREDENTIAL_HANDLE } from "../shared/effect_grant.js";
 import { startCredentialProxy } from "../shared/credential_proxy.js";

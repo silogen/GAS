@@ -439,16 +439,73 @@ test("GITHUB_APP_PRIVATE_KEY_FILE refuses group/other bits and symlinks", () => 
   }
 });
 
+test("GITHUB_APP_PRIVATE_KEY env PEM is refused even when present", () => {
+  const envPem = {
+    GITHUB_APP_ID: "1",
+    GITHUB_APP_INSTALLATION_ID: "2",
+    GITHUB_APP_PRIVATE_KEY: PEM,
+  };
+  const pemOnly = readGithubAppConfig(envPem);
+  assert.equal(pemOnly.ok, false);
+  assert.equal(pemOnly.reason, "github_app_config");
+  assert.equal(envPem.GITHUB_APP_PRIVATE_KEY, undefined);
+  if (process.platform === "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "gas-app-key-file-"));
+  const file = join(dir, "app.pem");
+  try {
+    writeFileSync(file, PEM, { mode: 0o600 });
+    chmodSync(file, 0o600);
+    const both = readGithubAppConfig({
+      GITHUB_APP_ID: "1",
+      GITHUB_APP_INSTALLATION_ID: "2",
+      GITHUB_APP_PRIVATE_KEY: "must-not-be-used",
+      GITHUB_APP_PRIVATE_KEY_FILE: file,
+    });
+    assert.equal(both.ok, true);
+    assert.equal(both.privateKey.includes("must-not-be-used"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("scrubStandingGithubEnv drops PAT before App config is read", () => {
   const env = { GITHUB_PAT: "ghp_x", GITHUB_APP_ID: "", GITHUB_APP_INSTALLATION_ID: "" };
   const cfg = readGithubAppConfig(env);
   assert.equal(cfg.ok, false);
   assert.equal(cfg.reason, "github_app_config");
   assert.equal(env.GITHUB_PAT, undefined);
-  const leftover = { GITHUB_PAT: "ghp_x", EGRESS_GITHUB_TOKEN: "y", GITHUB_TOKEN: "z", GH_TOKEN: "t" };
+  const leftover = {
+    GITHUB_PAT: "ghp_x",
+    EGRESS_GITHUB_TOKEN: "y",
+    GITHUB_TOKEN: "z",
+    GH_TOKEN: "t",
+    GITHUB_APP_PRIVATE_KEY: "pem",
+  };
   scrubStandingGithubEnv(leftover);
   assert.equal(leftover.GITHUB_PAT, undefined);
   assert.equal(leftover.GH_TOKEN, undefined);
+  assert.equal(leftover.GITHUB_APP_PRIVATE_KEY, undefined);
+});
+
+test("credential_proxy_server refuses env PEM at start and does not print it", async () => {
+  const child = spawn(process.execPath, [SERVER], {
+    env: { PATH: process.env.PATH, GITHUB_APP_PRIVATE_KEY: "pem_must_not_start" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (c) => {
+    out += c;
+  });
+  child.stderr.on("data", (c) => {
+    err += c;
+  });
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  assert.notEqual(code, 0);
+  assert.equal(/PROXY_READY/.test(out), false);
+  assert.equal(out.includes("pem_must_not_start"), false);
+  assert.equal(err.includes("pem_must_not_start"), false);
+  assert.match(err, /github_app_config/);
 });
 
 test("credential_proxy_server refuses PAT-only at start and does not print it", async () => {
@@ -499,6 +556,19 @@ test("catalog github dest requires repository_id with repo/remote/ref", () => {
     true,
   );
   assert.equal(githubCatalogDest({ rows: [{ egress: [{ audience: "github" }] }] }).ok, false);
+  assert.equal(
+    githubCatalogDest({
+      rows: [
+        {
+          egress: [
+            { audience: "github", repo: "amd/catalog", remote: "origin", ref: "main", repository_id: 99 },
+            { audience: "github", repo: "amd/other", remote: "origin", ref: "main", repository_id: 100 },
+          ],
+        },
+      ],
+    }).reason,
+    "multiple_github_repository_ids",
+  );
   assert.throws(
     () =>
       normalizeEgress([

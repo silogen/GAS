@@ -95,13 +95,15 @@ for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 
 **GitHub App publish.** The credential proxy mints an installation token scoped
 with `repository_ids` to the catalog dest. The Publish github egress row needs
-`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`.
-Source that id out-of-band (GitHub UI, or a one-shot authenticated
-`GET /repos/{owner}/{repo}`); the gateway will not look it up. The shipped
-catalog has no `repository_id`, so point `CATALOG_PATH` at a row that does.
-Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
-`GITHUB_APP_PRIVATE_KEY_FILE` (mode 600, not a symlink). There is no
-`GITHUB_PAT` fallback; missing App material exits before the proxy listens.
+`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`. One
+github dest per catalog, by design: a second id or name is
+`multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
+one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
+it up. The shipped catalog has no `repository_id`, so point `CATALOG_PATH` at a
+row that does. Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
+`GITHUB_APP_PRIVATE_KEY_FILE` (mode 600, not a symlink). `GITHUB_APP_PRIVATE_KEY`
+(env PEM) is refused. There is no `GITHUB_PAT` fallback; missing App material
+exits before the proxy listens.
 Grant the App Contents read and write on that repo. Fetch and push share one
 token, so the read leg carries `contents:write` — one mint, one expiry, by
 choice. The mint 201 is the pin: `repositories[]` must be exactly that id and

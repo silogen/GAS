@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 // Halo: GitHub App installation token through the credential proxy.
-// Row 1 fail-closed: PAT-only must exit before listen.
+// Row 1 fail-closed: PAT-only and env PEM must exit before listen.
 // Catalog dest fetch must succeed. GITHUB_APP_SCOPE_DENY_REMOTE must be a
 // second private repo on the same installation, omitted from repository_ids
 // (a repo the App is not installed on is the installation boundary, which
@@ -150,17 +150,27 @@ if (`${patOnly.stdout}\n${patOnly.stderr}`.includes("ghp_must_not_start")) {
 }
 if (!/github_app_config/.test(patOnly.stderr)) fail("fail-closed reason missing");
 
+const pemOnly = await spawnProxy({ GITHUB_APP_PRIVATE_KEY: "pem_must_not_start" });
+if (pemOnly.child) {
+  pemOnly.child.kill();
+  fail("env-PEM proxy listened");
+}
+if (/PROXY_READY/.test(pemOnly.stdout)) fail("env-PEM printed PROXY_READY");
+if (`${pemOnly.stdout}\n${pemOnly.stderr}`.includes("pem_must_not_start")) {
+  fail("env PEM leaked on fail-closed start");
+}
+if (!/github_app_config/.test(pemOnly.stderr)) fail("env-PEM fail-closed reason missing");
+
 const appId = String(process.env.GITHUB_APP_ID || "").trim();
 const installationId = String(process.env.GITHUB_APP_INSTALLATION_ID || "").trim();
 const pemFile = String(process.env.GITHUB_APP_PRIVATE_KEY_FILE || "").trim();
-const pem = String(process.env.GITHUB_APP_PRIVATE_KEY || "").trim();
 const destRepo = String(process.env.GITHUB_APP_DEST_REPO || "").trim();
 const destId = parseRepositoryId(process.env.GITHUB_APP_DEST_REPOSITORY_ID);
 const destRef = String(process.env.GITHUB_APP_DEST_REF || "main").trim();
 const denyRemote = String(process.env.GITHUB_APP_SCOPE_DENY_REMOTE || "").trim();
-if (!appId || !installationId || (!pem && !pemFile) || !destRepo || destId == null || !denyRemote) {
+if (!appId || !installationId || !pemFile || !destRepo || destId == null || !denyRemote) {
   fail(
-    "need GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY[_FILE], GITHUB_APP_DEST_REPO, GITHUB_APP_DEST_REPOSITORY_ID, GITHUB_APP_SCOPE_DENY_REMOTE",
+    "need GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_DEST_REPO, GITHUB_APP_DEST_REPOSITORY_ID, GITHUB_APP_SCOPE_DENY_REMOTE",
   );
 }
 
@@ -183,7 +193,7 @@ writeFileSync(catalogPath, JSON.stringify(catalog));
 const proxy = await spawnProxy({
   GITHUB_APP_ID: appId,
   GITHUB_APP_INSTALLATION_ID: installationId,
-  ...(pemFile ? { GITHUB_APP_PRIVATE_KEY_FILE: pemFile } : { GITHUB_APP_PRIVATE_KEY: pem }),
+  GITHUB_APP_PRIVATE_KEY_FILE: pemFile,
   CATALOG_PATH: catalogPath,
 });
 if (!proxy.child) fail(`App proxy did not start: ${proxy.stderr}`);
@@ -238,7 +248,7 @@ try {
 } catch {
   /* gone */
 }
-console.log("PASS credential-proxy-http fail-closed catalog-dest 404-scope-deny invalidation-remint");
+console.log("PASS credential-proxy-http fail-closed env-pem-refused catalog-dest 404-scope-deny invalidation-remint");
 console.log(`github_exit ${github.code}`);
 console.log(`deny_exit ${deny.code}`);
 console.log(`remint_exit ${reminted.code}`);
