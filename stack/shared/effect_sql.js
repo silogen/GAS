@@ -56,6 +56,11 @@ function hasDestRoot(args) {
   );
 }
 
+function hasLeaseId(args) {
+  if (!args || typeof args !== "object") return false;
+  return args.last_lease_id != null || args.lastLeaseId != null || args.lease_id != null || args.leaseId != null;
+}
+
 /** Hygiene only. Not an allowlist. Catalog load uses this; caller SQL does not. */
 export function canonicalSql(sql, params = []) {
   const text = String(sql || "").trim().replace(/\s+/g, " ");
@@ -82,6 +87,9 @@ export function freezeSql(args = {}) {
   if (hasDestRoot(args) || hasDestRoot(args.dest)) {
     return { ok: false, reason: "dest_root_not_allowed", manifest: [] };
   }
+  if (hasLeaseId(args) || hasLeaseId(args.dest)) {
+    return { ok: false, reason: "last_lease_id_not_allowed", manifest: [] };
+  }
   if (args.version != null || args.dest?.version != null) {
     return { ok: false, reason: "version_not_allowed", manifest: [] };
   }
@@ -101,6 +109,9 @@ export async function sqlPrecondition({ ticketSock, ticket, dest, env } = {}) {
   }
   if (hasDestRoot(arguments[0]) || hasDestRoot(dest)) {
     return { ok: false, reason: "dest_root_not_allowed", precondition: null, source: null };
+  }
+  if (hasLeaseId(arguments[0]) || hasLeaseId(dest)) {
+    return { ok: false, reason: "last_lease_id_not_allowed", precondition: null, source: null };
   }
   const canon = canonicalDest({ dest, effect_type: EFFECT_TYPE.sqlUpdate }, SQL_UPDATE_DESCRIPTOR);
   if (!canon) return { ok: false, reason: "bad_dest", precondition: null, source: null };
@@ -137,6 +148,9 @@ export async function applySql(args = {}) {
   }
   if (hasDestRoot(args) || hasDestRoot(args.dest)) {
     return { ok: false, reason: "dest_root_not_allowed", status: null };
+  }
+  if (hasLeaseId(args) || hasLeaseId(args.dest)) {
+    return { ok: false, reason: "last_lease_id_not_allowed", status: null };
   }
   if (args.version != null || args.dest?.version != null) {
     return { ok: false, reason: "version_not_allowed", status: null };
@@ -211,6 +225,9 @@ export async function executeSqlGrant(args) {
   }
   if (hasDestRoot(grant) || hasDestRoot(grant?.dest)) {
     return { ok: false, reason: "dest_root_not_allowed", status: null };
+  }
+  if (hasLeaseId(grant) || hasLeaseId(grant?.dest) || hasLeaseId(args)) {
+    return { ok: false, reason: "last_lease_id_not_allowed", status: null };
   }
   const dest = canonicalDest(grant, SQL_UPDATE_DESCRIPTOR);
   if (!dest || (grant?.effect_type || EFFECT_TYPE.sqlUpdate) !== EFFECT_TYPE.sqlUpdate) {

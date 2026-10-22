@@ -46,8 +46,8 @@ export function normalizeSqlParams(raw) {
     if (!SQL_PARAM_TYPES.has(type)) {
       throw new Error(`catalog sql param ${name} type`);
     }
-    if (source === "caller" && /^(version|sql|statement|query|text|lease|last_lease_id)$/i.test(name)) {
-      throw new Error(`catalog sql param ${name} cannot be caller-supplied`);
+    if (source === "caller" && name !== "body") {
+      throw new Error(`catalog sql param ${name} caller must be body`);
     }
     if (source !== "applier" && /^(lease|last_lease_id)$/i.test(name)) {
       throw new Error(`catalog sql last_lease_id must be applier-filled`);

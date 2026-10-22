@@ -14,7 +14,7 @@
 //
 // SQLite cannot put UPDATE … RETURNING in a CTE (RETURNING is not a
 // subquery). Apply is one transaction: UPDATE … RETURNING, then SELECT
-// version/last_lease_id. SQLITE_BUSY is busy, not stale. The database is
+// version/last_lease_id (RETURNING is before AFTER triggers). SQLITE_BUSY is busy, not stale. The database is
 // opened and closed per apply; that is what makes journal_mode=DELETE
 // conversion reliable — do not hold a connection "for performance".
 // Exception: prepare() at load opens each dest to validate the live
@@ -55,12 +55,13 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve as pathResolve } from "node:path";
+import { join, resolve as pathResolve } from "node:path";
 
 import {
   assertCatalog,
@@ -125,7 +126,7 @@ function destDbHeldSameFile(destRoot, dbName, otherPath) {
     dirFd = holdDestDir(destRoot);
     if (dirFd == null) return null;
     destFd = openSync(`/proc/self/fd/${dirFd}/${dbName}`, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-    otherFd = openSync(String(otherPath), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    otherFd = openSync(String(otherPath), fsConstants.O_RDONLY);
     const dest = fstatSync(destFd);
     const other = fstatSync(otherFd);
     return dest.dev === other.dev && dest.ino === other.ino;
@@ -151,7 +152,13 @@ export function destIsAuditDb(destRoot, dbName = SQL_DB_NAME, env = process.env)
   if (!raw) return false;
   const held = destDbHeldSameFile(destRoot, dbName, raw);
   if (held != null) return held;
-  return destDbPath(destRoot, dbName) === pathResolve(raw);
+  const dest = destDbPath(destRoot, dbName);
+  if (dest === pathResolve(raw)) return true;
+  try {
+    return dest === pathResolve(realpathSync(raw));
+  } catch {
+    return false;
+  }
 }
 
 function destTableIdent(table, slot = "?") {
@@ -163,14 +170,14 @@ function destTableIdent(table, slot = "?") {
 }
 
 function tableFromStatement(statement, slot) {
-  const text = String(statement || "").trim().replace(/\s+/g, " ");
+  const text = String(statement || "").trim();
   const m = text.match(/^(?:insert\s+into|update)\s+([A-Za-z_][A-Za-z0-9_]*)\b/i);
   if (!m) throw new Error(`catalog sql table (${slot})`);
   return destTableIdent(m[1], slot);
 }
 
 function assertBoundStatement(statement, params, slot) {
-  const text = String(statement || "").trim().replace(/\s+/g, " ");
+  const text = String(statement || "").trim();
   if (!text) throw new Error(`catalog sql empty (${slot})`);
   if (text.includes(";") || /--|\/\*/.test(text)) throw new Error(`catalog sql hygiene (${slot})`);
   if (!/^(insert|update)\b/i.test(text)) throw new Error(`catalog sql not_update (${slot})`);
@@ -497,10 +504,110 @@ function journalPaths(destRoot) {
   return { dir, log: join(dir, "log"), lock: join(dir, "lock") };
 }
 
-function appendLeaf(destRoot, leaf) {
+function journalRelPath(dirFd, rel) {
+  return `/proc/self/fd/${dirFd}/${rel}`;
+}
+
+function isNoFollowLink(err) {
+  return err?.code === "ELOOP" || err?.code === "EPERM";
+}
+
+/** Hold dest and journal dir without following. Refuse a symlink journal/log/lock. */
+function holdJournalDir(destRoot) {
   const paths = journalPaths(destRoot);
-  mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
-  appendFileSync(paths.log, `${JSON.stringify(leaf)}\n`, { mode: 0o600 });
+  if (process.platform === "win32" || fsConstants.O_NOFOLLOW == null) {
+    if (existsSync(paths.dir)) {
+      const st = lstatSync(paths.dir);
+      if (st.isSymbolicLink()) throw reasonError("symlink");
+      if (!st.isDirectory()) throw reasonError("not_a_dir");
+    } else {
+      mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+    }
+    for (const extra of ["log", "lock"]) {
+      const p = join(paths.dir, extra);
+      if (!existsSync(p)) continue;
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) throw reasonError("symlink");
+      if (st.isFile() && st.nlink > 1) throw reasonError("hardlink");
+    }
+    return { destFd: null, journalFd: null, paths };
+  }
+  let destFd = null;
+  let journalFd = null;
+  try {
+    destFd = holdDestDir(destRoot);
+    if (destFd == null) throw reasonError("io");
+    try {
+      journalFd = openSync(
+        journalRelPath(destFd, JOURNAL_DIR),
+        fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+      );
+    } catch (e) {
+      if (isNoFollowLink(e)) throw reasonError("symlink");
+      if (e?.code !== "ENOENT") throw e;
+      try {
+        mkdirSync(journalRelPath(destFd, JOURNAL_DIR), { mode: 0o700 });
+      } catch (mk) {
+        if (mk?.code !== "EEXIST") throw mk;
+      }
+      try {
+        journalFd = openSync(
+          journalRelPath(destFd, JOURNAL_DIR),
+          fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+        );
+      } catch (e2) {
+        if (isNoFollowLink(e2)) throw reasonError("symlink");
+        throw e2;
+      }
+    }
+    for (const extra of ["log", "lock"]) {
+      let fd = null;
+      try {
+        fd = openSync(journalRelPath(journalFd, extra), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        if (fstatSync(fd).nlink > 1) throw reasonError("hardlink");
+      } catch (e) {
+        if (e?.code === "ENOENT") continue;
+        if (isNoFollowLink(e)) throw reasonError("symlink");
+        if (e?.reason) throw e;
+        throw e;
+      } finally {
+        closeFd(fd);
+      }
+    }
+    return { destFd, journalFd, paths };
+  } catch (e) {
+    closeFd(journalFd);
+    closeFd(destFd);
+    throw e;
+  }
+}
+
+function closeJournal(held) {
+  closeFd(held?.journalFd);
+  closeFd(held?.destFd);
+}
+
+function appendLeaf(destRoot, leaf) {
+  const held = holdJournalDir(destRoot);
+  try {
+    const line = `${JSON.stringify(leaf)}\n`;
+    if (held.journalFd == null) {
+      appendFileSync(held.paths.log, line, { mode: 0o600 });
+      return;
+    }
+    const fd = openSync(
+      journalRelPath(held.journalFd, "log"),
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      writeSync(fd, line);
+    } finally {
+      closeSync(fd);
+    }
+  } finally {
+    closeJournal(held);
+  }
 }
 
 function parseLock(raw) {
@@ -582,24 +689,47 @@ function refuseSidecars(destRoot, dbName) {
     if (st.isSymbolicLink()) return "symlink";
     if (st.isFile() && st.nlink > 1) return "hardlink";
   }
+  const journal = join(destRoot, JOURNAL_DIR);
+  if (!existsSync(journal)) return null;
+  const dirSt = lstatSync(journal);
+  if (dirSt.isSymbolicLink()) return "symlink";
+  if (!dirSt.isDirectory()) return "not_a_dir";
+  for (const extra of ["log", "lock"]) {
+    const p = join(journal, extra);
+    if (!existsSync(p)) continue;
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) return "symlink";
+    if (st.isFile() && st.nlink > 1) return "hardlink";
+  }
   return null;
 }
 
-/** Sidecars relative to a held dest dirfd. Path lstat is the win32 fallback. */
+/** Sidecars relative to a held dest dirfd. Path lstat is the win32 fallback.
+ *  Journal dir nlink is not a hardlink (`.` / `..`). */
 function refuseSidecarsHeld(dirFd, destRoot, dbName) {
   if (dirFd == null) return refuseSidecars(destRoot, dbName);
-  for (const extra of [dbName, `${dbName}-wal`, `${dbName}-shm`, `${dbName}-journal`]) {
+  const extras = [
+    { name: dbName, file: true },
+    { name: `${dbName}-wal`, file: true },
+    { name: `${dbName}-shm`, file: true },
+    { name: `${dbName}-journal`, file: true },
+    { name: JOURNAL_DIR, file: false },
+    { name: `${JOURNAL_DIR}/log`, file: true },
+    { name: `${JOURNAL_DIR}/lock`, file: true },
+  ];
+  for (const extra of extras) {
     let fd = null;
     try {
-      fd = openSync(`/proc/self/fd/${dirFd}/${extra}`, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-      if (fstatSync(fd).nlink > 1) return "hardlink";
+      fd = openSync(journalRelPath(dirFd, extra.name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      const st = fstatSync(fd);
+      if (extra.file && st.nlink > 1) return "hardlink";
     } catch (e) {
       if (e?.code === "ENOENT") continue;
-      if (e?.code === "ELOOP" || e?.code === "EPERM") return "symlink";
+      if (isNoFollowLink(e)) return "symlink";
       try {
-        const st = lstatSync(`/proc/self/fd/${dirFd}/${extra}`);
+        const st = lstatSync(journalRelPath(dirFd, extra.name));
         if (st.isSymbolicLink()) return "symlink";
-        if (st.isFile() && st.nlink > 1) return "hardlink";
+        if (extra.file && st.isFile() && st.nlink > 1) return "hardlink";
       } catch {
         continue;
       }
@@ -734,49 +864,55 @@ function reapLock(destRoot) {
 }
 
 /** Complete bytes, fsync, then link into the lock name. Crash between
- *  create and write cannot leave an empty lock inode. */
-function writeLockExclusive(lockPath, payload) {
-  const dir = dirname(lockPath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+ *  create and write cannot leave an empty lock inode. Journal names are
+ *  opened O_NOFOLLOW on a held dest dir. */
+function writeLockExclusive(destRoot, payload) {
+  const held = holdJournalDir(destRoot);
   const body = JSON.stringify(payload);
-  if (process.platform === "win32") {
+  try {
+    if (held.journalFd == null) {
+      try {
+        writeFileSync(held.paths.lock, body, { flag: "wx", mode: 0o600 });
+        return { ok: true };
+      } catch (e) {
+        if (e?.code === "EEXIST") return { ok: false, reason: "locked" };
+        throw e;
+      }
+    }
+    const tmpName = `.lock.${randomBytes(8).toString("hex")}`;
+    const tmp = journalRelPath(held.journalFd, tmpName);
+    const lock = journalRelPath(held.journalFd, "lock");
+    const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
     try {
-      writeFileSync(lockPath, body, { flag: "wx", mode: 0o600 });
-      return { ok: true };
+      writeSync(fd, body);
+      try {
+        fsyncSync(fd);
+      } catch {
+        /* some platforms */
+      }
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(tmp, lock);
     } catch (e) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* tmp */
+      }
       if (e?.code === "EEXIST") return { ok: false, reason: "locked" };
       throw e;
     }
-  }
-  const tmp = join(dir, `.lock.${randomBytes(8).toString("hex")}`);
-  const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-  try {
-    writeSync(fd, body);
-    try {
-      fsyncSync(fd);
-    } catch {
-      /* some platforms */
-    }
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    linkSync(tmp, lockPath);
-  } catch (e) {
     try {
       unlinkSync(tmp);
     } catch {
       /* tmp */
     }
-    if (e?.code === "EEXIST") return { ok: false, reason: "locked" };
-    throw e;
+    return { ok: true };
+  } finally {
+    closeJournal(held);
   }
-  try {
-    unlinkSync(tmp);
-  } catch {
-    /* tmp */
-  }
-  return { ok: true };
 }
 
 function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
@@ -788,6 +924,7 @@ function handleExistingLock(slotRow, resource, grant_id, from, ttlMs) {
   } catch {
     return { ok: true, reason: null };
   }
+  if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
   const raw = readFileSync(lockPath, "utf8");
   const intent = parseLock(raw);
   const age = Date.now() - Number(st.mtimeMs || 0);
@@ -836,7 +973,9 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
       return { ok: false, reason: "unmatched", status: null, source: "applier" };
     }
     const own = readOwnLock(slotRow, grant_id);
-    if (own?.ours) reapLock(destRoot);
+    if (own?.ours) {
+      return runResolve(slotRow, { resource, from: String(from), grant_id, catalog_id });
+    }
     return already;
   }
   const lock = handleExistingLock(slotRow, resource, grant_id, from, ttlMs);
@@ -859,9 +998,7 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
     catalog_id,
     last_lease_id: lease_id,
   };
-  const paths = journalPaths(destRoot);
-  mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
-  const locked = writeLockExclusive(paths.lock, intent);
+  const locked = writeLockExclusive(destRoot, intent);
   if (!locked.ok) return locked;
   appendLeaf(destRoot, intent);
   let out;
@@ -928,12 +1065,20 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
           if (ver !== String(to)) {
             throw Object.assign(new Error("unmatched"), { reason: "unmatched" });
           }
+          const finalRow = readRow(db, slotRow, resource);
+          if (
+            !finalRow ||
+            String(finalRow.version) !== String(to) ||
+            String(finalRow.last_lease_id || "") !== String(lease_id || "")
+          ) {
+            throw Object.assign(new Error("unmatched"), { reason: "unmatched" });
+          }
           db.exec("COMMIT");
           return {
             ok: true,
             reason: null,
             status: APPLY_STATUS.applied,
-            dest_hash: ver,
+            dest_hash: String(finalRow.version),
             source: "applier",
           };
         }
@@ -991,6 +1136,11 @@ function runApply(slotRow, { resource, body, from, grant_id, lease_id, catalog_i
 function readOwnLock(slotRow, grant_id) {
   const lockPath = journalPaths(slotRow.dest_root).lock;
   if (!existsSync(lockPath)) return null;
+  try {
+    if (lstatSync(lockPath).isSymbolicLink()) return { invalid: true };
+  } catch {
+    return null;
+  }
   const intent = parseLock(readFileSync(lockPath, "utf8"));
   if (!intent) return { invalid: true };
   if (intent.grant_id !== grant_id) return { foreign: true, intent };
