@@ -384,16 +384,19 @@ test("failed command_id replays the first result", async () => {
   });
 });
 
-test("child mint has null expiry; root has a future expiry", async () => {
+test("child mint expiry is min(own, parent); root has a future expiry", async () => {
   await withStore((store) => {
     mint(store, "L1");
     mint(store, "L2", "L1");
-    assert.equal(store.get("L2").expiry, null);
-    assert.ok(store.get("L1").expiry > Date.now() / 1000);
+    const parent = store.get("L1");
+    const child = store.get("L2");
+    assert.ok(parent.expiry > Date.now() / 1000);
+    assert.equal(typeof child.expiry, "number");
+    assert.ok(child.expiry <= parent.expiry);
   });
 });
 
-test("complete idle root; live descendant refuses", async () => {
+test("complete live descendant → COMPLETING; child renews; idle cone joins COMPLETED", async () => {
   await withStore((store) => {
     mint(store, "L1");
     mint(store, "L2", "L1");
@@ -402,21 +405,33 @@ test("complete idle root; live descendant refuses", async () => {
       op: LEASE_OP.complete,
       lease_id: "L1",
     });
-    assert.equal(busy.ok, false);
-    assert.equal(busy.code, LEASE_CODE.invalid_state);
+    assert.equal(busy.ok, true);
+    assert.equal(busy.lease.state, LEASE_STATE.COMPLETING);
+    const childMint = mint(store, "L2b", "L1", "mint-L2b");
+    assert.equal(childMint.ok, false);
+    assert.equal(childMint.code, LEASE_CODE.parent_not_active);
+    const childRenew = store.apply({
+      command_id: "renew-L2-completing",
+      op: LEASE_OP.renew,
+      lease_id: "L2",
+      expected_epoch: 1,
+    });
+    assert.equal(childRenew.ok, true);
+    const parentRenew = store.apply({
+      command_id: "renew-L1-completing",
+      op: LEASE_OP.renew,
+      lease_id: "L1",
+      expected_epoch: 1,
+    });
+    assert.equal(parentRenew.ok, false);
+    assert.equal(parentRenew.code, LEASE_CODE.lease_completing);
     store.apply({ command_id: "rev-child", op: LEASE_OP.revoke, lease_id: "L2" });
     store.apply({
       command_id: "drain-child",
       op: LEASE_OP.complete_drain,
       lease_id: "L2",
     });
-    const done = store.apply({
-      command_id: "complete-idle",
-      op: LEASE_OP.complete,
-      lease_id: "L1",
-    });
-    assert.equal(done.ok, true);
-    assert.equal(done.lease.state, LEASE_STATE.COMPLETED);
+    assert.equal(store.get("L1").state, LEASE_STATE.COMPLETED);
     const renew = store.apply({
       command_id: "renew-done",
       op: LEASE_OP.renew,
@@ -499,4 +514,61 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
     db.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("nested ttl: child cannot outlive parent; expireDueAll expires the cone", async () => {
+  let now = 1_000;
+  await withStore(
+    (store) => {
+      mint(store, "Lroot");
+      mint(store, "Lchild", "Lroot");
+      assert.ok(store.get("Lchild").expiry <= store.get("Lroot").expiry);
+      now = 1_020;
+      const ids = store.expireDueAll();
+      assert.ok(ids.includes("Lroot"));
+      assert.ok(ids.includes("Lchild"));
+      assert.equal(store.get("Lroot").state, LEASE_STATE.EXPIRED);
+      assert.equal(store.get("Lchild").state, LEASE_STATE.EXPIRED);
+    },
+    { clock: () => now, ttlSec: 10 },
+  );
+});
+
+test("listResumableRoots is identity-scoped; empty user list is all stamped-or-not roots", async () => {
+  await withStore((store) => {
+    store.apply({
+      command_id: "mint:La",
+      op: LEASE_OP.mint,
+      lease_id: "La",
+      principal_user: "alice",
+      principal_tenant: "t",
+      principal_workspace: "/a",
+    });
+    store.apply({
+      command_id: "mint:Lb",
+      op: LEASE_OP.mint,
+      lease_id: "Lb",
+      principal_user: "bob",
+      principal_tenant: "t",
+      principal_workspace: "/a",
+    });
+    const alice = store.listResumableRoots({
+      user: "alice",
+      tenant: "t",
+      workspace: "/a",
+    });
+    assert.deepEqual(
+      alice.map((c) => c.lease_id),
+      ["La"],
+    );
+    const bob = store.listResumableRoots({
+      user: "bob",
+      tenant: "t",
+      workspace: "/a",
+    });
+    assert.deepEqual(
+      bob.map((c) => c.lease_id),
+      ["Lb"],
+    );
+  });
 });

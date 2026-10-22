@@ -37,6 +37,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.conflicting_intent, "conflicting_intent");
   assert.equal(BLOCK_REASON.lease_expired, "lease_expired");
   assert.equal(BLOCK_REASON.lease_completed, "lease_completed");
+  assert.equal(BLOCK_REASON.lease_completing, "lease_completing");
   assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
@@ -48,6 +49,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "export_too_many",
     "guard_unavailable",
     "lease_completed",
+    "lease_completing",
     "lease_expired",
     "lease_revoked",
     "policy",
@@ -213,6 +215,13 @@ test("planAdmission: lease_completed, resume_unresolved; unknown_lease beats res
     resumeUnresolved: true,
   });
   assert.equal(unknown.block_reason, BLOCK_REASON.unknown_lease);
+  const completing = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseCompleting: true,
+    unknownLease: true,
+  });
+  assert.equal(completing.block_reason, BLOCK_REASON.lease_completing);
 });
 
 test("planAdmission: lease_revoked beats unknown_lease; unknown_lease beats stale_epoch", () => {

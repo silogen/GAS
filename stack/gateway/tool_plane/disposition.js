@@ -12,7 +12,8 @@ import { createHash } from "node:crypto";
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
 //                           conflicting_intent | lease_revoked | lease_expired |
-//                           lease_completed | unknown_lease | resume_unresolved |
+//                           lease_completed | lease_completing | unknown_lease |
+//                           resume_unresolved |
 //                           stale_epoch | cross_lease_state | egress_refused |
 //                           publish_mismatch | export_escape | export_symlink |
 //                           export_too_many
@@ -24,7 +25,8 @@ import { createHash } from "node:crypto";
 //
 // Precedence when more than one block cause is true:
 //   audit_unavailable > guard_unavailable > conflicting_intent >
-//   lease_revoked > lease_expired > lease_completed > unknown_lease >
+//   lease_revoked > lease_expired > lease_completed > lease_completing >
+//   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
@@ -63,6 +65,7 @@ export const BLOCK_REASON = {
   lease_revoked: "lease_revoked",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
+  lease_completing: "lease_completing",
   unknown_lease: "unknown_lease",
   resume_unresolved: "resume_unresolved",
   stale_epoch: "stale_epoch",
@@ -244,6 +247,7 @@ function infraAdmission(reason, evidence = []) {
  *   leaseRevoked?: boolean,
  *   leaseExpired?: boolean,
  *   leaseCompleted?: boolean,
+ *   leaseCompleting?: boolean,
  *   unknownLease?: boolean,
  *   resumeUnresolved?: boolean,
  *   conflictingIntent?: boolean,
@@ -263,6 +267,7 @@ export function planAdmission({
   leaseRevoked = false,
   leaseExpired = false,
   leaseCompleted = false,
+  leaseCompleting = false,
   unknownLease = false,
   resumeUnresolved = false,
   conflictingIntent = false,
@@ -344,6 +349,20 @@ export function planAdmission({
       policyAdmission: buildPolicyAdmission({
         decision: ADMISSION_DECISION.refuse,
         reason: "lease_completed",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  if (leaseCompleting) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.lease_completing,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "lease_completing",
         policy_digest: policyDigest,
         approver: null,
       }),

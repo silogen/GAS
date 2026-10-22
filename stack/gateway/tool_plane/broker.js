@@ -11,7 +11,8 @@
 // labels; commitCatalogChildren is the only mint of those child leases.
 // Broker allocates the root (commitLineageStart) and handle_id. Caller does
 // not mint the root. Resume is explicit: presented id is lookup, not mint.
-// Omitted id with a wallet-seeded live candidate is resume_unresolved.
+// Omitted id with a live root this identity can see in the ledger (or wallet
+// last-N) is resume_unresolved.
 // Missing presented id is unknown_lease — never upsert. expected_epoch is
 // last granted, not a GET echo. Gateway-chosen AXIS_HANDLE_ID is ignored.
 // Not in this module: L3 quote.
@@ -81,6 +82,7 @@ function blockedAdmit(env, extra = {}) {
     leaseRevoked: extra.leaseRevoked === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
+    leaseCompleting: extra.leaseCompleting === true,
     unknownLease: extra.unknownLease === true,
     resumeUnresolved: extra.resumeUnresolved === true,
     conflictingIntent: extra.conflictingIntent === true,
@@ -104,14 +106,32 @@ function startFail(code, extra = {}) {
 }
 
 function discoverResumable(identity, sink) {
-  const listed =
-    typeof identity?.walletCandidates === "function"
-      ? identity.walletCandidates()
-      : [];
   const auth = sink.leases();
   if (!auth) return [];
   const out = [];
   const seen = new Set();
+  const fromLedger =
+    typeof auth.listResumableRoots === "function"
+      ? auth.listResumableRoots({
+          user: identity?.user,
+          tenant: identity?.tenant,
+          workspace: identity?.workspace,
+        })
+      : [];
+  for (const c of fromLedger) {
+    const id = c?.lease_id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      lease_id: c.lease_id,
+      campaign_id: c.campaign_id,
+      updated_at: c.updated_at ?? 0,
+    });
+  }
+  const listed =
+    typeof identity?.walletCandidates === "function"
+      ? identity.walletCandidates()
+      : [];
   for (const c of listed) {
     const id = c?.lease_id;
     if (!id || seen.has(id)) continue;
@@ -147,6 +167,9 @@ function mintRoot(sink, identity, env) {
     op: LEASE_OP.mint,
     lease_id,
     parent_lease_id: null,
+    principal_user: identity?.user ?? null,
+    principal_tenant: identity?.tenant ?? null,
+    principal_workspace: identity?.workspace ?? null,
   });
   if (storeDown(mint)) {
     return startFail(LEASE_CODE.store_unavailable);
@@ -186,6 +209,7 @@ function completePresented(sink, identity, presented, command_id) {
     return startFail(done.code || LEASE_CODE.invalid_op, { lease: done?.lease ?? null });
   }
   if (identity) bindDerivedCampaign(identity, done.lease, sink);
+  const completing = done.lease?.state === LEASE_STATE.COMPLETING;
   return {
     ok: true,
     minted: false,
@@ -193,7 +217,8 @@ function completePresented(sink, identity, presented, command_id) {
     lease: done.lease,
     code: "ok",
     candidates: null,
-    completed: true,
+    completed: !completing,
+    completing,
   };
 }
 
@@ -216,6 +241,9 @@ function lookupPresented(sink, identity, presented, { complete = false } = {}) {
   if (row.state === LEASE_STATE.COMPLETED) {
     return startFail(LEASE_CODE.lease_completed, { lease: row, lookup: true });
   }
+  if (row.state === LEASE_STATE.COMPLETING) {
+    return startFail(LEASE_CODE.lease_completing, { lease: row, lookup: true });
+  }
   if (row.state !== LEASE_STATE.ACTIVE) {
     return startFail(LEASE_CODE.not_active, { lease: row, lookup: true });
   }
@@ -236,8 +264,9 @@ function lookupPresented(sink, identity, presented, { complete = false } = {}) {
 
 /**
  * Session start: resume is explicit. Omit lease_id mints only when there is
- * no wallet-seeded resumable candidate, or AXIS_NEW_WORK is set on this
- * invocation. Presented id → lookup. Missing presented id → refuse, not mint.
+ * no resumable root for this identity in the ledger (or wallet last-N), or
+ * AXIS_NEW_WORK is set on this invocation. Presented id → lookup. Missing
+ * presented id → refuse, not mint.
  * Already bound → no GET-echo of epoch.
  * Returns null when the sink is not a ledger (unit-test memSink).
  */
@@ -374,22 +403,25 @@ export function commitRunAdmit(sink, args) {
       const missing = renew.code === LEASE_CODE.not_found;
       const expired = renew.code === LEASE_CODE.lease_expired;
       const completed = renew.code === LEASE_CODE.lease_completed;
+      const completing = renew.code === LEASE_CODE.lease_completing;
       return {
         authorityStoreOk: true,
-        leaseRevoked: !stale && !missing && !expired && !completed,
+        leaseRevoked: !stale && !missing && !expired && !completed && !completing,
         unknownLease: missing,
         staleEpoch: stale,
         leaseExpired: expired,
         leaseCompleted: completed,
+        leaseCompleting: completing,
         crossLeaseState: false,
         receipt: null,
         admission: blockedAdmit(env, {
           ...flags,
-          leaseRevoked: !stale && !missing && !expired && !completed,
+          leaseRevoked: !stale && !missing && !expired && !completed && !completing,
           unknownLease: missing,
           staleEpoch: stale,
           leaseExpired: expired,
           leaseCompleted: completed,
+          leaseCompleting: completing,
         }),
       };
     }

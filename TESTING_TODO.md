@@ -220,3 +220,11 @@ bash scripts/ci_door.sh
 ## Later (not these PRs)
 
 8. L4 signatures
+
+---
+
+## Follow-up — ledger fail-closed, COMPLETING, nested TTL, kill-on-expiry
+
+Node: `npm test` extra `resume_explicit.test.js` (empty wallet + live ledger root refuses), `lease_authority.test.js` (COMPLETING join, nested TTL), `in_flight.test.js` (kill-on-expiry).
+
+Halo: wipe the wallet beside `AUDIT_DB`, leave a live root, unset `AXIS_LEASE_ID` → `resume_unresolved` names that root. Do not claim lid-close; thaw stays INCONCLUSIVE.

@@ -372,9 +372,10 @@ and JSON). That is not this event.
 ### 3.3.2 `axis.lineage.resume_offer`
 
 Observation, not a grant. Emitted when omit-`AXIS_LEASE_ID` start sees at
-least one wallet-seeded resumable root. The start then refuses
-`resume_unresolved` and names those roots. Empty wallet (loss, second
-machine) does not emit this event; that path mints.
+least one resumable root for this identity in the ledger (or wallet last-N).
+The start then refuses `resume_unresolved` and names those roots. Empty
+wallet on the same ledger still refuses. A different db, or a different
+user/tenant/workspace, mints.
 
 ```json
 {

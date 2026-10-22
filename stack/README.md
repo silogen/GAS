@@ -183,7 +183,7 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
    once); assign a `seq`. Session id from `AXIS_SESSION` or a minted `cc-<uuid>`;
    carries `user` / `tenant` / `device_id`. The broker binds a durable
    work-root lease (explicit `AXIS_LEASE_ID`, `AXIS_NEW_WORK`, or a mint when
-   discovery sees no live candidate) and, per user turn, a child lease carrying
+   this identity has no live root in the ledger) and, per user turn, a child lease carrying
    that turn's envelope → its own digest-pinned AXIS policy.
 2. **AXIS exec** — `axis run --policy <p> -- bash -c "<cmd>"`, capturing
    stdout/stderr/exit, with AXIS's own banners stripped. The policy is the one

@@ -37,6 +37,7 @@ import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
+import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
@@ -72,6 +73,7 @@ const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
 });
+startExpiryWatcher(() => sink.leases());
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
 if (standingIntent.length) {
@@ -253,6 +255,7 @@ server.tool(
           cwd: ctx.cwd,
           lease: identity.lineage,
           policyPath: leasePolicy,
+          signal: ctx.signal,
           host: () =>
             runInSandbox({
               axisBin: cfg.axisBin,
@@ -260,6 +263,7 @@ server.tool(
               command: cmd,
               cwd: ctx.cwd,
               env: sandboxEnv,
+              signal: ctx.signal,
             }),
         }),
     });

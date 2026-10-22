@@ -23,6 +23,7 @@ import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
   ENVELOPE_CODE,
@@ -109,7 +110,8 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     blockReason === "cross_lease_state" ||
     blockReason === BLOCK_REASON.conflicting_intent ||
     blockReason === BLOCK_REASON.lease_expired ||
-    blockReason === BLOCK_REASON.lease_completed
+    blockReason === BLOCK_REASON.lease_completed ||
+    blockReason === BLOCK_REASON.lease_completing
   ) {
     return BLOCKED_POLICY;
   }
@@ -156,13 +158,15 @@ function renewOrDie({ sink, identity, seq, env }) {
     const missing = renew.code === LEASE_CODE.not_found;
     const expired = renew.code === LEASE_CODE.lease_expired;
     const completed = renew.code === LEASE_CODE.lease_completed;
+    const completing = renew.code === LEASE_CODE.lease_completing;
     const stale = renew.code === LEASE_CODE.epoch_mismatch;
     return {
       authorityStoreOk: true,
-      leaseRevoked: !missing && !expired && !completed && !stale,
+      leaseRevoked: !missing && !expired && !completed && !completing && !stale,
       unknownLease: missing,
       leaseExpired: expired,
       leaseCompleted: completed,
+      leaseCompleting: completing,
       staleEpoch: stale,
     };
   }
@@ -237,6 +241,7 @@ export async function handleRun({
   let staleEpoch = false;
   let leaseExpired = false;
   let leaseCompleted = false;
+  let leaseCompleting = false;
   let resumeUnresolved = false;
   let conflictingIntent = false;
   let crossLeaseState = false;
@@ -269,8 +274,17 @@ export async function handleRun({
         started.code === LEASE_CODE.invalid_state;
       leaseExpired = started.code === LEASE_CODE.lease_expired;
       leaseCompleted = started.code === LEASE_CODE.lease_completed;
+      leaseCompleting = started.code === LEASE_CODE.lease_completing;
       resumeUnresolved = started.code === LEASE_CODE.resume_unresolved;
       conflictingIntent = started.code === LEASE_CODE.conflicting_intent;
+      if (leaseExpired && started.lease?.lease_id) {
+        const auth = typeof sink.leases === "function" ? sink.leases() : null;
+        const ids =
+          typeof auth?.cone === "function"
+            ? auth.cone(started.lease.lease_id)
+            : [started.lease.lease_id];
+        killInFlight(ids);
+      }
       admission = planAdmission({
         sinkOk: true,
         auditRequired: auditRequired(env),
@@ -278,6 +292,7 @@ export async function handleRun({
         unknownLease,
         leaseExpired,
         leaseCompleted,
+        leaseCompleting,
         resumeUnresolved,
         conflictingIntent,
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
@@ -303,16 +318,35 @@ export async function handleRun({
       policyDigest,
       approver,
     });
+  } else if (started?.ok && started.completing) {
+    authorityStoreOk = true;
+    leaseCompleting = true;
+    admission = planAdmission({
+      sinkOk: true,
+      auditRequired: auditRequired(env),
+      leaseCompleting: true,
+      policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      policyDigest,
+      approver,
+    });
   } else if (
     started?.ok &&
     !started.completed &&
+    !started.completing &&
     typeof identity.rememberWallet === "function"
   ) {
     identity.rememberWallet({ lease_id: identity.lineage.lease_id });
   }
 
   const brokered =
-    sinkOk && !unknownLease && !(started && !started.ok) && !started?.completed
+    sinkOk &&
+    !unknownLease &&
+    !(started && !started.ok) &&
+    !started?.completed &&
+    !started?.completing
       ? commitRunAdmit(sink, {
         identity,
         seq,
@@ -337,6 +371,15 @@ export async function handleRun({
     staleEpoch = brokered.staleEpoch === true;
     leaseExpired = brokered.leaseExpired === true;
     leaseCompleted = brokered.leaseCompleted === true;
+    leaseCompleting = brokered.leaseCompleting === true;
+    if (leaseExpired && identity?.lineage?.lease_id) {
+      const auth = typeof sink.leases === "function" ? sink.leases() : null;
+      const ids =
+        typeof auth?.cone === "function"
+          ? auth.cone(identity.lineage.lease_id)
+          : [identity.lineage.lease_id];
+      killInFlight(ids);
+    }
     crossLeaseState = brokered.crossLeaseState;
     receipt = brokered.receipt;
     admission = brokered.admission;
@@ -347,6 +390,7 @@ export async function handleRun({
       unknownLease = false,
       leaseExpired = false,
       leaseCompleted = false,
+      leaseCompleting = false,
       staleEpoch = false,
     } = sinkOk
       ? renewOrDie({ sink, identity, seq, env })
@@ -390,6 +434,7 @@ export async function handleRun({
       staleEpoch,
       leaseExpired,
       leaseCompleted,
+      leaseCompleting,
       resumeUnresolved,
       conflictingIntent,
       crossLeaseState,
@@ -721,7 +766,26 @@ export async function handleRun({
     };
   }
 
-  const result = await exec(command, cwd ? { cwd } : {});
+  const ac = new AbortController();
+  const tracked = identity?.lineage?.lease_id
+    ? registerInFlight({
+        lease_id: identity.lineage.lease_id,
+        campaign_id: identity.lineage.campaign_id,
+        kill: () => {
+          try {
+            ac.abort();
+          } catch {
+            /* already aborted */
+          }
+        },
+      })
+    : null;
+  let result;
+  try {
+    result = await exec(command, cwd ? { cwd, signal: ac.signal } : { signal: ac.signal });
+  } finally {
+    unregisterInFlight(tracked);
+  }
   const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
     admitted: true,
     result,

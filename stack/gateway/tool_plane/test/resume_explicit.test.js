@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { commitLineageStart } from "../broker.js";
 import { stripStandingIntentFlags } from "../disposition.js";
 import { LEASE_CODE, LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
+import { inFlightCount, killInFlight } from "../../../shared/in_flight.js";
 
 function identity(session, extra = {}) {
   return new SessionIdentity({
@@ -354,6 +355,170 @@ test("completed wallet entry does not block mint; AXIS_NEW_WORK still a clean ro
     assert.equal(row.parent_lease_id, null);
     assert.equal(row.campaign_id, row.lease_id);
   });
+});
+
+test("empty wallet still refuses when the ledger has a live root for this identity", async () => {
+  await withSink(async ({ sink, fallback, env, dir }) => {
+    const first = await handleRun({
+      command: "echo a",
+      identity: identity("w1", env),
+      seq: 0,
+      sink,
+      fallback,
+      env,
+      exec: okExec,
+    });
+    const root = first.receipt.lease_id;
+    const id = identity("w1", env);
+    await writeFile(id.walletPath, JSON.stringify({ entries: {} }), "utf8");
+    const unset = await handleRun({
+      command: "echo no",
+      identity: identity("w2", env),
+      seq: 0,
+      sink,
+      fallback,
+      env,
+      exec: okExec,
+    });
+    assert.equal(unset.ran, false);
+    assert.equal(unset.event.admission.reason, "resume_unresolved");
+    assert.match(unset.mcpText, new RegExp(root));
+    const row = sink.leases().listResumableRoots({
+      user: "alice",
+      tenant: "t",
+      workspace: dir,
+    });
+    assert.ok(row.some((c) => c.lease_id === root));
+  });
+});
+
+test("a different user on the same ledger may mint while alice has a live root", async () => {
+  await withSink(async ({ sink, fallback, env }) => {
+    const first = await handleRun({
+      command: "echo a",
+      identity: identity("u1", env),
+      seq: 0,
+      sink,
+      fallback,
+      env,
+      exec: okExec,
+    });
+    const aliceRoot = first.receipt.lease_id;
+    const bob = await handleRun({
+      command: "echo b",
+      identity: identity("u2", { ...env, AXIS_USER: "bob" }),
+      seq: 0,
+      sink,
+      fallback,
+      env,
+      exec: okExec,
+    });
+    assert.equal(bob.ran, true);
+    assert.notEqual(bob.receipt.lease_id, aliceRoot);
+  });
+});
+
+test("AXIS_COMPLETE with a live child is COMPLETING, not COMPLETED", async () => {
+  await withSink(async ({ sink, fallback, env }) => {
+    const first = await handleRun({
+      command: "echo a",
+      identity: identity("k1", env),
+      seq: 0,
+      sink,
+      fallback,
+      env,
+      exec: okExec,
+    });
+    const root = first.receipt.lease_id;
+    const child = sink.applyLeaseCommand({
+      command_id: "mint:child-k",
+      op: LEASE_OP.mint,
+      lease_id: "child-k",
+      parent_lease_id: root,
+    });
+    assert.equal(child.ok, true);
+    const out = await handleRun({
+      command: "echo done",
+      identity: identity("k2", { ...env, AXIS_LEASE_ID: root }),
+      seq: 0,
+      sink,
+      fallback,
+      env: { ...env, AXIS_LEASE_ID: root, AXIS_COMPLETE: "1" },
+      exec: okExec,
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.admission.reason, "lease_completing");
+    assert.equal(sink.leases().get(root).state, LEASE_STATE.COMPLETING);
+    sink.applyLeaseCommand({
+      command_id: "rev-child-k",
+      op: LEASE_OP.revoke,
+      lease_id: "child-k",
+    });
+    sink.applyLeaseCommand({
+      command_id: "drain-child-k",
+      op: LEASE_OP.complete_drain,
+      lease_id: "child-k",
+    });
+    assert.equal(sink.leases().get(root).state, LEASE_STATE.COMPLETED);
+  });
+});
+
+test("kill-on-expiry aborts an in-flight exec for the expired root", async () => {
+  let now = 1_000;
+  await withSink(
+    async ({ sink, fallback, env }) => {
+      const first = await handleRun({
+        command: "echo a",
+        identity: identity("z1", env),
+        seq: 0,
+        sink,
+        fallback,
+        env,
+        exec: okExec,
+      });
+      const root = first.receipt.lease_id;
+      let aborted = false;
+      const hung = handleRun({
+        command: "sleep",
+        identity: identity("z2", { ...env, AXIS_LEASE_ID: root }),
+        seq: 0,
+        sink,
+        fallback,
+        env: { ...env, AXIS_LEASE_ID: root },
+        exec: async (_cmd, ctx = {}) =>
+          await new Promise((resolve) => {
+            const done = (timedOut) =>
+              resolve({
+                code: 1,
+                stdout: "",
+                stderr: "",
+                stderrRaw: "",
+                timedOut,
+                durationMs: 1,
+              });
+            if (ctx.signal) {
+              ctx.signal.addEventListener("abort", () => {
+                aborted = true;
+                done(true);
+              });
+            }
+          }),
+      });
+      const start = Date.now();
+      while (inFlightCount() === 0 && Date.now() - start < 2000) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(inFlightCount() > 0, "exec should register before expiry");
+      now = 1_100;
+      const ids = sink.leases().expireDueAll();
+      assert.ok(ids.includes(root));
+      killInFlight(ids);
+      const out = await hung;
+      assert.equal(aborted, true);
+      assert.equal(out.result.timedOut, true);
+    },
+    { ttlSec: 10, clock: () => now },
+  );
 });
 
 test("mid-run admits inside a short ttl never expire the acting root", async () => {

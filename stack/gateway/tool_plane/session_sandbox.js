@@ -150,8 +150,8 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
 
 /** Where an admitted command runs: the session sandbox, a refusal
  *  (high_assurance without a helper), or `host()` (host AXIS). */
-export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, host }) {
-  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath });
+export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, host, signal }) {
+  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath, signal });
   if (!profile.hostFallback) {
     return Promise.resolve(
       refusedResult("no_sandbox", "SANDBOX_PROFILE=high_assurance needs SANDBOX_SOCKET"),
@@ -205,7 +205,7 @@ export class SessionSandboxExecutor {
    * the policy file `policyPath` (unreadable or null: the ReadOnly floor). Same
    * result shape as runInSandbox.
    */
-  exec({ command, workspace, lease, policyPath = null, timeoutMs = 120_000, env = process.env }) {
+  exec({ command, workspace, lease, policyPath = null, timeoutMs = 120_000, env = process.env, signal }) {
     const dir = this.#leaseDir(lease, workspace);
     if (!dir) {
       return Promise.resolve(
@@ -221,7 +221,7 @@ export class SessionSandboxExecutor {
     }
     const startedAt = Date.now();
     return this.#serial(() =>
-      this.#run({ leaseId: lease.lease_id, dir, command, policy, timeoutMs, env, startedAt }),
+      this.#run({ leaseId: lease.lease_id, dir, command, policy, timeoutMs, env, startedAt, signal }),
     );
   }
 
@@ -239,7 +239,7 @@ export class SessionSandboxExecutor {
     return null;
   }
 
-  async #run({ leaseId, dir, command, policy, timeoutMs, env, startedAt }) {
+  async #run({ leaseId, dir, command, policy, timeoutMs, env, startedAt, signal }) {
     let sandbox;
     try {
       sandbox = await this.#sandbox();
@@ -257,6 +257,7 @@ export class SessionSandboxExecutor {
         cwd: dir,
         policy,
         timeoutMs,
+        signal,
       });
     } catch (e) {
       if (DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);

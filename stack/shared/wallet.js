@@ -5,8 +5,9 @@
 // Gateway wallet: last-used lineage roots for (user × tenant × workspace).
 // Freeze: pointer only. Not STATE, Not a grant, not epoch, not a handle.
 // Lives beside AUDIT_DB. Broker lookup still decides if the root may act.
-// v1 discovery is this list, not every ledger root. Resume never attaches
-// from a wallet hit; the list only seeds the offer / fail-closed candidate set.
+// Ledger listResumableRoots is the fail-closed set for this identity on this
+// db. Wallet last-N still seeds extra names. Resume never attaches from a
+// wallet hit.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, parse as parsePath, resolve } from "node:path";

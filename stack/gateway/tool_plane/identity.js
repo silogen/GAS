@@ -128,7 +128,8 @@ export class SessionIdentity {
     };
   }
 
-  /** Wallet-seeded roots for this user×tenant×workspace. Not a grant. */
+  /** Wallet last-N roots for this user×tenant×workspace. Not a grant.
+   *  Ledger `listResumableRoots` is the fail-closed set. */
   walletCandidates() {
     if (!this.walletPath) return [];
     return walletListCandidates(this.walletPath, this.walletKey);
