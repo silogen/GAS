@@ -22,8 +22,8 @@ export HALO_TOOLS="${HALO_TOOLS:-$HOME/halo-toolchain}"
 export GOPATH="$HALO_TOOLS/gopath"
 export GOCACHE="$HALO_TOOLS/gocache"
 export GOMODCACHE="$HALO_TOOLS/gopath/pkg/mod"
-# Keep a Rust toolchain the machine already has (setup.sh treats a cargo on PATH
-# as "Rust present"; pointing RUSTUP_HOME at an empty dir breaks that rustup).
+# Keep a Rust toolchain the machine already has: pointing RUSTUP_HOME at an
+# empty dir breaks that rustup. CARGO_HOME then stays unset.
 if [ -n "${RUSTUP_HOME:-}" ] || { [ ! -d "$HALO_TOOLS/rustup" ] && command -v rustup >/dev/null 2>&1; }; then
   :
 else

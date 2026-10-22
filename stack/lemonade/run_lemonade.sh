@@ -130,7 +130,7 @@ names = {d.get("model_loaded")} | {m.get("model_name") for m in d.get("all_model
 sys.exit(0 if sys.argv[1] in names else 1)' "$LEMON_MODEL"; then
   say "$LEMON_MODEL already loaded; leaving it as it is"
   say "READY"
-  echo "ANTHROPIC_BASE_URL=http://127.0.0.1:$LEMONADE_PORT"
+  echo "ANTHROPIC_BASE_URL=http://$LEMONADE_HOST:$LEMONADE_PORT"
   echo "LEMON_MODEL=$LEMON_MODEL"
   exit 0
 fi
