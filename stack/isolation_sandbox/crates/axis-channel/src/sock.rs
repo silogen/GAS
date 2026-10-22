@@ -102,7 +102,13 @@ mod tests {
         let link = root.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = bind_private(&link.join("mint.sock")).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        // O_DIRECTORY|O_NOFOLLOW on a symlink is ELOOP on some kernels and
+        // ENOTDIR on others (Ubuntu 24+/GitHub ubuntu-latest). Both refuse.
+        let errno = err.raw_os_error();
+        assert!(
+            errno == Some(libc::ELOOP) || errno == Some(libc::ENOTDIR),
+            "symlink parent must fail closed, got {err}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
