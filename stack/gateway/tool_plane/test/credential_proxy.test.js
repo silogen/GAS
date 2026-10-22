@@ -10,8 +10,10 @@ import { readFileSync } from "node:fs";
 import { GITHUB_CREDENTIAL_HANDLE } from "../../../shared/effect_grant.js";
 import {
   CredentialVault,
+  INVALIDATE_INSTALLATION_TOKEN_PATH,
   PROXY_TLS_HOST,
   TEST_TICKET,
+  invalidateInstallationTokenHttp,
   isProxyTlsHost,
   issueTicketHttp,
   resolveApplyTicket,
@@ -70,6 +72,9 @@ test("PROXY_TLS_HOST is a compile-time github.com with no env override", () => {
     assert.doesNotMatch(src, /GATEWAY_PROXY_TLS|ALLOWED_HOST|PROXY_ALLOW|TLS_HOST_OVERRIDE/);
     const serverSrc = readFileSync(new URL("../../../scripts/credential_proxy_server.mjs", import.meta.url), "utf8");
     assert.doesNotMatch(serverSrc, /lookup|ALLOWED_HOST|PROXY_ALLOW|pipeUpstream/);
+    assert.doesNotMatch(serverSrc, /process\.env\.GITHUB_PAT/);
+    assert.match(serverSrc, /readGithubAppConfig/);
+    assert.match(serverSrc, /No GITHUB_PAT fallback/);
   } finally {
     delete process.env.GATEWAY_PROXY_TLS_HOST;
     delete process.env.CREDENTIAL_PROXY_ALLOW;
@@ -179,6 +184,42 @@ test("same bearer ticket swaps on two github.com hops until revoke", async () =>
     await revokeTicketHttp(proxy.ticketSock, issued.ticket);
     assert.equal(await proxyHop(proxy, issued.ticket, "/tls/github.com/info/refs"), 401);
     assert.deepEqual(seen, ["github.com", "github.com"]);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("tickets follow a reminted handle secret", () => {
+  const vault = new CredentialVault();
+  vault.put(GITHUB_CREDENTIAL_HANDLE, "tok1");
+  const issued = vault.issueTicket(GITHUB_CREDENTIAL_HANDLE);
+  assert.equal(vault.redeem(issued.ticket).secret, "tok1");
+  vault.put(GITHUB_CREDENTIAL_HANDLE, "tok2");
+  assert.equal(vault.redeem(issued.ticket).secret, "tok2");
+});
+
+test("invalidate-installation-token is absent without a minter", async () => {
+  const proxy = await startCredentialProxy({ secret: "tok" });
+  try {
+    const out = await invalidateInstallationTokenHttp(proxy.ticketSock);
+    assert.equal(out.ok, false);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("invalidate-installation-token does not return the secret", async () => {
+  const proxy = await startCredentialProxy({
+    secret: "ghs_standing",
+    minter: {
+      invalidate: async () => ({ ok: true, reason: null }),
+    },
+  });
+  try {
+    const out = await invalidateInstallationTokenHttp(proxy.ticketSock);
+    assert.equal(out.ok, true);
+    assert.equal(JSON.stringify(out).includes("ghs_standing"), false);
+    assert.equal(INVALIDATE_INSTALLATION_TOKEN_PATH, "/invalidate-installation-token");
   } finally {
     await proxy.close();
   }

@@ -2,14 +2,23 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Standing secrets live here, not in the gateway Node env. The grant names a
-// handle; apply issues a short-lived synthetic ticket; git uses that ticket.
-// This process swaps ticket -> secret on the HTTP hop. Returning the secret
-// to the caller is not an API. Same-uid extra process is not Q3 isolation.
+// Installation-token material lives here, not in the gateway Node env. The
+// grant names a handle; apply issues a short-lived synthetic ticket; git uses
+// that ticket. This process swaps ticket -> current vault secret on the HTTP
+// hop. Returning the secret to the caller is not an API. Same-uid extra
+// process is not Q3 isolation and not "no standing credential" — the App
+// private key is still standing.
 //
-// /ticket and /revoke are unix-socket (mode 0600) only. The git hop is TCP
-// loopback /tls/github.com. A ticket is a bearer for its TTL: redeem does
-// not authenticate the git child. Exit-revoke is best-effort; TTL is the bound.
+// Fetch and push share one installation token (contents:write on the read
+// leg is a choice). Ticketed 401 remints once per hop; a second 401 refuses
+// (no spin). Anonymous 401 is git's first Basic probe and does not remint.
+// 403/404 is out of scope and does not remint. A mint failure refuses the
+// in-flight request; it does not forward anonymously or with a stale secret.
+//
+// /ticket, /revoke, and /invalidate-installation-token are unix-socket
+// (mode 0600) only. The git hop is TCP loopback /tls/github.com. A ticket is
+// a bearer for its TTL; redeem reads the current handle secret so remint
+// updates in-flight hops. Exit-revoke is best-effort; TTL is the bound.
 
 import http from "node:http";
 import https from "node:https";
@@ -65,7 +74,7 @@ export class CredentialVault {
     this.#gc();
     let ticket = `tkt_${randomBytes(24).toString("hex")}`;
     if (ticket === secret) ticket = `tkt_${randomBytes(24).toString("hex")}`;
-    this.#tickets.set(ticket, { handle: h, secret, exp: Date.now() + this.#ttlMs });
+    this.#tickets.set(ticket, { handle: h, exp: Date.now() + this.#ttlMs });
     return { ok: true, reason: null, ticket, handle: h };
   }
 
@@ -78,7 +87,9 @@ export class CredentialVault {
       this.#tickets.delete(t);
       return { ok: false, reason: "expired_ticket", secret: null };
     }
-    return { ok: true, reason: null, secret: row.secret, handle: row.handle };
+    const secret = this.#secrets.get(row.handle);
+    if (!secret) return { ok: false, reason: "unknown_handle", secret: null };
+    return { ok: true, reason: null, secret, handle: row.handle };
   }
 
   revoke(ticket) {
@@ -95,7 +106,7 @@ export class CredentialVault {
   }
 }
 
-/** Rewrite Authorization so the outbound hop carries the standing secret. */
+/** Rewrite Authorization so the outbound hop carries the current vault secret. */
 export function swapAuthHeader(authorization, vault) {
   if (!authorization || !vault) return null;
   const raw = String(authorization);
@@ -147,6 +158,120 @@ function hopSafeHeaders(reqHeaders, { host, authorization }) {
   if (host) out.host = host;
   if (authorization) out.authorization = authorization;
   return out;
+}
+
+const MAX_HOP_BODY = 32 * 1024 * 1024;
+export const HOP_TIMEOUT_MS = 120_000;
+export const INVALIDATE_INSTALLATION_TOKEN_PATH = "/invalidate-installation-token";
+const MINT_REFUSE_STATUS = 502;
+
+function readHopBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let n = 0;
+    req.on("data", (c) => {
+      n += c.length;
+      if (n > MAX_HOP_BODY) {
+        reject(new Error("body_too_large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+export function gitHttpsUpstream(spec) {
+  return new Promise((resolve) => {
+    const payload = spec.body && spec.body.length ? spec.body : null;
+    const streamTo = spec.streamTo;
+    const req = https.request(
+      {
+        protocol: spec.protocol || "https:",
+        hostname: spec.hostname,
+        port: spec.port || 443,
+        path: spec.path,
+        method: spec.method || "GET",
+        headers: spec.headers,
+      },
+      (res) => {
+        const headers = { ...res.headers };
+        delete headers.connection;
+        const status = res.statusCode || 0;
+        // 401 is buffered: hopWithRemint may remint and replay. Anything else
+        // streams so a pack fetch does not sit in the proxy heap.
+        if (status !== 401 && streamTo && !streamTo.headersSent) {
+          delete headers["transfer-encoding"];
+          streamTo.writeHead(status, headers);
+          res.pipe(streamTo);
+          res.on("end", () => resolve({ status, headers, body: Buffer.alloc(0), streamed: true }));
+          res.on("error", () => resolve({ status: 502, headers: {}, body: Buffer.alloc(0) }));
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({ status, headers, body: Buffer.concat(chunks) });
+        });
+      },
+    );
+    req.on("error", () => resolve({ status: 502, headers: {}, body: Buffer.alloc(0) }));
+    req.setTimeout(HOP_TIMEOUT_MS, () => req.destroy(new Error("timeout")));
+    req.end(payload);
+  });
+}
+
+function writeHop(res, out) {
+  const headers = { ...(out?.headers || {}) };
+  delete headers.connection;
+  delete headers["transfer-encoding"];
+  const body = out?.body || Buffer.alloc(0);
+  headers["content-length"] = body.length;
+  res.writeHead(out?.status || 502, headers);
+  res.end(body);
+}
+
+function mintRefuse(reason) {
+  const text = `${String(reason || "github_app_mint")}\n`;
+  return {
+    status: MINT_REFUSE_STATUS,
+    headers: { "content-type": "text/plain", "content-length": Buffer.byteLength(text) },
+    body: Buffer.from(text),
+  };
+}
+
+/** Ticketed 401 remints once, then refuse. Anonymous 401 does not remint. */
+export async function hopWithRemint({
+  vault,
+  handle,
+  minter,
+  requestUpstream,
+  spec,
+  body,
+  authorizationHeader,
+  streamTo,
+} = {}) {
+  let authorization = swapAuthHeader(authorizationHeader, vault);
+  if (authorizationHeader && !authorization) {
+    return { status: 401, headers: {}, body: Buffer.alloc(0) };
+  }
+  const upstream = requestUpstream || gitHttpsUpstream;
+  let reminted = false;
+  for (;;) {
+    const headers = hopSafeHeaders(spec.headers, { host: spec.hostname, authorization });
+    const out = await upstream({ ...spec, headers, body, method: spec.method, streamTo });
+    if (out?.streamed) return out;
+    const status = out?.status || 0;
+    if (status !== 401 || reminted || !minter || !authorization) return out;
+    reminted = true;
+    const minted = await minter.mint({ force: true });
+    if (!minted?.ok || !minted.token) return mintRefuse(minted?.reason);
+    vault.put(handle, minted.token);
+    authorization = swapAuthHeader(authorizationHeader, vault);
+    if (!authorization) return mintRefuse("github_app_mint");
+  }
 }
 
 function sendJson(res, status, body) {
@@ -247,33 +372,79 @@ async function handleRevoke(req, res, vault) {
   sendJson(res, 200, { ok: true });
 }
 
-function handleProxy(req, res, vault, pipeUpstreamFn) {
+function handleProxy(req, res, vault, pipeUpstreamFn, hop = {}) {
+  const tls = String(req.url || "").match(/^\/tls\/([^/]+)(\/.*)?$/);
+  if (!tls) {
+    res.writeHead(404);
+    res.end();
+    return null;
+  }
+  const host = tls[1];
+  if (!isProxyTlsHost(host)) {
+    res.writeHead(403);
+    res.end();
+    return null;
+  }
+  const rest = tls[2] || "/";
+  const spec = {
+    protocol: "https:",
+    hostname: PROXY_TLS_HOST,
+    port: 443,
+    path: rest,
+    method: req.method,
+    headers: req.headers,
+  };
+  if (hop.minter || hop.requestUpstream) {
+    if (!req.headers.authorization) {
+      // Git's first Basic probe has no ticket. No remint, nothing to replay.
+      pipeUpstreamFn(req, res, {
+        ...spec,
+        headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: null }),
+      });
+      return null;
+    }
+    const swapped = swapAuthHeader(req.headers.authorization, vault);
+    if (!swapped) {
+      res.writeHead(401);
+      res.end();
+      return null;
+    }
+    return (async () => {
+      let body = Buffer.alloc(0);
+      try {
+        body = await readHopBody(req);
+      } catch {
+        if (!res.headersSent) {
+          res.writeHead(413, { "content-type": "text/plain" });
+          res.end("body_too_large\n");
+        }
+        return;
+      }
+      const out = await hopWithRemint({
+        vault,
+        handle: hop.handle,
+        minter: hop.minter,
+        requestUpstream: hop.requestUpstream,
+        spec,
+        body,
+        authorizationHeader: req.headers.authorization,
+        streamTo: hop.requestUpstream ? null : res,
+      });
+      if (out?.streamed) return;
+      writeHop(res, out);
+    })();
+  }
   const swapped = swapAuthHeader(req.headers.authorization, vault);
   if (req.headers.authorization && !swapped) {
     res.writeHead(401);
     res.end();
-    return;
+    return null;
   }
-  const tls = String(req.url || "").match(/^\/tls\/([^/]+)(\/.*)?$/);
-  if (tls) {
-    const host = tls[1];
-    if (!isProxyTlsHost(host)) {
-      res.writeHead(403);
-      res.end();
-      return;
-    }
-    const rest = tls[2] || "/";
-    pipeUpstreamFn(req, res, {
-      protocol: "https:",
-      hostname: PROXY_TLS_HOST,
-      port: 443,
-      path: rest,
-      headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: swapped }),
-    });
-    return;
-  }
-  res.writeHead(404);
-  res.end();
+  pipeUpstreamFn(req, res, {
+    ...spec,
+    headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: swapped }),
+  });
+  return null;
 }
 
 function ticketSockPath() {
@@ -283,7 +454,7 @@ function ticketSockPath() {
   return join(tmpdir(), `gas-cred-${randomBytes(8).toString("hex")}.sock`);
 }
 
-function listenTicket(vault) {
+function listenTicket(vault, { minter } = {}) {
   const path = ticketSockPath();
   if (process.platform !== "win32") {
     try {
@@ -298,6 +469,25 @@ function listenTicket(vault) {
       return;
     }
     const url = String(req.url || "");
+    if (
+      url === INVALIDATE_INSTALLATION_TOKEN_PATH ||
+      url.startsWith(`${INVALIDATE_INSTALLATION_TOKEN_PATH}?`)
+    ) {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { ok: false, reason: "method" });
+        return;
+      }
+      if (!minter) {
+        sendJson(res, 404, { ok: false, reason: "not_found" });
+        return;
+      }
+      Promise.resolve(minter.invalidate())
+        .then((out) => sendJson(res, out?.ok ? 200 : 403, { ok: Boolean(out?.ok), reason: out?.reason || null }))
+        .catch(() => {
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
+        });
+      return;
+    }
     const route = url === "/revoke" || url.startsWith("/revoke?") ? handleRevoke : handleTicket;
     if (url === "/ticket" || url.startsWith("/ticket?") || url === "/revoke" || url.startsWith("/revoke?")) {
       route(req, res, vault).catch(() => {
@@ -327,12 +517,15 @@ export function startCredentialProxy({
   port = 0,
   ttlMs = TICKET_TTL_MS,
   pipeUpstream: pipeUpstreamFn = pipeUpstream,
+  minter = null,
+  requestUpstream = null,
 } = {}) {
   const vault = new CredentialVault({ ttlMs });
   const put = vault.put(handle, secret);
   if (!put.ok) {
     return Promise.reject(new Error(put.reason || "invalid_handle"));
   }
+  const hop = { minter, handle, requestUpstream };
   const gitServer = http.createServer((req, res) => {
     if (req.method === "CONNECT") {
       res.writeHead(405);
@@ -344,12 +537,20 @@ export function startCredentialProxy({
       sendJson(res, 403, { ok: false, reason: "gateway_only" });
       return;
     }
-    handleProxy(req, res, vault, pipeUpstreamFn);
+    const pending = handleProxy(req, res, vault, pipeUpstreamFn, hop);
+    if (pending && typeof pending.then === "function") {
+      pending.catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end();
+        }
+      });
+    }
   });
   return new Promise((resolve, reject) => {
     gitServer.once("error", reject);
     gitServer.listen(port, host, () => {
-      listenTicket(vault).then(
+      listenTicket(vault, { minter }).then(
         (ticket) => {
           const addr = gitServer.address();
           const url = `http://${host}:${addr.port}`;
@@ -409,7 +610,7 @@ function ticketRequest(ticketSock, path, payload) {
         res.on("end", () => {
           try {
             const json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-            if (path === "/revoke") {
+            if (path === "/revoke" || path === INVALIDATE_INSTALLATION_TOKEN_PATH) {
               resolve({ ok: res.statusCode === 200, reason: json.reason || null });
               return;
             }
@@ -440,6 +641,10 @@ export function issueTicketHttp(ticketSock, handle) {
 
 export function revokeTicketHttp(ticketSock, ticket) {
   return ticketRequest(ticketSock, "/revoke", { ticket: String(ticket || "") });
+}
+
+export function invalidateInstallationTokenHttp(ticketSock) {
+  return ticketRequest(ticketSock, INVALIDATE_INSTALLATION_TOKEN_PATH, {});
 }
 
 export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = false } = {}) {

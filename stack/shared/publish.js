@@ -10,7 +10,9 @@
 // later push re-hashes the gateway copy against that manifest (substitution,
 // not a re-read of the live workspace). The grant commit is hash-object +
 // private index of those verified bytes — not `git add` of the shared tree.
-// Fetch/push use the grant URL, not a shared remote name. Git push is
+// Catalog dest.repo is owner/name. Fetch/push build https://github.com/${nwo}.git
+// at the git call sites so insteadOf can fire. GATEWAY_PUBLISH_REPO, if set,
+// must agree with that nwo (refusal, not a dest rewrite). Git push is
 // EffectGrant adapter one: freeze → manifest, dest tip → precondition,
 // commit-tree → commit_sha (verification-grade, re-derivable), apply
 // CAS-pushes with --force-with-lease=<ref>:<precondition> (explicit expect).
@@ -22,7 +24,9 @@
 // (apply_receipt.status=applied). Stale dest and remote reject both spend
 // the slot and do not land; replay of those rows is not "Everything up-to-date".
 // (GATEWAY_APPROVER / grant.approval). apply presents a handle and a
-// synthetic ticket; the standing PAT is not in this process. Q3 isolation
+// synthetic ticket. Dest pin is misuse control (wrong GitHub repo), not an
+// exfil control: frozen bytes are hashed, not inspected. Fetch and push share
+// one installation token, so the read leg carries contents:write. Q3 isolation
 // (unreachable stamper credential) is not this hop.
 
 import { execFileSync } from "node:child_process";
@@ -45,6 +49,7 @@ import { interpretDestFetch, interpretPushPorcelain, githubPushForward, injectEg
 import { APPLY_STATUS, EFFECT_TYPE, GITHUB_CREDENTIAL_HANDLE, grantExpired } from "./effect_grant.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "./credential_proxy.js";
 import { ENVELOPE } from "./envelope_policy.js";
+import { gitRemoteForCatalogRepo, publishRepoAgrees } from "./github_app_token.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
 const SAFE_DEST = /^[A-Za-z0-9._/@:+~-]+$/;
@@ -70,10 +75,15 @@ export function githubEgressItem(egress) {
   return egress.find((item) => item && item.audience === "github") || null;
 }
 
-/** Catalog/operator dest. Empty field → fail closed. */
+/** Catalog dest. GATEWAY_PUBLISH_REPO, if set, must agree; it is not a dest source. */
 export function publishDestFrom(lease, env = process.env) {
   const item = githubEgressItem(lease?.egress);
-  const repo = String(env.GATEWAY_PUBLISH_REPO || item?.repo || "").trim();
+  const catalogRepo = String(item?.repo || "").trim();
+  const envRepo = String(env.GATEWAY_PUBLISH_REPO || "").trim();
+  if (!publishRepoAgrees(catalogRepo, envRepo)) {
+    return { ok: false, reason: "publish_repo_mismatch", repo: "", remote: "", ref: "" };
+  }
+  const repo = catalogRepo;
   const remote = String(env.GATEWAY_PUBLISH_REMOTE || item?.remote || "").trim();
   const ref = String(env.GATEWAY_PUBLISH_REF || item?.ref || "").trim();
   if (!repo || !remote || !ref) {
@@ -438,7 +448,7 @@ export async function buildPublishCommit({
   const tipRef = destTipRef(command_id);
   const fetched = await fetchDest({
     cwd: repoDir,
-    remote: dest.repo,
+    remote: gitRemoteForCatalogRepo(dest.repo),
     ref: dest.ref,
     tipRef,
   });
@@ -541,7 +551,7 @@ export async function pushGrantedSha({
     forward: (ticket) =>
       (egressForward || githubPushForward)(ticket, {
         cwd: repoDir,
-        remote: grant.repo,
+        remote: gitRemoteForCatalogRepo(grant.repo),
         ref: grant.ref,
         sha: grant.commit_sha,
         expected_old: grant.precondition,
