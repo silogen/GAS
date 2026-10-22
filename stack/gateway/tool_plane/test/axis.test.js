@@ -88,6 +88,13 @@ test("redactCommand masks credentials in HTTP headers, -u and URLs", () => {
     redactCommand("echo gho_abcdefghijklmnopqrstuvwxyz12 ghp_abcdefghijklmnopqrstuvwxyz12"),
     /<redacted-github-token>/,
   );
+  // Documented 2024 installation-token shape (not a live mint): ghs_<app id>_<JWT>
+  const minted = "ghs_123456_eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhcHAifQ.sig";
+  const mintedOut = redactCommand(`echo ${minted}`);
+  assert.match(mintedOut, /<redacted-github-token>/);
+  assert.equal(mintedOut.includes("eyJ"), false);
+  assert.equal(mintedOut.includes("123456"), false);
+  assert.equal(redactCommand("echo ghs_short"), "echo ghs_short");
   assert.equal(redactCommand("curl http://localhost:8080/x"), "curl http://localhost:8080/x");
   assert.equal(redactCommand("tar -uf a.tar b"), "tar -uf a.tar b");
 });
