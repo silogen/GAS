@@ -232,7 +232,7 @@ func extract(archive []byte, dest, reuse string) (Result, error) {
 				res.Skipped = append(res.Skipped, h.Name+" (refused)")
 				continue
 			}
-			if reuse != "" {
+			if reuse != "" && !crossesLink(reuse, parts) {
 				var linked bool
 				linked, err = reuseOrWrite(filepath.Join(append([]string{reuse}, parts...)...), target, tr, h)
 				if linked {

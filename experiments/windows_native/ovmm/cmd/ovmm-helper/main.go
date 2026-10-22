@@ -249,6 +249,9 @@ func (h *helper) dispatch(raw json.RawMessage) (string, map[string]any, error) {
 		h.mu.Lock()
 		handles := []any{}
 		for _, s := range h.sandboxes {
+			if s == nil {
+				continue // still booting
+			}
 			handles = append(handles, s.handle)
 		}
 		h.mu.Unlock()
@@ -294,6 +297,11 @@ func (h *helper) create(spec createSpec) (map[string]any, error) {
 		if source, err = h.workspaceSource(spec.WorkspaceSource); err != nil {
 			return nil, err
 		}
+		// The runner only imports into a named subdirectory of the workspace;
+		// the gateway always boots empty and imports each lease itself.
+		if !spec.EmptyWorkspace {
+			return nil, invalid("workspace_source requires empty_workspace on this helper")
+		}
 	}
 	h.mu.Lock()
 	if len(h.sandboxes) >= *maxSessions {
@@ -306,15 +314,6 @@ func (h *helper) create(spec createSpec) (map[string]any, error) {
 
 	started := time.Now()
 	g, err := guest.Boot(h.img, filepath.Join(h.vms, id))
-	if err == nil && source != "" && !spec.EmptyWorkspace {
-		var archive []byte
-		if archive, _, err = hostfs.Pack(source, uint64(*maxBytes)); err == nil {
-			_, err = g.Import("", archive)
-		}
-		if err != nil {
-			g.Close()
-		}
-	}
 	if err != nil {
 		h.mu.Lock()
 		delete(h.sandboxes, id)

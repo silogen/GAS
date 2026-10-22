@@ -29,8 +29,8 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 	steps := []struct{ name, cmd string }{
 		{"first_call", "uname -r; pwd"},
 		{"apply_patch", "cd flask && git apply --whitespace=nowarn - <<'PATCH'\n" + string(patch) + "PATCH\ngit diff --stat"},
-		{"run_tests", "./run_tests.sh flask tests/test_blueprints.py 2>&1 | tail -2"},
-		{"run_tests_again", "./run_tests.sh flask tests/test_blueprints.py 2>&1 | tail -1"},
+		{"run_tests", "set -o pipefail; ./run_tests.sh flask tests/test_blueprints.py 2>&1 | tail -2"},
+		{"run_tests_again", "set -o pipefail; ./run_tests.sh flask tests/test_blueprints.py 2>&1 | tail -1"},
 	}
 	for i := 0; i < 5; i++ {
 		steps = append(steps, struct{ name, cmd string }{fmt.Sprintf("small_%d", i), "cd flask && git status --short | head -3"})

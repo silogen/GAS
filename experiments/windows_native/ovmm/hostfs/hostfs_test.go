@@ -200,6 +200,29 @@ func TestSwapInLinksOnlyUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestSwapInDoesNotLinkThroughLinkedParent(t *testing.T) {
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "x"), []byte("secret"), 0o644)
+	src := filepath.Join(t.TempDir(), "lease")
+	os.MkdirAll(src, 0o755)
+	if err := os.Symlink(outside, filepath.Join(src, "d")); err != nil {
+		t.Skip("cannot create symlinks here:", err)
+	}
+	res, discard, err := SwapIn(archive(t, entry{name: "d/x", body: "secret"}), src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discard()
+	in, err := os.Lstat(filepath.Join(src, "d", "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := os.Lstat(filepath.Join(outside, "x"))
+	if os.SameFile(in, out) || res.Phases["linked_files"] != 0 {
+		t.Errorf("d/x linked to the file outside the lease (linked=%d)", res.Phases["linked_files"])
+	}
+}
+
 func TestSyncInPlaceMatchesSwapIn(t *testing.T) {
 	host := map[string]string{"old.txt": "old", "same.txt": "same", "inbox/msg": "m", ".git/config": "host",
 		".git/HEAD": "ref: main", "gone/x.txt": "x", "d/edited.txt": "before", ".claude/settings.json": "host"}
