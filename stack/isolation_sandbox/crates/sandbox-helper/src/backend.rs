@@ -1279,8 +1279,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn bind_private_replaces_an_existing_socket_via_rename_not_unlink_bind() {
+    #[tokio::test]
+    async fn bind_private_replaces_an_existing_socket_via_rename_not_unlink_bind() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("sbx-bind-rename-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
