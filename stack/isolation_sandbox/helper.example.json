@@ -10,6 +10,7 @@
   "idle_timeout_ms": 1800000,
   "boot_timeout_ms": 20000,
   "max_timeout_ms": 900000,
+  "harness_http_unix": "/tmp/axis-channel/http.sock",
   "backend": {
     "kind": "firecracker",
     "firecracker_bin": "/opt/session-sandbox/firecracker",
@@ -20,6 +21,7 @@
     "vcpus": 2,
     "mem_mib": 1024,
     "workspace_size_mib": 2048,
+    "harness_size_mib": 512,
     "snapshot_template": true,
     "jail": { "bwrap": "/usr/bin/bwrap" }
   }

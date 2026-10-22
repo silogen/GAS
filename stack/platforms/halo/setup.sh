@@ -73,6 +73,17 @@ if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/de
   echo "$AXIS_REPO $AXIS_REF" > "$HALO_TOOLS/bin/.axis-ref"
 else say "AXIS present ($($HALO_TOOLS/bin/axis --version 2>/dev/null))"; fi
 
+# --- axis-channel (SCM_RIGHTS mint + LD_PRELOAD) ---------------------------
+say "building axis-channel"
+( cd "$CSI/isolation_sandbox" && cargo build --release -p axis-channel )
+cp "$CSI/isolation_sandbox/target/release/axis-channel" "$HALO_TOOLS/bin/axis-channel"
+if [ ! -f "$CSI/isolation_sandbox/target/release/libaxis_channel.so" ]; then
+  echo "FAIL: libaxis_channel.so was not built (need gcc)" >&2
+  exit 1
+fi
+cp "$CSI/isolation_sandbox/target/release/libaxis_channel.so" "$HALO_TOOLS/bin/libaxis_channel.so"
+chmod 755 "$HALO_TOOLS/bin/axis-channel" "$HALO_TOOLS/bin/libaxis_channel.so"
+
 # --- lemonade-sdk (public, fallback build source) --------------------------
 [ -d "$HALO_TOOLS/repos/lemonade-sdk/.git" ] || \
   git clone https://github.com/lemonade-sdk/lemonade.git "$HALO_TOOLS/repos/lemonade-sdk" || true

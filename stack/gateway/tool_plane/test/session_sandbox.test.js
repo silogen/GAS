@@ -18,6 +18,7 @@ import {
   refusedResult,
   routeExec,
   sandboxProfile,
+  harnessLaunchFromEnv,
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
 import { ensureLeaseWorkspace } from "../../../shared/state_namespace.js";
@@ -41,6 +42,10 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
       handle: { sandbox_id: id },
       bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
+      startHarness: async (spec) => {
+        calls.push(["start_harness", spec?.argv?.[0], spec?.wait]);
+        return { pid: 9, uid: 10000, waited: Boolean(spec?.wait), exit_code: spec?.wait ? 0 : null, stdout: "", stderr: "" };
+      },
       exec: async ({ command, cwd, policy, limits }) => {
         calls.push(["exec", id, command, cwd, policy]);
         calls.execLimits.push(limits);
@@ -474,6 +479,7 @@ test("syncLease surfaces pack-walk export_escape, not a generic tar error", asyn
 test("high_assurance refuses a weaker sandbox and one that is not enforcing", async () => {
   for (const [opts, pattern] of [
     [{ backend: "oci", assurance: "low" }, /assurance low\) is not high/],
+    [{ backend: "oci", assurance: "high", enforcing: true }, /guest cannot raise assurance/],
     [{ backend: "firecracker", assurance: "high", enforcing: false }, /does not report AXIS enforcing/],
   ]) {
     const root = stateRoot();
@@ -497,6 +503,42 @@ test("production refuses a helper that does not redeem receipts with the broker"
   const ran = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
   assert.equal(ran.code, 0);
   assert.equal(only(calls, "exec").length, 1);
+});
+
+test("HARNESS_IN_VM starts the guest harness on warm, not wrap_agent_axis", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, {}, fakeFactory());
+  ex.harnessInVm = true;
+  ex.harnessLaunch = {
+    argv: ["/usr/local/bin/axis-channel", "messages-probe"],
+    wait: true,
+    timeoutMs: 15000,
+    env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
+  };
+  await ex.warm();
+  assert.deepEqual(only(calls, "create"), [["create", path.resolve(root), true]]);
+  assert.deepEqual(only(calls, "start_harness"), [["start_harness", "/usr/local/bin/axis-channel", false]]);
+  assert.equal(only(calls, "exec").length, 0);
+});
+
+test("default HARNESS_IN_VM argv is the uid-10000 messages-probe", () => {
+  const launch = harnessLaunchFromEnv({});
+  assert.deepEqual(launch.argv, ["/usr/local/bin/axis-channel", "messages-probe"]);
+  assert.equal(launch.wait, false);
+  assert.equal(launch.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:13400");
+});
+
+test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP child", () => {
+  const launch = harnessLaunchFromEnv({
+    HARNESS_ARGV: JSON.stringify(["/harness/bin/claude", "-p", "hi"]),
+    GATEWAY_MCP_TOKEN: "tok",
+    ANTHROPIC_API_KEY: "sk-ant-real-host-key",
+  });
+  assert.equal(launch.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:13400");
+  assert.equal(launch.env.ANTHROPIC_API_KEY, "sk-ant-guest-proxy");
+  assert.equal(launch.wait, false);
+  assert.match(launch.mcpJson, /"type":"http"/);
+  assert.doesNotMatch(launch.mcpJson, /"command"/);
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {

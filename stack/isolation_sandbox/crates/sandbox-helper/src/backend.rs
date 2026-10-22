@@ -11,7 +11,7 @@ use std::{
     io::Write,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -19,8 +19,8 @@ use std::{
 };
 
 use sandbox_protocol::{
-    read_json_line, ImageRef, RunnerTemplateReady, GUEST_TOOL_GID, GUEST_TOOL_UID,
-    RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
+    read_json_line, ImageRef, RunnerTemplateReady, GUEST_HARNESS_GID, GUEST_HARNESS_UID,
+    GUEST_TOOL_GID, GUEST_TOOL_UID, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
 use serde_json::json;
 use tokio::{
@@ -50,6 +50,8 @@ const TEMPLATE_BOOT_ARGS: &str = "sandbox.snapshot=template clearcpuid=519";
 // snapshot at its own drives and vsock socket.
 const WORKSPACE_DRIVE: &str = "workspace.ext4";
 const TOKEN_DRIVE: &str = "token.img";
+/// Read-only harness tree. Firecracker `is_read_only: true`; guest mounts `ro`.
+const HARNESS_DRIVE: &str = "harness.ext4";
 const VSOCK_SOCKET: &str = "vsock.sock";
 const API_TIMEOUT: Duration = Duration::from_secs(60);
 // Where a jailed Firecracker sees its files (see `firecracker_command`).
@@ -72,6 +74,8 @@ pub struct LaunchRequest<'a> {
     pub token: &'a str,
     pub workspace_source: Option<&'a Path>,
     pub boot_timeout: Duration,
+    /// When set, splice guest harness vsock to this gateway HTTP unix socket.
+    pub harness_http_unix: Option<&'a Path>,
 }
 
 pub struct Launched {
@@ -327,6 +331,9 @@ async fn boot_firecracker(
     )?;
     let sockets = SocketDir::open(dir)?;
     let (listener, listener_path) = runner_listener(&sockets, dir)?;
+    if let Some(http) = request.harness_http_unix {
+        crate::harness_forward::start(&sockets, http)?;
+    }
     let mut command = firecracker_command(config, dir, id, None)?;
     command.arg("--config-file").arg("vm.json");
     let process = command
@@ -348,6 +355,9 @@ async fn restore_firecracker(
     prepare_drives(config, request).await?;
     let sockets = SocketDir::open(dir)?;
     let (listener, listener_path) = runner_listener(&sockets, dir)?;
+    if let Some(http) = request.harness_http_unix {
+        crate::harness_forward::start(&sockets, http)?;
+    }
     let template_dir = template.snapshot.parent().unwrap_or(Path::new("/"));
     let mut process = firecracker_command(config, dir, request.sandbox_id, Some(template_dir))?
         .spawn()
@@ -406,6 +416,7 @@ async fn build_template(
         token: "template",
         workspace_source: None,
         boot_timeout,
+        harness_http_unix: None,
     };
     let failed = |error: HelperError| {
         HelperError::Config(format!(
@@ -465,6 +476,7 @@ async fn build_template(
     for name in [
         WORKSPACE_DRIVE,
         TOKEN_DRIVE,
+        HARNESS_DRIVE,
         "pid",
         "api.sock",
         VSOCK_SOCKET,
@@ -502,7 +514,13 @@ async fn prepare_drives(
     write_private(
         &request.dir.join(TOKEN_DRIVE),
         &token_drive(request.token, now),
+    )?;
+    build_harness_image(
+        config,
+        &request.dir.join(HARNESS_DRIVE),
+        config.harness_source.as_deref(),
     )
+    .await
 }
 
 /// Guest connects to host CID 2 port P; Firecracker forwards it to `<uds>_<P>`.
@@ -511,7 +529,7 @@ fn runner_listener(
     dir: &Path,
 ) -> Result<(UnixListener, PathBuf), HelperError> {
     let name = format!("{VSOCK_SOCKET}_{RUNNER_VSOCK_PORT}");
-    Ok((bind_private(&sockets.path(&name))?, dir.join(name)))
+    Ok((bind_private(sockets, &name)?, dir.join(name)))
 }
 
 /// Runs Firecracker in the sandbox dir. Jailed (the default), bubblewrap first gives
@@ -699,6 +717,7 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
             {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true},
             {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
             {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
+            {"drive_id": "harness", "path_on_host": HARNESS_DRIVE, "is_root_device": false, "is_read_only": true},
         ],
         "machine-config": machine_config(config),
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
@@ -763,6 +782,56 @@ async fn build_workspace_image(
     Ok(())
 }
 
+/// Read-only Firecracker drive for the harness tree. Owner: this helper.
+/// `is_read_only: true` in vm.json; guest mounts `-o ro`. Empty if `source` is
+/// unset so snapshots still have a vdd.
+async fn build_harness_image(
+    config: &FirecrackerConfig,
+    image: &Path,
+    source: Option<&Path>,
+) -> Result<(), HelperError> {
+    let size = config
+        .harness_size_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| HelperError::Config("harness_size_mib too large".into()))?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(image)
+        .map_err(internal)?;
+    file.set_len(size).map_err(internal)?;
+    drop(file);
+    let mut command = Command::new(&config.mkfs_ext4);
+    command.args([
+        "-q",
+        "-F",
+        "-L",
+        "harness",
+        "-O",
+        "^has_journal",
+        "-E",
+        &format!("root_owner={GUEST_HARNESS_UID}:{GUEST_HARNESS_GID},nodiscard"),
+    ]);
+    if let Some(source) = source {
+        command.arg("-d").arg(source);
+    }
+    let output = command
+        .arg(image)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| HelperError::Unavailable(format!("mkfs.ext4 harness: {error}")))?;
+    if !output.status.success() {
+        return Err(HelperError::Unavailable(format!(
+            "mkfs.ext4 harness failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// `<token>\n<unix seconds>.<nanoseconds>\n`, zero-padded to one block.
 fn token_drive(token: &str, now: Duration) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(TOKEN_DRIVE_BYTES);
@@ -796,7 +865,7 @@ async fn launch_local(
     let token_path = dir.join("token");
     write_private(&token_path, request.token.as_bytes())?;
     let listener_path = dir.join("runner.sock");
-    let listener = bind_private(&listener_path)?;
+    let listener = bind_private(&SocketDir::open(dir)?, "runner.sock")?;
     let console = console_log(dir)?;
     let mut command = Command::new(&config.runner_bin);
     command
@@ -867,11 +936,38 @@ pub(crate) async fn accept_runner(
 /// An open handle on a sandbox dir, for reaching the sockets in it. A dir
 /// below a long `state_dir` can exceed the 107 bytes of `sun_path`;
 /// `/proc/self/fd/<n>/<name>` stays short wherever the dir lives.
+///
+/// The dir is opened `O_DIRECTORY|O_NOFOLLOW` and checked on that handle:
+/// mode 0700, our uid. Every `path` resolves through the handle, so a socket
+/// lands in the dir that was checked.
 pub(crate) struct SocketDir(fs::File);
 
 impl SocketDir {
     pub(crate) fn open(dir: &Path) -> Result<Self, HelperError> {
-        fs::File::open(dir).map(Self).map_err(internal)
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(|error| {
+                HelperError::Internal(format!("open socket parent {}: {error}", dir.display()))
+            })?;
+        let meta = file.metadata().map_err(internal)?;
+        let mode = meta.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(HelperError::Internal(format!(
+                "socket parent {} mode {mode:o} want 700",
+                dir.display()
+            )));
+        }
+        let uid = nix::unistd::Uid::current().as_raw();
+        if meta.uid() != uid {
+            return Err(HelperError::Internal(format!(
+                "socket parent {} uid {} want {uid}",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        Ok(Self(file))
     }
 
     pub(crate) fn path(&self, name: &str) -> PathBuf {
@@ -879,9 +975,23 @@ impl SocketDir {
     }
 }
 
-pub(crate) fn bind_private(path: &PathBuf) -> Result<UnixListener, HelperError> {
-    let _ = fs::remove_file(path);
-    UnixListener::bind(path).map_err(internal)
+/// Bind a Unix socket named `name` in a checked dir.
+///
+/// `bind(2)` takes no flags and Linux has no `bindat`, so this is not
+/// `O_NOFOLLOW` on the socket path. Equivalent that holds: the bind goes
+/// through the handle `SocketDir::open` checked, bind-to-temp-then-rename
+/// (no missing-path window). This is the host-side listen path Firecracker
+/// dials as `<uds_path>_<PORT>` — guest-initiated vsock has no CONNECT
+/// handshake and no CID on the Unix peer.
+pub(crate) fn bind_private(sockets: &SocketDir, name: &str) -> Result<UnixListener, HelperError> {
+    let tmp = sockets.path(&format!(".{name}.bind-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let listener = UnixListener::bind(&tmp).map_err(internal)?;
+    if let Err(error) = fs::rename(&tmp, sockets.path(name)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(error));
+    }
+    Ok(listener)
 }
 
 pub(crate) fn console_log(dir: &Path) -> Result<std::fs::File, HelperError> {
@@ -910,6 +1020,7 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> HelperError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox_protocol::HARNESS_VSOCK_PORT;
 
     fn fc_config() -> FirecrackerConfig {
         FirecrackerConfig {
@@ -921,6 +1032,8 @@ mod tests {
             vcpus: 2,
             mem_mib: 512,
             workspace_size_mib: 64,
+            harness_source: None,
+            harness_size_mib: 64,
             mkfs_ext4: "/usr/sbin/mkfs.ext4".into(),
             boot_args_extra: String::new(),
             snapshot_template: false,
@@ -943,19 +1056,22 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["rootfs", "workspace", "token"],
-            "sandbox-init relies on vda/vdb/vdc"
+            ["rootfs", "workspace", "token", "harness"],
+            "sandbox-init relies on vda/vdb/vdc/vdd"
         );
         assert_eq!(drives[0]["is_read_only"], true);
         assert_eq!(drives[1]["is_read_only"], false);
         assert_eq!(drives[2]["is_read_only"], true);
+        assert_eq!(drives[3]["is_read_only"], true);
+        assert_eq!(drives[3]["path_on_host"], HARNESS_DRIVE);
         assert_eq!(
             [
                 &drives[1]["path_on_host"],
                 &drives[2]["path_on_host"],
+                &drives[3]["path_on_host"],
                 &vm["vsock"]["uds_path"]
             ],
-            ["workspace.ext4", "token.img", "vsock.sock"],
+            ["workspace.ext4", "token.img", "harness.ext4", "vsock.sock"],
             "relative to the sandbox dir, so snapshot clones open their own"
         );
         let boot_args = vm["boot-source"]["boot_args"].as_str().unwrap();
@@ -984,11 +1100,13 @@ mod tests {
 
     #[tokio::test]
     async fn sockets_bind_below_a_dir_longer_than_sun_path() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir()
             .join(format!("sbx-long-{}", std::process::id()))
             .join("d".repeat(120))
             .join("sbx-0123456789abcdef");
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let sockets = SocketDir::open(&dir).unwrap();
         let (listener, path) = runner_listener(&sockets, &dir).unwrap();
         assert!(path.as_os_str().len() > 108 && path.exists());
@@ -1076,5 +1194,114 @@ mod tests {
         let text = b"abc\n1759240000.000000005\n";
         assert_eq!(&drive[..text.len()], text);
         assert!(drive[text.len()..].iter().all(|&byte| byte == 0));
+    }
+
+    fn bind_names() -> [String; 2] {
+        [
+            format!("vsock.sock_{RUNNER_VSOCK_PORT}"),
+            format!("vsock.sock_{HARNESS_VSOCK_PORT}"),
+        ]
+    }
+
+    #[test]
+    fn bind_private_refuses_a_world_readable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in bind_names() {
+            let dir = std::env::temp_dir().join(format!("sbx-bind-open-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let err = SocketDir::open(&dir)
+                .and_then(|sockets| bind_private(&sockets, &name))
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("mode"), "{name}: {text}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_private_binds_in_a_0700_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in bind_names() {
+            let dir = std::env::temp_dir().join(format!("sbx-bind-ok-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let sock = dir.join(&name);
+            let listener = SocketDir::open(&dir)
+                .and_then(|sockets| bind_private(&sockets, &name))
+                .expect("0700 parent");
+            assert!(sock.exists(), "{name}");
+            drop(listener);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn bind_private_refuses_a_symlink_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in bind_names() {
+            let root = std::env::temp_dir().join(format!("sbx-bind-link-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let real = root.join("real");
+            fs::create_dir_all(&real).unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = SocketDir::open(&link)
+                .and_then(|sockets| bind_private(&sockets, &name))
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("open socket parent"), "{name}: {text}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn bind_private_refuses_a_parent_owned_by_someone_else() {
+        use std::os::unix::fs::{PermissionsExt, MetadataExt};
+        if nix::unistd::Uid::current().as_raw() != 0 {
+            eprintln!("skipping: chown needs root");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sbx-bind-uid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::chown(&dir, Some(65534), None).unwrap();
+        assert_ne!(fs::metadata(&dir).unwrap().uid(), 0);
+        let err = SocketDir::open(&dir)
+            .and_then(|sockets| bind_private(&sockets, &format!("vsock.sock_{HARNESS_VSOCK_PORT}")))
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("uid"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_private_replaces_an_existing_socket_via_rename_not_unlink_bind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sbx-bind-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let name = format!("vsock.sock_{HARNESS_VSOCK_PORT}");
+        let sock = dir.join(&name);
+        let sockets = SocketDir::open(&dir).unwrap();
+        let first = bind_private(&sockets, &name).expect("first bind");
+        drop(first);
+        assert!(sock.exists());
+        let second = bind_private(&sockets, &name).expect("rename over existing");
+        assert!(sock.exists());
+        drop(second);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().contains(".bind-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp bind sockets left: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

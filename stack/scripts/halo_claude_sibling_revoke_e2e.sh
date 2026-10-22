@@ -21,6 +21,11 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
+# shellcheck source=./tool_gating.env.sh
+source "$HERE/tool_gating.env.sh"
+export HARNESS_IN_VM=0
+export GATEWAY_CHANNEL=0
+axis_product_launch_prep || exit 2
 SANDBOX="$ROOTDIR/isolation_sandbox"
 ARTIFACTS="${ARTIFACTS:?set ARTIFACTS to the dir with firecracker, vmlinux, rootfs.ext4}"
 SNAPSHOT_TEMPLATE="${SNAPSHOT_TEMPLATE:-false}"
@@ -72,7 +77,6 @@ for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; do
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID"
 
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
@@ -94,8 +98,9 @@ cat > "$D/.mcp.json" <<JSON
 JSON
 
 run_turn() {
-  timeout 200 claude -p "$1" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
-    --allowedTools "mcp__axis__run" --disallowedTools "$GATE" \
+  timeout 200 bash "$HERE/wrap_agent_axis.sh" claude -p "$1" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
+    "${AXIS_ISOLATION[@]}" \
+    --allowedTools "$AXIS_ALLOWED_TOOLS" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
     --mcp-config "$D/.mcp.json" 2>&1 | tail -6
 }
 

@@ -22,6 +22,7 @@ MODEL="${LEMON_MODEL:-Qwen3-Coder-30B-A3B-Instruct-Q4_K_M}"
 
 # Unified gateway: inference -> LOCAL Lemonade, with the semantic router consulted
 # (fail-open local if the router is down) and GPU/telemetry on. No tools needed.
+HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
 GATEWAY_PORT=13420 LEMON_CLASSIFY=off \
 LEMON_ROUTER=on SEMANTIC_ROUTER_URL="${SEMANTIC_ROUTER_URL:-http://127.0.0.1:8088}" \
 LEMON_UPSTREAM="http://127.0.0.1:${LEMONADE_PORT:-13305}" \

@@ -14,6 +14,7 @@ pub mod backend;
 pub mod broker;
 pub mod config;
 pub mod export;
+mod harness_forward;
 mod helper;
 pub mod oci;
 pub mod server;

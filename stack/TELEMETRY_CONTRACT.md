@@ -401,6 +401,35 @@ user/tenant/workspace, mints.
 }
 ```
 
+### 3.3.2 `axis.lineage.authority_mismatch`
+
+The model-facing `run.authority` argument is a **claim**: an integer
+`role_id` into the authored catalog. The broker maps it to a minted child
+lease. When the claim is missing, not an integer, out of range, a string
+label, or names a row that was not minted, the acting lease is the call's
+turn lease when it has one, otherwise the narrowest **ACTIVE minted catalog
+child** (never the session root), and this event is recorded. The stored `lease_id` on the subsequent `axis.toolcall`
+is always the derived child. An in-range ordinal that maps to a minted
+child — including a **revoked** one — is not a mismatch: that bind is
+honored and admission refuses `lease_revoked`.
+
+```json
+{
+  "event": "axis.lineage.authority_mismatch",
+  "campaign_id": "<derived-root-lease-id>",
+  "lease_id": "<process-holder-lease-id>",
+  "seq": 3,
+  "claimed_role_id": "Testing",
+  "derived_role_id": 0,
+  "derived_lease_id": "<investigation-child>",
+  "reason": "not_integer"
+}
+```
+
+`reason` is one of: `omitted`, `not_integer`, `out_of_range`,
+`unknown_catalog_row`, `not_minted`, `catalog_require_approval`, `folded`,
+`none_active`.
+
 ### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
 
 Emitted when a lease's directory in the session sandbox is synced back to

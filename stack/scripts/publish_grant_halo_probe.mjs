@@ -160,7 +160,8 @@ const write = await run(
   0,
 );
 if (!write.ran) fail(`testing write blocked: ${write.mcpText}`);
-if (!String(write.mcpText).includes("vm-only")) fail("guest write missing vm-only");
+if (!String(write.result?.stdout || "").includes("vm-only")) fail("guest write missing vm-only");
+if (String(write.mcpText || "").includes("vm-only")) fail("mcpText must not carry command bodies");
 if (existsSync(join(STACK, "MARKER"))) fail("STACK/MARKER must stay absent");
 
 const exported = await run("export ./MARKER", testing, 1);

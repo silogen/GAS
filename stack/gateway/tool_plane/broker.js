@@ -83,6 +83,7 @@ function blockedAdmit(env, extra = {}) {
     guardUnavailable: extra.guardUnavailable === true,
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+    authorityFeedWithdrawn: extra.authorityFeedWithdrawn === true,
     leaseRevoked: extra.leaseRevoked === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
@@ -351,6 +352,7 @@ export function commitRunAdmit(sink, args) {
     requireApproval = false,
     policyDigest = null,
     approver = null,
+    authorityFeedWithdrawn = false,
     evidence = [],
   } = args;
   const command_id = runCommandId(identity.session, seq, identity.runNonce);
@@ -361,6 +363,7 @@ export function commitRunAdmit(sink, args) {
     requireApproval,
     policyDigest,
     approver,
+    authorityFeedWithdrawn,
     evidence,
   };
 
@@ -473,6 +476,7 @@ export function commitRunAdmit(sink, args) {
       guardUnavailable,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      authorityFeedWithdrawn,
       leaseRevoked: false,
       crossLeaseState,
       policyDigest,

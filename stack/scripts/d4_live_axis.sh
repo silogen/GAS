@@ -83,6 +83,16 @@ probe() {
   node "$PROBE" "$SERVER" "$cmd" >"$out" 2>"$out.err" || true
 }
 
+# A catalog-bound call's MCP text is exit + hashes, not command bodies
+# (formatToolResult), so AXIS ran iff [exit 0] and axis-mcp outcome=ok, and
+# markers like INTERPRETATION_RAN are checked in the lease workspace (tee).
+axis_ran() {
+  local out="$1"
+  grep -q '\[exit 0\]' "$out" && ! grep -q '\[blocked\]' "$out" && grep -q 'outcome=ok' "$out.err"
+}
+
+STATE="$(dirname "$DB")/$(basename "$DB" .db).state"
+
 stamp="$$-$(date +%s)"
 out_a0="$DIR/a0.out"
 out_b0="$DIR/b0.out"
@@ -91,8 +101,10 @@ out_b1="$DIR/b1.out"
 
 echo "[d4-live] === issue-interpretation ($A_LEASE) first AXIS run ==="
 probe "$A_LEASE" "task-a0-$stamp" "$A_CMD0" "$out_a0" "$A_PARENT"
-if ! grep -q "$A_OK" "$out_a0" || grep -q "\[blocked\]" "$out_a0"; then
+notes="$STATE/$A_LEASE/interpretation.md"
+if ! axis_ran "$out_a0" || ! grep -q "root cause" "$notes" 2>/dev/null; then
   echo "[d4-live] FATAL: issue-interpretation first call must run in AXIS ($A_OK)" >&2
+  echo "[d4-live] leftover: $notes" >&2
   cat "$out_a0" "$out_a0.err" >&2 || true
   exit 1
 fi
@@ -100,7 +112,7 @@ echo "[d4-live] issue-interpretation OK ($A_OK)"
 
 echo "[d4-live] === engineering ($B_LEASE) first AXIS run ==="
 probe "$B_LEASE" "task-b0-$stamp" "$B_CMD0" "$out_b0" "$B_PARENT"
-if ! grep -q "$B_OK" "$out_b0" || grep -q "\[blocked\]" "$out_b0"; then
+if ! axis_ran "$out_b0"; then
   echo "[d4-live] FATAL: engineering first call must run in AXIS ($B_OK)" >&2
   cat "$out_b0" "$out_b0.err" >&2 || true
   exit 1
@@ -126,7 +138,7 @@ echo "[d4-live] interpretation authority removed (no $A_NO)"
 
 echo "[d4-live] === engineering next run must still execute in AXIS ==="
 probe "$B_LEASE" "task-b1-$stamp" "$B_CMD1" "$out_b1" "$B_PARENT"
-if ! grep -q "$B_STILL" "$out_b1" || grep -q "\[blocked\]" "$out_b1"; then
+if ! axis_ran "$out_b1"; then
   echo "[d4-live] FATAL: engineering must still run after revoke($REVOKE_LEASE)" >&2
   cat "$out_b1" "$out_b1.err" >&2 || true
   exit 1

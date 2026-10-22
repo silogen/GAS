@@ -20,8 +20,9 @@ use std::{
 
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
-    ExportResult, ImportResult, LeaseRef, RunnerHello, RunnerRequest, RunnerResponse,
-    SandboxHandle, RUNNER_PROTOCOL_VERSION,
+    ExportResult, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
+    RunnerRequest, RunnerResponse, SandboxHandle, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
+    GUEST_HARNESS_UID, RUNNER_PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -66,6 +67,8 @@ struct Session {
     last_used_ms: AtomicU64,
     /// A command ran, so the workspace may hold work that is nowhere else.
     ran_exec: AtomicBool,
+    /// Detached uid-10000 harness: idle reap must not kill the VM under it.
+    harness_alive: AtomicBool,
     /// Held across a whole sync-back or import, which touch the host tree.
     host_tree: Mutex<()>,
 }
@@ -162,6 +165,7 @@ impl Helper {
                 token: &token,
                 workspace_source: workspace_source.as_deref().filter(|_| !spec.empty_workspace),
                 boot_timeout: Duration::from_millis(self.config.boot_timeout_ms),
+                harness_http_unix: self.config.harness_http_unix.as_deref(),
             })
             .await;
         let launched = match launched {
@@ -213,6 +217,7 @@ impl Helper {
         }
         let boot_ms = millis(boot_started.elapsed());
 
+        // backend/assurance are host-attributed. A guest Hello cannot raise them.
         let handle = SandboxHandle {
             sandbox_id: sandbox_id.clone(),
             session_id: spec.session_id,
@@ -239,6 +244,7 @@ impl Helper {
             process: Mutex::new(process),
             last_used_ms: AtomicU64::new(self.now_ms()),
             ran_exec: AtomicBool::new(false),
+            harness_alive: AtomicBool::new(false),
             host_tree: Mutex::new(()),
         });
         self.sessions.lock().await.insert(sandbox_id, session);
@@ -329,6 +335,103 @@ impl Helper {
             },
             other => Err(self
                 .poison(&session, format!("unexpected runner response {other:?}"))
+                .await),
+        }
+    }
+
+    pub async fn start_harness(
+        &self,
+        caller: u32,
+        spec: HarnessSpec,
+    ) -> Result<HarnessResult, HelperError> {
+        let session = self.owned(caller, &spec.sandbox_id).await?;
+        if spec.wait {
+            if spec.timeout_ms == 0 || spec.timeout_ms > self.config.max_timeout_ms {
+                return Err(HelperError::InvalidRequest(format!(
+                    "timeout_ms must be 1..={} when wait=true",
+                    self.config.max_timeout_ms
+                )));
+            }
+        } else if spec.timeout_ms != 0 {
+            return Err(HelperError::InvalidRequest(
+                "detached start_harness must not set timeout_ms".into(),
+            ));
+        }
+        if spec.argv.is_empty() {
+            return Err(HelperError::InvalidRequest("harness argv is empty".into()));
+        }
+        let cwd = guest_harness_cwd(spec.cwd.as_deref())?;
+        let mut channel = session.channel.lock().await;
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let request_id = next_request_id(&mut channel);
+        let request = RunnerRequest::StartHarness {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            argv: spec.argv,
+            cwd,
+            env: spec.env,
+            wait: spec.wait,
+            timeout_ms: spec.timeout_ms,
+            mcp_json: spec.mcp_json,
+        };
+        let deadline = if spec.wait {
+            Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE
+        } else {
+            Duration::from_secs(15)
+        };
+        let response = match round_trip(&mut channel, &request, deadline).await {
+            Ok(response) => response,
+            Err(error) => return Err(self.channel_failed(&session, channel, error).await),
+        };
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        match response {
+            RunnerResponse::HarnessStarted {
+                request_id: got,
+                pid,
+                uid,
+                waited,
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } if got == request_id => {
+                if !waited {
+                    session.harness_alive.store(true, Ordering::Relaxed);
+                }
+                Ok(HarnessResult {
+                    pid,
+                    uid,
+                    waited,
+                    exit_code,
+                    stdout,
+                    stderr,
+                })
+            }
+            RunnerResponse::Error {
+                request_id: got,
+                error,
+                ..
+            } if got == request_id => match error.kind {
+                sandbox_protocol::RunnerErrorKind::InvalidRequest => {
+                    Err(HelperError::InvalidRequest(error.message))
+                }
+                sandbox_protocol::RunnerErrorKind::SpawnFailed
+                | sandbox_protocol::RunnerErrorKind::Rejected => {
+                    Err(HelperError::Rejected(error.message))
+                }
+                sandbox_protocol::RunnerErrorKind::TimedOut => Ok(HarnessResult {
+                    pid: 0,
+                    uid: GUEST_HARNESS_UID,
+                    waited: true,
+                    exit_code: Some(-1),
+                    stdout: String::new(),
+                    stderr: error.message,
+                }),
+                _ => Err(HelperError::Unavailable(error.message)),
+            },
+            other => Err(self
+                .poison(&session, format!("unexpected harness response {other:?}"))
                 .await),
         }
     }
@@ -604,6 +707,7 @@ impl Helper {
                 .filter(|(_, session)| {
                     now.saturating_sub(session.last_used_ms.load(Ordering::Relaxed))
                         > self.config.idle_timeout_ms
+                        && !session.harness_alive.load(Ordering::Relaxed)
                         && session.channel.try_lock().is_ok()
                 })
                 .map(|(id, _)| id.clone())
@@ -864,6 +968,23 @@ fn workspace_source(session: &Session) -> Result<PathBuf, HelperError> {
 
 /// The exec cwd for the runner: the workspace, an absolute guest path (the
 /// runner checks it), or a path relative to the workspace.
+fn guest_harness_cwd(cwd: Option<&str>) -> Result<String, HelperError> {
+    let cwd = cwd.unwrap_or(GUEST_HARNESS_HOME);
+    if !(cwd == GUEST_HARNESS_HOME
+        || cwd == GUEST_HARNESS_ROOT
+        || cwd.starts_with(&format!("{GUEST_HARNESS_HOME}/"))
+        || cwd.starts_with(&format!("{GUEST_HARNESS_ROOT}/")))
+    {
+        return Err(HelperError::InvalidRequest(format!(
+            "harness cwd must be under {GUEST_HARNESS_HOME} or {GUEST_HARNESS_ROOT}"
+        )));
+    }
+    if cwd.contains("..") || cwd.contains("//") {
+        return Err(HelperError::InvalidRequest(format!("invalid cwd {cwd:?}")));
+    }
+    Ok(cwd.to_owned())
+}
+
 fn guest_cwd(workspace: &str, cwd: Option<&str>) -> Result<String, HelperError> {
     match cwd {
         None => Ok(workspace.to_owned()),
@@ -1027,6 +1148,18 @@ mod tests {
         assert!(tokens_match("abc1759240000.000000005", "abc"));
         assert!(!tokens_match("abd1759240000.000000005", "abc"));
         assert!(!tokens_match("ab", "abc"));
+    }
+
+    #[test]
+    fn harness_cwd_is_not_the_lease_tree() {
+        assert_eq!(guest_harness_cwd(None).unwrap(), GUEST_HARNESS_HOME);
+        assert_eq!(
+            guest_harness_cwd(Some(GUEST_HARNESS_ROOT)).unwrap(),
+            GUEST_HARNESS_ROOT
+        );
+        for bad in ["/work/session", "/tmp", "/home/harness/../etc", ""] {
+            assert!(guest_harness_cwd(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

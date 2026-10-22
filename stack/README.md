@@ -13,7 +13,9 @@ machine** — no orchestrator, no rack control plane. The optional **LLM router*
 runs locally as a *consult-only* step inside the inference plane (see below).
 
 > This is the architecture reference. For the project overview and copy-paste
-> quick-starts, start at the [top-level README](../README.md).
+> quick-starts, start at the [top-level README](../README.md). The product
+> launch (sealed `CLAUDE_CONFIG_DIR`, wrap-absent fail-closed, vsock bind) is
+> [`HARDWIRE.md`](./HARDWIRE.md).
 
 **Validated on Strix Halo** — the deskside target (AMD Ryzen AI Max+ 395,
 unprivileged). Reproduce from [`platforms/halo/`](./platforms/halo/); setup in
@@ -330,6 +332,17 @@ This two-process seam is locked at the code level by
 | `GATEWAY_PORT` | `13400` | unified daemon listen port (inference + `/mcp`) |
 | `GATEWAY_BIND` | `127.0.0.1` | bind host (loopback-only by default) |
 | `GATEWAY_MCP_TOKEN` | _(minted)_ | bearer token required on `/mcp`; printed at startup if unset |
+| `CLAUDE_CONFIG_DIR` | sealed temp (product launch) | never `~/.claude`. `axis_seal_config` in [`scripts/tool_gating.env.sh`](./scripts/tool_gating.env.sh). Interactive `claude` without this is out of product. Probe: [`scripts/probe_launcher_settings.sh`](./scripts/probe_launcher_settings.sh). |
+| `AXIS_WRAP_AGENT` | unset (off) | `1` wraps the Claude process tree in host AXIS ([`scripts/wrap_agent_axis.sh`](./scripts/wrap_agent_axis.sh)) |
+| `AXIS_WRAP_REQUIRED` | unset (off) | `1` → wrap-absent **fails the launch**. Do not default this on Halo e2e (would fail demos). Test: [`scripts/wrap_required.test.sh`](./scripts/wrap_required.test.sh). |
+| `AXIS_HOST_POLICY` | `axis-policy-agent-host.yaml` beside the child policy | parent wrap policy: gateway-only `127.0.0.1:13400`, no `~/.claude`, no docker.sock |
+| `GATEWAY_CHANNEL` | `1` with product `HARNESS_IN_VM` | unix HTTP only + `axis-channel` mint (`SCM_RIGHTS`). No loopback TCP. `0` keeps TCP `:13400` (older Halo e2e). |
+| `HARNESS_IN_VM` | `1` (product) | startHarness in the session VM (needs `GATEWAY_CHANNEL=1` and `SANDBOX_SOCKET`). `0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`). |
+| `AXIS_CHANNEL_SOCK` | `$STATE_ROOT/channel/mint.sock` | mint socket; wrap fails without it |
+| `AXIS_CHANNEL_COOKIE_FILE` | `$STATE_ROOT/channel/cookie` | 32-byte cookie (hex). Not the channel; it binds mint to this launch |
+| `AXIS_CHANNEL_PRELOAD` | `libaxis_channel.so` beside `axis-channel` | `connect()` to the gateway address becomes the minted fd |
+| `AXIS_CHANNEL_BIN` | `axis-channel` on `PATH` / `HALO_TOOLS/bin` | mint server + wrap pid pin + guest-proxy |
+| `AXIS_CHANNEL_DIR` | `$TMPDIR/axis-channel/<id>` | 0700 dir for `http.sock` + `mint.sock`. Under `{tmpdir}` so the host wrap can open them. Helper `harness_http_unix` is `http.sock`. |
 | `AXIS_BIN` | `axis` | AXIS binary: ROCm/axis at the commit `platforms/halo/versions.env` pins (the 0.3.5 release rejects ReadOnly's `workspace_read_only`). `run_unified.sh` refuses to start unless the AXIS that runs the calls (this one, or the session sandbox's with `SANDBOX_SOCKET`) loads every envelope policy and each contains: `scripts/probe_envelope_policies.mjs`. Commands get `TMPDIR` at the policy's `{tmpdir}`, `<lease>/.axis-tmp`, which AXIS creates for each call |
 | `AXIS_POLICY_DIR` | `platforms/halo` | dir holding the 3 envelope policies + pins |
 | `AXIS_POLICY` | `<policy_dir>/axis-policy-readonly.yaml` | the policy the start gate pins and the AMD rules read deny paths from. Tool calls never run under it: every lease runs under its envelope policy, a lease without an envelope (the root) under ReadOnly, and a call whose policy fails its pin (ReadOnly included) is refused |
@@ -339,7 +352,7 @@ This two-process seam is locked at the code level by
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
 | `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields. `AXIS_USER` unset ⇒ the resolved OS login user (`identity.user_source=os`); set ⇒ `user_source=env`. No auth yet, so `user` is asserted — `user_source` records the trust level. |
 | `SANDBOX_SOCKET` | _(unset)_ | set ⇒ admitted `run` commands execute in **one microVM per session** behind the [`isolation_sandbox/`](./isolation_sandbox/) helper (AXIS enforcing inside the guest) instead of host AXIS. Each lease runs in its own directory of the VM (`<lease_id>/`, imported on its first call) under its envelope policy, sent per call. A lease is synced back to the host on the next call after `lease_revoked` / `stale_epoch` / `unknown_lease`; at session end every lease is, and the VM is destroyed. A VM that cannot start or is not enforcing fails the call closed (`outcome=sandbox_error`). The helper's `workspace_roots` must contain the state root (`<AUDIT_DB>.state/`). Demos and a live Claude Code e2e: [`demos/session_microvm/`](./demos/session_microvm/). |
-| `SANDBOX_PROFILE` | `standard` | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. Windows has no host AXIS: it is always `high_assurance`, and the gateway refuses to start without `SANDBOX_SOCKET`. |
+| `SANDBOX_PROFILE` | `high_assurance` on the product path | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (product default with `HARNESS_IN_VM=1`, or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. Windows has no host AXIS: it is always `high_assurance`, and the gateway refuses to start without `SANDBOX_SOCKET`. |
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
 | `GAS_POLICY_AUTHORITY` | `defenseclaw` | Who decides policy, read once at start. `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules judge it, in process. `none`: no policy check, for tests; the lease and AXIS are the only gates. The verdict is always enforced. `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |

@@ -67,6 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -83,6 +84,10 @@ jobs:
       # Both suites import a sibling module by bare name, so each has to run
       # from its own directory rather than from the repo root.
       - run: python -m pytest -q test_check_stream_json_gating.py
+        working-directory: stack/scripts
+
+      - name: Wrap-absent fail-closed
+        run: bash wrap_required.test.sh
         working-directory: stack/scripts
 
       - run: python -m pytest -q test_router_ab_probe.py

@@ -21,12 +21,19 @@ host (trusted)                                    microVM per session (untrusted
 │   policy, audit              │                 │   setpriv uid 10001 →            │
 │        │ client/             │                 │   axis run --policy <lease's> →  │
 │        ▼ isolation_sandbox.js│                 │   tool process, cwd <lease_id>/  │
-│ sandbox-helper  ─────────────┼── vsock only ──▶│ /work/session  (own ext4 disk)   │
-│   executes: create, exec,    │                 │ rootfs read-only, no NIC         │
-│   import, sync_back, destroy │                 └──────────────────────────────────┘
-│ firecracker (VMM)            │
-└──────────────────────────────┘
+│ sandbox-helper  ─────────────┼── vsock 10240 ─▶│ /work/session  (vdb, 10001:0700) │
+│   create, exec, startHarness │                 │ /harness (vdd, ro, uid 10000)    │
+│   import, sync_back, destroy │◀─ vsock 10241 ──│ guest-proxy :13400 (a wire)      │
+│ firecracker (VMM, no NIC)    │                 │ harness uid 10000, tools 10001   │
+└──────────────────────────────┘                 └──────────────────────────────────┘
 ```
+
+When `harness_http_unix` is set on the helper, guest `axis-channel guest-proxy`
+listens on `127.0.0.1:13400` and dials vsock CID 2 port `HARNESS_VSOCK_PORT`
+(10241). The helper splices those bytes to the gateway unix HTTP socket. No
+NIC. Completions leave only through that vsock. The helper does not parse HTTP.
+Product default is `HARNESS_IN_VM=1` (harness uid 10000 in this VM).
+`HARNESS_IN_VM=0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`).
 
 The gateway decides, the helper executes, the runner and AXIS contain.
 Neither the helper nor the runner evaluates a lease or a policy: the gateway
@@ -37,10 +44,11 @@ tool cannot change it.
 
 | Component | Runs | Does | Does not |
 |---|---|---|---|
-| `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
-| `sandbox-helper` | host, as the desk user | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards calls; reaps idle and orphaned VMs; verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says |
-| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every tool process when the call ends, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
-| `guest/` | build time | rootfs (runner, AXIS, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
+| `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
+| `sandbox-helper` | host, as the desk user | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says |
+| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 without AXIS, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
+| `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
+| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241 | parse HTTP, sit with the ledger |
 
 ## What a sandbox costs
 
@@ -125,7 +133,10 @@ rootless podman.
 
 - **Only one way in.** The VM has no network interface. Its only channel is a
   vsock that Firecracker forwards to a Unix socket in a 0700 directory. The helper
-  accepts exactly one connection, then deletes the listener.
+  opens that parent `O_DIRECTORY|O_NOFOLLOW`, verifies mode 0700 and our uid,
+  then **bind-to-temp-then-rename** (`bind_private` — `bind(2)` has no flags).
+  It accepts exactly one connection, then deletes the listener. The helper that
+  terminates vsock is a host-side TCB component; see [`../HARDWIRE.md`](../HARDWIRE.md).
 - **Authenticated runner.** A 256-bit token reaches the guest on its own read-only
   block device, which only root can read. It is not passed on the kernel command
   line, because any process can read that. The runner reads the token, deletes it,
@@ -142,7 +153,10 @@ rootless podman.
   included), so nothing races it while it works on the workspace. AXIS ends
   them too: `axis run` destroys its sandbox when the command exits. A
   background job works within one call, not across calls. Its `cwd` must not
-  go through a symlink.
+  go through a symlink. The harness is uid **10000** and is not on that kill
+  list. Lease directories stay `10001:0700`, so uid 10000 cannot `open()`
+  leftovers (DAC). Sibling AXIS commands still cannot name the leftover path
+  (M1). Guest root can still see guest copies; that is the VM-vs-host cut.
 - **Per-call policy.** A call may carry AXIS policy text. The runner writes it
   to `/run/axis-call-policy/call-<sha256>.yaml`. It creates that directory
   0755 before any tool runs and checks before every write that it still owns it

@@ -152,6 +152,34 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
   }
 });
 
+test("startHarness maps to start_harness and returns pid/uid", async () => {
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
+    if (op.operation === "start_harness")
+      return ok({
+        kind: "harness_started",
+        result: { pid: 42, uid: 10000, waited: true, exit_code: 0, stdout: "HTTP/1.1 401", stderr: "" },
+      });
+    return ok({ kind: "destroyed" });
+  });
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+    const started = await sandbox.startHarness({
+      argv: ["/usr/local/bin/axis-channel", "messages-probe"],
+      wait: true,
+      timeoutMs: 15000,
+      env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
+    });
+    assert.equal(started.uid, 10000);
+    assert.equal(started.waited, true);
+    assert.equal(helper.requests[1].op.operation, "start_harness");
+    assert.equal(helper.requests[1].op.spec.wait, true);
+    await sandbox.close();
+  } finally {
+    helper.close();
+  }
+});
+
 test("helper errors surface with their kind", async () => {
   const helper = await fakeHelper(() => ({
     status: "error",

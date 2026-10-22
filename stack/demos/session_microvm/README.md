@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # Session microVM demos
 
-Three scripts and one live e2e for the gateway's session sandbox
+Session-sandbox demos and live e2e for the gateway's session sandbox
 (`SANDBOX_SOCKET`, [`../../isolation_sandbox/`](../../isolation_sandbox/)):
 one Firecracker microVM per session, each lease in its own directory under
 its own envelope policy, AXIS enforcing every call inside the VM. All need

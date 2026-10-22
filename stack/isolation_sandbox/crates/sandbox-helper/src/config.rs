@@ -45,6 +45,10 @@ pub struct HelperConfig {
     #[serde(default)]
     pub broker: Option<BrokerConfig>,
     pub backend: BackendConfig,
+    /// Host path of the unified gateway's unix HTTP socket. When set, each
+    /// Firecracker sandbox splices guest vsock `HARNESS_VSOCK_PORT` to it.
+    #[serde(default)]
+    pub harness_http_unix: Option<PathBuf>,
 }
 
 /// The broker's helper socket and the uid that must be on the other end.
@@ -131,6 +135,12 @@ pub struct FirecrackerConfig {
     pub mem_mib: u32,
     #[serde(default = "default_workspace_mib")]
     pub workspace_size_mib: u64,
+    /// Host directory packed into the read-only harness drive (`vdd`). Node /
+    /// `claude` live here; they are not baked into rootfs. Empty drive if unset.
+    #[serde(default)]
+    pub harness_source: Option<PathBuf>,
+    #[serde(default = "default_harness_mib")]
+    pub harness_size_mib: u64,
     #[serde(default = "default_mkfs")]
     pub mkfs_ext4: PathBuf,
     #[serde(default)]
@@ -222,6 +232,9 @@ const fn default_mem_mib() -> u32 {
 const fn default_workspace_mib() -> u64 {
     2048
 }
+const fn default_harness_mib() -> u64 {
+    512
+}
 fn default_mkfs() -> PathBuf {
     "/usr/sbin/mkfs.ext4".into()
 }
@@ -243,9 +256,13 @@ impl BackendConfig {
     fn validate(&self, profile: Profile) -> Result<(), HelperError> {
         match self {
             Self::Firecracker(fc) => {
-                if fc.vcpus == 0 || fc.mem_mib < 128 || fc.workspace_size_mib < 16 {
+                if fc.vcpus == 0
+                    || fc.mem_mib < 128
+                    || fc.workspace_size_mib < 16
+                    || fc.harness_size_mib < 16
+                {
                     return Err(HelperError::Config(
-                        "firecracker needs vcpus>=1, mem_mib>=128, workspace_size_mib>=16".into(),
+                        "firecracker needs vcpus>=1, mem_mib>=128, workspace_size_mib>=16, harness_size_mib>=16".into(),
                     ));
                 }
                 if fc.huge_pages == HugePages::Transparent && fc.mem_mib % 2 != 0 {
@@ -360,6 +377,13 @@ impl HelperConfig {
             if !broker.socket.is_absolute() || broker.timeout_ms == 0 {
                 return Err(HelperError::Config(
                     "broker needs an absolute socket and a non-zero timeout_ms".into(),
+                ));
+            }
+        }
+        if let Some(path) = &self.harness_http_unix {
+            if !path.is_absolute() {
+                return Err(HelperError::Config(
+                    "harness_http_unix must be absolute".into(),
                 ));
             }
         }
@@ -484,5 +508,25 @@ mod tests {
         assert!(config(Some("standard"), &only_container).is_ok());
         let nested = format!(r#"{{"kind": "auto", "prefer": [{both}]}}"#);
         assert!(config(Some("standard"), &nested).is_err());
+    }
+
+    #[test]
+    fn harness_http_unix_must_be_absolute() {
+        let text = format!(
+            r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
+                "harness_http_unix": "relative.sock", "backend": {FIRECRACKER}}}"#
+        );
+        let parsed: HelperConfig = serde_json::from_str(&text).unwrap();
+        assert!(parsed.validate().is_err());
+        let text = format!(
+            r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
+                "harness_http_unix": "/tmp/axis-channel/http.sock", "backend": {FIRECRACKER}}}"#
+        );
+        let parsed: HelperConfig = serde_json::from_str(&text).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.harness_http_unix.as_deref(),
+            Some(Path::new("/tmp/axis-channel/http.sock"))
+        );
     }
 }

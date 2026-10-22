@@ -17,12 +17,25 @@ set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 blockdev --flushbufs /dev/vdb /dev/vdc
+[ -b /dev/vdd ] && blockdev --flushbufs /dev/vdd
 
 if mountpoint -q /work/session; then umount /work/session; fi
 mount -t ext4 -o nosuid,nodev /dev/vdb /work/session
-# GUEST_TOOL_UID:GUEST_TOOL_GID in sandbox-protocol.
+# GUEST_TOOL_UID:GUEST_TOOL_GID in sandbox-protocol. Lease trees stay 10001:0700
+# so uid 10000 (harness) cannot open leftover files. Do not chown this tree
+# for the harness.
 chown -R 10001:10001 /work/session
 chmod 0700 /work/session
+
+mkdir -p /harness /home/harness
+if [ -b /dev/vdd ]; then
+  if mountpoint -q /harness; then umount /harness; fi
+  mount -t ext4 -o nosuid,nodev,ro /dev/vdd /harness
+fi
+# CLAUDE_CONFIG_DIR storage. Not a Stage 3 enforcement route.
+if ! mountpoint -q /home/harness; then
+  mount -t tmpfs -o nosuid,nodev,size=64m,mode=0700,uid=10000,gid=10000 tmpfs /home/harness
+fi
 
 umask 077
 head -c 4096 /dev/vdc | tr -d '\000' > /run/session-sandbox/drive
@@ -31,3 +44,7 @@ sed -n 1p /run/session-sandbox/drive > /run/session-sandbox/token
 now=$(sed -n 2p /run/session-sandbox/drive)
 rm -f /run/session-sandbox/drive
 date -u -s "@$now" > /dev/null
+
+if [ -x /usr/local/bin/axis-channel ]; then
+  /usr/local/bin/axis-channel guest-proxy --listen 127.0.0.1:13400 --vsock-cid 2 --vsock-port 10241 &
+fi

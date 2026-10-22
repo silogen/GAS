@@ -21,9 +21,13 @@
 // axis.toolcall correlate. The two-process entrypoints remain the decoupled
 // alternative; this is the integrated default.
 
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -188,6 +192,7 @@ export function createUnifiedGateway({
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
+  const leaseServers = [];
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -222,7 +227,13 @@ export function createUnifiedGateway({
         } catch (e) {
           log("session_start failed:", e.message || e);
         }
-        if (sandboxing.executor && env.SANDBOX_PREWARM === "1" && s?.ok) void sandboxing.executor.warm();
+        if (
+          sandboxing.executor &&
+          s?.ok &&
+          (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))
+        ) {
+          await sandboxing.executor.warm();
+        }
         if (!identity.catalogAdmit) {
           if (sessionAdmitSkippedForClassify(env)) {
             identity.catalogAdmit = {
@@ -698,7 +709,20 @@ export function createUnifiedGateway({
 
   // Tool plane: child is usually already minted at classify. Fallback mint
   // only when this turn has no child yet (classify off or failed).
-  async function runTool(command, execImpl = exec, harness = null, authority = undefined) {
+  function claimedRawFor(authority, channelLeaseId) {
+    if (channelLeaseId) {
+      const a = (identity.catalogAdmit?.authorities || []).find(
+        (x) => x.mint && x.lease_id === channelLeaseId,
+      );
+      return a ? { claimedRaw: a.role_id, missing: false } : { claimedRaw: undefined, missing: true };
+    }
+    // Guest splice lands on the session socket. Ordinals there are guest-controlled
+    // until this channel is lease-bound. Ignore them when the harness is in the VM.
+    if (envFlagOn(env.HARNESS_IN_VM)) return { claimedRaw: undefined, missing: false };
+    return { claimedRaw: authority, missing: false };
+  }
+
+  async function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
     if (harness) identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
@@ -718,6 +742,14 @@ export function createUnifiedGateway({
     }
     mintTurnIfNeeded(currentTurn);
     const turnLease = identity.turnLeaseId;
+    const claim = claimedRawFor(authority, channelLeaseId);
+    if (claim.missing) {
+      return {
+        ran: false,
+        mcpText: "[blocked] lease channel is not minted\n",
+        event: { decision: "block", block_reason: "unknown_lease", lease_id: channelLeaseId },
+      };
+    }
     const call = identity.forCall();
     return withCatalogBind(
       {
@@ -725,7 +757,7 @@ export function createUnifiedGateway({
         sink,
         catalog: gatewayCatalog,
         catalogAdmit: call.catalogAdmit,
-        claimedRaw: authority,
+        claimedRaw: claim.claimedRaw,
         seq,
         fallbackLease: call.turnLeaseId
           ? {
@@ -822,7 +854,7 @@ export function createUnifiedGateway({
   }
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
-  function makeMcpServer() {
+  function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
     mcp.tool(
       "run",
@@ -847,6 +879,7 @@ export function createUnifiedGateway({
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
           },
           authority,
+          channelLeaseId,
         );
         return { content: [{ type: "text", text: out.mcpText }] };
       },
@@ -890,43 +923,75 @@ export function createUnifiedGateway({
     return got.length === want.length && timingSafeEqual(got, want);
   }
 
-  const httpServer = createServer(async (req, res) => {
-   try {
-    const url = (req.url || "").split("?")[0];
-    if (url === "/mcp") {
-      if (!originOk(req)) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "forbidden_origin" }));
+  function createHttpHandler(channelLeaseId = null) {
+    return async (req, res) => {
+     try {
+      const url = (req.url || "").split("?")[0];
+      if (url === "/mcp") {
+        if (!originOk(req)) {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "forbidden_origin" }));
+          return;
+        }
+        if (!tokenOk(req)) {
+          res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const bodyBuf = Buffer.concat(chunks);
+        await outsideReady;
+        const mcp = makeMcpServer(channelLeaseId);
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+        let body;
+        try { body = JSON.parse(bodyBuf.toString("utf8") || "{}"); } catch { body = undefined; }
+        res.on("close", () => { transport.close(); mcp.close?.(); });
+        await mcp.connect(transport);
+        await transport.handleRequest(req, res, body);
         return;
       }
-      if (!tokenOk(req)) {
-        res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
-        res.end(JSON.stringify({ error: "unauthorized" }));
+      if (channelLeaseId) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "lease_channel_is_mcp_only" }));
         return;
       }
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const bodyBuf = Buffer.concat(chunks);
-      await outsideReady;
-      const mcp = makeMcpServer();
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      let body;
-      try { body = JSON.parse(bodyBuf.toString("utf8") || "{}"); } catch { body = undefined; }
-      res.on("close", () => { transport.close(); mcp.close?.(); });
-      await mcp.connect(transport);
-      await transport.handleRequest(req, res, body);
-      return;
+      await infProxy.handle(req, res);
+     } catch (err) {
+       // Safety net: never leave a socket hung on an unhandled rejection.
+       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
+       try { res.end(JSON.stringify({ error: String(err?.message || err) })); } catch { /* ignore */ }
+     }
+    };
+  }
+
+  const httpServer = createServer(createHttpHandler(null));
+
+  async function bindLeaseChannels(dir) {
+    await ensureSession();
+    const minted = (identity.catalogAdmit?.authorities || []).filter((a) => a.mint && a.lease_id);
+    for (const a of minted) {
+      const sock = leaseChannelSock(dir, a.lease_id);
+      try { unlinkSync(sock); } catch { /* absent */ }
+      const srv = createServer(createHttpHandler(a.lease_id));
+      await new Promise((resolve, reject) => {
+        srv.once("error", reject);
+        srv.listen(sock, () => {
+          try { chmodSync(sock, 0o600); } catch { /* best-effort */ }
+          resolve();
+        });
+      });
+      leaseServers.push(srv);
+      log(`lease channel ${a.lease_id} ${sock}`);
     }
-    await infProxy.handle(req, res);
-   } catch (err) {
-     // Safety net: never leave a socket hung on an unhandled rejection.
-     if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
-     try { res.end(JSON.stringify({ error: String(err?.message || err) })); } catch { /* ignore */ }
-   }
-  });
+  }
 
   async function close() {
     stopExpiryWatcher();
+    for (const srv of leaseServers) {
+      try { srv.close(); } catch { /* best-effort */ }
+    }
+    leaseServers.length = 0;
     deviceSampler.stop();
     approver?.close();
     await outside.close();
@@ -944,7 +1009,7 @@ export function createUnifiedGateway({
   }
 
   return {
-    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, deviceSampler,
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideReady,
@@ -955,6 +1020,66 @@ function invokedAsMain() {
   return process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
 }
 
+export function envFlagOn(value) {
+  return /^(1|true|on|yes)$/i.test(String(value || "").trim());
+}
+
+export function envFlagOff(value) {
+  return /^(0|false|off|no)$/i.test(String(value || "").trim());
+}
+
+/** Product default: HARNESS_IN_VM on unless explicitly off. */
+export function harnessInVmEnabled(env = process.env) {
+  if (envFlagOff(env.HARNESS_IN_VM)) return false;
+  if (envFlagOn(env.HARNESS_IN_VM)) return true;
+  return true;
+}
+
+export function applyProductHarnessDefaults(env = process.env) {
+  if (!harnessInVmEnabled(env)) return env;
+  if (!String(env.HARNESS_IN_VM || "").trim()) env.HARNESS_IN_VM = "1";
+  if (!String(env.GATEWAY_CHANNEL || "").trim()) env.GATEWAY_CHANNEL = "1";
+  if (!String(env.SANDBOX_PROFILE || "").trim()) env.SANDBOX_PROFILE = "high_assurance";
+  env.SANDBOX_PREWARM = "1";
+  return env;
+}
+
+export function leaseChannelSock(dir, leaseId) {
+  return join(dir, `lease.${leaseId}.sock`);
+}
+
+/** Mint/http sockets live under {tmpdir} so the host AXIS wrap can open them.
+ *  GATEWAY_CHANNEL=1: unix HTTP only. axis-channel serve mints SCM_RIGHTS fds.
+ *  TCP :GATEWAY_PORT is not bound. */
+export function resolveChannelDir(env = process.env) {
+  const pinned = String(env.AXIS_CHANNEL_DIR || "").trim();
+  if (pinned) return pinned;
+  const root = stateRootFromAuditDb(env.AUDIT_DB, env);
+  const id = createHash("sha256").update(root).digest("hex").slice(0, 16);
+  return join(tmpdir(), "axis-channel", id);
+}
+
+function findAxisChannelBin(env) {
+  const pinned = String(env.AXIS_CHANNEL_BIN || "").trim();
+  if (pinned) return existsSync(pinned) ? pinned : null;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const names = [
+    join(here, "../isolation_sandbox/target/release/axis-channel"),
+    join(here, "../isolation_sandbox/target/debug/axis-channel"),
+  ];
+  const halo = String(env.HALO_TOOLS || "").trim();
+  if (halo) names.push(join(halo, "bin/axis-channel"));
+  return names.find((p) => existsSync(p)) || null;
+}
+
+function findChannelPreload(env, bin) {
+  const pinned = String(env.AXIS_CHANNEL_PRELOAD || "").trim();
+  if (pinned) return existsSync(pinned) ? pinned : null;
+  if (!bin) return null;
+  const so = join(dirname(bin), "libaxis_channel.so");
+  return existsSync(so) ? so : null;
+}
+
 if (invokedAsMain()) {
   try {
     assertPlatformReady(process.env);
@@ -962,6 +1087,30 @@ if (invokedAsMain()) {
     console.error("[gateway]", e.message);
     process.exit(2);
   }
+  applyProductHarnessDefaults(process.env);
+  if (harnessInVmEnabled(process.env)) {
+    if (!envFlagOn(process.env.GATEWAY_CHANNEL)) {
+      console.error("[gateway] FAIL: HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1");
+      process.exit(2);
+    }
+    if (!String(process.env.SANDBOX_SOCKET || "").trim()) {
+      console.error("[gateway] FAIL: HARNESS_IN_VM=1 needs SANDBOX_SOCKET");
+      process.exit(2);
+    }
+    process.env.SANDBOX_PREWARM = "1";
+  }
+  if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
+    const bin = findAxisChannelBin(process.env);
+    if (!bin) {
+      console.error("[gateway] FAIL: GATEWAY_CHANNEL=1 but axis-channel binary not found");
+      process.exit(2);
+    }
+    if (!findChannelPreload(process.env, bin)) {
+      console.error("[gateway] FAIL: GATEWAY_CHANNEL=1 but libaxis_channel.so missing");
+      process.exit(2);
+    }
+  }
+
   const limits = leaseCgroupsForProcess(process.env);
   if (limits.required && !limits.cgroups) {
     console.error(
@@ -971,14 +1120,67 @@ if (invokedAsMain()) {
     process.exit(1);
   }
   const gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups });
-  gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
-    console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission}`);
-    if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
-    // Only print a MINTED token (an operator-pinned GATEWAY_MCP_TOKEN is a secret).
-    if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
-    else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
-  });
-  const shutdown = () => { gw.close().finally(() => process.exit(0)); };
+  let channelChild = null;
+  const shutdown = () => {
+    try { channelChild?.kill("SIGTERM"); } catch { /* best-effort */ }
+    gw.close().finally(() => process.exit(0));
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+
+  if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
+    const dir = resolveChannelDir(process.env);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const cookieFile = join(dir, "cookie");
+    writeFileSync(cookieFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    chmodSync(cookieFile, 0o600);
+    const httpSock = join(dir, "http.sock");
+    const mintSock = join(dir, "mint.sock");
+    const wrapPid = join(dir, "wrap.pid");
+    for (const p of [httpSock, mintSock]) {
+      try { unlinkSync(p); } catch { /* absent */ }
+    }
+    const bin = findAxisChannelBin(process.env);
+    const preload = findChannelPreload(process.env, bin);
+    gw.httpServer.listen(httpSock, () => {
+      channelChild = spawn(bin, [
+        "serve",
+        "--http-sock", httpSock,
+        "--mint-sock", mintSock,
+        "--cookie-file", cookieFile,
+        "--wrap-pid-file", wrapPid,
+      ], { stdio: "inherit" });
+      channelChild.on("exit", (code) => {
+        if (code) console.error(`[gateway] axis-channel serve exited ${code}`);
+      });
+      console.error(`[gateway] channel (no TCP) http=${httpSock} mint=${mintSock} admission=${gw.cfg.admission}`);
+      console.error(`[gateway] AXIS_CHANNEL_DIR=${dir}`);
+      console.error(`[gateway] AXIS_CHANNEL_SOCK=${mintSock}`);
+      console.error(`[gateway] AXIS_CHANNEL_COOKIE_FILE=${cookieFile}`);
+      console.error(`[gateway] AXIS_CHANNEL_PRELOAD=${preload}`);
+      console.error(`[gateway] AXIS_CHANNEL_BIN=${bin}`);
+      console.error(`[gateway] helper harness_http_unix=${httpSock}`);
+      if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
+      if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
+      else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
+      if (harnessInVmEnabled(process.env)) {
+        gw.ensureSession().then(async () => {
+          await gw.bindLeaseChannels(dir);
+          console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
+        }).catch((e) => {
+          console.error("[gateway] FAIL: guest harness session:", e.message || e);
+          process.exit(2);
+        });
+      }
+    });
+  } else {
+    gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
+      console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission}`);
+      if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
+      // Only print a MINTED token (an operator-pinned GATEWAY_MCP_TOKEN is a secret).
+      if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
+      else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
+    });
+  }
 }

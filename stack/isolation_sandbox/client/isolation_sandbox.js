@@ -155,6 +155,32 @@ export class SessionSandbox {
     };
   }
 
+  /** Spawn uid 10000 in the guest without AXIS. Completions go through guest-proxy.
+   *  `wait: true` runs a probe to completion; default detaches the long-lived harness. */
+  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    if (!Array.isArray(argv) || argv.length === 0) {
+      throw new SandboxError("invalid_request", "startHarness needs argv");
+    }
+    const body = await controlRequest(
+      this.socketPath,
+      {
+        operation: "start_harness",
+        spec: {
+          sandbox_id: this.handle.sandbox_id,
+          argv,
+          env,
+          wait: Boolean(wait),
+          timeout_ms: timeoutMs,
+          ...(cwd ? { cwd } : {}),
+          ...(mcpJson ? { mcp_json: mcpJson } : {}),
+        },
+      },
+      { timeoutMs: (wait ? timeoutMs : 15_000) + 15_000 },
+    );
+    return body.result;
+  }
+
   /** What this session is bound to, for the audit record. */
   bindInfo() {
     const h = this.handle;

@@ -123,7 +123,10 @@ Stages (pass/fail → `artifacts/SUMMARY.txt`):
 
 Useful env overrides: `MODEL` (default `claude-opus-4-8`), `AUDIT_DB`, `AXIS_BIN`,
 `AXIS_POLICY`/`AXIS_RUNTIME_PROVIDER`, `TASKVENV`, `RUN_CC=0` (skip the functional stage),
-`CC_TIMEOUT`, `MAXTURNS`.
+`CC_TIMEOUT`, `MAXTURNS`. Product launch seals `CLAUDE_CONFIG_DIR` (never
+`~/.claude`). `AXIS_WRAP_AGENT=1` wraps the CLI in host AXIS;
+`AXIS_WRAP_REQUIRED=1` makes wrap-absent fail the launch (off by default).
+See [`stack/HARDWIRE.md`](../../../stack/HARDWIRE.md).
 
 ### What to look for in `artifacts/`
 

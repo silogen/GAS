@@ -106,6 +106,10 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             .exec(caller, spec)
             .await
             .map(|result| ControlResult::Executed { result }),
+        ControlOperation::StartHarness { spec } => helper
+            .start_harness(caller, spec)
+            .await
+            .map(|result| ControlResult::HarnessStarted { result }),
         ControlOperation::Export { sandbox_id } => helper
             .export(caller, &sandbox_id)
             .await
