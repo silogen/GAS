@@ -223,7 +223,7 @@ server.tool(
         claimedRaw: authority,
         seq,
       },
-      async ({ bound }) => {
+      async ({ resolved, bound }) => {
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Select the AXIS policy for the acting lease's envelope. Root / legacy
     // leases carry no envelope → keep the process-default policy (backward
@@ -272,7 +272,7 @@ server.tool(
       syncLease: sandboxing.executor
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
         : null,
-      resultBodies: !bound,
+      resultBodies: !(bound && resolved.reason === "catalog_allow"),
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,

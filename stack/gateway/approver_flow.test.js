@@ -126,7 +126,8 @@ test("a held command waits for the approver; approved, it runs once and its reco
       await admin({ op: "approve", approval_id: held.approval_id });
 
       const out = await run;
-      assert.equal(out.ran, true);
+      const why = JSON.stringify({ block_reason: out.event.block_reason, admission: out.event.admission?.decision, rows: approvalRows() });
+      assert.equal(out.ran, true, why);
       assert.equal(out.event.admission.decision, "admit");
       assert.deepEqual(out.event.admission.engine.approval, { approval_id: held.approval_id, approver: "bob" });
       const pending = approvalRows().find((r) => r.event === "axis.approval.pending" && r.kind === "command");

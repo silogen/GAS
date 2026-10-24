@@ -462,7 +462,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
             }
           : null,
       },
-      async ({ bound }) => {
+      async ({ resolved, bound }) => {
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         const actingEnvelope = call.lineage.envelope || null;
         let leasePolicy = cfg.axisPolicy;
@@ -519,7 +519,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           syncLease: sandboxing.executor
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,
-          resultBodies: !bound,
+          resultBodies: !(bound && resolved.reason === "catalog_allow"),
         };
         let out = await handleRun(runArgs);
         if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
