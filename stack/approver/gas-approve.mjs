@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// gas-approve: decide held turns on the approver's admin socket.
+// gas-approve: decide held turns and held commands on the approver's admin socket.
 //
 //   gas-approve list
 //   gas-approve approve <approval_id>
@@ -44,8 +44,14 @@ try {
     process.exit(1);
   }
   if (reply.type === "list") {
-    if (reply.pending.length === 0) console.log("no held turns");
+    if (reply.pending.length === 0) console.log("nothing held");
     for (const p of reply.pending) {
+      if (p.kind === "command") {
+        const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
+        console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
+        console.log(`    $ ${p.command}`);
+        continue;
+      }
       const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
       console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} ${p.envelope} [${labels}] waiting ${age(p.requested_at)}`);
     }

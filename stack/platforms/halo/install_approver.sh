@@ -44,7 +44,7 @@ fi
 install -d -o gas-approver -g gas-approver -m 0750 /var/log/gas-approver
 cat > /etc/systemd/system/gas-approver.service <<EOF
 [Unit]
-Description=GAS approver (held turns, stop)
+Description=GAS approver (held turns and commands, stop)
 After=network.target
 
 [Service]

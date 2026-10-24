@@ -37,7 +37,7 @@ import {
   buildApprovalEvent,
 } from "./tool_plane/sqlite_events.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
@@ -314,6 +314,51 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     });
   }
 
+  // A command the policy authority held for approval waits here for the
+  // approver. Approved, it runs once, as a new tool call under fresh lease
+  // checks whose record names the approval; anything else returns the held
+  // call. The approver sees the redacted command; the ledger never does.
+  async function approveHeldCommand(held, runArgs) {
+    const engine = runArgs.admissionEngine ?? null;
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "command",
+      session: identity.session,
+      turn: currentTurn,
+      seq: runArgs.seq,
+      lease_id: held.event.lease_id ?? null,
+      rule_ids: engine?.rule_ids ?? [],
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", approval);
+    log(`command seq=${runArgs.seq}: approval ${approval.approval_id} requested (${approval.rule_ids.join(",") || "policy"})`);
+    const d = await approver.request({ ...approval, command: redactCommand(runArgs.command), reason: engine?.reason ?? null });
+    let result = held;
+    if (d.decision === "approved") {
+      result = await handleRun({
+        ...runArgs,
+        seq: identity.nextSeq(),
+        requireApproval: false,
+        policyDigest: null,
+        admissionEngine: engine
+          ? { ...engine, approval: { approval_id: approval.approval_id, approver: d.approver ?? null } }
+          : null,
+      });
+    }
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      kind: "command",
+      seq: approval.seq,
+      decision: d.decision,
+      outcome: d.decision !== "approved" ? d.decision : result.ran ? "ran" : result.event.block_reason,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+      run_seq: result === held ? null : result.event.seq ?? null,
+    });
+    return result;
+  }
+
   // Approver stop: revoke the session's work-root cone (every turn child and
   // catalog child under it) and destroy the sandbox without sync-back. Later
   // admits on those leases refuse.
@@ -451,7 +496,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
               host: () =>
                 runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
             }));
-        const out = await handleRun({
+        const judged = await admission.judge({
+          command,
+          identity: call,
+          trace,
+          cwd: admissionCwd(stateRoot, call),
+          toolUseId: harness?.toolUseId ?? null,
+        });
+        const runArgs = {
           command,
           identity: call,
           seq,
@@ -460,20 +512,18 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           fallback,
           env,
           stateRoot,
-          ...(await admission.judge({
-            command,
-            identity: call,
-            trace,
-            cwd: admissionCwd(stateRoot, call),
-            toolUseId: harness?.toolUseId ?? null,
-          })),
+          ...judged,
           harness,
           exec: runExec,
           approver: env.GATEWAY_APPROVER || null,
           syncLease: sandboxing.executor
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,
-        });
+        };
+        let out = await handleRun(runArgs);
+        if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
+          out = await approveHeldCommand(out, runArgs);
+        }
         if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
           await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
         }

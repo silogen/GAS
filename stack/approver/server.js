@@ -4,8 +4,9 @@
 
 // The approver service. It runs as its own uid and owns two sockets:
 //
-//   gateway socket  the gateway submits held turns and waits. It can only
-//                   request; approve/deny/stop are refused here.
+//   gateway socket  the gateway submits held turns and held commands and
+//                   waits. It can only request; approve/deny/stop are
+//                   refused here.
 //   admin socket    humans (gas-approve) list, approve, deny, and stop.
 //
 // Which principal can reach which socket is decided by file ownership and
@@ -16,6 +17,7 @@
 //
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
+//   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
 //   <- {type:"queued", approval_id, expires_at}
 //   <- {type:"decision", approval_id, decision: approved|denied|expired, approver, reason, decided_at}
 //   <- {type:"stop", session, approver, reason, at}
@@ -114,14 +116,24 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "duplicate approval_id" });
       return;
     }
+    const kind = a.kind === "command" ? "command" : "turn";
     const approval = {
       approval_id: id,
+      kind,
       session: str(a.session),
       turn: Number.isInteger(a.turn) ? a.turn : null,
       envelope: str(a.envelope, 32),
       category: str(a.category, 64),
       labels: Array.isArray(a.labels) ? a.labels.map((l) => str(l, 64)).filter(Boolean).slice(0, 8) : [],
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
+      ...(kind === "command"
+        ? {
+            command: str(a.command, 512),
+            rule_ids: Array.isArray(a.rule_ids) ? a.rule_ids.map((r) => str(r, 64)).filter(Boolean).slice(0, 8) : [],
+            reason: str(a.reason, 200),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
       requested_at: now() / 1000,
       expires_at: now() / 1000 + timeoutS,
     };

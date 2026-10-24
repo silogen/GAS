@@ -12,6 +12,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { statSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import Database from "better-sqlite3";
@@ -35,7 +36,7 @@ async function waitFor(pred, ms = 2000) {
   }
 }
 
-async function withApprover(fn, { timeoutS = 30 } = {}) {
+async function withApprover(fn, { timeoutS = 30, env: extraEnv = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "approver-"));
   const sockets = { gateway: join(dir, "gw.sock"), admin: join(dir, "admin.sock") };
   const logPath = join(dir, "decisions.jsonl");
@@ -55,6 +56,7 @@ async function withApprover(fn, { timeoutS = 30 } = {}) {
     LEMON_CLASSIFY_MODE: "keyword",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
     GAS_POLICY_AUTHORITY: "none",
+    ...extraEnv,
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
@@ -103,6 +105,54 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
     const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.deepEqual(log.map((e) => e.type), ["pending", "decision"]);
   });
+});
+
+const AMD_RULES = {
+  GAS_POLICY_AUTHORITY: "amd",
+  AXIS_POLICY: fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url)),
+};
+
+test("a held command waits for the approver; approved, it runs once and its record names the approval", { skip }, async () => {
+  await withApprover(
+    async ({ approver, admin, approvalRows, gw }) => {
+      const run = gw.runTool("git push --force origin main");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.kind, "command");
+      assert.equal(held.command, "git push --force origin main");
+      assert.deepEqual(held.rule_ids, ["AMD-GIT-HISTORY-REWRITE"]);
+      await admin({ op: "approve", approval_id: held.approval_id });
+
+      const out = await run;
+      assert.equal(out.ran, true);
+      assert.equal(out.event.admission.decision, "admit");
+      assert.deepEqual(out.event.admission.engine.approval, { approval_id: held.approval_id, approver: "bob" });
+      const pending = approvalRows().find((r) => r.event === "axis.approval.pending" && r.kind === "command");
+      const decided = approvalRows().find((r) => r.event === "axis.approval.decided" && r.kind === "command");
+      assert.equal(pending.command, undefined, "the ledger never gets the command");
+      assert.equal(decided.outcome, "ran");
+      assert.equal(decided.run_seq, out.event.seq);
+    },
+    { env: AMD_RULES },
+  );
+});
+
+test("a denied held command stays blocked and the denial is recorded", { skip }, async () => {
+  await withApprover(
+    async ({ approver, admin, approvalRows, gw }) => {
+      const run = gw.runTool("git push --force origin main");
+      await waitFor(() => approver.pending.size === 1);
+      const [id] = approver.pending.keys();
+      await admin({ op: "deny", approval_id: id, reason: "no force pushes" });
+      const out = await run;
+      assert.equal(out.ran, false);
+      assert.equal(out.event.block_reason, "policy");
+      const decided = approvalRows().find((r) => r.event === "axis.approval.decided" && r.kind === "command");
+      assert.equal(decided.outcome, "denied");
+      assert.equal(decided.run_seq, null);
+    },
+    { env: AMD_RULES },
+  );
 });
 
 test("denied and expired: the turn stays ReadOnly and the decision is recorded", { skip }, async () => {
