@@ -39,6 +39,7 @@
       "egress": []
     },
     {
+      "role_id": 4,
       "label": "Publish",
       "description": "Push an approved change to a remote (git).",
       "envelope": "WriteCapable",

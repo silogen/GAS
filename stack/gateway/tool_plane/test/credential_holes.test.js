@@ -25,6 +25,7 @@ const catalog = {
   rows: [
     {
       label: "Investigation",
+      role_id: 0,
       description: "Read logs.",
       envelope: "ReadOnly",
       authority_boundary: true,
@@ -33,6 +34,7 @@ const catalog = {
     },
     {
       label: "Remediation",
+      role_id: 1,
       description: "Apply a production fix.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -41,6 +43,7 @@ const catalog = {
     },
     {
       label: "Publish",
+      role_id: 2,
       description: "Push to a remote.",
       envelope: "WriteCapable",
       authority_boundary: true,

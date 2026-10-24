@@ -109,7 +109,37 @@ require_envelope_policy_digests() {
   return 0
 }
 
+# Catalog is the authority alphabet. Pin it the same way as AXIS yaml (H10).
+require_catalog_digest() {
+  local here catalog pin expected required
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  catalog="${AXIS_CATALOG:-$here/../catalog/deskside.catalog.json}"
+  pin="${AXIS_CATALOG_DIGEST:-${catalog%.json}.digest}"
+  required=0
+  if [ "${GAS_PROFILE:-}" = "production" ]; then required=1; fi
+  if [ ! -f "$catalog" ]; then
+    echo "[policy-digest] FATAL: catalog not found ($catalog)" >&2
+    return 1
+  fi
+  if [ ! -f "$pin" ]; then
+    if [ "$required" = "1" ]; then
+      echo "[policy-digest] FATAL: catalog pin missing ($pin)" >&2
+      return 1
+    fi
+    echo "[policy-digest] SKIP: catalog pin unset" >&2
+    return 0
+  fi
+  expected="$(grep -E '^sha256:[0-9a-f]{64}' "$pin" | head -1 | tr -d '\r')"
+  if ! node "$here/hash_policy.mjs" --check "$catalog" "$expected" >/dev/null; then
+    echo "[policy-digest] FATAL: catalog digest mismatch — do not start" >&2
+    return 1
+  fi
+  echo "[policy-digest] OK catalog actual=$expected" >&2
+  return 0
+}
+
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   require_policy_digest_agreed || exit 1
   require_envelope_policy_digests || exit 1
+  require_catalog_digest || exit 1
 fi

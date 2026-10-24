@@ -119,6 +119,26 @@ test("out of range fail-closes to Investigation", async () => {
   assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.out_of_range);
 });
 
+test("omitted claim with fallbackLease binds the turn envelope, not Investigation", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const out = resolveRunAuthority({
+    claimedRaw: undefined,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+    fallbackLease: {
+      lease_id: "TURN-1",
+      envelope: "ExecuteLocal",
+      parent_lease_id: "L101",
+      campaign_id: "L101",
+      lease_epoch: 1,
+    },
+  });
+  assert.equal(out.bind, true);
+  assert.equal(out.derived_lease_id, "TURN-1");
+  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.omitted);
+});
+
 test("no catalog session does not emit a mismatch and does not bind", async () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
   const out = resolveRunAuthority({

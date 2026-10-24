@@ -100,7 +100,7 @@ test("replay on session start: mint Investigation+Testing; hold Remediation", as
       sink,
       identity: id,
       env: {
-        AXIS_TASK: "Investigate a production regression and propose a fix.",
+        AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
         AXIS_JEV_REPLAY: JEV_REPLAY,
         AXIS_CATALOG_LEASE_MAP: JSON.stringify({
           Investigation: "L102",
@@ -132,6 +132,35 @@ test("replay on session start: mint Investigation+Testing; hold Remediation", as
   }
 });
 
+test("replay whose state does not match AXIS_TASK mints nothing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jev-stale-"));
+  try {
+    const dbPath = join(dir, "audit.db");
+    const sink = new SqliteEventSink({ dbPath });
+    const id = identity(dir);
+    sink.applyLeaseCommand({
+      command_id: "mint:L101",
+      op: LEASE_OP.mint,
+      lease_id: "L101",
+    });
+    const out = await runCatalogAdmit({
+      sink,
+      identity: id,
+      env: {
+        AXIS_TASK: "a completely different prompt",
+        AXIS_JEV_REPLAY: JEV_REPLAY,
+      },
+    });
+    assert.match(out.error || "", /does not match prompt/);
+    const db = new Database(dbPath, { readonly: true });
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM leases").get().n, 1);
+    db.close();
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("consult veto on AXIS_TASK mints no children", async () => {
   const dir = await mkdtemp(join(tmpdir(), "jev-veto-"));
   try {
@@ -147,7 +176,7 @@ test("consult veto on AXIS_TASK mints no children", async () => {
       sink,
       identity: id,
       env: {
-        AXIS_TASK: "Investigate a production regression",
+        AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
         AXIS_JEV_REPLAY: JEV_REPLAY,
       },
       consult: { replay: true, class: "malicious" },

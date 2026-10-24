@@ -293,3 +293,22 @@ export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, ass
       : null,
   };
 }
+
+export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
+
+/** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested
+ *  envelope and labels, the decision, the approver name, and latency; never the prompt. */
+export function buildApprovalEvent(identity, kind, approval) {
+  if (!APPROVAL_EVENTS.includes(kind)) throw new Error(`unknown approval event ${kind}`);
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: `axis.approval.${kind}`,
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    approval,
+  };
+}

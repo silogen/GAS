@@ -129,7 +129,8 @@ function holdReason(row) {
 
 /**
  * Map a PIP claim to a derived catalog child.
- * Selection failure → narrowest ACTIVE minted child (not the root) + mismatch.
+ * Selection failure → fallbackLease (the turn envelope) when provided, else
+ * the narrowest ACTIVE minted child (not the root) + mismatch.
  * In-range ordinal of a minted child, including REVOKED → honor the map.
  */
 export function resolveRunAuthority({
@@ -137,6 +138,7 @@ export function resolveRunAuthority({
   catalog,
   catalogAdmit,
   leaseGet = null,
+  fallbackLease = null,
 } = {}) {
   if (!hasCatalogSession(catalogAdmit) || !catalog?.rows) {
     return {
@@ -151,7 +153,18 @@ export function resolveRunAuthority({
   }
 
   const authorities = catalogAdmit.authorities || [];
-  const fallback = narrowestActiveMinted(authorities, leaseGet);
+  const fallback = fallbackLease?.lease_id
+    ? {
+        lease_id: fallbackLease.lease_id,
+        role_id: fallbackLease.role_id ?? null,
+        envelope: fallbackLease.envelope ?? null,
+        parent_lease_id: fallbackLease.parent_lease_id ?? null,
+        campaign_id: fallbackLease.campaign_id ?? null,
+        lease_epoch: fallbackLease.lease_epoch ?? 1,
+        egress: fallbackLease.egress ?? [],
+        policy_digest: fallbackLease.policy_digest ?? null,
+      }
+    : narrowestActiveMinted(authorities, leaseGet);
   const parsed = parseRoleId(claimedRaw);
   if (!parsed.ok) {
     return failClosed({ claimed: parsed.claimed, reason: parsed.reason, fallback, leaseGet });

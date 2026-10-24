@@ -19,7 +19,7 @@ function leaseGetOf(sink) {
 }
 
 export async function withCatalogBind(
-  { identity, sink, catalog, catalogAdmit, claimedRaw, seq },
+  { identity, sink, catalog, catalogAdmit, claimedRaw, seq, fallbackLease = null },
   fn,
 ) {
   const resolved = resolveRunAuthority({
@@ -27,6 +27,7 @@ export async function withCatalogBind(
     catalog,
     catalogAdmit,
     leaseGet: leaseGetOf(sink),
+    fallbackLease,
   });
   if (resolved.mismatch && typeof sink?.emit === "function") {
     sink.emit(buildAuthorityMismatch(identity, { seq, ...resolved.mismatch }));

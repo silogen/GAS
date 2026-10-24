@@ -1,0 +1,60 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// gas-approve: decide held turns on the approver's admin socket.
+//
+//   gas-approve list
+//   gas-approve approve <approval_id>
+//   gas-approve deny <approval_id> [reason]
+//   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
+//
+// APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
+// of the approvers group can open it.
+
+import { userInfo } from "node:os";
+
+import { requestOnce } from "./protocol.js";
+
+const socketPath = process.env.APPROVER_ADMIN_SOCKET || "/run/gas-approver/admin.sock";
+const [cmd, arg, ...rest] = process.argv.slice(2);
+const approver = process.env.SUDO_USER || userInfo().username;
+
+function usage() {
+  console.error("usage: gas-approve list | approve <id> | deny <id> [reason] | stop <session> [reason]");
+  process.exit(64);
+}
+
+function age(sec) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - sec));
+  return s < 120 ? `${s}s` : `${Math.round(s / 60)}m`;
+}
+
+let msg;
+if (cmd === "list") msg = { op: "list" };
+else if ((cmd === "approve" || cmd === "deny") && arg) msg = { op: cmd, approval_id: arg, approver, reason: rest.join(" ") || null };
+else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
+else usage();
+
+try {
+  const reply = await requestOnce(socketPath, msg);
+  if (reply.type === "error") {
+    console.error(`gas-approve: ${reply.error}`);
+    process.exit(1);
+  }
+  if (reply.type === "list") {
+    if (reply.pending.length === 0) console.log("no held turns");
+    for (const p of reply.pending) {
+      const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
+      console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} ${p.envelope} [${labels}] waiting ${age(p.requested_at)}`);
+    }
+  } else if (cmd === "stop") {
+    console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
+  } else {
+    console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg} as ${approver}`);
+  }
+} catch (e) {
+  console.error(`gas-approve: ${socketPath}: ${e.message}`);
+  process.exit(1);
+}

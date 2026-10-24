@@ -137,6 +137,9 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     approval: classification.approval ?? "allow",
     scores_digest: classification.scores_digest ?? null,
     source: classification.source ?? null,
+    task_digest: classification.task_digest ?? null,
+    task_source: classification.task_source ?? null,
+    consult: classification.consult ?? null,
   };
 }
 

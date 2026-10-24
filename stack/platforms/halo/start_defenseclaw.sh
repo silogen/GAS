@@ -12,6 +12,7 @@
 #   bash stack/platforms/halo/start_defenseclaw.sh           # start, print DEFENSECLAW_URL / _TOKEN_FILE
 #   bash stack/platforms/halo/start_defenseclaw.sh --stop
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke   # start, judge four commands, stop if it started it
+#   bash stack/platforms/halo/start_defenseclaw.sh --smoke-prompt   # start, judge sample turn prompts as the admit consult asks, stop if it started it
 #   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
 #   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
 #
@@ -50,6 +51,14 @@ judge(){ # COMMAND -> raw_action, from the route the connector calls
     -H 'x-defenseclaw-client: deskside-connector' \
     -d "$(python3 -c 'import json,sys,uuid; print(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": sys.argv[1]}, "tool_use_id": "smoke-" + uuid.uuid4().hex}))' "$1")" \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("raw_action") or d.get("action") or "")'
+}
+
+judge_prompt(){ # PROMPT -> "raw_action severity rule_ids", as the per-turn admit consult asks
+  curl -sf -m 10 -X POST "$URL/api/v1/inspect/tool" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")") -H 'content-type: application/json' \
+    -H 'x-defenseclaw-client: deskside-connector' \
+    -d "$(python3 -c 'import json,sys; print(json.dumps({"tool": "message", "content": sys.argv[1], "direction": "prompt"}))' "$1")" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); f=d.get("detailed_findings") or [{"rule_id": r} for r in d.get("rule_ids") or []]; print(d.get("raw_action") or d.get("action") or "", d.get("severity", ""), ",".join(x.get("rule_id", "") for x in f))'
 }
 
 # DefenseClaw refuses a data directory with any group- or other-writable

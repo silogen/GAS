@@ -353,8 +353,16 @@ This two-process seam is locked at the code level by
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `LEMON_UPSTREAM` | `http://127.0.0.1:13305` | local Lemonade upstream |
-| `LEMON_CLASSIFY` | `on` | per-turn envelope classification |
-| `LEMON_CLASSIFY_MODE` | _(JEV)_ | `keyword` for the deterministic local classifier; `laya` for the open-source LAYA selector |
+| `LEMON_CLASSIFY` | `on` | per-turn envelope classification + catalog children |
+| `LEMON_CLASSIFY_MODE` | _(JEV)_ | `keyword` (dev); `llm` (production default: local Lemonade model names one label; requires `AXIS_SELECTOR_MODEL`, a loopback URL, and LAYA for the cross-check); `laya`. Replay is refused when `GAS_PROFILE=production` |
+| `AXIS_SELECTOR_RULE` | `top` | LAYA: `top` selects the single best label if it clears the floor and beats "other"; `threshold` selects every label at or above `AXIS_JEV_THRESHOLD` |
+| `AXIS_SELECTOR_FLOOR` | `0.4` | Minimum LAYA score for `top` |
+| `AXIS_SELECTOR_CROSSCHECK` | _(on)_ | With `llm`, a pick that would auto-mint more than ReadOnly (Testing) stands only if LAYA's top label agrees; otherwise ReadOnly. `off` skips it in dev; production refuses `off` |
+| `AXIS_SELECTOR_MODEL` / `AXIS_SELECTOR_URL` | `LEMON_MODEL` / `http://127.0.0.1:$LEMONADE_PORT` | Model and endpoint for `LEMON_CLASSIFY_MODE=llm`. Use the Lemonade model id exactly as `/api/v1/models` lists it |
+| `GAS_PROFILE` | _(unset)_ | `production` refuses replay/keyword/self-approval and requires catalog pin + `SANDBOX_SOCKET` + `DEFENSECLAW_CONSULT=enforce` |
+| `DEFENSECLAW_CONSULT` | `off` | `enforce`: DefenseClaw inspects each turn's prompt before admit (`shared/admit_consult.js`). block or HIGH/CRITICAL → nothing minted, turn ReadOnly; confirm → every label wider than ReadOnly held for approval. Uses `DEFENSECLAW_URL` (loopback in production) and `DEFENSECLAW_TOKEN_FILE`. The ledger keeps class, severity, rule ids, latency; never the prompt |
+| `DEFENSECLAW_CONSULT_FAIL` | `open` | `closed`: no answer vetoes the turn. Production is always closed |
+| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly |
 | `LEMON_ROUTER` | `off` | `on` = consult the semantic router per prompt |
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |
 | `FRONTIER_UPSTREAM` | `https://<llm-gateway>/Anthropic` | frontier tier base (Anthropic-compatible) |

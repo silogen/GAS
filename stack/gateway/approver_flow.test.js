@@ -1,0 +1,196 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The approver end to end through the unified gateway: a held turn is
+// submitted on the gateway socket, decided on the admin socket, and the
+// decision lands as a lease (or doesn't) and as axis.approval.* rows.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { statSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import net from "node:net";
+import Database from "better-sqlite3";
+
+import { createUnifiedGateway } from "./unified_server.js";
+import { approvalClientFromEnv } from "./approval_client.js";
+import { startApprover } from "../approver/server.js";
+import { readLines, requestOnce, send } from "../approver/protocol.js";
+
+const skip = process.platform === "win32" ? "unix sockets" : false;
+const okExec = async () => ({
+  code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
+});
+const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
+
+async function waitFor(pred, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function withApprover(fn, { timeoutS = 30 } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "approver-"));
+  const sockets = { gateway: join(dir, "gw.sock"), admin: join(dir, "admin.sock") };
+  const logPath = join(dir, "decisions.jsonl");
+  const approver = await startApprover({
+    gatewaySocket: sockets.gateway,
+    adminSocket: sockets.admin,
+    timeoutS,
+    logPath,
+  });
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: `appr-${randomUUID().slice(0, 8)}`,
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    APPROVER_GATEWAY_SOCKET: sockets.gateway,
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
+  const approvalRows = () => {
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const rows = db
+      .prepare("SELECT event, data FROM events WHERE event LIKE 'axis.approval.%' ORDER BY id")
+      .all()
+      .map((r) => ({ event: r.event, ...JSON.parse(r.data).approval }));
+    db.close();
+    return rows;
+  };
+  try {
+    await fn({ gw, env, approver, admin, sockets, approvalRows, logPath });
+  } finally {
+    await gw.close();
+    await approver.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("approved: the held turn's WriteCapable child is minted and recorded with approver and latency", { skip }, async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows, logPath }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    await waitFor(() => approver.pending.size === 1);
+
+    const listed = await admin({ op: "list" });
+    const held = listed.pending[0];
+    assert.equal(held.envelope, "WriteCapable");
+    assert.deepEqual(held.labels, ["Remediation"]);
+
+    assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok" });
+    await waitFor(() => approver.pending.size === 0);
+    await gw.approvalsSettled();
+
+    const after = await gw.runTool("echo after");
+    assert.equal(after.event.envelope, "WriteCapable");
+    const [pending, decided] = approvalRows();
+    assert.equal(pending.event, "axis.approval.pending");
+    assert.equal(decided.event, "axis.approval.decided");
+    assert.equal(decided.outcome, "approved");
+    assert.equal(decided.approver, "bob");
+    assert.equal(decided.lease_id, after.event.lease_id);
+    assert.ok(decided.latency_ms >= 0);
+    const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(log.map((e) => e.type), ["pending", "decision"]);
+  });
+});
+
+test("denied and expired: the turn stays ReadOnly and the decision is recorded", { skip }, async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await admin({ op: "deny", approval_id: id, reason: "not today" });
+    await waitFor(() => approver.pending.size === 0);
+    await gw.approvalsSettled();
+    assert.equal((await gw.runTool("echo x")).event.envelope, "ReadOnly");
+    const decided = approvalRows().find((r) => r.event === "axis.approval.decided");
+    assert.equal(decided.outcome, "denied");
+    assert.equal(decided.reason, "not today");
+  });
+  await withApprover(
+    async ({ gw, approver, approvalRows }) => {
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await waitFor(() => approver.pending.size === 1);
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "expired");
+    },
+    { timeoutS: 0.2 },
+  );
+});
+
+test("an approval for a turn the user has moved past is stale and mints nothing", { skip }, async () => {
+  await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "stale");
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM leases WHERE envelope='WriteCapable'").get().n, 0);
+    db.close();
+  });
+});
+
+test("stop revokes the session's leases; the next call refuses", { skip }, async () => {
+  await withApprover(async ({ gw, env, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("run the build"));
+    assert.equal((await gw.runTool("echo before")).ran, true);
+    const reply = await admin({ op: "stop", session: env.AXIS_SESSION, reason: "runaway" });
+    assert.equal(reply.delivered, 1);
+    await waitFor(() => approvalRows().some((r) => r.event === "axis.approval.stop"));
+    await gw.approvalsSettled();
+    const blocked = await gw.runTool("echo after");
+    assert.equal(blocked.ran, false);
+    assert.equal(blocked.event.admission.reason, "lease_revoked");
+    const stop = approvalRows().find((r) => r.event === "axis.approval.stop");
+    assert.equal(stop.approver, "bob");
+    assert.ok(stop.revoked.length >= 2);
+  });
+});
+
+test("the gateway socket cannot approve, deny, or stop", { skip }, async () => {
+  await withApprover(async ({ sockets }) => {
+    for (const op of ["approve", "deny", "stop", "list"]) {
+      const reply = await requestOnce(sockets.gateway, { op, approval_id: "x", session: "s", approver: "mallory" });
+      assert.equal(reply.error, "not allowed on the gateway socket", op);
+    }
+  });
+});
+
+test("a gateway connection closing abandons its pending requests", { skip }, async () => {
+  await withApprover(async ({ approver, sockets }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const queued = new Promise((resolve) => readLines(socket, resolve));
+    socket.on("connect", () => send(socket, { op: "request", approval: { approval_id: "a1", session: "s" } }));
+    assert.equal((await queued).type, "queued");
+    socket.destroy();
+    await waitFor(() => approver.pending.size === 0);
+  });
+});
+
+test("production refuses an approver socket owned by the gateway's own uid", { skip }, async () => {
+  await withApprover(async ({ sockets }) => {
+    const owner = statSync(sockets.gateway).uid;
+    const env = { APPROVER_GATEWAY_SOCKET: sockets.gateway };
+    assert.throws(
+      () => approvalClientFromEnv(env, { production: true, getuid: () => owner }),
+      /owned by the gateway's uid/,
+    );
+    const client = approvalClientFromEnv(env, { production: true, getuid: () => owner + 1 });
+    client.close();
+    assert.equal(approvalClientFromEnv({}, { production: true }), null);
+  });
+});

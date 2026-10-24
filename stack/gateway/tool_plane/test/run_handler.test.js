@@ -17,6 +17,7 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
+import { sha256Text } from "../axis.js";
 import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -719,7 +720,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     mintCampaign(sink);
     const exported = await exportMarker(dir, sink, stateRoot);
     assert.equal(exported.ran, true);
-    assert.match(exported.mcpText, /exported MARKER/);
+    assert.ok(exported.mcpText.includes(`[stdout_sha256 ${sha256Text("exported MARKER")}]`));
     assert.equal(sink.hasPublishExport("L-ROOT"), true);
 
     const out = await handleRun({
@@ -747,7 +748,7 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
     });
     assert.equal(out.ran, true);
     assert.equal(forwarded, 1);
-    assert.match(out.mcpText, /pushed/);
+    assert.ok(out.mcpText.includes(`[stdout_sha256 ${sha256Text("pushed")}]`));
     assert.equal(out.mcpText.includes("super-secret-pat"), false);
     assert.equal(JSON.stringify(out.event).includes("super-secret-pat"), false);
     const grant = sink.publishGrant(out.receipt.command_id);

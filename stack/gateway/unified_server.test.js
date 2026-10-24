@@ -91,6 +91,26 @@ test("inference classify sets memory and mints the turn child; tool call reuses 
   });
 });
 
+test("ReadOnly turn caps Testing even when the selector scored it", async () => {
+  await withGateway(async ({ gw, env, dir }) => {
+    const both = await writeReplay(dir, "both.json", {
+      Investigation: { noul: 0.98 },
+      Testing: { noul: 0.91 },
+      Remediation: { noul: 0.1 },
+      Research: { noul: 0.1 },
+    });
+    env.AXIS_JEV_REPLAY = both;
+    const c = await gw.classifyRequest(newTurn("investigate and reproduce"));
+    assert.equal(c.envelope, "ReadOnly");
+    const byLabel = Object.fromEntries(
+      (gw.identity.catalogAdmit?.authorities || []).map((a) => [a.label, a]),
+    );
+    assert.equal(byLabel.Investigation?.mint, true);
+    assert.equal(byLabel.Testing?.mint, false);
+    assert.equal(byLabel.Testing?.reason, "exceeds_turn_envelope");
+  });
+});
+
 test("tool call with no prior classification stays on the root (legacy fallback)", async () => {
   await withGateway(async ({ gw }) => {
     const r = await gw.runTool("echo hi");

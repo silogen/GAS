@@ -60,6 +60,21 @@ test("Remediation-dominant prompt classifies to WriteCapable + require_approval 
   );
 });
 
+test("stale replay against a changed prompt fails closed", async () => {
+  await withReplay(
+    { Investigation: { noul: 0.98 } },
+    async (env) => {
+      const { readFile, writeFile } = await import("node:fs/promises");
+      const raw = JSON.parse(await readFile(env.AXIS_JEV_REPLAY, "utf8"));
+      raw.state = "Investigate a production regression and propose a fix. Reproduce locally if you can.";
+      await writeFile(env.AXIS_JEV_REPLAY, JSON.stringify(raw));
+      const r = await classifyTurn("look at the logs", env);
+      assert.equal(r.source, "fail_closed");
+      assert.equal(r.envelope, "ReadOnly");
+    },
+  );
+});
+
 test("classifyTurn fails closed to ReadOnly with no replay/live source", async () => {
   const r = await classifyTurn("anything", {});
   assert.equal(r.envelope, "ReadOnly");

@@ -9,7 +9,9 @@
 // decision for every `run` call, and the connector enforces it before the
 // broker commits the call and before AXIS runs it. Behind the optional Claude Code
 // hook it only logs. Either way the client takes DefenseClaw's word as given:
-// there is no client-side escalation of severities.
+// there is no client-side escalation of severities. A third caller,
+// shared/admit_consult.js, asks it about each user turn's prompt
+// (evaluatePrompt) before the catalog admit.
 //
 // What DefenseClaw is asked. Every `run` call is a shell command, so it is
 // presented as Claude Code's Bash tool. DefenseClaw 1.x blocks a tool call
@@ -121,6 +123,19 @@ export class DefenseClawAdmission {
   }
 
   async evaluate(call) {
+    return this.#judge(this.#route, this.#requestBody(call));
+  }
+
+  /** A user turn's prompt, before the catalog admit (shared/admit_consult.js).
+   *  Always on the generic route, as a message: the PreToolUse route judges
+   *  tool calls only. */
+  async evaluatePrompt({ text, identity = null } = {}) {
+    const body = { tool: "message", content: String(text || ""), direction: "prompt" };
+    if (identity?.session) body.session_id = identity.session;
+    return this.#judge("inspect", body);
+  }
+
+  async #judge(route, body) {
     const started = performance.now();
     const unreachable = (reason) => {
       this.#ok = false;
@@ -150,10 +165,10 @@ export class DefenseClawAdmission {
     let after;
     try {
       before = this.#provenance ?? (await this.#readProvenance(ctrl.signal));
-      res = await this.#fetch(`${this.#url}${ROUTE_PATH[this.#route]}`, {
+      res = await this.#fetch(`${this.#url}${ROUTE_PATH[route]}`, {
         method: "POST",
         headers,
-        body: JSON.stringify(this.#requestBody(call)),
+        body: JSON.stringify(body),
         signal: ctrl.signal,
       });
       text = await res.text();
@@ -168,7 +183,7 @@ export class DefenseClawAdmission {
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) return unreachable(`DefenseClaw ${this.#route} returned HTTP ${res.status}`);
+    if (!res.ok) return unreachable(`DefenseClaw ${route} returned HTTP ${res.status}`);
 
     let v;
     try {

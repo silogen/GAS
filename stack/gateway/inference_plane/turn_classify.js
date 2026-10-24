@@ -19,8 +19,12 @@ import { createHash } from "node:crypto";
 
 import { defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
 import { decideBroker, classifyTurnEnvelope } from "../../shared/catalog_admit.js";
+import { isProduction } from "../../shared/gas_profile.js";
 import { callJevLive } from "../../shared/jev_selector.js";
-import { callLayaLocal } from "../../shared/laya_selector.js";
+import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
+import { callLlmSelector } from "../../shared/llm_selector.js";
+import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
+import { assertReplayMatchesPrompt } from "../../shared/selector_replay.js";
 
 function flag(env, key) {
   const v = env?.[key];
@@ -66,7 +70,18 @@ async function loadScores({ catalog, state, env }) {
   if (jev.live === true) {
     throw new Error("AXIS_JEV_REPLAY must not set live=true");
   }
+  assertReplayMatchesPrompt(jev, state);
   return { ...jev, replay: true, live: false, state: state || jev.state };
+}
+
+function promptDigest(text) {
+  return `sha256:${createHash("sha256").update(String(text || "")).digest("hex")}`;
+}
+
+function classifyMode(env) {
+  const set = String(env.LEMON_CLASSIFY_MODE || "").trim();
+  if (set) return set;
+  return isProduction(env) ? "llm" : "";
 }
 
 /** Digest of the JEV scores — audits WHAT was classified without storing the prompt. */
@@ -88,7 +103,7 @@ function scoresDigest(jev) {
  * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
  *   Fail-closed to ReadOnly on any error.
  */
-export async function classifyTurn(promptText, env = process.env) {
+export async function classifyTurn(promptText, env = process.env, { consult = undefined, identity = null } = {}) {
   const failClosed = {
     envelope: "ReadOnly",
     category: null,
@@ -96,6 +111,9 @@ export async function classifyTurn(promptText, env = process.env) {
     egress: [],
     scores_digest: null,
     source: "fail_closed",
+    decisions: [],
+    task_digest: null,
+    task_source: "chat",
   };
   try {
     const state = String(promptText || "").trim();
@@ -103,21 +121,30 @@ export async function classifyTurn(promptText, env = process.env) {
     const catalogPath =
       String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
     const catalog = loadCatalogFile(catalogPath);
+    const mode = classifyMode(env);
+    const askConsult = consult === undefined ? createPromptConsult(env) : consult;
+    const consulted = askConsult ? askConsult({ text: state, identity }) : Promise.resolve(null);
     let jev;
-    if (env.LEMON_CLASSIFY_MODE === "keyword") {
+    if (mode === "keyword") {
       jev = keywordScores(catalog, state);
-    } else if (env.LEMON_CLASSIFY_MODE === "laya") {
-      // Open-source, LOCAL System-1 classifier (no prompt leaves the box).
-      jev = await callLayaLocal({ catalog, state, threshold: Number(env.AXIS_JEV_THRESHOLD) || 0.7 });
+    } else if (mode === "laya") {
+      jev = await callLayaLocal({ catalog, state, ...layaSelectionFromEnv(env) });
+    } else if (mode === "llm") {
+      jev = await callLlmSelector({ catalog, state, env });
     } else {
       jev = await loadScores({ catalog, state, env });
     }
-    const decided = decideBroker({ catalog, jev, consult: null });
+    const verdict = await consulted;
+    const decided = decideBroker({ catalog, jev, consult: verdict });
     const turn = classifyTurnEnvelope(decided);
     return {
       ...turn,
       scores_digest: scoresDigest(jev),
       source: jev.source || (jev.replay ? "replay" : "live"),
+      decisions: decided.decisions || [],
+      task_digest: promptDigest(state),
+      task_source: "chat",
+      consult: consultSummary(verdict),
     };
   } catch {
     return failClosed;

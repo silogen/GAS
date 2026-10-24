@@ -78,7 +78,7 @@ export async function startFakeDefenseClaw({
         return send(400, { error: "invalid JSON body" });
       }
       requests.push({ url: req.url, body: parsed, headers: req.headers });
-      const command = String((hook ? parsed?.tool_input?.command : parsed?.args?.command) ?? "");
+      const command = String((hook ? parsed?.tool_input?.command : (parsed?.args?.command ?? parsed?.content)) ?? "");
       const hits = RULES.filter((r) => r.re.test(command));
       const order = ["allow", "alert", "confirm", "block"];
       const raw = hits.reduce((a, r) => (order.indexOf(r.action) > order.indexOf(a) ? r.action : a), "allow");

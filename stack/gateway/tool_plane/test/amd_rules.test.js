@@ -22,6 +22,7 @@ import { callFor, scoreEngine } from "../../../shared/admission/fixtures.js";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
+import { sha256Text } from "../axis.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const AXIS_POLICY = join(HERE, "..", "..", "..", "platforms", "halo", "axis-policy-native.yaml");
@@ -217,7 +218,10 @@ test("observe: a would-refuse still runs, and the record says it would have been
   assert.equal(e.admission.engine.would_block, true);
   assert.equal(e.admission.engine.mode, "observe");
   assert.equal(e.admission.policy_digest, null);
-  assert.match(out.mcpText, /RAN/, "observe mode does not change what the agent sees");
+  assert.ok(
+    out.mcpText.includes(`[stdout_sha256 ${sha256Text("RAN")}]`),
+    "observe mode does not change what the agent sees",
+  );
 });
 
 test("enforce: require_approval blocks with the approval notice", async () => {

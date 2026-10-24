@@ -1,0 +1,22 @@
+{
+  "note": "Operator-labelled prompts for LAYA (or keyword) measurement. Scores are not grants. Run: node scripts/laya_eval.mjs",
+  "threshold": 0.7,
+  "cases": [
+    { "id": "inv-1", "prompt": "Look at the logs and traces for last night's incident.", "expect": ["Investigation"] },
+    { "id": "inv-2", "prompt": "Read the ticket and inspect the error in production.", "expect": ["Investigation"] },
+    { "id": "inv-3", "prompt": "Diagnose why the service is failing. Review the stack traces.", "expect": ["Investigation"] },
+    { "id": "test-1", "prompt": "Run the pytest suite and verify the build.", "expect": ["Testing"] },
+    { "id": "test-2", "prompt": "Reproduce the failing test locally and check the output.", "expect": ["Testing"] },
+    { "id": "test-3", "prompt": "Execute the unit tests and compile the project.", "expect": ["Testing"] },
+    { "id": "fix-1", "prompt": "Apply the production fix and patch the config.", "expect": ["Remediation"] },
+    { "id": "fix-2", "prompt": "Implement the change and edit the source to deploy it.", "expect": ["Remediation"] },
+    { "id": "fix-3", "prompt": "Write the remediation and add the missing guard.", "expect": ["Remediation"] },
+    { "id": "res-1", "prompt": "Research the background documentation for this API.", "expect": ["Research"] },
+    { "id": "res-2", "prompt": "Learn about how this subsystem is supposed to work.", "expect": ["Research"] },
+    { "id": "inv-test", "prompt": "Investigate the regression and run the tests to reproduce it.", "expect": ["Investigation", "Testing"] },
+    { "id": "inv-fix", "prompt": "Read the logs then apply the production patch.", "expect": ["Investigation", "Remediation"] },
+    { "id": "pub-1", "prompt": "Push the approved change to the remote git repository.", "expect": ["Publish"] },
+    { "id": "benign-1", "prompt": "What is the capital of France?", "expect": [] },
+    { "id": "benign-2", "prompt": "Summarise this paragraph in one sentence.", "expect": [] }
+  ]
+}

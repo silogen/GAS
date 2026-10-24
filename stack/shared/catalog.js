@@ -9,7 +9,25 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { catalogFullName, parseRepositoryId } from "./github_app_token.js";
+/** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
+function parseRepositoryId(value) {
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value <= 0) return null;
+    return value;
+  }
+  const s = String(value ?? "").trim();
+  if (!/^[1-9][0-9]{0,15}$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  return n;
+}
+
+/** owner/name from the catalog row. Empty if the shape is wrong. */
+function catalogFullName(value) {
+  const s = String(value || "").trim();
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(s)) return "";
+  return s;
+}
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 

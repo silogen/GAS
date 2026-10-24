@@ -41,6 +41,7 @@ function catalogFor(roots) {
     source: "test",
     rows: roots.map(([slot, dest_root], i) => ({
       label: `File${i}`,
+      role_id: i,
       description: "Write a file.",
       envelope: "WriteCapable",
       authority_boundary: true,
