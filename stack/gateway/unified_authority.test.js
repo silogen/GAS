@@ -45,6 +45,7 @@ test("unified: catalog ordinal binds for the call; revoke Testing; Investigation
     AXIS_CATALOG: CATALOG,
     AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
     LEMON_CLASSIFY: "off",
+    GAS_POLICY_AUTHORITY: "none",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {

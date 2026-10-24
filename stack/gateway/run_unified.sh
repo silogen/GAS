@@ -30,11 +30,12 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval
-#                                          and require catalog pin + SANDBOX_SOCKET
-#                                          + DEFENSECLAW_CONSULT=enforce
+#                                          and GAS_POLICY_AUTHORITY=none; require catalog
+#                                          pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
-#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token
+#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (both uses)
 #   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
 #                                          platforms/halo/install_approver.sh). Unset: held
 #                                          turns stay ReadOnly

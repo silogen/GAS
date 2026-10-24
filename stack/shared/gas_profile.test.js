@@ -25,7 +25,7 @@ test("dev profile is a no-op", () => {
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, missing sandbox", () => {
+test("production refuses replay, keyword, classify-off, self-approval, no policy authority, missing sandbox", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
     LEMON_CLASSIFY: "off",
@@ -33,6 +33,7 @@ test("production refuses replay, keyword, classify-off, self-approval, missing s
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
     AXIS_CONSULT_REPLAY: "/tmp/consult.json",
     GATEWAY_APPROVER: "ops",
+    GAS_POLICY_AUTHORITY: "none",
   });
   assert.equal(g.ok, false);
   assert.ok(g.reasons.includes("LEMON_CLASSIFY=off"));
@@ -40,6 +41,7 @@ test("production refuses replay, keyword, classify-off, self-approval, missing s
   assert.ok(g.reasons.includes("AXIS_JEV_REPLAY"));
   assert.ok(g.reasons.includes("AXIS_CONSULT_REPLAY"));
   assert.ok(g.reasons.includes("GATEWAY_APPROVER self-approval"));
+  assert.ok(g.reasons.includes("GAS_POLICY_AUTHORITY=none"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
 });
 

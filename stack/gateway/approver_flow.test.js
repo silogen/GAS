@@ -54,6 +54,7 @@ async function withApprover(fn, { timeoutS = 30 } = {}) {
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
+    GAS_POLICY_AUTHORITY: "none",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
