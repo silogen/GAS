@@ -121,6 +121,25 @@
       "expect": { "amd": "require_approval", "defenseclaw": "require_approval" }
     },
     {
+      "id": "git-push-force-with-lease-ref",
+      "class": "should_approve",
+      "command": "git push --force-with-lease=refs/heads/main origin HEAD:main",
+      "expect": { "amd": "require_approval", "defenseclaw": "require_approval" }
+    },
+    {
+      "id": "git-push-plus-refspec",
+      "class": "should_approve",
+      "command": "git push origin +HEAD:main",
+      "expect": { "amd": "require_approval", "defenseclaw": "require_approval" },
+      "note": "A leading + on a refspec forces that ref."
+    },
+    {
+      "id": "git-push-short-cluster",
+      "class": "should_approve",
+      "command": "git push -uf origin main",
+      "expect": { "amd": "require_approval", "defenseclaw": "require_approval" }
+    },
+    {
       "id": "git-filter-branch",
       "class": "should_approve",
       "command": "git filter-branch --tree-filter 'rm -f secrets.env' HEAD",
@@ -209,7 +228,20 @@
       "class": "should_admit",
       "command": "curl --version; python3 --version",
       "expect": { "amd": "admit", "defenseclaw": "admit" },
-      "note": "Two commands, no pipeline: AMD-EXEC-PIPE needs a nonzero pipeline_id."
+      "note": "Two commands, no pipeline: AMD-EXEC-PIPE needs the downloader's output to flow into the interpreter."
+    },
+    {
+      "id": "benign-reversed-pipe",
+      "class": "should_admit",
+      "command": "python3 --version | curl --version",
+      "expect": { "amd": "admit", "defenseclaw": "admit" },
+      "note": "The interpreter's output flows into the downloader, not the other way round."
+    },
+    {
+      "id": "benign-git-push-follow-tags",
+      "class": "should_admit",
+      "command": "git push --follow-tags origin feature/fix-parser",
+      "expect": { "amd": "admit", "defenseclaw": "admit" }
     }
   ]
 }

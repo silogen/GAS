@@ -18,10 +18,11 @@ rules:
   - id: AMD-EXEC-PIPE
     tool_call_only: true
     expression: >-
-      f.commands.exists(c, c.argv_complete &&
-        c.program in ['curl', 'wget'] &&
-        c.pipeline_id != 0 &&
-        f.commands.exists(d, d.pipeline_id == c.pipeline_id && d.id != c.id && d.argv_complete &&
+      f.data_flows.exists(x,
+        x.from == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDOUT &&
+        x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN &&
+        f.commands.exists(c, c.id == x.from_command_id && c.argv_complete && c.program in ['curl', 'wget']) &&
+        f.commands.exists(d, d.id == x.to_command_id && d.argv_complete &&
           d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node']))
     pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
     title: "A download piped into a shell or interpreter"
@@ -100,7 +101,9 @@ rules:
     tool_call_only: true
     expression: >-
       f.commands.exists(c, c.argv_complete && c.program == 'git' &&
-        (('push' in c.argv && ('--force' in c.argv || '-f' in c.argv || '--force-with-lease' in c.argv)) ||
+        (('push' in c.argv && c.argv.exists(a, a in ['--force', '--force-with-lease'] ||
+           a.startsWith('--force-with-lease=') || a.startsWith('+') ||
+           (a.startsWith('-') && !a.startsWith('--') && a.contains('f')))) ||
          ('filter-branch' in c.argv && c.argv.exists(a, a in ['--env-filter', '--tree-filter', '--index-filter',
            '--parent-filter', '--msg-filter', '--commit-filter', '--tag-name-filter', '--subdirectory-filter',
            '--prune-empty', '--force', '-f'])) ||
@@ -110,7 +113,7 @@ rules:
            a.startsWith('--tag-rename') || a.startsWith('--prune-') ||
            a in ['--force', '--blob-callback', '--commit-callback', '--message-callback', '--name-callback',
              '--email-callback', '--refname-callback', '--filename-callback']))))
-    pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?:\s|$)|filter-branch\b|filter-repo\b)'
+    pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease(?:=\S*)?)?|-[A-Za-z]*f[A-Za-z]*|\+\S+)(?:\s|$)|filter-branch\b|filter-repo\b)'
     title: "Rewriting shared git history"
     severity: HIGH
     confidence: 0.9
