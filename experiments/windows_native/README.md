@@ -56,9 +56,10 @@ Native startup with a dense disk is about 0.65 s of copying a 256 MiB empty
 workspace image per session plus 1.0 to 1.1 s from process start to the
 runner's hello. The image holds 0.3 MB of data; copying it sparse takes 9 ms
 (a rerun of both, 3 runs each on an otherwise idle machine: dense 1.64 to
-1.78 s, sparse 1.00 to 1.04 s). Native Windows has no host AXIS arm: AXIS's Windows backend does not
-launch user commands yet, so on native Windows the guest is the only place
-AXIS can enforce.
+1.78 s, sparse 1.00 to 1.04 s). Native Windows has no host AXIS arm: MXC
+BaseContainer cannot start on this laptop's Windows build (see
+[Host AXIS on native Windows](#host-axis-on-native-windows)), so on native
+Windows the guest is the only place AXIS can enforce.
 
 ### One real SWE-bench session
 
@@ -183,7 +184,7 @@ sync-back and destroy, in 0.9 s.
 | Start-up digest gate, launch scripts | no | bash scripts (`run_unified.sh`, `run_integration.sh`, `require_policy_digest.sh`, `claude_job.sh`) |
 | Session microVM | works | OpenVMM on WHP, no admin rights; same guest image as Linux |
 | AXIS inside the guest | works | same binary and policies; enforcement hello checked at every boot |
-| AXIS on the host | no | AXIS's Windows backend does not launch commands yet |
+| AXIS on the host | no | MXC BaseContainer is not enabled on build 26100.9168; see [below](#host-axis-on-native-windows) |
 | `sandbox-helper` (Rust) | no | Linux-only today (28 compile errors for a Windows target); the Go prototype stands in |
 | Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
@@ -193,6 +194,44 @@ sync-back and destroy, in 0.9 s.
 | DefenseClaw, semantic router | not tried | |
 | Lemonade | works | Vulkan on the 780M |
 | Gateway unit tests | 605 of 626 pass | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
+
+### Host AXIS on native Windows
+
+Host AXIS does not run commands on the test laptop (Windows 11 24H2 build
+26100.9168, no administrator rights). GAS and AXIS cannot change this without
+weakening AXIS; the causes are in MXC and the Windows build:
+
+- AXIS pins MXC `1736b48`, which starts BaseContainer through
+  `Experimental_CreateProcessInSandbox`. On this build the API is present but
+  its OS feature keys (`61389575`, `61155944`) are off, so every `axis run`
+  fails before the child starts with `WIN32_ERROR(120)` / `E_NOTIMPL`.
+  Turning the keys on needs administrator rights. AXIS fails closed here by
+  design ([microsoft/mxc#495](https://github.com/microsoft/mxc/issues/495)).
+- Current MXC (v1) uses the native PSEC API instead
+  ([microsoft/mxc#1182](https://github.com/microsoft/mxc/pull/1182)), which
+  Windows ships from 24H2 build 26100.9278 and 25H2 build 26200.9278
+  ([OS version support](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md)).
+  It has removed the AppContainer/BFS and DACL fallback tiers
+  ([microsoft/mxc#1558](https://github.com/microsoft/mxc/pull/1558)) and does
+  not support LPAC under BaseContainer
+  ([microsoft/mxc#1496](https://github.com/microsoft/mxc/issues/1496)). Host
+  AXIS on those builds therefore needs AXIS on MXC v1. Not tested yet: no
+  machine with such a build.
+- With BaseContainer available, open MXC issues still break common tools:
+  - [microsoft/mxc#1464](https://github.com/microsoft/mxc/issues/1464):
+    `GetFinalPathNameByHandleW` fails, so `git` cannot find its working
+    directory and Node's `fs.realpathSync.native` fails.
+  - [microsoft/mxc#1061](https://github.com/microsoft/mxc/issues/1061):
+    Git Bash and other MSYS2 runtimes cannot start.
+  - [microsoft/mxc#1465](https://github.com/microsoft/mxc/issues/1465):
+    anything that loads USER32 (PowerShell, Node) fails when started from
+    session 0, which includes running the gateway as a service.
+  - [microsoft/mxc#1467](https://github.com/microsoft/mxc/issues/1467):
+    `cd` into a read-only granted directory fails.
+
+Relaunching on MXC's older AppContainer tier and dropping LPAC did run
+`cmd`, `git`, PowerShell and Node on this laptop, but upstream has deleted
+that tier and both weaken AXIS's isolation, so neither is used here.
 
 ## Running it
 

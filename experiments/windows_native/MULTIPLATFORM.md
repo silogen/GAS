@@ -38,7 +38,7 @@ is the design: everything security-relevant inside the VM is shared.
 | Private files (0600/0700) | mode bits | mode bits | DACL on a per-user directory |
 | Ledger SQLite driver | `better-sqlite3` | same | `better-sqlite3` 12.x (has a win32 prebuilt for Node 22; the lockfile's 9.6.0 does not) |
 | Device metrics | `/proc`, `/sys` | partial | Windows performance counters (GPU engine, GPU memory, APU power), no admin |
-| AXIS on the host | yes | yes | no (Windows backend does not launch commands yet) |
+| AXIS on the host | yes | yes | no: MXC BaseContainer needs Windows 26x00.9278+ and AXIS on MXC v1; open MXC issues for git, Node, Git Bash, PowerShell ([details](README.md#host-axis-on-native-windows)) |
 | Graceful stop | SIGTERM | SIGTERM | console Ctrl+C (SIGINT); `kill`/`taskkill /F` skip the session end |
 | Cost of a file create / delete | tens of µs | tens of µs | 1 to 4 ms with an endpoint filter on the file system |
 
