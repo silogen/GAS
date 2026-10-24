@@ -79,6 +79,26 @@ export class SessionIdentity {
     this.seq = 0;
     this.catalogAdmit = null;
     this.harness = null;
+    this.campaignMismatchKeys = new Set();
+  }
+
+  /** This session as one tool call sees it. The lineage is the call's own, so
+   *  a catalog bind for the call stays in the call, and a turn that rebinds
+   *  the session while the call waits on admission, the broker or AXIS does
+   *  not change which lease, policy or workspace the call uses. Everything
+   *  else, sequence numbers and session start/end included, is the session's. */
+  forCall() {
+    const session = this;
+    const call = Object.create(session);
+    call.lineage = {
+      ...session.lineage,
+      egress: Array.isArray(session.lineage.egress) ? [...session.lineage.egress] : [],
+    };
+    call.lineageBound = session.lineageBound;
+    call.nextSeq = () => session.nextSeq();
+    call.start = () => session.start();
+    call.end = () => session.end();
+    return call;
   }
 
   /** Bind a broker start/lookup return. Does not mint. */

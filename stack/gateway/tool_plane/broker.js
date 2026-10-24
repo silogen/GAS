@@ -48,8 +48,7 @@ function bindDerivedCampaign(identity, lease, sink) {
   const derived = identity.lineage.campaign_id;
   if (!claimed || !derived || claimed === derived) return;
   if (typeof sink?.insertEvent !== "function") return;
-  const seen = identity.lineage.campaign_mismatch_keys || new Set();
-  identity.lineage.campaign_mismatch_keys = seen;
+  const seen = identity.campaignMismatchKeys ?? (identity.lineage.campaign_mismatch_keys ||= new Set());
   const key = `${lease.lease_id}\0${claimed}`;
   if (seen.has(key)) return;
   seen.add(key);

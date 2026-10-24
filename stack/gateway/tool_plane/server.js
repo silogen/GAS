@@ -213,23 +213,24 @@ server.tool(
     // New user turn → mint a child under the work-root at the turn's envelope and
     // switch the acting lease to it, before any lease-scoped work is computed.
     maybeMintTurnChild(trace);
+    const call = identity.forCall();
     return withCatalogBind(
       {
-        identity,
+        identity: call,
         sink,
         catalog: gatewayCatalog,
-        catalogAdmit: identity.catalogAdmit,
+        catalogAdmit: call.catalogAdmit,
         claimedRaw: authority,
         seq,
       },
       async () => {
-    const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
+    const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Select the AXIS policy for the acting lease's envelope. Root / legacy
     // leases carry no envelope → keep the process-default policy (backward
     // compatible). A classified child runs under its envelope policy, verified
     // against its committed pin (H0 per policy); a mismatch/miss falls back to
     // the narrowest default rather than widening.
-    const actingEnvelope = identity.lineage.envelope || null;
+    const actingEnvelope = call.lineage.envelope || null;
     let leasePolicy = cfg.axisPolicy;
     let deployDir = null;
     if (actingEnvelope) {
@@ -238,16 +239,16 @@ server.tool(
       // the broad default. policy_digest reflects the policy actually selected.
       const sel = selectPolicyForEnvelope(actingEnvelope, process.env, {
         defaultPolicy: cfg.axisPolicy,
-        networkMode: identity.lineage.network_mode,
+        networkMode: call.lineage.network_mode,
       });
       leasePolicy = sel.policy || cfg.axisPolicy;
-      identity.lineage.policy_digest = sel.policyDigest;
+      call.lineage.policy_digest = sel.policyDigest;
       if (!sel.verified) {
         log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
       }
       // {deploy} only when the EFFECTIVE (verified) envelope is WriteCapable.
       if (sel.envelope === ENVELOPE.WriteCapable) {
-        deployDir = deployPath(stateRoot, identity.lineage.lease_id);
+        deployDir = deployPath(stateRoot, call.lineage.lease_id);
       }
     }
     const sandboxEnv = sandboxEnvAllowlist(process.env, {
@@ -258,14 +259,14 @@ server.tool(
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({
       command,
-      identity,
+      identity: call,
       seq,
       trace,
       sink,
       fallback,
       env: process.env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace, cwd: admissionCwd(stateRoot, identity), toolUseId })),
+      ...(await admission.judge({ command, identity: call, trace, cwd: admissionCwd(stateRoot, call), toolUseId })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor
@@ -275,7 +276,7 @@ server.tool(
         routeExec(sandboxing, {
           command: cmd,
           cwd: ctx.cwd,
-          lease: identity.lineage,
+          lease: call.lineage,
           policyPath: leasePolicy,
           host: () =>
             runInSandbox({

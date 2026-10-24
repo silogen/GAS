@@ -396,29 +396,30 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     // the turn's llm.request (the proxy's traceState is in-process here).
     const trace = infProxy.traceState.ensure();
     mintTurnIfNeeded(currentTurn);
+    const call = identity.forCall();
     return withCatalogBind(
       {
-        identity,
+        identity: call,
         sink,
         catalog: gatewayCatalog,
-        catalogAdmit: identity.catalogAdmit,
+        catalogAdmit: call.catalogAdmit,
         claimedRaw: authority,
         seq,
-        fallbackLease: identity.turnLeaseId
+        fallbackLease: call.turnLeaseId
           ? {
-              lease_id: identity.lineage.lease_id,
-              parent_lease_id: identity.lineage.parent_lease_id,
-              campaign_id: identity.lineage.campaign_id,
-              lease_epoch: identity.lineage.lease_epoch,
-              envelope: identity.lineage.envelope,
-              policy_digest: identity.lineage.policy_digest,
-              egress: identity.lineage.egress,
+              lease_id: call.lineage.lease_id,
+              parent_lease_id: call.lineage.parent_lease_id,
+              campaign_id: call.lineage.campaign_id,
+              lease_epoch: call.lineage.lease_epoch,
+              envelope: call.lineage.envelope,
+              policy_digest: call.lineage.policy_digest,
+              egress: call.lineage.egress,
             }
           : null,
       },
       async () => {
-        const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
-        const actingEnvelope = identity.lineage.envelope || null;
+        const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
+        const actingEnvelope = call.lineage.envelope || null;
         let leasePolicy = cfg.axisPolicy;
         let deployDir = null;
         if (actingEnvelope) {
@@ -426,13 +427,13 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           // the broad default. {deploy} only when the effective envelope is WriteCapable.
           const sel = selectPolicyForEnvelope(actingEnvelope, env, {
             defaultPolicy: cfg.axisPolicy,
-            networkMode: identity.lineage.network_mode,
+            networkMode: call.lineage.network_mode,
           });
           leasePolicy = sel.policy || cfg.axisPolicy;
-          identity.lineage.policy_digest = sel.policyDigest;
+          call.lineage.policy_digest = sel.policyDigest;
           if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
           if (sel.envelope === ENVELOPE.WriteCapable) {
-            deployDir = deployPath(stateRoot, identity.lineage.lease_id);
+            deployDir = deployPath(stateRoot, call.lineage.lease_id);
           }
         }
         const sandboxEnv = sandboxEnvAllowlist(env, {
@@ -445,14 +446,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
             routeExec(sandboxing, {
               command: cmd,
               cwd: ctx.cwd,
-              lease: identity.lineage,
+              lease: call.lineage,
               policyPath: leasePolicy,
               host: () =>
                 runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
             }));
         const out = await handleRun({
           command,
-          identity,
+          identity: call,
           seq,
           trace,
           sink,
@@ -461,9 +462,9 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           stateRoot,
           ...(await admission.judge({
             command,
-            identity,
+            identity: call,
             trace,
-            cwd: admissionCwd(stateRoot, identity),
+            cwd: admissionCwd(stateRoot, call),
             toolUseId: harness?.toolUseId ?? null,
           })),
           harness,

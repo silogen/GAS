@@ -114,3 +114,37 @@ test("unified: catalog ordinal binds for the call; revoke Testing; Investigation
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("unified: a turn that rebinds the session mid-call neither changes the call's lease nor is undone by it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-auth-race-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "rebind-race",
+    AXIS_USER: "alice",
+    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_CATALOG: CATALOG,
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+    LEMON_CLASSIFY: "off",
+    GAS_POLICY_AUTHORITY: "none",
+  };
+  let gw;
+  const nextTurn = { lease_id: "L-NEXT-TURN", parent_lease_id: null, lease_epoch: 1, envelope: "ReadOnly" };
+  const rebindingExec = async () => {
+    gw.identity.bindLease(nextTurn);
+    return okExec();
+  };
+  gw = createUnifiedGateway({ env, exec: rebindingExec });
+  try {
+    await gw.ensureSession();
+    const out = await gw.runTool("echo notes", undefined, null, 1);
+    assert.equal(out.event.lease_id, "L103", "the call keeps the lease it started with");
+    assert.equal(gw.identity.lineage.lease_id, "L-NEXT-TURN", "the call's catalog bind does not undo the new turn");
+    assert.equal(gw.identity.lineage.envelope, "ReadOnly");
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
