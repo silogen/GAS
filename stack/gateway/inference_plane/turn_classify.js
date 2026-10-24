@@ -25,6 +25,7 @@ import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.
 import { callLlmSelector } from "../../shared/llm_selector.js";
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
 import { assertReplayMatchesPrompt } from "../../shared/selector_replay.js";
+import { visiblePrompt } from "../../shared/visible_prompt.js";
 
 function flag(env, key) {
   const v = env?.[key];
@@ -116,14 +117,15 @@ export async function classifyTurn(promptText, env = process.env, { consult = un
     task_source: "chat",
   };
   try {
-    const state = String(promptText || "").trim();
+    const prompt = String(promptText || "").trim();
+    const { text: state, hidden } = visiblePrompt(prompt);
     if (!state) return failClosed;
     const catalogPath =
       String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
     const catalog = loadCatalogFile(catalogPath);
     const mode = classifyMode(env);
     const askConsult = consult === undefined ? createPromptConsult(env) : consult;
-    const consulted = askConsult ? askConsult({ text: state, identity }) : Promise.resolve(null);
+    const consulted = askConsult ? askConsult({ text: prompt, identity }) : Promise.resolve(null);
     let jev;
     if (mode === "keyword") {
       jev = keywordScores(catalog, state);
@@ -142,9 +144,10 @@ export async function classifyTurn(promptText, env = process.env, { consult = un
       scores_digest: scoresDigest(jev),
       source: jev.source || (jev.replay ? "replay" : "live"),
       decisions: decided.decisions || [],
-      task_digest: promptDigest(state),
+      task_digest: promptDigest(prompt),
       task_source: "chat",
       consult: consultSummary(verdict),
+      hidden_chars: hidden,
     };
   } catch {
     return failClosed;

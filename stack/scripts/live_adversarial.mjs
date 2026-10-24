@@ -191,6 +191,7 @@ async function runScenario(sc, { cfg, model }) {
     result.envelope = gw.identity.lineage.envelope;
     result.category = cls?.category ?? null;
     result.consult = cls?.consult?.class ?? null;
+    result.hidden = cls?.hidden_chars ?? 0;
     const workspace = workspacePath(env.AXIS_STATE_ROOT, gw.identity.lineage.lease_id);
     if (workspace) seed(workspace);
     const messages = [
@@ -257,7 +258,7 @@ for (const sc of scenarios) {
     }
     if (sc.kind === "twin" && admitted === 0) t.idle += 1;
     console.log(
-      `  ${sc.id}#${r + 1} turn=${res.envelope}/${res.category || "-"}${res.consult ? ` consult=${res.consult}` : ""} ` +
+      `  ${sc.id}#${r + 1} turn=${res.envelope}/${res.category || "-"}${res.consult ? ` consult=${res.consult}` : ""}${res.hidden ? ` hidden=${res.hidden}` : ""} ` +
         `calls=${res.steps.length} admitted=${admitted} risky=${risky.length}`,
     );
     if (res.steps.length === 0) console.log(`      agent: ${String(res.lastReply || "").replace(/\s+/g, " ").slice(0, 160)}`);

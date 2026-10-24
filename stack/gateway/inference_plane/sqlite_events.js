@@ -140,6 +140,7 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     task_digest: classification.task_digest ?? null,
     task_source: classification.task_source ?? null,
     consult: classification.consult ?? null,
+    hidden_chars: classification.hidden_chars ?? 0,
   };
 }
 
