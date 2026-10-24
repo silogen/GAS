@@ -162,8 +162,18 @@ export function sha256Text(s) {
   return createHash("sha256").update(String(s ?? ""), "utf8").digest("hex");
 }
 
-/** Format a sandbox result for model context: exit, duration, hashes — not bodies. */
-export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}) {
+/** Format a sandbox result for model context. By default the output itself.
+ *  With bodies false (a call bound to a catalog child, whose output must not
+ *  reach the conversation its siblings share): exit, duration, hashes only. */
+export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}, { bodies = true } = {}) {
+  if (bodies) {
+    const out = [];
+    if (stdout) out.push(stdout.trimEnd());
+    if (stderr) out.push(`[stderr]\n${stderr.trimEnd()}`);
+    if (timedOut) out.push("[command timed out]");
+    out.push(`[exit ${code}]`);
+    return out.join("\n");
+  }
   const parts = [`[exit ${code ?? ""}]`];
   if (durationMs != null) parts.push(`[duration_ms ${durationMs}]`);
   if (timedOut) parts.push("[command timed out]");

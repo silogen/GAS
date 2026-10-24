@@ -62,8 +62,10 @@ test("unified: catalog ordinal binds for the call; revoke Testing; Investigation
     const testing = await gw.runTool("echo notes", undefined, null, 1);
     assert.equal(testing.ran, true);
     assert.equal(testing.event.lease_id, "L103");
-    assert.equal(testing.mcpText.includes("SECRET_FROM_TESTING"), false);
+    assert.equal(testing.mcpText.includes("SECRET_FROM_TESTING"), false, "a bound call returns hashes, not output");
     assert.equal(gw.identity.lineage.lease_id, holder);
+    const unbound = await gw.runTool("echo notes");
+    assert.ok(unbound.mcpText.includes("SECRET_FROM_TESTING"), "an unbound call returns its output");
 
     const revoked = gw.sink.applyLeaseCommand({
       command_id: "revoke:L103",

@@ -75,8 +75,15 @@ test("stripAxisLogs removes ANSI + sandbox banners, keeps real output", () => {
   assert.equal(out, "hello\nreal-line");
 });
 
-test("formatToolResult is hashes and exit, not bodies", () => {
-  const txt = formatToolResult({ code: 3, stdout: "out", stderr: "err", timedOut: false, durationMs: 9 });
+test("formatToolResult includes stdout, stderr, exit", () => {
+  const txt = formatToolResult({ code: 3, stdout: "out", stderr: "err", timedOut: false });
+  assert.match(txt, /out/);
+  assert.match(txt, /\[stderr\]\nerr/);
+  assert.match(txt, /\[exit 3\]/);
+});
+
+test("formatToolResult without bodies is hashes and exit, not output", () => {
+  const txt = formatToolResult({ code: 3, stdout: "out", stderr: "err", timedOut: false, durationMs: 9 }, { bodies: false });
   assert.equal(txt.includes("[stderr]"), false);
   assert.doesNotMatch(txt, /(?:^|\n)out(?:\n|$)/);
   assert.doesNotMatch(txt, /(?:^|\n)err(?:\n|$)/);
@@ -87,8 +94,10 @@ test("formatToolResult is hashes and exit, not bodies", () => {
 });
 
 test("formatToolResult flags timeout", () => {
-  const txt = formatToolResult({ code: 1, stdout: "", stderr: "", timedOut: true });
-  assert.match(txt, /\[command timed out\]/);
+  for (const bodies of [true, false]) {
+    const txt = formatToolResult({ code: 1, stdout: "", stderr: "", timedOut: true }, { bodies });
+    assert.match(txt, /\[command timed out\]/);
+  }
 });
 
 test("redactCommand masks inline secrets, keeps the rest", () => {
