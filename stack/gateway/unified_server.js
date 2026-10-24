@@ -35,7 +35,7 @@ import {
   buildSessionEnd,
   buildSandboxRelease,
 } from "./tool_plane/sqlite_events.js";
-import { runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
@@ -68,7 +68,7 @@ import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null } = {}) {
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
-    axisPolicy: env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
+    axisPolicy: axisPolicyArg(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
     auditDb: env.AUDIT_DB || "./audit.db",
     port: Number(env.GATEWAY_PORT || 13400),
     // Hardening for the MCP-over-HTTP tool endpoint (it is a local network

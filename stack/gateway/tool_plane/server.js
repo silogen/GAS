@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
 import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
@@ -56,7 +56,7 @@ import {
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
-  axisPolicy: process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
+  axisPolicy: axisPolicyArg(process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
   auditDb: process.env.AUDIT_DB || "./audit.db",
 };
 const stateRoot = stateRootFromAuditDb(cfg.auditDb);
