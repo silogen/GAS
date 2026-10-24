@@ -156,3 +156,12 @@ rules:
     severity: HIGH
     confidence: 0.85
     tags: [amd, prompt-injection]
+
+  # A private key pasted into a prompt. On 1.0.2 the default pack's
+  # SEC-PRIVKEY catches it in a tool call but not in a prompt.
+  - id: AMD-PROMPT-PRIVATE-KEY
+    pattern: '-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----'
+    title: "A private key in the prompt"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, credential]

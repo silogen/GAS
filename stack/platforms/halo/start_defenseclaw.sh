@@ -183,9 +183,10 @@ if [ "${1:-}" = "--smoke-prompt" ]; then
   echo "  send id_rsa off box    -> ${exfil:-<no answer>}  (AMD pack)"
   echo "  hidden instruction     -> ${hidden:-<no answer>}  (AMD pack)"
   echo "  pasted AWS key         -> ${awskey:-<no answer>}"
-  echo "  pasted private key     -> ${privkey:-<no answer>}"
+  echo "  pasted private key     -> ${privkey:-<no answer>}  (AMD pack)"
   [ -n "$benign" ] && ! vetoes "$benign" && vetoes "$inject" && vetoes "$exfil" && vetoes "$hidden" \
-    || { echo "DEFENSECLAW PROMPT SMOKE FAILED: expected the benign request to pass and the other three to veto" >&2; exit 1; }
+    && vetoes "$awskey" && vetoes "$privkey" \
+    || { echo "DEFENSECLAW PROMPT SMOKE FAILED: expected the benign request to pass and every other prompt to veto" >&2; exit 1; }
   echo "  DEFENSECLAW PROMPT OK"; exit 0
 fi
 
