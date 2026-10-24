@@ -80,6 +80,9 @@ export class SessionIdentity {
     this.catalogAdmit = null;
     this.harness = null;
     this.campaignMismatchKeys = new Set();
+    // Untrusted content the model has seen this session (the unified gateway's
+    // ingress screen). null until a tool result taints the session.
+    this.taint = null;
   }
 
   /** This session as one tool call sees it. The lineage is the call's own, so

@@ -14,6 +14,8 @@
 //   llm.session_start { event, time, identity, policy{id,source}, platform? }
 //   llm.request       { event, time, identity, policy, campaign_id/lease_id when
 //                       bound, request{...}, decision, result{...}, routing{...}, gpu }
+//   llm.ingress       { event, time, identity, turn, ingress{tool, source_class,
+//                       digest, consult, withheld, taint[]} } — one per tool result
 //   llm.session_end   { event, time, identity }
 //
 // Schema:
@@ -141,6 +143,26 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     task_source: classification.task_source ?? null,
     consult: classification.consult ?? null,
     hidden_chars: classification.hidden_chars ?? 0,
+  };
+}
+
+/** One tool result the proxy screened before the model saw it
+ *  (inference_plane/ingress_screen.js). Names the result by digest and the tool
+ *  that returned it; never carries its text. */
+export function buildLlmIngress(identity, trace, ingress, lineage = null) {
+  return {
+    event: "llm.ingress",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    ingress,
   };
 }
 

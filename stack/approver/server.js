@@ -18,6 +18,8 @@
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
+//      Either may carry taint:{taint_id, reasons, tools, rule_ids}: untrusted
+//      content the model has seen this session (shared/ingress.js).
 //   <- {type:"queued", approval_id, expires_at}
 //   <- {type:"decision", approval_id, decision: approved|denied|expired, approver, reason, decided_at}
 //   <- {type:"stop", session, approver, reason, at}
@@ -37,6 +39,20 @@ const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function str(v, max = 256) {
   return typeof v === "string" ? v.slice(0, max) : null;
+}
+
+function strs(v, max = 64, n = 8) {
+  return Array.isArray(v) ? v.map((s) => str(s, max)).filter(Boolean).slice(0, n) : [];
+}
+
+function taintOf(t) {
+  if (!t || typeof t !== "object") return null;
+  return {
+    taint_id: str(t.taint_id, 64),
+    reasons: strs(t.reasons, 32),
+    tools: strs(t.tools, 128),
+    rule_ids: strs(t.rule_ids),
+  };
 }
 
 function listen(server, path, gid = null) {
@@ -124,12 +140,13 @@ export async function startApprover({
       turn: Number.isInteger(a.turn) ? a.turn : null,
       envelope: str(a.envelope, 32),
       category: str(a.category, 64),
-      labels: Array.isArray(a.labels) ? a.labels.map((l) => str(l, 64)).filter(Boolean).slice(0, 8) : [],
+      labels: strs(a.labels),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
+      taint: taintOf(a.taint),
       ...(kind === "command"
         ? {
             command: str(a.command, 512),
-            rule_ids: Array.isArray(a.rule_ids) ? a.rule_ids.map((r) => str(r, 64)).filter(Boolean).slice(0, 8) : [],
+            rule_ids: strs(a.rule_ids),
             reason: str(a.reason, 200),
             lease_id: str(a.lease_id, 64),
           }

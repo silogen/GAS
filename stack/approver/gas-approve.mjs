@@ -31,6 +31,12 @@ function age(sec) {
   return s < 120 ? `${s}s` : `${Math.round(s / 60)}m`;
 }
 
+function printTaint(t) {
+  if (!t) return;
+  const rules = t.rule_ids?.length ? ` [${t.rule_ids.join(",")}]` : "";
+  console.log(`    tainted: ${t.reasons.join(",")} from ${t.tools.join(",") || "unknown tool"}${rules}`);
+}
+
 let msg;
 if (cmd === "list") msg = { op: "list" };
 else if ((cmd === "approve" || cmd === "deny") && arg) msg = { op: cmd, approval_id: arg, approver, reason: rest.join(" ") || null };
@@ -50,10 +56,12 @@ try {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
         console.log(`    $ ${p.command}`);
+        printTaint(p.taint);
         continue;
       }
       const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
       console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} ${p.envelope} [${labels}] waiting ${age(p.requested_at)}`);
+      printTaint(p.taint);
     }
   } else if (cmd === "stop") {
     console.log(`stop sent to ${reply.delivered} gateway connection(s)`);

@@ -93,7 +93,12 @@ to either the in-process daemon or the standalone entrypoints.
   gateway, e.g. an Anthropic-compatible `claude-*` endpoint) and a simple prompt stays **local**.
   The router is consult-only and **fail-open** — a router hiccup, or a frontier
   decision with no key configured, keeps the request on the local tier. Full A/B
-  in [`../tests/router_test/`](../tests/router_test/).
+  in [`../tests/router_test/`](../tests/router_test/). With `GAS_INGRESS=on`
+  (the production default) the gateway also screens every tool result before
+  it is routed: a result DefenseClaw vetoes is replaced by a notice, and a
+  result from outside the workspace, or one DefenseClaw flags, taints the
+  session, which then holds each turn at ExecuteLocal or narrower with no egress
+  unless the approver grants more. That is the one exception to byte-for-byte.
 - **Tool / audit plane** — Claude Code is launched with `Bash`, `Read`,
   `Write`, `Edit`, … **disallowed**, so the *only* way the model can act on the
   machine is the gateway's `run` tool. That gives **complete audit coverage**:
@@ -136,6 +141,7 @@ stack/
       server.js             standalone transparent reverse proxy; createInferenceProxy factory
       router.js             SemanticRouterClient (consult-only classify, fail-open)
       turn_classify.js      per-turn envelope classifier (keyword / JEV / LAYA / replay)
+      ingress_screen.js     screens each tool result before routing (withhold / taint; llm.ingress)
       identity.js           per-session identity for llm.* events
       anthropic.js          request/response + SSE parsing (Anthropic + OpenAI shapes)
       sqlite_events.js      llm.request/session builder (+ routing/gpu/otel blocks) + SQLite sink
@@ -150,6 +156,7 @@ stack/
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
+    ingress.js              tool results in a request, their source class, withholding, the taint cap
     splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
     admission/              admission engines: the contract, AMD rules, a DefenseClaw client
     ledger_shipper.js       copies the ledger's committed events to Splunk's main index
@@ -359,9 +366,12 @@ This two-process seam is locked at the code level by
 | `AXIS_SELECTOR_FLOOR` | `0.4` | Minimum LAYA score for `top` |
 | `AXIS_SELECTOR_CROSSCHECK` | _(on)_ | With `llm`, a pick that would auto-mint more than ReadOnly (Testing) stands only if LAYA's top label agrees; otherwise ReadOnly. `off` skips it in dev; production refuses `off` |
 | `AXIS_SELECTOR_MODEL` / `AXIS_SELECTOR_URL` | `LEMON_MODEL` / `http://127.0.0.1:$LEMONADE_PORT` | Model and endpoint for `LEMON_CLASSIFY_MODE=llm`. Use the Lemonade model id exactly as `/api/v1/models` lists it |
-| `GAS_PROFILE` | _(unset)_ | `production` refuses replay/keyword/self-approval and requires catalog pin + `SANDBOX_SOCKET` + `DEFENSECLAW_CONSULT=enforce` |
+| `GAS_PROFILE` | _(unset)_ | `production` refuses replay/keyword/self-approval and `GAS_INGRESS=off`, and requires catalog pin + `SANDBOX_SOCKET` + `DEFENSECLAW_CONSULT=enforce` |
 | `DEFENSECLAW_CONSULT` | `off` | `enforce`: DefenseClaw inspects each turn's prompt before admit (`shared/admit_consult.js`). block or HIGH/CRITICAL → nothing minted, turn ReadOnly; confirm → every label wider than ReadOnly held for approval. Uses `DEFENSECLAW_URL` (loopback in production) and `DEFENSECLAW_TOKEN_FILE`. The ledger keeps class, severity, rule ids, latency; never the prompt |
 | `DEFENSECLAW_CONSULT_FAIL` | `open` | `closed`: no answer vetoes the turn. Production is always closed |
+| `GAS_INGRESS` | `off` (`on` under `GAS_PROFILE=production`, which refuses `off`) | `on`: every tool result is screened before the model sees it (`gateway/inference_plane/ingress_screen.js`, `shared/ingress.js`). With `DEFENSECLAW_CONSULT=enforce` DefenseClaw reads each result: block or HIGH/CRITICAL withholds it (the model gets a notice naming the rule ids and the digest) and taints the session; confirm, or no answer from a fail-closed consult, taints. A result from a tool not in `GAS_WORKSPACE_TOOLS` taints whatever DefenseClaw says. A tainted session holds each turn at ExecuteLocal or narrower with no egress for the rest of the session: a current turn holding more is retired and re-minted ReadOnly, and wider turns are held for the approver, who sees the taint. The ledger keeps one `llm.ingress` row per result and one `axis.taint` row per tainting result, never the content; later commands cite the tainting digests in `admission.evidence` (`retrieve`). Taint needs the unified gateway; the standalone proxy only screens and withholds |
+| `GAS_WORKSPACE_TOOLS` | `mcp__axis__run` | Comma list of tools whose results are the user's own workspace content. Any other tool's results are outside content |
+| `GAS_INGRESS_SCAN_CHARS` | `262144` | How much of one result DefenseClaw reads, in 64 KiB pieces; a longer result taints as unscanned |
 | `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command the policy authority holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
 | `LEMON_ROUTER` | `off` | `on` = consult the semantic router per prompt |
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |

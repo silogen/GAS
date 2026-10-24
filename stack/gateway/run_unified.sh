@@ -29,13 +29,18 @@
 #   LEMON_CLASSIFY_MODE   (JEV)            keyword (dev), llm (production default), laya
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
-#   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval
-#                                          and GAS_POLICY_AUTHORITY=none; require catalog
-#                                          pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
+#                                          GAS_POLICY_AUTHORITY=none and GAS_INGRESS=off; require
+#                                          catalog pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
 #   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
-#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (both uses)
+#   GAS_INGRESS           off (production on)  on: screen each tool result before the
+#                                          model sees it; a vetoed result is withheld, and
+#                                          outside or flagged content taints the session
+#                                          (turns capped at ExecuteLocal, no egress)
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run   tools whose results are workspace content
+#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
 #   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
 #                                          platforms/halo/install_approver.sh). Unset: held
 #                                          turns stay ReadOnly

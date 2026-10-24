@@ -215,6 +215,7 @@ export async function handleRun({
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
+    retrieved: identity.taint?.digests ?? [],
   });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;

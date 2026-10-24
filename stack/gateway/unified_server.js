@@ -35,6 +35,7 @@ import {
   buildSessionEnd,
   buildSandboxRelease,
   buildApprovalEvent,
+  buildTaintEvent,
 } from "./tool_plane/sqlite_events.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -54,6 +55,8 @@ import { assertProductionReady, verifyCatalogPin, isProduction } from "../shared
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
+import { capMintForTaint } from "../shared/catalog_admit.js";
+import { exceedsTaintCap } from "../shared/ingress.js";
 import {
   ENVELOPE,
   selectPolicyForEnvelope,
@@ -205,8 +208,8 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       identity,
       turn,
       env,
-      envelopeSource: turnState.source(),
-      approver: env.GATEWAY_APPROVER || null,
+      envelopeSource: turnSource(),
+      approver: identity.taint ? null : env.GATEWAY_APPROVER || null,
     });
     if (r.minted) {
       lastMintedTurn = turn;
@@ -226,11 +229,11 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     }
   }
 
-  function admitTurnCatalog(cls, decisions, minted) {
+  function admitTurnCatalog(cls, decisions, minted, { approved = false } = {}) {
     identity.catalogAdmit = commitTurnCatalogAdmit({
       sink,
       identity,
-      decisions,
+      decisions: identity.taint && !approved ? capMintForTaint(decisions) : decisions,
       parent_lease_id: minted.lease.lease_id,
       maxEnvelope: minted.envelope,
       jev_source: cls.source || "unknown",
@@ -263,6 +266,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       labels: (cls.decisions || []).filter((d) => APPROVABLE.has(d.reason)).map((d) => d.label),
       egress: cls.egress ?? [],
       held_lease_id: heldLeaseId,
+      taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", approval);
@@ -295,7 +299,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         if (r.minted && !r.held) {
           identity.turnLeaseId = r.lease.lease_id;
           leaseId = r.lease.lease_id;
-          admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r);
+          admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
         } else {
           outcome = "mint_failed";
@@ -328,6 +332,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       seq: runArgs.seq,
       lease_id: held.event.lease_id ?? null,
       rule_ids: engine?.rule_ids ?? [],
+      taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", approval);
@@ -382,6 +387,94 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     p.finally(() => approvalsInFlight.delete(p));
   });
 
+  // Untrusted content can only narrow authority (shared/ingress.js). Once a
+  // tool result taints the session, a turn that wants more than ExecuteLocal
+  // without egress is proposed held, with no egress, whatever the selector or
+  // GATEWAY_APPROVER said; the approver can still grant what the turn asked for.
+  function turnSource() {
+    const source = turnState.source();
+    if (!identity.taint) return source;
+    return (session, turn) => {
+      const cls = source(session, turn);
+      return cls && exceedsTaintCap(cls) ? { ...cls, approval: "require_approval", egress: [] } : cls;
+    };
+  }
+
+  function taintSummary(t) {
+    if (!t) return null;
+    return {
+      taint_id: t.taint_id,
+      since_turn: t.since_turn,
+      reasons: [...t.reasons],
+      tools: [...t.tools],
+      rule_ids: [...t.rule_ids],
+      digests: t.digests.slice(-16),
+    };
+  }
+
+  // The current turn holds more than a tainted session may: retire its lease
+  // and mint it again through turnSource, which holds it at ReadOnly with no
+  // egress. Returns null when there was nothing to narrow.
+  function narrowTurnForTaint(turn) {
+    if (turn !== currentTurn || !identity.turnLeaseId) return null;
+    const cls = turnState.get(identity.session, turn);
+    const from = {
+      lease_id: identity.turnLeaseId,
+      envelope: identity.lineage.envelope ?? null,
+      egress: identity.lineage.egress ?? [],
+    };
+    if (!cls || !exceedsTaintCap(from)) return null;
+    retireLeaseCone(sink, identity.turnLeaseId);
+    identity.turnLeaseId = null;
+    const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null });
+    if (!r.minted) return { from, to: null };
+    identity.turnLeaseId = r.lease.lease_id;
+    if (cls.decisions) admitTurnCatalog(cls, cls.decisions, r);
+    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true } };
+  }
+
+  // A tool result that taints (inference_plane/ingress_screen.js), before the
+  // model sees the request carrying it. The taint lasts the session: the
+  // content stays in the harness's context, and summaries of it outlive the
+  // result. Recorded before the narrowed turn is submitted to the approver.
+  function taintSession(_session, turn, ingress) {
+    if (!identity.taint) {
+      identity.taint = {
+        taint_id: randomUUID(),
+        since_turn: turn,
+        reasons: new Set(),
+        tools: new Set(),
+        rule_ids: new Set(),
+        digests: [],
+      };
+    }
+    const t = identity.taint;
+    for (const reason of ingress.taint) t.reasons.add(reason);
+    if (ingress.tool) t.tools.add(ingress.tool);
+    for (const id of ingress.consult?.rule_ids ?? []) t.rule_ids.add(id);
+    if (!t.digests.includes(ingress.digest)) t.digests.push(ingress.digest);
+    const narrowed = narrowTurnForTaint(turn);
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildTaintEvent(identity, {
+        ...taintSummary(t),
+        turn,
+        tool: ingress.tool,
+        source_class: ingress.source_class,
+        digest: ingress.digest,
+        withheld: ingress.withheld,
+        reasons: ingress.taint,
+        narrowed,
+      }),
+    });
+    log(
+      `turn ${turn}: tainted by ${ingress.tool || "unknown tool"} (${ingress.taint.join(",")})` +
+        (narrowed ? `; ${narrowed.from.envelope} lease retired, now ${narrowed.to?.envelope ?? "none"}` : ""),
+    );
+    if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
+  }
+
   // Single place the turn envelope is recorded in memory for the tool plane.
   // Keyed on the GATEWAY identity.session (not the proxy's session arg) so the
   // write key always matches the read key in runTool, even if the two planes'
@@ -404,6 +497,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
     onTurnClassified: recordTurn,
+    onIngress: taintSession,
     onAuditedRequest: ensureSession,
     lineageOf: () =>
       identity.lineageBound

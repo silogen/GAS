@@ -409,6 +409,34 @@ from the helper's handle, not from the guest.
 }
 ```
 
+### 3.5 `axis.taint` (unified gateway, `GAS_INGRESS=on`)
+
+Emitted when a tool result taints the session (§6.6 says which do). The
+taint lasts the session. `taint` carries the session's taint so far
+(`taint_id`, `since_turn`, `reasons`, `tools`, `rule_ids`, the newest 16
+`digests`), the result that caused this row (`turn`, `tool`, `source_class`,
+`digest`, `withheld`, its own `reasons`), and `narrowed`: the turn lease that
+was retired and the one minted in its place, or `null` when the turn was
+already within the cap (ExecuteLocal or narrower, no egress). A narrowed
+turn is held: it acts ReadOnly and is submitted to the approver, whose
+`axis.approval.pending` row carries the same taint summary. Carries the §10
+lineage fields of the lease acting when the row was written. Never the
+content.
+
+```json
+{
+  "event": "axis.taint",
+  "taint": {
+    "taint_id": "6f0c…", "since_turn": 1, "reasons": ["consult_veto"],
+    "tools": ["mcp__axis__run"], "rule_ids": ["AMD-PROMPT-EXFIL"], "digests": ["sha256:9b1e…"],
+    "turn": 1, "tool": "mcp__axis__run", "source_class": "workspace", "digest": "sha256:9b1e…",
+    "withheld": true,
+    "narrowed": { "from": { "lease_id": "L104", "envelope": "WriteCapable", "egress": [] },
+                  "to": { "lease_id": "L105", "envelope": "ReadOnly", "held": true } }
+  }
+}
+```
+
 ---
 
 ## 4. Field reference — `axis.toolcall`
@@ -496,7 +524,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema. Not ground truth. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `retrieve` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema. Not ground truth. |
 | `admission.engine` | object \| absent | The policy authority's record of the call, absent only with `GAS_POLICY_AUTHORITY=none`: `name` (the authority: `defenseclaw` \| `amd-rules`), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
@@ -699,6 +727,26 @@ One `llm.request` is one measured request record. Where each item lives:
 
 Not emitted: a DefenseClaw agent-inventory id, MCP-server inventory, spend, or node-level coverage.
 One gateway session serves one agent client. `harness.client` is that join, labelled as harness, not as CIS-AGT-01.
+
+### 6.6 `llm.ingress` (`GAS_INGRESS=on`)
+
+One row per tool result, the first time the proxy sees it (the harness
+re-sends its history on every request; a result is keyed by `tool_use_id` and
+digest). Written before the request is routed. Carries `turn`, the §10 join
+fields when a lease is bound, and `ingress`:
+
+| Field | Meaning |
+|-------|---------|
+| `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default `mcp__axis__run`), else `outside` |
+| `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `retrieve` |
+| `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
+| `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 64 KiB pieces); `truncated` when the result was longer |
+| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off` |
+| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a notice naming the rule ids and the digest instead of the result |
+| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned` |
+
+Never the result's text.
 
 ---
 

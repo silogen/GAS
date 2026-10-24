@@ -294,6 +294,24 @@ export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, ass
   };
 }
 
+/** axis.taint: a tool result tainted the session (shared/ingress.js). `taint`
+ *  names the result by digest and the tool that returned it, why it taints,
+ *  the session's taint so far, and the lease the current turn was narrowed
+ *  from and to (null when it was within the cap); never the content. */
+export function buildTaintEvent(identity, taint) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.taint",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    taint,
+  };
+}
+
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
 
 /** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested
