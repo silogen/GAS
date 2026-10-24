@@ -5,7 +5,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { resolve } from "node:path";
+
 import {
+  axisPolicyArg,
   buildAxisArgv,
   ulimitPrefix,
   runInSandbox,
@@ -19,6 +22,13 @@ test("buildAxisArgv wraps command in axis run + bash -c", () => {
   // env: {} keeps this hermetic — no ambient AXIS_ULIMIT_* prefix.
   const argv = buildAxisArgv({ axisBin: "axis", policy: "/p.yaml", command: "echo hi", env: {} });
   assert.deepEqual(argv, ["axis", "run", "--policy", "/p.yaml", "--", "bash", "-c", "echo hi"]);
+});
+
+test("axisPolicyArg makes a policy file absolute and keeps a built-in name", () => {
+  assert.equal(axisPolicyArg("platforms/halo/axis-policy-native.yaml"), resolve("platforms/halo/axis-policy-native.yaml"));
+  assert.equal(axisPolicyArg("policy.yml"), resolve("policy.yml"));
+  assert.equal(axisPolicyArg("/etc/axis/coding-agent.yaml"), resolve("/etc/axis/coding-agent.yaml"));
+  assert.equal(axisPolicyArg("coding-agent"), "coding-agent");
 });
 
 test("ulimitPrefix is empty without env, and caps when AXIS_ULIMIT_* set", () => {

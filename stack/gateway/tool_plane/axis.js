@@ -14,6 +14,7 @@
 // unit tests can inject a fake execFile.
 
 import { execFile } from "node:child_process";
+import { resolve } from "node:path";
 
 /** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
  *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
@@ -69,6 +70,13 @@ export function ulimitPrefix(env = process.env) {
   if (nproc && /^\d+$/.test(nproc)) parts.push(`ulimit -u ${nproc}`);
   if (asKb && /^\d+$/.test(asKb)) parts.push(`ulimit -v ${asKb}`);
   return parts.length ? parts.join("; ") + "; " : "";
+}
+
+/** AXIS_POLICY as `axis run --policy` takes it from inside a lease workspace:
+ *  a policy file made absolute against the gateway's own directory, a built-in
+ *  policy name (minimal, coding-agent, ...) as given. */
+export function axisPolicyArg(policy) {
+  return policy.includes("/") || /\.ya?ml$/i.test(policy) ? resolve(policy) : policy;
 }
 
 /** Build the argv that runs `command` inside an AXIS sandbox. Non-login

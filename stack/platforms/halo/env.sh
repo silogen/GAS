@@ -38,6 +38,8 @@ export DISABLE_AUTOUPDATER=1
 export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
 export MICROVM_ARTIFACTS="${MICROVM_ARTIFACTS:-$HALO_TOOLS/microvm}"
 export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
+# The connector's default admission engine; start_defenseclaw.sh writes this token.
+export DEFENSECLAW_TOKEN_FILE="${DEFENSECLAW_TOKEN_FILE:-$DEFENSECLAW_HOME/token}"
 
 # PATH: built axis bin dir first, then Go, then Rust/cargo, then the lemonade
 # venv bin (Lemonade is pip-installed into $HALO_TOOLS/lemon-venv on this box

@@ -35,9 +35,9 @@ import {
   buildSessionEnd,
   buildSandboxRelease,
 } from "./tool_plane/sqlite_events.js";
-import { runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
-import { connectorAdmission } from "./tool_plane/admission.js";
+import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
@@ -68,7 +68,7 @@ import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null } = {}) {
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
-    axisPolicy: env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
+    axisPolicy: axisPolicyArg(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
     auditDb: env.AUDIT_DB || "./audit.db",
     port: Number(env.GATEWAY_PORT || 13400),
     // Hardening for the MCP-over-HTTP tool endpoint (it is a local network
@@ -79,14 +79,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     mcpToken: String(env.GATEWAY_MCP_TOKEN || "").trim() || randomUUID(),
     mcpTokenMinted: !String(env.GATEWAY_MCP_TOKEN || "").trim(),
   };
+  const admission = connectorAdmission(env);
+  cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
-  const admission = connectorAdmission(env);
-  cfg.admission = admission.label;
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -269,7 +269,13 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       fallback,
       env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace })),
+      ...(await admission.judge({
+        command,
+        identity,
+        trace,
+        cwd: admissionCwd(stateRoot, identity),
+        toolUseId: harness?.toolUseId ?? null,
+      })),
       harness,
       exec: runExec,
       approver: env.GATEWAY_APPROVER || null,

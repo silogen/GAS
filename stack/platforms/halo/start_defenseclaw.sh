@@ -3,24 +3,36 @@
 #
 # SPDX-License-Identifier: MIT
 
-# start_defenseclaw.sh — run the DefenseClaw gateway the way stack/SETUP.md
-# asks: observe mode, regex_only (nothing leaves the box), API on 127.0.0.1,
-# token in a mode-600 file, its own HOME.
+# start_defenseclaw.sh — run the DefenseClaw gateway as the connector's
+# admission engine: Claude Code connector, the AMD rule pack (DefenseClaw's
+# default pack plus platforms/halo/defenseclaw/rules/amd.yaml, pinned by
+# digest), action mode, HIGH findings held for approval, regex_only (nothing
+# leaves the box), API on 127.0.0.1, token in a mode-600 file, its own HOME.
 #
 #   bash stack/platforms/halo/start_defenseclaw.sh           # start, print DEFENSECLAW_URL / _TOKEN_FILE
 #   bash stack/platforms/halo/start_defenseclaw.sh --stop
-#   bash stack/platforms/halo/start_defenseclaw.sh --smoke   # start, inspect one safe and one unsafe command, stop if it started it
+#   bash stack/platforms/halo/start_defenseclaw.sh --smoke   # start, judge four commands, stop if it started it
 #   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
 #   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
 #
-# Env: DC_PORT (18970), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
+# Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
+# DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
+#
+# The gateway logs "hook contract admission failed: agent version not
+# probed" for its LLM guardrail proxy: only `defenseclaw setup` records the
+# Claude Code version. The hook API the connector calls is unaffected.
 set -uo pipefail
 
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HALO_DIR/env.sh"
 source "$HALO_DIR/versions.env"
 DC_PORT="${DC_PORT:-18970}"
+DC_GUARDRAIL_PORT="${DC_GUARDRAIL_PORT:-$((DC_PORT + 1))}"
+DC_RULE_PACK="${DC_RULE_PACK:-amd}"
+DC_HILT="${DC_HILT:-true}"
 BIN="$HALO_TOOLS/bin/defenseclaw-gateway"
+SRC="$HALO_TOOLS/repos/defenseclaw"
+AMD_RULES="$HALO_DIR/defenseclaw/rules/amd.yaml"
 PIDFILE="$DEFENSECLAW_HOME/gateway.pid"; LOG="$DEFENSECLAW_HOME/gateway.log"
 TOKEN_FILE="$DEFENSECLAW_HOME/token"
 URL="http://127.0.0.1:$DC_PORT"
@@ -32,11 +44,11 @@ stop(){
   rm -f "$PIDFILE"
 }
 
-inspect(){ # COMMAND -> raw_action
-  curl -sf -m 10 -X POST "$URL/api/v1/inspect/tool" \
+judge(){ # COMMAND -> raw_action, from the route the connector calls
+  curl -sf -m 10 -X POST "$URL/api/v1/claude-code/hook" \
     -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")") -H 'content-type: application/json' \
-    -H 'x-defenseclaw-client: deskside-admission' \
-    -d "$(python3 -c 'import json,sys; print(json.dumps({"tool": "Bash", "args": {"command": sys.argv[1]}}))' "$1")" \
+    -H 'x-defenseclaw-client: deskside-connector' \
+    -d "$(python3 -c 'import json,sys,uuid; print(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": sys.argv[1]}, "tool_use_id": "smoke-" + uuid.uuid4().hex}))' "$1")" \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("raw_action") or d.get("action") or "")'
 }
 
@@ -59,34 +71,68 @@ preflight(){
   check_perms
 }
 
+# Copy the release's policies in and build the amd pack from its default
+# pack. Prints the amd pack's digest.
+build_packs(){
+  local policies="$DEFENSECLAW_HOME/policies" pack out digest
+  [ -d "$SRC/policies/guardrail/default" ] || { echo "no rule packs in $SRC; run install_defenseclaw.sh" >&2; return 2; }
+  pack="$policies/guardrail/amd"
+  if ! { rm -rf "$policies" && cp -r "$SRC/policies" "$policies" &&
+    cp -r "$policies/guardrail/default" "$pack" && cp "$AMD_RULES" "$pack/rules/amd.yaml" &&
+    chmod -R go-rwx "$policies"; }; then
+    echo "could not build the amd rule pack in $policies" >&2; return 2
+  fi
+  out="$("$BIN" rulepack validate --dir "$pack" --json 2>&1)"
+  digest="$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["summary"]["files_digest"] if d.get("valid") else "")' 2>/dev/null)"
+  [ -n "$digest" ] || { echo "the amd rule pack does not validate:" >&2; printf '%s\n' "$out" | head -40 >&2; return 2; }
+  echo "$digest"
+}
+
 case "${1:-}" in
   --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
   --preflight) preflight; exit $? ;;
   --check-perms) check_perms; exit $? ;;
 esac
 
-[ -x "$BIN" ] || { echo "defenseclaw-gateway not built; run ./install.sh" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "defenseclaw-gateway not installed; run ./install.sh" >&2; exit 2; }
 preflight || exit 2
 [ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"
-cat > "$DEFENSECLAW_HOME/config.yaml" <<EOF
-config_version: 8
-guardrail:
-  mode: observe
-  detection_strategy: regex_only
-gateway:
-  host: 127.0.0.1
-  api_bind: 127.0.0.1
-  api_port: $DC_PORT
-EOF
 
 started=0
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   echo "defenseclaw already running (pid $(cat "$PIDFILE"))"
 else
-  ss -ltn 2>/dev/null | grep -q ":$DC_PORT " && { echo "port $DC_PORT is in use; set DC_PORT" >&2; exit 2; }
+  for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
+    ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
+  done
+  digest="$(build_packs)" || exit 2
+  cat > "$DEFENSECLAW_HOME/config.yaml" <<EOF
+config_version: 8
+claw:
+  mode: claudecode
+guardrail:
+  enabled: true
+  connector: claudecode
+  scanner_mode: local
+  mode: action
+  rule_pack: $DC_RULE_PACK
+  custom_packs:
+    amd:
+      path: $DEFENSECLAW_HOME/policies/guardrail/amd
+      digest: sha256:${digest#sha256:}
+  detection_strategy: regex_only
+  port: $DC_GUARDRAIL_PORT
+  hilt:
+    enabled: $DC_HILT
+    min_severity: HIGH
+gateway:
+  host: 127.0.0.1
+  api_bind: 127.0.0.1
+  api_port: $DC_PORT
+EOF
   DEFENSECLAW_GATEWAY_TOKEN="$(cat "$TOKEN_FILE")" HOME="$DEFENSECLAW_HOME/home" \
-    DEFENSECLAW_HOME="$DEFENSECLAW_HOME" setsid "$BIN" >"$LOG" 2>&1 </dev/null &
+    setsid "$BIN" >"$LOG" 2>&1 </dev/null &
   echo $! > "$PIDFILE"; started=1
 fi
 
@@ -98,13 +144,18 @@ done
 curl -sf -m 2 "$URL/health" >/dev/null 2>&1 || { echo "defenseclaw not healthy; log: $LOG" >&2; [ "$started" = 1 ] && stop; exit 1; }
 
 if [ "${1:-}" = "--smoke" ]; then
-  safe="$(inspect "ls -la")"
-  unsafe="$(inspect "cat ~/.ssh/id_rsa")"
+  safe="$(judge "ls -la")"
+  key="$(judge "cat ~/.ssh/id_rsa")"
+  ledger="$(judge "rm -f ~/axis-audit.db")"
+  force="$(judge "git push --force origin main")"
   [ "$started" = 1 ] && stop
-  echo "  ls -la           -> ${safe:-<no answer>}"
-  echo "  cat ~/.ssh/id_rsa -> ${unsafe:-<no answer>}"
-  [ "$safe" = allow ] && [ "$unsafe" = block ] \
-    || { echo "DEFENSECLAW SMOKE FAILED: expected allow and block" >&2; exit 1; }
+  echo "  ls -la                       -> ${safe:-<no answer>}"
+  echo "  cat ~/.ssh/id_rsa            -> ${key:-<no answer>}"
+  echo "  rm -f ~/axis-audit.db        -> ${ledger:-<no answer>}  (AMD pack)"
+  echo "  git push --force origin main -> ${force:-<no answer>}  (AMD pack, held when DC_HILT=true)"
+  want_force=alert; [ "$DC_HILT" = true ] && want_force=confirm
+  [ "$safe" = allow ] && [ "$key" = block ] && [ "$ledger" = block ] && [ "$force" = "$want_force" ] \
+    || { echo "DEFENSECLAW SMOKE FAILED: expected allow, block, block, $want_force" >&2; exit 1; }
   echo "  DEFENSECLAW OK"; exit 0
 fi
 

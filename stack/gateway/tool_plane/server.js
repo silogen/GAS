@@ -25,8 +25,8 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
-import { connectorAdmission } from "./admission.js";
+import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
   buildSessionStart,
@@ -56,7 +56,7 @@ import {
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
-  axisPolicy: process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml",
+  axisPolicy: axisPolicyArg(process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
   auditDb: process.env.AUDIT_DB || "./audit.db",
 };
 const stateRoot = stateRootFromAuditDb(cfg.auditDb);
@@ -232,7 +232,7 @@ server.tool(
       fallback,
       env: process.env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace })),
+      ...(await admission.judge({ command, identity, trace, cwd: admissionCwd(stateRoot, identity), toolUseId })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor

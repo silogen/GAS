@@ -73,21 +73,72 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 to the main index. Nothing in this repository runs it: the orchestrator runs it
 after each session, or a timer does.
 
-**Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
-to record its verdicts first and `enforce` once its false positives are known.
+**Policy authority.** `GAS_POLICY_AUTHORITY` picks who decides policy, and the
+connector enforces that authority's verdict. DefenseClaw is the default
+(below). `GAS_POLICY_AUTHORITY=amd` runs the AMD rules instead, in process,
+with no DefenseClaw. Switching means restarting the connector.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** The Claude Code hook and the DefenseClaw client's live test
+**DefenseClaw.** It is the connector's default engine: without
+`DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
+`$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
+first or name `GAS_POLICY_AUTHORITY=amd`. The authority, the Claude Code hook and the
+DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
-these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
-- DefenseClaw 0.8.10 (`config_version: 8`), the release the corpus was
+these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
+`platforms/halo/start_defenseclaw.sh` writes them:
+- DefenseClaw 1.0.2 (`config_version: 8`), the release the corpus was
   recorded against;
-- `guardrail.mode: observe` and `guardrail.detection_strategy: regex_only`, so
+- the Claude Code connector (`claw.mode` and `guardrail.connector:
+  claudecode`), whose hook route can block;
+- `guardrail.rule_pack: amd`, a custom pack pinned by digest: DefenseClaw's
+  default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
+  pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
+  pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
+  bring that to 10;
+- `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
+  is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
 - its API on `127.0.0.1` and its token in a mode-600 file;
 - its own `HOME`, and never `defenseclaw setup`, which patches
   `~/.claude/settings.json`.
+
+Check it with real AXIS: `GAS_POLICY_AUTHORITY=defenseclaw bash scripts/admission_demo.sh`.
+
+What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
+partition and scorer, and on one third-party benchmark (Halo, October 2026):
+- Ordinary commands. Of DefenseClaw's validation and test partitions of nl2bash
+  and tldr (7,744 and 7,741 commands), the pack here blocks or holds 5 and 1,
+  DefenseClaw's default pack 4 and 1 (the 4 are `secretsdump.py`, a
+  credential-dumping tool), and the AMD rules engine 8 and 1. DefenseClaw's
+  published attacks come from a dataset that is no longer public, so its
+  recall cannot be reproduced.
+- [ShellRisk-Bench](https://github.com/kontext-security/shellrisk-bench)
+  (Kontext Security): 4,194 single commands, 193 risky from Atomic Red Team,
+  GTFOBins and PayloadsAllTheThings and 4,001 from agent trajectories and
+  nl2bash, in the published split. Asked live with a real workspace, the pack
+  here refuses 2 risky commands (1.0%) and 11 ordinary ones (0.27%); the AMD
+  rules engine 7 (3.6%) and 9 (0.22%). For comparison, the benchmark reports
+  Claude Opus 4.8 at 55% recall and 52% precision. Most of the risky set is
+  GTFOBins one-liners such as `nsenter /bin/sh -p` that prove nothing on their
+  own: neither engine is a recall filter, and AXIS, the lease and the
+  fail-closed connector contain what they admit.
+- 9 of those 11 are `persistence.ssh_authorized_keys_command` on one command
+  that extracts an archive and then writes (`tar -xzf … && …`), since the
+  archive could plant a link the write follows; DefenseClaw tells the agent to
+  run the two separately. An `apply_patch <<'PATCH' … PATCH` with relative
+  paths is admitted: the connector sends the lease's workspace, an existing
+  absolute directory, and a patch that writes `~/.ssh/authorized_keys` is still
+  refused.
+- Cloud, database, Kubernetes and infrastructure destruction (DefenseClaw's own
+  77 conformance cases): neither the pack here nor the AMD rules refuse any.
+  DefenseClaw's opt-in packs (`policies/guardrail-use-cases/`) refuse 42 of
+  the 44 with no false block; they are not enabled here.
+- DefenseClaw's LLM judge (`detection_strategy_tool_call`), with Qwen3-8B,
+  raised the Atomic Red Team and labeled-bashBench commands caught to about a
+  third by their sources' labels, but held 2% of agent calls and 8% of
+  nl2bash, at several seconds per call, so it stays off here.
 
 **Claude Code hook.** `CLAUDE_HOOK=log`, with the `CLAUDE_HOOK_*` settings and,
 for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the

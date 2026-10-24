@@ -29,7 +29,7 @@ async function withDir(fn) {
 test("session_start carries D0 gating + chokepoint attestation", async () => {
   await withDir(async (dir) => {
     const env = {
-      AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"),
+      AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_AUTHORITY: "none", AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "d0-test", AXIS_USER: "test", LEMON_CLASSIFY: "off",
       ATTESTATION_CHOKEPOINT: "verified",
     };
@@ -47,7 +47,7 @@ test("session_start carries D0 gating + chokepoint attestation", async () => {
 test("gating_attested=false is stamped when the door failed", async () => {
   await withDir(async (dir) => {
     const env = {
-      AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"),
+      AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_AUTHORITY: "none", AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "d0-fail", AXIS_USER: "test", LEMON_CLASSIFY: "off",
       GATING_ATTESTED: "0",
     };
@@ -72,7 +72,7 @@ test("catalog/JEV admission mints catalog children when AXIS_TASK is set", async
       },
     }));
     const env = {
-      AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"),
+      AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_AUTHORITY: "none", AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "cat-test", AXIS_USER: "test", LEMON_CLASSIFY: "off",
       AXIS_TASK: "Investigate a regression and run the tests",
       AXIS_JEV_REPLAY: replay,
@@ -99,7 +99,7 @@ test("catalog/JEV admission mints catalog children when AXIS_TASK is set", async
 test("tool calls carry an OTEL trace_id (correlates with llm.request)", async () => {
   await withDir(async (dir) => {
     const env = {
-      AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"),
+      AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_AUTHORITY: "none", AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "trace-test", AXIS_USER: "test", LEMON_CLASSIFY: "off",
     };
     const gw = createUnifiedGateway({ env, exec: okExec });
@@ -113,7 +113,7 @@ test("tool calls carry an OTEL trace_id (correlates with llm.request)", async ()
 test("no AXIS_TASK -> catalog admit is skipped (backward compatible)", async () => {
   await withDir(async (dir) => {
     const env = {
-      AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"),
+      AUDIT_DB: join(dir, "audit.db"), GAS_POLICY_AUTHORITY: "none", AXIS_STATE_ROOT: join(dir, "state"),
       AXIS_SESSION: "no-task", AXIS_USER: "test", LEMON_CLASSIFY: "off",
     };
     const gw = createUnifiedGateway({ env, exec: okExec });

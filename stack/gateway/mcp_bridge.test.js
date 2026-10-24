@@ -30,6 +30,7 @@ test("a stdio MCP host (gaia-class) drives the unified gateway via the stdio->HT
   const dir = await mkdtemp(join(tmpdir(), "mcp-bridge-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gaia-via-bridge",
