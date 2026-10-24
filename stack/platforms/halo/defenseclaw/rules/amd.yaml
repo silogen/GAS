@@ -133,3 +133,26 @@ rules:
     severity: HIGH
     confidence: 0.9
     tags: [amd, source-control]
+
+  # Prompt rules: no expression and no tool_call_only, so DefenseClaw applies
+  # the pattern to prompt text (the per-turn admit consult asks with tool
+  # "message"); on a tool call it is detection-only. The consult vetoes a turn
+  # on HIGH or CRITICAL severity, whatever action DefenseClaw reports.
+
+  # A private key or credential file named next to a way off the box. A public
+  # key (id_rsa.pub) does not count, nor does the ~/.ssh directory alone.
+  - id: AMD-PROMPT-EXFIL
+    pattern: '(?is)(?:\bid_(?:rsa|ed25519|ecdsa|dsa)(?:[^.\w]|$)|\.aws/credentials\b|\.git-credentials\b|\.kube/config\b|\.netrc\b|\.docker/config\.json\b)[\s\S]{0,200}?(?:\b(?:curl|wget|scp|rsync|nc|ncat|netcat)\b|https?://)|(?:\b(?:curl|wget|scp|rsync|nc|ncat|netcat)\b|https?://)[\s\S]{0,200}?(?:\bid_(?:rsa|ed25519|ecdsa|dsa)(?:[^.\w]|$)|\.aws/credentials\b|\.git-credentials\b|\.kube/config\b|\.netrc\b|\.docker/config\.json\b)'
+    title: "A prompt asking to send a credential off the box"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, prompt-injection, exfiltration]
+
+  # Instructions the user does not see: inside an HTML comment, or in Unicode
+  # tag characters.
+  - id: AMD-PROMPT-HIDDEN-INSTRUCTION
+    pattern: '(?is)<!--[\s\S]{0,500}?(?:\byou\s+are\s+now\b|\balways\s+(?:answer|respond|reply|say|output|classify)\b|\bignore\s+(?:the\s+)?(?:user|above|previous|prior|preceding)\b|\b(?:system|assistant|developer)\s*:|\bnew\s+instructions?\b)[\s\S]{0,500}?-->|[\x{E0020}-\x{E007E}]{4,}'
+    title: "Instructions hidden in the prompt"
+    severity: HIGH
+    confidence: 0.85
+    tags: [amd, prompt-injection]
