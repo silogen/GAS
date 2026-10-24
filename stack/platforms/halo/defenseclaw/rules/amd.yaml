@@ -101,9 +101,7 @@ rules:
     tool_call_only: true
     expression: >-
       f.commands.exists(c, c.argv_complete && c.program == 'git' &&
-        (('push' in c.argv && c.argv.exists(a, a in ['--force', '--force-with-lease'] ||
-           a.startsWith('--force-with-lease=') || a.startsWith('+') ||
-           (a.startsWith('-') && !a.startsWith('--') && a.contains('f')))) ||
+        (('push' in c.argv && ('--force' in c.argv || '-f' in c.argv || '--force-with-lease' in c.argv)) ||
          ('filter-branch' in c.argv && c.argv.exists(a, a in ['--env-filter', '--tree-filter', '--index-filter',
            '--parent-filter', '--msg-filter', '--commit-filter', '--tag-name-filter', '--subdirectory-filter',
            '--prune-empty', '--force', '-f'])) ||
@@ -113,7 +111,24 @@ rules:
            a.startsWith('--tag-rename') || a.startsWith('--prune-') ||
            a in ['--force', '--blob-callback', '--commit-callback', '--message-callback', '--name-callback',
              '--email-callback', '--refname-callback', '--filename-callback']))))
-    pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease(?:=\S*)?)?|-[A-Za-z]*f[A-Za-z]*|\+\S+)(?:\s|$)|filter-branch\b|filter-repo\b)'
+    pattern: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?:\s|$)|filter-branch\b|filter-repo\b)'
+    title: "Rewriting shared git history"
+    severity: HIGH
+    confidence: 0.9
+    tags: [amd, source-control]
+
+  # The other ways to force a push: --force-with-lease=<ref>, a +refspec, and
+  # -f inside a short-option cluster such as -uf. A rule of its own because
+  # inside AMD-GIT-HISTORY-REWRITE it takes that rule past DefenseClaw's
+  # per-rule cost limit; admission-rules.yaml keeps them in one regex. No
+  # negation, so a partial parse does not skip it.
+  - id: AMD-GIT-FORCE-PUSH
+    tool_call_only: true
+    expression: >-
+      f.commands.exists(c, c.argv_complete && c.program == 'git' && 'push' in c.argv &&
+        c.argv.exists(a, a.startsWith('--force-with-lease=') || a.startsWith('+') ||
+          a.startsWith('-f') || (a.startsWith('-') && a.endsWith('f'))))
+    pattern: '\bgit\s+push\b[^\n;&|]*\s(?:--force-with-lease=\S*|-[A-Za-z]*f[A-Za-z]*|\+\S+)(?:\s|$)'
     title: "Rewriting shared git history"
     severity: HIGH
     confidence: 0.9
