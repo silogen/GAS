@@ -320,7 +320,7 @@ This two-process seam is locked at the code level by
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
 | `GAS_POLICY_AUTHORITY` | `defenseclaw` | Who decides policy, read once at start. `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules judge it, in process. `none`: no policy check, for tests; the lease and AXIS are the only gates. The verdict is always enforced. `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
-| `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks |
+| `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks; plain `http` only to a loopback host, so the token never crosses the network in the clear |
 | `DEFENSECLAW_TOKEN_FILE` | _(required; Halo's `env.sh`: `$DEFENSECLAW_HOME/token`)_ | file holding its API token, written by `platforms/halo/start_defenseclaw.sh` |
 | `DEFENSECLAW_ROUTE` | `claudecode-hook` | `claudecode-hook` asks its Claude Code PreToolUse route, which blocks; `inspect` its generic route, which only advises on reads |
 | `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, and refused |
@@ -345,7 +345,7 @@ This two-process seam is locked at the code level by
 | `CLAUDE_HOOK_SPOOL` | per run under `$TMPDIR` | local file every hook event is written to first |
 | `CLAUDE_HOOK_SPLUNK_URL` / `CLAUDE_HOOK_SPLUNK_TOKEN_FILE` | _(unset)_ | the hook index's HEC; unset keeps events in the spool. The token must not be the main index's |
 | `CLAUDE_HOOK_SPLUNK_INDEX` | `axis_cc_hook` | the hook index; may not be `SPLUNK_INDEX` |
-| `DEFENSECLAW_URL` / `DEFENSECLAW_TOKEN_FILE` | _(unset)_ | DefenseClaw gateway whose verdict the hook records; unset records none |
+| `DEFENSECLAW_URL` / `DEFENSECLAW_TOKEN_FILE` | _(unset)_ | DefenseClaw gateway whose verdict the hook records; unset records none. Plain `http` only to a loopback host |
 | `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw |
 
 ### Inference plane

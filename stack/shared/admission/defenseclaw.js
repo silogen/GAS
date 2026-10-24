@@ -46,6 +46,19 @@ const ROUTE_PATH = {
 
 const PROVENANCE_TTL_MS = 30_000;
 
+/** True when a request to `url` would carry the gateway token unencrypted to
+ *  another machine: plain http to anything but loopback. */
+export function tokenInTheClear(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  const loopback = u.hostname === "localhost" || u.hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(u.hostname);
+  return u.protocol === "http:" && !loopback;
+}
+
 const DECISION_FOR = {
   block: "refuse",
   confirm: "require_approval",

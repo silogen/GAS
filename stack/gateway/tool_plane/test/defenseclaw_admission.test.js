@@ -208,6 +208,10 @@ test("GAS_POLICY_AUTHORITY=defenseclaw needs a readable token file and known set
     assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: join(dir, "empty") }), /is empty/);
     assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_ROUTE: "openclaw" }), /DEFENSECLAW_ROUTE=openclaw/);
     assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_URL: "ftp://x" }), /not an http/);
+    assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_URL: "http://10.0.0.5:18970" }), /token in the clear/);
+    for (const url of ["http://localhost:18970", "http://127.0.0.2:18970", "http://[::1]:18970", "https://dc.example.net"]) {
+      assert.equal(dc({ DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_URL: url }).name, "defenseclaw", url);
+    }
     assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_TIMEOUT_MS: "-1" }), /positive integer/);
 
     const { name, engine, mode } = dc({

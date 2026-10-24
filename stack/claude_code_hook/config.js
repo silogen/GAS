@@ -7,6 +7,8 @@
 
 import { accessSync, constants, statSync } from "node:fs";
 
+import { tokenInTheClear } from "../shared/admission/defenseclaw.js";
+
 /** Configuration that cannot be used. Carries every problem found, not just the
  *  first one. */
 export class ConfigError extends Error {
@@ -112,6 +114,9 @@ export function loadHookConfig(env = process.env, { access = defaultAccess } = {
     const d = cfg.defenseclaw;
     if (d.url) {
       if (!/^https?:\/\/.+/.test(d.url)) problems.push(`DEFENSECLAW_URL=${env.DEFENSECLAW_URL} is not an http(s) URL`);
+      else if (tokenInTheClear(d.url)) {
+        problems.push(`DEFENSECLAW_URL=${env.DEFENSECLAW_URL} would send the gateway token in the clear: use https, or a loopback host`);
+      }
       if (!d.tokenFile) {
         problems.push("DEFENSECLAW_URL is set, but DEFENSECLAW_TOKEN_FILE is not");
       } else {

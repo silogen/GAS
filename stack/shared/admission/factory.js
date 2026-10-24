@@ -23,7 +23,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AmdRulesAdmission } from "./amd_rules.js";
-import { DefenseClawAdmission, ROUTES } from "./defenseclaw.js";
+import { DefenseClawAdmission, ROUTES, tokenInTheClear } from "./defenseclaw.js";
 
 export const POLICY_AUTHORITIES = Object.freeze(["defenseclaw", "amd", "none"]);
 export const DEFAULT_AUTHORITY = "defenseclaw";
@@ -80,6 +80,9 @@ function defenseClawFromEnv(env, mode, opts) {
   const problems = [];
   const url = (env.DEFENSECLAW_URL || "http://127.0.0.1:18970").trim();
   if (!/^https?:\/\/[^/]+/.test(url)) problems.push(`DEFENSECLAW_URL=${url} is not an http(s) URL`);
+  else if (tokenInTheClear(url)) {
+    problems.push(`DEFENSECLAW_URL=${url} would send the gateway token in the clear: use https, or a loopback host`);
+  }
   const route = (env.DEFENSECLAW_ROUTE || "claudecode-hook").trim();
   if (!ROUTES.includes(route)) problems.push(`DEFENSECLAW_ROUTE=${route} is not one of ${ROUTES.join(", ")}`);
   const timeoutMs = Number(env.DEFENSECLAW_TIMEOUT_MS || 2000);
