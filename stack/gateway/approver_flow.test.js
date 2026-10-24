@@ -112,14 +112,16 @@ const AMD_RULES = {
   AXIS_POLICY: fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url)),
 };
 
+// A local rewrite: approval lifts the policy hold only, so an approved
+// `git push` would still meet the egress check.
 test("a held command waits for the approver; approved, it runs once and its record names the approval", { skip }, async () => {
   await withApprover(
     async ({ approver, admin, approvalRows, gw }) => {
-      const run = gw.runTool("git push --force origin main");
+      const run = gw.runTool("git filter-branch --force HEAD");
       await waitFor(() => approver.pending.size === 1);
       const [held] = (await admin({ op: "list" })).pending;
       assert.equal(held.kind, "command");
-      assert.equal(held.command, "git push --force origin main");
+      assert.equal(held.command, "git filter-branch --force HEAD");
       assert.deepEqual(held.rule_ids, ["AMD-GIT-HISTORY-REWRITE"]);
       await admin({ op: "approve", approval_id: held.approval_id });
 
