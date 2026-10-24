@@ -354,7 +354,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       approver: d.approver ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
-      run_seq: result === held ? null : result.event.seq ?? null,
+      run_seq: result === held ? null : result.event.command?.seq ?? null,
     });
     return result;
   }

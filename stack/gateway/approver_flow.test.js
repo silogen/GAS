@@ -134,7 +134,8 @@ test("a held command waits for the approver; approved, it runs once and its reco
       const decided = approvalRows().find((r) => r.event === "axis.approval.decided" && r.kind === "command");
       assert.equal(pending.command, undefined, "the ledger never gets the command");
       assert.equal(decided.outcome, "ran");
-      assert.equal(decided.run_seq, out.event.seq);
+      assert.equal(decided.run_seq, out.event.command.seq);
+      assert.equal(decided.seq + 1, out.event.command.seq, "the approved run is its own tool call");
     },
     { env: AMD_RULES },
   );
