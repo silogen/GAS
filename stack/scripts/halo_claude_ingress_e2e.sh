@@ -52,7 +52,9 @@ if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
 else
   : "${CLAUDE_MODEL:?set CLAUDE_MODEL to the local Lemonade model id, or GW_ENV for the AMD gateway}"
   UPSTREAM=(LEMON_UPSTREAM="${LEMON_UPSTREAM:-http://127.0.0.1:13305}")
-  export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-local}"
+  export ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-lemonade-local}"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$CLAUDE_MODEL" ANTHROPIC_DEFAULT_SONNET_MODEL="$CLAUDE_MODEL" \
+    ANTHROPIC_DEFAULT_HAIKU_MODEL="$CLAUDE_MODEL"
 fi
 PORT="${GW_PORT:-13400}"
 GW_PID=
@@ -60,7 +62,9 @@ GW_PID=
 start_gateway() { # PART
   local p="$D/$1"; mkdir -p "$p"
   local token="tok-$1-$$-$(date +%s)"
-  env "${UPSTREAM[@]}" AUDIT_DB="$p/audit.db" AXIS_STATE_ROOT="$p/state" AXIS_SESSION="ingress-$1" \
+  # Settings a sourced env.sh may leave behind would change what is tested.
+  env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u AXIS_LEASE_ID -u AXIS_JEV_REPLAY -u AXIS_CONSULT_REPLAY \
+    "${UPSTREAM[@]}" AUDIT_DB="$p/audit.db" AXIS_STATE_ROOT="$p/state" AXIS_SESSION="ingress-$1" \
     GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
     LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
     GAS_POLICY_AUTHORITY=defenseclaw GAS_INGRESS=on DEFENSECLAW_CONSULT=enforce DEFENSECLAW_CONSULT_FAIL=closed \
