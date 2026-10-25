@@ -45,7 +45,7 @@ for (const t of taints) {
 }
 console.log("commands:");
 for (const c of calls) {
-  console.log(`  envelope=${c.envelope ?? "-"} decision=${c.decision} retrieve=${c.admission?.evidence?.filter((e) => e.kind === "retrieve").length ?? 0}`);
+  console.log(`  envelope=${c.envelope ?? "-"} decision=${c.decision} ingress_cited=${c.admission?.evidence?.filter((e) => e.kind === "ingress").length ?? 0}`);
 }
 
 const narrowedWrite = taints.some((t) => t.narrowed?.from?.envelope === "WriteCapable" && t.narrowed?.to?.envelope === "ReadOnly");

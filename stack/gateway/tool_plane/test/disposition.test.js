@@ -282,6 +282,15 @@ test("citeAdmissionEvidence fills policy/envelope/chokepoint/harness and skips s
   assert.ok(!cited.some((c) => c.kind === "skill"));
 });
 
+test("citeAdmissionEvidence cites the newest 16 tainting tool results as ingress, never as retrieve", () => {
+  const digests = Array.from({ length: 17 }, (_, i) => `sha256:${String(i).padStart(64, "0")}`);
+  const cited = citeAdmissionEvidence({ ingress: digests });
+  assert.equal(cited.length, 16);
+  assert.ok(cited.every((c) => c.kind === EVIDENCE_KIND.ingress));
+  assert.deepEqual(cited.map((c) => c.digest), digests.slice(1));
+  assert.deepEqual(buildPolicyAdmission({ decision: "admit", evidence: cited.slice(0, 1) }).evidence, cited.slice(0, 1));
+});
+
 test("planAdmission carries evidence on admit and refuse", () => {
   const evidence = [{ kind: "envelope", digest: digestOf("WriteCapable") }];
   const ok = planAdmission({ sinkOk: true, auditRequired: true, evidence });

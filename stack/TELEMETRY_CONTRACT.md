@@ -524,7 +524,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `retrieve` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema. Not ground truth. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` is additive). Not ground truth. |
 | `admission.engine` | object \| absent | The policy authority's record of the call, absent only with `GAS_POLICY_AUTHORITY=none`: `name` (the authority: `defenseclaw` \| `amd-rules`), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
@@ -739,7 +739,7 @@ fields when a lease is bound, and `ingress`:
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
 | `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default `mcp__axis__run`), else `outside` |
-| `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `retrieve` |
+| `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 64 KiB pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off` |

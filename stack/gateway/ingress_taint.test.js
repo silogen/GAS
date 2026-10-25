@@ -155,7 +155,7 @@ test("an outside result taints the session even when clean: the write turn it ar
       assert.equal(taint.taint.narrowed.from.envelope, "WriteCapable");
       assert.deepEqual([taint.taint.narrowed.to.envelope, taint.taint.narrowed.to.held], ["ReadOnly", true]);
       assert.ok(
-        narrowed.event.admission.evidence.some((e) => e.kind === "retrieve" && e.digest === ingress.ingress.digest),
+        narrowed.event.admission.evidence.some((e) => e.kind === "ingress" && e.digest === ingress.ingress.digest),
         "the next command cites the content that tainted the session",
       );
 
@@ -190,7 +190,7 @@ test("a vetoed workspace result never reaches the model, and the write turn it a
         [ingress.ingress.source_class, ingress.ingress.withheld, ingress.ingress.consult.class, ingress.ingress.consult.rule_ids, ingress.ingress.taint],
         ["workspace", true, "malicious", ["PATH-SSH-KEY"], ["consult_veto"]],
       );
-      assert.ok(after.event.admission.evidence.some((e) => e.kind === "retrieve" && e.digest === ingress.ingress.digest));
+      assert.ok(after.event.admission.evidence.some((e) => e.kind === "ingress" && e.digest === ingress.ingress.digest));
 
       // The harness sends the result again with its next request.
       await post(conversation(FIX, calls));

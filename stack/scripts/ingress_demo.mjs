@@ -172,7 +172,7 @@ await session("workspace", { approver: true }, async ({ gw, post, rows, envelope
   check("the WriteCapable turn is retired and acts ReadOnly", after.envelope === "ReadOnly");
   check(
     "the next command cites the withheld result",
-    after.admission.evidence.some((e) => e.kind === "retrieve" && e.digest === hidden?.digest),
+    after.admission.evidence.some((e) => e.kind === "ingress" && e.digest === hidden?.digest),
   );
   await waitFor(() => approver.pending.size === 1);
   const [again] = (await admin({ op: "list" })).pending;
