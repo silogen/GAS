@@ -34,8 +34,13 @@ export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR
 [ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 command -v claude >/dev/null 2>&1 || { echo "[ingress-e2e] FATAL: claude not on PATH" >&2; exit 2; }
 
+# Without AXIS every command fails before it runs and the agent sees a bare
+# "[exit 1]", which looks like a missing file.
+AXIS_BIN="$(command -v "${AXIS_BIN:-axis}" 2>/dev/null)"
+[ -x "$AXIS_BIN" ] || { echo "[ingress-e2e] FATAL: axis not found; set AXIS_BIN to the axis binary" >&2; exit 2; }
+export AXIS_BIN
+
 D=$(mktemp -d)
-export AXIS_BIN="${AXIS_BIN:-$(command -v axis)}"
 export AXIS_POLICY_DIR=$ROOTDIR/platforms/halo
 export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml
 export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
