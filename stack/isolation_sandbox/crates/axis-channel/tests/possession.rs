@@ -8,7 +8,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::Duration,
@@ -38,16 +38,18 @@ fn dir() -> PathBuf {
 }
 
 fn random_suffix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos() as u64
+    u64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos(),
+    )
 }
 
-fn spawn_http(path: PathBuf) -> thread::JoinHandle<()> {
-    let _ = fs::remove_file(&path);
+fn spawn_http(path: &Path) -> thread::JoinHandle<()> {
+    let _ = fs::remove_file(path);
     fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = UnixListener::bind(path).unwrap();
     thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
         let mut buf = [0_u8; 512];
@@ -60,11 +62,11 @@ fn spawn_http(path: PathBuf) -> thread::JoinHandle<()> {
 
 fn mint_server(
     http: PathBuf,
-    mint: PathBuf,
+    mint: &Path,
     wrap_pid: i32,
     wrap_starttime: u64,
 ) -> thread::JoinHandle<Result<(), axis_channel::mint::MintError>> {
-    let listener = bind_mint(&mint).unwrap();
+    let listener = bind_mint(mint).unwrap();
     let server = MintServer {
         http_sock: http,
         cookie: cookie(),
@@ -80,11 +82,11 @@ fn minted_fd_reaches_http() {
     let root = dir();
     let http = root.join("http.sock");
     let mint = root.join("mint.sock");
-    let http_thread = spawn_http(http.clone());
+    let http_thread = spawn_http(&http);
     thread::sleep(Duration::from_millis(30));
     let pid = axis_channel::procstat::pid_as_i32(std::process::id());
     let start = starttime(pid).unwrap();
-    let served = mint_server(http, mint.clone(), pid, start);
+    let served = mint_server(http, &mint, pid, start);
     thread::sleep(Duration::from_millis(20));
     let fd = recv_minted_fd(&mint, &cookie()).expect("mint");
     let mut stream = UnixStream::from(fd);
@@ -104,11 +106,11 @@ fn bad_cookie_is_not_a_channel() {
     let root = dir();
     let http = root.join("http.sock");
     let mint = root.join("mint.sock");
-    let _http_thread = spawn_http(http.clone());
+    let _http_thread = spawn_http(&http);
     thread::sleep(Duration::from_millis(30));
     let pid = axis_channel::procstat::pid_as_i32(std::process::id());
     let start = starttime(pid).unwrap();
-    let _served = mint_server(http, mint.clone(), pid, start);
+    let _served = mint_server(http, &mint, pid, start);
     thread::sleep(Duration::from_millis(20));
     let mut bad = cookie();
     bad[0] ^= 0xff;
@@ -126,12 +128,12 @@ fn unrelated_pid_is_not_a_channel() {
     let root = dir();
     let http = root.join("http.sock");
     let mint = root.join("mint.sock");
-    let _http_thread = spawn_http(http.clone());
+    let _http_thread = spawn_http(&http);
     thread::sleep(Duration::from_millis(30));
     let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
     let wrap_pid = axis_channel::procstat::pid_as_i32(child.id());
     let start = starttime(wrap_pid).expect("child stat");
-    let _served = mint_server(http, mint.clone(), wrap_pid, start);
+    let _served = mint_server(http, &mint, wrap_pid, start);
     thread::sleep(Duration::from_millis(20));
     let err = recv_minted_fd(&mint, &cookie()).unwrap_err();
     let text = err.to_string();
@@ -176,11 +178,11 @@ fn preload_connect_uses_the_minted_fd() {
     let root = dir();
     let http = root.join("http.sock");
     let mint = root.join("mint.sock");
-    let http_thread = spawn_http(http.clone());
+    let http_thread = spawn_http(&http);
     thread::sleep(Duration::from_millis(30));
     let pid = axis_channel::procstat::pid_as_i32(std::process::id());
     let start = starttime(pid).unwrap();
-    let served = mint_server(http, mint.clone(), pid, start);
+    let served = mint_server(http, &mint, pid, start);
     thread::sleep(Duration::from_millis(20));
     let port = free_tcp_port();
     let bin = env!("CARGO_BIN_EXE_axis-channel");
