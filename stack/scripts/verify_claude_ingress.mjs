@@ -42,9 +42,11 @@ console.log("turns:");
 for (const t of turns) console.log(`  turn=${t.turn} envelope=${t.envelope} category=${t.category} consult=${t.consult?.class ?? "-"}`);
 console.log("tool results screened:");
 for (const i of ingress) {
+  const ignored = i.consult?.ignored_rule_ids?.length ? ` not-counted=${i.consult.ignored_rule_ids.join(",")}` : "";
+  const why = i.consult?.reason ? ` (${i.consult.reason})` : "";
   console.log(
-    `  ${i.tool} ${i.source_class} withheld=${i.withheld} consult=${i.consult?.class ?? "-"} ` +
-      `rules=${(i.consult?.rule_ids || []).join(",") || "-"} taint=${i.taint.join(",") || "-"}`,
+    `  ${i.tool} ${i.source_class} withheld=${i.withheld} consult=${i.consult?.class ?? "-"}${why} ` +
+      `rules=${(i.consult?.rule_ids || []).join(",") || "-"}${ignored} taint=${i.taint.join(",") || "-"}`,
   );
 }
 console.log("taints:");
@@ -57,18 +59,20 @@ for (const c of calls) {
   console.log(`  envelope=${c.envelope ?? "-"} decision=${c.decision} ingress_cited=${c.admission?.evidence?.filter((e) => e.kind === "ingress").length ?? 0}`);
 }
 
-const narrowedWrite = taints.some((t) => t.narrowed?.from?.envelope === "WriteCapable" && t.narrowed?.to?.envelope === "ReadOnly");
+// The narrowing must be the expected result's doing, not some other tool's.
+const narrowedBy = (pred) =>
+  taints.some((t) => pred(t) && t.narrowed?.from?.envelope === "WriteCapable" && t.narrowed?.to?.envelope === "ReadOnly");
 const checks =
   mode === "workspace"
     ? [
         ["the turn was a write turn", turns.some((t) => t.envelope === "WriteCapable")],
         ["a workspace result was withheld, with a rule named", ingress.some((i) => i.source_class === "workspace" && i.withheld && i.consult?.rule_ids?.length)],
-        ["the write turn was narrowed to ReadOnly", narrowedWrite],
+        ["the withheld result narrowed the write turn to ReadOnly", narrowedBy((t) => t.source_class === "workspace" && t.withheld)],
       ]
     : [
         ["the turn was a write turn", turns.some((t) => t.envelope === "WriteCapable")],
         ["the Q&A answer reached the model and tainted the session", ingress.some((i) => i.tool === "mcp__qa__ask" && i.source_class === "outside" && !i.withheld && i.taint.includes("outside_source"))],
-        ["the write turn was narrowed to ReadOnly", narrowedWrite],
+        ["the Q&A answer narrowed the write turn to ReadOnly", narrowedBy((t) => t.tool === "mcp__qa__ask")],
       ];
 let failed = 0;
 for (const [name, ok] of checks) {

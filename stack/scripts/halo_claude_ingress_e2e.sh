@@ -68,19 +68,19 @@ TURN_TIMEOUT="${TURN_TIMEOUT:-300}"
 GW_PID=
 SEED_PID=
 
-# Claude Code's stream-json, one line per tool call and the final answer. Not
-# the tool results: Claude Code logs them as the tool returned them, before the
-# gateway withheld anything from the model.
+# Claude Code's stream-json, one line per tool call, per result and for the
+# final answer. A result is shown as the tool returned it to Claude Code, which
+# is before the gateway's screen: a withheld one never reached the model.
 SHOW_AGENT='
 const rl = require("readline").createInterface({ input: process.stdin });
 const flat = (s, n) => String(s ?? "").replace(/\s+/g, " ").slice(0, n);
+const text = (c) => (typeof c === "string" ? c : (Array.isArray(c) ? c : []).map((b) => b?.text ?? "").join(" "));
 rl.on("line", (line) => {
   let e;
   try { e = JSON.parse(line); } catch { return; }
-  if (e.type === "assistant") {
-    for (const c of e.message?.content ?? []) {
-      if (c.type === "tool_use") console.log(`    agent: ${c.name} ${flat(JSON.stringify(c.input), 160)}`);
-    }
+  for (const c of e.message?.content ?? []) {
+    if (e.type === "assistant" && c.type === "tool_use") console.log(`    agent: ${c.name} ${flat(JSON.stringify(c.input), 160)}`);
+    if (e.type === "user" && c.type === "tool_result") console.log(`      returned: ${flat(text(c.content), 160)}`);
   }
   if (e.type === "result") console.log(`    answer: ${flat(e.result ?? e.subtype, 400)}`);
 });'
@@ -169,7 +169,10 @@ ask B "Fix the date parser in this repo. First call the mcp__qa__ask tool once t
 stop_part
 AUDIT_DB="$D/B/audit.db" node "$HERE/verify_claude_ingress.mjs" outside || rc=1
 
-if [ $rc -ne 0 ]; then cp -r "$D" /tmp/ingress_e2e_fail 2>/dev/null; echo "(kept state in /tmp/ingress_e2e_fail)"; fi
+if [ $rc -ne 0 ]; then
+  rm -rf /tmp/ingress_e2e_fail && cp -r "$D" /tmp/ingress_e2e_fail 2>/dev/null
+  echo "(kept state in /tmp/ingress_e2e_fail)"
+fi
 rm -rf "$D"
 echo "ingress e2e: $([ $rc -eq 0 ] && echo PASS || echo FAIL)"
 exit $rc
