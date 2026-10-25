@@ -36,7 +36,8 @@ const CANARY_RETRY_MS = 30 * 1000;
 
 export const PIECE_BYTES = 500;
 export const PIECE_OVERLAP_BYTES = 100;
-const MAX_IN_FLIGHT = 4;
+// On Halo's CPU, 16 KB in 500-byte pieces: 2.0 KB/s one at a time, 6.0 at 4, 8.8 at 8.
+const MAX_IN_FLIGHT = 8;
 const STOPPED = "stopped: the deadline passed";
 
 const KINDS = Object.freeze({
