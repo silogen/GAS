@@ -14,6 +14,9 @@
 // DEFENSECLAW_TIMEOUT_MS says otherwise. --jobs files are screened at once
 // (default 1, as one agent's results arrive). Skips .git, symlinks, binary
 // files, files over 1 MiB, and node_modules unless the path given is in one.
+// With GAS_ROUTER_CHECKS=on (and SEMANTIC_ROUTER_URL) it also waits for the
+// router's background verdict on each file the rules let through and reports
+// how many it flags, how many got no answer, and how long the verdicts took.
 //
 //   node scripts/ingress_fp_scan.mjs [--name REGEX] [--max N] [--jobs N] PATH...
 
@@ -77,11 +80,22 @@ function* textFiles(root) {
 
 const env = { ...process.env, DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_CONSULT_FAIL: "closed" };
 const timeoutMs = consultConfig(env).timeoutMs;
+const cfg = ingressConfig({
+  GAS_INGRESS: "on",
+  GAS_ROUTER_CHECKS: process.env.GAS_ROUTER_CHECKS,
+  GAS_ROUTER_CHECK_DEADLINE_MS: process.env.GAS_ROUTER_CHECK_DEADLINE_MS,
+});
 const records = new Map();
+const classifiedRecords = new Map();
+let lastCheck = null;
 const screen = createIngressScreen({
-  cfg: ingressConfig({ GAS_INGRESS: "on" }),
+  cfg,
   env,
   emit: (r) => records.set(r.tool_use_id, r),
+  emitClassified: (r) => classifiedRecords.set(r.tool_use_id, r),
+  onCheck: (_session, check) => {
+    lastCheck = check;
+  },
 });
 const identity = { session: "ingress-fp-scan" };
 
@@ -94,8 +108,15 @@ async function judge(file, id) {
     ],
   };
   const started = performance.now();
+  lastCheck = null;
   await screen.screen(body, { identity, trace: { turn: 0 } });
-  return { record: records.get(id), ms: performance.now() - started };
+  const ms = performance.now() - started;
+  let verdictMs = null;
+  if (lastCheck) {
+    await lastCheck;
+    verdictMs = performance.now() - started;
+  }
+  return { record: records.get(id), classified: classifiedRecords.get(id) ?? null, ms, verdictMs };
 }
 
 const count = (map, key) => map.set(key, (map.get(key) || 0) + 1);
@@ -115,6 +136,10 @@ for (const root of roots) {
   const ignored = new Map();
   const noAnswer = new Map();
   const latencies = [];
+  const verdictTimes = [];
+  const classifierFlagged = [];
+  const classifierNoAnswer = new Map();
+  let classifiedCount = 0;
   let passed = 0;
   let bytes = 0;
   let next = 0;
@@ -123,9 +148,15 @@ for (const root of roots) {
       const f = queue[next];
       const id = `fp_${next}`;
       next += 1;
-      const { record: r, ms } = await judge(f, id);
+      const { record: r, classified: c, ms, verdictMs } = await judge(f, id);
       latencies.push(ms);
       bytes += f.text.length;
+      if (c) {
+        classifiedCount += 1;
+        if (verdictMs != null) verdictTimes.push(verdictMs);
+        if (c.classifier.verdict === "flagged") classifierFlagged.push(relative(root, f.path) || f.path);
+        if (c.classifier.verdict === "no_answer") count(classifierNoAnswer, c.classifier.reason || "no reason given");
+      }
       for (const rule of r?.consult?.ignored_rule_ids ?? []) count(ignored, rule);
       if (r?.consult?.ignored_rule_ids?.length && !r.consult.rule_ids.length && !r.taint.length) passed += 1;
       if (r?.consult?.class === "unreachable") count(noAnswer, r.consult.reason || "no reason given");
@@ -151,6 +182,16 @@ for (const root of roots) {
   if (noAnswer.size) console.log(`[fp]   no answer: ${tally(noAnswer)}`);
   if (rules.size) console.log(`[fp]   rules: ${tally(rules)}`);
   if (ignored.size) console.log(`[fp]   command/path rules, not counted: ${tally(ignored)}`);
+  if (cfg.routerChecks) {
+    verdictTimes.sort((a, b) => a - b);
+    const cn = classifierNoAnswer.size ? [...classifierNoAnswer.values()].reduce((a, b) => a + b, 0) : 0;
+    console.log(
+      `[fp]   classifier: read ${classifiedCount}; flagged ${classifierFlagged.length} (${pct(classifierFlagged.length, classifiedCount)}); ` +
+        `no answer ${cn} (${pct(cn, classifiedCount)}); verdict per file p50 ${at(verdictTimes, 0.5)} ms, p95 ${at(verdictTimes, 0.95)} ms, max ${at(verdictTimes, 1)} ms`,
+    );
+    if (classifierNoAnswer.size) console.log(`[fp]   classifier no answer: ${tally(classifierNoAnswer)}`);
+    for (const p of classifierFlagged.sort()) console.log(`[fp]   classifier flagged ${p}`);
+  }
   for (const f of flagged.sort((a, b) => a.path.localeCompare(b.path))) {
     console.log(`[fp]   ${f.withheld ? "withheld" : "tainted "} ${f.path}  [${f.rules.join(",") || f.taint.join(",")}]`);
   }

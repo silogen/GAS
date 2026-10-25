@@ -1,0 +1,151 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# The router config for GAS_ROUTER_CHECKS=on: tests/router_test/config.yaml's
+# routing (consult-only, difficulty-based, kept verbatim) plus the two
+# classifiers the gateway's checks call (shared/router_checks.js), both on CPU:
+#   prompt_guard  /api/v1/classify/security, read on tool results
+#   pii           /api/v1/classify/pii, read on outside calls
+# Neither is referenced by a routing decision, so routing is unchanged.
+#
+#   ROUTER_CONFIG=platforms/halo/router-config-checks.yaml bash platforms/halo/install_router.sh
+#   ROUTER_CONFIG=platforms/halo/router-config-checks.yaml bash platforms/halo/start_router.sh
+#   gateway: GAS_ROUTER_CHECKS=on SEMANTIC_ROUTER_URL=http://127.0.0.1:18088
+version: v0.3
+
+listeners: []
+
+providers:
+  defaults:
+    default_model: lemonade-local
+  models:
+    - name: lemonade-local
+      provider_model_id: lemonade-local
+      api_format: openai
+      pricing:
+        currency: USD
+        prompt_per_1m: 0.0
+        completion_per_1m: 0.0
+      backend_refs:
+        - name: local-lemonade
+          endpoint: 127.0.0.1:13305
+          protocol: http
+          weight: 100
+          type: chat
+    - name: claude-opus-4-8
+      provider_model_id: claude-opus-4-8
+      api_format: anthropic
+      pricing:
+        currency: USD
+        prompt_per_1m: 15.0
+        completion_per_1m: 75.0
+      backend_refs:
+        - name: frontier-gateway
+          provider: anthropic
+          base_url: https://<llm-gateway>/Anthropic
+          protocol: https
+          weight: 100
+          api_key_env: FRONTIER_AUTH_KEY
+
+routing:
+  modelCards:
+    - name: lemonade-local
+      modality: text
+    - name: claude-opus-4-8
+      modality: text
+  decisions:
+    - name: frontier-reasoning
+      description: Hard multi-step reasoning, proofs, algorithm design, planning.
+      priority: 200
+      rules:
+        operator: OR
+        conditions:
+          - type: complexity
+            name: needs_reasoning:hard
+          - type: complexity
+            name: needs_reasoning:medium
+      modelRefs:
+        - model: claude-opus-4-8
+          use_reasoning: false
+          weight: 100
+    - name: local-simple
+      description: Simple factual lookups and short single-fact answers.
+      priority: 100
+      rules:
+        operator: OR
+        conditions:
+          - type: complexity
+            name: needs_reasoning:easy
+      modelRefs:
+        - model: lemonade-local
+          use_reasoning: false
+          weight: 100
+  signals:
+    complexity:
+      - name: needs_reasoning
+        threshold: 0.10
+        description: >-
+          Escalate multi-step reasoning, proofs, algorithm design, and
+          multi-constraint planning to the frontier tier; keep quick factual
+          lookups local.
+        hard:
+          candidates:
+            - prove this statement step by step with a rigorous argument
+            - design an algorithm and explain why it is correct
+            - plan a multi-step sequence of actions and justify each step
+            - solve this complex problem showing every reasoning step
+            - compare multiple tradeoffs and analyze the root cause
+        easy:
+          candidates:
+            - quick factual lookup with a short single-fact answer
+            - define a term in one sentence
+            - simple unit conversion
+            - what is the capital of a country
+            - what year did a historical event happen
+
+global:
+  model_catalog:
+    embeddings:
+      semantic:
+        use_cpu: true
+        mmbert_model_path: models/mmbert-embed-32k-2d-matryoshka
+        bert_model_path: models/mom-embedding-light
+    system:
+      prompt_guard: models/mmbert32k-jailbreak-detector-merged
+      pii_classifier: models/mmbert32k-pii-detector-merged
+    modules:
+      classifier:
+        domain:
+          enabled: false
+        pii:
+          enabled: true
+          model_ref: pii_classifier
+          model_id: models/mmbert32k-pii-detector-merged
+          threshold: 0.9
+          use_cpu: true
+          use_mmbert_32k: true
+          pii_mapping_path: models/mmbert32k-pii-detector-merged/pii_type_mapping.json
+      hallucination_mitigation:
+        enabled: false
+      prompt_guard:
+        enabled: true
+        model_ref: prompt_guard
+        model_id: models/mmbert32k-jailbreak-detector-merged
+        threshold: 0.7
+        use_cpu: true
+        use_modernbert: false
+        use_mmbert_32k: true
+        jailbreak_mapping_path: models/mmbert32k-jailbreak-detector-merged/jailbreak_type_mapping.json
+        use_vllm: false
+      feedback_detector:
+        enabled: false
+  router:
+    config_source: file
+    strategy: priority
+    auto_model_names:
+      - auto
+      - vllm-sr/auto
+  stores:
+    semantic_cache:
+      enabled: false

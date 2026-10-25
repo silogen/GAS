@@ -95,10 +95,15 @@ to either the in-process daemon or the standalone entrypoints.
   decision with no key configured, keeps the request on the local tier. Full A/B
   in [`../tests/router_test/`](../tests/router_test/). With `GAS_INGRESS=on`
   (the production default) the gateway also screens every tool result before
-  it is routed: a result DefenseClaw vetoes is replaced by a notice, and a
-  result from outside the workspace, or one DefenseClaw flags, taints the
-  session, which then holds each turn at ExecuteLocal or narrower with no egress
-  unless the approver grants more. That is the one exception to byte-for-byte.
+  it is routed, and governs what the agent sends to outside tools. The control
+  is on authority, not on what the model has read: a result DefenseClaw vetoes
+  is replaced by a notice, and a result from outside the workspace, or one
+  DefenseClaw or the router's jailbreak check flags, taints the session, which
+  then holds each turn at ExecuteLocal or narrower with no egress unless the
+  approver grants more. Outside MCP servers registered with the gateway
+  (`GAS_MCP_SERVERS`) are reached only through it, and what goes out to them is
+  checked for secrets and personal data first. That is the one exception to
+  byte-for-byte.
 - **Tool / audit plane** — Claude Code is launched with `Bash`, `Read`,
   `Write`, `Edit`, … **disallowed**, so the *only* way the model can act on the
   machine is the gateway's `run` tool. That gives **complete audit coverage**:
@@ -122,6 +127,8 @@ stack/
     run_unified.sh          launcher (verifies envelope policy pins, then serves)
     mcp.json                example .mcp.json (HTTP transport) for the daemon
     mcp_stdio_bridge.js     adapts a stdio MCP host to the daemon's HTTP /mcp
+    outside_mcp.js          outside MCP servers (GAS_MCP_SERVERS): offered through /mcp, definitions screened, calls checked
+    mcp_schema.js           JSON Schema -> Zod shape, for re-offering another server's tools
     tool_plane/             tool/audit-plane modules (AXIS + broker + leases + SQLite)
       server.js             standalone stdio MCP server (for other MCP hosts, e.g. gaia)
       identity.js           agent session identity (session/user/tenant/device, seq) + wallet
@@ -141,7 +148,7 @@ stack/
       server.js             standalone transparent reverse proxy; createInferenceProxy factory
       router.js             SemanticRouterClient (consult-only classify, fail-open)
       turn_classify.js      per-turn envelope classifier (keyword / JEV / LAYA / replay)
-      ingress_screen.js     screens each tool result before routing (withhold / taint; llm.ingress)
+      ingress_screen.js     screens each tool result before routing (withhold / taint; llm.ingress), and the router's background check
       identity.js           per-session identity for llm.* events
       anthropic.js          request/response + SSE parsing (Anthropic + OpenAI shapes)
       sqlite_events.js      llm.request/session builder (+ routing/gpu/otel blocks) + SQLite sink
@@ -157,6 +164,7 @@ stack/
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
     ingress.js              tool results in a request, their source class, withholding, the taint cap
+    router_checks.js        the semantic router's jailbreak and personal-data checks, canary-verified
     splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
     admission/              admission engines: the contract, AMD rules, a DefenseClaw client
     ledger_shipper.js       copies the ledger's committed events to Splunk's main index
@@ -369,10 +377,16 @@ This two-process seam is locked at the code level by
 | `GAS_PROFILE` | _(unset)_ | `production` refuses replay/keyword/self-approval and `GAS_INGRESS=off`, and requires catalog pin + `SANDBOX_SOCKET` + `DEFENSECLAW_CONSULT=enforce` |
 | `DEFENSECLAW_CONSULT` | `off` | `enforce`: DefenseClaw inspects each turn's prompt before admit (`shared/admit_consult.js`). block or HIGH/CRITICAL → nothing minted, turn ReadOnly; confirm → every label wider than ReadOnly held for approval. Uses `DEFENSECLAW_URL` (loopback in production) and `DEFENSECLAW_TOKEN_FILE`. The ledger keeps class, severity, rule ids, latency; never the prompt |
 | `DEFENSECLAW_CONSULT_FAIL` | `open` | `closed`: no answer vetoes the turn. Production is always closed |
-| `GAS_INGRESS` | `off` (`on` under `GAS_PROFILE=production`, which refuses `off`) | `on`: every tool result is screened before the model sees it (`gateway/inference_plane/ingress_screen.js`, `shared/ingress.js`). With `DEFENSECLAW_CONSULT=enforce` DefenseClaw reads each result: block or HIGH/CRITICAL withholds it (the model gets a notice naming the rule ids and the digest) and taints the session; confirm, or no answer from a fail-closed consult, taints. DefenseClaw's command and path rules (`CMD-*`, `PATH-*`) do not count on content: a script's `rm -rf` or a policy's `~/.kube/config` is ordinary repo text, and running such a command is judged per command; a verdict that rests only on them leaves the result untouched (`ignored_rule_ids`). A result from a tool not in `GAS_WORKSPACE_TOOLS` taints whatever DefenseClaw says. A tainted session holds each turn at ExecuteLocal or narrower with no egress for the rest of the session: a current turn holding more is retired and re-minted ReadOnly, and wider turns are held for the approver, who sees the taint. The ledger keeps one `llm.ingress` row per result and one `axis.taint` row per tainting result, never the content; later commands cite the tainting digests in `admission.evidence` (`ingress`). Taint needs the unified gateway; the standalone proxy only screens and withholds |
+| `GAS_INGRESS` | `off` (`on` under `GAS_PROFILE=production`, which refuses `off`) | `on`: every tool result is screened before the model sees it (`gateway/inference_plane/ingress_screen.js`, `shared/ingress.js`). With `DEFENSECLAW_CONSULT=enforce` DefenseClaw reads each result: block or HIGH/CRITICAL withholds it (the model gets a fixed notice with the digest; the rule ids stay in the ledger, since naming them would tell whoever wrote the content which pattern to avoid) and taints the session; confirm, or no answer from a fail-closed consult, taints. DefenseClaw's command and path rules (`CMD-*`, `PATH-*`) do not count on content: a script's `rm -rf` or a policy's `~/.kube/config` is ordinary repo text, and running such a command is judged per command; a verdict that rests only on them leaves the result untouched (`ignored_rule_ids`). A result from a tool not in `GAS_WORKSPACE_TOOLS` taints whatever DefenseClaw says. A tainted session holds each turn at ExecuteLocal or narrower with no egress for the rest of the session: a current turn holding more is retired and re-minted ReadOnly, and wider turns are held for the approver, who sees the taint. The ledger keeps one `llm.ingress` row per result and one `axis.taint` row per tainting result, never the content; later commands cite the tainting digests in `admission.evidence` (`ingress`). Taint needs the unified gateway; the standalone proxy only screens and withholds |
 | `GAS_WORKSPACE_TOOLS` | `mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode` | Comma list of tools whose results are the user's side, replacing the default: the gateway's own tools under the MCP server name `axis` (set this if the client names it differently) and the harness's bookkeeping tools, whose results are the harness's or the user's own words. Any other tool's results are outside content |
 | `GAS_INGRESS_SCAN_CHARS` | `262144` | How much of one result DefenseClaw reads, in 16K-character pieces, at most 8 consults at a time; a longer result taints as unscanned. DefenseClaw stops a rule scan after 200 ms and answers 504; such a piece is asked again once in 4K pieces |
-| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command the policy authority holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
+| `GAS_ROUTER_CHECKS` | `off` | `on`: the semantic router's checks (`SEMANTIC_ROUTER_URL`, its v0.3.0 classify API, with `prompt_guard` and `pii` enabled in the router's config; `shared/router_checks.js`). Its jailbreak check reads every tool result the rules let through, in the background, in 8,000-character pieces; a flag, or no answer by the deadline, taints the session, and while the session is untainted its next command and its next turn's lease wait for the verdict. It never withholds. Its personal-data check reads what goes to outside tools (`GAS_MCP_SERVERS`): a hit refuses the call in a tainted session and is recorded in an untainted one. Each check must flag a canary before its answers count, since v0.3.0 answers "allow" without looking when its classifier is not loaded. `off`: rules only; production logs a warning |
+| `GAS_ROUTER_CHECK_DEADLINE_MS` | `5000` | How long the next command waits for a tool result's verdict; past it, the result taints |
+| `GAS_ROUTER_CHECK_TIMEOUT_MS` | `5000` | Per request to the router |
+| `GAS_MCP_SERVERS` | _(unset)_ | JSON list, or the path of a file holding one, of outside MCP servers the gateway reaches for the agent: `{name, command, args, env, cwd}` (stdio) or `{name, url, headers}`, each optionally `trusted` (`gateway/outside_mcp.js`). Their tools are offered on the gateway's `/mcp` as `<name>__<tool>`. Each tool's definition is screened like a tool result before it is offered (rules, and the router's jailbreak check when on) and withdrawn if it changes later. Each call's arguments are checked with DefenseClaw's data rules (secrets, keys, personal data, credential exfiltration); a match, or no answer, refuses the call and nothing is sent. Results come back through the screen as outside content unless the server is `trusted`. Ledger: `axis.outside_tools`, `axis.outside_call` |
+| `GAS_MCP_SERVER_NAME` | `axis` | The MCP server name the harness gives the gateway; its tools appear to the model as `mcp__<name>__*` |
+| `GAS_UNGOVERNED_TOOLS` | `keep` (`strip` under `GAS_PROFILE=production`) | `strip`: MCP tools the gateway does not serve are taken out of the tool list the model is offered (`request.tools_removed` on `llm.request`), so outside servers reach it only through `GAS_MCP_SERVERS` |
+| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command the policy authority holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. `gas-approve approve <id> --clear-taint <reason>` also lifts a tainted session's taint until the next result that taints; the written reason goes to the approver's log and the gateway's ledger (`axis.taint` `cleared`). `gas-approve list` shows where the tainting content came from first, and the classifier only as "flagged", "no flag" or "no answer". Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
 | `LEMON_ROUTER` | `off` | `on` = consult the semantic router per prompt |
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |
 | `FRONTIER_UPSTREAM` | `https://<llm-gateway>/Anthropic` | frontier tier base (Anthropic-compatible) |

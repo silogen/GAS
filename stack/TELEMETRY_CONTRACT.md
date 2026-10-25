@@ -411,17 +411,25 @@ from the helper's handle, not from the guest.
 
 ### 3.5 `axis.taint` (unified gateway, `GAS_INGRESS=on`)
 
-Emitted when a tool result taints the session (§6.6 says which do). The
-taint lasts the session. `taint` carries the session's taint so far
-(`taint_id`, `since_turn`, `reasons`, `tools`, `rule_ids`, the newest 16
-`digests`), the result that caused this row (`turn`, `tool`, `source_class`,
-`digest`, `withheld`, its own `reasons`), and `narrowed`: the turn lease that
-was retired and the one minted in its place, or `null` when the turn was
-already within the cap (ExecuteLocal or narrower, no egress). A narrowed
-turn is held: it acts ReadOnly and is submitted to the approver, whose
-`axis.approval.pending` row carries the same taint summary. Carries the §10
-lineage fields of the lease acting when the row was written. Never the
-content.
+Emitted when a tool result taints the session (§6.6 and §6.7 say which do),
+and when an approver clears it. The taint lasts the session unless cleared.
+`taint` carries the session's taint so far (`taint_id`, `since_turn`,
+`reasons`, `tools`, `rule_ids`, the newest 16 `digests`, and `evidence`: per
+tainting result, newest 8, its `tool`, `source_class`, `digest`, `reasons` and
+the background classifier's verdict, `flagged` \| `no_flag` \| `no_answer`, or
+`null` when it did not run), the result that caused this row (`turn`, `tool`,
+`source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
+turn lease that was retired and the one minted in its place, or `null` when
+the turn was already within the cap (ExecuteLocal or narrower, no egress). A
+narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+whose `axis.approval.pending` row carries the same taint summary.
+
+An approver who approves a held turn with `clear_taint` (`gas-approve approve
+<id> --clear-taint <reason>`) lifts the taint until the next result that
+taints: that row has `cleared` (`by`, `reason`, `turn`, `approval_id`, `at`).
+The next tainting result's row has `retainted_after`, the clear it ended, and
+`cleared` back to `null`. Carries the §10 lineage fields of the lease acting
+when the row was written. Never the content.
 
 ```json
 {
@@ -436,6 +444,30 @@ content.
   }
 }
 ```
+
+### 3.6 `axis.outside_tools` (unified gateway, `GAS_MCP_SERVERS`)
+
+One row per outside MCP server when the gateway starts, and one per tool it
+withdraws later (`gateway/outside_mcp.js`). `outside` carries `server`,
+`trusted`, `offered` (each `tool`, `offered` name on the gateway's `/mcp`,
+`digest` of its definition), `refused` (each `tool`, `digest`, `reason`:
+`rules`, `rules_unreachable`, `classifier_flag` or `name`, and `rule_ids`), or
+`error` when the server could not be reached. A withdrawal row has
+`withdrawn`: `tool`, `offered`, the `digest` offered, the `now` digest (or
+`null` when the server no longer lists it), `why` (`changed` \| `removed`).
+Lineage fields only once the session has a lease. Never a definition.
+
+### 3.7 `axis.outside_call` (unified gateway, `GAS_MCP_SERVERS`)
+
+One row per call to an outside tool. `call` carries `server`, `tool`,
+`offered`, `tainted` (the session was tainted at the call), `args_digest`,
+`args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
+(`data_rule`, `rules_unreachable`, `pii_tainted`, `pii_unchecked_tainted`,
+`withdrawn`, `unknown_tool`, `too_large` refuse it; `pii`, `pii_unchecked`,
+`rules_unavailable`, `rules_off` are recorded on a call that went out),
+`rule_ids` (DefenseClaw's data rules that matched), `pii_types` (entity types
+the router found, never their values), and, once sent, `result_digest`,
+`result_chars`, `is_error`, `latency_ms`. Never the arguments or the result.
 
 ---
 
@@ -633,6 +665,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
+| `request.tools_removed` | string[] \| absent | MCP tools the gateway does not serve, taken out of the tool list the model was offered (`GAS_UNGOVERNED_TOOLS=strip`) |
 | `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
@@ -742,10 +775,22 @@ fields when a lease is bound, and `ingress`:
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
-| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean` |
-| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a notice naming the rule ids and the digest instead of the result |
+| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
+| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned` |
 
+Never the result's text.
+
+### 6.7 `llm.ingress_classified` (`GAS_ROUTER_CHECKS=on`)
+
+One row per result the router's jailbreak check read in the background: every
+result the rules did not withhold, outside ones included. Written when the
+verdict is in (or the deadline passed), after the request went on. `ingress`
+carries `tool_use_id`, `tool`, `source_class`, `digest` (the join to §6.6 and
+`axis.taint`), `classifier` (`producer` `semantic-router`, `verdict`
+`flagged` \| `no_flag` \| `no_answer`, the highest `confidence` among flagged
+pieces, `pieces`, `latency_ms`, and `reason` when there was no answer that
+counts), and `taint`: `classifier_flag` or `classifier_unreachable`, or empty.
 Never the result's text.
 
 ---
