@@ -401,6 +401,7 @@ impl HelperConfig {
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use super::*;
 

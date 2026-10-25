@@ -1923,6 +1923,7 @@ fn parse_env<T: std::str::FromStr>(name: &str, default: T) -> Result<T, RunnerEr
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt};

@@ -92,6 +92,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};

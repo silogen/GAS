@@ -1018,6 +1018,7 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> HelperError {
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use super::*;
     use sandbox_protocol::HARNESS_VSOCK_PORT;
@@ -1297,7 +1298,7 @@ mod tests {
         drop(second);
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(Result::ok)
             .map(|e| e.file_name())
             .filter(|n| n.to_string_lossy().contains(".bind-"))
             .collect();
