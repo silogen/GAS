@@ -1298,8 +1298,7 @@ impl HarnessOutcome {
 fn harness_uid(config: &RunnerConfig) -> u32 {
     config
         .harness_user
-        .map(|user| user.uid)
-        .unwrap_or_else(|| nix::unistd::getuid().as_raw())
+        .map_or_else(|| nix::unistd::getuid().as_raw(), |user| user.uid)
 }
 
 fn harness_env_allow() -> BTreeSet<String> {
@@ -1399,9 +1398,9 @@ fn write_mcp_json(cwd: &Path, json: &str, owner: Option<ToolUser>) -> Result<(),
 }
 
 fn harness_command(config: &RunnerConfig, argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
-    let mut args = Vec::new();
+    let mut command_args = Vec::new();
     let program = if let Some(user) = config.harness_user {
-        args.extend([
+        command_args.extend([
             format!("--reuid={}", user.uid),
             format!("--regid={}", user.gid),
             "--clear-groups".into(),
@@ -1410,16 +1409,16 @@ fn harness_command(config: &RunnerConfig, argv: Vec<String>, cwd: PathBuf, env: 
             "--bounding-set=-all".into(),
             "--".into(),
         ]);
-        args.extend(argv);
+        command_args.extend(argv);
         config.setpriv_path.clone()
     } else {
         let program = PathBuf::from(&argv[0]);
-        args.extend(argv.into_iter().skip(1));
+        command_args.extend(argv.into_iter().skip(1));
         program
     };
     ToolCommandSpec {
         program,
-        args,
+        args: command_args,
         cwd,
         env,
     }
@@ -1491,7 +1490,6 @@ fn spawn_detached_harness(config: &RunnerConfig, spec: &ToolCommandSpec) -> Resu
     let log = config.harness_home.join("harness.log");
     let stdout = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(&log)
         .map_err(|error| RunnerError::SpawnFailed(format!("harness.log: {error}")))?;
