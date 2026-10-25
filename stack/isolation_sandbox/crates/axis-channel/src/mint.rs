@@ -88,6 +88,9 @@ fn handle_client(mut stream: &UnixStream, server: &MintServer) -> Result<(), Min
         (server.wrap_pid, server.wrap_starttime)
     };
     if !is_descendant(cred.pid() as i32, wrap_pid, wrap_start) {
+        // Drain the request so the client write is not EPIPE, then refuse.
+        let mut head = [0_u8; 5 + COOKIE_BYTES];
+        let _ = stream.read_exact(&mut head);
         refuse(stream)?;
         return Err(MintError::Refused("not wrap descendant"));
     }
@@ -110,6 +113,16 @@ fn handle_client(mut stream: &UnixStream, server: &MintServer) -> Result<(), Min
 fn refuse(mut stream: &UnixStream) -> Result<(), MintError> {
     let _ = stream.write(&[b'N']);
     Ok(())
+}
+
+fn closed_or_io(err: io::Error) -> MintError {
+    match err.kind() {
+        io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::UnexpectedEof => MintError::Refused("closed"),
+        _ => err.into(),
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -140,7 +153,7 @@ pub fn recv_minted_fd(mint_path: &Path, cookie: &[u8; COOKIE_BYTES]) -> Result<O
     let mut req = [0_u8; 5 + COOKIE_BYTES];
     req[..5].copy_from_slice(MINT_MAGIC);
     req[5..].copy_from_slice(cookie);
-    stream.write_all(&req)?;
+    stream.write_all(&req).map_err(closed_or_io)?;
     let mut buf = [0_u8; 1];
     let mut cmsg = nix::cmsg_space!(RawFd);
     let mut got: Option<RawFd> = None;
@@ -151,7 +164,8 @@ pub fn recv_minted_fd(mint_path: &Path, cookie: &[u8; COOKIE_BYTES]) -> Result<O
             &mut iov,
             Some(&mut cmsg),
             MsgFlags::empty(),
-        )?;
+        )
+        .map_err(|e| closed_or_io(io::Error::from(e)))?;
         for c in msg.cmsgs()? {
             if let ControlMessageOwned::ScmRights(fds) = c {
                 for fd in fds {

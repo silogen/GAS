@@ -166,6 +166,7 @@ test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces
     AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
     LEMON_CLASSIFY: "off",
     HARNESS_IN_VM: "1",
+    GAS_POLICY_AUTHORITY: "none",
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   try {
@@ -222,6 +223,7 @@ test("in-flight Testing finishes after revoke; next admit is lease_revoked (not 
     AXIS_CATALOG: CATALOG,
     AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
     LEMON_CLASSIFY: "off",
+    GAS_POLICY_AUTHORITY: "none",
   };
   const gw = createUnifiedGateway({ env, exec: delayedExec });
   try {
