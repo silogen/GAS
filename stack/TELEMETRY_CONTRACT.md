@@ -741,7 +741,7 @@ fields when a lease is bound, and `ingress`:
 | `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run` and `mcp__axis__session_info`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
-| `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 64 KiB pieces); `truncated` when the result was longer |
+| `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a notice naming the rule ids and the digest instead of the result |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned` |

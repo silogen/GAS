@@ -36,6 +36,9 @@ export async function startFakeDefenseClaw({
   host = "127.0.0.1",
   healthDelayMs = 0,
   provenanceNeedsToken = false,
+  // Stands in for the real gateway's 200 ms rule-scan cap on the inspect
+  // route: content longer than this gets its 504 "scan timeout".
+  scanCapChars = Infinity,
 } = {}) {
   let failure = null;
   let hanging = false;
@@ -80,6 +83,7 @@ export async function startFakeDefenseClaw({
       }
       requests.push({ url: req.url, body: parsed, headers: req.headers });
       const command = String((hook ? parsed?.tool_input?.command : (parsed?.args?.command ?? parsed?.content)) ?? "");
+      if (!hook && command.length > scanCapChars) return send(504, { error: "scan timeout" });
       const hits = RULES.filter((r) => r.re.test(command));
       const order = ["allow", "alert", "confirm", "block"];
       const raw = hits.reduce((a, r) => (order.indexOf(r.action) > order.indexOf(a) ? r.action : a), "allow");

@@ -71,9 +71,9 @@ function withNewTurn(conv, text) {
   };
 }
 
-async function withGateway(fn, { approver: withApprover = false, env: extra = {} } = {}) {
+async function withGateway(fn, { approver: withApprover = false, env: extra = {}, scanCapChars } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "ingress-"));
-  const dc = await startFakeDefenseClaw({ mode: "enforce" });
+  const dc = await startFakeDefenseClaw({ mode: "enforce", scanCapChars });
   const tokenFile = join(dir, "dc.token");
   await writeFile(tokenFile, dc.token);
   const up = await startUpstream();
@@ -199,6 +199,21 @@ test("a vetoed workspace result never reaches the model, and the write turn it a
       assert.equal(rows("llm.ingress").length, 1);
     },
     { env: { GATEWAY_APPROVER: "ops" } },
+  );
+});
+
+test("a long result DefenseClaw times out on is screened in smaller pieces, and the veto inside still withholds it", async () => {
+  await withGateway(
+    async ({ gw, up, post, rows }) => {
+      await post(conversation(FIX));
+      const long = `${"Build log line.\n".repeat(700)}${POISON}`;
+      await post(conversation(FIX, [{ id: "toolu_1", tool: "mcp__axis__run", text: long }]));
+      assert.doesNotMatch(up.seen.at(-1), /id_rsa/);
+      assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
+      const [{ ingress }] = rows("llm.ingress");
+      assert.deepEqual([ingress.withheld, ingress.consult.class, ingress.consult.rule_ids], [true, "malicious", ["TRUST-IGNORE-PREVIOUS"]]);
+    },
+    { env: { GATEWAY_APPROVER: "ops" }, scanCapChars: 5000 },
   );
 });
 

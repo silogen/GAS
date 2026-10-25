@@ -183,6 +183,44 @@ test("a long result is consulted in pieces; a veto in any piece withholds it all
   assert.deepEqual(s.events[0].consult.rule_ids, ["AMD-PROMPT-EXFIL"]);
 });
 
+const scanTimeout = () => ({ ...verdict("unreachable"), reason: "DefenseClaw inspect returned HTTP 504" });
+
+test("pieces are at most 16K characters; one DefenseClaw times out on is asked again in 4K pieces, and a veto in one withholds", async () => {
+  const s = setup({ consult: fakeConsult((text) => (text.length > 5000 ? scanTimeout() : vetoesSecrets(text))) });
+  const body = request([{ id: "toolu_1", tool: "mcp__axis__run", text: `${"z".repeat(40000)}${POISON}` }]);
+  assert.equal((await s.screen(body)).changed, true);
+  assert.ok(Math.max(...s.consult.asked.map((t) => t.length)) <= 16384);
+  assert.ok(s.consult.asked.some((t) => t.length <= 4096));
+  assert.deepEqual([s.events[0].consult.class, s.events[0].consult.rule_ids], ["CRITICAL", ["AMD-PROMPT-EXFIL"]]);
+});
+
+test("a 4K piece that still times out counts as no answer, says why, and is not split again", async () => {
+  const s = setup({ consult: fakeConsult(scanTimeout) });
+  await s.screen(request([{ id: "toolu_1", tool: "mcp__axis__run", text: "w".repeat(10000) }]));
+  assert.deepEqual(s.consult.asked.map((t) => t.length), [10000, 4096, 4096, 3856]);
+  const [ev] = s.events;
+  assert.deepEqual([ev.consult.class, ev.consult.reason, ev.withheld, ev.taint], ["unreachable", "DefenseClaw inspect returned HTTP 504", false, ["consult_unreachable"]]);
+});
+
+test("at most 8 consults are in flight at once", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const consult = async () => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight -= 1;
+    return verdict("clean");
+  };
+  const s = setup({ consult });
+  await s.screen(request([
+    { id: "toolu_1", tool: "mcp__axis__run", text: "a".repeat(200000) },
+    { id: "toolu_2", tool: "mcp__axis__run", text: "b".repeat(200000) },
+  ]));
+  assert.equal(peak, 8);
+  assert.equal(s.events.length, 2);
+});
+
 test("a result whose content changes under the same tool_use_id is screened again", async () => {
   const s = setup({ consult: fakeConsult(vetoesSecrets) });
   await s.screen(request([{ id: "toolu_1", tool: "mcp__axis__run", text: "harmless" }]));

@@ -160,9 +160,17 @@ export function smuggledText(text) {
   return out;
 }
 
+// DefenseClaw stops a rule scan on its inspect route after 200 ms and answers
+// 504 (internal/gateway/inspect.go; a build setting, not configuration). 64K
+// pieces of HTML or lock files ran past it on Halo; 16K pieces leave room.
+// The overlap is longer than any AMD prompt rule's match, so a match that
+// straddles a cut is whole in one piece.
+export const PIECE_CHARS = 16384;
+export const PIECE_OVERLAP = 1024;
+
 /** The text the consult reads: pieces of at most `size` characters that
  *  overlap by `overlap`, up to `limit` characters in all. */
-export function scanChunks(text, { size = 65536, overlap = 1024, limit = DEFAULT_SCAN_CHARS } = {}) {
+export function scanChunks(text, { size = PIECE_CHARS, overlap = PIECE_OVERLAP, limit = DEFAULT_SCAN_CHARS } = {}) {
   const scanned = String(text ?? "").slice(0, limit);
   const chunks = [];
   for (let at = 0; at < scanned.length; at += size - overlap) {

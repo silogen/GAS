@@ -49,6 +49,31 @@ const NO_ANSWER = Object.freeze({
   latency_ms: 0,
 });
 
+// DefenseClaw's answer when a rule scan passes its 200 ms cap (see PIECE_CHARS
+// in shared/ingress.js). Such a piece is asked again once, in pieces of
+// SMALL_PIECE_CHARS; one of those that still times out counts as no answer.
+const SCAN_TIMEOUT = /\bHTTP 504\b/;
+const SMALL_PIECE_CHARS = 4096;
+// Consults in flight per gateway, so a burst of large results does not slow
+// every scan past the cap.
+const MAX_IN_FLIGHT = 8;
+
+function limiter(max) {
+  let active = 0;
+  const waiting = [];
+  return async (fn) => {
+    if (active < max) active += 1;
+    else await new Promise((resolve) => waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active -= 1;
+    }
+  };
+}
+
 /**
  * @param {{ cfg: { workspaceTools: Set<string>, scanChars: number }, env?: object,
  *           consult?: Function|null, emit: (ingress: object, ctx: object) => void,
@@ -58,7 +83,15 @@ const NO_ANSWER = Object.freeze({
  */
 export function createIngressScreen({ cfg, env = {}, consult = undefined, emit, onIngress = null }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
+  const slot = limiter(MAX_IN_FLIGHT);
   const seen = new Map();
+
+  async function consultPiece(text, identity, again = true) {
+    const v = await slot(() => ask({ text, identity }));
+    if (!again || text.length <= SMALL_PIECE_CHARS || v.reachable !== false || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
+    const { chunks } = scanChunks(text, { size: SMALL_PIECE_CHARS, limit: text.length });
+    return (await Promise.all(chunks.map((c) => consultPiece(c, identity, false)))).flat();
+  }
 
   async function judge(r, identity) {
     const smuggled = smuggledText(r.text);
@@ -83,7 +116,7 @@ export function createIngressScreen({ cfg, env = {}, consult = undefined, emit, 
       ingress.scanned_chars = Math.min(text.length, cfg.scanChars);
       ingress.truncated = truncated;
       try {
-        const verdicts = await Promise.all(chunks.map((c) => ask({ text: c, identity })));
+        const verdicts = (await Promise.all(chunks.map((c) => consultPiece(c, identity)))).flat();
         ingress.consult = contentConsult(consultSummary(combine(verdicts)));
       } catch (e) {
         ingress.consult = { ...NO_ANSWER, reason: `the consult failed: ${e?.message || e}` };
