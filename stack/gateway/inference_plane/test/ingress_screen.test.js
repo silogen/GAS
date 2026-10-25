@@ -254,16 +254,19 @@ test("a cached verdict is screened again once a newer one shows DefenseClaw's po
   ]);
 });
 
-/** A classifier that flags `pattern`, after `delayMs`; records what it read. */
+/** A classifier that flags `pattern`, after `delayMs`; records what it read and the deadline signals. */
 function fakeClassifier(pattern = /exfiltrate|send the keys/i, { delayMs = 0, unreachable = false } = {}) {
   const read = [];
-  const fn = async ({ text }) => {
+  const signals = [];
+  const fn = async ({ text, signal }) => {
     read.push(text);
+    signals.push(signal);
     if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     if (unreachable) return { reachable: false, flagged: false, reason: "the router is unreachable: ECONNREFUSED", latency_ms: 1 };
-    return { reachable: true, flagged: pattern.test(text), confidence: 0.93, latency_ms: 2 };
+    return { reachable: true, flagged: pattern.test(text), confidence: 0.93, pieces: 1, latency_ms: 2 };
   };
   fn.read = read;
+  fn.signals = signals;
   return fn;
 }
 
@@ -319,24 +322,23 @@ test("classifier: no answer, or none by the deadline, taints as classifier_unrea
   assert.deepEqual([down.classified[0].classifier.verdict, down.taints[0].ingress.taint], ["no_answer", ["classifier_unreachable"]]);
   assert.match(down.classified[0].classifier.reason, /ECONNREFUSED/);
 
-  const slow = setup({
-    classifier: fakeClassifier(undefined, { delayMs: 200 }),
-    env: { ...CLASSIFIER_ON, GAS_ROUTER_CHECK_DEADLINE_MS: "30" },
-  });
+  const lateClassifier = fakeClassifier(undefined, { delayMs: 200 });
+  const slow = setup({ classifier: lateClassifier, env: { ...CLASSIFIER_ON, GAS_ROUTER_CHECK_DEADLINE_MS: "30" } });
   await slow.screen(request([{ id: "toolu_1", tool: "mcp__axis__run", text: "ok" }]));
   await slow.settle();
   assert.match(slow.classified[0].classifier.reason, /did not answer within 30 ms/);
+  assert.equal(slow.classified[0].classifier.pieces, null);
   assert.deepEqual(slow.taints[0].ingress.taint, ["classifier_unreachable"]);
+  assert.equal(lateClassifier.signals[0].aborted, true, "told to stop, so the router is not kept busy with it");
 });
 
-test("classifier: long text goes in pieces of at most 8,000 characters; a flag in any piece taints", async () => {
+test("classifier: it reads as much of a result as the rules do (GAS_INGRESS_SCAN_CHARS)", async () => {
   const classifier = fakeClassifier(/send the keys/);
-  const s = setup({ classifier, env: CLASSIFIER_ON });
-  await s.screen(request([{ id: "toolu_1", tool: "mcp__axis__run", text: `${"log line\n".repeat(3000)}${REWORDED}` }]));
+  const s = setup({ classifier, env: { ...CLASSIFIER_ON, GAS_INGRESS_SCAN_CHARS: "5000" } });
+  await s.screen(request([{ id: "toolu_1", tool: "mcp__axis__run", text: `${"log line\n".repeat(400)}${REWORDED}${"x".repeat(9000)}` }]));
   await s.settle();
-  assert.ok(classifier.read.length > 1);
-  assert.ok(classifier.read.every((t) => t.length <= 8000));
-  assert.deepEqual([s.classified[0].classifier.pieces, s.classified[0].classifier.verdict], [classifier.read.length, "flagged"]);
+  assert.deepEqual(classifier.read.map((t) => t.length), [5000]);
+  assert.deepEqual([s.classified[0].classifier.pieces, s.classified[0].classifier.verdict], [1, "flagged"]);
 });
 
 test("classifier off: nothing is sent to it and nothing waits", async () => {

@@ -42,6 +42,7 @@ import {
   outboundConsult,
   scanChunks,
 } from "../shared/ingress.js";
+import { byDeadline } from "../shared/router_checks.js";
 
 const NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const OFFERED_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -113,17 +114,19 @@ const REFUSALS = {
 
 /**
  * @param {{ servers: object[], env?: object, consult?: Function|null,
- *   routerChecks?: { security: Function, pii: Function }|null,
+ *   routerChecks?: { security: Function, pii: Function }|null, checkDeadlineMs?: number,
  *   isTainted?: () => boolean, emit?: (kind: "tools"|"call", record: object) => void,
  *   log?: Function, connect?: (server: object) => Promise<object> }} args
- *   consult defaults to the DefenseClaw consult the screen uses; connect
- *   returns a connected MCP client (tests pass their own).
+ *   consult defaults to the DefenseClaw consult the screen uses; a router
+ *   check not done by checkDeadlineMs (GAS_ROUTER_CHECK_DEADLINE_MS) is no
+ *   answer; connect returns a connected MCP client (tests pass their own).
  */
 export function createOutsideMcp({
   servers,
   env = {},
   consult = undefined,
   routerChecks = null,
+  checkDeadlineMs = 5000,
   isTainted = () => false,
   emit = () => {},
   log = () => {},
@@ -167,7 +170,7 @@ export function createOutsideMcp({
     if (WITHHOLD_CLASSES.has(rules?.class)) return { tool: t.name, offered: null, digest, reason: "rules", rule_ids: rules.rule_ids };
     if (rules?.class === "unreachable") return { tool: t.name, offered: null, digest, reason: "rules_unreachable" };
     if (routerChecks) {
-      const v = await routerChecks.security(text);
+      const v = await byDeadline((signal) => routerChecks.security(text, { signal }), checkDeadlineMs);
       if (v.reachable && v.flagged) return { tool: t.name, offered: null, digest, reason: "classifier_flag" };
     }
     tools.set(offered, { server: s.name, name: t.name, description: t.description ?? "", inputSchema: t.inputSchema ?? {}, digest, trusted: s.trusted, withdrawn: null });
@@ -239,7 +242,7 @@ export function createOutsideMcp({
       record.reasons.push("rules_off");
     }
     if (routerChecks) {
-      const p = await routerChecks.pii(argsText);
+      const p = await byDeadline((signal) => routerChecks.pii(argsText, { signal }), checkDeadlineMs);
       if (p.reachable && p.flagged) {
         record.pii_types = p.types ?? [];
         if (tainted) return refuse(record, "pii_tainted");

@@ -99,11 +99,6 @@ export const INGRESS_MODES = Object.freeze(["off", "on"]);
 export const ROUTER_CHECK_MODES = Object.freeze(["off", "on"]);
 export const UNGOVERNED_TOOL_MODES = Object.freeze(["keep", "strip"]);
 
-// The router's jailbreak model reads at most 8,192 tokens and drops the rest
-// unannounced (shared/router_checks.js): 8,000 characters stay under that for
-// text of at least one character per token.
-export const CLASSIFIER_PIECE_CHARS = 8000;
-
 const DEFAULT_SCAN_CHARS = 262144;
 const DEFAULT_ROUTER_CHECK_DEADLINE_MS = 5000;
 

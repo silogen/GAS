@@ -587,6 +587,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     servers: outsideServers,
     env,
     routerChecks: ingressCfg.routerChecks ? createRouterChecks(routerChecksConfig(env)) : null,
+    checkDeadlineMs: ingressCfg.routerCheckDeadlineMs,
     isTainted,
     emit: (kind, record) =>
       emitDurable({

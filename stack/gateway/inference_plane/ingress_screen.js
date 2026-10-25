@@ -29,7 +29,6 @@
 
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
 import {
-  CLASSIFIER_PIECE_CHARS,
   WITHHOLD_CLASSES,
   classifierTaint,
   combineConsults,
@@ -42,7 +41,7 @@ import {
   withheldNotice,
   withholdResults,
 } from "../../shared/ingress.js";
-import { createRouterChecks, routerChecksConfig } from "../../shared/router_checks.js";
+import { byDeadline, createRouterChecks, routerChecksConfig } from "../../shared/router_checks.js";
 import { visiblePrompt } from "../../shared/visible_prompt.js";
 
 const NO_ANSWER = Object.freeze({
@@ -62,9 +61,8 @@ const NO_ANSWER = Object.freeze({
 const SCAN_TIMEOUT = /\bHTTP 504\b/;
 const SMALL_PIECE_CHARS = 4096;
 // Consults in flight per gateway, so a burst of large results does not slow
-// every scan past the cap. The classifier runs on CPU; fewer at once.
+// every scan past the cap.
 const MAX_IN_FLIGHT = 8;
-const MAX_CLASSIFIER_IN_FLIGHT = 4;
 
 function limiter(max) {
   let active = 0;
@@ -98,7 +96,8 @@ function screenedText(text) {
  *   consult defaults to the per-turn DefenseClaw consult; null (or
  *   DEFENSECLAW_CONSULT=off) classes results by source only. classifier
  *   defaults to the router's security check when cfg.routerChecks, else
- *   none: ({ text }) => Promise<{ reachable, flagged, confidence?, latency_ms, reason? }>.
+ *   none: ({ text, signal }) => Promise<{ reachable, flagged, confidence?, pieces?, latency_ms, reason? }>;
+ *   `signal` aborts at the deadline.
  */
 export function createIngressScreen({
   cfg,
@@ -115,10 +114,9 @@ export function createIngressScreen({
     classifier !== undefined
       ? classifier
       : cfg.routerChecks
-        ? (({ security }) => ({ text }) => security(text))(createRouterChecks(routerChecksConfig(env)))
+        ? (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)))
         : null;
   const slot = limiter(MAX_IN_FLIGHT);
-  const classifierSlot = limiter(MAX_CLASSIFIER_IN_FLIGHT);
   const seen = new Map();
   const settled = new Map();
   const classified = new Set();
@@ -168,34 +166,21 @@ export function createIngressScreen({
     return ingress;
   }
 
-  // The classifier's verdict on one result, by its deadline: flagged when any
-  // piece was, no answer when the deadline passed or any piece got none.
+  // The classifier's verdict on one result (as much as the rules read), by the
+  // deadline: flagged, no flag, or no answer (the deadline passed, or part of
+  // it got none).
   async function classifyResult(r, ingress) {
     const { text } = screenedText(r.text);
-    const { chunks } = scanChunks(text, { size: CLASSIFIER_PIECE_CHARS, limit: cfg.scanChars });
     const started = performance.now();
-    let timer;
-    const deadline = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(null), cfg.routerCheckDeadlineMs);
-    });
-    const verdicts = await Promise.race([
-      Promise.all(chunks.map((c) => classifierSlot(() => classify({ text: c })))).catch(() => [{ reachable: false, reason: "the classifier failed" }]),
-      deadline,
-    ]);
-    clearTimeout(timer);
-    let verdict = "no_flag";
-    let reason = null;
-    if (!verdicts) {
-      verdict = "no_answer";
-      reason = `the classifier did not answer within ${cfg.routerCheckDeadlineMs} ms`;
-    } else if (verdicts.some((v) => v?.flagged)) {
-      verdict = "flagged";
-    } else if (verdicts.some((v) => !v?.reachable)) {
-      verdict = "no_answer";
-      reason = verdicts.find((v) => !v?.reachable)?.reason ?? "no answer";
-    }
-    const confidences = (verdicts || []).filter((v) => v?.flagged).map((v) => v.confidence).filter((c) => typeof c === "number");
-    const record = {
+    const ms = cfg.routerCheckDeadlineMs;
+    const v = await byDeadline(
+      (signal) => Promise.resolve(classify({ text: text.slice(0, cfg.scanChars), signal })).catch(() => ({ reachable: false, reason: "the classifier failed" })),
+      ms,
+      `the classifier did not answer within ${ms} ms`,
+    );
+    const verdict = v?.flagged ? "flagged" : v?.reachable ? "no_flag" : "no_answer";
+    const reason = verdict === "no_answer" ? (v?.reason ?? "no answer") : null;
+    return {
       tool_use_id: ingress.tool_use_id,
       tool: ingress.tool,
       source_class: ingress.source_class,
@@ -203,14 +188,13 @@ export function createIngressScreen({
       classifier: {
         producer: "semantic-router",
         verdict,
-        confidence: confidences.length ? Math.max(...confidences) : null,
-        pieces: chunks.length,
+        confidence: verdict === "flagged" && typeof v.confidence === "number" ? v.confidence : null,
+        pieces: typeof v?.pieces === "number" ? v.pieces : null,
         latency_ms: Math.round((performance.now() - started) * 1000) / 1000,
         ...(reason ? { reason } : {}),
       },
       taint: classifierTaint(verdict),
     };
-    return record;
   }
 
   function startClassifier(r, ingress, ctx) {

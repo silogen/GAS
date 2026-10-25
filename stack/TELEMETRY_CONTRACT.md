@@ -789,8 +789,10 @@ verdict is in (or the deadline passed), after the request went on. `ingress`
 carries `tool_use_id`, `tool`, `source_class`, `digest` (the join to §6.6 and
 `axis.taint`), `classifier` (`producer` `semantic-router`, `verdict`
 `flagged` \| `no_flag` \| `no_answer`, the highest `confidence` among flagged
-pieces, `pieces`, `latency_ms`, and `reason` when there was no answer that
-counts), and `taint`: `classifier_flag` or `classifier_unreachable`, or empty.
+pieces, `pieces` (how many pieces of at most 500 bytes it went to the router
+in; null when the deadline passed first), `latency_ms`, and `reason` when there was
+no answer that counts), and `taint`: `classifier_flag` or
+`classifier_unreachable`, or empty.
 Never the result's text.
 
 ---
