@@ -46,7 +46,10 @@ export AXIS_POLICY=$AXIS_POLICY_DIR/axis-policy-readonly.yaml
 export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
 export AXIS_USER=test AXIS_TENANT=t
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
+# Every Claude Code tool but the two under test, so the agent spends its turns
+# on them: a local model otherwise tries TaskOutput (an outside source, which
+# taints the session before the file is read), TodoWrite and AskUserQuestion.
+GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResourcesTool,ReadMcpResourceTool"
 
 dc="$(bash "$ROOTDIR/platforms/halo/start_defenseclaw.sh" 2>&1)"
 DEFENSECLAW_URL="$(sed -n 's/^DEFENSECLAW_URL=//p' <<<"$dc")"
