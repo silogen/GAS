@@ -69,7 +69,7 @@ fn serve(mut args: impl Iterator<Item = String>) {
     );
     serve_mint(
         &mint_sock,
-        MintServer {
+        &MintServer {
             http_sock,
             cookie,
             wrap_pid: 0,

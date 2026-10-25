@@ -5,20 +5,30 @@
 use std::fs;
 
 /// `(ppid, starttime)` from `/proc/<pid>/stat`.
+#[must_use]
 pub fn stat(pid: i32) -> Option<(i32, u64)> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_stat(&text)
 }
 
+#[must_use]
 pub fn starttime(pid: i32) -> Option<u64> {
     stat(pid).map(|(_, start)| start)
 }
 
+#[must_use]
 pub fn ppid(pid: i32) -> Option<i32> {
     stat(pid).map(|(ppid, _)| ppid)
 }
 
+/// Linux pids fit in i32. A wrapped value would fail closed in descendant checks.
+#[must_use]
+pub fn pid_as_i32(pid: u32) -> i32 {
+    i32::try_from(pid).unwrap_or(i32::MAX)
+}
+
 /// Walk `/proc` ppid chain. PID reuse is rejected by matching `wrap_starttime`.
+#[must_use]
 pub fn is_descendant(child: i32, ancestor: i32, ancestor_starttime: u64) -> bool {
     if ancestor <= 0 {
         return false;
@@ -63,7 +73,7 @@ mod tests {
 
     #[test]
     fn self_is_descendant_of_self() {
-        let pid = std::process::id() as i32;
+        let pid = pid_as_i32(std::process::id());
         let start = starttime(pid).expect("stat");
         assert!(is_descendant(pid, pid, start));
         assert!(!is_descendant(pid, pid, start.wrapping_add(1)));

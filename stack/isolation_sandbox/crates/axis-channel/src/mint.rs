@@ -68,13 +68,13 @@ pub fn load_wrap_pid(path: &Path) -> Result<(i32, u64), MintError> {
     Ok((pid, start))
 }
 
-pub fn serve_mint(mint_path: &Path, server: MintServer) -> Result<(), MintError> {
+pub fn serve_mint(mint_path: &Path, server: &MintServer) -> Result<(), MintError> {
     let _ = fs::remove_file(mint_path);
     let listener = bind_private(mint_path)?;
     listener.set_nonblocking(false)?;
     loop {
         let (stream, _) = listener.accept()?;
-        if let Err(error) = handle_client(&stream, &server) {
+        if let Err(error) = handle_client(&stream, server) {
             eprintln!("[axis-channel] mint refused: {error}");
         }
     }
@@ -91,17 +91,17 @@ fn handle_client(mut stream: &UnixStream, server: &MintServer) -> Result<(), Min
         // Drain the request so the client write is not EPIPE, then refuse.
         let mut head = [0_u8; 5 + COOKIE_BYTES];
         let _ = stream.read_exact(&mut head);
-        refuse(stream)?;
+        refuse(stream);
         return Err(MintError::Refused("not wrap descendant"));
     }
     let mut head = [0_u8; 5 + COOKIE_BYTES];
     stream.read_exact(&mut head)?;
     if &head[..5] != MINT_MAGIC {
-        refuse(stream)?;
+        refuse(stream);
         return Err(MintError::Refused("magic"));
     }
     if !constant_time_eq(&head[5..], &server.cookie) {
-        refuse(stream)?;
+        refuse(stream);
         return Err(MintError::Refused("cookie"));
     }
     let gateway = UnixStream::connect(&server.http_sock)?;
@@ -110,9 +110,8 @@ fn handle_client(mut stream: &UnixStream, server: &MintServer) -> Result<(), Min
     Ok(())
 }
 
-fn refuse(mut stream: &UnixStream) -> Result<(), MintError> {
-    let _ = stream.write(&[b'N']);
-    Ok(())
+fn refuse(mut stream: &UnixStream) {
+    let _ = stream.write(b"N");
 }
 
 fn closed_or_io(err: io::Error) -> MintError {
@@ -137,7 +136,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn send_fd(sock: RawFd, pass: RawFd) -> Result<(), MintError> {
-    let iov = [IoSlice::new(&[b'Y'])];
+    let iov = [IoSlice::new(b"Y")];
     sendmsg(
         sock,
         &iov,
@@ -195,7 +194,7 @@ pub fn recv_minted_fd(mint_path: &Path, cookie: &[u8; COOKIE_BYTES]) -> Result<O
 }
 
 pub fn write_wrap_pid(path: &Path) -> Result<(), MintError> {
-    let pid = std::process::id() as i32;
+    let pid = crate::procstat::pid_as_i32(std::process::id());
     let start = crate::procstat::starttime(pid).ok_or(MintError::Refused("self stat"))?;
     fs::write(path, format!("{pid} {start}\n"))?;
     Ok(())

@@ -78,7 +78,8 @@ where
     let mut buf = vec![0_u8; 16 * 1024];
     let mut total = 0_u64;
     while total < max {
-        let want = ((max - total) as usize).min(buf.len());
+        let remain = max - total;
+        let want = buf.len().min(usize::try_from(remain).unwrap_or(buf.len()));
         let n = reader.read(&mut buf[..want]).await?;
         if n == 0 {
             break;

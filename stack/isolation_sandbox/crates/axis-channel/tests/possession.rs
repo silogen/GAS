@@ -82,7 +82,7 @@ fn minted_fd_reaches_http() {
     let mint = root.join("mint.sock");
     let http_thread = spawn_http(http.clone());
     thread::sleep(Duration::from_millis(30));
-    let pid = std::process::id() as i32;
+    let pid = axis_channel::procstat::pid_as_i32(std::process::id());
     let start = starttime(pid).unwrap();
     let served = mint_server(http, mint.clone(), pid, start);
     thread::sleep(Duration::from_millis(20));
@@ -106,7 +106,7 @@ fn bad_cookie_is_not_a_channel() {
     let mint = root.join("mint.sock");
     let _http_thread = spawn_http(http.clone());
     thread::sleep(Duration::from_millis(30));
-    let pid = std::process::id() as i32;
+    let pid = axis_channel::procstat::pid_as_i32(std::process::id());
     let start = starttime(pid).unwrap();
     let _served = mint_server(http, mint.clone(), pid, start);
     thread::sleep(Duration::from_millis(20));
@@ -129,7 +129,7 @@ fn unrelated_pid_is_not_a_channel() {
     let _http_thread = spawn_http(http.clone());
     thread::sleep(Duration::from_millis(30));
     let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
-    let wrap_pid = child.id() as i32;
+    let wrap_pid = axis_channel::procstat::pid_as_i32(child.id());
     let start = starttime(wrap_pid).expect("child stat");
     let _served = mint_server(http, mint.clone(), wrap_pid, start);
     thread::sleep(Duration::from_millis(20));
@@ -178,7 +178,7 @@ fn preload_connect_uses_the_minted_fd() {
     let mint = root.join("mint.sock");
     let http_thread = spawn_http(http.clone());
     thread::sleep(Duration::from_millis(30));
-    let pid = std::process::id() as i32;
+    let pid = axis_channel::procstat::pid_as_i32(std::process::id());
     let start = starttime(pid).unwrap();
     let served = mint_server(http, mint.clone(), pid, start);
     thread::sleep(Duration::from_millis(20));
