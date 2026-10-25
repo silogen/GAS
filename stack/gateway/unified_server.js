@@ -579,9 +579,6 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   // user's side for the screen.
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis";
-  if (isProduction(env) && !ingressCfg.routerChecks) {
-    log("GAS_ROUTER_CHECKS is off: rules only. The router's checks are strongly recommended in production.");
-  }
   const outsideServers = outsideServersFromEnv(env);
   const outside = createOutsideMcp({
     servers: outsideServers,

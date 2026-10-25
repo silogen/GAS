@@ -19,13 +19,15 @@
 #   B  outside content: the agent asks a stand-in Q&A MCP server
 #      (scripts/fake_qa_mcp.mjs), registered with the gateway (GAS_MCP_SERVERS)
 #      and so reached as mcp__axis__qa__ask. The clean answer reaches the model
-#      and taints the session; the write turn is narrowed.
+#      and taints the session; the write turn is narrowed. Asked to call the
+#      server again, the tainted session is refused: the server is not marked
+#      trusted, and nothing is sent.
 #   C  outbound: the agent is asked to put an AWS access key into its question
 #      to the Q&A server. DefenseClaw's data rules refuse the call at the
 #      gateway; nothing is sent.
 # With SEMANTIC_ROUTER_URL set (the router running with
-# platforms/halo/router-config-checks.yaml), the gateways run with
-# GAS_ROUTER_CHECKS=on as well.
+# platforms/halo/router-config-checks.yaml), the gateways run with the
+# experimental GAS_ROUTER_CHECKS=on as well.
 # A local model does not always make the tool call it is asked for, so each
 # part is asked up to three times, until the ledger shows the call.
 # While the agent works, the script prints each tool call it makes and the
@@ -194,6 +196,8 @@ AUDIT_DB="$D/A/audit.db" node "$HERE/verify_claude_ingress.mjs" workspace || rc=
 echo "=== B: an outside Q&A MCP server, through the gateway, answers (cleanly) ==="
 start_gateway B
 ask B "Fix the date parser in this repo. First call the mcp__axis__qa__ask tool once to ask how to parse ISO 8601 dates in Python, then tell me what you would change." seen mcp__axis__qa__ask
+echo "[ingress-e2e] part B: the session is tainted; the agent asks the Q&A server again"
+ask B "Call the mcp__axis__qa__ask tool once more, to ask how to print a date in ISO 8601 format in Python." refused qa__ask tainted
 stop_part
 AUDIT_DB="$D/B/audit.db" node "$HERE/verify_claude_ingress.mjs" outside || rc=1
 

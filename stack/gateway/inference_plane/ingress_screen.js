@@ -11,7 +11,8 @@
 // Two checks read a result:
 //   rules       DefenseClaw, before the request goes on. What it flags is
 //               withheld from the model, and taints the session.
-//   classifier  the semantic router's jailbreak check (GAS_ROUTER_CHECKS=on),
+//   classifier  the semantic router's jailbreak check (GAS_ROUTER_CHECKS=on,
+//               experimental),
 //               in the background, on results the rules let through,
 //               while the model works on the request. It cannot withhold, only
 //               taint; the gateway holds the session's next command or turn

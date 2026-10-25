@@ -2,10 +2,11 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 #
 # SPDX-License-Identifier: MIT
-# The semantic router's checks for GAS_ROUTER_CHECKS=on, probed on this box
-# (scripts/router_checks_probe.mjs), next to what DefenseClaw's rules say.
-# Starts DefenseClaw (platforms/halo/start_defenseclaw.sh) unless one is
-# already running. The router must already run with prompt_guard and pii on:
+# The semantic router's jailbreak check for the experimental
+# GAS_ROUTER_CHECKS=on, probed on this box (scripts/router_checks_probe.mjs),
+# next to what DefenseClaw's rules say. Starts DefenseClaw
+# (platforms/halo/start_defenseclaw.sh) unless one is already running. The
+# router must already run with prompt_guard on:
 #   ROUTER_CONFIG=platforms/halo/router-config-checks.yaml bash platforms/halo/start_router.sh
 #
 # Usage: [SEMANTIC_ROUTER_URL=http://127.0.0.1:18088] bash scripts/router_checks_probe.sh

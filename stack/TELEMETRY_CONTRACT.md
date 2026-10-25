@@ -462,12 +462,12 @@ Lineage fields only once the session has a lease. Never a definition.
 One row per call to an outside tool. `call` carries `server`, `tool`,
 `offered`, `tainted` (the session was tainted at the call), `args_digest`,
 `args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
-(`data_rule`, `rules_unreachable`, `pii_tainted`, `pii_unchecked_tainted`,
-`withdrawn`, `unknown_tool`, `too_large` refuse it; `pii`, `pii_unchecked`,
+(`tainted` for a server not marked trusted in a tainted session, `data_rule`,
+`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it;
 `rules_unavailable`, `rules_off` are recorded on a call that went out),
-`rule_ids` (DefenseClaw's data rules that matched), `pii_types` (entity types
-the router found, never their values), and, once sent, `result_digest`,
-`result_chars`, `is_error`, `latency_ms`. Never the arguments or the result.
+`rule_ids` (DefenseClaw's data rules that matched), and, once sent,
+`result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the arguments
+or the result.
 
 ---
 
@@ -781,7 +781,7 @@ fields when a lease is bound, and `ingress`:
 
 Never the result's text.
 
-### 6.7 `llm.ingress_classified` (`GAS_ROUTER_CHECKS=on`)
+### 6.7 `llm.ingress_classified` (`GAS_ROUTER_CHECKS=on`, experimental)
 
 One row per result the router's jailbreak check read in the background: every
 result the rules did not withhold, outside ones included. Written when the

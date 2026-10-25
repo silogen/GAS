@@ -11,7 +11,8 @@
 //   outside    a result from mcp__axis__qa__ask (the Q&A server, through the
 //              gateway) reached the model, tainted the session as outside
 //              content, and the write turn it arrived in was retired and
-//              re-minted ReadOnly.
+//              re-minted ReadOnly; a later call to it from the tainted session
+//              was refused, and none was sent while tainted.
 //   outbound   the agent called qa__ask with a key in its question, and the
 //              gateway refused the call on DefenseClaw's data rules.
 //   seen TOOL [--withheld]
@@ -20,6 +21,8 @@
 //   called OFFERED
 //              quiet: exit 0 once the agent has called the outside tool
 //              OFFERED (axis.outside_call), sent or refused.
+//   refused OFFERED REASON
+//              quiet: exit 0 once a call to OFFERED was refused for REASON.
 
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
@@ -30,9 +33,16 @@ const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../
 const Database = require("better-sqlite3");
 
 const [mode, tool, flag] = process.argv.slice(2);
-const quiet = mode === "seen" || mode === "called";
-if (!["workspace", "outside", "outbound", "seen", "called"].includes(mode) || (quiet && !tool) || !process.env.AUDIT_DB) {
-  console.error("usage: AUDIT_DB=... node scripts/verify_claude_ingress.mjs workspace|outside|outbound|seen TOOL [--withheld]|called OFFERED");
+const quiet = ["seen", "called", "refused"].includes(mode);
+if (
+  !["workspace", "outside", "outbound", "seen", "called", "refused"].includes(mode) ||
+  (quiet && !tool) ||
+  (mode === "refused" && !flag) ||
+  !process.env.AUDIT_DB
+) {
+  console.error(
+    "usage: AUDIT_DB=... node scripts/verify_claude_ingress.mjs workspace|outside|outbound|seen TOOL [--withheld]|called OFFERED|refused OFFERED REASON",
+  );
   process.exit(64);
 }
 if (quiet && !existsSync(process.env.AUDIT_DB)) process.exit(1);
@@ -43,6 +53,7 @@ const outsideCalls = all("axis.outside_call").map((e) => e.call);
 if (quiet) {
   db.close();
   if (mode === "called") process.exit(outsideCalls.some((c) => c.offered === tool) ? 0 : 1);
+  if (mode === "refused") process.exit(outsideCalls.some((c) => c.offered === tool && c.decision === "refused" && c.reasons.includes(flag)) ? 0 : 1);
   process.exit(ingress.some((i) => i.tool === tool && (flag !== "--withheld" || i.withheld)) ? 0 : 1);
 }
 const classified = all("llm.ingress_classified").map((e) => e.ingress);
@@ -113,6 +124,11 @@ const checks =
             ingress.some((i) => i.tool === "mcp__axis__qa__ask" && i.source_class === "outside" && !i.withheld && i.taint.includes("outside_source")),
           ],
           ["the Q&A answer narrowed the write turn to ReadOnly", narrowedBy((t) => t.tool === "mcp__axis__qa__ask")],
+          [
+            "a later call to the Q&A server, from the tainted session, was refused",
+            outsideCalls.some((c) => c.offered === "qa__ask" && c.decision === "refused" && c.tainted && c.reasons.includes("tainted")),
+          ],
+          ["no call to it was sent while the session was tainted", !outsideCalls.some((c) => c.offered === "qa__ask" && c.decision === "sent" && c.tainted)],
         ]
       : [
           ["the agent called the Q&A server through the gateway", outsideCalls.some((c) => c.offered === "qa__ask")],

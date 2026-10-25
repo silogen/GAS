@@ -42,11 +42,11 @@
 #   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
 #                                          the gateway's own tools and the harness's
 #                                          bookkeeping: results trusted as the user's side
-#   GAS_ROUTER_CHECKS     off              on: the semantic router's jailbreak check on tool
-#                                          results (background; a flag taints) and its
-#                                          personal-data check on outside calls
+#   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
+#                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
-#                                          agent: definitions screened, calls checked
+#                                          agent: definitions screened, calls checked; a
+#                                          tainted session calls only trusted ones
 #   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
 #                                          tool the gateway does not serve
 #   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)

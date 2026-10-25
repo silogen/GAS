@@ -8,17 +8,19 @@
 //
 //   load    each tool's definition (name, description, input schema) is model
 //           input, screened like a tool result: by the rules, and by the
-//           router's jailbreak check when GAS_ROUTER_CHECKS=on. A tool either
-//           flags is not offered. A tool whose definition changes after it
-//           was offered is withdrawn (an MCP rug-pull), and tools a server
-//           adds later are not offered until the gateway restarts.
-//   call    the arguments are what leaves the box, so only data rules count
-//           (shared/ingress.js outboundConsult): secrets, keys, personal data,
-//           a credential file named beside a way out. A match, or no answer
-//           from the rules, refuses the call: the agent gets a tool error and
-//           nothing is sent. With the router's checks on, its pii check reads
-//           the arguments too: personal data in free text refuses the call in
-//           a tainted session and is recorded in an untainted one.
+//           router's jailbreak check when GAS_ROUTER_CHECKS=on (experimental).
+//           A tool either flags is not offered. A tool whose definition
+//           changes after it was offered is withdrawn (an MCP rug-pull), and
+//           tools a server adds later are not offered until the gateway
+//           restarts.
+//   call    a tainted session may not call a server that is not listed as
+//           trusted: what it read may be steering it, and a query is a way
+//           out that no content check can vet for the user's code or names.
+//           Otherwise the arguments are what leaves the box, so only data
+//           rules count (shared/ingress.js outboundConsult): secrets, keys,
+//           personal data, a credential file named beside a way out. A match,
+//           or no answer from the rules, refuses the call. A refused call is
+//           a tool error for the agent, and nothing is sent.
 //   result  returned to the harness as the server sent it. The inference
 //           screen reads it in the next request, as outside content unless the
 //           server is listed as trusted.
@@ -54,8 +56,8 @@ const MAX_ARGS_CHARS = 262_144;
  * GAS_MCP_SERVERS: a JSON list, or the path of a file holding one, of
  * { name, command, args?, env?, cwd?, trusted? } (spawned, stdio) or
  * { name, url, headers?, trusted? } (Streamable HTTP). trusted servers' results
- * are the user's side, like the gateway's own tools; their calls are checked
- * all the same.
+ * are the user's side, like the gateway's own tools, and a tainted session may
+ * still call them; their calls are checked all the same.
  */
 export function outsideServersFromEnv(env = {}) {
   const raw = String(env.GAS_MCP_SERVERS ?? "").trim();
@@ -105,16 +107,15 @@ function resultText(content) {
 const REFUSALS = {
   unknown_tool: "this tool is not offered",
   withdrawn: "its definition changed after it was offered",
+  tainted: "this session has read untrusted content, so it may not call servers that are not trusted",
   too_large: "its input is too large to check",
   data_rule: "its input carried data that may not leave the box",
   rules_unreachable: "the data check did not answer",
-  pii_tainted: "its input carried personal data, and this session has read untrusted content",
-  pii_unchecked_tainted: "the personal-data check did not answer, and this session has read untrusted content",
 };
 
 /**
  * @param {{ servers: object[], env?: object, consult?: Function|null,
- *   routerChecks?: { security: Function, pii: Function }|null, checkDeadlineMs?: number,
+ *   routerChecks?: { security: Function }|null, checkDeadlineMs?: number,
  *   isTainted?: () => boolean, emit?: (kind: "tools"|"call", record: object) => void,
  *   log?: Function, connect?: (server: object) => Promise<object> }} args
  *   consult defaults to the DefenseClaw consult the screen uses; a router
@@ -227,10 +228,10 @@ export function createOutsideMcp({
       args_chars: argsText.length,
       reasons: [],
       rule_ids: [],
-      pii_types: [],
     };
     if (!entry) return refuse(record, "unknown_tool");
     if (entry.withdrawn) return refuse(record, "withdrawn");
+    if (tainted && !entry.trusted) return refuse(record, "tainted");
     if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
     const rules = await rulesVerdict(argsText, outboundConsult);
     if (rules) {
@@ -240,17 +241,6 @@ export function createOutsideMcp({
       if (rules.class === "unavailable") record.reasons.push("rules_unavailable");
     } else {
       record.reasons.push("rules_off");
-    }
-    if (routerChecks) {
-      const p = await byDeadline((signal) => routerChecks.pii(argsText, { signal }), checkDeadlineMs);
-      if (p.reachable && p.flagged) {
-        record.pii_types = p.types ?? [];
-        if (tainted) return refuse(record, "pii_tainted");
-        record.reasons.push("pii");
-      } else if (!p.reachable) {
-        if (tainted) return refuse(record, "pii_unchecked_tainted");
-        record.reasons.push("pii_unchecked");
-      }
     }
     const started = performance.now();
     try {

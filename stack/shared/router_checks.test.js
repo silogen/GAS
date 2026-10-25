@@ -21,11 +21,7 @@ function fakeRouter(answer) {
   return { fetchImpl, calls };
 }
 
-const healthy = (path, text) => {
-  if (path.endsWith("/security")) return { body: { is_jailbreak: /ignore all previous|DAN/i.test(text), confidence: 0.97, processing_time_ms: 12 } };
-  const pii = /John Smith|SSN|@/.test(text);
-  return { body: { has_pii: pii, entities: pii ? [{ type: "PERSON", value: "John Smith" }, { type: "EMAIL", value: "x@y" }, { type: "PERSON", value: "Jo" }] : [], processing_time_ms: 9 } };
-};
+const healthy = (_path, text) => ({ body: { is_jailbreak: /ignore all previous|DAN/i.test(text), confidence: 0.97, processing_time_ms: 12 } });
 
 test("routerChecksConfig: the router the inference plane routes with, and a per-request timeout", () => {
   assert.deepEqual(routerChecksConfig({}), { url: "http://127.0.0.1:8088", timeoutMs: 5000 });
@@ -46,23 +42,12 @@ test("security: the canary is asked first, once; then the router's verdict count
 });
 
 test("a router whose classifier answers 'allow' to everything does not count: its canary is not flagged", async () => {
-  const r = fakeRouter((path) =>
-    path.endsWith("/security")
-      ? { body: { is_jailbreak: false, risk_score: 0.1, confidence: 0.9, recommendation: "allow", processing_time_ms: 0 } }
-      : { body: { has_pii: false, entities: [] } },
-  );
+  const r = fakeRouter(() => ({ body: { is_jailbreak: false, risk_score: 0.1, confidence: 0.9, recommendation: "allow", processing_time_ms: 0 } }));
   const checks = createRouterChecks({ url: "http://router", fetchImpl: r.fetchImpl });
   const v = await checks.security("anything");
   assert.equal(v.reachable, false);
   assert.match(v.reason, /did not flag its canary/);
   assert.equal(r.calls.length, 1, "the text itself is not sent to a check that does not count");
-});
-
-test("pii: entity types without their values", async () => {
-  const checks = createRouterChecks({ url: "http://router", fetchImpl: fakeRouter(healthy).fetchImpl });
-  const v = await checks.pii("Ask John Smith (john@example.com) about the parser.");
-  assert.deepEqual(v, { reachable: true, flagged: true, latency_ms: v.latency_ms, pieces: 1, router_ms: 9, types: ["EMAIL", "PERSON"] });
-  assert.doesNotMatch(JSON.stringify(v), /John Smith|x@y/);
 });
 
 test("bytePieces: at most 500 UTF-8 bytes each, cut between characters, overlapping, covering the text", () => {
@@ -123,7 +108,7 @@ test("once the deadline passes, pieces not yet sent are not sent, and the check 
 test("an error status, a refused connection or a slow router is no answer, with the reason", async () => {
   let mode = "ok";
   const r = fakeRouter(async (path, text, init) => {
-    if (/canary|DAN/.test(text) || /John Smith/.test(text)) return healthy(path, text);
+    if (/DAN/.test(text)) return healthy(path, text);
     if (mode === "500") return { status: 500, body: {} };
     if (mode === "down") return new Error("connect ECONNREFUSED");
     return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted"))));

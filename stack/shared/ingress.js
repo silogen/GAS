@@ -20,11 +20,12 @@
 //                 limit taints it. A verdict that rests only on command and
 //                 path rules counts for nothing (contentConsult).
 //   classifier    the semantic router's jailbreak check, in the background
-//                 (GAS_ROUTER_CHECKS=on): a flag, or no answer by the
-//                 deadline, taints. It never withholds.
+//                 (GAS_ROUTER_CHECKS=on, experimental): a flag, or no answer
+//                 by the deadline, taints. It never withholds.
 //
 // A tainted session keeps each turn at ExecuteLocal or narrower with no egress;
-// a turn that wants more is held for the approver (gateway/unified_server.js).
+// a turn that wants more is held for the approver (gateway/unified_server.js),
+// and it may call only outside servers marked trusted (gateway/outside_mcp.js).
 
 import { createHash } from "node:crypto";
 
@@ -111,8 +112,8 @@ const positiveInt = (value, fallback) => {
  * GAS_INGRESS (off|on; on by default in production), GAS_WORKSPACE_TOOLS (comma
  * list of tool names whose results are the user's side; it replaces the
  * default), GAS_INGRESS_SCAN_CHARS (how much of one result the checks read;
- * the rest taints), GAS_ROUTER_CHECKS (off|on: the semantic router's checks,
- * jailbreak on tool results and personal data on outside calls; off unless
+ * the rest taints), GAS_ROUTER_CHECKS (off|on: the semantic router's jailbreak
+ * check on tool results and outside tool definitions; experimental, off unless
  * set, in production too), GAS_ROUTER_CHECK_DEADLINE_MS (how long the next
  * command waits for a tool result's verdict; past it, the result taints) and
  * GAS_UNGOVERNED_TOOLS (keep|strip: MCP tools the gateway does not serve, in
