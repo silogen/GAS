@@ -7,7 +7,9 @@
 # classifiers the gateway's checks call (shared/router_checks.js), both on CPU:
 #   prompt_guard  /api/v1/classify/security, read on tool results
 #   pii           /api/v1/classify/pii, read on outside calls
-# Neither is referenced by a routing decision, so routing is unchanged.
+# Neither is referenced by a routing decision, so routing is unchanged; for the
+# same reason v0.3.0's --download-only skips their models, and install_router.sh
+# fetches them itself.
 #
 #   ROUTER_CONFIG=platforms/halo/router-config-checks.yaml bash platforms/halo/install_router.sh
 #   ROUTER_CONFIG=platforms/halo/router-config-checks.yaml bash platforms/halo/start_router.sh

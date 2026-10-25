@@ -62,6 +62,17 @@ mkdir -p "$HALO_TOOLS/run"; cp "$CONFIG" "$HALO_TOOLS/run/router-config.yaml"; C
 export LD_LIBRARY_PATH="$ROUTER_REPO_DIR/candle-binding/target/release:$ROUTER_REPO_DIR/ml-binding/target/release:$ROUTER_REPO_DIR/nlp-binding/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 say "downloading the models $(basename "$CONFIG") names"
 ( cd "$ROUTER_REPO_DIR" && ./bin/router -config="$CONFIG" --download-only )
+# v0.3.0 fetches its jailbreak and PII models only when a routing decision uses
+# them (pkg/modeldownload/feature_gates.go). The gateway's checks
+# (GAS_ROUTER_CHECKS, platforms/halo/router-config-checks.yaml) call them
+# through the classify API with routing untouched, so fetch the ones the config
+# names.
+for model in mmbert32k-jailbreak-detector-merged mmbert32k-pii-detector-merged; do
+  if grep -q "models/$model" "$CONFIG" && [ ! -f "$ROUTER_REPO_DIR/models/$model/config.json" ]; then
+    say "downloading $model (for GAS_ROUTER_CHECKS)"
+    "$HALO_TOOLS/hf-venv/bin/hf" download "llm-semantic-router/$model" --local-dir "$ROUTER_REPO_DIR/models/$model"
+  fi
+done
 
 # tests/router_test and experiments/ default to ~/repos/semantic-router.
 mkdir -p "$HOME/repos"
