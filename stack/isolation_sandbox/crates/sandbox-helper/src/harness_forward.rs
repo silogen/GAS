@@ -204,11 +204,11 @@ mod tests {
     async fn standing_fuzz_random_payloads_copy_exactly_upto_max() {
         let mut rng = 0xC0FF_EE42_u64;
         for i in 0..48_u32 {
-            let len = 1 + (xorshift64(&mut rng) as usize % 2048);
+            let len = 1 + (usize::try_from(xorshift64(&mut rng)).unwrap_or(0) % 2048);
             let cap = 1 + (xorshift64(&mut rng) % 1024);
             let mut payload = vec![0_u8; len];
             for b in &mut payload {
-                *b = xorshift64(&mut rng) as u8;
+                *b = u8::try_from(xorshift64(&mut rng) & 0xff).unwrap_or(0);
             }
             let (mut guest, helper_guest, dir) = pair_named(&format!("fuzz-{i}-g")).await;
             let (mut gw_server, helper_gw, dir2) = pair_named(&format!("fuzz-{i}-w")).await;
@@ -221,7 +221,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("iter {i} gateway read timed out"))
                 .unwrap();
-            let expect = payload.len().min(cap as usize);
+            let expect = payload.len().min(usize::try_from(cap).unwrap_or(payload.len()));
             assert_eq!(&got[..], &payload[..expect], "iter {i} len={len} cap={cap}");
             drop(guest);
             drop(gw_server);
@@ -239,10 +239,10 @@ mod tests {
     async fn standing_fuzz_gateway_to_guest_is_spliced() {
         let mut rng = 0xBAD_C0DE_u64;
         for i in 0..16_u32 {
-            let len = 1 + (xorshift64(&mut rng) as usize % 512);
+            let len = 1 + (usize::try_from(xorshift64(&mut rng)).unwrap_or(0) % 512);
             let mut payload = vec![0_u8; len];
             for b in &mut payload {
-                *b = xorshift64(&mut rng) as u8;
+                *b = u8::try_from(xorshift64(&mut rng) & 0xff).unwrap_or(0);
             }
             let (mut guest, helper_guest, dir) = pair_named(&format!("rev-{i}-g")).await;
             let (mut gw_server, helper_gw, dir2) = pair_named(&format!("rev-{i}-w")).await;

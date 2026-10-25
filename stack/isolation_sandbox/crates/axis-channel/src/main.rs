@@ -188,7 +188,7 @@ fn connect_probe(mut args: impl Iterator<Item = String>) {
     }
     eprintln!(
         "connect {host}:{port} failed: {}",
-        last.map(|e| e.to_string()).unwrap_or_else(|| "unknown".into())
+        last.map_or_else(|| "unknown".into(), |e| e.to_string())
     );
     std::process::exit(1);
 }
@@ -209,10 +209,7 @@ fn guest_proxy(mut args: impl Iterator<Item = String>) {
     let listener = TcpListener::bind(&listen).expect("listen");
     eprintln!("[axis-channel] guest-proxy {listen} -> vsock cid {cid} port {port}");
     for incoming in listener.incoming() {
-        let tcp = match incoming {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let Ok(tcp) = incoming else { continue };
         thread::spawn(move || {
             if let Err(error) = proxy_one(tcp, cid, port) {
                 eprintln!("[axis-channel] guest-proxy: {error}");
@@ -243,13 +240,13 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<std::fs::File> {
             return Err(io::Error::last_os_error());
         }
         let mut addr: libc::sockaddr_vm = std::mem::zeroed();
-        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_family = u16::try_from(libc::AF_VSOCK).expect("AF_VSOCK fits sa_family_t");
         addr.svm_port = port;
         addr.svm_cid = cid;
         let rc = libc::connect(
             fd,
             std::ptr::addr_of!(addr).cast::<libc::sockaddr>(),
-            std::mem::size_of::<libc::sockaddr_vm>() as u32,
+            u32::try_from(std::mem::size_of::<libc::sockaddr_vm>()).expect("sockaddr_vm fits socklen_t"),
         );
         if rc != 0 {
             let err = io::Error::last_os_error();
