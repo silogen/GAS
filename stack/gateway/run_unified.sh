@@ -39,8 +39,9 @@
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info   the gateway's own tools,
-#                                          whose results are trusted as workspace content
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#                                          the gateway's own tools and the harness's
+#                                          bookkeeping: results trusted as the user's side
 #   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
 #   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
 #                                          platforms/halo/install_approver.sh). Unset: held

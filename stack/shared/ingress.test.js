@@ -7,8 +7,10 @@ import assert from "node:assert/strict";
 
 import {
   SOURCE_CLASS,
+  contentConsult,
   exceedsTaintCap,
   ingressConfig,
+  isActionRule,
   ingressDigest,
   scanChunks,
   smuggledText,
@@ -81,8 +83,29 @@ test("sourceClass: the workspace tools are workspace; any other tool, or none, i
   const ws = ingressConfig({}).workspaceTools;
   assert.equal(sourceClass("mcp__axis__run", ws), SOURCE_CLASS.workspace);
   assert.equal(sourceClass("mcp__axis__session_info", ws), SOURCE_CLASS.workspace, "the gateway's own session record");
+  assert.equal(sourceClass("TodoWrite", ws), SOURCE_CLASS.workspace, "the harness's bookkeeping");
   assert.equal(sourceClass("mcp__qa__ask", ws), SOURCE_CLASS.outside);
+  assert.equal(sourceClass("WebFetch", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass(null, ws), SOURCE_CLASS.outside);
+});
+
+test("contentConsult: command and path rules do not count on content; a verdict resting only on them is clean", () => {
+  const c = (cls, rule_ids) => ({ producer: "defenseclaw", class: cls, rule_ids });
+  assert.deepEqual(contentConsult(c("malicious", ["CMD-RM-RF", "PATH-KUBE"])), {
+    producer: "defenseclaw",
+    class: "clean",
+    rule_ids: [],
+    ignored_rule_ids: ["CMD-RM-RF", "PATH-KUBE"],
+  });
+  assert.deepEqual(contentConsult(c("confirm", ["CMD-GIT-FORCE"])).class, "clean");
+  const mixed = contentConsult(c("CRITICAL", ["CMD-RM-RF", "SEC-PRIVKEY"]));
+  assert.deepEqual([mixed.class, mixed.rule_ids, mixed.ignored_rule_ids], ["CRITICAL", ["SEC-PRIVKEY"], ["CMD-RM-RF"]]);
+  const content = c("HIGH", ["AMD-PROMPT-HIDDEN-INSTRUCTION"]);
+  assert.equal(contentConsult(content), content);
+  assert.equal(contentConsult(c("unreachable", [])).class, "unreachable");
+  assert.equal(contentConsult(null), null);
+  assert.equal(isActionRule("PATH-SSH-KEY"), true);
+  assert.equal(isActionRule("AMD-PROMPT-EXFIL"), false);
 });
 
 test("taintReasons: outside content taints whatever the consult said; a veto, confirm, no answer or unscanned text taints any source", () => {
@@ -148,7 +171,10 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.equal(ingressConfig({ GAS_INGRESS: "on" }).enabled, true);
   assert.equal(ingressConfig({ GAS_INGRESS: "off" }, { production: true }).enabled, false);
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
-  assert.deepEqual([...ingressConfig({}).workspaceTools], ["mcp__axis__run", "mcp__axis__session_info"]);
+  assert.deepEqual(
+    [...ingressConfig({}).workspaceTools],
+    ["mcp__axis__run", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+  );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);

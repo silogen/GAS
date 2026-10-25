@@ -123,10 +123,36 @@ test("no answer from a fail-closed consult taints but does not withhold", async 
   assert.equal(s.taints.length, 1);
 });
 
-test("a consult that throws counts as no answer", async () => {
+test("a consult that throws counts as no answer, and the record says why", async () => {
   const s = setup({ consult: async () => { throw new Error("boom"); } });
   await s.screen(request([{ id: "toolu_1", tool: "mcp__axis__run", text: "ok" }]));
-  assert.deepEqual([s.events[0].consult.class, s.events[0].taint], ["unreachable", ["consult_unreachable"]]);
+  assert.deepEqual(
+    [s.events[0].consult.class, s.events[0].consult.reason, s.events[0].taint],
+    ["unreachable", "the consult failed: boom", ["consult_unreachable"]],
+  );
+});
+
+test("a verdict resting only on command and path rules passes untainted; beside a content rule it still withholds", async () => {
+  const answers = {
+    script: verdict("malicious", ["CMD-RM-RF", "PATH-KUBE"]),
+    both: verdict("malicious", ["CMD-RM-RF", "TRUST-IGNORE-PREVIOUS"]),
+  };
+  const s = setup({ consult: fakeConsult((text) => answers[text] ?? null) });
+  const body = request([
+    { id: "toolu_1", tool: "mcp__axis__run", text: "script" },
+    { id: "toolu_2", tool: "mcp__axis__run", text: "both" },
+  ]);
+  await s.screen(body);
+  assert.equal(forwarded(body, 0), "script");
+  assert.match(forwarded(body, 1), /^\[withheld by GAS: this tool result matched TRUST-IGNORE-PREVIOUS \(/);
+  assert.deepEqual(
+    s.events.map((e) => [e.consult.class, e.consult.rule_ids, e.consult.ignored_rule_ids, e.withheld, e.taint]),
+    [
+      ["clean", [], ["CMD-RM-RF", "PATH-KUBE"], false, []],
+      ["malicious", ["TRUST-IGNORE-PREVIOUS"], ["CMD-RM-RF"], true, ["consult_veto"]],
+    ],
+  );
+  assert.equal(s.taints.length, 1);
 });
 
 test("with no consult, results are classed by source only", async () => {

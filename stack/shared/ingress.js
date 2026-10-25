@@ -6,16 +6,19 @@
 // and a tool's answer is not one of them, so the only power an answer gets over
 // authority is to narrow it. Two things decide what a result does:
 //
-//   source class  where the bytes came from. The workspace tools (by default
-//                 the gateway's own: run returns the user's repo and command
-//                 output, session_info the gateway's session record). Anything
-//                 else (another MCP server, a Q&A service, a web fetch) is
-//                 outside content: it taints the session whatever a detector
-//                 says about it.
+//   source class  where the bytes came from. The workspace tools return the
+//                 user's side: by default the gateway's own (run: the user's
+//                 repo and command output; session_info: the gateway's session
+//                 record) and the harness's bookkeeping (TodoWrite,
+//                 AskUserQuestion, ExitPlanMode: the harness's or the user's
+//                 own words). Anything else (another MCP server, a Q&A
+//                 service, a web fetch) is outside content: it taints the
+//                 session whatever a detector says about it.
 //   consult       DefenseClaw on the text. block or HIGH/CRITICAL withholds the
 //                 bytes from the model and taints the session; confirm, no
 //                 answer from a fail-closed consult, or text past the scan
-//                 limit taints it.
+//                 limit taints it. A verdict that rests only on command and
+//                 path rules counts for nothing (contentConsult).
 //
 // A tainted session keeps each turn at ExecuteLocal or narrower with no egress;
 // a turn that wants more is held for the approver (gateway/unified_server.js).
@@ -24,10 +27,36 @@ import { createHash } from "node:crypto";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
-export const DEFAULT_WORKSPACE_TOOLS = Object.freeze(["mcp__axis__run", "mcp__axis__session_info"]);
+export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
+  "mcp__axis__run",
+  "mcp__axis__session_info",
+  "TodoWrite",
+  "AskUserQuestion",
+  "ExitPlanMode",
+]);
 
 /** Consult classes that keep a result from the model. */
 export const WITHHOLD_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);
+
+// DefenseClaw's command and path rules judge what an agent might run: a build
+// script's rm -rf, a sandbox policy that lists ~/.kube/config. Text that only
+// mentions such things is ordinary repo content; running them is judged per
+// command, when the agent tries.
+const ACTION_RULE_PREFIXES = Object.freeze(["CMD-", "PATH-"]);
+const FINDING_CLASSES = new Set([...WITHHOLD_CLASSES, "confirm"]);
+
+export const isActionRule = (id) => ACTION_RULE_PREFIXES.some((p) => String(id).startsWith(p));
+
+/** A consult summary as it applies to content: action rules move to
+ *  ignored_rule_ids, and a verdict that rested only on them is clean. */
+export function contentConsult(consult) {
+  if (!consult?.rule_ids?.length) return consult;
+  const ignored = consult.rule_ids.filter(isActionRule);
+  if (!ignored.length) return consult;
+  const rule_ids = consult.rule_ids.filter((id) => !isActionRule(id));
+  const cls = !rule_ids.length && FINDING_CLASSES.has(consult.class) ? "clean" : consult.class;
+  return { ...consult, class: cls, rule_ids, ignored_rule_ids: ignored };
+}
 
 export const INGRESS_MODES = Object.freeze(["off", "on"]);
 
@@ -35,8 +64,9 @@ const DEFAULT_SCAN_CHARS = 262144;
 
 /**
  * GAS_INGRESS (off|on; on by default in production), GAS_WORKSPACE_TOOLS (comma
- * list of tool names whose results are workspace content), GAS_INGRESS_SCAN_CHARS
- * (how much of one result the consult reads; the rest taints).
+ * list of tool names whose results are the user's side; it replaces the
+ * default), GAS_INGRESS_SCAN_CHARS (how much of one result the consult reads;
+ * the rest taints).
  */
 export function ingressConfig(env = {}, { production = false } = {}) {
   const mode = String(env.GAS_INGRESS ?? "").trim() || (production ? "on" : "off");

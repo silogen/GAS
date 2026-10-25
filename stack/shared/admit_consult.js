@@ -14,7 +14,8 @@
 //
 // Production is always fail-closed. The prompt text goes to the DefenseClaw
 // gateway (production requires it on loopback); the ledger keeps only the
-// class, severity, rule ids and latency, never the prompt.
+// class, severity, rule ids and latency (and, when DefenseClaw did not answer,
+// why), never the prompt.
 
 import { readFileSync } from "node:fs";
 
@@ -87,13 +88,23 @@ export function createPromptConsult(env = {}, { engine = null } = {}) {
       severity: verdict.engine?.severity ?? "NONE",
       rule_ids: [...(verdict.engine?.ruleIds || [])],
       latency_ms: Math.round((verdict.engine?.latencyMs ?? 0) * 1000) / 1000,
+      ...(verdict.reachable ? {} : { reason: verdict.reason }),
     };
   };
 }
 
-/** What the ledger keeps about a consult. */
+/** What the ledger keeps about a consult; why, when DefenseClaw did not answer. */
 export function consultSummary(consult) {
   if (!consult) return null;
-  const { producer, class: cls, verdict, reachable, severity, rule_ids, latency_ms } = consult;
-  return { producer, class: cls, verdict, reachable, severity, rule_ids, latency_ms };
+  const { producer, class: cls, verdict, reachable, severity, rule_ids, latency_ms, reason } = consult;
+  return {
+    producer,
+    class: cls,
+    verdict,
+    reachable,
+    severity,
+    rule_ids,
+    latency_ms,
+    ...(reachable === false && reason ? { reason } : {}),
+  };
 }

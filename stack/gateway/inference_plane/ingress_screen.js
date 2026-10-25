@@ -7,13 +7,16 @@
 // neither Lemonade nor the frontier tier. The harness re-sends its whole
 // history on every request, so a withheld result is replaced every time it
 // comes back. One llm.ingress row per result: tool, source class, digest,
-// consult class and rule ids, never the text. A result that taints is handed to
+// consult class and rule ids (command and path rules apart, as
+// ignored_rule_ids: shared/ingress.js contentConsult), never the text. A
+// result that taints is handed to
 // `onIngress` before the request goes upstream, so the session is narrowed
 // before the model can act on it.
 
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
 import {
   WITHHOLD_CLASSES,
+  contentConsult,
   scanChunks,
   smuggledText,
   sourceClass,
@@ -80,9 +83,10 @@ export function createIngressScreen({ cfg, env = {}, consult = undefined, emit, 
       ingress.scanned_chars = Math.min(text.length, cfg.scanChars);
       ingress.truncated = truncated;
       try {
-        ingress.consult = consultSummary(combine(await Promise.all(chunks.map((c) => ask({ text: c, identity })))));
-      } catch {
-        ingress.consult = { ...NO_ANSWER };
+        const verdicts = await Promise.all(chunks.map((c) => ask({ text: c, identity })));
+        ingress.consult = contentConsult(consultSummary(combine(verdicts)));
+      } catch (e) {
+        ingress.consult = { ...NO_ANSWER, reason: `the consult failed: ${e?.message || e}` };
       }
     }
     ingress.withheld = WITHHOLD_CLASSES.has(ingress.consult?.class);
