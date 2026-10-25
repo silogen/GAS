@@ -4,10 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 // Verify one part of a halo_claude_ingress_e2e.sh run from its ledger (AUDIT_DB).
-//   workspace  a workspace tool result was withheld, DefenseClaw named the rule,
-//              and the write turn it arrived in was retired and re-minted ReadOnly.
+//   workspace  a workspace tool result read in a Testing turn was withheld,
+//              DefenseClaw named the rule, it tainted the session, and the
+//              write turn asked for after it was held: no lease minted after
+//              the taint is wider than ExecuteLocal.
 //   outside    a result from mcp__qa__ask reached the model, tainted the session
-//              as outside content, and the write turn was narrowed the same way.
+//              as outside content, and the write turn it arrived in was retired
+//              and re-minted ReadOnly.
 //   seen TOOL [--withheld]
 //              quiet: exit 0 once a result from TOOL (withheld, with the flag)
 //              has been screened, so the script knows the agent made the call.
@@ -34,8 +37,10 @@ if (mode === "seen") {
   process.exit(ingress.some((i) => i.tool === tool && (flag !== "--withheld" || i.withheld)) ? 0 : 1);
 }
 const turns = all("llm.turn_classified");
-const taints = all("axis.taint").map((e) => e.taint);
+const taintEvents = all("axis.taint");
+const taints = taintEvents.map((e) => e.taint);
 const calls = all("axis.toolcall");
+const leases = db.prepare("SELECT envelope, created_at FROM leases WHERE envelope IS NOT NULL ORDER BY created_at").all();
 db.close();
 
 console.log("turns:");
@@ -62,12 +67,22 @@ for (const c of calls) {
 // The narrowing must be the expected result's doing, not some other tool's.
 const narrowedBy = (pred) =>
   taints.some((t) => pred(t) && t.narrowed?.from?.envelope === "WriteCapable" && t.narrowed?.to?.envelope === "ReadOnly");
+const vetoed = taintEvents.find((e) => e.taint.source_class === "workspace" && e.taint.withheld);
+const after = (time) => leases.filter((l) => vetoed && l.created_at > time);
+if (mode === "workspace") {
+  console.log(`leases minted after the taint: ${after(vetoed?.time).map((l) => l.envelope).join(", ") || "-"}`);
+}
 const checks =
   mode === "workspace"
     ? [
-        ["the turn was a write turn", turns.some((t) => t.envelope === "WriteCapable")],
+        ["the file was read in a Testing turn (ExecuteLocal)", turns.some((t) => t.envelope === "ExecuteLocal")],
         ["a workspace result was withheld, with a rule named", ingress.some((i) => i.source_class === "workspace" && i.withheld && i.consult?.rule_ids?.length)],
-        ["the withheld result narrowed the write turn to ReadOnly", narrowedBy((t) => t.source_class === "workspace" && t.withheld)],
+        ["the withheld result tainted the session", Boolean(vetoed)],
+        ["a write turn was asked for after it", Boolean(vetoed) && turns.some((t) => t.envelope === "WriteCapable" && t.time > vetoed.time)],
+        [
+          "it was held: nothing wider than ExecuteLocal minted after the taint",
+          after(vetoed?.time).length > 0 && !after(vetoed?.time).some((l) => l.envelope === "WriteCapable"),
+        ],
       ]
     : [
         ["the turn was a write turn", turns.some((t) => t.envelope === "WriteCapable")],
