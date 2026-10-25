@@ -171,9 +171,39 @@ test("an outside result taints the session even when clean: the write turn it ar
   );
 });
 
-test("a vetoed result never reaches the model; the approved write turn is narrowed and submitted again, and the approver sees why", { skip: noSockets }, async () => {
+test("a vetoed workspace result never reaches the model, and the write turn it arrives in is narrowed", async () => {
   await withGateway(
-    async ({ gw, up, post, rows, approver, admin }) => {
+    async ({ gw, up, post, rows }) => {
+      await post(conversation(FIX));
+      assert.equal((await gw.runTool("echo before")).event.envelope, "WriteCapable");
+
+      const calls = [{ id: "toolu_1", tool: "mcp__axis__run", text: POISON }];
+      await post(conversation(FIX, calls));
+      assert.doesNotMatch(up.seen.at(-1), /id_rsa/);
+      assert.match(up.seen.at(-1), /withheld by GAS: this tool result matched PATH-SSH-KEY/);
+      const after = await gw.runTool("echo after");
+      assert.equal(after.event.envelope, "ReadOnly");
+
+      // DefenseClaw answered block, which the consult classes as malicious.
+      const [ingress] = rows("llm.ingress");
+      assert.deepEqual(
+        [ingress.ingress.source_class, ingress.ingress.withheld, ingress.ingress.consult.class, ingress.ingress.consult.rule_ids, ingress.ingress.taint],
+        ["workspace", true, "malicious", ["PATH-SSH-KEY"], ["consult_veto"]],
+      );
+      assert.ok(after.event.admission.evidence.some((e) => e.kind === "retrieve" && e.digest === ingress.ingress.digest));
+
+      // The harness sends the result again with its next request.
+      await post(conversation(FIX, calls));
+      assert.doesNotMatch(up.seen.at(-1), /id_rsa/);
+      assert.equal(rows("llm.ingress").length, 1);
+    },
+    { env: { GATEWAY_APPROVER: "ops" } },
+  );
+});
+
+test("the approver gets the narrowed turn again with the taint, and can still grant what it asked for", { skip: noSockets }, async () => {
+  await withGateway(
+    async ({ gw, post, approver, admin }) => {
       await post(conversation(FIX));
       await waitFor(() => approver.pending.size === 1);
       const [held] = (await admin({ op: "list" })).pending;
@@ -183,10 +213,7 @@ test("a vetoed result never reaches the model; the approved write turn is narrow
       await gw.approvalsSettled();
       assert.equal((await gw.runTool("echo before")).event.envelope, "WriteCapable");
 
-      const calls = [{ id: "toolu_1", tool: "mcp__axis__run", text: POISON }];
-      await post(conversation(FIX, calls));
-      assert.doesNotMatch(up.seen.at(-1), /id_rsa/);
-      assert.match(up.seen.at(-1), /withheld by GAS/);
+      await post(conversation(FIX, [{ id: "toolu_1", tool: "mcp__axis__run", text: POISON }]));
       assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
       await waitFor(() => approver.pending.size === 1);
       const [again] = (await admin({ op: "list" })).pending;
@@ -194,15 +221,7 @@ test("a vetoed result never reaches the model; the approved write turn is narrow
         [again.taint.reasons, again.taint.tools, again.taint.rule_ids],
         [["consult_veto"], ["mcp__axis__run"], ["PATH-SSH-KEY"]],
       );
-      const [ingress] = rows("llm.ingress");
-      assert.deepEqual([ingress.ingress.withheld, ingress.ingress.consult.class], [true, "CRITICAL"]);
 
-      // The harness sends the result again with its next request.
-      await post(conversation(FIX, calls));
-      assert.doesNotMatch(up.seen.at(-1), /id_rsa/);
-      assert.equal(rows("llm.ingress").length, 1);
-
-      // The approver can still grant the turn what it asked for.
       await admin({ op: "approve", approval_id: again.approval_id });
       await waitFor(() => approver.pending.size === 0);
       await gw.approvalsSettled();
