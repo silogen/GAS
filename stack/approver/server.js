@@ -18,16 +18,22 @@
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
-//      Either may carry taint:{taint_id, reasons, tools, rule_ids}: untrusted
-//      content the model has seen this session (shared/ingress.js).
+//      Either may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
+//      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
+//      the model has seen this session (shared/ingress.js).
 //   <- {type:"queued", approval_id, expires_at}
-//   <- {type:"decision", approval_id, decision: approved|denied|expired, approver, reason, decided_at}
+//   <- {type:"decision", approval_id, decision: approved|denied|expired, approver, reason, decided_at,
+//       clear_taint?:{reason}}
 //   <- {type:"stop", session, approver, reason, at}
 // Admin protocol:
 //   -> {op:"list"}                                   <- {type:"list", pending:[...]}
-//   -> {op:"approve", approval_id, approver}         <- {type:"ok"} | {type:"error", error}
+//   -> {op:"approve", approval_id, approver, clear_taint?:{reason}}
+//                                                    <- {type:"ok"} | {type:"error", error}
 //   -> {op:"deny", approval_id, approver, reason?}
 //   -> {op:"stop", session, approver, reason?}
+// clear_taint, on a tainted request only, also lifts the session's taint until
+// the next result that taints; it needs a written reason, which goes to the
+// gateway's ledger and this log.
 
 import net from "node:net";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
@@ -45,15 +51,26 @@ function strs(v, max = 64, n = 8) {
   return Array.isArray(v) ? v.map((s) => str(s, max)).filter(Boolean).slice(0, n) : [];
 }
 
+const CLASSIFIER_VERDICTS = new Set(["flagged", "no_flag", "no_answer"]);
+
 function taintOf(t) {
   if (!t || typeof t !== "object") return null;
   return {
     taint_id: str(t.taint_id, 64),
+    since_turn: Number.isInteger(t.since_turn) ? t.since_turn : null,
     reasons: strs(t.reasons, 32),
     tools: strs(t.tools, 128),
     rule_ids: strs(t.rule_ids),
+    evidence: (Array.isArray(t.evidence) ? t.evidence : []).slice(-8).map((e) => ({
+      tool: str(e?.tool, 128),
+      source_class: str(e?.source_class, 16),
+      reasons: strs(e?.reasons, 32),
+      classifier: CLASSIFIER_VERDICTS.has(e?.classifier) ? e.classifier : null,
+    })),
   };
 }
+
+const MIN_CLEAR_REASON = 8;
 
 function listen(server, path, gid = null) {
   if (process.platform !== "win32" && existsSync(path)) unlinkSync(path);
@@ -99,9 +116,15 @@ export async function startApprover({
     }
   }
 
-  function decide(id, decision, approver, reason = null) {
+  function decide(id, decision, approver, reason = null, clearTaint = null) {
     const p = pending.get(id);
     if (!p) return { type: "error", error: "unknown approval_id" };
+    if (clearTaint) {
+      if (!p.approval.taint) return { type: "error", error: "this request is not tainted; nothing to clear" };
+      if (!clearTaint.reason || clearTaint.reason.trim().length < MIN_CLEAR_REASON) {
+        return { type: "error", error: `clearing a taint needs a written reason (at least ${MIN_CLEAR_REASON} characters)` };
+      }
+    }
     clearTimeout(p.timer);
     pending.delete(id);
     const msg = {
@@ -111,6 +134,7 @@ export async function startApprover({
       approver,
       reason,
       decided_at: now() / 1000,
+      ...(clearTaint ? { clear_taint: { reason: clearTaint.reason.trim() } } : {}),
     };
     record({ ...msg, session: p.approval.session, turn: p.approval.turn, envelope: p.approval.envelope });
     send(p.socket, msg);
@@ -168,12 +192,14 @@ export async function startApprover({
         send(socket, { type: "list", pending: [...pending.values()].map((p) => p.approval) });
         return;
       case "approve":
-      case "deny":
+      case "deny": {
         if (!approver) return send(socket, { type: "error", error: "approver name required" });
+        const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
         return send(
           socket,
-          decide(str(msg.approval_id, 128), msg.op === "approve" ? "approved" : "denied", approver, str(msg.reason)),
+          decide(str(msg.approval_id, 128), msg.op === "approve" ? "approved" : "denied", approver, str(msg.reason), clearTaint),
         );
+      }
       case "stop": {
         const session = str(msg.session);
         if (!approver || !session) return send(socket, { type: "error", error: "stop needs session and approver" });

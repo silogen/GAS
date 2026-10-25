@@ -16,6 +16,9 @@
 //                       bound, request{...}, decision, result{...}, routing{...}, gpu }
 //   llm.ingress       { event, time, identity, turn, ingress{tool, source_class,
 //                       digest, consult, withheld, taint[]} } — one per tool result
+//   llm.ingress_classified { event, time, identity, turn, ingress{tool,
+//                       source_class, digest, classifier{verdict, ...}, taint[]} }
+//                       — one per result the background classifier read
 //   llm.session_end   { event, time, identity }
 //
 // Schema:
@@ -166,6 +169,26 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null) {
   };
 }
 
+/** The background classifier's verdict on one result the rules let through
+ *  (inference_plane/ingress_screen.js). Joins llm.ingress by digest; never
+ *  carries the text. */
+export function buildLlmIngressClassified(identity, trace, record, lineage = null) {
+  return {
+    event: "llm.ingress_classified",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    ingress: record,
+  };
+}
+
 /** Derived attribution fields once a lease is bound. Same rule as event indexes. */
 function lineageJoin(identity, lineage) {
   const src = lineage || (identity?.lineageBound ? identity.lineage : null);
@@ -196,6 +219,7 @@ export function buildLlmRequest({
   gpu,
   lineage,
   harness = null,
+  toolsRemoved = [],
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -239,6 +263,7 @@ export function buildLlmRequest({
       stream: Boolean(stream),
       messages: messages ?? null,
       prompt_chars: promptChars ?? null,
+      ...(toolsRemoved.length ? { tools_removed: toolsRemoved } : {}),
     },
     decision,
     routing: routingBlock(routing),

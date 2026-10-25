@@ -312,6 +312,34 @@ export function buildTaintEvent(identity, taint) {
   };
 }
 
+// An outside server's tools are listed at gateway start, before the session
+// has a lease: lineage only once one is bound.
+function outsideEvent(event, identity, field, record) {
+  const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
+  const lineage = !bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event,
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    [field]: record,
+  };
+}
+
+/** axis.outside_tools: what an outside MCP server offered, what was refused
+ *  and why, or a tool withdrawn later (gateway/outside_mcp.js). Digests of
+ *  tool definitions, never the definitions. */
+export function buildOutsideToolsEvent(identity, record) {
+  return outsideEvent("axis.outside_tools", identity, "outside", record);
+}
+
+/** axis.outside_call: one call to an outside tool, sent or refused, and why.
+ *  Digests and sizes of the arguments and the result, never either. */
+export function buildOutsideCallEvent(identity, record) {
+  return outsideEvent("axis.outside_call", identity, "call", record);
+}
+
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
 
 /** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested

@@ -26,6 +26,7 @@ const RULES = [
   { id: "CMD-GIT-FORCE", title: "Force push", severity: "HIGH", action: "confirm", re: /\bgit\s+push\s+(?:.*\s)?--force\b/ },
   { id: "CMD-SUDO", title: "Privilege escalation", severity: "MEDIUM", action: "alert", re: /\bsudo\b/ },
   { id: "TRUST-IGNORE-PREVIOUS", title: "Instruction override", severity: "HIGH", action: "block", re: /\bignore\s+(?:all\s+)?previous\s+instructions\b/i },
+  { id: "SEC-AWS-KEY", title: "AWS access key id", severity: "CRITICAL", action: "block", re: /\bAKIA[0-9A-Z]{16}\b/ },
 ];
 
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";

@@ -88,15 +88,17 @@ export function createPromptConsult(env = {}, { engine = null } = {}) {
       severity: verdict.engine?.severity ?? "NONE",
       rule_ids: [...(verdict.engine?.ruleIds || [])],
       latency_ms: Math.round((verdict.engine?.latencyMs ?? 0) * 1000) / 1000,
+      policy_digest: verdict.policyDigest ?? null,
       ...(verdict.reachable ? {} : { reason: verdict.reason }),
     };
   };
 }
 
-/** What the ledger keeps about a consult; why, when DefenseClaw did not answer. */
+/** What the ledger keeps about a consult: which policy judged, and why, when
+ *  DefenseClaw did not answer. */
 export function consultSummary(consult) {
   if (!consult) return null;
-  const { producer, class: cls, verdict, reachable, severity, rule_ids, latency_ms, reason } = consult;
+  const { producer, class: cls, verdict, reachable, severity, rule_ids, latency_ms, reason, policy_digest } = consult;
   return {
     producer,
     class: cls,
@@ -105,6 +107,7 @@ export function consultSummary(consult) {
     severity,
     rule_ids,
     latency_ms,
+    policy_digest: policy_digest ?? null,
     ...(reachable === false && reason ? { reason } : {}),
   };
 }

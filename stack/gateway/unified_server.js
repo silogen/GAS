@@ -36,7 +36,11 @@ import {
   buildSandboxRelease,
   buildApprovalEvent,
   buildTaintEvent,
+  buildOutsideToolsEvent,
+  buildOutsideCallEvent,
 } from "./tool_plane/sqlite_events.js";
+import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
+import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
@@ -56,7 +60,8 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint } from "../shared/catalog_admit.js";
-import { exceedsTaintCap } from "../shared/ingress.js";
+import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
+import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import {
   ENVELOPE,
   selectPolicyForEnvelope,
@@ -209,7 +214,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       turn,
       env,
       envelopeSource: turnSource(),
-      approver: identity.taint ? null : env.GATEWAY_APPROVER || null,
+      approver: isTainted() ? null : env.GATEWAY_APPROVER || null,
     });
     if (r.minted) {
       lastMintedTurn = turn;
@@ -233,7 +238,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     identity.catalogAdmit = commitTurnCatalogAdmit({
       sink,
       identity,
-      decisions: identity.taint && !approved ? capMintForTaint(decisions) : decisions,
+      decisions: isTainted() && !approved ? capMintForTaint(decisions) : decisions,
       parent_lease_id: minted.lease.lease_id,
       maxEnvelope: minted.envelope,
       jev_source: cls.source || "unknown",
@@ -286,6 +291,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       if (currentTurn !== approval.turn || identity.turnLeaseId !== approval.held_lease_id) {
         outcome = "stale";
       } else {
+        clearTaint(approval, d);
         retireLeaseCone(sink, identity.turnLeaseId);
         identity.turnLeaseId = null;
         const r = mintTurnChild({
@@ -391,15 +397,23 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   // tool result taints the session, a turn that wants more than ExecuteLocal
   // without egress is proposed held, with no egress, whatever the selector or
   // GATEWAY_APPROVER said; the approver can still grant what the turn asked for.
+  // An approver's clear lifts that until the next result that taints.
+  function isTainted() {
+    return Boolean(identity.taint && !identity.taint.cleared);
+  }
+
   function turnSource() {
     const source = turnState.source();
-    if (!identity.taint) return source;
+    if (!isTainted()) return source;
     return (session, turn) => {
       const cls = source(session, turn);
       return cls && exceedsTaintCap(cls) ? { ...cls, approval: "require_approval", egress: [] } : cls;
     };
   }
 
+  // What the approver sees: why, from which tools, and per tainting result
+  // the classifier's verdict as evidence ("flagged", "no_flag", "no_answer",
+  // or null when it did not run), never as a recommendation.
   function taintSummary(t) {
     if (!t) return null;
     return {
@@ -409,7 +423,41 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       tools: [...t.tools],
       rule_ids: [...t.rule_ids],
       digests: t.digests.slice(-16),
+      evidence: t.evidence.slice(-8).map((e) => ({ ...e, reasons: [...e.reasons] })),
+      cleared: t.cleared,
     };
+  }
+
+  // Background classifier checks on tool results (inference_plane/ingress_screen.js)
+  // not yet answered. While the session is untainted, its next command and its
+  // next turn's lease wait for them; each settles by its own deadline.
+  const pendingChecks = new Set();
+  function trackCheck(_session, check) {
+    pendingChecks.add(check);
+    check.finally(() => pendingChecks.delete(check));
+  }
+  async function awaitChecks() {
+    while (pendingChecks.size && !isTainted()) await Promise.race(pendingChecks);
+  }
+
+  function noteClassified(record) {
+    const e = identity.taint?.evidence.find((x) => x.digest === record.digest);
+    if (e) e.classifier = record.classifier?.verdict ?? null;
+  }
+
+  // An approved decision may also clear the session's taint, with a written
+  // reason. The clear lasts until the next result that taints; it is recorded
+  // like a taint, with who cleared it and why.
+  function clearTaint(approval, d) {
+    const reason = typeof d.clear_taint?.reason === "string" ? d.clear_taint.reason.trim() : "";
+    if (!d.clear_taint || !reason || !isTainted()) return;
+    identity.taint.cleared = { by: d.approver ?? null, reason, turn: approval.turn, approval_id: approval.approval_id, at: Date.now() / 1000 };
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildTaintEvent(identity, { ...taintSummary(identity.taint), turn: approval.turn, narrowed: null }),
+    });
+    log(`turn ${approval.turn}: taint cleared by ${d.approver} (${reason})`);
   }
 
   // The current turn holds more than a tainted session may: retire its lease
@@ -446,13 +494,24 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         tools: new Set(),
         rule_ids: new Set(),
         digests: [],
+        evidence: [],
+        cleared: null,
       };
     }
     const t = identity.taint;
+    const retainted = t.cleared;
+    t.cleared = null;
     for (const reason of ingress.taint) t.reasons.add(reason);
     if (ingress.tool) t.tools.add(ingress.tool);
     for (const id of ingress.consult?.rule_ids ?? []) t.rule_ids.add(id);
     if (!t.digests.includes(ingress.digest)) t.digests.push(ingress.digest);
+    let e = t.evidence.find((x) => x.digest === ingress.digest);
+    if (!e) {
+      e = { tool: ingress.tool ?? null, source_class: ingress.source_class ?? null, digest: ingress.digest, reasons: new Set(), classifier: null };
+      t.evidence.push(e);
+    }
+    for (const reason of ingress.taint) e.reasons.add(reason);
+    if (ingress.classifier?.verdict) e.classifier = ingress.classifier.verdict;
     const narrowed = narrowTurnForTaint(turn);
     emitDurable({
       sqliteSink: sink,
@@ -466,6 +525,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         withheld: ingress.withheld,
         reasons: ingress.taint,
         narrowed,
+        ...(retainted ? { retainted_after: retainted } : {}),
       }),
     });
     log(
@@ -485,6 +545,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     currentTurn = turn;
     log(`turn ${turn}: classified ${cls.envelope} (${cls.category || "?"})`);
     await ensureSession();
+    await awaitChecks();
     mintTurnIfNeeded(turn);
   }
 
@@ -498,6 +559,8 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     sink,
     onTurnClassified: recordTurn,
     onIngress: taintSession,
+    onIngressCheck: trackCheck,
+    onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
     lineageOf: () =>
       identity.lineageBound
@@ -509,6 +572,36 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const deviceSampler = startDeviceSampler({
     sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),
   });
+
+  // Outside MCP servers reach the harness only through this gateway
+  // (gateway/outside_mcp.js), under the MCP server name the harness gives it
+  // (GAS_MCP_SERVER_NAME, default axis). Trusted servers' tools join the
+  // user's side for the screen.
+  const ingressCfg = ingressConfig(env, { production: isProduction(env) });
+  const mcpServerName = String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis";
+  if (isProduction(env) && !ingressCfg.routerChecks) {
+    log("GAS_ROUTER_CHECKS is off: rules only. The router's checks are strongly recommended in production.");
+  }
+  const outsideServers = outsideServersFromEnv(env);
+  const outside = createOutsideMcp({
+    servers: outsideServers,
+    env,
+    routerChecks: ingressCfg.routerChecks ? createRouterChecks(routerChecksConfig(env)) : null,
+    isTainted,
+    emit: (kind, record) =>
+      emitDurable({
+        sqliteSink: sink,
+        fallbackSink: fallback,
+        event: kind === "call" ? buildOutsideCallEvent(identity, record) : buildOutsideToolsEvent(identity, record),
+      }),
+    log,
+  });
+  const outsideReady = outsideServers.length
+    ? outside
+        .start()
+        .then(() => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`)))
+        .catch((e) => log("outside MCP servers:", e.message || e))
+    : Promise.resolve();
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -534,6 +627,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     // Stamp the current turn's OTEL trace on the tool call so it correlates with
     // the turn's llm.request (the proxy's traceState is in-process here).
     const trace = infProxy.traceState.ensure();
+    await awaitChecks();
     mintTurnIfNeeded(currentTurn);
     const call = identity.forCall();
     return withCatalogBind(
@@ -670,6 +764,13 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         }, null, 2) }],
       };
     });
+    for (const t of outside.offered()) {
+      const description = t.withdrawn ? "[withdrawn by GAS: its definition changed after it was offered; calls are refused]" : t.description;
+      mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args) => {
+        await ensureSession();
+        return outside.call(t.offered, args);
+      });
+    }
     return mcp;
   }
 
@@ -706,6 +807,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const bodyBuf = Buffer.concat(chunks);
+      await outsideReady;
       const mcp = makeMcpServer();
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       let body;
@@ -726,6 +828,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   async function close() {
     deviceSampler.stop();
     approver?.close();
+    await outside.close();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
@@ -742,6 +845,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, deviceSampler,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
+    outsideReady: () => outsideReady,
   };
 }
 

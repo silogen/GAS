@@ -40,13 +40,14 @@ import {
   buildLlmSessionEnd,
   buildLlmRequest,
   buildLlmIngress,
+  buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
 import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
 import { createIngressScreen } from "./ingress_screen.js";
-import { ingressConfig } from "../../shared/ingress.js";
+import { ingressConfig, stripUngovernedTools } from "../../shared/ingress.js";
 import { isProduction } from "../../shared/gas_profile.js";
 
 function parseJsonEnv(v) {
@@ -68,6 +69,8 @@ function parseJsonEnv(v) {
  *   sink?: object|null,                 // share a sink (unified gateway); else owns one
  *   onTurnClassified?: ((session: string, turn: number, cls: object) => void|Promise<void>)|null,
  *   onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
+ *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
+ *   onIngressClassified?: ((record: object) => void)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
@@ -78,6 +81,8 @@ export function createInferenceProxy({
   sink = null,
   onTurnClassified = null,
   onIngress = null,
+  onIngressCheck = null,
+  onIngressClassified = null,
   onAuditedRequest = null,
   lineageOf = null,
   harnessOf = null,
@@ -156,7 +161,12 @@ export function createInferenceProxy({
         cfg: ingressCfg,
         env,
         onIngress,
+        onCheck: onIngressCheck,
         emit: (record, { identity: who, trace, lineage }) => theSink.emit(buildLlmIngress(who, trace, record, lineage)),
+        emitClassified: (record, { identity: who, trace, lineage }) => {
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage));
+          onIngressClassified?.(record);
+        },
       })
     : null;
 
@@ -218,11 +228,17 @@ export function createInferenceProxy({
     const newTurn = Boolean(reqBody && isNewUserTurn(reqBody));
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
 
+    // MCP tools the gateway does not serve are taken out of what the model is
+    // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
+    // servers reach it only through the gateway's own tools.
+    let forwardBuf = bodyBuf;
+    const toolsRemoved = ingressCfg.stripUngoverned && reqBody ? stripUngovernedTools(reqBody, ingressCfg.mcpServerName) : [];
+    if (toolsRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+
     // Tool results are screened before the turn is classified or the request
     // routed: a result that taints narrows the session first, and a withheld
     // one never goes upstream. A taint that could not be applied stops the
     // request here.
-    let forwardBuf = bodyBuf;
     if (ingress && reqBody) {
       try {
         const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage() });
@@ -332,6 +348,7 @@ export function createInferenceProxy({
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
         lineage: requestLineage(),
+        toolsRemoved,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -399,6 +416,7 @@ export function createInferenceProxy({
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),
+      toolsRemoved,
     });
   }
 
@@ -462,6 +480,11 @@ export function createInferenceProxy({
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),
+    /** Harness tool names whose results are the user's side from now on
+     *  (a trusted outside server's tools, once the gateway has listed them). */
+    trustTools: (names) => {
+      for (const n of names) ingressCfg.workspaceTools.add(n);
+    },
   };
 }
 
