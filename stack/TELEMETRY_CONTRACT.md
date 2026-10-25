@@ -738,7 +738,7 @@ fields when a lease is bound, and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default `mcp__axis__run`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run` and `mcp__axis__session_info`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 64 KiB pieces); `truncated` when the result was longer |

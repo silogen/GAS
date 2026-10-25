@@ -6,11 +6,12 @@
 // and a tool's answer is not one of them, so the only power an answer gets over
 // authority is to narrow it. Two things decide what a result does:
 //
-//   source class  where the bytes came from. The workspace tools (the gateway's
-//                 run, by default) return the user's own repo and command
-//                 output. Anything else (another MCP server, a Q&A service, a
-//                 web fetch) is outside content: it taints the session whatever
-//                 a detector says about it.
+//   source class  where the bytes came from. The workspace tools (by default
+//                 the gateway's own: run returns the user's repo and command
+//                 output, session_info the gateway's session record). Anything
+//                 else (another MCP server, a Q&A service, a web fetch) is
+//                 outside content: it taints the session whatever a detector
+//                 says about it.
 //   consult       DefenseClaw on the text. block or HIGH/CRITICAL withholds the
 //                 bytes from the model and taints the session; confirm, no
 //                 answer from a fail-closed consult, or text past the scan
@@ -23,7 +24,7 @@ import { createHash } from "node:crypto";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
-export const DEFAULT_WORKSPACE_TOOLS = Object.freeze(["mcp__axis__run"]);
+export const DEFAULT_WORKSPACE_TOOLS = Object.freeze(["mcp__axis__run", "mcp__axis__session_info"]);
 
 /** Consult classes that keep a result from the model. */
 export const WITHHOLD_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);

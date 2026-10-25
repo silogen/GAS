@@ -78,8 +78,9 @@ test("toolResults: a result with no matching tool_use has no tool", () => {
 });
 
 test("sourceClass: the workspace tools are workspace; any other tool, or none, is outside", () => {
-  const ws = new Set(["mcp__axis__run"]);
+  const ws = ingressConfig({}).workspaceTools;
   assert.equal(sourceClass("mcp__axis__run", ws), SOURCE_CLASS.workspace);
+  assert.equal(sourceClass("mcp__axis__session_info", ws), SOURCE_CLASS.workspace, "the gateway's own session record");
   assert.equal(sourceClass("mcp__qa__ask", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass(null, ws), SOURCE_CLASS.outside);
 });
@@ -147,7 +148,7 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.equal(ingressConfig({ GAS_INGRESS: "on" }).enabled, true);
   assert.equal(ingressConfig({ GAS_INGRESS: "off" }, { production: true }).enabled, false);
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
-  assert.deepEqual([...ingressConfig({}).workspaceTools], ["mcp__axis__run"]);
+  assert.deepEqual([...ingressConfig({}).workspaceTools], ["mcp__axis__run", "mcp__axis__session_info"]);
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);
