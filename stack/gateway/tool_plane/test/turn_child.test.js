@@ -17,6 +17,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
 import { commitLineageStart, commitTurnChild } from "../broker.js";
+import { mintTurnChild } from "../turn_lease.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
 
@@ -39,7 +40,7 @@ async function withRoot(fn) {
   }
 }
 
-function classify(sink, { session, turn, envelope, category, approval }) {
+function classify(sink, { session, turn, envelope, category, approval, egress }) {
   sink.emit({
     event: "llm.turn_classified",
     time: 1,
@@ -48,6 +49,7 @@ function classify(sink, { session, turn, envelope, category, approval }) {
     envelope,
     category: category ?? null,
     approval: approval ?? "allow",
+    ...(egress ? { egress } : {}),
   });
 }
 
@@ -61,10 +63,23 @@ test("proxy classification is read back from the ledger by (session, turn)", asy
     classify(sink, { session: "turn-sess", turn: 1, envelope: "ReadOnly", category: "Investigation" });
     classify(sink, { session: "turn-sess", turn: 2, envelope: "WriteCapable", category: "Remediation", approval: "require_approval" });
     assert.deepEqual(sink.latestTurnEnvelope("turn-sess", 1), {
-      envelope: "ReadOnly", category: "Investigation", approval: "allow",
+      envelope: "ReadOnly", category: "Investigation", approval: "allow", egress: [],
     });
     assert.equal(sink.latestTurnEnvelope("turn-sess", 2).envelope, "WriteCapable");
     assert.equal(sink.latestTurnEnvelope("turn-sess", 99), null);
+  });
+});
+
+test("a classified turn's egress is read back from the ledger and lands on the minted child", async () => {
+  const github = [{ audience: "github", scopes: ["repo.push"] }];
+  await withRoot(({ sink, identity }) => {
+    classify(sink, { session: "turn-sess", turn: 1, envelope: "WriteCapable", category: "Publish", approval: "require_approval", egress: github });
+    assert.deepEqual(sink.latestTurnEnvelope("turn-sess", 1).egress, github);
+    const r = mintTurnChild({ sink, identity, turn: 1, env: {}, approver: "ops" });
+    assert.equal(r.minted, true);
+    assert.equal(r.envelope, "WriteCapable");
+    assert.deepEqual(r.lease.egress, github);
+    assert.deepEqual(identity.lineage.egress, github);
   });
 });
 

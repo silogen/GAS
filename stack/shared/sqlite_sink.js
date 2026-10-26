@@ -773,8 +773,8 @@ export class SqliteSink {
    * Read the latest per-turn classification the inference proxy proposed for
    * (session, turn) — the ledger seam that carries the turn's envelope from the
    * plane that sees the prompt to the plane that admits tool calls. Returns
-   * { envelope, category, approval } or null when no proposal exists (the
-   * connector then fails closed to the narrowest policy). Never throws.
+   * { envelope, category, approval, egress } or null when no proposal exists
+   * (the connector then fails closed to the narrowest policy). Never throws.
    */
   latestTurnEnvelope(session, turn) {
     if (!this.#db || !session) return null;
@@ -793,6 +793,7 @@ export class SqliteSink {
         envelope: parsed.envelope ?? null,
         category: parsed.category ?? null,
         approval: parsed.approval ?? null,
+        egress: Array.isArray(parsed.egress) ? parsed.egress : [],
       };
     } catch {
       return null;

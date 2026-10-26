@@ -140,6 +140,7 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     envelope: classification.envelope ?? "ReadOnly",
     category: classification.category ?? null,
     approval: classification.approval ?? "allow",
+    egress: Array.isArray(classification.egress) ? classification.egress : [],
     scores_digest: classification.scores_digest ?? null,
     source: classification.source ?? null,
     task_digest: classification.task_digest ?? null,

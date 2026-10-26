@@ -36,7 +36,7 @@ test("TurnEnvelopeState matches the SqliteSink.latestTurnEnvelope shape", () => 
   assert.equal(st.latestTurnEnvelope("s", 1), null);
   st.set("s", 1, { envelope: "ExecuteLocal", category: "Testing", approval: "allow" });
   assert.deepEqual(st.latestTurnEnvelope("s", 1), {
-    envelope: "ExecuteLocal", category: "Testing", approval: "allow",
+    envelope: "ExecuteLocal", category: "Testing", approval: "allow", egress: [],
   });
   assert.equal(st.latestTurnEnvelope("s", 2), null);
   assert.equal(st.source()("s", 1).envelope, "ExecuteLocal");
@@ -54,6 +54,22 @@ test("mintTurnChild with an in-memory source mints the same as the ledger source
     assert.equal(identity.lineage.lease_id, r.lease.lease_id);
     assert.equal(identity.lineage.envelope, "WriteCapable");
   });
+});
+
+test("a classified Publish turn keeps the catalog row's egress on its lease; held, it gets none", async () => {
+  const github = [{ audience: "github", scopes: ["repo.push"] }];
+  for (const approver of ["ops", null]) {
+    await withRoot(({ sink, identity }) => {
+      const mem = new TurnEnvelopeState();
+      mem.set("u", 1, { envelope: "WriteCapable", category: "Publish", approval: "require_approval", egress: github });
+      const r = mintTurnChild({ sink, identity, turn: 1, envelopeSource: mem.source(), approver });
+      assert.equal(r.minted, true);
+      assert.equal(r.held, approver === null);
+      assert.equal(r.envelope, approver ? "WriteCapable" : "ReadOnly");
+      assert.deepEqual(r.lease.egress, approver ? github : []);
+      assert.deepEqual(identity.lineage.egress, approver ? github : []);
+    });
+  }
 });
 
 test("in-memory source: WriteCapable without an approver is downgraded to a minted ReadOnly child", async () => {

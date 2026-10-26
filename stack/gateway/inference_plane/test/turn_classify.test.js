@@ -138,5 +138,9 @@ test("buildTurnClassified never carries prompt text; carries envelope + turn", (
   assert.equal(ev.envelope, "ExecuteLocal");
   assert.equal(ev.approval, "allow");
   assert.equal(ev.scores_digest, "sha256:x");
+  assert.deepEqual(ev.egress, []);
   assert.equal(JSON.stringify(ev).includes("prompt"), false);
+  const github = [{ audience: "github", scopes: ["repo.push"] }];
+  const pub = buildTurnClassified(identity, { turn: 4 }, { envelope: "WriteCapable", category: "Publish", egress: github });
+  assert.deepEqual(pub.egress, github);
 });

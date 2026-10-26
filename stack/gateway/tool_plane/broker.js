@@ -385,9 +385,10 @@ export function commitRunAdmit(sink, args) {
  * the broker GRANTS, and it derives the approval requirement from the ENVELOPE
  * itself (it does NOT trust the proposal plane's `approval` field): WriteCapable
  * requires an explicit `approver`; without one the turn is DOWNGRADED to ReadOnly
- * (fail-closed) but still minted, so every turn has its own attributable lease at
- * the GRANTED envelope. The policy digest is computed (and H0-verified) for the
- * effective envelope here — a stale/forged caller digest is never trusted. A
+ * (fail-closed) and minted without its egress claim, so every turn has its own
+ * attributable lease at the GRANTED envelope. The policy digest is computed (and
+ * H0-verified) for the effective envelope here — a stale/forged caller digest is
+ * never trusted. A
  * revoked/draining root makes the mint fail parent_not_active (the cascade),
  * which holds the turn.
  *
@@ -430,7 +431,7 @@ export function commitTurnChild(sink, {
     parent_lease_id: parent,
     envelope: sel.envelope,
     policy_digest: sel.policyDigest,
-    egress,
+    egress: held ? [] : egress,
   });
   if (!mint?.ok) {
     return {

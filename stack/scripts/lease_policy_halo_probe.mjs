@@ -19,6 +19,9 @@
 //   WriteCapable   With an approver, a Remediation turn runs under the
 //                  WriteCapable policy, which AXIS loads: it writes its
 //                  workspace and nothing outside it.
+//   turn egress    A turn classified to a catalog row with a github egress
+//                  claim (a copy of the catalog gives Remediation one) keeps
+//                  the claim on its lease when approved, and has none when held.
 //   network        Neither a lease without egress nor a WriteCapable lease with
 //                  a github egress claim (minted in the ledger before the
 //                  session starts and presented as AXIS_LEASE_ID, as a harness
@@ -29,7 +32,7 @@
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectTcp, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -37,6 +40,7 @@ import { fileURLToPath } from "node:url";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
@@ -167,6 +171,35 @@ await withGateway(
   },
 );
 rmSync(outside, { force: true });
+
+console.log("== A classified turn keeps its catalog row's egress claim, only when granted");
+const catalogDir = mkdtempSync(join(tmpdir(), "lease-policy-catalog-"));
+try {
+  const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  catalog.rows.find((row) => row.label === "Remediation").egress = [{ audience: "github", scopes: ["repo.push"] }];
+  writeFileSync(join(catalogDir, "catalog.json"), JSON.stringify(catalog));
+  for (const approver of ["lease-policy-probe", null]) {
+    const extra = {
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "keyword",
+      AXIS_CATALOG: join(catalogDir, "catalog.json"),
+      ...(approver ? { GATEWAY_APPROVER: approver } : {}),
+    };
+    await withGateway(approver ? "turn-egress" : "turn-egress-held", extra, async ({ gw }) => {
+      await gw.classifyRequest(newTurn("fix the bug and apply the patch"));
+      const r = await gw.runTool("true");
+      const lease = gw.sink.leases().get(r.event.lease_id);
+      const github = Boolean(lease?.egress?.some((e) => e.audience === "github"));
+      if (approver) {
+        check(lease?.envelope === ENVELOPE.WriteCapable && github, `approved: the WriteCapable lease carries the github claim (${lease?.envelope}, github=${github})`);
+      } else {
+        check(lease?.envelope === ENVELOPE.ReadOnly && !github, `held: the downgraded ReadOnly lease carries no claim (${lease?.envelope}, github=${github})`);
+      }
+    });
+  }
+} finally {
+  rmSync(catalogDir, { recursive: true, force: true });
+}
 
 console.log("== Network blocked for every lease, egress claim or not");
 let connections = 0;
