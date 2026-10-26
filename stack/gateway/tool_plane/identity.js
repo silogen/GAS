@@ -120,8 +120,8 @@ export class SessionIdentity {
       this.lineage.campaign_id = lease.parent_lease_id ?? lease.lease_id;
     }
     // Acting policy follows the bound lease's envelope. A row without one (root /
-    // legacy) leaves envelope null → the connector falls back to its default
-    // policy; a classified child carries its capability class here.
+    // legacy) leaves envelope null → the call runs under ReadOnly; a classified
+    // child carries its capability class here.
     if (lease.envelope !== undefined && lease.envelope !== null) {
       this.lineage.envelope = lease.envelope;
     }

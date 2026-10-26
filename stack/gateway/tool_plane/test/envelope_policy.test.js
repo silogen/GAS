@@ -16,6 +16,7 @@ import {
   policyForEnvelope,
   policyPathForEnvelope,
   selectPolicyForEnvelope,
+  selectPolicyForLease,
   verifyEnvelopePolicyDigest,
 } from "../../../shared/envelope_policy.js";
 import { NETWORK_MODE } from "../../../shared/network_mode.js";
@@ -91,6 +92,42 @@ test("gateway-only selects pinned *-gateway.yaml for each envelope", () => {
   assert.match(fail.policy.replaceAll("\\", "/"), /axis-policy-readonly\.yaml$/);
   assert.equal(fail.policy.includes("-gateway.yaml"), false);
   assert.equal(fail.verified, true);
+});
+
+test("a lease without an envelope runs under ReadOnly, never AXIS_POLICY", () => {
+  const env = { AXIS_POLICY: join(HALO, "axis-policy-native.yaml") };
+  for (const lineage of [{ envelope: null }, {}, null]) {
+    const sel = selectPolicyForLease(lineage, env);
+    assert.equal(sel.policy, policyPathForEnvelope(ENVELOPE.ReadOnly, env));
+    assert.equal(sel.envelope, ENVELOPE.ReadOnly);
+    assert.equal(sel.verified, true);
+    assert.equal(sel.policyDigest, verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env).actual);
+  }
+});
+
+test("a lease whose policy fails its pin gets ReadOnly; with ReadOnly failing too it gets none", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "env-pol-lease-"));
+  try {
+    for (const f of ["axis-policy-readonly.yaml", "axis-policy-readonly.digest", "axis-policy-execlocal.digest"]) {
+      await copyFile(join(HALO, f), join(dir, f));
+    }
+    await writeFile(join(dir, "axis-policy-execlocal.yaml"), "version: 1\nname: tampered\n");
+    const env = { AXIS_POLICY_DIR: dir, AXIS_POLICY: join(HALO, "axis-policy-native.yaml") };
+    const narrowed = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal }, env);
+    assert.equal(narrowed.policy, join(dir, "axis-policy-readonly.yaml"));
+    assert.equal(narrowed.envelope, ENVELOPE.ReadOnly);
+    assert.equal(narrowed.verified, false);
+
+    await writeFile(join(dir, "axis-policy-readonly.yaml"), "version: 1\nname: tampered\n");
+    for (const lineage of [{ envelope: ENVELOPE.ExecuteLocal }, { envelope: null }]) {
+      const none = selectPolicyForLease(lineage, env);
+      assert.equal(none.policy, null);
+      assert.equal(none.policyDigest, null);
+      assert.equal(none.verified, false);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a missing pin is a skipped abort when required (default)", async () => {

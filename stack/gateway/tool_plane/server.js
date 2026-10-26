@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
 import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
@@ -54,12 +54,12 @@ import {
 } from "../../shared/state_namespace.js";
 import {
   ENVELOPE,
-  selectPolicyForEnvelope,
+  policyDir,
+  selectPolicyForLease,
 } from "../../shared/envelope_policy.js";
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
-  axisPolicy: axisPolicyArg(process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
   auditDb: process.env.AUDIT_DB || "./audit.db",
 };
 const stateRoot = stateRootFromAuditDb(cfg.auditDb);
@@ -225,32 +225,23 @@ server.tool(
       },
       async ({ resolved, bound }) => {
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
-    // Select the AXIS policy for the acting lease's envelope. Root / legacy
-    // leases carry no envelope → keep the process-default policy (backward
-    // compatible). A classified child runs under its envelope policy, verified
-    // against its committed pin (H0 per policy); a mismatch/miss falls back to
-    // the narrowest default rather than widening.
-    const actingEnvelope = call.lineage.envelope || null;
-    let leasePolicy = cfg.axisPolicy;
-    let deployDir = null;
-    if (actingEnvelope) {
-      // Fail-closed selection: H0-verify the envelope's policy (missing pin is NOT
-      // a silent pass); on any failure fall back to the ReadOnly policy, never to
-      // the broad default. policy_digest reflects the policy actually selected.
-      const sel = selectPolicyForEnvelope(actingEnvelope, process.env, {
-        defaultPolicy: cfg.axisPolicy,
-        networkMode: call.lineage.network_mode,
-      });
-      leasePolicy = sel.policy || cfg.axisPolicy;
-      call.lineage.policy_digest = sel.policyDigest;
-      if (!sel.verified) {
-        log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
-      }
-      // {deploy} only when the EFFECTIVE (verified) envelope is WriteCapable.
-      if (sel.envelope === ENVELOPE.WriteCapable) {
-        deployDir = deployPath(stateRoot, call.lineage.lease_id);
-      }
+    // Every lease runs under its own envelope policy, verified against its
+    // committed pin (H0 per policy; a missing pin is NOT a silent pass). A lease
+    // without an envelope (root / legacy) and any failure get ReadOnly, never a
+    // process-wide default; with no verifiable policy at all the call is refused.
+    // policy_digest reflects the policy actually selected.
+    const sel = selectPolicyForLease(call.lineage, process.env);
+    const leasePolicy = sel.policy;
+    call.lineage.policy_digest = sel.policyDigest;
+    if (!sel.verified) {
+      log(
+        `lease policy unavailable (${call.lineage.envelope ?? "no envelope"}: ${sel.reason}); ` +
+          (leasePolicy ? `using ${sel.envelope}` : "refusing"),
+      );
     }
+    // {deploy} only when the EFFECTIVE (verified) envelope is WriteCapable.
+    const deployDir =
+      sel.envelope === ENVELOPE.WriteCapable ? deployPath(stateRoot, call.lineage.lease_id) : null;
     const sandboxEnv = sandboxEnvAllowlist(process.env, {
       ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
       ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
@@ -296,7 +287,7 @@ server.tool(
     }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
-        `lease=${out.event.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
+        `lease=${out.event.lease_id} envelope=${call.lineage.envelope || "none"} policy=${sel.envelope}: ${command} -> ` +
         `decision=${out.event.decision} outcome=${out.event.outcome} ` +
         `admission=${out.event.admission.decision}`,
     );
@@ -332,7 +323,7 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   log(
-    `connected; session=${identity.session} axis=${cfg.axisBin} policy=${cfg.axisPolicy} ` +
+    `connected; session=${identity.session} axis=${cfg.axisBin} policies=${policyDir(process.env)} ` +
       `audit_db=${cfg.auditDb} admission=${admission.label}`,
   );
 

@@ -42,7 +42,7 @@ import {
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
@@ -64,7 +64,7 @@ import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import {
   ENVELOPE,
-  selectPolicyForEnvelope,
+  selectPolicyForLease,
 } from "../shared/envelope_policy.js";
 import {
   stateRootFromAuditDb,
@@ -99,7 +99,6 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   assertProductionReady(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
-    axisPolicy: axisPolicyArg(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
     auditDb: env.AUDIT_DB || "./audit.db",
     port: Number(env.GATEWAY_PORT || 13400),
     // Hardening for the MCP-over-HTTP tool endpoint (it is a local network
@@ -650,23 +649,20 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       },
       async ({ resolved, bound }) => {
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
-        const actingEnvelope = call.lineage.envelope || null;
-        let leasePolicy = cfg.axisPolicy;
-        let deployDir = null;
-        if (actingEnvelope) {
-          // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
-          // the broad default. {deploy} only when the effective envelope is WriteCapable.
-          const sel = selectPolicyForEnvelope(actingEnvelope, env, {
-            defaultPolicy: cfg.axisPolicy,
-            networkMode: call.lineage.network_mode,
-          });
-          leasePolicy = sel.policy || cfg.axisPolicy;
-          call.lineage.policy_digest = sel.policyDigest;
-          if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
-          if (sel.envelope === ENVELOPE.WriteCapable) {
-            deployDir = deployPath(stateRoot, call.lineage.lease_id);
-          }
+        // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
+        // any failure get ReadOnly; a null policy refuses the call. {deploy} only
+        // when the effective envelope is WriteCapable.
+        const sel = selectPolicyForLease(call.lineage, env);
+        const leasePolicy = sel.policy;
+        call.lineage.policy_digest = sel.policyDigest;
+        if (!sel.verified) {
+          log(
+            `lease policy unavailable (${call.lineage.envelope ?? "no envelope"}: ${sel.reason}); ` +
+              (leasePolicy ? `using ${sel.envelope}` : "refusing"),
+          );
         }
+        const deployDir =
+          sel.envelope === ENVELOPE.WriteCapable ? deployPath(stateRoot, call.lineage.lease_id) : null;
         const sandboxEnv = sandboxEnvAllowlist(env, {
           ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
           ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),

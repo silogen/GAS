@@ -148,9 +148,15 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   return { profile, executor };
 }
 
-/** Where an admitted command runs: the session sandbox, a refusal
- *  (high_assurance without a helper), or `host()` (host AXIS). */
+/** Where an admitted command runs: the session sandbox, a refusal (no
+ *  verified policy for the lease, or high_assurance without a helper), or
+ *  `host()` (host AXIS). */
 export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, host }) {
+  if (!policyPath) {
+    return Promise.resolve(
+      refusedResult("policy_unavailable", "no AXIS policy for this lease matches its pin"),
+    );
+  }
   if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath });
   if (!profile.hostFallback) {
     return Promise.resolve(

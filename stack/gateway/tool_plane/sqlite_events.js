@@ -233,8 +233,8 @@ export function buildToolCall({
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
   // Record the capability class + the AXIS policy digest the call actually ran
-  // under, when the acting lease carries them (classified children). Omitted for
-  // the root / legacy leases that run under the process-default policy.
+  // under. A root / legacy lease has no envelope; its calls carry the digest of
+  // the ReadOnly policy they ran under.
   const envelope = identity.lineage?.envelope ?? null;
   const policyDigest = identity.lineage?.policy_digest ?? null;
   if (envelope) ev.envelope = envelope;

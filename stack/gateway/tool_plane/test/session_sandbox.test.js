@@ -334,11 +334,37 @@ test("profiles: standard falls back to host AXIS, high_assurance never does", as
   assert.deepEqual(sandboxProfile({}), { name: "standard", requireAssurance: null, hostFallback: true });
   assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }).name, "high_assurance");
   const host = async () => ({ code: 0, ran: "host" });
-  assert.equal((await routeExec({ profile: sandboxProfile({}), executor: null }, { host })).ran, "host");
+  const policyPath = "/p/readonly.yaml";
+  assert.equal((await routeExec({ profile: sandboxProfile({}), executor: null }, { host, policyPath })).ran, "host");
   const refused = await routeExec(
     { profile: sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }), executor: null },
-    { host },
+    { host, policyPath },
   );
   assert.equal(refused.code, SANDBOX_REFUSED_CODE);
   assert.match(refused.stderr, /no_sandbox/);
+});
+
+test("a call without a verified policy is refused before the sandbox or host AXIS", async () => {
+  let hostRuns = 0;
+  const host = async () => {
+    hostRuns += 1;
+    return { code: 0 };
+  };
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  for (const executorOrNull of [null, ex]) {
+    for (const policyPath of [null, undefined, ""]) {
+      const r = await routeExec(
+        { profile: sandboxProfile({}), executor: executorOrNull },
+        { command: "true", cwd: workspace, lease: L2, policyPath, host },
+      );
+      assert.equal(r.code, SANDBOX_REFUSED_CODE);
+      assert.match(r.stderr, /policy_unavailable/);
+      const d = classifyToolCall({ admitted: true, result: r, stderrRaw: r.stderrRaw, stdoutRaw: r.stdoutRaw });
+      assert.equal(d.outcome, "sandbox_error");
+    }
+  }
+  assert.equal(hostRuns, 0);
+  assert.equal(calls.length, 0);
 });

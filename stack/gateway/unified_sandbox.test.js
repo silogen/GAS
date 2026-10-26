@@ -9,15 +9,18 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { policyPathForEnvelope } from "../shared/envelope_policy.js";
+import { policyPathForEnvelope, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 
+const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
+const NATIVE = join(HALO, "axis-policy-native.yaml");
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 
 function fakeHelper() {
@@ -42,7 +45,7 @@ function fakeHelper() {
   return { create, calls };
 }
 
-async function withGateway(fn) {
+async function withGateway(fn, extraEnv = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-sbx-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
@@ -54,6 +57,7 @@ async function withGateway(fn) {
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     SANDBOX_SOCKET: join(dir, "helper.sock"),
+    ...extraEnv,
   };
   const helper = fakeHelper();
   const gw = createUnifiedGateway({ env, createSandbox: helper.create });
@@ -97,6 +101,40 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
       { l: b.event.lease_id, r: "session_end" },
     ]);
   });
+});
+
+test("unified + sandbox: with classification off, the root lease runs under ReadOnly, not AXIS_POLICY", async () => {
+  await withGateway(
+    async ({ gw, env, helper }) => {
+      const r = await gw.runTool("ls -la");
+      assert.equal(r.ran, true);
+      assert.equal(r.event.envelope, undefined);
+      const execs = helper.calls.filter((c) => c.op === "exec");
+      assert.equal(execs.length, 1);
+      assert.equal(execs[0].policy, await readFile(policyPathForEnvelope("ReadOnly", env), "utf8"));
+      assert.equal(r.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+    },
+    { LEMON_CLASSIFY: "off", AXIS_POLICY: NATIVE },
+  );
+});
+
+test("unified + sandbox: a call with no policy matching its pin is refused and nothing runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-pol-"));
+  try {
+    await copyFile(join(HALO, "axis-policy-readonly.digest"), join(dir, "axis-policy-readonly.digest"));
+    await writeFile(join(dir, "axis-policy-readonly.yaml"), "version: 1\nname: tampered\n");
+    await withGateway(
+      async ({ gw, helper }) => {
+        const r = await gw.runTool("echo should-not-run");
+        assert.equal(r.event.outcome, "sandbox_error");
+        assert.equal(r.event.policy_digest, undefined);
+        assert.equal(helper.calls.filter((c) => c.op === "exec").length, 0);
+      },
+      { LEMON_CLASSIFY: "off", AXIS_POLICY_DIR: dir, AXIS_POLICY: NATIVE },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("unified + sandbox: a revoked lease is synced back on its refused call, the sandbox stays", async () => {

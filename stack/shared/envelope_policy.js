@@ -115,6 +115,18 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
 }
 
 /**
+ * The policy for the lease making a call. A lease without an envelope (the
+ * root, so every call while turn classification is off) runs under ReadOnly
+ * like an unknown one; no call falls back to a process-wide AXIS_POLICY.
+ * `policy` is null when even ReadOnly fails its pin: refuse the call.
+ */
+export function selectPolicyForLease(lineage, env = process.env) {
+  return selectPolicyForEnvelope(lineage?.envelope ?? null, env, {
+    networkMode: lineage?.network_mode,
+  });
+}
+
+/**
  * H0 for a per-envelope policy: hash the selected file and compare to its pin.
  * Returns { ok, envelope, policyPath, actual, expected, reason }.
  * reason ∈ ok | mismatch | skipped | unavailable (from productionAbortIfDigestMismatch).
