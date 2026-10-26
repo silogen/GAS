@@ -1377,8 +1377,9 @@ apply (`grant.apply`). `shared/authority_log.vectors.json` pins the bytes.
 
 On first open an existing ledger's leases and grants are recorded once as the
 starting snapshot (`op: adopt`, with `legacy_authority_head`, the tip of the
-older `authority_history` chain). A later open with the log emptied or its
-start marker gone is broken, not re-adopted. `authority_history` is still
+older `authority_history` chain). A later open whose start marker is gone, or
+whose log is empty under existing leases or grants, is broken, not re-adopted;
+a started ledger that has minted nothing yet is simply empty. `authority_history` is still
 written for its readers; checkpoints cover `authority_log`.
 
 **STATE vs log.** The lease authority replays the log and compares every row

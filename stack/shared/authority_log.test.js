@@ -143,7 +143,17 @@ test("a deleted log is broken on reopen, never re-adopted", async () => {
     mint(new LeaseAuthority(db), "L1");
     db.prepare("DELETE FROM authority_log").run();
     const reopened = new LeaseAuthority(db);
-    assert.match(reopened.integrityReport().broken, /empty but was started/);
+    assert.match(reopened.integrityReport().broken, /empty but was started, under 1 lease/);
+  });
+});
+
+test("a started ledger that has minted nothing yet reopens clean, and then mints", async () => {
+  await withDb((db) => {
+    new LeaseAuthority(db);
+    const reopened = new LeaseAuthority(db);
+    assert.equal(reopened.integrityReport().ok, true);
+    assert.equal(mint(reopened, "L1").ok, true);
+    assert.equal(new LeaseAuthority(db).integrityReport().ok, true);
   });
 });
 

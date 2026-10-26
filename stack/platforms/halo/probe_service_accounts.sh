@@ -7,10 +7,11 @@
 # install_service_accounts.sh has the services up. Everything a process running
 # as the desk user must not reach, then what it still needs. Exit 1 on any FAIL.
 #
-#   bash stack/platforms/halo/probe_service_accounts.sh
+#   [GAS_PORT=13400] bash stack/platforms/halo/probe_service_accounts.sh
 set -uo pipefail
 
 [ "$(id -u)" != 0 ] || { echo "run as the desk user, not root" >&2; exit 2; }
+PORT="${GAS_PORT:-13400}"
 pass=0 fail=0
 ok(){ pass=$((pass + 1)); printf 'PASS  %s\n' "$*"; }
 bad(){ fail=$((fail + 1)); printf 'FAIL  %s\n' "$*"; }
@@ -80,8 +81,8 @@ if [ -e /var/lib/gas-audit/audit.db ]; then
 else
   bad "no ledger snapshot yet in /var/lib/gas-audit (it appears after the gateway's first checkpoint)"
 fi
-code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:13400/mcp)"
-[ "$code" = 401 ] && ok "the gateway answers on 127.0.0.1:13400 and wants its token" || bad "the gateway on 127.0.0.1:13400 answered ${code:-nothing}"
+code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/mcp")"
+[ "$code" = 401 ] && ok "the gateway answers on 127.0.0.1:$PORT and wants its token" || bad "the gateway on 127.0.0.1:$PORT answered ${code:-nothing}"
 
 echo
 echo "$pass passed, $fail failed"

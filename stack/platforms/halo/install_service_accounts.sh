@@ -12,11 +12,13 @@
 #     --desk-user <user> --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
-#     [--promote <old AUDIT_DB>] [--env KEY=VALUE]...
+#     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]...
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
 # copies this stack. Re-run it to update; it keeps the ledger and tokens.
+# --port is the gateway's loopback port, --defenseclaw-port DefenseClaw's API
+# (its guardrail proxy takes the next port); all must be free.
 #
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
@@ -63,7 +65,7 @@ uninstall(){
 }
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
-TPM_HANDLE=0x81010021
+TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970
 APPROVERS=() EXTRA_ENV=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -78,6 +80,8 @@ while [ $# -gt 0 ]; do
     --defenseclaw) DC_TOOLS="$2"; shift 2 ;;
     --no-defenseclaw) NO_DC=1; shift ;;
     --approver) APPROVERS+=("$2"); shift 2 ;;
+    --port) GW_PORT="$2"; shift 2 ;;
+    --defenseclaw-port) DC_API_PORT="$2"; shift 2 ;;
     --promote) PROMOTE="$2"; shift 2 ;;
     --env) EXTRA_ENV+=("$2"); shift 2 ;;
     *) die "unknown option $1 (see the header of $0)" ;;
@@ -118,6 +122,9 @@ for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
   [ "$u" != "$DESK_USER" ] || die "--approver $u: the desk user's processes would approve their own turns"
 done
 [ -z "$PROMOTE" ] || [ -s "$PROMOTE" ] || die "no ledger at $PROMOTE"
+for p in "$GW_PORT" "$DC_API_PORT"; do
+  [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1024 ] && [ "$p" -lt 65535 ] || die "port $p: want 1025-65534"
+done
 
 say "accounts"
 getent group gas-users >/dev/null || groupadd --system gas-users
@@ -134,6 +141,13 @@ usermod -aG gas-users,gas-audit "$DESK_USER"
 
 say "stopping the services while their files change"
 systemctl stop gas-gateway.service gas-sandbox.service gas-policy.service 2>/dev/null || true
+ports=("$GW_PORT")
+[ "$NO_DC" = 1 ] || ports+=("$DC_API_PORT" "$((DC_API_PORT + 1))")
+for p in "${ports[@]}"; do
+  if held="$(ss -ltnpH "sport = :$p" 2>/dev/null)" && [ -n "$held" ]; then
+    die "port $p is in use: $held (pick another with --port / --defenseclaw-port)"
+  fi
+done
 
 say "code in $OPT (root-owned, read-only)"
 rm -rf "$OPT.new"
@@ -182,7 +196,7 @@ if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/de
   echo "AUDIT_DB=$VAR/audit.db"
   echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
   echo "GATEWAY_BIND=127.0.0.1"
-  echo "GATEWAY_PORT=13400"
+  echo "GATEWAY_PORT=$GW_PORT"
   echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
   echo "SANDBOX_PROFILE=high_assurance"
   echo "LEDGER_SIGNER=tpm"
@@ -192,7 +206,7 @@ if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/de
   echo "LEDGER_WITNESS_URL=$WITNESS_URL"
   echo "LEDGER_WITNESS_PUBKEY_FILE=$ETC/witness-key.pub.pem"
   if [ "$NO_DC" = 0 ]; then
-    echo "DEFENSECLAW_URL=http://127.0.0.1:18970"
+    echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$ETC/defenseclaw.token"
   else
     echo "GAS_POLICY_AUTHORITY=amd"
@@ -230,7 +244,8 @@ install -d -o gas -g gas-audit -m 2750 "$AUDIT"
 if [ "$NO_DC" = 0 ]; then
   say "DefenseClaw for gas-policy in $POLICY"
   install -d -o gas-policy -g gas-policy -m 0700 "$POLICY"
-  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" bash "$OPT/stack/platforms/halo/start_defenseclaw.sh" --write-config
+  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" DC_PORT="$DC_API_PORT" DC_GUARDRAIL_PORT="$((DC_API_PORT + 1))" \
+    bash "$OPT/stack/platforms/halo/start_defenseclaw.sh" --write-config
   chown gas-policy:gas-policy "$POLICY/home"
   chown -R root:gas-policy "$POLICY/policies" "$POLICY/config.yaml"
   chmod -R u+rwX,g+rX,g-w,o-rwx "$POLICY/policies"; chmod 0640 "$POLICY/config.yaml"
@@ -334,7 +349,7 @@ systemctl enable --now gas-sandbox.service
 [ "$NO_DC" = 1 ] || systemctl enable --now gas-policy.service
 systemctl enable --now gas-gateway.service
 for _ in $(seq 1 150); do
-  curl -s -m 1 -o /dev/null "http://127.0.0.1:13400/mcp" && break
+  curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" && break
   systemctl is-active --quiet gas-gateway.service || break
   sleep 0.2
 done
@@ -343,9 +358,9 @@ systemctl --no-pager --lines=8 status gas-gateway.service || true
 cat <<EOF
 
 GAS runs as protected services (GAS_LAYOUT=system).
-  gateway     http://127.0.0.1:13400    logs: journalctl -u gas-gateway -f
+  gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
   /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it)
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
-  check it    as $DESK_USER: bash $OPT/stack/platforms/halo/probe_service_accounts.sh
+  check it    as $DESK_USER: GAS_PORT=$GW_PORT bash $OPT/stack/platforms/halo/probe_service_accounts.sh
 EOF

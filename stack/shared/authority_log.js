@@ -407,13 +407,19 @@ export class AuthorityFold {
 /**
  * First open with this log: record every existing lease and grant once, as
  * the starting snapshot, anchored to the older chain's tip. A later open
- * whose log is missing or whose start marker is gone is broken, not re-adopted.
+ * whose start marker is gone, or whose log is empty under leases or grants it
+ * would have recorded, is broken, not re-adopted. A started ledger that has
+ * minted nothing yet is empty and fine; deleting its witnessed history is the
+ * checkpoints' and the witness's to find.
  */
 export function startAuthorityLog(db, log) {
   const meta = db.prepare("SELECT value FROM ledger_meta WHERE key = 'l4_started'").get();
   const count = db.prepare("SELECT COUNT(*) AS n FROM authority_log").get().n;
   if (meta) {
-    return count === 0 ? { broken: "authority_log is empty but was started" } : { broken: null };
+    if (count > 0) return { broken: null };
+    const rows = (t) => (tableExists(db, t) ? db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n : 0);
+    const unlogged = rows("leases") + rows("publish_grants");
+    return unlogged ? { broken: `authority_log is empty but was started, under ${unlogged} lease and grant rows` } : { broken: null };
   }
   if (count > 0) return { broken: "authority_log has records but no start marker" };
   const legacyTip = tableExists(db, "authority_history")
