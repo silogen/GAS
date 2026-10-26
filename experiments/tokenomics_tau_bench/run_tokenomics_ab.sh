@@ -31,6 +31,7 @@
 #                               embedding classify is never starved (otherwise it
 #                               times out and fails open to local).
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CSI="$(cd "$HERE/../../stack" && pwd)"

@@ -21,6 +21,7 @@
 # Usage: AXIS_POLICY=... bash scripts/admission_demo.sh [workdir]
 # Not part of run_integration.sh, so Halo RUN_CC=0 stays 13/0.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/.." && pwd)"
 command -v node >/dev/null 2>&1 || { echo "[admission] FATAL: node not on PATH" >&2; exit 2; }

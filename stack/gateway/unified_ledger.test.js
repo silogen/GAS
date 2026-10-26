@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -17,6 +17,7 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { ensureLedgerId } from "../shared/ledger_checkpoint.js";
 import { writeSoftwareKey } from "../shared/ledger_signer.js";
+import { writeTombstone } from "../shared/ledger_tombstone.js";
 import { WitnessStore } from "../witness/store.js";
 import { enroll } from "../witness/core.js";
 import { createWitness } from "../witness/witnessd.mjs";
@@ -108,6 +109,42 @@ test("a lease row edited while the gateway runs blocks the next call as ledger_s
     assert.ok(reported.some((r) => JSON.parse(r.data).field === "lease_epoch"));
   } finally {
     await gw.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a gateway refuses a ledger path that moved to another writer", () => {
+  const dir = mkdtempSync(join(tmpdir(), "unified-ledger-moved-"));
+  try {
+    const auditDb = join(dir, "audit.db");
+    writeTombstone(auditDb, { moved_to: "/var/lib/gas/audit.db", at: 1793000000, by: "promote_ledger" });
+    const env = { AUDIT_DB: auditDb, GAS_POLICY_AUTHORITY: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), LEMON_CLASSIFY: "off" };
+    assert.throws(() => createUnifiedGateway({ env, exec: okExec }), /moved to \/var\/lib\/gas\/audit\.db .* fenced/);
+    assert.match(readFileSync(auditDb, "utf8"), /^GAS-LEDGER-MOVED/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the /mcp token comes from GATEWAY_MCP_TOKEN_FILE or the service's credential", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "unified-mcp-token-"));
+  const base = { GAS_POLICY_AUTHORITY: "none", AXIS_WORKSPACE: dir, AXIS_STATE_ROOT: join(dir, "state"), LEMON_CLASSIFY: "off" };
+  try {
+    writeFileSync(join(dir, "token"), "from-file\n");
+    const fromFile = createUnifiedGateway({ env: { ...base, AUDIT_DB: join(dir, "a.db"), GATEWAY_MCP_TOKEN_FILE: join(dir, "token") }, exec: okExec });
+    assert.equal(fromFile.cfg.mcpToken, "from-file");
+    assert.equal(fromFile.cfg.mcpTokenMinted, false);
+    await fromFile.close();
+
+    mkdirSync(join(dir, "creds"));
+    writeFileSync(join(dir, "creds", "mcp-token"), "from-credential");
+    const fromCredential = createUnifiedGateway({ env: { ...base, AUDIT_DB: join(dir, "b.db"), CREDENTIALS_DIRECTORY: join(dir, "creds") }, exec: okExec });
+    assert.equal(fromCredential.cfg.mcpToken, "from-credential");
+    await fromCredential.close();
+
+    writeFileSync(join(dir, "empty"), "\n");
+    assert.throws(() => createUnifiedGateway({ env: { ...base, AUDIT_DB: join(dir, "c.db"), GATEWAY_MCP_TOKEN_FILE: join(dir, "empty") }, exec: okExec }), /is empty/);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

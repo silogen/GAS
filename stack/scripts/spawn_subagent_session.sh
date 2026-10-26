@@ -30,6 +30,7 @@
 #   (or `source` it to export the env into the current shell)
 
 set -euo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 : "${AUDIT_DB:?set AUDIT_DB (shared ledger)}"

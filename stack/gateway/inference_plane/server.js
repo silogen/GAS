@@ -51,6 +51,7 @@ import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
 
 await applyUpstreamTimeout();
 
@@ -544,6 +545,12 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
+  try {
+    enforceLayout({ env: process.env, component: "lemonade-proxy", userOnly: true });
+  } catch (e) {
+    console.error(e.message || e);
+    process.exit(2);
+  }
   const _default = createInferenceProxy();
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {

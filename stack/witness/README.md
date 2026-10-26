@@ -33,9 +33,11 @@ accepts a checkpoint only if every log extends what it already holds.
 
 Not caught: rows written since the last checkpoint that reached the witness
 (about one interval), and a writer that records false history from now on
-(freeze §7 class 3; needs an independent signer). Until the control plane runs
-under its own service account, the desk user can use the TPM key, so a
-signature says which TPM signed, not that the content is honest.
+(freeze §7 class 3; needs an independent signer). In a single-user run
+(`GAS_LAYOUT=user`) the desk user can use the TPM key, so a signature says
+which TPM signed, not that the content is honest. The installed services
+(SETUP.md, "Protected services") move the key's auth file and the ledger to
+the gateway's own account; then only root on the desk can.
 
 ## Roles
 
@@ -101,7 +103,12 @@ follows is expected; a systemd sleep hook can send it.
 `node scripts/ledger_checkpoint.mjs status` shows the last checkpoint, what the
 witness acknowledged, and STATE vs the authority log. `verify` recomputes every
 log from its rows and compares with the last local and the last witnessed
-checkpoint; it exits 1 on any difference.
+checkpoint; it exits 1 on any difference. With the installed services, point
+`AUDIT_DB` at the snapshot, `/var/lib/gas-audit/audit.db` (group `gas-audit`).
+
+`install_service_accounts.sh --ledger-key <dir>` keeps this key (same key id,
+so the enrollment holds) and moves its auth file into `/etc/gas`, owned by the
+gateway's account; `--promote` moves the ledger itself without changing its id.
 
 ## Alarms
 

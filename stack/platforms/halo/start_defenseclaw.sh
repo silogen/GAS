@@ -15,6 +15,8 @@
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke-prompt   # start, judge sample turn prompts as the admit consult asks, stop if it started it
 #   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
 #   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
+#   bash stack/platforms/halo/start_defenseclaw.sh --write-config  # build the packs and config.yaml; do not start
+#                                       (install_service_accounts.sh, for the gas-policy service)
 #
 # Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
 # DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
@@ -97,25 +99,9 @@ build_packs(){
   echo "$digest"
 }
 
-case "${1:-}" in
-  --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
-  --preflight) preflight; exit $? ;;
-  --check-perms) check_perms; exit $? ;;
-esac
-
-[ -x "$BIN" ] || { echo "defenseclaw-gateway not installed; run ./install.sh" >&2; exit 2; }
-preflight || exit 2
-[ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
-chmod 600 "$TOKEN_FILE"
-
-started=0
-if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-  echo "defenseclaw already running (pid $(cat "$PIDFILE"))"
-else
-  for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
-    ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
-  done
-  digest="$(build_packs)" || exit 2
+write_config(){
+  local digest
+  digest="$(build_packs)" || return 2
   cat > "$DEFENSECLAW_HOME/config.yaml" <<EOF
 config_version: 8
 claw:
@@ -140,6 +126,30 @@ gateway:
   api_bind: 127.0.0.1
   api_port: $DC_PORT
 EOF
+}
+
+case "${1:-}" in
+  --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
+  --preflight) preflight; exit $? ;;
+  --check-perms) check_perms; exit $? ;;
+  --write-config)
+    [ -x "$BIN" ] || { echo "defenseclaw-gateway not installed at $BIN" >&2; exit 2; }
+    preflight && write_config; exit $? ;;
+esac
+
+[ -x "$BIN" ] || { echo "defenseclaw-gateway not installed; run ./install.sh" >&2; exit 2; }
+preflight || exit 2
+[ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
+chmod 600 "$TOKEN_FILE"
+
+started=0
+if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+  echo "defenseclaw already running (pid $(cat "$PIDFILE"))"
+else
+  for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
+    ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
+  done
+  write_config || exit 2
   DEFENSECLAW_GATEWAY_TOKEN="$(cat "$TOKEN_FILE")" HOME="$DEFENSECLAW_HOME/home" \
     setsid "$BIN" >"$LOG" 2>&1 </dev/null &
   echo $! > "$PIDFILE"; started=1

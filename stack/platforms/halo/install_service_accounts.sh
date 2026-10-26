@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# install_service_accounts.sh — run GAS as protected system services (needs sudo).
+# This is GAS_LAYOUT=system (shared/gas_layout.js): nothing running as the desk
+# user can change GAS code, policies, keys or the ledger. Root still can; the
+# witness (stack/witness/README.md) is what catches that.
+#
+#   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
+#     --desk-user <user> --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+#     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
+#     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
+#     [--promote <old AUDIT_DB>] [--env KEY=VALUE]...
+#   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
+#
+# Run it from a checkout you trust, after `npm ci` and the microVM build: it
+# copies this stack. Re-run it to update; it keeps the ledger and tokens.
+#
+# Creates:
+#   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
+#                       node_modules, Node, sandbox-helper, the microVM artifacts,
+#                       DefenseClaw and its rule packs
+#   /etc/gas            root: gateway.env (0600, systemd reads it), sandbox-helper.json,
+#                       ledger-key.auth (gas, 0600; the copy in --ledger-key is removed),
+#                       mcp-token (root:gas-users, 0640), defenseclaw.token (gas, 0600)
+#   /var/lib/gas        gas, 0700: the ledger, wallet, state tree, sandbox state
+#   /var/lib/gas-audit  gas:gas-audit, 2750: read-only ledger snapshots
+#   /var/lib/gas-policy gas-policy, 0700: DefenseClaw's home
+#   accounts            gas (gateway and sandbox helper; joins the kvm and TPM groups),
+#                       gas-policy (DefenseClaw); groups gas-users (may read the /mcp
+#                       token) and gas-audit (may read snapshots), both given to --desk-user
+#   units               gas-sandbox, gas-policy, gas-gateway, and gas-approver
+#                       (install_approver.sh) when --approver is given
+#
+# The sandbox helper runs as gas for now: sync-back swaps directories into the
+# gateway's state tree and the helper checks they belong to its caller. Its own
+# account comes with the per-VM jailer.
+#
+# The ledger key is the one install_ledger_key.sh made, so its key id and the
+# witness enrollment stay. --promote moves an existing single-user ledger in
+# (promote_ledger.sh, freeze §8.6); stop its gateway with Ctrl-C first.
+set -euo pipefail
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STACK="$(cd "$HALO_DIR/../.." && pwd)"
+OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas AUDIT=/var/lib/gas-audit POLICY=/var/lib/gas-policy
+UNITS=/etc/systemd/system
+say(){ printf '\n\033[1;36m[gas-install]\033[0m %s\n' "$*"; }
+die(){ echo "install_service_accounts: $*" >&2; exit 2; }
+
+uninstall(){
+  for u in gas-gateway gas-policy gas-sandbox; do
+    systemctl disable --now "$u.service" 2>/dev/null || true
+    rm -f "$UNITS/$u.service"
+  done
+  systemctl daemon-reload
+  rm -rf "$OPT"
+  echo "removed the gas-gateway, gas-policy and gas-sandbox units and $OPT"
+  echo "kept: $ETC, $VAR (the ledger), $AUDIT, $POLICY, the accounts, and gas-approver if installed"
+}
+
+DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
+TPM_HANDLE=0x81010021
+APPROVERS=() EXTRA_ENV=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --uninstall) uninstall; exit 0 ;;
+    --desk-user) DESK_USER="$2"; shift 2 ;;
+    --ledger-key) LEDGER_KEY="$2"; shift 2 ;;
+    --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
+    --witness-url) WITNESS_URL="$2"; shift 2 ;;
+    --witness-pubkey) WITNESS_PUB="$2"; shift 2 ;;
+    --microvm) MICROVM="$2"; shift 2 ;;
+    --helper) HELPER="$2"; shift 2 ;;
+    --defenseclaw) DC_TOOLS="$2"; shift 2 ;;
+    --no-defenseclaw) NO_DC=1; shift ;;
+    --approver) APPROVERS+=("$2"); shift 2 ;;
+    --promote) PROMOTE="$2"; shift 2 ;;
+    --env) EXTRA_ENV+=("$2"); shift 2 ;;
+    *) die "unknown option $1 (see the header of $0)" ;;
+  esac
+done
+
+# --- what has to be there before anything changes ---
+command -v systemctl >/dev/null || die "systemd is required"
+[ -n "$DESK_USER" ] || die "--desk-user is required"
+id "$DESK_USER" >/dev/null 2>&1 || die "no user $DESK_USER"
+[ "$DESK_USER" != root ] && [ "$DESK_USER" != gas ] || die "--desk-user is the human's login account"
+DESK_HOME="$(getent passwd "$DESK_USER" | cut -d: -f6)"
+TOOLS="$DESK_HOME/halo-toolchain"
+NODE="${NODE:-}"
+[ -n "$NODE" ] && [ -x "$NODE" ] || die 'set NODE to Node 22: sudo NODE="$(command -v node)" bash ...'
+[ "$("$NODE" -p 'Number(process.versions.node.split(".")[0])')" -ge 22 ] || die "NODE must be Node 22 or newer"
+[ -d "$STACK/node_modules/better-sqlite3" ] || die "run npm ci in $STACK first"
+MICROVM="${MICROVM:-$TOOLS/microvm}"
+for f in firecracker vmlinux rootfs.ext4; do
+  [ -s "$MICROVM/$f" ] || die "no $MICROVM/$f (bash stack/platforms/halo/install_microvm.sh, or --microvm)"
+done
+HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
+[ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (cargo build --release in stack/isolation_sandbox, or --helper)"
+[ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
+[ -e /dev/kvm ] || die "/dev/kvm is missing"
+[ -n "$LEDGER_KEY" ] || die "--ledger-key <dir with ledger-key.auth and ledger-key.pub.pem> is required"
+for f in ledger-key.auth ledger-key.pub.pem; do
+  [ -s "$LEDGER_KEY/$f" ] || die "no $LEDGER_KEY/$f (install_ledger_key.sh)"
+done
+[ -n "$WITNESS_URL" ] || die "--witness-url is required"
+[ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
+if [ "$NO_DC" = 0 ]; then
+  DC_TOOLS="${DC_TOOLS:-$TOOLS}"
+  [ -x "$DC_TOOLS/bin/defenseclaw-gateway" ] || die "no DefenseClaw in $DC_TOOLS (install_defenseclaw.sh), or --no-defenseclaw"
+  [ -d "$DC_TOOLS/repos/defenseclaw/policies" ] || die "no DefenseClaw rule packs in $DC_TOOLS/repos/defenseclaw"
+fi
+for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
+  [ "$u" != "$DESK_USER" ] || die "--approver $u: the desk user's processes would approve their own turns"
+done
+[ -z "$PROMOTE" ] || [ -s "$PROMOTE" ] || die "no ledger at $PROMOTE"
+
+say "accounts"
+getent group gas-users >/dev/null || groupadd --system gas-users
+getent group gas-audit >/dev/null || groupadd --system gas-audit
+id gas >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --no-create-home --shell /usr/sbin/nologin gas
+id gas-policy >/dev/null 2>&1 || useradd --system --home-dir "$POLICY" --no-create-home --shell /usr/sbin/nologin gas-policy
+for dev in /dev/kvm /dev/tpmrm0; do
+  [ -e "$dev" ] || continue
+  g="$(stat -c %G "$dev")"
+  if [ "$g" = root ]; then echo "warning: $dev belongs to group root; gas cannot open it" >&2
+  else usermod -aG "$g" gas; fi
+done
+usermod -aG gas-users,gas-audit "$DESK_USER"
+
+say "stopping the services while their files change"
+systemctl stop gas-gateway.service gas-sandbox.service gas-policy.service 2>/dev/null || true
+
+say "code in $OPT (root-owned, read-only)"
+rm -rf "$OPT.new"
+install -d -m 0755 "$OPT.new" "$OPT.new/bin" "$OPT.new/stack" "$OPT.new/microvm"
+tar -C "$STACK" --exclude=./isolation_sandbox/target --exclude=./.git \
+  --exclude='./*.db' --exclude='./*.db-wal' --exclude='./*.db-shm' --exclude='./*.wallet.json' --exclude='./*.state' \
+  -cf - . | tar -C "$OPT.new/stack" --no-same-owner -xf -
+install -m 0755 "$NODE" "$OPT.new/bin/node"
+install -m 0755 "$HELPER" "$OPT.new/bin/sandbox-helper"
+install -m 0755 "$MICROVM/firecracker" "$OPT.new/microvm/firecracker"
+install -m 0644 "$MICROVM/vmlinux" "$OPT.new/microvm/vmlinux"
+install -m 0644 "$MICROVM/rootfs.ext4" "$OPT.new/microvm/rootfs.ext4"
+if [ "$NO_DC" = 0 ]; then
+  install -m 0755 "$DC_TOOLS/bin/defenseclaw-gateway" "$OPT.new/bin/defenseclaw-gateway"
+  install -d -m 0755 "$OPT.new/repos/defenseclaw"
+  cp -r "$DC_TOOLS/repos/defenseclaw/policies" "$OPT.new/repos/defenseclaw/policies"
+fi
+chown -R root:root "$OPT.new"
+chmod -R u+rwX,go+rX,go-w "$OPT.new"
+rm -rf "$OPT.old"
+[ ! -d "$OPT" ] || mv "$OPT" "$OPT.old"
+mv "$OPT.new" "$OPT"
+rm -rf "$OPT.old"
+
+say "config in $ETC"
+install -d -m 0755 "$ETC"
+if [ "$(realpath "$LEDGER_KEY")" = "$ETC" ]; then
+  chown gas:gas "$ETC/ledger-key.auth"; chmod 0600 "$ETC/ledger-key.auth"; chmod 0644 "$ETC/ledger-key.pub.pem"
+else
+  install -o gas -g gas -m 0600 "$LEDGER_KEY/ledger-key.auth" "$ETC/ledger-key.auth"
+  install -m 0644 "$LEDGER_KEY/ledger-key.pub.pem" "$ETC/ledger-key.pub.pem"
+  if cmp -s "$LEDGER_KEY/ledger-key.auth" "$ETC/ledger-key.auth"; then
+    rm -f "$LEDGER_KEY/ledger-key.auth"
+    echo "moved ledger-key.auth into $ETC: with it, $DESK_USER could sign checkpoints with the ledger key"
+  fi
+fi
+install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
+token(){ [ -s "$1" ] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$1"); }
+token "$ETC/mcp-token"; chown root:gas-users "$ETC/mcp-token"; chmod 0640 "$ETC/mcp-token"
+if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/defenseclaw.token"; chmod 0600 "$ETC/defenseclaw.token"; fi
+
+{
+  echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
+  echo "GAS_LAYOUT=system"
+  echo "AXIS_USER=$DESK_USER"
+  echo "AUDIT_DB=$VAR/audit.db"
+  echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
+  echo "GATEWAY_BIND=127.0.0.1"
+  echo "GATEWAY_PORT=13400"
+  echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
+  echo "SANDBOX_PROFILE=high_assurance"
+  echo "LEDGER_SIGNER=tpm"
+  echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
+  echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
+  echo "LEDGER_TPM_PUBKEY_FILE=$ETC/ledger-key.pub.pem"
+  echo "LEDGER_WITNESS_URL=$WITNESS_URL"
+  echo "LEDGER_WITNESS_PUBKEY_FILE=$ETC/witness-key.pub.pem"
+  if [ "$NO_DC" = 0 ]; then
+    echo "DEFENSECLAW_URL=http://127.0.0.1:18970"
+    echo "DEFENSECLAW_TOKEN_FILE=$ETC/defenseclaw.token"
+  else
+    echo "GAS_POLICY_AUTHORITY=amd"
+  fi
+  [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
+  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do echo "$kv"; done
+} > "$ETC/gateway.env.new"
+chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
+
+cat > "$ETC/sandbox-helper.json" <<EOF
+{
+  "control_socket": "/run/gas-sandbox/helper.sock",
+  "state_dir": "$VAR/sandbox/vms",
+  "export_root": "$VAR/sandbox/exports",
+  "workspace_roots": ["$VAR/audit.state"],
+  "require_enforcement": true,
+  "profile": "high_assurance",
+  "backend": {
+    "kind": "firecracker",
+    "firecracker_bin": "$OPT/microvm/firecracker",
+    "kernel": "$OPT/microvm/vmlinux",
+    "kernel_sha256": "$(sha256sum "$OPT/microvm/vmlinux" | cut -d' ' -f1)",
+    "rootfs": "$OPT/microvm/rootfs.ext4",
+    "rootfs_sha256": "$(sha256sum "$OPT/microvm/rootfs.ext4" | cut -d' ' -f1)",
+    "snapshot_template": true
+  }
+}
+EOF
+chmod 0644 "$ETC/sandbox-helper.json"
+
+say "state in $VAR, snapshots in $AUDIT"
+install -d -o gas -g gas -m 0700 "$VAR" "$VAR/sandbox"
+install -d -o gas -g gas-audit -m 2750 "$AUDIT"
+
+if [ "$NO_DC" = 0 ]; then
+  say "DefenseClaw for gas-policy in $POLICY"
+  install -d -o gas-policy -g gas-policy -m 0700 "$POLICY"
+  HALO_TOOLS="$OPT" DEFENSECLAW_HOME="$POLICY" bash "$OPT/stack/platforms/halo/start_defenseclaw.sh" --write-config
+  chown gas-policy:gas-policy "$POLICY/home"
+  chown -R root:gas-policy "$POLICY/policies" "$POLICY/config.yaml"
+  chmod -R u+rwX,g+rX,g-w,o-rwx "$POLICY/policies"; chmod 0640 "$POLICY/config.yaml"
+fi
+
+if [ -n "$PROMOTE" ]; then
+  say "moving the ledger at $PROMOTE in"
+  bash "$OPT/stack/platforms/halo/promote_ledger.sh" "$PROMOTE"
+fi
+
+say "systemd units"
+HARDEN="NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+LimitCORE=0
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelModules=yes"
+
+cat > "$UNITS/gas-sandbox.service" <<EOF
+[Unit]
+Description=GAS session sandbox helper (Firecracker microVMs)
+After=network.target
+
+[Service]
+User=gas
+Group=gas
+RuntimeDirectory=gas-sandbox
+RuntimeDirectoryMode=0700
+Environment=RUST_LOG=info
+ExecStart=$OPT/bin/sandbox-helper --config $ETC/sandbox-helper.json
+Restart=on-failure
+ReadWritePaths=$VAR
+$HARDEN
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if [ "$NO_DC" = 0 ]; then
+cat > "$UNITS/gas-policy.service" <<EOF
+[Unit]
+Description=GAS policy authority (DefenseClaw)
+After=network.target
+
+[Service]
+User=gas-policy
+Group=gas-policy
+Environment=DEFENSECLAW_HOME=$POLICY
+Environment=HOME=$POLICY/home
+LoadCredential=token:$ETC/defenseclaw.token
+ExecStart=/bin/sh $OPT/stack/platforms/halo/defenseclaw_service.sh
+Restart=on-failure
+ReadWritePaths=$POLICY
+ProtectControlGroups=yes
+$HARDEN
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
+
+cat > "$UNITS/gas-gateway.service" <<EOF
+[Unit]
+Description=GAS gateway (inference, /mcp and the ledger)
+Requires=gas-sandbox.service
+$([ "$NO_DC" = 1 ] || echo "Wants=gas-policy.service")
+After=network.target gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
+
+[Service]
+User=gas
+Group=gas
+WorkingDirectory=$VAR
+EnvironmentFile=$ETC/gateway.env
+Environment=PATH=$OPT/bin:/usr/bin:/bin
+LoadCredential=mcp-token:$ETC/mcp-token
+ExecStart=/bin/bash $OPT/stack/gateway/run_unified.sh
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+ReadWritePaths=$VAR $AUDIT
+ProtectControlGroups=yes
+$HARDEN
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+
+if [ "${#APPROVERS[@]}" -gt 0 ]; then
+  say "approver for gas"
+  NODE="$OPT/bin/node" STACK="$OPT/stack" bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
+  systemctl restart gas-approver.service
+fi
+
+say "starting"
+systemctl enable --now gas-sandbox.service
+[ "$NO_DC" = 1 ] || systemctl enable --now gas-policy.service
+systemctl enable --now gas-gateway.service
+for _ in $(seq 1 150); do
+  curl -s -m 1 -o /dev/null "http://127.0.0.1:13400/mcp" && break
+  systemctl is-active --quiet gas-gateway.service || break
+  sleep 0.2
+done
+systemctl --no-pager --lines=8 status gas-gateway.service || true
+
+cat <<EOF
+
+GAS runs as protected services (GAS_LAYOUT=system).
+  gateway     http://127.0.0.1:13400    logs: journalctl -u gas-gateway -f
+  /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it)
+  snapshots   $AUDIT/audit.db (group gas-audit), e.g.
+              AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
+  check it    as $DESK_USER: bash $OPT/stack/platforms/halo/probe_service_accounts.sh
+EOF

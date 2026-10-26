@@ -24,9 +24,16 @@
 // when idle, and one at start, stop and suspend. The witness treats silence
 // after a stop or suspend checkpoint as expected and any other silence as an
 // alarm. Nothing here admits or refuses a tool call; that stays the broker's.
+//
+// With a snapshot directory (the installed services' gas-audit group), a
+// consistent read-only copy of the ledger is written there after a checkpoint
+// at most once per snapshot interval, and after every stop or suspend.
+// Readers use the copy; only the gateway's account opens the live file.
 
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { chmodSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 
 import { GENESIS_PREV } from "./authority_log.js";
 import { canonicalJson } from "./canonical_json.js";
@@ -228,6 +235,10 @@ export class LedgerCheckpointer {
   #auditProblems = [];
   #reported = new Set();
   #unsentReports = [];
+  #snapshotDir = null;
+  #snapshotEveryS = 900;
+  #snapshotAt = -Infinity;
+  #snapshotSeq = 0;
 
   constructor({
     db,
@@ -237,6 +248,8 @@ export class LedgerCheckpointer {
     intervalMs = 60_000,
     heartbeatMs = 300_000,
     auditRowsPerTick = 5_000,
+    snapshotDir = null,
+    snapshotIntervalMs = 900_000,
     log = () => {},
     emit = () => {},
     now = () => Date.now() / 1000,
@@ -253,6 +266,8 @@ export class LedgerCheckpointer {
     this.#intervalMs = intervalMs;
     this.#heartbeatMs = heartbeatMs;
     this.#auditRows = auditRowsPerTick;
+    this.#snapshotDir = snapshotDir || null;
+    this.#snapshotEveryS = snapshotIntervalMs / 1000;
     this.#log = log;
     this.#emit = emit;
     this.#now = now;
@@ -449,7 +464,35 @@ export class LedgerCheckpointer {
     if (this.#halted) return null;
     this.#stmts.insert.run(body.seq, bytes.toString("utf8"), createHash("sha256").update(bytes).digest("hex"), signature, this.#now());
     await this.#submitPending({ force: !timed });
+    const closing = reason === "stop" || reason === "suspend";
+    if (this.#snapshotDir && (closing || this.#now() - this.#snapshotAt >= this.#snapshotEveryS)) {
+      await this.#writeSnapshot(body.seq);
+    }
     return body;
+  }
+
+  /** A consistent copy for readers: one file, rollback journal, group-readable. */
+  async #writeSnapshot(seq) {
+    if (seq === this.#snapshotSeq || this.#halted) return;
+    const tmp = join(this.#snapshotDir, `.audit.db.${process.pid}.tmp`);
+    try {
+      rmSync(tmp, { force: true });
+      await this.#db.backup(tmp);
+      const copy = new Database(tmp);
+      try {
+        copy.pragma("journal_mode = DELETE");
+      } finally {
+        copy.close();
+      }
+      chmodSync(tmp, 0o640);
+      renameSync(tmp, join(this.#snapshotDir, "audit.db"));
+      this.#snapshotSeq = seq;
+      this.#snapshotAt = this.#now();
+    } catch (e) {
+      rmSync(tmp, { force: true });
+      this.#lastError = `snapshot: ${e.message || e}`;
+      this.#log(this.#lastError);
+    }
   }
 
   #syncTiles() {
@@ -648,6 +691,8 @@ export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => 
     intervalMs: Number(env.LEDGER_CHECKPOINT_INTERVAL_MS || 60_000),
     heartbeatMs: Number(env.LEDGER_HEARTBEAT_MS || 300_000),
     auditRowsPerTick: Number(env.LEDGER_AUDIT_ROWS_PER_TICK || 5_000),
+    snapshotDir: String(env.LEDGER_SNAPSHOT_DIR || "").trim() || null,
+    snapshotIntervalMs: Number(env.LEDGER_SNAPSHOT_INTERVAL_MS || 900_000),
     log,
     emit,
   });

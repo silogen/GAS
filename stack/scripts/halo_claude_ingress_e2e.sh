@@ -39,6 +39,7 @@
 #
 #   [GW_ENV=...] [CLAUDE_MODEL=...] bash scripts/halo_claude_ingress_e2e.sh
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"

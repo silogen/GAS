@@ -64,6 +64,14 @@ import {
   tmpPath,
 } from "../../shared/state_namespace.js";
 import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
+
+try {
+  enforceLayout({ env: process.env, component: "axis-mcp", userOnly: true });
+} catch (e) {
+  console.error(e.message || e);
+  process.exit(2);
+}
 
 const standingIntent = stripStandingIntentFlags(process.env);
 

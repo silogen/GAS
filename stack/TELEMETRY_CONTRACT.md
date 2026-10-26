@@ -1417,11 +1417,21 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 | `axis.ledger.witness_refused` | The witness refused a checkpoint: `seq`, `alarm`, `detail`. Submission stops until restart |
 | `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint |
 | `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE` |
+| `axis.gateway.layout` | A gateway started as a program: `layout` (`system` or `user`), `uid`, `code_root`. `user` is a run the desk user could change (`shared/gas_layout.js`) |
+
+**Who can write it.** Under `GAS_LAYOUT=system` (the default; the installed
+services) the ledger belongs to the gateway's own account (`gas`, mode 0600
+in a 0700 directory) and the code, Node and policies to root, so a process
+running as the desk user cannot open or change any of it. Readers get
+`LEDGER_SNAPSHOT_DIR/audit.db`, a consistent copy in rollback-journal mode
+written after a checkpoint at most once per `LEDGER_SNAPSHOT_INTERVAL_MS` and
+after every stop. A ledger moved to a new writer (`promote_ledger.sh`, freeze
+§8.6) leaves a tombstone at its old path; a sink refuses to open it and a
+gateway refuses to start on it.
 
 What this does not cover yet: rows written since the last checkpoint that left
 the desk, a live writer recording false history going forward (writer ≠ signer,
-freeze rung 4), and a desk user who shares the gateway's uid (control-plane
-service accounts).
+freeze rung 4), and root on the desk (the witness catches what root rewrites).
 
 ---
 

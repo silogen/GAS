@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -50,6 +50,8 @@ async function withWorld(fn) {
         witnessPublicKeyPem: world.witnessPub,
         intervalMs: 0,
         heartbeatMs: opts.heartbeatMs ?? 300_000,
+        snapshotDir: opts.snapshotDir ?? null,
+        snapshotIntervalMs: opts.snapshotIntervalMs,
         now: opts.now,
         emit: (name, fields) => {
           events.push({ name, ...fields });
@@ -185,6 +187,41 @@ test("a desk started while the witness is down keeps its witnessed base and send
     await desk.cp.tick("manual");
     assert.equal(reports(), 1);
     assert.equal(desk.cp.health().witnessed_seq, desk.cp.health().last_seq);
+  });
+});
+
+test("readers get a snapshot: written at start, at most once per interval, and at stop", async () => {
+  await withWorld(async (w) => {
+    const snapshots = join(w.dir, "snapshots");
+    mkdirSync(snapshots);
+    const { sink, cp } = w.openDesk({ snapshotDir: snapshots });
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 3);
+    await cp.start();
+    const read = () => {
+      const db = new Database(join(snapshots, "audit.db"), { readonly: true, fileMustExist: true });
+      try {
+        return {
+          journal: db.pragma("journal_mode", { simple: true }),
+          seq: db.prepare("SELECT MAX(seq) AS s FROM ledger_checkpoints").get().s,
+          id: db.prepare("SELECT value FROM ledger_meta WHERE key = 'ledger_id'").get().value,
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const first = read();
+    assert.equal(first.journal, "delete");
+    assert.equal(first.id, cp.ledgerId);
+    assert.equal(first.seq, cp.health().last_seq);
+
+    work(sink, 2, "more");
+    await cp.tick("manual");
+    assert.equal(read().seq, first.seq);
+
+    await cp.stop("stop");
+    assert.equal(read().seq, cp.health().last_seq);
+    assert.deepEqual(readdirSync(snapshots), ["audit.db"]);
   });
 });
 

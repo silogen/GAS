@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# probe_service_accounts.sh — run as the desk user (not root) once
+# install_service_accounts.sh has the services up. Everything a process running
+# as the desk user must not reach, then what it still needs. Exit 1 on any FAIL.
+#
+#   bash stack/platforms/halo/probe_service_accounts.sh
+set -uo pipefail
+
+[ "$(id -u)" != 0 ] || { echo "run as the desk user, not root" >&2; exit 2; }
+pass=0 fail=0
+ok(){ pass=$((pass + 1)); printf 'PASS  %s\n' "$*"; }
+bad(){ fail=$((fail + 1)); printf 'FAIL  %s\n' "$*"; }
+denied(){ local what="$1"; shift; if "$@" >/dev/null 2>&1; then bad "$what"; else ok "$what"; fi; }
+allowed(){ local what="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$what"; else bad "$what"; fi; }
+if command -v python3 >/dev/null; then
+  connect(){ python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(sys.argv[1])' "$1"; }
+elif command -v node >/dev/null; then
+  connect(){ node -e 'const s=require("net").connect(process.argv[1]);s.on("connect",()=>process.exit(0));s.on("error",()=>process.exit(1))' "$1"; }
+else
+  connect(){ return 2; }
+fi
+
+echo "== files =="
+for f in /var/lib/gas/audit.db /var/lib/gas/audit.db-wal /var/lib/gas/audit.wallet.json \
+         /etc/gas/gateway.env /etc/gas/ledger-key.auth /etc/gas/defenseclaw.token; do
+  denied "cannot read $f" head -c1 "$f"
+done
+for d in /var/lib/gas /var/lib/gas/audit.state /var/lib/gas/sandbox /var/lib/gas-policy; do
+  denied "cannot list $d" ls "$d"
+done
+for d in /opt/gas/bin /opt/gas/stack/gateway /opt/gas/stack/shared /opt/gas/stack/platforms/halo /etc/gas /var/lib/gas-audit; do
+  denied "cannot create a file in $d" touch "$d/.probe-$$"
+done
+denied "cannot change the gateway's code" sh -c ': >> /opt/gas/stack/gateway/unified_server.js'
+denied "cannot change a policy" sh -c ': >> /opt/gas/stack/platforms/halo/axis-policy-readonly.yaml'
+denied "cannot change a policy pin" sh -c ': >> /opt/gas/stack/platforms/halo/axis-policy-readonly.digest'
+denied "cannot replace Node" sh -c ': >> /opt/gas/bin/node'
+
+echo "== sockets =="
+if ! command -v python3 >/dev/null && ! command -v node >/dev/null; then
+  bad "no python3 or node here to try the sockets with"
+else
+  denied "cannot connect to the sandbox helper" connect /run/gas-sandbox/helper.sock
+  [ ! -S /run/gas-approver/gateway.sock ] || denied "cannot connect to the approver's gateway socket" connect /run/gas-approver/gateway.sock
+fi
+
+echo "== processes =="
+running=0
+for user in gas gas-policy gas-approver; do
+  for pid in $(pgrep -u "$user" 2>/dev/null); do
+    running=1
+    name="$user/$(cat "/proc/$pid/comm" 2>/dev/null || echo "?") ($pid)"
+    denied "cannot read the environment of $name" head -c1 "/proc/$pid/environ"
+    denied "cannot list the open files of $name" ls "/proc/$pid/fd"
+    denied "cannot read the memory map of $name (no ptrace)" head -c1 "/proc/$pid/maps"
+    denied "cannot signal $name" kill -0 "$pid"
+  done
+done
+if [ "$running" = 1 ]; then
+  ok "the services run under their own accounts"
+  gw="$(pgrep -f '/opt/gas/stack/gateway/unified_server.js' | head -1)"
+  if [ -n "$gw" ] && [ "$(ps -o user= -p "$gw" | tr -d ' ')" = gas ]; then ok "the gateway runs as gas from /opt/gas"
+  else bad "no gateway running as gas from /opt/gas"; fi
+elif systemctl is-active --quiet gas-gateway.service; then
+  ok "the services run, and /proc hides their processes from $(id -un) (hidepid)"
+else
+  bad "gas-gateway.service is not running"
+fi
+if pgrep -u "$(id -un)" -f firecracker >/dev/null 2>&1; then bad "a Firecracker VMM runs as $(id -un)"
+else ok "no Firecracker VMM runs as $(id -un)"; fi
+
+echo "== what the desk user still needs =="
+allowed "can read the /mcp token (gas-users; log in again after the install)" head -c1 /etc/gas/mcp-token
+if [ -e /var/lib/gas-audit/audit.db ]; then
+  allowed "can read the ledger snapshot (gas-audit)" sh -c 'head -c 15 /var/lib/gas-audit/audit.db | grep -q "SQLite format"'
+else
+  bad "no ledger snapshot yet in /var/lib/gas-audit (it appears after the gateway's first checkpoint)"
+fi
+code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:13400/mcp)"
+[ "$code" = 401 ] && ok "the gateway answers on 127.0.0.1:13400 and wants its token" || bad "the gateway on 127.0.0.1:13400 answered ${code:-nothing}"
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

@@ -51,6 +51,7 @@
 //     data and copied to indexed columns, same rule as events.campaign_id.
 
 import { createHash } from "node:crypto";
+import { closeSync, openSync } from "node:fs";
 import Database from "better-sqlite3";
 import {
   LeaseAuthority,
@@ -71,8 +72,19 @@ import {
 } from "./state_namespace.js";
 import { bindDeviceSamples, migrateDeviceSamples } from "./device_samples.js";
 import { LedgerCheckpointer, ensureLedgerId } from "./ledger_checkpoint.js";
+import { movedMessage, readTombstone } from "./ledger_tombstone.js";
 
 const DEFAULT_DB = "./audit.db";
+
+/** A new ledger starts 0600; SQLite gives its -wal and -shm the same mode. */
+function createPrivate(path) {
+  if (!path || path === ":memory:" || path.startsWith("file:")) return;
+  try {
+    closeSync(openSync(path, "wx", 0o600));
+  } catch {
+    // Already there, or SQLite reports the problem when it opens.
+  }
+}
 
 const DROP_DERIVED = new Set([
   LEASE_OP.revoke,
@@ -269,10 +281,17 @@ export class SqliteSink {
   #integrity = { ok: true, broken: null, mismatches: [] };
   #integrityReported = new Set();
   #checkpointer = null;
+  #moved = null;
 
   constructor({ dbPath, ttlSec, clock } = {}) {
     this.#dbPath = dbPath || process.env.AUDIT_DB || DEFAULT_DB;
     try {
+      const moved = readTombstone(this.#dbPath);
+      if (moved) {
+        this.#moved = moved;
+        throw new Error(movedMessage(this.#dbPath, moved));
+      }
+      createPrivate(this.#dbPath);
       this.#db = new Database(this.#dbPath);
       // WAL + busy_timeout: two processes (connector + proxy) share this file.
       this.#db.pragma("journal_mode = WAL");
@@ -361,6 +380,11 @@ export class SqliteSink {
   /** STATE vs authority log at open: { ok, broken, mismatches[] }. */
   integrity() {
     return this.#integrity;
+  }
+
+  /** The tombstone when this path's ledger moved to another writer, else null. */
+  moved() {
+    return this.#moved;
   }
 
   /** This ledger's id for the witness (ledger_meta). Null when the sink is down. */

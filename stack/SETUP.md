@@ -180,6 +180,30 @@ with `witness/witness-admin.mjs enroll`; then start the gateway with
 `LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and, to check the witness's
 cosignatures, `LEDGER_WITNESS_PUBKEY_FILE`.
 
+**Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
+unless it runs as the installed services: its own system account, code and
+Node owned by root in `/opt/gas`, keys in `/etc/gas`, the ledger in
+`/var/lib/gas` that only that account can open, and tool commands in the
+session microVM. Then nothing running as the desk user (Claude Code, the
+agent's commands, a bad package) can change GAS code, policies, keys or the
+ledger. Root still can; the witness catches that. Running from a checkout is
+the opt-out, `GAS_LAYOUT=user`: the gateway warns at every start and records
+`axis.gateway.layout` in the ledger. The repo's scripts set it; production
+refuses it. To install, after `npm ci`, the microVM build and the ledger key:
+
+```bash
+sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
+  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
+bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
+```
+
+The header of `install_service_accounts.sh` lists the accounts, paths and units.
+`--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6): the old path
+is left with a tombstone that a gateway refuses to open. Auditors in the
+`gas-audit` group read `/var/lib/gas-audit/audit.db`, a snapshot the gateway
+refreshes after checkpoints, never the live ledger.
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.

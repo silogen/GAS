@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 
 import { defaultCatalogPath } from "./catalog.js";
+import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
@@ -125,6 +126,7 @@ export function productionGuard(env = process.env) {
   if (String(env.GAS_POLICY_AUTHORITY || "").trim() === "none") reasons.push("GAS_POLICY_AUTHORITY=none");
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
+  if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
 
   const live = liveJev(env);
   if (mode === "laya") {

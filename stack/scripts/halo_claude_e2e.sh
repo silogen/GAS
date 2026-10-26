@@ -15,6 +15,7 @@
 # Requires: patched axis (AXIS_BIN or on PATH), Node 22, claude CLI, and the
 # gateway env (ANTHROPIC_BASE_URL etc.) exported or in a file named by GW_ENV.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
