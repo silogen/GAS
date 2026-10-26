@@ -14,7 +14,7 @@ capabilities:
     read_only:
       - /opt/rocm
   gpu:
-    description: The AMD GPU's compute devices, and the sysfs the ROCm runtime reads to find them.
+    description: The AMD GPU's compute devices, and what the ROCm runtime reads to find them.
     devices:
       - /dev/kfd
       - /dev/dri
@@ -22,3 +22,5 @@ capabilities:
       - /sys/class/kfd
       - /sys/class/drm
       - /sys/devices
+      - /sys/module/amdgpu
+      - /proc/cpuinfo

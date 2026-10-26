@@ -325,8 +325,12 @@ try {
   const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
   catalog.rows.find((row) => row.label === "Testing").axis = ["rocm", "gpu"];
   writeFileSync(join(capsDir, "catalog.json"), JSON.stringify(catalog));
+  // On failure, say which of what the ROCm runtime opens the sandbox could open.
+  const opens = ["/sys/module/amdgpu/initstate", "/proc/cpuinfo", "/sys/class/kfd/kfd/topology/system_properties", "/dev/kfd"]
+    .map((p) => `if head -c1 ${p} > "$TMPDIR/open" 2>&1; then echo "open ${p}: ok"; else echo "open ${p}: refused"; fi`)
+    .join("; ");
   const probeGpu = rocminfo
-    ? `if ${rocminfo} > "$TMPDIR/rocminfo" 2>&1; then echo gpu=0; grep -m1 -o 'gfx[0-9a-f]*' "$TMPDIR/rocminfo"; else echo gpu=1; tail -3 "$TMPDIR/rocminfo"; fi`
+    ? `if ${rocminfo} > "$TMPDIR/rocminfo" 2>&1; then echo gpu=0; grep -m1 -o 'gfx[0-9a-f]*' "$TMPDIR/rocminfo"; else echo gpu=1; tail -3 "$TMPDIR/rocminfo"; ${opens}; fi`
     : "echo gpu=skip";
   const capsCommand = `if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi; ${probeGpu}`;
   const runAs = async (name, catalogPath) => {
@@ -356,7 +360,9 @@ try {
     console.log("  SKIP  /opt/rocm is absent on this host");
   }
   if (gpuVisible) {
-    check(/^gpu=0$/m.test(stdoutOf(granted.r)), `with gpu, rocminfo reaches the GPU in the sandbox (${stdoutOf(granted.r).split("\n").slice(-3).join(" | ")})`);
+    const gpuOut = stdoutOf(granted.r);
+    check(/^gpu=0$/m.test(gpuOut), `with gpu, rocminfo reaches the GPU in the sandbox (${/^gfx[0-9a-f]+$/m.exec(gpuOut)?.[0] ?? "no gfx agent"})`);
+    if (!/^gpu=0$/m.test(gpuOut)) console.log(gpuOut.split("\n").filter((l) => l && !/^rocm=/.test(l)).map((l) => `        ${l}`).join("\n"));
     check(/^gpu=1$/m.test(stdoutOf(plain.r)), "without it, it cannot");
   } else {
     console.log("  SKIP  rocminfo cannot reach the GPU outside the sandbox either");
