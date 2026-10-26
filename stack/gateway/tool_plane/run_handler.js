@@ -18,6 +18,9 @@ import {
   classifyToolCall,
   citeAdmissionEvidence,
   BLOCK_REASON,
+  ADMISSION_DECISION,
+  buildPolicyAdmission,
+  isPublishLivenessReason,
 } from "./disposition.js";
 import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
@@ -99,7 +102,11 @@ function blockedText(blockReason, admissionDecision, engine = null) {
     blockReason === "lease_revoked" ||
     blockReason === "unknown_lease" ||
     blockReason === "stale_epoch" ||
-    blockReason === "cross_lease_state"
+    blockReason === "cross_lease_state" ||
+    blockReason === BLOCK_REASON.writer_lease_revoked ||
+    blockReason === BLOCK_REASON.writer_ancestor_revoked ||
+    blockReason === BLOCK_REASON.writer_walk_truncated ||
+    blockReason === BLOCK_REASON.writer_lease_stale_epoch
   ) {
     return BLOCKED_POLICY;
   }
@@ -601,7 +608,33 @@ export async function handleRun({
           ? Math.max(0, Math.round(Date.now() - frozen.frozen_at * 1000))
           : 0,
     });
-    const grant = mintedGrant.ok ? mintedGrant.grant || sink.publishGrant(commandId) : null;
+    if (!mintedGrant.ok) {
+      if (isPublishLivenessReason(mintedGrant.reason)) {
+        const reason = mintedGrant.reason;
+        admission = {
+          run: false,
+          decision: "block",
+          outcome: "not_run",
+          block_reason: reason,
+          policyAdmission: buildPolicyAdmission({
+            decision: ADMISSION_DECISION.refuse,
+            reason,
+            policy_digest: admission.policyAdmission?.policy_digest ?? null,
+            approver: admission.policyAdmission?.approver ?? null,
+            evidence: admission.policyAdmission?.evidence ?? [],
+          }),
+        };
+        return emitBlocked(
+          classifyToolCall({
+            admitted: false,
+            blockReason: reason,
+            result: null,
+          }),
+        );
+      }
+      return refuseEgress();
+    }
+    const grant = mintedGrant.grant || sink.publishGrant(commandId);
     const pushed = await pushGrantedSha({
       grant,
       publishLease: lease,

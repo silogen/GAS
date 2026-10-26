@@ -28,6 +28,10 @@
 //                         telemetry? { llm_requests, llm_with_tokens, last_event_time } }
 //   axis.lineage.campaign_mismatch { claimed_campaign_id, derived_campaign_id }
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
+//   axis.publish_grant  { admission{decision, reason}, writer_lease_id,
+//                         walked_depth, reached_root } — grant-mint refuse
+//                         (liveness). Written and committed in the same
+//                         IMMEDIATE as the missing INSERT; never thrown.
 //   handle_id on intent/outcome once the broker allocates a run handle
 //
 // AXIS is the sole syscall enforcement layer (Landlock + seccomp + netns).

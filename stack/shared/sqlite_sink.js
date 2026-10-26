@@ -37,9 +37,12 @@
 //   envelopes (writer_lease_id, name) — M1 declared share; campaign_id of writer
 //   handles — one accepted run; campaign_id of the acting lease
 //   publish_exports — freeze intent then hashes; not an M1 share (no recipient).
-//   publish_grants — EffectGrant rows. Git adapter one: dest + precondition
-//   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
-//   verifiability / reversibility from the descriptor, not the caller.
+//     publish_grants — EffectGrant rows. Git adapter one: dest + precondition
+  //   (reviewed tip) + manifest + commit_sha. Broker stamps effect_type /
+  //   verifiability / reversibility from the descriptor, not the caller.
+  //   Mint walks the writer (walkForPublish) and requires the publisher ACTIVE
+  //   in the same BEGIN IMMEDIATE as the INSERT. A refuse writes
+  //   axis.publish_grant and commits; it does not throw.
 //   apply_receipt is apply outcome (applied|stale|rejected), not the run/MCP receipt.
 //   grant_id is a digest of the tuple. valid_until comes from the descriptor.
 //   credential_handle is the sealed audience name from the descriptor, not a PAT.
@@ -49,7 +52,7 @@
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { LeaseAuthority, LEASE_CODE, LEASE_OP, ensureCampaignJoin } from "./lease_authority.js";
+import { LeaseAuthority, LEASE_CODE, LEASE_OP, LEASE_STATE, ensureCampaignJoin, walkForPublish } from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 import { fileSlotOnLease } from "./catalog.js";
 import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
@@ -478,9 +481,59 @@ export class SqliteSink {
     return handle_id;
   }
 
-  /** Broker-only: record an EffectGrant bound to this run's receipt. Git is adapter one. */
+  /**
+   * Broker-only: record an EffectGrant bound to this run's receipt. Git is adapter one.
+   * Writer (and publisher) liveness is checked here, inside the same BEGIN
+   * IMMEDIATE as the INSERT. commitPublishGrant does not hold a transaction;
+   * if a later caller already does, join that frame instead of nesting.
+   * A liveness refuse writes an EVENTS row and returns — it must not throw,
+   * or the refuse row rolls back with the missing grant.
+   */
   recordPublishGrant(grant) {
-    if (!this.#db) return { ok: false, reason: "store_unavailable", grant: null };
+    if (!this.#db || !this.#writeTx) return { ok: false, reason: "store_unavailable", grant: null };
+    try {
+      if (this.#db.inTransaction) {
+        return this.#recordPublishGrantInner(grant);
+      }
+      return this.#writeTx.immediate(() => this.#recordPublishGrantInner(grant));
+    } catch (e) {
+      console.error("[sqlite-sink] grant write failed:", e.message || e);
+      return { ok: false, reason: "store_unavailable", grant: null };
+    }
+  }
+
+  #refusePublishGrant({
+    reason,
+    command_id,
+    writer_lease_id,
+    publish_lease_id,
+    walked_depth,
+    reached_root,
+  }) {
+    this.insertEvent({
+      event: "axis.publish_grant",
+      time: Date.now() / 1000,
+      command_id: command_id || null,
+      lease_id: publish_lease_id || writer_lease_id || null,
+      writer_lease_id: writer_lease_id || null,
+      publish_lease_id: publish_lease_id || null,
+      walked_depth: walked_depth ?? null,
+      reached_root: reached_root ?? null,
+      admission: {
+        decision: "refuse",
+        reason,
+      },
+    });
+    return {
+      ok: false,
+      reason,
+      grant: null,
+      walked_depth: walked_depth ?? null,
+      reached_root: reached_root ?? null,
+    };
+  }
+
+  #recordPublishGrantInner(grant) {
     const desc = descriptorFor(grant?.effect_type);
     const command_id = String(grant?.command_id || "").trim();
     const publish_lease_id = String(grant?.publish_lease_id || grant?.lease_id || "").trim();
@@ -545,6 +598,32 @@ export class SqliteSink {
     ) {
       return { ok: false, reason: "invalid_grant", grant: null };
     }
+    const existingCmd = this.publishGrant(command_id);
+    if (existingCmd) return { ok: true, reason: "replay", grant: existingCmd };
+    const existingId = this.publishGrantById(grant_id);
+    if (existingId) return { ok: true, reason: "replay", grant: existingId };
+
+    const publisher = this.#leases?.get(publish_lease_id) ?? null;
+    if (!publisher || publisher.state !== LEASE_STATE.ACTIVE) {
+      return this.#refusePublishGrant({
+        reason: "lease_revoked",
+        command_id,
+        writer_lease_id,
+        publish_lease_id,
+      });
+    }
+    const walked = walkForPublish((id) => this.#leases?.get(id) ?? null, writer_lease_id);
+    if (!walked.ok) {
+      return this.#refusePublishGrant({
+        reason: walked.reason,
+        command_id,
+        writer_lease_id,
+        publish_lease_id,
+        walked_depth: walked.walked_depth,
+        reached_root: walked.reached_root,
+      });
+    }
+
     const row = {
       command_id,
       lease_id: publish_lease_id,
