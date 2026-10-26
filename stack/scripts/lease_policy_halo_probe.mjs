@@ -19,6 +19,7 @@
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
+import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -72,6 +73,16 @@ async function withGateway(name, extraEnv, fn) {
 
 const stdoutOf = (r) => r.result?.stdout ?? "";
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
+
+// A missing binary fails every call like a refused write would: rule it out first.
+const axisBin = process.env.AXIS_BIN || "axis";
+const version = spawnSync(axisBin, ["--version"], { encoding: "utf8" });
+if (version.error || version.status !== 0) {
+  console.log(`  FAIL  AXIS_BIN=${axisBin} does not run: ${version.error?.message ?? version.stderr.trim()}`);
+  console.log("\nLEASE POLICY PROBE: FAIL (1)");
+  process.exit(1);
+}
+console.log(`== AXIS_BIN=${axisBin} (${version.stdout.trim()})`);
 
 console.log("== Root lease, classification off, AXIS_POLICY = read-write native policy");
 await withGateway("root", {}, async ({ gw, env, workspace }) => {
