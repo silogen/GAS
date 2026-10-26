@@ -369,6 +369,23 @@ never the stored join key. A presented `lease_id` that is not in `leases` is
 `unknown_lease`: there is no derived root, so `campaign_id` is NULL (column
 and JSON). That is not this event.
 
+### 3.3.2 `axis.lineage.resume_offer`
+
+Observation, not a grant. Emitted when omit-`AXIS_LEASE_ID` start sees at
+least one resumable root for this identity in the ledger (or wallet last-N).
+The start then refuses `resume_unresolved` and names those roots. Empty
+wallet on the same ledger still refuses. A different db, or a different
+user/tenant/workspace, mints.
+
+```json
+{
+  "event": "axis.lineage.resume_offer",
+  "candidates": [
+    { "lease_id": "<root>", "campaign_id": "<root>", "updated_at": 1782887169.681 }
+  ]
+}
+```
+
 ```json
 {
   "event": "axis.lineage.campaign_mismatch",

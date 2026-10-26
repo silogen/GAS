@@ -99,7 +99,7 @@ export function buildAxisArgv({ axisBin, policy, command, env }) {
  *  injectable for tests; defaults to node's execFile. Both streams are run
  *  through stripAxisLogs to leave only the command's real output. */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, signal },
   execFileImpl = execFile,
 ) {
   const [bin, ...args] = buildAxisArgv({
@@ -115,6 +115,7 @@ export function runInSandbox(
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       env: sandboxEnvAllowlist(env || {}),
+      ...(signal ? { signal } : {}),
     };
     execFileImpl(
       bin,

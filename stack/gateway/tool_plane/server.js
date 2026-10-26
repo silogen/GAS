@@ -36,6 +36,8 @@ import {
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
+import { stripStandingIntentFlags } from "./disposition.js";
+import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
@@ -57,6 +59,8 @@ import {
   selectPolicyForEnvelope,
 } from "../../shared/envelope_policy.js";
 
+const standingIntent = stripStandingIntentFlags(process.env);
+
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
   axisPolicy: axisPolicyArg(process.env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
@@ -72,8 +76,15 @@ const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
 });
+startExpiryWatcher(() => sink.leases());
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
+if (standingIntent.length) {
+  log(
+    "ignored standing intent flags (unsupported in connector config):",
+    standingIntent.join(","),
+  );
+}
 
 function tryLoadCatalog(env) {
   try {
@@ -279,6 +290,7 @@ server.tool(
           cwd: ctx.cwd,
           lease: call.lineage,
           policyPath: leasePolicy,
+          signal: ctx.signal,
           host: () =>
             runInSandbox({
               axisBin: cfg.axisBin,
@@ -286,6 +298,7 @@ server.tool(
               command: cmd,
               cwd: ctx.cwd,
               env: sandboxEnv,
+              signal: ctx.signal,
             }),
         }),
     });

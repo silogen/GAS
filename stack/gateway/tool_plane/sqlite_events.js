@@ -27,6 +27,7 @@
 //   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound,
 //                         telemetry? { llm_requests, llm_with_tokens, last_event_time } }
 //   axis.lineage.campaign_mismatch { claimed_campaign_id, derived_campaign_id }
+//   axis.lineage.resume_offer { candidates[] } — observation, not a grant
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //   axis.publish_grant  { admission{decision, reason}, writer_lease_id,
 //                         walked_depth, reached_root } — grant-mint refuse
@@ -197,9 +198,11 @@ export function buildToolCall({
   });
   const policyAdmission = buildPolicyAdmission(admission);
   const spanId = newSpanId();
-  const lineage = identity.lineageFields
-    ? identity.lineageFields()
-    : lineageEventFields(identity.lineage);
+  const lineage = identity.lineage?.lease_id
+    ? identity.lineageFields
+      ? identity.lineageFields()
+      : lineageEventFields(identity.lineage)
+    : {};
   const ev = {
     event: "axis.toolcall",
     time: nowEpoch(),

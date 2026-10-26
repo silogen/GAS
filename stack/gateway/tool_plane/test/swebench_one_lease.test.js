@@ -110,7 +110,7 @@ test("two mcp__run on flask-5014 share one broker root; no catalog children", as
   }
 });
 
-test("reopen same flask workspace reuses the one root", async () => {
+test("reopen same flask workspace offers the root; resume is explicit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "swe-reopen-"));
   const dbPath = join(dir, "audit.db");
   const workspace = join(dir, "flask-5014");
@@ -141,14 +141,26 @@ test("reopen same flask workspace reuses the one root", async () => {
     });
     assertSwebenchOneLeaseEnv(reopenEnv);
     const secondId = new SessionIdentity(reopenEnv);
-    assert.equal(secondId.lineage.lease_id, root);
-    const second = await handleRun({
+    assert.equal(secondId.lineage.lease_id, null);
+    const offered = await handleRun({
       command: "echo b",
       identity: secondId,
       seq: 0,
       sink,
       fallback,
       env: { AUDIT_REQUIRED: "1" },
+      exec: okExec,
+    });
+    assert.equal(offered.ran, false);
+    assert.equal(offered.event.admission.reason, "resume_unresolved");
+    const resumeEnv = { ...reopenEnv, AXIS_LEASE_ID: root };
+    const second = await handleRun({
+      command: "echo b",
+      identity: new SessionIdentity(resumeEnv),
+      seq: 0,
+      sink,
+      fallback,
+      env: { AUDIT_REQUIRED: "1", AXIS_LEASE_ID: root },
       exec: okExec,
     });
     assert.equal(second.receipt.lease_id, root);

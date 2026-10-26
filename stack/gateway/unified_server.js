@@ -46,6 +46,8 @@ import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from 
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
+import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
+import { startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
@@ -96,6 +98,7 @@ function approvedDecisions(decisions) {
  * `createSandbox` replaces the session-sandbox helper client the same way.
  */
 export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null, approvals = undefined } = {}) {
+  const standingIntent = stripStandingIntentFlags(env);
   assertProductionReady(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
@@ -116,8 +119,15 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const identity = new SessionIdentity(env);
   const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
+  startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+  if (standingIntent.length) {
+    log(
+      "ignored standing intent flags (unsupported in connector config):",
+      standingIntent.join(","),
+    );
+  }
   let gatewayCatalog = null;
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   try {
@@ -679,8 +689,16 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
               cwd: ctx.cwd,
               lease: call.lineage,
               policyPath: leasePolicy,
+              signal: ctx.signal,
               host: () =>
-                runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
+                runInSandbox({
+                  axisBin: cfg.axisBin,
+                  policy: leasePolicy,
+                  command: cmd,
+                  cwd: ctx.cwd,
+                  env: sandboxEnv,
+                  signal: ctx.signal,
+                }),
             }));
         const judged = await admission.judge({
           command,

@@ -52,7 +52,15 @@
 
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { LeaseAuthority, LEASE_CODE, LEASE_OP, LEASE_STATE, ensureCampaignJoin, walkForPublish } from "./lease_authority.js";
+import {
+  LeaseAuthority,
+  LEASE_CODE,
+  LEASE_OP,
+  LEASE_STATE,
+  ensureCampaignJoin,
+  leaseTtlSec,
+  walkForPublish,
+} from "./lease_authority.js";
 import { defaultEgressDerivation } from "./egress_mint.js";
 import { fileSlotOnLease } from "./catalog.js";
 import { canonicalDest, descriptorFor, destLooksLikeSecret, EFFECT_TYPE, grantIdFor, isNamedHuman, parseApplyReceipt, PRECONDITION_SOURCE, requiresNamedHuman, stampApplyReceipt, stampCredentialHandle, stampValidity } from "./effect_grant.js";
@@ -69,6 +77,7 @@ const DROP_DERIVED = new Set([
   LEASE_OP.revoke,
   LEASE_OP.authority_change,
   LEASE_OP.complete_drain,
+  LEASE_OP.complete,
 ]);
 
 function dropDerivedCreds(cmd, result) {
@@ -251,7 +260,7 @@ export class SqliteSink {
   #lastError = null;
   #closed = false;
 
-  constructor({ dbPath } = {}) {
+  constructor({ dbPath, ttlSec, clock } = {}) {
     this.#dbPath = dbPath || process.env.AUDIT_DB || DEFAULT_DB;
     try {
       this.#db = new Database(this.#dbPath);
@@ -270,7 +279,10 @@ export class SqliteSink {
         );
       `);
       migrateEventCorrelation(this.#db);
-      this.#leases = new LeaseAuthority(this.#db);
+      this.#leases = new LeaseAuthority(this.#db, {
+        ttlSec: ttlSec ?? leaseTtlSec(process.env),
+        clock,
+      });
       migrateEnvelopes(this.#db);
       migrateHandles(this.#db);
       migratePublish(this.#db);
@@ -928,6 +940,11 @@ export class SqliteSink {
     this.#closed = true;
     try {
       if (this.#db) {
+        try {
+          this.#db.pragma("wal_checkpoint(TRUNCATE)");
+        } catch {
+          /* best-effort */
+        }
         this.#db.close();
         this.#db = null;
         this.#insert = null;
