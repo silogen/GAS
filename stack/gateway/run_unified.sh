@@ -29,13 +29,27 @@
 #   LEMON_CLASSIFY_MODE   (JEV)            keyword (dev), llm (production default), laya
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
-#   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval
-#                                          and GAS_POLICY_AUTHORITY=none; require catalog
-#                                          pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
+#                                          GAS_POLICY_AUTHORITY=none and GAS_INGRESS=off; require
+#                                          catalog pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
 #   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
-#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (both uses)
+#   GAS_INGRESS           off (production on)  on: screen each tool result before the
+#                                          model sees it; a vetoed result is withheld, and
+#                                          outside or flagged content taints the session
+#                                          (turns capped at ExecuteLocal, no egress)
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#                                          the gateway's own tools and the harness's
+#                                          bookkeeping: results trusted as the user's side
+#   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
+#                                          check on tool results (background; a flag taints)
+#   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
+#                                          agent: definitions screened, calls checked; a
+#                                          tainted session calls only trusted ones
+#   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
+#                                          tool the gateway does not serve
+#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
 #   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
 #                                          platforms/halo/install_approver.sh). Unset: held
 #                                          turns stay ReadOnly

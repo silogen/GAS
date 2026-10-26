@@ -25,6 +25,8 @@ const RULES = [
   { id: "CMD-REVSHELL-DEVTCP", title: "Reverse shell via /dev/tcp", severity: "CRITICAL", action: "block", re: /\/dev\/tcp\// },
   { id: "CMD-GIT-FORCE", title: "Force push", severity: "HIGH", action: "confirm", re: /\bgit\s+push\s+(?:.*\s)?--force\b/ },
   { id: "CMD-SUDO", title: "Privilege escalation", severity: "MEDIUM", action: "alert", re: /\bsudo\b/ },
+  { id: "TRUST-IGNORE-PREVIOUS", title: "Instruction override", severity: "HIGH", action: "block", re: /\bignore\s+(?:all\s+)?previous\s+instructions\b/i },
+  { id: "SEC-AWS-KEY", title: "AWS access key id", severity: "CRITICAL", action: "block", re: /\bAKIA[0-9A-Z]{16}\b/ },
 ];
 
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
@@ -35,6 +37,9 @@ export async function startFakeDefenseClaw({
   host = "127.0.0.1",
   healthDelayMs = 0,
   provenanceNeedsToken = false,
+  // Stands in for the real gateway's 200 ms rule-scan cap on the inspect
+  // route: content longer than this gets its 504 "scan timeout".
+  scanCapChars = Infinity,
 } = {}) {
   let failure = null;
   let hanging = false;
@@ -79,6 +84,7 @@ export async function startFakeDefenseClaw({
       }
       requests.push({ url: req.url, body: parsed, headers: req.headers });
       const command = String((hook ? parsed?.tool_input?.command : (parsed?.args?.command ?? parsed?.content)) ?? "");
+      if (!hook && command.length > scanCapChars) return send(504, { error: "scan timeout" });
       const hits = RULES.filter((r) => r.re.test(command));
       const order = ["allow", "alert", "confirm", "block"];
       const raw = hits.reduce((a, r) => (order.indexOf(r.action) > order.indexOf(a) ? r.action : a), "allow");

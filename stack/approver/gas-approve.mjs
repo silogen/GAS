@@ -7,6 +7,9 @@
 //
 //   gas-approve list
 //   gas-approve approve <approval_id>
+//   gas-approve approve <approval_id> --clear-taint <reason>
+//                                           also lift the session's taint, until
+//                                           the next result that taints
 //   gas-approve deny <approval_id> [reason]
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
 //
@@ -22,7 +25,9 @@ const [cmd, arg, ...rest] = process.argv.slice(2);
 const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
-  console.error("usage: gas-approve list | approve <id> | deny <id> [reason] | stop <session> [reason]");
+  console.error(
+    "usage: gas-approve list | approve <id> [--clear-taint <reason>] | deny <id> [reason] | stop <session> [reason]",
+  );
   process.exit(64);
 }
 
@@ -31,9 +36,29 @@ function age(sec) {
   return s < 120 ? `${s}s` : `${Math.round(s / 60)}m`;
 }
 
+// The classifier is evidence, not a verdict on safety: it either flagged the
+// content or did not.
+const CLASSIFIER = { flagged: "classifier flagged it", no_flag: "classifier: no flag", no_answer: "classifier: no answer" };
+
+// Where the content came from and why it tainted come first.
+function printTaint(t, id) {
+  if (!t) return;
+  const rules = t.rule_ids?.length ? ` [${t.rule_ids.join(",")}]` : "";
+  const since = Number.isInteger(t.since_turn) ? ` since turn ${t.since_turn}` : "";
+  console.log(`    tainted${since}: ${t.reasons.join(", ")} from ${t.tools.join(", ") || "unknown tool"}${rules}`);
+  for (const e of t.evidence ?? []) {
+    console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
+  }
+  console.log(`    clear with: gas-approve approve ${id} --clear-taint "<why this content is safe>"`);
+}
+
 let msg;
 if (cmd === "list") msg = { op: "list" };
-else if ((cmd === "approve" || cmd === "deny") && arg) msg = { op: cmd, approval_id: arg, approver, reason: rest.join(" ") || null };
+else if (cmd === "approve" && arg && rest[0] === "--clear-taint") {
+  const reason = rest.slice(1).join(" ").trim();
+  if (!reason) usage();
+  msg = { op: "approve", approval_id: arg, approver, clear_taint: { reason } };
+} else if ((cmd === "approve" || cmd === "deny") && arg) msg = { op: cmd, approval_id: arg, approver, reason: rest.join(" ") || null };
 else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
 else usage();
 
@@ -50,15 +75,18 @@ try {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
         console.log(`    $ ${p.command}`);
+        printTaint(p.taint, p.approval_id);
         continue;
       }
       const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
       console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} ${p.envelope} [${labels}] waiting ${age(p.requested_at)}`);
+      printTaint(p.taint, p.approval_id);
     }
   } else if (cmd === "stop") {
     console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
   } else {
-    console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg} as ${approver}`);
+    const cleared = msg.clear_taint ? " and cleared the session's taint" : "";
+    console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg}${cleared} as ${approver}`);
   }
 } catch (e) {
   console.error(`gas-approve: ${socketPath}: ${e.message}`);

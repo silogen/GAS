@@ -8,9 +8,11 @@
 // A transparent HTTP reverse proxy in front of the local Lemonade server. The
 // agent host (Claude Code / gaia) points its ANTHROPIC_BASE_URL / LEMONADE_BASE_URL
 // at this proxy instead of directly at Lemonade. Every request is forwarded
-// byte-for-byte to the upstream; the proxy never alters the data path. On the
-// side it:
+// byte-for-byte to the upstream, except a tool result the ingress screen
+// withholds (GAS_INGRESS=on), which is replaced by a notice. On the side it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
+//   1b. screen     — with GAS_INGRESS=on, screen each new tool result before
+//                    anything is classified or routed (ingress_screen.js).
 //   2. route       — consult the vLLM Semantic Router (consult-only) and escalate
 //                    hard prompts to the frontier tier; simple prompts stay local.
 //   3. forward     — proxy method/path/headers/body to the chosen upstream,
@@ -37,11 +39,16 @@ import {
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  buildLlmIngress,
+  buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
 import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
+import { createIngressScreen } from "./ingress_screen.js";
+import { ingressConfig, stripUngovernedTools } from "../../shared/ingress.js";
+import { isProduction } from "../../shared/gas_profile.js";
 
 function parseJsonEnv(v) {
   if (!v) return {};
@@ -61,6 +68,9 @@ function parseJsonEnv(v) {
  *   env?: object,
  *   sink?: object|null,                 // share a sink (unified gateway); else owns one
  *   onTurnClassified?: ((session: string, turn: number, cls: object) => void|Promise<void>)|null,
+ *   onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
+ *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
+ *   onIngressClassified?: ((record: object) => void)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
@@ -70,6 +80,9 @@ export function createInferenceProxy({
   env = process.env,
   sink = null,
   onTurnClassified = null,
+  onIngress = null,
+  onIngressCheck = null,
+  onIngressClassified = null,
   onAuditedRequest = null,
   lineageOf = null,
   harnessOf = null,
@@ -142,6 +155,20 @@ export function createInferenceProxy({
   const frontierReady = Boolean(cfg.frontierAuthKey);
   const ownSink = !sink;
   const theSink = sink || new SqliteLlmEventSink({ dbPath: cfg.auditDb });
+  const ingressCfg = ingressConfig(env, { production: isProduction(env) });
+  const ingress = ingressCfg.enabled
+    ? createIngressScreen({
+        cfg: ingressCfg,
+        env,
+        onIngress,
+        onCheck: onIngressCheck,
+        emit: (record, { identity: who, trace, lineage }) => theSink.emit(buildLlmIngress(who, trace, record, lineage)),
+        emitClassified: (record, { identity: who, trace, lineage }) => {
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage));
+          onIngressClassified?.(record);
+        },
+      })
+    : null;
 
   const MESSAGE_PATHS = ["/v1/messages", "/v1/chat/completions"];
   const isMessageEndpoint = (url) => MESSAGE_PATHS.some((p) => url.split("?")[0].endsWith(p));
@@ -201,6 +228,29 @@ export function createInferenceProxy({
     const newTurn = Boolean(reqBody && isNewUserTurn(reqBody));
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
 
+    // MCP tools the gateway does not serve are taken out of what the model is
+    // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
+    // servers reach it only through the gateway's own tools.
+    let forwardBuf = bodyBuf;
+    const toolsRemoved = ingressCfg.stripUngoverned && reqBody ? stripUngovernedTools(reqBody, ingressCfg.mcpServerName) : [];
+    if (toolsRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+
+    // Tool results are screened before the turn is classified or the request
+    // routed: a result that taints narrows the session first, and a withheld
+    // one never goes upstream. A taint that could not be applied stops the
+    // request here.
+    if (ingress && reqBody) {
+      try {
+        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage() });
+        if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+      } catch (e) {
+        console.error("[lemon-proxy] ingress screen failed:", e.message || e);
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "ingress screen failed; request not forwarded" } }));
+        return;
+      }
+    }
+
     // On a new turn, classify the prompt into ONE envelope. Write the proposal to
     // the ledger (audit) AND hand it to onTurnClassified (the unified gateway's
     // in-memory seam). Classify the LAST user message, not the full prompt (whose
@@ -246,12 +296,12 @@ export function createInferenceProxy({
     const gpuStart = escalate ? null : sampleGpu();
 
     const fwdHeaders = forwardReqHeaders(req);
-    let fwdBody = bodyBuf.length ? bodyBuf : undefined;
+    let fwdBody = forwardBuf.length ? forwardBuf : undefined;
     if (escalate) {
       fwdHeaders[cfg.frontierAuthHeader] = cfg.frontierAuthKey;
       for (const [k, v] of Object.entries(cfg.frontierExtraHeaders)) fwdHeaders[k] = v;
       try {
-        const obj = JSON.parse(bodyBuf.toString("utf8") || "{}");
+        const obj = JSON.parse(forwardBuf.toString("utf8") || "{}");
         obj.model = cfg.frontierModel;
         fwdBody = Buffer.from(JSON.stringify(obj));
       } catch {
@@ -298,6 +348,7 @@ export function createInferenceProxy({
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
         lineage: requestLineage(),
+        toolsRemoved,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -365,6 +416,7 @@ export function createInferenceProxy({
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),
+      toolsRemoved,
     });
   }
 
@@ -428,6 +480,11 @@ export function createInferenceProxy({
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),
+    /** Harness tool names whose results are the user's side from now on
+     *  (a trusted outside server's tools, once the gateway has listed them). */
+    trustTools: (names) => {
+      for (const n of names) ingressCfg.workspaceTools.add(n);
+    },
   };
 }
 

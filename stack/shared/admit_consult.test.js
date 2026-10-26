@@ -79,6 +79,7 @@ test("no answer: veto when fail-closed (always in production), no effect when op
     dc.failWith(503);
     const open = await createPromptConsult(env)({ text: "run the tests" });
     assert.equal(open.class, "unavailable");
+    assert.match(consultSummary(open).reason, /HTTP 503/, "the ledger says why there was no answer");
     assert.deepEqual(mintedLabels(decideBroker({ catalog, jev: testingPick, consult: open })), ["Testing"]);
 
     for (const extra of [{ DEFENSECLAW_CONSULT_FAIL: "closed" }, { GAS_PROFILE: "production" }]) {

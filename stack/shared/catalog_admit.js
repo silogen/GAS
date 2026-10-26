@@ -6,6 +6,7 @@
 // Jev never authors envelopes. Selector scores are not a grant.
 
 import { catalogByLabel, normalizeEgress } from "./catalog.js";
+import { exceedsTaintCap } from "./ingress.js";
 
 // "unreachable" is only produced when the consult is configured fail-closed.
 const VETO_CLASSES = new Set(["malicious", "HIGH", "CRITICAL", "unreachable"]);
@@ -212,6 +213,16 @@ export function capMintToEnvelope(decisions, maxEnvelope) {
       reason: "exceeds_turn_envelope",
     };
   });
+}
+
+/** A session tainted by untrusted content (shared/ingress.js) mints no catalog
+ *  child with egress or wider than ExecuteLocal. The turn is capped the same
+ *  way by the gateway. */
+export function capMintForTaint(decisions) {
+  if (!Array.isArray(decisions)) return decisions || [];
+  return decisions.map((d) =>
+    d?.mint && exceedsTaintCap(d) ? { ...d, mint: false, action: "skip", reason: "tainted" } : d,
+  );
 }
 
 /**

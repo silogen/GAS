@@ -12,35 +12,15 @@
 //
 // Env: GATEWAY_MCP_URL (default http://127.0.0.1:13400/mcp).
 
-import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+import { zodShape } from "./mcp_schema.js";
+
 const url = process.env.GATEWAY_MCP_URL || "http://127.0.0.1:13400/mcp";
 const log = (...a) => console.error("[mcp-bridge]", ...a);
-
-/** Minimal JSON-Schema -> Zod raw shape for tool input schemas. */
-function zodShape(schema) {
-  const shape = {};
-  const props = schema?.properties || {};
-  const required = new Set(schema?.required || []);
-  for (const [k, v] of Object.entries(props)) {
-    let zt;
-    switch (v?.type) {
-      case "string": zt = z.string(); break;
-      case "number":
-      case "integer": zt = z.number(); break;
-      case "boolean": zt = z.boolean(); break;
-      default: zt = z.any();
-    }
-    if (v?.description) zt = zt.describe(v.description);
-    if (!required.has(k)) zt = zt.optional();
-    shape[k] = zt;
-  }
-  return shape;
-}
 
 async function main() {
   const token = String(process.env.GATEWAY_MCP_TOKEN || "").trim();

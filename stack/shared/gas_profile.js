@@ -108,6 +108,7 @@ export function productionGuard(env = process.env) {
   if (String(env.AXIS_CONSULT_REPLAY || "").trim()) reasons.push("AXIS_CONSULT_REPLAY");
   if (String(env.GATEWAY_APPROVER || "").trim()) reasons.push("GATEWAY_APPROVER self-approval");
   if (String(env.GAS_POLICY_AUTHORITY || "").trim() === "none") reasons.push("GAS_POLICY_AUTHORITY=none");
+  if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
 
   const live = liveJev(env);
   if (mode === "laya") {
