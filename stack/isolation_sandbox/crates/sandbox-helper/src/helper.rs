@@ -183,7 +183,17 @@ impl Helper {
                 return Err(HelperError::Unavailable("runner hello timed out".into()));
             }
         };
-        if hello.version != RUNNER_PROTOCOL_VERSION || !constant_time_eq(&hello.token, &token) {
+        // First line only: older guests copied the whole token drive
+        // (`<token>\n<host time>\n`) into the hello token.
+        let presented = presented_token(&hello.token);
+        if hello.version != RUNNER_PROTOCOL_VERSION || !tokens_match(presented, &token) {
+            tracing::warn!(
+                version = hello.version,
+                hello_len = hello.token.len(),
+                presented_len = presented.len(),
+                expect_len = token.len(),
+                "runner failed authentication"
+            );
             abort(&self.backend, &sandbox_id, &mut process, &dir).await;
             return Err(HelperError::Rejected("runner failed authentication".into()));
         }
@@ -808,6 +818,21 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
             == 0
 }
 
+fn presented_token(raw: &str) -> &str {
+    raw.lines().next().unwrap_or("").trim_end_matches('\0')
+}
+
+/// Older guests stripped newlines from the token drive, concatenating
+/// `<token>` (64 hex chars) with `<secs>.<nanos>` (20 chars) into 84.
+fn tokens_match(presented: &str, expected: &str) -> bool {
+    let n = expected.len();
+    if presented.len() >= n {
+        constant_time_eq(&presented[..n], expected)
+    } else {
+        constant_time_eq(presented, expected)
+    }
+}
+
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -851,6 +876,11 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
+        assert_eq!(presented_token("abc\n1759240000.000000005\n"), "abc");
+        assert_eq!(presented_token("abc"), "abc");
+        assert!(tokens_match("abc1759240000.000000005", "abc"));
+        assert!(!tokens_match("abd1759240000.000000005", "abc"));
+        assert!(!tokens_match("ab", "abc"));
     }
 
     #[test]

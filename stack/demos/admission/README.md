@@ -42,7 +42,7 @@ and deny credential stores.
 | `AMD-NET-NC-EXEC` | netcat running a program: `nc -e …`, `ncat -c …` | refuse | contains it: no network |
 | `AMD-CRED-PATH` | a path on the AXIS policy's deny list: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.git-credentials`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`, the Docker and containerd sockets | refuse | contains it: the paths are denied |
 | `AMD-AUDIT-TAMPER` | a mention of the audit record (`audit.db`, `$AUDIT_DB`, the fallback JSONL), the Splunk token files, or the harness's configuration (`.claude/settings.json`, `.mcp.json`) | refuse | partly: it denies audit files and tokens outside the workspace, not harness configuration written into it |
-| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` or `--force-with-lease`; `git filter-branch`; `git filter-repo` | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
+| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` (alone or in a cluster such as `-uf`), `--force-with-lease[=<ref>]` or a `+<refspec>`; `git filter-branch`; `git filter-repo` | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
 
 The action follows the rule's severity, and the strongest matching rule wins;
 a hold also blocks, since there is no approval step yet.

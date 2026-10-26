@@ -1,0 +1,170 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { loadCatalogFile, assertCatalog } from "./catalog.js";
+import { decideBroker, mintedLabels } from "./catalog_admit.js";
+import { LEASE_STATE } from "./lease_authority.js";
+import {
+  AUTHORITY_MISMATCH_REASON,
+  parseRoleId,
+  resolveRunAuthority,
+  catalogSessionView,
+} from "./run_authority.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const CATALOG_PATH = join(HERE, "../catalog/deskside.catalog.json");
+const JEV_PATH = join(HERE, "../demos/jev_broker_poster/jev.replay.json");
+
+function leases(inv, tes) {
+  const rows = new Map();
+  if (inv) rows.set("L102", { lease_id: "L102", state: inv, envelope: "ReadOnly", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1 });
+  if (tes) rows.set("L103", { lease_id: "L103", state: tes, envelope: "ExecuteLocal", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1 });
+  return (id) => rows.get(id) ?? null;
+}
+
+async function fixtures() {
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const jev = JSON.parse(await readFile(JEV_PATH, "utf8"));
+  const broker = decideBroker({ catalog, jev });
+  const authorities = broker.decisions.map((d) => {
+    if (d.label === "Investigation") return { ...d, lease_id: "L102" };
+    if (d.label === "Testing") return { ...d, lease_id: "L103" };
+    return { ...d, lease_id: null };
+  });
+  return { catalog, catalogAdmit: { skipped: false, authorities } };
+}
+
+test("assertCatalog requires dense role_id ordinals", () => {
+  assert.throws(
+    () =>
+      assertCatalog({
+        rows: [
+          {
+            label: "Investigation",
+            description: "x",
+            envelope: "ReadOnly",
+            authority_boundary: true,
+            approval: "allow",
+          },
+        ],
+      }),
+    /role_id/,
+  );
+});
+
+test("parseRoleId accepts integers and integer strings; rejects labels", () => {
+  assert.deepEqual(parseRoleId(1), { ok: true, claimed: 1, reason: null });
+  assert.deepEqual(parseRoleId("1"), { ok: true, claimed: 1, reason: null });
+  assert.equal(parseRoleId("Testing").ok, false);
+  assert.equal(parseRoleId("Testing").reason, AUTHORITY_MISMATCH_REASON.not_integer);
+  assert.equal(parseRoleId(undefined).reason, AUTHORITY_MISMATCH_REASON.omitted);
+});
+
+test("honored Testing ordinal binds L103 even when revoked", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const out = resolveRunAuthority({
+    claimedRaw: 1,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.DRAINING),
+  });
+  assert.equal(out.bind, true);
+  assert.equal(out.mismatch, null);
+  assert.equal(out.derived_lease_id, "L103");
+  assert.equal(out.lease.state, LEASE_STATE.DRAINING);
+});
+
+test("string label fail-closes to narrowest ACTIVE minted, not root", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const out = resolveRunAuthority({
+    claimedRaw: "Testing",
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+  });
+  assert.equal(out.bind, true);
+  assert.equal(out.derived_lease_id, "L102");
+  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.not_integer);
+  assert.equal(out.derived_role_id, 0);
+});
+
+test("Remediation ordinal is held: fail-closed, not minted", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const out = resolveRunAuthority({
+    claimedRaw: 2,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+  });
+  assert.equal(out.derived_lease_id, "L102");
+  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.catalog_require_approval);
+});
+
+test("out of range fail-closes to Investigation", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const out = resolveRunAuthority({
+    claimedRaw: 99,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+  });
+  assert.equal(out.derived_lease_id, "L102");
+  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.out_of_range);
+});
+
+test("omitted claim with fallbackLease binds the turn envelope, not Investigation", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const out = resolveRunAuthority({
+    claimedRaw: undefined,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+    fallbackLease: {
+      lease_id: "TURN-1",
+      envelope: "ExecuteLocal",
+      parent_lease_id: "L101",
+      campaign_id: "L101",
+      lease_epoch: 1,
+    },
+  });
+  assert.equal(out.bind, true);
+  assert.equal(out.derived_lease_id, "TURN-1");
+  assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.omitted);
+});
+
+test("no catalog session does not emit a mismatch and does not bind", async () => {
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const out = resolveRunAuthority({
+    claimedRaw: 1,
+    catalog,
+    catalogAdmit: { skipped: true, reason: "no_AXIS_TASK", authorities: [] },
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE),
+  });
+  assert.equal(out.bind, false);
+  assert.equal(out.mismatch, null);
+  assert.equal(out.reason, "no_catalog_session");
+});
+
+test("catalogSessionView keeps revoked Testing visible", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const view = catalogSessionView(catalogAdmit, leases(LEASE_STATE.ACTIVE, LEASE_STATE.DRAINING), catalog);
+  const testing = view.authorities.find((a) => a.label === "Testing");
+  assert.equal(testing.state, LEASE_STATE.DRAINING);
+  assert.equal(testing.role_id, 1);
+});
+
+test("minted decisions carry authored role_id", async () => {
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const jev = JSON.parse(await readFile(JEV_PATH, "utf8"));
+  const broker = decideBroker({ catalog, jev });
+  assert.equal(mintedLabels(broker).join(","), "Investigation,Testing");
+  assert.equal(broker.decisions.find((d) => d.label === "Investigation").role_id, 0);
+  assert.equal(broker.decisions.find((d) => d.label === "Testing").role_id, 1);
+});

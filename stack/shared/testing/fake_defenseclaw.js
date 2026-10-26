@@ -34,12 +34,15 @@ export async function startFakeDefenseClaw({
   mode = "observe",
   host = "127.0.0.1",
   healthDelayMs = 0,
+  provenanceNeedsToken = false,
 } = {}) {
   let failure = null;
   let hanging = false;
   let gatewayMode = mode;
   let evaluations = 0;
   let healthRequests = 0;
+  let contentHash = FAKE_CONTENT_HASH;
+  let nextContentHash = null;
   const requests = [];
 
   const server = createServer((req, res) => {
@@ -55,10 +58,11 @@ export async function startFakeDefenseClaw({
       };
       if (req.url === "/health") {
         healthRequests += 1;
-        const health = {
-          api: { state: "running" },
-          provenance: { schema_version: 7, content_hash: FAKE_CONTENT_HASH, generation: 0, binary_version: "1.0.2" },
-        };
+        const health = { api: { state: "running" } };
+        // A managed standalone gateway shows its policy block only to a caller with the token.
+        if (!provenanceNeedsToken || req.headers.authorization === `Bearer ${token}`) {
+          health.provenance = { schema_version: 7, content_hash: contentHash, generation: 0, binary_version: "1.0.2" };
+        }
         return void setTimeout(() => send(200, health), healthDelayMs);
       }
       const hook = req.url === "/api/v1/claude-code/hook";
@@ -74,7 +78,7 @@ export async function startFakeDefenseClaw({
         return send(400, { error: "invalid JSON body" });
       }
       requests.push({ url: req.url, body: parsed, headers: req.headers });
-      const command = String((hook ? parsed?.tool_input?.command : parsed?.args?.command) ?? "");
+      const command = String((hook ? parsed?.tool_input?.command : (parsed?.args?.command ?? parsed?.content)) ?? "");
       const hits = RULES.filter((r) => r.re.test(command));
       const order = ["allow", "alert", "confirm", "block"];
       const raw = hits.reduce((a, r) => (order.indexOf(r.action) > order.indexOf(a) ? r.action : a), "allow");
@@ -95,6 +99,7 @@ export async function startFakeDefenseClaw({
           answer.findings = hits.map((h) => `${h.id}:${h.title}`);
           answer.reason = `DefenseClaw policy blocked this action (rule ${hits[0].id}) in ${command}`;
         }
+        if (nextContentHash) [contentHash, nextContentHash] = [nextContentHash, null];
         return send(200, answer);
       }
       const verdict = {
@@ -134,6 +139,12 @@ export async function startFakeDefenseClaw({
     },
     setMode: (m) => {
       gatewayMode = m;
+    },
+    /** The next hook verdict is the last one under the current policy: as it
+     *  is answered the gateway takes `hash`, as a restart with another
+     *  configuration would. */
+    reconfigureAfterNextVerdict: (hash) => {
+      nextContentHash = hash;
     },
     close: () =>
       new Promise((resolve) => {

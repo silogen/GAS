@@ -15,6 +15,7 @@ import {
   sandboxEnvAllowlist,
   stripAxisLogs,
   formatToolResult,
+  sha256Text,
   redactCommand,
 } from "../axis.js";
 
@@ -29,6 +30,19 @@ test("axisPolicyArg makes a policy file absolute and keeps a built-in name", () 
   assert.equal(axisPolicyArg("policy.yml"), resolve("policy.yml"));
   assert.equal(axisPolicyArg("/etc/axis/coding-agent.yaml"), resolve("/etc/axis/coding-agent.yaml"));
   assert.equal(axisPolicyArg("coding-agent"), "coding-agent");
+});
+
+test("buildAxisArgv passes a dead --socket so axis run is one-shot, not axisd wait", () => {
+  const argv = buildAxisArgv({
+    axisBin: "axis",
+    policy: "/p.yaml",
+    command: "echo hi",
+    env: { AXIS_SOCKET: "/tmp/no-axisd.sock" },
+  });
+  assert.deepEqual(argv, [
+    "axis", "--socket", "/tmp/no-axisd.sock", "run",
+    "--policy", "/p.yaml", "--", "bash", "-c", "echo hi",
+  ]);
 });
 
 test("ulimitPrefix is empty without env, and caps when AXIS_ULIMIT_* set", () => {
@@ -68,9 +82,22 @@ test("formatToolResult includes stdout, stderr, exit", () => {
   assert.match(txt, /\[exit 3\]/);
 });
 
+test("formatToolResult without bodies is hashes and exit, not output", () => {
+  const txt = formatToolResult({ code: 3, stdout: "out", stderr: "err", timedOut: false, durationMs: 9 }, { bodies: false });
+  assert.equal(txt.includes("[stderr]"), false);
+  assert.doesNotMatch(txt, /(?:^|\n)out(?:\n|$)/);
+  assert.doesNotMatch(txt, /(?:^|\n)err(?:\n|$)/);
+  assert.match(txt, /\[exit 3\]/);
+  assert.match(txt, /\[duration_ms 9\]/);
+  assert.match(txt, new RegExp(`stdout_sha256 ${sha256Text("out")}`));
+  assert.match(txt, new RegExp(`stderr_sha256 ${sha256Text("err")}`));
+});
+
 test("formatToolResult flags timeout", () => {
-  const txt = formatToolResult({ code: 1, stdout: "", stderr: "", timedOut: true });
-  assert.match(txt, /\[command timed out\]/);
+  for (const bodies of [true, false]) {
+    const txt = formatToolResult({ code: 1, stdout: "", stderr: "", timedOut: true }, { bodies });
+    assert.match(txt, /\[command timed out\]/);
+  }
 });
 
 test("redactCommand masks inline secrets, keeps the rest", () => {

@@ -16,6 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { capMintToEnvelope } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import { ENVELOPE, selectPolicyForEnvelope } from "../../shared/envelope_policy.js";
 import { networkModeForEgress } from "../../shared/network_mode.js";
@@ -47,8 +48,7 @@ function bindDerivedCampaign(identity, lease, sink) {
   const derived = identity.lineage.campaign_id;
   if (!claimed || !derived || claimed === derived) return;
   if (typeof sink?.insertEvent !== "function") return;
-  const seen = identity.lineage.campaign_mismatch_keys || new Set();
-  identity.lineage.campaign_mismatch_keys = seen;
+  const seen = identity.campaignMismatchKeys ?? (identity.lineage.campaign_mismatch_keys ||= new Set());
   const key = `${lease.lease_id}\0${claimed}`;
   if (seen.has(key)) return;
   seen.add(key);
@@ -450,16 +450,35 @@ export function commitTurnChild(sink, {
  * Apply catalog mint decisions. Selector scores are not a grant.
  * require_approval and fold never get a lease_id. Broker allocates ids.
  */
+/** Revoke a lease and every descendant. Next admit on those ids refuses. */
+export function retireLeaseCone(sink, lease_id) {
+  if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return [];
+  const store = typeof sink.leases === "function" ? sink.leases() : null;
+  const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
+  const revoked = [];
+  for (const id of ids) {
+    const r = sink.applyLeaseCommand({
+      command_id: `retire:${id}`,
+      op: LEASE_OP.revoke,
+      lease_id: id,
+    });
+    if (r?.ok) revoked.push(id);
+  }
+  return revoked;
+}
+
 export function commitCatalogChildren(sink, {
   parent_lease_id,
   decisions,
   leaseIdFor = null,
+  maxEnvelope = null,
 } = {}) {
   if (!parent_lease_id || !Array.isArray(decisions)) return [];
+  const capped = capMintToEnvelope(decisions, maxEnvelope);
   const apply = typeof sink?.applyLeaseCommand === "function"
     ? (cmd) => sink.applyLeaseCommand(cmd)
     : null;
-  return decisions.map((d) => {
+  return capped.map((d) => {
     if (!d?.mint) {
       return { ...d, lease_id: null };
     }

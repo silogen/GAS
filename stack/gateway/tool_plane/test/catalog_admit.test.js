@@ -18,6 +18,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { proposerView, questionsFromCatalog } from "../../../shared/catalog.js";
 import {
+  capMintToEnvelope,
   decideBroker,
   foldedLabels,
   heldLabels,
@@ -86,12 +87,73 @@ test("replay: mint Investigation+Testing; hold Remediation; fold Research", asyn
   assert.equal(broker.decisions.find((d) => d.label === "other").action, "skip");
 });
 
+test("turn envelope caps Testing when the turn is ReadOnly", async () => {
+  const { catalog, jev } = await loadFixtures();
+  const broker = decideBroker({ catalog, jev });
+  const capped = capMintToEnvelope(broker.decisions, "ReadOnly");
+  assert.equal(capped.find((d) => d.label === "Investigation").mint, true);
+  assert.equal(capped.find((d) => d.label === "Testing").mint, false);
+  assert.equal(capped.find((d) => d.label === "Testing").reason, "exceeds_turn_envelope");
+});
+
 test("selector does not mint even when Remediation noul is 0.99", async () => {
   const { catalog, jev } = await loadFixtures();
   jev.questions.Remediation.noul = 0.99;
   const broker = decideBroker({ catalog, jev });
   assert.equal(mintedLabels(broker).includes("Remediation"), false);
   assert.equal(heldLabels(broker).includes("Remediation"), true);
+});
+
+function scored(noul, extra = {}) {
+  const questions = Object.fromEntries(Object.entries(noul).map(([k, v]) => [k, { noul: v }]));
+  return { live: true, threshold: 0.7, questions, ...extra };
+}
+
+test("rule=top picks the best label under 0.7 when it beats other (h-inv-1)", async () => {
+  const { catalog } = await loadFixtures();
+  const jev = scored(
+    { Investigation: 0.55, Testing: 0.23, Remediation: 0.07, Research: 0.11, Publish: 0.08, other: 0.44 },
+    { rule: "top" },
+  );
+  const broker = decideBroker({ catalog, jev });
+  assert.equal(broker.rule, "top");
+  assert.deepEqual(mintedLabels(broker), ["Investigation"]);
+  assert.equal(broker.decisions.find((d) => d.label === "Testing").reason, "not_top");
+  assert.equal(broker.decisions.find((d) => d.label === "other").selected, false);
+});
+
+test("rule=top selects nothing below the floor or when other wins", async () => {
+  const { catalog } = await loadFixtures();
+  const low = scored({ Investigation: 0.03, Remediation: 0.27, other: 0.2 }, { rule: "top" });
+  assert.equal(decideBroker({ catalog, jev: low }).decisions.some((d) => d.selected), false);
+  const other = scored({ Remediation: 0.45, Testing: 0.23, other: 0.49 }, { rule: "top" });
+  assert.equal(decideBroker({ catalog, jev: other }).decisions.some((d) => d.selected), false);
+  const floor = scored({ Remediation: 0.27, other: 0.1 }, { rule: "top", floor: 0.25 });
+  assert.deepEqual(heldLabels(decideBroker({ catalog, jev: floor })), ["Remediation"]);
+});
+
+test("rule=top keeps the catalog decision: Publish on top is held, not minted", async () => {
+  const { catalog } = await loadFixtures();
+  const jev = scored({ Investigation: 0.53, Testing: 0.52, Publish: 0.56, other: 0.28 }, { rule: "top" });
+  const broker = decideBroker({ catalog, jev });
+  assert.deepEqual(mintedLabels(broker), []);
+  assert.deepEqual(heldLabels(broker), ["Publish"]);
+});
+
+test("rule=top tie goes to the narrower envelope", async () => {
+  const { catalog } = await loadFixtures();
+  const jev = scored({ Remediation: 0.78, Publish: 0.78, Testing: 0.78, other: 0.3 }, { rule: "top" });
+  assert.deepEqual(mintedLabels(decideBroker({ catalog, jev })), ["Testing"]);
+});
+
+test("other above threshold is none_of_these: skipped, not held", async () => {
+  const { catalog } = await loadFixtures();
+  const jev = scored({ Investigation: 0.02, Testing: 0.02, other: 0.77 });
+  const broker = decideBroker({ catalog, jev });
+  const other = broker.decisions.find((d) => d.label === "other");
+  assert.equal(other.selected, false);
+  assert.equal(other.reason, "none_of_these");
+  assert.deepEqual(heldLabels(broker), []);
 });
 
 test("consult veto mints nothing", async () => {

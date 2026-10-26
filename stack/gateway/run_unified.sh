@@ -26,7 +26,19 @@
 #   LEMON_UPSTREAM        http://127.0.0.1:13305   inference upstream (local Lemonade
 #                                          or an Anthropic-compatible gateway)
 #   LEMON_CLASSIFY        on               per-turn envelope classification
-#   LEMON_CLASSIFY_MODE   (JEV)            set 'keyword' for the deterministic local classifier
+#   LEMON_CLASSIFY_MODE   (JEV)            keyword (dev), llm (production default), laya
+#   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
+#                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
+#   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval
+#                                          and GAS_POLICY_AUTHORITY=none; require catalog
+#                                          pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
+#   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
+#                                          before admit (block → ReadOnly, confirm → held)
+#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (both uses)
+#   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
+#                                          platforms/halo/install_approver.sh). Unset: held
+#                                          turns stay ReadOnly
 #   FRONTIER_AUTH_HEADER  -                upstream auth header name (e.g. x-api-key,
 #                                          Ocp-Apim-Subscription-Key)
 #   FRONTIER_AUTH_KEY     -                upstream auth key
@@ -48,11 +60,19 @@ export AXIS_POLICY="${AXIS_POLICY:-$AXIS_POLICY_DIR/axis-policy-readonly.yaml}"
 export AXIS_CATALOG="${AXIS_CATALOG:-$stack/catalog/deskside.catalog.json}"
 export LEMON_CLASSIFY="${LEMON_CLASSIFY:-on}"
 
+if [ "${GAS_PROFILE:-}" = "production" ]; then
+  export LEMON_CLASSIFY=on
+  export LEMON_CLASSIFY_MODE="${LEMON_CLASSIFY_MODE:-llm}"
+  unset AXIS_JEV_REPLAY AXIS_CONSULT_REPLAY GATEWAY_APPROVER || true
+fi
+
 # H0: verify every envelope policy matches its committed pin before serving.
+# H10: pin the catalog the same way.
 if ! bash "$stack/scripts/require_policy_digest.sh" >/dev/null 2>&1; then
   # shellcheck source=/dev/null
   source "$stack/scripts/require_policy_digest.sh"
   require_envelope_policy_digests || { echo "[gateway] envelope policy digests do not match pins — refusing to start" >&2; exit 1; }
+  require_catalog_digest || { echo "[gateway] catalog digest does not match pin — refusing to start" >&2; exit 1; }
 fi
 
 echo "[gateway] unified daemon on :$GATEWAY_PORT (inference + /mcp), policies=$AXIS_POLICY_DIR"

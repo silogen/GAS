@@ -88,7 +88,7 @@ sleep 0.5
 run() { # MODE
   local mode="$1" d="$OUT/$1"
   rm -rf "$d"; mkdir -p "$d/work" "$d/home"
-  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"offlog-session","AXIS_USER":"tester","ADMISSION_ENGINE":"amd","ADMISSION_MODE":"enforce"}}}}' \
+  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"offlog-session","AXIS_USER":"tester","GAS_POLICY_AUTHORITY":"amd"}}}}' \
     "$STACK/gateway/tool_plane/server.js" "$AXIS_BIN" "$AXIS_POLICY" "$d/audit.db" > "$d/mcp.json"
   local args=()
   for c in "${COMMANDS[@]}"; do args+=(--command "$c"); done

@@ -162,12 +162,29 @@ test("a verdict names the policy that judged it and DefenseClaw's own evaluation
   });
 });
 
-test("concurrent first verdicts share one /health read and all name the policy", async () => {
+test("concurrent first verdicts all name the policy", async () => {
   await withGateway(async (dc, engine) => {
     const vs = await Promise.all(["ls", "cat ~/.ssh/id_rsa", "ls -la"].map((c) => engine.evaluate(callFor(c))));
     assert.deepEqual(vs.map((v) => v.policyDigest), Array(3).fill(`sha256:${FAKE_CONTENT_HASH}`));
-    assert.equal(dc.healthRequests(), 1);
-  }, { healthDelayMs: 100 });
+  });
+});
+
+test("a policy change around a verdict is attributed to neither policy, and the next verdict names the new one", async () => {
+  await withGateway(async (dc, engine) => {
+    assert.equal((await engine.evaluate(callFor("ls"))).policyDigest, `sha256:${FAKE_CONTENT_HASH}`);
+    const next = "a".repeat(64);
+    dc.reconfigureAfterNextVerdict(next);
+    assert.equal((await engine.evaluate(callFor("ls"))).policyDigest, null);
+    assert.equal((await engine.evaluate(callFor("ls"))).policyDigest, `sha256:${next}`);
+  });
+});
+
+test("/health is read with the gateway token, so a managed gateway's policy is still named", async () => {
+  await withGateway(async (dc, engine) => {
+    assert.equal((await engine.evaluate(callFor("ls"))).policyDigest, `sha256:${FAKE_CONTENT_HASH}`);
+    const anonymous = await fetch(`${dc.url}/health`).then((r) => r.json());
+    assert.equal(anonymous.provenance, undefined, "the fake hides the policy from a caller without the token");
+  }, { provenanceNeedsToken: true });
 });
 
 test("a refused credential is unreachable with the status, and health recovers on the next good call", async () => {

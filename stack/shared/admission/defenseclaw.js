@@ -9,7 +9,9 @@
 // decision for every `run` call, and the connector enforces it before the
 // broker commits the call and before AXIS runs it. Behind the optional Claude Code
 // hook it only logs. Either way the client takes DefenseClaw's word as given:
-// there is no client-side escalation of severities.
+// there is no client-side escalation of severities. A third caller,
+// shared/admit_consult.js, asks it about each user turn's prompt
+// (evaluatePrompt) before the catalog admit.
 //
 // What DefenseClaw is asked. Every `run` call is a shell command, so it is
 // presented as Claude Code's Bash tool. DefenseClaw 1.x blocks a tool call
@@ -28,9 +30,12 @@
 // verdict is persisted.
 //
 // Which policy judged. The policy digest is the gateway's configuration
-// content hash from /health (`provenance.content_hash`): the configuration
-// pins the rule pack by digest, so the hash names the rules too. It is read at
-// most every PROVENANCE_TTL_MS, alongside a verdict request.
+// content hash from /health (`provenance.content_hash`, which a managed
+// gateway shows only to a caller with the token): the configuration pins the
+// rule pack by digest, so the hash names the rules too. The verdict carries no
+// hash of its own, so /health is read again after each verdict and the digest
+// is recorded only when that read and the one before the verdict agree: a
+// restart with another configuration in between is attributed to neither.
 
 import { randomUUID } from "node:crypto";
 
@@ -43,8 +48,6 @@ const ROUTE_PATH = {
   "claudecode-hook": "/api/v1/claude-code/hook",
   inspect: "/api/v1/inspect/tool",
 };
-
-const PROVENANCE_TTL_MS = 30_000;
 
 /** True when a request to `url` would carry the gateway token unencrypted to
  *  another machine: plain http to anything but loopback. */
@@ -77,8 +80,6 @@ export class DefenseClawAdmission {
   #connector;
   #route;
   #provenance = null;
-  #provenanceAt = -Infinity;
-  #provenancePending = null;
   #ok = true;
   #lastError = null;
 
@@ -122,6 +123,19 @@ export class DefenseClawAdmission {
   }
 
   async evaluate(call) {
+    return this.#judge(this.#route, this.#requestBody(call));
+  }
+
+  /** A user turn's prompt, before the catalog admit (shared/admit_consult.js).
+   *  Always on the generic route, as a message: the PreToolUse route judges
+   *  tool calls only. */
+  async evaluatePrompt({ text, identity = null } = {}) {
+    const body = { tool: "message", content: String(text || ""), direction: "prompt" };
+    if (identity?.session) body.session_id = identity.session;
+    return this.#judge("inspect", body);
+  }
+
+  async #judge(route, body) {
     const started = performance.now();
     const unreachable = (reason) => {
       this.#ok = false;
@@ -145,18 +159,21 @@ export class DefenseClawAdmission {
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.#timeoutMs);
-    const provenance = this.#refreshProvenance(ctrl.signal);
     let res;
     let text;
+    let before;
+    let after;
     try {
-      res = await this.#fetch(`${this.#url}${ROUTE_PATH[this.#route]}`, {
+      before = this.#provenance ?? (await this.#readProvenance(ctrl.signal));
+      res = await this.#fetch(`${this.#url}${ROUTE_PATH[route]}`, {
         method: "POST",
         headers,
-        body: JSON.stringify(this.#requestBody(call)),
+        body: JSON.stringify(body),
         signal: ctrl.signal,
       });
       text = await res.text();
-      await provenance;
+      after = await this.#readProvenance(ctrl.signal);
+      this.#provenance = after;
     } catch (e) {
       return unreachable(
         ctrl.signal.aborted
@@ -166,7 +183,7 @@ export class DefenseClawAdmission {
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) return unreachable(`DefenseClaw ${this.#route} returned HTTP ${res.status}`);
+    if (!res.ok) return unreachable(`DefenseClaw ${route} returned HTTP ${res.status}`);
 
     let v;
     try {
@@ -191,10 +208,10 @@ export class DefenseClawAdmission {
         decision === "admit" || findings.length === 0
           ? null
           : `${findings[0].id}: ${findings[0].title}`,
-      policyDigest: this.#provenance?.digest ?? null,
+      policyDigest: before && after && before.digest === after.digest ? after.digest : null,
       engine: {
         name: ENGINE_NAME,
-        version: this.#version ?? this.#provenance?.version ?? null,
+        version: this.#version ?? after?.version ?? null,
         mode: this.#mode,
         severity,
         ruleIds: findings.map((f) => f.id),
@@ -225,38 +242,21 @@ export class DefenseClawAdmission {
     return body;
   }
 
-  /** Keep the gateway's configuration hash and version current. Concurrent
-   *  evaluations share one /health request, each waiting at most until its
-   *  own signal aborts. Never throws: without it a verdict still stands, with
-   *  policyDigest null. */
-  #refreshProvenance(signal) {
-    if (!this.#provenancePending && performance.now() - this.#provenanceAt >= PROVENANCE_TTL_MS) {
-      this.#provenancePending = this.#readProvenance().finally(() => {
-        this.#provenanceAt = performance.now();
-        this.#provenancePending = null;
-      });
-    }
-    const pending = this.#provenancePending;
-    if (!pending || signal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      signal.addEventListener("abort", resolve, { once: true });
-      pending.then(() => {
-        signal.removeEventListener("abort", resolve);
-        resolve();
-      });
-    });
-  }
-
-  async #readProvenance() {
+  /** The gateway's configuration hash and version, or null. Never throws:
+   *  without it a verdict still stands, with policyDigest null. */
+  async #readProvenance(signal) {
     try {
-      const res = await this.#fetch(`${this.#url}/health`, { signal: AbortSignal.timeout(this.#timeoutMs) });
+      const res = await this.#fetch(`${this.#url}/health`, {
+        headers: { authorization: `Bearer ${this.#token}`, "x-defenseclaw-client": this.#client },
+        signal,
+      });
       const p = res.ok ? (await res.json())?.provenance : null;
       const hash = typeof p?.content_hash === "string" && /^[0-9a-f]{64}$/.test(p.content_hash) ? p.content_hash : null;
-      this.#provenance = hash
+      return hash
         ? { digest: `sha256:${hash}`, version: typeof p.binary_version === "string" ? p.binary_version : null }
         : null;
     } catch {
-      this.#provenance = null;
+      return null;
     }
   }
 }

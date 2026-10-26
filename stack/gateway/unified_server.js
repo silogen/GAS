@@ -34,16 +34,26 @@ import {
   buildSessionStart,
   buildSessionEnd,
   buildSandboxRelease,
+  buildApprovalEvent,
 } from "./tool_plane/sqlite_events.js";
-import { axisPolicyArg, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { approvalClientFromEnv } from "./approval_client.js";
+import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
-import { commitLineageStart } from "./tool_plane/broker.js";
+import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
-import { runCatalogAdmit } from "./tool_plane/catalog_session.js";
+import {
+  commitTurnCatalogAdmit,
+  runCatalogAdmit,
+  sessionAdmitSkippedForClassify,
+} from "./tool_plane/catalog_session.js";
+import { assertProductionReady, verifyCatalogPin, isProduction } from "../shared/gas_profile.js";
+import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
+import { catalogSessionView } from "../shared/run_authority.js";
+import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import {
   ENVELOPE,
   selectPolicyForEnvelope,
@@ -60,12 +70,25 @@ import { classifyTurn } from "./inference_plane/turn_classify.js";
 import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 
+// Held catalog labels an approver can release. unknown_catalog_row is not one.
+const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm"]);
+
+function approvedDecisions(decisions) {
+  return decisions.map((d) => {
+    if (!APPROVABLE.has(d.reason)) return d;
+    return d.authority_boundary
+      ? { ...d, action: "mint", mint: true, reason: "approved" }
+      : { ...d, action: "fold", mint: false, fold_to: "parent", reason: "approved_fold" };
+  });
+}
+
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
  * testing. `exec` is injectable so tests can prove the flow without real AXIS;
  * `createSandbox` replaces the session-sandbox helper client the same way.
  */
-export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null } = {}) {
+export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null, approvals = undefined } = {}) {
+  assertProductionReady(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
     axisPolicy: axisPolicyArg(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
@@ -87,6 +110,21 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
+  let gatewayCatalog = null;
+  const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+  try {
+    gatewayCatalog = loadCatalogFile(catalogPath);
+    const pin = verifyCatalogPin(catalogPath, { required: isProduction(env) });
+    if (pin.abort) {
+      const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;
+      if (isProduction(env) || pin.reason === "mismatch") throw new Error(msg);
+      log(msg);
+    }
+  } catch (e) {
+    if (isProduction(env)) throw e;
+    log("catalog load failed:", e.message || e);
+  }
+  const roleHelp = catalogRoleHelp(gatewayCatalog);
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
   // lease in its own directory under its own policy.
   const sandboxing = sessionSandboxFromEnv(env, {
@@ -97,6 +135,9 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
+  const approver =
+    approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
+  const approvalsInFlight = new Set();
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -130,11 +171,19 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         }
         if (sandboxing.executor && env.SANDBOX_PREWARM === "1" && s?.ok) void sandboxing.executor.warm();
         if (!identity.catalogAdmit) {
-          try {
-            identity.catalogAdmit = await runCatalogAdmit({ sink, identity, env });
-          } catch (e) {
-            log("catalog admit failed:", e.message || e);
-            identity.catalogAdmit = { error: e.message || String(e), authorities: [] };
+          if (sessionAdmitSkippedForClassify(env)) {
+            identity.catalogAdmit = {
+              skipped: true,
+              reason: "classify_owns_admit",
+              authorities: [],
+            };
+          } else {
+            try {
+              identity.catalogAdmit = await runCatalogAdmit({ sink, identity, env });
+            } catch (e) {
+              log("catalog admit failed:", e.message || e);
+              identity.catalogAdmit = { error: e.message || String(e), authorities: [] };
+            }
           }
         }
       })();
@@ -144,8 +193,13 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   // Mint once per turn after the envelope is in memory. Classify path does this
   // before inference; runTool is the fallback when classify did not run.
+  // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
+    if (identity.turnLeaseId) {
+      retireLeaseCone(sink, identity.turnLeaseId);
+      identity.turnLeaseId = null;
+    }
     const r = mintTurnChild({
       sink,
       identity,
@@ -156,10 +210,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     });
     if (r.minted) {
       lastMintedTurn = turn;
+      identity.turnLeaseId = r.lease.lease_id;
+      const cls = turnState.get(identity.session, turn);
+      if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r);
       log(
         `turn ${turn}: minted child ${r.lease.lease_id} ` +
           `envelope=${r.envelope} category=${r.category || "?"}`,
       );
+      if (r.held) requestTurnApproval(turn, r.lease.lease_id);
     } else if (r.held) {
       lastMintedTurn = turn;
       log(
@@ -167,6 +225,162 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       );
     }
   }
+
+  function admitTurnCatalog(cls, decisions, minted) {
+    identity.catalogAdmit = commitTurnCatalogAdmit({
+      sink,
+      identity,
+      decisions,
+      parent_lease_id: minted.lease.lease_id,
+      maxEnvelope: minted.envelope,
+      jev_source: cls.source || "unknown",
+      replay: cls.source === "replay" || cls.source === "keyword",
+      live: cls.source === "laya" || Boolean(cls.source && cls.source !== "keyword" && cls.source !== "replay" && cls.source !== "fail_closed"),
+      task_digest: cls.task_digest,
+      task_source: cls.task_source || "chat",
+      env,
+    });
+  }
+
+  function emitApproval(kind, approval) {
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildApprovalEvent(identity, kind, approval) });
+  }
+
+  // A held turn acts ReadOnly while the approver decides. Approved and still
+  // the current turn: its ReadOnly child is retired and the requested envelope
+  // minted, with the held catalog labels. Anything else is recorded and the
+  // turn stays ReadOnly. A consult veto is not approvable.
+  function requestTurnApproval(turn, heldLeaseId) {
+    if (!approver) return;
+    const cls = turnState.get(identity.session, turn);
+    if (!cls || cls.category === "consult_veto") return;
+    const approval = {
+      approval_id: randomUUID(),
+      session: identity.session,
+      turn,
+      envelope: cls.envelope,
+      category: cls.category ?? null,
+      labels: (cls.decisions || []).filter((d) => APPROVABLE.has(d.reason)).map((d) => d.label),
+      egress: cls.egress ?? [],
+      held_lease_id: heldLeaseId,
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", approval);
+    log(`turn ${turn}: approval ${approval.approval_id} requested for ${approval.envelope}`);
+    const settled = approver
+      .request(approval)
+      .then((d) => applyApprovalDecision(approval, cls, d))
+      .catch((e) => log(`approval ${approval.approval_id}: ${e.message || e}`));
+    approvalsInFlight.add(settled);
+    settled.finally(() => approvalsInFlight.delete(settled));
+  }
+
+  function applyApprovalDecision(approval, cls, d) {
+    let outcome = d.decision;
+    let leaseId = null;
+    if (d.decision === "approved") {
+      if (currentTurn !== approval.turn || identity.turnLeaseId !== approval.held_lease_id) {
+        outcome = "stale";
+      } else {
+        retireLeaseCone(sink, identity.turnLeaseId);
+        identity.turnLeaseId = null;
+        const r = mintTurnChild({
+          sink,
+          identity,
+          turn: approval.turn,
+          env,
+          envelopeSource: turnState.source(),
+          approver: d.approver,
+        });
+        if (r.minted && !r.held) {
+          identity.turnLeaseId = r.lease.lease_id;
+          leaseId = r.lease.lease_id;
+          admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r);
+          log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
+        } else {
+          outcome = "mint_failed";
+        }
+      }
+    }
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      turn: approval.turn,
+      decision: d.decision,
+      outcome,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+      lease_id: leaseId,
+    });
+  }
+
+  // A command the policy authority held for approval waits here for the
+  // approver. Approved, it runs once, as a new tool call under fresh lease
+  // checks whose record names the approval; anything else returns the held
+  // call. The approver sees the redacted command; the ledger never does.
+  async function approveHeldCommand(held, runArgs) {
+    const engine = runArgs.admissionEngine ?? null;
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "command",
+      session: identity.session,
+      turn: currentTurn,
+      seq: runArgs.seq,
+      lease_id: held.event.lease_id ?? null,
+      rule_ids: engine?.rule_ids ?? [],
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", approval);
+    log(`command seq=${runArgs.seq}: approval ${approval.approval_id} requested (${approval.rule_ids.join(",") || "policy"})`);
+    const d = await approver.request({ ...approval, command: redactCommand(runArgs.command), reason: engine?.reason ?? null });
+    let result = held;
+    if (d.decision === "approved") {
+      result = await handleRun({
+        ...runArgs,
+        seq: identity.nextSeq(),
+        requireApproval: false,
+        policyDigest: null,
+        admissionEngine: engine
+          ? { ...engine, approval: { approval_id: approval.approval_id, approver: d.approver ?? null } }
+          : null,
+      });
+    }
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      kind: "command",
+      seq: approval.seq,
+      decision: d.decision,
+      outcome: d.decision !== "approved" ? d.decision : result.ran ? "ran" : result.event.block_reason,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+      run_seq: result === held ? null : result.event.command?.seq ?? null,
+    });
+    return result;
+  }
+
+  // Approver stop: revoke the session's work-root cone (every turn child and
+  // catalog child under it) and destroy the sandbox without sync-back. Later
+  // admits on those leases refuse.
+  async function onApproverStop(msg) {
+    if (msg.session !== identity.session) return;
+    const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+    const revoked = root ? retireLeaseCone(sink, root) : [];
+    identity.turnLeaseId = null;
+    const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
+    emitApproval("stop", {
+      approver: msg.approver ?? null,
+      reason: msg.reason ?? null,
+      revoked,
+      sandbox_killed: killed,
+    });
+    log(`approver stop by ${msg.approver}: revoked ${revoked.length} lease(s), sandbox_killed=${killed}`);
+  }
+  approver?.onStop((msg) => {
+    const p = onApproverStop(msg).catch((e) => log(`approver stop: ${e.message || e}`));
+    approvalsInFlight.add(p);
+    p.finally(() => approvalsInFlight.delete(p));
+  });
 
   // Single place the turn envelope is recorded in memory for the tool plane.
   // Keyed on the GATEWAY identity.session (not the proxy's session arg) so the
@@ -219,7 +433,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   // Tool plane: child is usually already minted at classify. Fallback mint
   // only when this turn has no child yet (classify off or failed).
-  async function runTool(command, execImpl = exec, harness = null) {
+  async function runTool(command, execImpl = exec, harness = null, authority = undefined) {
     if (harness) identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
@@ -227,66 +441,96 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     // the turn's llm.request (the proxy's traceState is in-process here).
     const trace = infProxy.traceState.ensure();
     mintTurnIfNeeded(currentTurn);
-    const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
-    const actingEnvelope = identity.lineage.envelope || null;
-    let leasePolicy = cfg.axisPolicy;
-    let deployDir = null;
-    if (actingEnvelope) {
-      // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
-      // the broad default. {deploy} only when the effective envelope is WriteCapable.
-      const sel = selectPolicyForEnvelope(actingEnvelope, env, {
-        defaultPolicy: cfg.axisPolicy,
-        networkMode: identity.lineage.network_mode,
-      });
-      leasePolicy = sel.policy || cfg.axisPolicy;
-      identity.lineage.policy_digest = sel.policyDigest;
-      if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
-      if (sel.envelope === ENVELOPE.WriteCapable) {
-        deployDir = deployPath(stateRoot, identity.lineage.lease_id);
-      }
-    }
-    const sandboxEnv = sandboxEnvAllowlist(env, {
-      ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
-      ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-    });
-    const runExec =
-      execImpl ||
-      ((cmd, ctx = {}) =>
-        routeExec(sandboxing, {
-          command: cmd,
-          cwd: ctx.cwd,
-          lease: identity.lineage,
-          policyPath: leasePolicy,
-          host: () =>
-            runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
-        }));
-    const out = await handleRun({
-      command,
-      identity,
-      seq,
-      trace,
-      sink,
-      fallback,
-      env,
-      stateRoot,
-      ...(await admission.judge({
-        command,
-        identity,
-        trace,
-        cwd: admissionCwd(stateRoot, identity),
-        toolUseId: harness?.toolUseId ?? null,
-      })),
-      harness,
-      exec: runExec,
-      approver: env.GATEWAY_APPROVER || null,
-      syncLease: sandboxing.executor
-        ? (leaseId) => sandboxing.executor.syncLease(leaseId)
-        : null,
-    });
-    if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
-      await sandboxing.executor.release(identity.lineage.lease_id, { reason: out.event.block_reason });
-    }
-    return out;
+    const call = identity.forCall();
+    return withCatalogBind(
+      {
+        identity: call,
+        sink,
+        catalog: gatewayCatalog,
+        catalogAdmit: call.catalogAdmit,
+        claimedRaw: authority,
+        seq,
+        fallbackLease: call.turnLeaseId
+          ? {
+              lease_id: call.lineage.lease_id,
+              parent_lease_id: call.lineage.parent_lease_id,
+              campaign_id: call.lineage.campaign_id,
+              lease_epoch: call.lineage.lease_epoch,
+              envelope: call.lineage.envelope,
+              policy_digest: call.lineage.policy_digest,
+              egress: call.lineage.egress,
+            }
+          : null,
+      },
+      async ({ resolved, bound }) => {
+        const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
+        const actingEnvelope = call.lineage.envelope || null;
+        let leasePolicy = cfg.axisPolicy;
+        let deployDir = null;
+        if (actingEnvelope) {
+          // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
+          // the broad default. {deploy} only when the effective envelope is WriteCapable.
+          const sel = selectPolicyForEnvelope(actingEnvelope, env, {
+            defaultPolicy: cfg.axisPolicy,
+            networkMode: call.lineage.network_mode,
+          });
+          leasePolicy = sel.policy || cfg.axisPolicy;
+          call.lineage.policy_digest = sel.policyDigest;
+          if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
+          if (sel.envelope === ENVELOPE.WriteCapable) {
+            deployDir = deployPath(stateRoot, call.lineage.lease_id);
+          }
+        }
+        const sandboxEnv = sandboxEnvAllowlist(env, {
+          ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
+          ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
+        });
+        const runExec =
+          execImpl ||
+          ((cmd, ctx = {}) =>
+            routeExec(sandboxing, {
+              command: cmd,
+              cwd: ctx.cwd,
+              lease: call.lineage,
+              policyPath: leasePolicy,
+              host: () =>
+                runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv }),
+            }));
+        const judged = await admission.judge({
+          command,
+          identity: call,
+          trace,
+          cwd: admissionCwd(stateRoot, call),
+          toolUseId: harness?.toolUseId ?? null,
+        });
+        const runArgs = {
+          command,
+          identity: call,
+          seq,
+          trace,
+          sink,
+          fallback,
+          env,
+          stateRoot,
+          ...judged,
+          harness,
+          exec: runExec,
+          approver: env.GATEWAY_APPROVER || null,
+          syncLease: sandboxing.executor
+            ? (leaseId) => sandboxing.executor.syncLease(leaseId)
+            : null,
+          resultBodies: !(bound && resolved.reason === "catalog_allow"),
+        };
+        let out = await handleRun(runArgs);
+        if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
+          out = await approveHeldCommand(out, runArgs);
+        }
+        if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
+          await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+        }
+        return out;
+      },
+    );
   }
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
@@ -294,14 +538,28 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
     mcp.tool(
       "run",
-      "Run a shell command inside an AXIS sandbox under the current turn's envelope policy.",
-      { command: z.string() },
-      async ({ command }, extra) => {
+      "Run a shell command inside an AXIS sandbox under the current turn's envelope policy. " +
+        `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
+      {
+        command: z.string(),
+        authority: z
+          .union([z.number(), z.string()])
+          .optional()
+          .describe(
+            `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+          ),
+      },
+      async ({ command, authority }, extra) => {
         // Claude Code stamps each call with the id its PreToolUse hook also sees.
-        const out = await runTool(command, exec, {
-          client: mcp.server.getClientVersion?.() ?? null,
-          toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
-        });
+        const out = await runTool(
+          command,
+          exec,
+          {
+            client: mcp.server.getClientVersion?.() ?? null,
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+          },
+          authority,
+        );
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
@@ -310,7 +568,11 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       return {
         content: [{ type: "text", text: JSON.stringify({
           ...identity.identityBlock(), turn: currentTurn, tool_calls: identity.seq,
-          catalog: identity.catalogAdmit,
+          catalog: catalogSessionView(
+            identity.catalogAdmit,
+            (id) => sink.leases?.()?.get?.(id) ?? null,
+            gatewayCatalog,
+          ),
         }, null, 2) }],
       };
     });
@@ -369,6 +631,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
 
   async function close() {
     deviceSampler.stop();
+    approver?.close();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
@@ -384,6 +647,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, close, deviceSampler,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
+    approvalsSettled: () => Promise.all([...approvalsInFlight]),
   };
 }
 

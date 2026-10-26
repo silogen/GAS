@@ -37,6 +37,9 @@ import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
+import { withCatalogBind } from "./run_authority_bind.js";
+import { catalogSessionView } from "../../shared/run_authority.js";
+import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -71,6 +74,17 @@ const fallback = new JsonlFallbackSink({
 });
 
 const log = (...a) => console.error("[axis-mcp]", ...a);
+
+function tryLoadCatalog(env) {
+  try {
+    return loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
+  } catch (e) {
+    log("catalog load failed:", e.message || e);
+    return null;
+  }
+}
+const gatewayCatalog = tryLoadCatalog(process.env);
+const roleHelp = catalogRoleHelp(gatewayCatalog);
 
 // SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
 // session-sandbox helper instead of host AXIS, each lease in its own
@@ -181,22 +195,42 @@ server.tool(
   "Run a shell command on the local machine inside an AXIS sandbox " +
     "(Landlock + seccomp + netns). Returns the command's stdout/stderr and " +
     "exit code. Every call is recorded as an audit event in the local SQLite " +
-    "database.",
-  { command: z.string().describe("The shell command to execute.") },
-  async ({ command }, extra) => {
+    "database. Pass authority as a catalog role_id " +
+    `integer (${roleHelp || "see catalog"}).`,
+  {
+    command: z.string().describe("The shell command to execute."),
+    authority: z
+      .union([z.number(), z.string()])
+      .optional()
+      .describe(
+        `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+      ),
+  },
+  async ({ command, authority }, extra) => {
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
     // New user turn → mint a child under the work-root at the turn's envelope and
     // switch the acting lease to it, before any lease-scoped work is computed.
     maybeMintTurnChild(trace);
-    const leaseTmp = tmpPath(stateRoot, identity.lineage.lease_id);
+    const call = identity.forCall();
+    return withCatalogBind(
+      {
+        identity: call,
+        sink,
+        catalog: gatewayCatalog,
+        catalogAdmit: call.catalogAdmit,
+        claimedRaw: authority,
+        seq,
+      },
+      async ({ resolved, bound }) => {
+    const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Select the AXIS policy for the acting lease's envelope. Root / legacy
     // leases carry no envelope → keep the process-default policy (backward
     // compatible). A classified child runs under its envelope policy, verified
     // against its committed pin (H0 per policy); a mismatch/miss falls back to
     // the narrowest default rather than widening.
-    const actingEnvelope = identity.lineage.envelope || null;
+    const actingEnvelope = call.lineage.envelope || null;
     let leasePolicy = cfg.axisPolicy;
     let deployDir = null;
     if (actingEnvelope) {
@@ -205,16 +239,16 @@ server.tool(
       // the broad default. policy_digest reflects the policy actually selected.
       const sel = selectPolicyForEnvelope(actingEnvelope, process.env, {
         defaultPolicy: cfg.axisPolicy,
-        networkMode: identity.lineage.network_mode,
+        networkMode: call.lineage.network_mode,
       });
       leasePolicy = sel.policy || cfg.axisPolicy;
-      identity.lineage.policy_digest = sel.policyDigest;
+      call.lineage.policy_digest = sel.policyDigest;
       if (!sel.verified) {
         log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
       }
       // {deploy} only when the EFFECTIVE (verified) envelope is WriteCapable.
       if (sel.envelope === ENVELOPE.WriteCapable) {
-        deployDir = deployPath(stateRoot, identity.lineage.lease_id);
+        deployDir = deployPath(stateRoot, call.lineage.lease_id);
       }
     }
     const sandboxEnv = sandboxEnvAllowlist(process.env, {
@@ -225,24 +259,25 @@ server.tool(
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({
       command,
-      identity,
+      identity: call,
       seq,
       trace,
       sink,
       fallback,
       env: process.env,
       stateRoot,
-      ...(await admission.judge({ command, identity, trace, cwd: admissionCwd(stateRoot, identity), toolUseId })),
+      ...(await admission.judge({ command, identity: call, trace, cwd: admissionCwd(stateRoot, call), toolUseId })),
       harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
         : null,
+      resultBodies: !(bound && resolved.reason === "catalog_allow"),
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,
           cwd: ctx.cwd,
-          lease: identity.lineage,
+          lease: call.lineage,
           policyPath: leasePolicy,
           host: () =>
             runInSandbox({
@@ -255,17 +290,19 @@ server.tool(
         }),
     });
     if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
-      await sandboxing.executor.release(identity.lineage.lease_id, {
+      await sandboxing.executor.release(out.event.lease_id, {
         reason: out.event.block_reason,
       });
     }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
-        `lease=${identity.lineage.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
+        `lease=${out.event.lease_id} envelope=${actingEnvelope || "default"}: ${command} -> ` +
         `decision=${out.event.decision} outcome=${out.event.outcome} ` +
         `admission=${out.event.admission.decision}`,
     );
     return { content: [{ type: "text", text: out.mcpText }] };
+      },
+    );
   },
 );
 
@@ -281,7 +318,11 @@ server.tool(
       policy: { id: identity.policyId, source: identity.policySource },
       tool_calls: identity.seq,
       audit_db: cfg.auditDb,
-      catalog: identity.catalogAdmit,
+      catalog: catalogSessionView(
+        identity.catalogAdmit,
+        (id) => sink.leases?.()?.get?.(id) ?? null,
+        gatewayCatalog,
+      ),
     };
     return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
   },

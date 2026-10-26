@@ -25,7 +25,7 @@ as the work key.
 | 2 | JOINT-INT-01 versioned export | Map local `axis.*` / `llm.*` / `device_samples` onto Keystone envelopes (device, user, agent, model, tool, MCP, destination, policy, event, token, diagnostic, action). Ship `device_samples` on the Splunk/export path (today only `events`). | New contract with Cisco |
 | 3 | Spend / savings (CIS-CC-12) | Author a **price catalog** (model → currency, source, date, unit price). Multiply existing `result.*_tokens`. | Not `deskside.catalog.json`. Inventing $ fails the PRD |
 | 4 | AMD-PLT-01 / -02 / -05 | Authored SKU capability profile; TPM EK→AK bind for Cloud Control enrollment; supportability verdict vs AMD baseline. Privileged DMI serial if `/sys/class/dmi/id/product_serial` is mode 400. | `session_start.platform` already has unprivileged DMI/os/cpu/gpu ids, `tpm.present`, Secure Boot, LUKS hint, ROCm path. Serial is null without read access. That is not enrollment identity. |
-| 5 | Human approval (CIS-AGT-03) | Approver UI/API: principal, latency, grant shown. Log on the same `axis.toolcall` with `campaign_id`. | `GATEWAY_APPROVER` is an env string; hold is a deny |
+| 5 | Human approval (CIS-AGT-03) | Approver UI/API: principal, latency, grant shown. Log on the same `axis.toolcall` with `campaign_id`. | Unified gateway: `approver/` service (separate uid) + `gas-approve` CLI; `axis.approval.pending/decided/stop` carry approver name and `latency_ms`; an approved held command's `axis.toolcall` carries `admission.engine.approval` (approval id, approver). The two-process connector still uses the `GATEWAY_APPROVER` env string (refused in production) |
 
 ## Needs a registry / inventory GAS does not have
 
