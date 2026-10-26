@@ -31,11 +31,11 @@
 //   start gate     require_envelope_policies_load passes on this AXIS, and
 //                  refuses a pinned WriteCapable policy that names {deploy}
 //                  again, recording axis_refused on session_start.
-//   capabilities   A copy of the catalog gives Testing (ExecuteLocal) the
-//                  rocm and gpu capabilities: that turn's lease records them,
-//                  can list /opt/rocm and run rocminfo on the GPU, and a lease
-//                  without them can do neither. The start gate probes the
-//                  composed policy and refuses gpu on a ReadOnly row.
+//   capabilities   A copy of the catalog gives Testing (ExecuteLocal) the rocm
+//                  capability: that turn's lease records it and can list
+//                  /opt/rocm, and a lease without it cannot. The start gate
+//                  probes the composed policy and refuses a catalog naming a
+//                  capability the platform does not define.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
@@ -312,27 +312,13 @@ try {
   rmSync(gateDir, { recursive: true, force: true });
 }
 
-console.log("== AXIS capabilities from a catalog role: rocm and gpu on Testing");
-const rocminfo = ["/opt/rocm/bin/rocminfo", "/usr/bin/rocminfo"].find((p) => existsSync(p)) ?? null;
-const unsandboxed = rocminfo ? spawnSync(rocminfo, [], { encoding: "utf8", timeout: 60_000 }) : null;
-const gpuVisible = Boolean(unsandboxed && unsandboxed.status === 0 && /gfx[0-9a-f]+/.test(unsandboxed.stdout));
-console.log(
-  `  host: /opt/rocm ${existsSync("/opt/rocm") ? "present" : "absent"}, /dev/kfd ${existsSync("/dev/kfd") ? "present" : "absent"}, ` +
-    `rocminfo ${rocminfo ?? "absent"}${gpuVisible ? ` sees ${/gfx[0-9a-f]+/.exec(unsandboxed.stdout)[0]}` : " cannot reach the GPU outside the sandbox"}`,
-);
+console.log("== AXIS capabilities from a catalog role: rocm on Testing");
 const capsDir = mkdtempSync(join(tmpdir(), "lease-policy-caps-"));
 try {
   const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  catalog.rows.find((row) => row.label === "Testing").axis = ["rocm", "gpu"];
+  catalog.rows.find((row) => row.label === "Testing").axis = ["rocm"];
   writeFileSync(join(capsDir, "catalog.json"), JSON.stringify(catalog));
-  // On failure, say which of what the ROCm runtime opens the sandbox could open.
-  const opens = ["/sys/module/amdgpu/initstate", "/proc/cpuinfo", "/sys/class/kfd/kfd/topology/system_properties", "/dev/kfd"]
-    .map((p) => `if head -c1 ${p} > "$TMPDIR/open" 2>&1; then echo "open ${p}: ok"; else echo "open ${p}: refused"; fi`)
-    .join("; ");
-  const probeGpu = rocminfo
-    ? `if ${rocminfo} > "$TMPDIR/rocminfo" 2>&1; then echo gpu=0; grep -m1 -o 'gfx[0-9a-f]*' "$TMPDIR/rocminfo"; else echo gpu=1; tail -3 "$TMPDIR/rocminfo"; ${opens}; fi`
-    : "echo gpu=skip";
-  const capsCommand = `if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi; ${probeGpu}`;
+  const capsCommand = 'if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi';
   const runAs = async (name, catalogPath) => {
     let out = null;
     await withGateway(name, { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: catalogPath }, async ({ gw, env }) => {
@@ -344,8 +330,8 @@ try {
   };
   const granted = await runAs("caps", join(capsDir, "catalog.json"));
   check(
-    granted.lease?.envelope === ENVELOPE.ExecuteLocal && JSON.stringify(granted.lease?.axis) === '["gpu","rocm"]',
-    `the Testing turn's lease records the capabilities (${granted.lease?.envelope}, ${JSON.stringify(granted.lease?.axis)})`,
+    granted.lease?.envelope === ENVELOPE.ExecuteLocal && JSON.stringify(granted.lease?.axis) === '["rocm"]',
+    `the Testing turn's lease records the capability (${granted.lease?.envelope}, ${JSON.stringify(granted.lease?.axis)})`,
   );
   check(
     granted.r.event.policy_digest &&
@@ -359,27 +345,19 @@ try {
   } else {
     console.log("  SKIP  /opt/rocm is absent on this host");
   }
-  if (gpuVisible) {
-    const gpuOut = stdoutOf(granted.r);
-    check(/^gpu=0$/m.test(gpuOut), `with gpu, rocminfo reaches the GPU in the sandbox (${/^gfx[0-9a-f]+$/m.exec(gpuOut)?.[0] ?? "no gfx agent"})`);
-    if (!/^gpu=0$/m.test(gpuOut)) console.log(gpuOut.split("\n").filter((l) => l && !/^rocm=/.test(l)).map((l) => `        ${l}`).join("\n"));
-    check(/^gpu=1$/m.test(stdoutOf(plain.r)), "without it, it cannot");
-  } else {
-    console.log("  SKIP  rocminfo cannot reach the GPU outside the sandbox either");
-  }
 
   const gate = startGate({ AUDIT_DB: join(capsDir, "gate.db"), AXIS_CATALOG: join(capsDir, "catalog.json") });
   check(
-    gate.status === 0 && /\] OK {3}ExecuteLocal\+gpu\+rocm /.test(gate.stderr),
-    `the start gate also loads the composed ExecuteLocal+gpu+rocm policy (exit ${gate.status})`,
+    gate.status === 0 && /\] OK {3}ExecuteLocal\+rocm /.test(gate.stderr),
+    `the start gate also loads the composed ExecuteLocal+rocm policy (exit ${gate.status})`,
   );
-  const readOnlyGpu = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  readOnlyGpu.rows.find((row) => row.label === "Investigation").axis = ["gpu"];
-  writeFileSync(join(capsDir, "readonly-gpu.json"), JSON.stringify(readOnlyGpu));
-  const refusedCatalog = startGate({ AUDIT_DB: join(capsDir, "gate2.db"), AXIS_CATALOG: join(capsDir, "readonly-gpu.json") });
+  const undefinedCap = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  undefinedCap.rows.find((row) => row.label === "Testing").axis = ["gpu"];
+  writeFileSync(join(capsDir, "undefined-gpu.json"), JSON.stringify(undefinedCap));
+  const refusedCatalog = startGate({ AUDIT_DB: join(capsDir, "gate2.db"), AXIS_CATALOG: join(capsDir, "undefined-gpu.json") });
   check(
-    refusedCatalog.status === 1 && /grants devices, which a ReadOnly row cannot have/.test(refusedCatalog.stderr),
-    `it refuses a catalog that gives gpu to a ReadOnly row (exit ${refusedCatalog.status})`,
+    refusedCatalog.status === 1 && /unknown AXIS capability gpu/.test(refusedCatalog.stderr),
+    `it refuses a catalog that names a capability this platform does not define (exit ${refusedCatalog.status})`,
   );
 } finally {
   rmSync(capsDir, { recursive: true, force: true });

@@ -146,15 +146,15 @@ test("a lease with AXIS capabilities runs under its envelope policy plus them, c
   const dir = await mkdtemp(join(tmpdir(), "env-pol-caps-"));
   try {
     const env = { AUDIT_DB: join(dir, "audit.db") };
-    const sel = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "gpu"] }, env);
+    const sel = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }, env);
     assert.equal(sel.verified, true);
     assert.equal(sel.envelope, ENVELOPE.ExecuteLocal);
-    assert.deepEqual(sel.axis, ["gpu", "rocm"]);
+    assert.deepEqual(sel.axis, ["rocm"]);
     assert.equal(dirname(sel.policy), composedPolicyDir(env));
     assert.equal(sel.policyDigest, digestFile(sel.policy));
     assert.notEqual(sel.policyDigest, verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal).actual);
-    assert.match(await readFile(sel.policy, "utf8"), /- \/dev\/kfd/);
-    assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["gpu", "rocm"] }, env).policy, sel.policy);
+    assert.match(await readFile(sel.policy, "utf8"), /- \/opt\/rocm/);
+    assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "rocm"] }, env).policy, sel.policy);
     assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: [] }, env).policy, policyPathForEnvelope(ENVELOPE.ExecuteLocal));
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -171,7 +171,7 @@ test("capabilities that cannot be applied give the lease ReadOnly without them",
     await copyFile(join(HALO, "axis-capabilities.digest"), join(dir, "axis-capabilities.digest"));
     await writeFile(join(dir, "axis-capabilities.yaml"), `${await readFile(join(HALO, "axis-capabilities.yaml"), "utf8")}# edited\n`);
     const env = { AXIS_POLICY_DIR: dir, AUDIT_DB: join(dir, "audit.db") };
-    const changed = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["gpu"] }, env);
+    const changed = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }, env);
     assert.equal(changed.envelope, ENVELOPE.ReadOnly);
     assert.equal(changed.policy, join(dir, "axis-policy-readonly.yaml"));
     assert.equal(changed.verified, false);

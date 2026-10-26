@@ -53,7 +53,7 @@ test("a capability may add only read-only paths and devices under /dev", () => {
 test("the platform's capability file loads against its pin; a changed or unpinned one does not", async () => {
   const halo = loadCapabilities(HALO);
   assert.equal(halo.ok, true, halo.reason);
-  assert.deepEqual([...halo.defs.keys()].sort(), ["gpu", "rocm"]);
+  assert.deepEqual([...halo.defs.keys()].sort(), ["rocm"]);
   const dir = await mkdtemp(join(tmpdir(), "axis-caps-"));
   try {
     assert.deepEqual(loadCapabilities(dir), { ok: true, reason: "none", defs: new Map(), digest: null });

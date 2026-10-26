@@ -2,25 +2,16 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Named AXIS capabilities a catalog row may list ("axis": ["rocm", "gpu"]). This
-# file is the only place a name turns into paths, and it is pinned like the
-# envelope policies (axis-capabilities.digest). A capability may add read-only
-# paths and, outside ReadOnly, device nodes under /dev. It cannot add writable
-# paths, denies, syscalls, limits or network: those belong to the envelope.
+# Named AXIS capabilities a catalog row may list ("axis": ["rocm"]). This file
+# is the only place a name turns into paths, and it is pinned like the envelope
+# policies (axis-capabilities.digest). A capability may add read-only paths
+# and, outside ReadOnly, device nodes under /dev. It cannot add writable paths,
+# denies, syscalls, limits or network: those belong to the envelope.
+# No gpu yet: the ROCm runtime needs sched_setaffinity, which AXIS's native
+# seccomp allowlist refuses.
 version: 1
 capabilities:
   rocm:
     description: The ROCm runtime and tools under /opt/rocm, read-only.
     read_only:
       - /opt/rocm
-  gpu:
-    description: The AMD GPU's compute devices, and what the ROCm runtime reads to find them.
-    devices:
-      - /dev/kfd
-      - /dev/dri
-    read_only:
-      - /sys/class/kfd
-      - /sys/class/drm
-      - /sys/devices
-      - /sys/module/amdgpu
-      - /proc/cpuinfo

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Named AXIS capabilities. A catalog row may list names ("axis": ["rocm",
-// "gpu"]); the platform's pinned axis-capabilities.yaml, beside the envelope
+// Named AXIS capabilities. A catalog row may list names ("axis": ["rocm"]);
+// the platform's pinned axis-capabilities.yaml, beside the envelope
 // policies, is the only place a name turns into paths. A capability adds
 // read-only paths and, outside ReadOnly, device nodes; writes, denies,
 // syscalls, limits and network stay with the envelope. A lease records the

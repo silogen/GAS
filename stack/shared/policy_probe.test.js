@@ -108,23 +108,23 @@ test("each envelope + capabilities a catalog row grants is probed under its comp
     const env = { AUDIT_DB: join(stateRoot, "audit.db") };
     const catalog = {
       rows: [
-        { label: "Testing", envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "gpu"] },
-        { label: "Again", envelope: ENVELOPE.ExecuteLocal, axis: ["gpu", "rocm"] },
+        { label: "Testing", envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] },
+        { label: "Again", envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "rocm"] },
         { label: "Plain", envelope: ENVELOPE.ReadOnly, axis: [] },
       ],
     };
     const roles = catalogRoles(catalog);
-    assert.deepEqual(roles, [{ envelope: ENVELOPE.ExecuteLocal, axis: ["gpu", "rocm"] }]);
+    assert.deepEqual(roles, [{ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }]);
     const axis = fakeAxis();
     const results = await probeEnvelopePolicies({ env, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1, roles });
     assert.equal(results.length, 4);
     const role = results[3];
-    assert.equal(role.name, "ExecuteLocal+gpu+rocm");
-    assert.equal(role.leaseId, "policy-probe-executelocal-gpu-rocm");
+    assert.equal(role.name, "ExecuteLocal+rocm");
+    assert.equal(role.leaseId, "policy-probe-executelocal-rocm");
     assert.equal(role.ok, true);
     const composed = axis.calls[3].policyPath;
     assert.notEqual(composed, policyPathForEnvelope(ENVELOPE.ExecuteLocal));
-    assert.match(await readFile(composed, "utf8"), /\/dev\/kfd/);
+    assert.match(await readFile(composed, "utf8"), /\/opt\/rocm/);
     assert.equal(role.policyDigest, digestFile(composed));
   });
 });
