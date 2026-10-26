@@ -75,7 +75,7 @@ test("a classified Publish turn keeps the catalog row's egress on its lease; hel
 
 test("a turn whose catalog row grants AXIS capabilities mints them with the composed digest; held, none", async () => {
   const catalog = {
-    rows: [{ role_id: 0, label: "Remediation", envelope: "WriteCapable", approval: "require_approval", axis: ["gpu", "rocm"] }],
+    rows: [{ role_id: 0, label: "Remediation", envelope: "WriteCapable", approval: "require_approval", axis: ["rocm"] }],
   };
   for (const approver of ["ops", null]) {
     await withRoot(({ sink, identity, env }) => {
@@ -85,10 +85,11 @@ test("a turn whose catalog row grants AXIS capabilities mints them with the comp
       const r = mintTurnChild({ sink, identity, turn: 1, env, envelopeSource: mem.source(), approver, catalog });
       assert.equal(r.minted, true);
       if (approver) {
-        assert.deepEqual(r.lease.axis, ["gpu", "rocm"]);
-        const sel = selectPolicyForLease({ envelope: "WriteCapable", axis: ["gpu", "rocm"] }, env);
+        assert.deepEqual(r.lease.axis, ["rocm"]);
+        const sel = selectPolicyForLease({ envelope: "WriteCapable", axis: ["rocm"] }, env);
+        assert.equal(sel.verified, true);
         assert.equal(r.lease.policy_digest, sel.policyDigest);
-        assert.deepEqual(identity.lineage.axis, ["gpu", "rocm"]);
+        assert.deepEqual(identity.lineage.axis, ["rocm"]);
       } else {
         assert.equal(r.envelope, "ReadOnly");
         assert.deepEqual(r.lease.axis, []);

@@ -73,17 +73,18 @@ test("proxy classification is read back from the ledger by (session, turn)", asy
 test("a catalog child carries its decision's AXIS capabilities and the composed policy digest", async () => {
   await withRoot(({ sink, root, dir }) => {
     const env = { AUDIT_DB: join(dir, "audit.db") };
-    const [gpu, plain] = commitCatalogChildren(sink, {
+    const [rocm, plain] = commitCatalogChildren(sink, {
       parent_lease_id: root,
       decisions: [
-        { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: ["rocm", "gpu"] },
+        { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: ["rocm"] },
         { label: "Investigation", mint: true, envelope: "ReadOnly", egress: [], axis: [] },
       ],
       env,
     });
-    const lease = sink.leases().get(gpu.lease_id);
-    assert.deepEqual(lease.axis, ["gpu", "rocm"]);
-    assert.equal(lease.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["gpu", "rocm"] }, env).policyDigest);
+    const lease = sink.leases().get(rocm.lease_id);
+    assert.deepEqual(lease.axis, ["rocm"]);
+    assert.equal(lease.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env).policyDigest);
+    assert.notEqual(lease.policy_digest, digestOf("ExecuteLocal"));
     assert.deepEqual(sink.leases().get(plain.lease_id).axis, []);
     assert.equal(sink.leases().get(plain.lease_id).policy_digest, digestOf("ReadOnly"));
   });
