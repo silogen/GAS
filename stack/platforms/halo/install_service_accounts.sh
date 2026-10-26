@@ -264,7 +264,6 @@ PrivateTmp=yes
 UMask=0077
 LimitCORE=0
 CapabilityBoundingSet=
-RestrictSUIDSGID=yes
 LockPersonality=yes
 ProtectKernelModules=yes"
 
@@ -282,6 +281,8 @@ Environment=RUST_LOG=info
 ExecStart=$OPT/bin/sandbox-helper --config $ETC/sandbox-helper.json
 Restart=on-failure
 ReadWritePaths=$VAR
+# No RestrictSUIDSGID here: its filter answers openat2 with ENOSYS, and bubblewrap
+# then cannot build the Firecracker jail ("Can't mkdir parents for /dev").
 $HARDEN
 
 [Install]
@@ -304,6 +305,7 @@ ExecStart=/bin/sh $OPT/stack/platforms/halo/defenseclaw_service.sh
 Restart=on-failure
 ReadWritePaths=$POLICY
 ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 $HARDEN
 
 [Install]
@@ -331,6 +333,7 @@ TimeoutStopSec=60
 Restart=on-failure
 ReadWritePaths=$VAR $AUDIT
 ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 $HARDEN
 
 [Install]
