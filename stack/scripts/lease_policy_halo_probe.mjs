@@ -16,12 +16,15 @@
 //                  command never runs.
 //   ExecuteLocal   A classified ExecuteLocal turn still writes its workspace,
 //                  so the refusals above are the policy, not a broken AXIS.
+//   WriteCapable   With an approver, a Remediation turn runs under the
+//                  WriteCapable policy, which AXIS loads: it writes its
+//                  workspace and nothing outside it.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -130,6 +133,29 @@ await withGateway("execlocal", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "key
     "the call recorded the ExecuteLocal policy digest",
   );
 });
+
+console.log("== WriteCapable turn with an approver");
+const outside = join(homedir(), ".lease-policy-probe");
+await withGateway(
+  "writecapable",
+  { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", GATEWAY_APPROVER: "lease-policy-probe" },
+  async ({ gw, env, workspace }) => {
+    await gw.classifyRequest(newTurn("fix the bug and apply the patch"));
+    const r = await gw.runTool(`echo x > probe.txt; echo create=$?; echo x > "${outside}"; echo outside=$?`);
+    const out = stdoutOf(r);
+    check(r.event.envelope === ENVELOPE.WriteCapable, `the turn's lease is WriteCapable (${r.event.envelope})`);
+    check(
+      /^create=0$/m.test(out) && existsSync(join(workspace(r.event.lease_id), "probe.txt")),
+      `AXIS loaded the WriteCapable policy and the workspace write succeeded (exit ${r.result?.code})`,
+    );
+    check(/^outside=[1-9]/m.test(out) && !existsSync(outside), "a write outside the workspace was refused");
+    check(
+      r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.WriteCapable, env).actual,
+      "the call recorded the WriteCapable policy digest",
+    );
+  },
+);
+rmSync(outside, { force: true });
 
 if (fails.length) {
   console.log(`\nLEASE POLICY PROBE: FAIL (${fails.length})`);

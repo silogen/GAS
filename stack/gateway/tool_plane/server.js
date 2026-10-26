@@ -50,13 +50,8 @@ import {
 import {
   stateRootFromAuditDb,
   tmpPath,
-  deployPath,
 } from "../../shared/state_namespace.js";
-import {
-  ENVELOPE,
-  policyDir,
-  selectPolicyForLease,
-} from "../../shared/envelope_policy.js";
+import { policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
@@ -239,13 +234,10 @@ server.tool(
           (leasePolicy ? `using ${sel.envelope}` : "refusing"),
       );
     }
-    // {deploy} only when the EFFECTIVE (verified) envelope is WriteCapable.
-    const deployDir =
-      sel.envelope === ENVELOPE.WriteCapable ? deployPath(stateRoot, call.lineage.lease_id) : null;
-    const sandboxEnv = sandboxEnvAllowlist(process.env, {
-      ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
-      ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-    });
+    const sandboxEnv = sandboxEnvAllowlist(
+      process.env,
+      leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
+    );
     // Claude Code stamps each call with the id its PreToolUse hook also sees.
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({

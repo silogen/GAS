@@ -62,14 +62,10 @@ import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
-import {
-  ENVELOPE,
-  selectPolicyForLease,
-} from "../shared/envelope_policy.js";
+import { selectPolicyForLease } from "../shared/envelope_policy.js";
 import {
   stateRootFromAuditDb,
   tmpPath,
-  deployPath,
 } from "../shared/state_namespace.js";
 import { TurnEnvelopeState } from "../shared/turn_envelope_state.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
@@ -650,8 +646,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       async ({ resolved, bound }) => {
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
-        // any failure get ReadOnly; a null policy refuses the call. {deploy} only
-        // when the effective envelope is WriteCapable.
+        // any failure get ReadOnly; a null policy refuses the call.
         const sel = selectPolicyForLease(call.lineage, env);
         const leasePolicy = sel.policy;
         call.lineage.policy_digest = sel.policyDigest;
@@ -661,12 +656,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
               (leasePolicy ? `using ${sel.envelope}` : "refusing"),
           );
         }
-        const deployDir =
-          sel.envelope === ENVELOPE.WriteCapable ? deployPath(stateRoot, call.lineage.lease_id) : null;
-        const sandboxEnv = sandboxEnvAllowlist(env, {
-          ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
-          ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-        });
+        const sandboxEnv = sandboxEnvAllowlist(
+          env,
+          leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
+        );
         const runExec =
           execImpl ||
           ((cmd, ctx = {}) =>

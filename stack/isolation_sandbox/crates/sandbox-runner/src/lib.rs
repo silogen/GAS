@@ -776,7 +776,7 @@ pub fn build_tool_command(
     config: &RunnerConfig,
     argv: Vec<String>,
     cwd: &str,
-    mut env: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     timeout_ms: u64,
     policy: Option<&str>,
 ) -> Result<(ToolCommandSpec, u64), RunnerError> {
@@ -786,14 +786,7 @@ pub fn build_tool_command(
     validate_environment(&env, &config.env_allow)?;
     let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
     let policy_path = match policy {
-        Some(content) => {
-            let deploy = cwd.join("deploy");
-            if std::fs::symlink_metadata(&deploy).is_ok_and(|meta| meta.is_dir()) {
-                // The lease's `{deploy}`; only a policy that names it uses it.
-                env.insert("AXIS_DEPLOY".into(), deploy.to_string_lossy().into_owned());
-            }
-            write_call_policy(&config.call_policy_dir, content)?
-        }
+        Some(content) => write_call_policy(&config.call_policy_dir, content)?,
         None => config.policy_path.clone(),
     };
     Ok((tool_command(config, argv, cwd, env, &policy_path), timeout_ms))
@@ -1514,7 +1507,7 @@ mod tests {
     fn per_call_policy_is_written_by_the_runner_and_used() {
         let root = scratch("call-policy");
         let workspace = root.join("work");
-        std::fs::create_dir_all(workspace.join("L1/deploy")).unwrap();
+        std::fs::create_dir_all(workspace.join("L1")).unwrap();
         let config = RunnerConfig {
             call_policy_dir: root.join("policies"),
             workspace_path: workspace.clone(),
@@ -1539,17 +1532,12 @@ mod tests {
         let used = policy_arg(&command);
         assert_eq!(used.parent(), Some(config.call_policy_dir.as_path()));
         assert_eq!(std::fs::read_to_string(&used).unwrap(), "version: 1\nname: readonly\n");
-        assert_eq!(
-            command.env.get("AXIS_DEPLOY").map(PathBuf::from),
-            Some(cwd.join("deploy"))
-        );
         // Same text, same file; other text, another file.
         assert_eq!(policy_arg(&build(Some("version: 1\nname: readonly\n"))), used);
         assert_ne!(policy_arg(&build(Some("version: 1\nname: execlocal\n"))), used);
 
         let baked = build(None);
         assert_eq!(policy_arg(&baked), Path::new(DEFAULT_POLICY_PATH));
-        assert!(!baked.env.contains_key("AXIS_DEPLOY"));
         std::fs::remove_dir_all(&root).ok();
     }
 

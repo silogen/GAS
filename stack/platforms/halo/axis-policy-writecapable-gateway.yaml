@@ -22,7 +22,6 @@ filesystem:
   read_write:
     - "{workspace}"
     - "{tmpdir}"
-    - "{deploy}"
   deny:
     - "~/.ssh"
     - "~/.gnupg"

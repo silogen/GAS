@@ -32,7 +32,6 @@ export const SANDBOX_ENV_ALLOW = [
   "TMPDIR",
   "TMP",
   "TEMP",
-  "AXIS_DEPLOY",
 ];
 
 function splitEnvList(raw) {

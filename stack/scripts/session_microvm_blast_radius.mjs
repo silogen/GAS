@@ -38,7 +38,7 @@ const STEPS = [
 const KERNEL_STEP = STEPS.findIndex((s) => s.command === "uname -r");
 
 function listWorkspace(dir) {
-  const names = readdirSync(dir).filter((n) => !["tmp", "inbox", "deploy"].includes(n)).sort();
+  const names = readdirSync(dir).filter((n) => !["tmp", "inbox"].includes(n)).sort();
   for (const name of names) {
     const st = lstatSync(join(dir, name));
     const kind = st.isSymbolicLink() ? `-> ${readlinkSync(join(dir, name))}` : st.isDirectory() ? "(dir)" : `${st.size} B`;

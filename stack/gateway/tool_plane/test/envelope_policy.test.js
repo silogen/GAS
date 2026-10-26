@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm, copyFile } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, copyFile, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +43,17 @@ test("each real envelope resolves to a distinct policy file that matches its pin
     assert.equal(v.envelope, env);
   }
   assert.equal(paths.size, 3, "the three envelopes map to three distinct files");
+});
+
+test("every Halo policy uses only the placeholders AXIS expands", async () => {
+  const files = (await readdir(HALO)).filter((f) => /^axis-policy-.*\.ya?ml$/.test(f));
+  assert.ok(files.length >= 3);
+  for (const f of files) {
+    const body = (await readFile(join(HALO, f), "utf8")).replace(/#.*$/gm, "");
+    for (const [placeholder] of body.matchAll(/\{[^}\s]*\}/g)) {
+      assert.ok(["{workspace}", "{tmpdir}"].includes(placeholder), `${f} uses ${placeholder}`);
+    }
+  }
 });
 
 test("an unknown envelope selects the ReadOnly policy (fail-closed)", () => {
