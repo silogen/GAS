@@ -7,7 +7,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +23,9 @@ import { WitnessClient, auditLedger, checkpointBytes } from "./ledger_checkpoint
 import { WitnessStore } from "../witness/store.js";
 import { checkSilence, enroll } from "../witness/core.js";
 import { createWitness } from "../witness/witnessd.mjs";
+
+const CLI = fileURLToPath(new URL("../scripts/ledger_checkpoint.mjs", import.meta.url));
+const run = promisify(execFile);
 
 async function withWorld(fn) {
   const dir = mkdtempSync(join(tmpdir(), "ledger-cp-"));
@@ -218,6 +224,20 @@ test("readers get a snapshot: written at start, at most once per interval, and a
     work(sink, 2, "more");
     await cp.tick("manual");
     assert.equal(read().seq, first.seq);
+
+    const res = await run(process.execPath, [CLI, "verify"], {
+      env: {
+        ...process.env,
+        AUDIT_DB: join(snapshots, "audit.db"),
+        LEDGER_WITNESS_URL: w.url,
+        LEDGER_WITNESS_PUBKEY_FILE: join(w.dir, "witness", "witness-key.pub.pem"),
+      },
+    }).catch((e) => e);
+    assert.equal(res.code ?? 0, 0, `${res.stdout}${res.stderr}`);
+    const verified = JSON.parse(res.stdout);
+    assert.equal(verified.snapshot, true);
+    assert.equal(verified.witness.ahead_by, 1);
+    assert.equal(verified.witness.last_checkpoint_cosigned, true);
 
     await cp.stop("stop");
     assert.equal(read().seq, cp.health().last_seq);

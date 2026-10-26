@@ -13,13 +13,19 @@
 //                                     local checkpoint and the witness's latest; exit 1 on any difference
 //
 // AUDIT_DB (or --db) is the ledger; LEDGER_WITNESS_URL (or --witness) the witness.
+//
+// A snapshot (LEDGER_SNAPSHOT_DIR: marked snapshot_at, or any copy in rollback-
+// journal mode, which a live ledger never is) lags the witness by design. For
+// one the witness is ahead of, verify checks that its last checkpoint carries
+// the witness's cosignature (against LEDGER_WITNESS_PUBKEY_FILE when set) and
+// reports how far behind it is.
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import Database from "better-sqlite3";
 
 import { AuthorityFold } from "../shared/authority_log.js";
-import { WitnessClient, auditLedger, checkpointHash, ensureLedgerId } from "../shared/ledger_checkpoint.js";
+import { WitnessClient, auditLedger, checkpointHash, cosignatureOk, ensureLedgerId } from "../shared/ledger_checkpoint.js";
 import { signerFromEnv, verifySignature } from "../shared/ledger_signer.js";
 
 const { values: opts, positionals } = parseArgs({
@@ -123,8 +129,10 @@ async function main() {
         const ledgerId = db.prepare("SELECT value FROM ledger_meta WHERE key = 'ledger_id'").get()?.value;
         const fold = stateVsLog(db);
         if (!fold.ok) problems.push(`STATE vs authority log: ${fold.broken || fold.mismatches.map((m) => `${m.lease_id || m.command_id} ${m.field}`).join(", ")}`);
-        const last = db.prepare("SELECT body, body_hash FROM ledger_checkpoints ORDER BY seq DESC LIMIT 1").get();
-        const out = { ledger_id: ledgerId };
+        const last = db.prepare("SELECT seq, body, body_hash, witness FROM ledger_checkpoints ORDER BY seq DESC LIMIT 1").get();
+        const snapshotAt = db.prepare("SELECT value FROM ledger_meta WHERE key = 'snapshot_at'").get()?.value;
+        const snapshot = Boolean(snapshotAt) || db.pragma("journal_mode", { simple: true }) !== "wal";
+        const out = { ledger_id: ledgerId, snapshot };
         if (last) {
           const body = JSON.parse(last.body);
           if (checkpointHash(body) !== last.body_hash) problems.push(`last local checkpoint ${body.seq}: body changed`);
@@ -132,7 +140,19 @@ async function main() {
           problems.push(...out.local.problems.map((p) => `local checkpoint ${body.seq}: ${p}`));
         }
         const w = ledgerId ? await witnessLatest(ledgerId) : { skipped: "no ledger id" };
-        if (w.latest) {
+        if (w.latest && snapshot && last && w.latest.seq > last.seq) {
+          const pinned = process.env.LEDGER_WITNESS_PUBKEY_FILE;
+          let cosigned = false;
+          try {
+            const witnessed = JSON.parse(last.witness ?? "null");
+            cosigned = Boolean(witnessed) && (!pinned || cosignatureOk(readFileSync(pinned, "utf8"), witnessed, { ledger_id: ledgerId, seq: last.seq, body_hash: last.body_hash }));
+          } catch {
+            cosigned = false;
+          }
+          out.witness = { seq: w.latest.seq, ahead_by: w.latest.seq - last.seq, last_checkpoint_cosigned: cosigned };
+          if (snapshotAt) out.witness.snapshot_at = Number(snapshotAt);
+          if (!cosigned) problems.push(`checkpoint ${last.seq}, the snapshot's last, has no ${pinned ? "valid " : ""}witness cosignature`);
+        } else if (w.latest) {
           out.witness = { seq: w.latest.seq, ...auditLedger(db, w.latest.body.logs) };
           problems.push(...out.witness.problems.map((p) => `witnessed checkpoint ${w.latest.seq}: ${p}`));
         } else {

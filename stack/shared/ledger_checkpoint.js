@@ -138,7 +138,7 @@ export function auditLedger(db, against) {
     logs[name] = { size, root: hex(root), expected_size: want.size, expected_root: want.root, ok };
     if (!ok) problems.push(`${name}: rows give size ${size} root ${hex(root)}, checkpoint has size ${want.size} root ${want.root}`);
     if (name === "authority" && want.head != null) {
-      const head = authorityHeadAt(db, want.size);
+      const head = authorityHeadAt(db, want.size) ?? GENESIS_PREV;
       if (head !== want.head) problems.push(`authority: head at seq ${want.size} is ${head}, checkpoint has ${want.head}`);
     }
   }
@@ -480,6 +480,7 @@ export class LedgerCheckpointer {
       await this.#db.backup(tmp);
       const copy = new Database(tmp);
       try {
+        copy.prepare("INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('snapshot_at', ?)").run(String(this.#now()));
         copy.pragma("journal_mode = DELETE");
       } finally {
         copy.close();
