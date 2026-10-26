@@ -70,6 +70,7 @@ import {
   migrateEnvelopes,
 } from "./state_namespace.js";
 import { bindDeviceSamples, migrateDeviceSamples } from "./device_samples.js";
+import { LedgerCheckpointer, ensureLedgerId } from "./ledger_checkpoint.js";
 
 const DEFAULT_DB = "./audit.db";
 
@@ -265,6 +266,9 @@ export class SqliteSink {
   #dropped = 0;
   #lastError = null;
   #closed = false;
+  #integrity = { ok: true, broken: null, mismatches: [] };
+  #integrityReported = new Set();
+  #checkpointer = null;
 
   constructor({ dbPath, ttlSec, clock } = {}) {
     this.#dbPath = dbPath || process.env.AUDIT_DB || DEFAULT_DB;
@@ -288,6 +292,7 @@ export class SqliteSink {
       this.#leases = new LeaseAuthority(this.#db, {
         ttlSec: ttlSec ?? leaseTtlSec(process.env),
         clock,
+        onIntegrity: (d) => this.#reportIntegrity(d),
       });
       migrateEnvelopes(this.#db);
       migrateHandles(this.#db);
@@ -297,6 +302,7 @@ export class SqliteSink {
       ensureCampaignJoin(this.#db, "publish_grants", "lease_id");
       ensureCampaignJoin(this.#db, "publish_exports", "lease_id");
       migrateDeviceSamples(this.#db);
+      ensureLedgerId(this.#db);
       const deviceSamples = bindDeviceSamples(this.#db);
       this.#writeDeviceSample = this.#db.transaction((s) => deviceSamples.append(s));
       this.#insert = this.#db.prepare(
@@ -316,6 +322,9 @@ export class SqliteSink {
         this.#insertEventInner(event);
       });
       this.#writeTx = this.#db.transaction((fn) => fn());
+      this.#integrity = this.#leases.integrityReport({
+        grantRows: this.#db.prepare("SELECT * FROM publish_grants").all(),
+      });
     } catch (e) {
       // Fail-soft: degrade to a no-op sink; never crash the request path.
       this.#db = null;
@@ -347,6 +356,41 @@ export class SqliteSink {
   /** D3 authority graph on this AUDIT_DB. Null when the sink is down. */
   leases() {
     return this.#leases;
+  }
+
+  /** STATE vs authority log at open: { ok, broken, mismatches[] }. */
+  integrity() {
+    return this.#integrity;
+  }
+
+  /** This ledger's id for the witness (ledger_meta). Null when the sink is down. */
+  ledgerId() {
+    return this.#db ? ensureLedgerId(this.#db) : null;
+  }
+
+  /** Signed checkpoints of this ledger (ledger_checkpoint.js). One per sink. */
+  createCheckpointer(options) {
+    if (!this.#db) throw new Error(this.#openError ?? "sink is not open");
+    if (this.#checkpointer) throw new Error("checkpointer already created");
+    this.#checkpointer = new LedgerCheckpointer({ db: this.#db, ...options });
+    return this.#checkpointer;
+  }
+
+  /** One axis.ledger.state_mismatch event per (row, field) per process. */
+  #reportIntegrity(detail) {
+    const key = `${detail.lease_id ?? ""}\0${detail.command_id ?? ""}\0${detail.field}`;
+    console.error("[sqlite-sink] ledger_state_mismatch:", JSON.stringify(detail));
+    if (this.#integrityReported.has(key) || !this.#db) return;
+    this.#integrityReported.add(key);
+    const event = { event: "axis.ledger.state_mismatch", time: Date.now() / 1000, ...detail };
+    if (this.#db.inTransaction) this.#insertEventInner(event);
+    else this.emit(event);
+  }
+
+  /** A grant row the log does not back reads as absent: nothing publishes on it. */
+  #verifiedGrant(row) {
+    if (!row) return null;
+    return this.#leases?.verifyGrantRow(row) ? null : parseGrantRow(row);
   }
 
   /**
@@ -710,23 +754,29 @@ export class SqliteSink {
       created_at,
     };
     try {
-      this.#db.prepare(
-        `INSERT INTO publish_grants (
-           command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
-           repo, remote, ref, approval, manifest, commit_sha, precondition,
-           effect_type, verifiability, reversibility,
-           consumed_at, apply_receipt, grant_id, valid_until, credential_handle,
-           dest, effect_id, named_approver,
-           approval_latency_ms, precondition_source, created_at
-         ) VALUES (
-           @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
-           @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
-           @effect_type, @verifiability, @reversibility,
-           @consumed_at, @apply_receipt, @grant_id, @valid_until, @credential_handle,
-           @dest, @effect_id, @named_approver,
-           @approval_latency_ms, @precondition_source, @created_at
-         )`,
-      ).run(row);
+      this.#db.transaction(() => {
+        this.#db.prepare(
+          `INSERT INTO publish_grants (
+             command_id, lease_id, writer_lease_id, publish_lease_id, campaign_id,
+             repo, remote, ref, approval, manifest, commit_sha, precondition,
+             effect_type, verifiability, reversibility,
+             consumed_at, apply_receipt, grant_id, valid_until, credential_handle,
+             dest, effect_id, named_approver,
+             approval_latency_ms, precondition_source, created_at
+           ) VALUES (
+             @command_id, @lease_id, @writer_lease_id, @publish_lease_id, @campaign_id,
+             @repo, @remote, @ref, @approval, @manifest, @commit_sha, @precondition,
+             @effect_type, @verifiability, @reversibility,
+             @consumed_at, @apply_receipt, @grant_id, @valid_until, @credential_handle,
+             @dest, @effect_id, @named_approver,
+             @approval_latency_ms, @precondition_source, @created_at
+           )`,
+        ).run(row);
+        this.#leases.appendGrant(
+          "grant.mint",
+          this.#db.prepare("SELECT * FROM publish_grants WHERE command_id = ?").get(command_id),
+        );
+      })();
       return { ok: true, reason: null, grant: parseGrantRow(row) };
     } catch (e) {
       if (String(e.message || e).includes("UNIQUE")) {
@@ -741,7 +791,7 @@ export class SqliteSink {
     if (!this.#db || !command_id) return null;
     try {
       const row = this.#db.prepare("SELECT * FROM publish_grants WHERE command_id = ?").get(String(command_id));
-      return parseGrantRow(row);
+      return this.#verifiedGrant(row);
     } catch {
       return null;
     }
@@ -751,7 +801,7 @@ export class SqliteSink {
     if (!this.#db || !grant_id) return null;
     try {
       const row = this.#db.prepare("SELECT * FROM publish_grants WHERE grant_id = ?").get(String(grant_id));
-      return parseGrantRow(row);
+      return this.#verifiedGrant(row);
     } catch {
       return null;
     }
@@ -773,11 +823,20 @@ export class SqliteSink {
       if (!stamped) {
         return { ok: false, reason: "invalid_grant", grant: existing };
       }
-      const info = this.#db
-        .prepare(
-          "UPDATE publish_grants SET consumed_at = ?, apply_receipt = ? WHERE command_id = ? AND consumed_at IS NULL AND apply_receipt IS NULL",
-        )
-        .run(stamped.at, JSON.stringify(stamped), String(command_id));
+      const info = this.#db.transaction(() => {
+        const result = this.#db
+          .prepare(
+            "UPDATE publish_grants SET consumed_at = ?, apply_receipt = ? WHERE command_id = ? AND consumed_at IS NULL AND apply_receipt IS NULL",
+          )
+          .run(stamped.at, JSON.stringify(stamped), String(command_id));
+        if (result.changes === 1) {
+          this.#leases.appendGrant(
+            "grant.apply",
+            this.#db.prepare("SELECT * FROM publish_grants WHERE command_id = ?").get(String(command_id)),
+          );
+        }
+        return result;
+      })();
       if (info.changes === 1) {
         return { ok: true, reason: null, grant: this.publishGrant(command_id) };
       }
@@ -981,6 +1040,7 @@ export class SqliteSink {
   /** Close the DB handle (checkpoints WAL). Idempotent; later emits are drops. */
   close() {
     this.#closed = true;
+    this.#checkpointer?.halt();
     try {
       if (this.#db) {
         try {

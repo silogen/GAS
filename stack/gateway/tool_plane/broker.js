@@ -93,6 +93,7 @@ function blockedAdmit(env, extra = {}) {
     conflictingIntent: extra.conflictingIntent === true,
     staleEpoch: extra.staleEpoch === true,
     crossLeaseState: extra.crossLeaseState === true,
+    ledgerStateMismatch: extra.ledgerStateMismatch === true,
     policyDigest: extra.policyDigest ?? null,
     approver: extra.approver ?? null,
     evidence: extra.evidence ?? [],
@@ -412,24 +413,28 @@ export function commitRunAdmit(sink, args) {
       const expired = renew.code === LEASE_CODE.lease_expired;
       const completed = renew.code === LEASE_CODE.lease_completed;
       const completing = renew.code === LEASE_CODE.lease_completing;
+      const mismatch = renew.code === LEASE_CODE.state_mismatch;
+      const revoked = !stale && !missing && !expired && !completed && !completing && !mismatch;
       return {
         authorityStoreOk: true,
-        leaseRevoked: !stale && !missing && !expired && !completed && !completing,
+        leaseRevoked: revoked,
         unknownLease: missing,
         staleEpoch: stale,
         leaseExpired: expired,
         leaseCompleted: completed,
         leaseCompleting: completing,
+        ledgerStateMismatch: mismatch,
         crossLeaseState: false,
         receipt: null,
         admission: blockedAdmit(env, {
           ...flags,
-          leaseRevoked: !stale && !missing && !expired && !completed && !completing,
+          leaseRevoked: revoked,
           unknownLease: missing,
           staleEpoch: stale,
           leaseExpired: expired,
           leaseCompleted: completed,
           leaseCompleting: completing,
+          ledgerStateMismatch: mismatch,
         }),
       };
     }

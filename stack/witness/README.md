@@ -1,0 +1,130 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Ledger witness
+
+The desk ledger (`AUDIT_DB`) can be edited by anything that can write the file.
+A hash chain alone does not change that: whoever rewrites a row can recompute
+the chain, and if they can use the desk's TPM key they can sign the new head
+too. What catches a rewrite is a copy of an earlier head held somewhere the
+desk cannot reach. This directory is that somewhere.
+
+The desk sends signed checkpoints: for each of its three logs (authority log,
+events, device samples) the Merkle tree size and root, RFC 9162. With each
+checkpoint comes a consistency proof from the last checkpoint the witness
+accepted. The witness keeps hashes and signatures only, never a row, and
+accepts a checkpoint only if every log extends what it already holds.
+
+## What it catches, and what it does not
+
+| Attack on the desk | Caught by | When |
+|---|---|---|
+| Edit, insert or rewind a `leases` row (un-revoke, widen `envelope`, epoch) | the lease authority, against the authority log | the next call on that lease: `ledger_state_mismatch` |
+| Edit a `publish_grants` row (SHA, dest) or reset its apply | the same check | the grant reads as absent; nothing publishes |
+| Rewrite a witnessed row and rebuild the tree to match | the witness | next checkpoint: `inconsistent` |
+| Edit a row in place, tree untouched | the desk's rolling audit | within one audit cycle; `audit_failed`, self-reported to the witness |
+| Delete witnessed rows | start-up check, then the witness | at start; `rollback` / `inconsistent` |
+| Restore an older copy of the ledger | start-up check against the witness | production refuses to start; with an override, `fork` |
+| Sign with a key IT did not enroll (cleared TPM, new key) | the witness | `unknown_key` |
+| Stop checkpointing | the witness | `silence` after `WITNESS_MAX_SILENCE_S`, unless the last checkpoint was a stop or suspend |
+
+Not caught: rows written since the last checkpoint that reached the witness
+(about one interval), and a writer that records false history from now on
+(freeze §7 class 3; needs an independent signer). Until the control plane runs
+under its own service account, the desk user can use the TPM key, so a
+signature says which TPM signed, not that the content is honest.
+
+## Roles
+
+- **The desk** runs the gateway. It owns the TPM key and signs checkpoints. It
+  cannot enroll its own key.
+- **IT** runs the witness on another host and decides which key may sign for
+  which ledger. Anyone IT trusts can run it; it holds no content.
+
+## Witness host (IT)
+
+Node 22, no native modules. From a checkout of this repository:
+
+```bash
+cd stack
+export WITNESS_STATE_DIR=/var/lib/gas-witness      # owned by the witness's own user
+node witness/witness-admin.mjs init                # Ed25519 cosigning key; give witness-key.pub.pem to desks
+WITNESS_PORT=13470 node witness/witnessd.mjs        # HTTPS with WITNESS_TLS_CERT / WITNESS_TLS_KEY
+```
+
+| Setting | Default | |
+|---|---|---|
+| `WITNESS_STATE_DIR` | required | `enrolled.json`, `ledgers/<id>.jsonl`, `alarms.jsonl`, `witness-key.pem` |
+| `WITNESS_BIND` / `WITNESS_PORT` | `0.0.0.0` / `13470` | |
+| `WITNESS_TLS_CERT` / `WITNESS_TLS_KEY` | off | PEM files; desks trust a private CA with `NODE_EXTRA_CA_CERTS` |
+| `WITNESS_MAX_SILENCE_S` | `900` | silence before an alarm |
+| `WITNESS_SILENCE_CHECK_S` | `60` | `0` turns the check off |
+| `WITNESS_ALARM_WEBHOOK` | off | every alarm is POSTed there as JSON |
+
+Enrollment, when a desk sends its public key and ledger id:
+
+```bash
+node witness/witness-admin.mjs enroll --ledger <ledger id> --pubkey ledger-key.pub.pem \
+  --desk <host> --owner <user> --by <you>
+node witness/witness-admin.mjs list               # every ledger: keys, last checkpoint, how long ago
+node witness/witness-admin.mjs alarms --since 0
+node witness/witness-admin.mjs revoke-key --ledger <id> --key <key_id> --by <you> --reason "TPM cleared"
+```
+
+A cleared TPM or reimaged desk has a new key: enroll it, revoke the old one.
+
+## Desk
+
+```bash
+sudo bash platforms/halo/install_ledger_key.sh $USER      # TPM key, /etc/gas/ledger-key.{auth,pub.pem}
+AUDIT_DB=<the ledger> node scripts/ledger_checkpoint.mjs id   # the ledger id IT enrolls
+```
+
+Send `ledger-key.pub.pem` and the ledger id to IT. Then start the gateway with:
+
+```bash
+export LEDGER_SIGNER=tpm LEDGER_TPM_HANDLE=0x81010021 \
+  LEDGER_TPM_AUTH_FILE=/etc/gas/ledger-key.auth LEDGER_TPM_PUBKEY_FILE=/etc/gas/ledger-key.pub.pem \
+  LEDGER_WITNESS_URL=http://<witness host>:13470 LEDGER_WITNESS_PUBKEY_FILE=<witness-key.pub.pem>
+```
+
+`GAS_PROFILE=production` refuses to start without the TPM signer and a witness
+URL, refuses a ledger whose STATE disagrees with its authority log, and
+refuses a ledger older than what the witness holds (`LEDGER_ROLLBACK_OVERRIDE=<reason>`
+starts it anyway and records the reason). Before a laptop sleeps,
+`kill -USR2 <gateway pid>` writes a suspend checkpoint so the silence that
+follows is expected; a systemd sleep hook can send it.
+
+`node scripts/ledger_checkpoint.mjs status` shows the last checkpoint, what the
+witness acknowledged, and STATE vs the authority log. `verify` recomputes every
+log from its rows and compares with the last local and the last witnessed
+checkpoint; it exits 1 on any difference.
+
+## Alarms
+
+| Alarm | Means | Do |
+|---|---|---|
+| `inconsistent` | A log's first rows are not the ones witnessed | Treat the desk's ledger as tampered; collect it; `ledger_checkpoint.mjs verify` names the log |
+| `rollback` | A log got shorter | Same |
+| `fork` | Two different checkpoints with one number | An old copy was restored, or two ledgers share an id |
+| `prev_mismatch` | A checkpoint does not follow the last one | Same as fork |
+| `self_reported` | The desk's own audit found a changed row | Collect the ledger; the detail names log and row |
+| `unknown_key` / `revoked_key` | Signed with a key not enrolled, or revoked | Confirm with the desk owner before enrolling anything |
+| `bad_signature` / `malformed` | Not a valid checkpoint | Someone other than the desk is talking to the witness |
+| `not_enrolled` | A ledger IT has not enrolled | Enroll it, or ignore a test ledger |
+| `silence` | No checkpoint for `WITNESS_MAX_SILENCE_S`, last one not stop/suspend | Gateway killed, box off the network, or checkpointing stopped |
+
+## Protocol
+
+`POST /v1/checkpoints` body: `{ checkpoint, signature, proofs: { from_seq, logs: { authority, events, device_samples } } }`.
+`checkpoint` is the canonical JSON of TELEMETRY_CONTRACT.md §16; `signature`
+is ECDSA P-256 / SHA-256, DER, base64, over those exact bytes; each proof is a
+list of hex SHA-256 from the sizes of checkpoint `from_seq`. Answers: `200
+{ ok, witnessed }`, where `witnessed` is the Ed25519 cosignature over
+`{kind, ledger_id, seq, body_hash, witnessed_at, witness_key_id}`;
+`409 { error: "stale_base", latest }` (resend from `latest`); otherwise
+`4xx { ok: false, alarm, detail }`. `GET /v1/ledgers/:id/latest` returns the last
+accepted record. `POST /v1/ledgers/:id/self-report` takes a signed report.

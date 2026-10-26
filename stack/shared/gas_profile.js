@@ -78,6 +78,21 @@ function loopbackHost(url) {
   }
 }
 
+/** The ledger is checkpointed with the TPM key and witnessed off the desk. */
+function ledgerReasons(env) {
+  const reasons = [];
+  if (String(env.LEDGER_CHECKPOINTS || "").trim() === "off") reasons.push("LEDGER_CHECKPOINTS=off");
+  const signer = String(env.LEDGER_SIGNER || "").trim();
+  if (signer !== "tpm") {
+    reasons.push(`LEDGER_SIGNER must be tpm; got ${signer || "unset"}`);
+  } else {
+    if (!existsSync(String(env.LEDGER_TPM_AUTH_FILE || ""))) reasons.push("LEDGER_TPM_AUTH_FILE missing");
+    if (!existsSync(String(env.LEDGER_TPM_PUBKEY_FILE || ""))) reasons.push("LEDGER_TPM_PUBKEY_FILE missing");
+  }
+  if (!/^https?:\/\/.+/.test(String(env.LEDGER_WITNESS_URL || "").trim())) reasons.push("LEDGER_WITNESS_URL unset");
+  return reasons;
+}
+
 /** Every turn's prompt is inspected by DefenseClaw on this box before admit. */
 function consultReasons(env) {
   const reasons = [];
@@ -129,6 +144,7 @@ export function productionGuard(env = process.env) {
     reasons.push("GAS_BROKER_SOCKET unset");
   }
   reasons.push(...consultReasons(env));
+  reasons.push(...ledgerReasons(env));
 
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   const pin = verifyCatalogPin(catalogPath, { required: true });

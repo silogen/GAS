@@ -168,6 +168,18 @@ key still sits in the Node heap after load; a mode-600 file is a reduction,
 not elimination. After this path is live, revoke any standing PAT in GitHub,
 CI, and this box — deleting the injection site does not revoke the credential.
 
+**Ledger checkpoints and the witness.** Required by `GAS_PROFILE=production`,
+off otherwise. The ledger signs checkpoints of its authority log, events and
+device samples with a TPM key and sends them to a witness that runs on a host
+IT controls, never the desk. Steps, alarms and the Halo test are in
+[`witness/README.md`](./witness/README.md). In short:
+`sudo bash platforms/halo/install_ledger_key.sh $USER` makes the key;
+`node scripts/ledger_checkpoint.mjs id` prints the ledger id; IT enrolls both
+with `witness/witness-admin.mjs enroll`; then start the gateway with
+`LEDGER_SIGNER=tpm`, `LEDGER_TPM_HANDLE`, `LEDGER_TPM_AUTH_FILE`,
+`LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and, to check the witness's
+cosignatures, `LEDGER_WITNESS_PUBKEY_FILE`.
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.

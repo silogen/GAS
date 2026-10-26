@@ -21,12 +21,25 @@
 // Fencing: renew and authority_change CAS on expected_epoch.
 // authority_change bumps lease_epoch. revoke does not.
 // Successful non-replay commands also append authority_history (own hash chain).
+// Commands that change a row append the authority log (authority_log.js, L4)
+// in the same transaction. Every row a command acts on is first compared with
+// the log's replay; a row edited outside this class is state_mismatch.
 // Node / OTEL are not written here.
 
 import {
   bindAuthorityChain,
   migrateAuthorityChain,
 } from "./authority_chain.js";
+import {
+  AuthorityFold,
+  L4_TYPE,
+  bindAuthorityLog,
+  grantApplyDigest,
+  grantDigest,
+  l4TypeForLeaseOp,
+  migrateAuthorityLog,
+  startAuthorityLog,
+} from "./authority_log.js";
 
 export const LEASE_STATE = {
   ACTIVE: "ACTIVE",
@@ -61,6 +74,7 @@ export const LEASE_CODE = {
   lease_completing: "lease_completing",
   resume_unresolved: "resume_unresolved",
   conflicting_intent: "conflicting_intent",
+  state_mismatch: "state_mismatch",
 };
 
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
@@ -74,6 +88,10 @@ export function leaseTtlSec(env = {}) {
 export function isResumable(row) {
   return Boolean(row) && row.state === LEASE_STATE.ACTIVE;
 }
+
+const LEASE_COLUMNS =
+  "lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, axis, cred_ref, " +
+  "principal_user, principal_tenant, principal_workspace";
 
 const OPS = new Set(Object.values(LEASE_OP));
 
@@ -344,6 +362,7 @@ export function migrateLeaseAuthority(db) {
   backfillLeasePrincipals(db);
   ensureCampaignJoin(db, "lease_commands", "lease_id");
   ensureCampaignJoin(db, "authority_history", "lease_id");
+  migrateAuthorityLog(db);
   // D2 rows have no lease_commands. Adopt them as mint:<lease_id> so the first
   // D3 renew-or-die replays instead of conflicting on "already exists".
   const adopt = db.prepare(`
@@ -484,11 +503,17 @@ export class LeaseAuthority {
   #getCommand;
   #insertCommand;
   #authority;
+  #log;
+  #fold = new AuthorityFold();
+  #startBroken = null;
+  #onIntegrity = null;
+  #changed = false;
   #tx;
   #clock;
   #ttlSec;
 
-  constructor(db, { clock, ttlSec } = {}) {
+  /** onIntegrity(detail) hears every row refused because it disagrees with the log. */
+  constructor(db, { clock, ttlSec, onIntegrity = null } = {}) {
     if (!db) {
       throw new Error("LeaseAuthority requires a sqlite handle");
     }
@@ -497,12 +522,8 @@ export class LeaseAuthority {
     this.#clock = typeof clock === "function" ? clock : nowEpoch;
     this.#ttlSec =
       Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : DEFAULT_LEASE_TTL_SEC;
-    this.#getLease = db.prepare(
-      `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry,
-              envelope, policy_digest, egress, axis, cred_ref,
-              principal_user, principal_tenant, principal_workspace
-       FROM leases WHERE lease_id = ?`,
-    );
+    this.#onIntegrity = typeof onIntegrity === "function" ? onIntegrity : null;
+    this.#getLease = db.prepare(`SELECT ${LEASE_COLUMNS} FROM leases WHERE lease_id = ?`);
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
@@ -531,6 +552,9 @@ export class LeaseAuthority {
       )
     `);
     this.#authority = bindAuthorityChain(db);
+    this.#log = bindAuthorityLog(db);
+    this.#startBroken = startAuthorityLog(db, this.#log).broken;
+    this.#fold.sync(db);
     this.#tx = db.transaction((cmd) => this.#applyInner(cmd));
   }
 
@@ -538,6 +562,7 @@ export class LeaseAuthority {
     return this.#clock();
   }
 
+  /** Unchecked read. Commands check the rows they act on; see getVerified. */
   get(lease_id) {
     if (!lease_id) return null;
     return snapshot(this.#getLease.get(lease_id));
@@ -754,6 +779,97 @@ export class LeaseAuthority {
     this.#setExpiry.run({ lease_id: row.lease_id, expiry });
   }
 
+  /** Read for an authority decision: null when the row disagrees with the log. */
+  getVerified(lease_id) {
+    if (!lease_id) return null;
+    const { row, err } = this.#read(lease_id);
+    return err ? null : row;
+  }
+
+  /** The row, or a state_mismatch failure when it disagrees with the log. */
+  #read(lease_id) {
+    const raw = this.#getLease.get(lease_id);
+    if (!raw) return { row: null, err: null };
+    const mismatch = this.#mismatch((fold) => fold.compareLease(raw));
+    if (!mismatch) return { row: snapshot(raw), err: null };
+    this.#report({ lease_id, ...mismatch });
+    return {
+      row: snapshot(raw),
+      err: fail(LEASE_CODE.state_mismatch, { error: `ledger_state_mismatch: ${mismatch.field}` }),
+    };
+  }
+
+  #mismatch(compare) {
+    if (this.#startBroken) return { field: "authority_log", detail: this.#startBroken };
+    return compare(this.#fold.sync(this.#db));
+  }
+
+  #report(detail) {
+    try {
+      this.#onIntegrity?.(detail);
+    } catch {
+      /* a reporting failure must not turn a refusal into an admit */
+    }
+  }
+
+  /** Null when a raw publish_grants row agrees with the log; else the mismatch (reported). */
+  verifyGrantRow(raw) {
+    if (!raw) return null;
+    const mismatch = this.#mismatch((fold) => fold.compareGrant(raw));
+    if (mismatch) this.#report({ command_id: raw.command_id, ...mismatch });
+    return mismatch;
+  }
+
+  /**
+   * Key-gate record (grant mint / apply) on the log. Run inside the write
+   * transaction that changes the gated row, after that change.
+   */
+  appendGrant(kind, raw) {
+    const lease_id = raw.publish_lease_id || raw.lease_id;
+    const lease = lease_id ? this.#getLease.get(lease_id) : null;
+    const applied = kind === "grant.apply";
+    return this.#log.append({
+      type: L4_TYPE.admission,
+      lease_id,
+      parent_lease_id: lease?.parent_lease_id ?? null,
+      epoch: lease?.lease_epoch ?? null,
+      state: lease?.state ?? null,
+      payload: {
+        kind,
+        command_id: raw.command_id,
+        grant_id: raw.grant_id ?? null,
+        effect_type: raw.effect_type ?? null,
+        writer_lease_id: raw.writer_lease_id ?? null,
+        grant_digest: applied ? undefined : grantDigest(raw),
+        apply_digest: applied ? grantApplyDigest(raw) : undefined,
+      },
+    });
+  }
+
+  /** Every leases row (and the given grant rows) against the log. */
+  integrityReport({ grantRows = [] } = {}) {
+    const mismatches = [];
+    if (this.#startBroken) {
+      return { ok: false, broken: this.#startBroken, mismatches, seq: 0, head: null };
+    }
+    const fold = this.#fold.sync(this.#db);
+    if (fold.broken) return { ok: false, broken: fold.broken, mismatches, seq: fold.seq, head: fold.head };
+    const seen = new Set();
+    for (const raw of this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM leases`).all()) {
+      seen.add(raw.lease_id);
+      const m = fold.compareLease(raw);
+      if (m) mismatches.push({ lease_id: raw.lease_id, ...m });
+    }
+    for (const id of fold.leaseIds()) {
+      if (!seen.has(id)) mismatches.push({ lease_id: id, field: "lease_id", detail: "authority_log lease has no leases row" });
+    }
+    for (const raw of grantRows) {
+      const m = fold.compareGrant(raw);
+      if (m) mismatches.push({ command_id: raw.command_id, ...m });
+    }
+    return { ok: mismatches.length === 0, broken: null, mismatches, seq: fold.seq, head: fold.head };
+  }
+
   /** Writer + descendants. Used by M1 envelopes; not a new id namespace.
    *  UNION, not UNION ALL: a tampered parent cycle must end the walk. */
   cone(lease_id) {
@@ -816,7 +932,30 @@ export class LeaseAuthority {
         code: result.code,
       });
     }
+    if (result.ok && this.#changed) this.#appendLog(cmd, result);
     return result;
+  }
+
+  #appendLog(cmd, result) {
+    const raw = this.#getLease.get(cmd.lease_id);
+    if (!raw) throw new Error(`authority_log: ${cmd.op} changed ${cmd.lease_id} but the row is gone`);
+    const type = l4TypeForLeaseOp(cmd.op, raw);
+    if (!type) return;
+    const payload = { op: cmd.op, command_id: cmd.command_id, campaign_id: raw.campaign_id ?? null, code: result.code };
+    if (type === L4_TYPE.mint || type === L4_TYPE.hop) {
+      payload.envelope = raw.envelope ?? null;
+      payload.policy_digest = raw.policy_digest ?? null;
+      payload.egress = raw.egress ?? null;
+      payload.cred_ref = raw.cred_ref ?? null;
+    }
+    this.#log.append({
+      type,
+      lease_id: raw.lease_id,
+      parent_lease_id: raw.parent_lease_id ?? null,
+      epoch: raw.lease_epoch,
+      state: raw.state,
+      payload,
+    });
   }
 
   #replayOrConflict(cmd) {
@@ -832,6 +971,7 @@ export class LeaseAuthority {
   }
 
   #applyInner(cmd) {
+    this.#changed = false;
     if (!cmd?.command_id || !cmd.op) {
       return fail(LEASE_CODE.invalid_op, { error: "command_id and op required" });
     }
@@ -873,7 +1013,9 @@ export class LeaseAuthority {
     let campaign_id = lease_id;
     let parent = null;
     if (parent_lease_id) {
-      parent = this.#expireIfDue(this.get(parent_lease_id));
+      const read = this.#read(parent_lease_id);
+      if (read.err) return read.err;
+      parent = this.#expireIfDue(read.row);
       if (!parent) return fail(LEASE_CODE.not_found, { error: "parent lease not found" });
       if (parent.state === LEASE_STATE.COMPLETING) {
         return fail(LEASE_CODE.parent_not_active, {
@@ -890,7 +1032,13 @@ export class LeaseAuthority {
           { lease: parent },
         );
       }
-      const root_id = walkRootId((id) => this.get(id), parent);
+      let walkErr = null;
+      const root_id = walkRootId((id) => {
+        const { row, err: e } = this.#read(id);
+        if (e) walkErr ||= e;
+        return e ? null : row;
+      }, parent);
+      if (walkErr) return walkErr;
       if (!root_id) {
         return fail(LEASE_CODE.not_found, { error: "parent chain broken" });
       }
@@ -924,11 +1072,14 @@ export class LeaseAuthority {
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
     });
+    this.#changed = true;
     return okResult(this.get(lease_id));
   }
 
   #casActive(cmd) {
-    let row = this.#expireIfDue(this.get(cmd.lease_id));
+    const read = this.#read(cmd.lease_id);
+    if (read.err) return read;
+    let row = this.#expireIfDue(read.row);
     if (!row) return { row: null, err: fail(LEASE_CODE.not_found) };
     if (cmd.expected_epoch == null || cmd.expected_epoch !== row.lease_epoch) {
       return { row, err: fail(LEASE_CODE.epoch_mismatch, { lease: row }) };
@@ -936,7 +1087,9 @@ export class LeaseAuthority {
     const refused = this.#refuseNonActive(row);
     if (refused) return { row, err: refused };
     if (row.parent_lease_id) {
-      let parent = this.#expireIfDue(this.get(row.parent_lease_id));
+      const parentRead = this.#read(row.parent_lease_id);
+      if (parentRead.err) return { row, err: parentRead.err };
+      let parent = this.#expireIfDue(parentRead.row);
       if (!parent) return { row, err: fail(LEASE_CODE.not_found, { error: "parent lease not found" }) };
       if (parent.state !== LEASE_STATE.COMPLETING) {
         const parentRefused = this.#refuseNonActive(parent);
@@ -977,12 +1130,14 @@ export class LeaseAuthority {
       state: LEASE_STATE.ACTIVE,
     };
     this.#updateLease.run(next);
+    this.#changed = true;
     return okResult(this.get(row.lease_id));
   }
 
   #revoke(cmd) {
     if (!cmd.lease_id) return fail(LEASE_CODE.invalid_op, { error: "revoke requires lease_id" });
-    const row = this.get(cmd.lease_id);
+    const { row, err } = this.#read(cmd.lease_id);
+    if (err) return err;
     if (!row) return fail(LEASE_CODE.not_found);
     if (row.state === LEASE_STATE.ACTIVE || row.state === LEASE_STATE.COMPLETING) {
       this.#updateLease.run({
@@ -990,6 +1145,7 @@ export class LeaseAuthority {
         lease_epoch: row.lease_epoch,
         state: LEASE_STATE.DRAINING,
       });
+      this.#changed = true;
     }
     return okResult(this.get(cmd.lease_id));
   }
@@ -998,7 +1154,8 @@ export class LeaseAuthority {
     if (!cmd.lease_id) {
       return fail(LEASE_CODE.invalid_op, { error: "complete_drain requires lease_id" });
     }
-    const row = this.get(cmd.lease_id);
+    const { row, err } = this.#read(cmd.lease_id);
+    if (err) return err;
     if (!row) return fail(LEASE_CODE.not_found);
     if (row.state === LEASE_STATE.ACTIVE) {
       return fail(LEASE_CODE.invalid_state, { lease: row, error: "complete_drain requires DRAINING" });
@@ -1009,6 +1166,7 @@ export class LeaseAuthority {
         lease_epoch: row.lease_epoch,
         state: LEASE_STATE.REVOKED,
       });
+      this.#changed = true;
     }
     const done = this.get(cmd.lease_id);
     const rootId =

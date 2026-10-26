@@ -572,6 +572,7 @@ What happened **after** admission.
 |-------|---------|
 | `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy authority (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
+| `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§16): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | The policy authority gave no verdict (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
@@ -583,8 +584,8 @@ What happened **after** admission.
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
 
-Precedence: `audit_unavailable` > `guard_unavailable` > `lease_revoked` >
-`cross_lease_state` > `require_approval` > `policy`.
+Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
+`lease_revoked` > `cross_lease_state` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
@@ -1281,10 +1282,14 @@ lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
 
 ---
 
-## 14. Splunk: a witness copy of the ledger
+## 14. Splunk: a searchable copy of the ledger
+
+Splunk is a copy the desk writes into, so it is not what proves the ledger was
+not rewritten; the witness (§16) is. Splunk rows that match a witnessed
+checkpoint are evidence of what the original rows said.
 
 The SQLite ledger is the record. Splunk's main index (`SPLUNK_INDEX`, default
-`axis`) holds a witness copy of it, written only by the ledger shipper below
+`axis`) holds a copy of it, written only by the ledger shipper below
 through `shared/splunk_hec_sink.js` (the sink interface over Splunk's HTTP Event
 Collector), so no command waits on Splunk. `scripts/audit_read.mjs` reads either
 store with the same query.
@@ -1352,6 +1357,71 @@ token allowed only the hook index.
   provisional and a complete version of one event. Readers deduplicate on
   `event_id` and keep the complete one: a provisional version is superseded by
   any other version of the same event.
+
+## 16. Ledger integrity: authority log, checkpoints, witness
+
+Freeze: `LINEAGE_IDENTITY_AUTHORITY_FREEZE.md` §7 (L4 envelope, rungs 1 and 7).
+Operations: `stack/witness/README.md`.
+
+**Authority log** (`authority_log`, `shared/authority_log.js`). One hash-linked
+chain of authority transitions in the frozen L4 envelope: `seq`, `type`
+(`mint` root · `hop` child · `renew` epoch bump · `revoke` to DRAINING then
+REVOKED · `end` · `admission` key gate), `lease_id`, `parent_lease_id`, `epoch`,
+`state`, `spec_id`, `prev_hash`, `payload_sha256`, plus `payload` (canonical
+JSON: campaign_id, envelope, policy_digest, egress, cred_ref on mint/hop; grant
+digests on admission), `record` (the exact L4Record bytes) and `head`
+(`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the STATE
+change. The per-call `renew` that fences an admit changes nothing and writes
+nothing here. Publish grants are `admission` records at mint (`grant.mint`) and
+apply (`grant.apply`). `shared/authority_log.vectors.json` pins the bytes.
+
+On first open an existing ledger's leases and grants are recorded once as the
+starting snapshot (`op: adopt`, with `legacy_authority_head`, the tip of the
+older `authority_history` chain). A later open with the log emptied or its
+start marker gone is broken, not re-adopted. `authority_history` is still
+written for its readers; checkpoints cover `authority_log`.
+
+**STATE vs log.** The lease authority replays the log and compares every row
+it acts on (lease and parent: epoch, state, parent, campaign_id, envelope,
+policy_digest, egress, cred_ref). A row that disagrees refuses
+(`block_reason=ledger_state_mismatch`). A grant row whose fixed columns or apply
+outcome disagree reads as absent, so nothing publishes on it. At open,
+`sink.integrity()` reports every mismatch; production refuses to start on one.
+
+**Checkpoints** (`ledger_checkpoints`, `shared/ledger_checkpoint.js`).
+`authority_log` (record bytes by seq), `events` (stored `data` by id) and
+`device_samples` (stored `data` by id) are RFC 9162 Merkle trees. A checkpoint
+is canonical JSON `{v, kind:"gas.ledger.checkpoint", ledger_id, seq, time,
+reason, prev, logs:{authority:{size,root,head}, events:{size,root},
+device_samples:{size,root}}, key_id, alg:"ecdsa-p256-sha256"}`, signed with the
+TPM key (`LEDGER_SIGNER=tpm`). One per interval when anything changed, a
+heartbeat when idle, and at start, stop and suspend (SIGUSR2). Each goes to the
+witness with a consistency proof from the last one the witness accepted.
+`merkle_tiles` / `merkle_state` cache subtree hashes; a rolling audit re-reads
+rows against them. `ledger_meta.ledger_id` is the id IT enrolls.
+
+**Witness** (`stack/witness/`). Off the desk, hashes only. It accepts a
+checkpoint only from a key IT enrolled for that ledger, and only if every log
+extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
+`revoked_key`, `bad_signature`, `malformed`, `fork`, `prev_mismatch`,
+`rollback`, `inconsistent`, `self_reported`, `silence`.
+
+**Events** (all `axis.ledger.*`, no row content):
+
+| Event | When |
+|-------|------|
+| `axis.ledger.state_mismatch` | A lease or grant row disagrees with the authority log: `lease_id` or `command_id`, `field`, `row_value`, `log_value` |
+| `axis.ledger.integrity` | Start found problems: `problems[]` (row counts vs tree, checkpoint chain, rollback, fork) |
+| `axis.ledger.rollback_override` | Started despite those, with `LEDGER_ROLLBACK_OVERRIDE`: `reason`, `problems[]` |
+| `axis.ledger.audit_failed` | The rolling audit found a row that differs from what was checkpointed: `log`, `leaf`, `row_key`, `problem` (also self-reported to the witness) |
+| `axis.ledger.witness_refused` | The witness refused a checkpoint: `seq`, `alarm`, `detail`. Submission stops until restart |
+| `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint |
+| `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE` |
+
+What this does not cover yet: rows written since the last checkpoint that left
+the desk, a live writer recording false history going forward (writer ≠ signer,
+freeze rung 4), and a desk user who shares the gateway's uid (control-plane
+service accounts).
 
 ---
 

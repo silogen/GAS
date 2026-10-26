@@ -71,6 +71,14 @@
 #   UPSTREAM_TIMEOUT_MS   (Node: 300000)   upstream idle timeout; raise it (0 = none)
 #                                          for a CPU-only local model whose prefill
 #                                          outlasts 5 min (needs optional `undici`)
+#   LEDGER_SIGNER         (unset)          tpm | software: sign ledger checkpoints (production: tpm)
+#   LEDGER_TPM_HANDLE / LEDGER_TPM_AUTH_FILE / LEDGER_TPM_PUBKEY_FILE
+#                                          the key platforms/halo/install_ledger_key.sh made
+#   LEDGER_SIGNING_KEY_FILE                P-256 PEM for LEDGER_SIGNER=software (dev)
+#   LEDGER_WITNESS_URL    (unset)          the witness IT runs (witness/README.md)
+#   LEDGER_WITNESS_PUBKEY_FILE             witness public key; its cosignatures are checked
+#   LEDGER_CHECKPOINT_INTERVAL_MS 60000 / LEDGER_HEARTBEAT_MS 300000
+#   LEDGER_ROLLBACK_OVERRIDE  -            start despite a rollback/fork (reason is recorded)
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
 #                                          :13400. Set 0 to keep TCP (older Halo e2e).
