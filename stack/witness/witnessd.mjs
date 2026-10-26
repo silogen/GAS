@@ -137,7 +137,8 @@ if (invokedAsMain()) {
     store,
     maxSilenceS,
     onAlarm: (a) => {
-      console.error(`[witness] ALARM ${a.alarm} ledger=${a.ledger_id ?? "-"} seq=${a.seq ?? "-"} ${a.detail ?? ""}`);
+      const detail = typeof a.detail === "string" ? a.detail : JSON.stringify(a.detail ?? "");
+      console.error(`[witness] ALARM ${a.alarm} ledger=${a.ledger_id ?? "-"} seq=${a.seq ?? "-"} ${detail}`);
       webhook(env.WITNESS_ALARM_WEBHOOK)(a);
     },
   });
