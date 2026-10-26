@@ -19,16 +19,21 @@
 //   WriteCapable   With an approver, a Remediation turn runs under the
 //                  WriteCapable policy, which AXIS loads: it writes its
 //                  workspace and nothing outside it.
+//   network        Neither a lease without egress nor one with a github egress
+//                  claim (a copy of the catalog gives Remediation one) can open
+//                  a TCP connection to a listener on the host's loopback.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect as connectTcp, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
 
@@ -156,6 +161,58 @@ await withGateway(
   },
 );
 rmSync(outside, { force: true });
+
+console.log("== Network blocked for every lease, egress claim or not");
+let connections = 0;
+const listener = createServer((socket) => {
+  connections += 1;
+  socket.destroy();
+});
+await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+const { port } = listener.address();
+const dial = `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo connected || echo blocked`;
+const catalogDir = mkdtempSync(join(tmpdir(), "lease-policy-catalog-"));
+try {
+  await withGateway("net-root", {}, async ({ gw }) => {
+    const r = await gw.runTool(dial);
+    check(/^blocked$/m.test(stdoutOf(r)), `a lease without an egress claim cannot reach 127.0.0.1:${port} (exit ${r.result?.code})`);
+  });
+
+  const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  catalog.rows.find((row) => row.label === "Remediation").egress = [{ audience: "github", scopes: ["repo.push"] }];
+  writeFileSync(join(catalogDir, "catalog.json"), JSON.stringify(catalog));
+  await withGateway(
+    "net-egress",
+    {
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "keyword",
+      GATEWAY_APPROVER: "lease-policy-probe",
+      AXIS_CATALOG: join(catalogDir, "catalog.json"),
+    },
+    async ({ gw, env }) => {
+      await gw.classifyRequest(newTurn("fix the bug and apply the patch"));
+      const r = await gw.runTool(dial);
+      const lease = gw.sink.leases().get(r.event.lease_id);
+      check(lease?.egress?.some((e) => e.audience === "github"), "the turn's lease carries a github egress claim");
+      check(
+        r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.WriteCapable, env).actual,
+        "it runs under the WriteCapable policy, not a gateway-only variant",
+      );
+      check(/^blocked$/m.test(stdoutOf(r)), `it cannot reach 127.0.0.1:${port} (exit ${r.result?.code})`);
+    },
+  );
+  check(connections === 0, `the host listener saw no connection from a sandbox (${connections})`);
+
+  await new Promise((resolve, reject) => {
+    const socket = connectTcp(port, "127.0.0.1", () => socket.end(resolve));
+    socket.on("error", reject);
+  });
+  for (let i = 0; i < 50 && connections === 0; i++) await new Promise((r) => setTimeout(r, 20));
+  check(connections === 1, "the listener accepts a connection from outside the sandbox (control)");
+} finally {
+  listener.close();
+  rmSync(catalogDir, { recursive: true, force: true });
+}
 
 if (fails.length) {
   console.log(`\nLEASE POLICY PROBE: FAIL (${fails.length})`);

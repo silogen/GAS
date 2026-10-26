@@ -19,7 +19,6 @@ import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { capMintToEnvelope } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import { ENVELOPE, selectPolicyForEnvelope } from "../../shared/envelope_policy.js";
-import { networkModeForEgress } from "../../shared/network_mode.js";
 import {
   auditRequired,
   envFlag,
@@ -422,9 +421,7 @@ export function commitTurnChild(sink, {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
-  const sel = selectPolicyForEnvelope(effective, env, {
-    networkMode: networkModeForEgress(egress),
-  });
+  const sel = selectPolicyForEnvelope(effective, env);
   const lease_id = randomUUID();
   const mint = sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,

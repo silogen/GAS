@@ -15,11 +15,10 @@ import {
   normalizeEnvelope,
   policyForEnvelope,
   policyPathForEnvelope,
-  selectPolicyForEnvelope,
   selectPolicyForLease,
   verifyEnvelopePolicyDigest,
 } from "../../../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../../../shared/network_mode.js";
+import { parse as parseYaml } from "yaml";
 
 const HALO = fileURLToPath(new URL("../../../platforms/halo/", import.meta.url));
 
@@ -85,23 +84,23 @@ test("a tampered policy file fails the digest gate (H0 per policy)", async () =>
   }
 });
 
-test("gateway-only selects pinned *-gateway.yaml for each envelope", () => {
-  const paths = new Set();
-  for (const env of [ENVELOPE.ReadOnly, ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]) {
-    const p = policyForEnvelope(env, {}, NETWORK_MODE.gatewayOnly);
-    assert.ok(p, `${env} gateway policy should exist`);
-    assert.match(p.replaceAll("\\", "/"), /-gateway\.yaml$/);
-    paths.add(p);
-    const v = verifyEnvelopePolicyDigest(env, {}, { networkMode: NETWORK_MODE.gatewayOnly });
-    assert.equal(v.ok, true, `${env} gateway digest (${v.reason})`);
-    const block = policyPathForEnvelope(env);
-    assert.notEqual(p, block);
+test("no Halo policy opens the sandbox's network", async () => {
+  const files = (await readdir(HALO)).filter((f) => /^axis-policy-.*\.ya?ml$/.test(f));
+  assert.ok(files.length >= 3);
+  for (const f of files) {
+    const doc = parseYaml(await readFile(join(HALO, f), "utf8"));
+    assert.equal(doc?.network?.mode, "block", `${f} network.mode`);
   }
-  assert.equal(paths.size, 3);
-  const fail = selectPolicyForEnvelope("nonsense", {}, { networkMode: NETWORK_MODE.gatewayOnly });
+});
+
+test("a lease with an egress claim runs under its envelope's policy, network blocked", () => {
+  const egress = [{ audience: "github", scopes: ["repo.push"] }];
+  const sel = selectPolicyForLease({ envelope: ENVELOPE.WriteCapable, egress });
+  assert.equal(sel.policy, policyPathForEnvelope(ENVELOPE.WriteCapable));
+  assert.equal(sel.verified, true);
+  const fail = selectPolicyForLease({ envelope: "nonsense", egress });
   assert.equal(fail.envelope, DEFAULT_ENVELOPE);
-  assert.match(fail.policy.replaceAll("\\", "/"), /axis-policy-readonly\.yaml$/);
-  assert.equal(fail.policy.includes("-gateway.yaml"), false);
+  assert.equal(fail.policy, policyPathForEnvelope(ENVELOPE.ReadOnly));
   assert.equal(fail.verified, true);
 });
 
