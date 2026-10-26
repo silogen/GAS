@@ -127,7 +127,7 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
       workspaceSource: "/state",
       emptyWorkspace: true,
     });
-    await sandbox.exec({ command: "ls", cwd: "L2", policy: "version: 1\n", timeoutMs: 1000 });
+    await sandbox.exec({ command: "ls", cwd: "L2", policy: "version: 1\n", receipt: "run:s1:n:0", timeoutMs: 1000 });
     await sandbox.exec({ command: "ls", timeoutMs: 1000 });
     await sandbox.syncBack({ keep: ["inbox"], path: "L2" });
     await sandbox.syncBack();
@@ -138,8 +138,10 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
     assert.equal(create.spec.workspace_source, "/state");
     assert.equal(exec1.spec.cwd, "L2");
     assert.equal(exec1.spec.policy, "version: 1\n");
+    assert.equal(exec1.spec.receipt, "run:s1:n:0");
     assert.equal("cwd" in exec2.spec, false);
     assert.equal("policy" in exec2.spec, false);
+    assert.equal("receipt" in exec2.spec, false);
     assert.deepEqual([sync1.path, sync1.keep], ["L2", ["inbox"]]);
     assert.equal("path" in sync2, false);
   } finally {

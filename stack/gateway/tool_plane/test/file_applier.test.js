@@ -550,6 +550,45 @@ test("executeFileGrant checks approval, expiry, consumed_at, and bytes", async (
   assert.equal((await executeFileGrant({ grant: base, bytes: "other\n", consumeGrant })).reason, "hash_mismatch");
 });
 
+test("with a broker, apply and resolve run only for a grant the broker confirms", { skip: process.platform !== "linux" }, async () => {
+  const asked = [];
+  const broker = async (msg) => {
+    asked.push(msg);
+    return { ok: false, error: "writer_lease_not_active" };
+  };
+  // The broker refuses first, so the helper binary is never run.
+  const applier = await startFileApplier({
+    catalog: catalogFor([["publish-files", "/var/gas/files"]]),
+    bin: "/nonexistent/applier",
+    broker,
+  });
+  try {
+    const { ticket } = await issueFileTicket(applier.ticketSock, "publish-files");
+    const from = "0".repeat(40);
+    const to = `sha256:${"c".repeat(64)}`;
+    const grant_id = "d".repeat(64);
+    const applied = await fileApplierApply(applier.ticketSock, {
+      ticket,
+      path: "docs/a.txt",
+      slot: "publish-files",
+      from,
+      to,
+      grant_id,
+      bytes: Buffer.from("x"),
+    });
+    assert.equal(applied.ok, false);
+    assert.equal(applied.reason, "writer_lease_not_active");
+    assert.deepEqual(asked, [
+      { op: "file.check", grant_id, slot: "publish-files", path: "docs/a.txt", from, to, resolve: false },
+    ]);
+    const resolved = await fileApplierResolve(applier.ticketSock, { ticket, path: "docs/a.txt", from, to, grant_id });
+    assert.equal(resolved.reason, "writer_lease_not_active");
+    assert.equal(asked.at(-1).resolve, true);
+  } finally {
+    await applier.close();
+  }
+});
+
 test("compile helper rejects dest_root even before a socket exists", { skip: !linux }, () => {
   const bin = join(tmpdir(), `gas-file-bin-${Date.now()}`);
   compileFileApplier(bin);

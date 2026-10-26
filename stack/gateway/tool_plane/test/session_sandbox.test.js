@@ -23,7 +23,7 @@ function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
 }
 
-function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true } = {}) {
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts } = {}) {
   const calls = [];
   let n = 0;
   let running = 0;
@@ -34,7 +34,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
     const id = `sbx-${++n}`;
     return {
       handle: { sandbox_id: id },
-      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing }),
+      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
       exec: async ({ command, cwd, policy }) => {
         calls.push(["exec", id, command, cwd, policy]);
@@ -207,6 +207,29 @@ test("a lease policy that cannot be read runs under the ReadOnly floor, never th
   assert.deepEqual(only(calls, "exec").map((c) => c[4]), ["policy of floor.yaml"]);
 });
 
+test("the call's receipt goes to the helper with its exec", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  const receipts = [];
+  const create = async (opts) => {
+    const sandbox = await fake.create(opts);
+    const exec = sandbox.exec;
+    sandbox.exec = (args) => {
+      receipts.push(args.receipt);
+      return exec(args);
+    };
+    return sandbox;
+  };
+  const { ex } = executor(root, { create });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await routeExec(
+    { profile: sandboxProfile({}), executor: ex },
+    { command: "true", cwd: w2, lease: L2, policyPath: "/p/readonly.yaml", receipt: { command_id: "run:s:n:0" } },
+  );
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.deepEqual(receipts, ["run:s:n:0", undefined]);
+});
+
 test("without a readable lease policy or floor the call is refused", async () => {
   const root = stateRoot();
   for (const opts of [
@@ -328,6 +351,19 @@ test("high_assurance refuses a weaker sandbox and one that is not enforcing", as
     assert.equal(only(calls, "destroy").length, 1);
     assert.equal(only(calls, "exec").length, 0);
   }
+});
+
+test("production refuses a helper that does not redeem receipts with the broker", async () => {
+  const root = stateRoot();
+  const refused = executor(root, { requireReceipts: true });
+  const r = await refused.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(r.code, SANDBOX_REFUSED_CODE);
+  assert.match(r.stderr, /does not redeem receipts/);
+  assert.equal(only(refused.calls, "exec").length, 0);
+  const { ex, calls } = executor(root, { requireReceipts: true, receipts: true });
+  const ran = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(ran.code, 0);
+  assert.equal(only(calls, "exec").length, 1);
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
