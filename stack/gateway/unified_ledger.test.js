@@ -77,3 +77,37 @@ test("gateway checkpoints are witnessed at start and stop", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a lease row edited while the gateway runs blocks the next call as ledger_state_mismatch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "unified-ledger-edit-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "gw-ledger-edit",
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    const honest = await gw.runTool("echo honest");
+    assert.equal(honest.ran, true);
+
+    const db = new Database(env.AUDIT_DB);
+    db.prepare("UPDATE leases SET lease_epoch = lease_epoch + 1").run();
+    db.close();
+
+    const edited = await gw.runTool("echo after the edit");
+    assert.equal(edited.ran, false);
+    assert.equal(edited.event.block_reason, "ledger_state_mismatch");
+    assert.match(edited.mcpText, /ledger integrity/);
+    const reader = new Database(env.AUDIT_DB, { readonly: true });
+    const reported = reader.prepare("SELECT data FROM events WHERE event = 'axis.ledger.state_mismatch'").all();
+    reader.close();
+    assert.ok(reported.some((r) => JSON.parse(r.data).field === "lease_epoch"));
+  } finally {
+    await gw.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

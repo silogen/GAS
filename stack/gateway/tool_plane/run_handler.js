@@ -55,6 +55,8 @@ import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "..
 
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
+const BLOCKED_LEDGER =
+  "[blocked] ledger integrity: this lease's record does not match the authority log; command was not run";
 const BLOCKED_POLICY = "[blocked] admission refused; command was not run";
 const BLOCKED_APPROVAL =
   "[blocked] admission requires approval; command was not run";
@@ -83,6 +85,7 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return BLOCKED_APPROVAL;
   }
   if (blockReason === "guard_unavailable") return BLOCKED_GUARD;
+  if (blockReason === BLOCK_REASON.ledger_state_mismatch) return BLOCKED_LEDGER;
   if (blockReason === BLOCK_REASON.egress_refused) {
     return BLOCKED_EGRESS;
   }
