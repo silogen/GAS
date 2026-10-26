@@ -379,9 +379,9 @@ export class SqliteSink {
   /** One axis.ledger.state_mismatch event per (row, field) per process. */
   #reportIntegrity(detail) {
     const key = `${detail.lease_id ?? ""}\0${detail.command_id ?? ""}\0${detail.field}`;
-    console.error("[sqlite-sink] ledger_state_mismatch:", JSON.stringify(detail));
     if (this.#integrityReported.has(key) || !this.#db) return;
     this.#integrityReported.add(key);
+    console.error("[sqlite-sink] ledger_state_mismatch:", JSON.stringify(detail));
     const event = { event: "axis.ledger.state_mismatch", time: Date.now() / 1000, ...detail };
     if (this.#db.inTransaction) this.#insertEventInner(event);
     else this.emit(event);

@@ -46,6 +46,9 @@ export const LOG_NAMES = Object.keys(CHECKPOINT_LOGS);
 /** Witness answers that may clear once IT acts; everything else is an alarm. */
 const RETRYABLE = new Set(["not_enrolled", "unknown_key"]);
 
+/** Self-reports held while the witness is unreachable; the earliest are kept. */
+const MAX_UNSENT_REPORTS = 100;
+
 const hex = (b) => Buffer.from(b).toString("hex");
 
 export function checkpointBytes(body) {
@@ -224,6 +227,7 @@ export class LedgerCheckpointer {
   #audit = new Map();
   #auditProblems = [];
   #reported = new Set();
+  #unsentReports = [];
 
   constructor({
     db,
@@ -267,6 +271,10 @@ export class LedgerCheckpointer {
         "UPDATE ledger_checkpoints SET witnessed_at = COALESCE(witnessed_at, ?) WHERE seq <= ?",
       ),
     };
+    const seen = db
+      .prepare("SELECT seq, body, body_hash FROM ledger_checkpoints WHERE witnessed_at IS NOT NULL ORDER BY seq DESC LIMIT 1")
+      .get();
+    if (seen) this.#witnessed = { seq: seen.seq, body_hash: seen.body_hash, logs: JSON.parse(seen.body).logs };
   }
 
   get ledgerId() {
@@ -362,7 +370,10 @@ export class LedgerCheckpointer {
       this.#log(`witness: ${this.#lastError}`);
       return [];
     }
-    if (!latest) return [];
+    if (!latest) {
+      this.#witnessed = null;
+      return [];
+    }
     const trusted =
       checkpointHash(latest.body) === latest.body_hash &&
       cosignatureOk(this.#witnessKey, latest.witnessed, { ledger_id: this.#ledgerId, seq: latest.seq, body_hash: latest.body_hash });
@@ -412,6 +423,7 @@ export class LedgerCheckpointer {
     this.#auditStep(this.#auditRows);
     const last = this.#lastCheckpoint();
     const timed = reason === "interval";
+    if (!timed || this.#now() >= this.#retryAt) await this.#sendUnsentReports();
     let why = reason;
     if (last && sameLogs(last.body.logs, logs) && timed) {
       if (this.#now() - last.body.time < this.#heartbeatMs / 1000) {
@@ -508,11 +520,32 @@ export class LedgerCheckpointer {
   async #selfReport(detail) {
     if (!this.#witness) return;
     const report = { kind: "gas.ledger.self_report", ledger_id: this.#ledgerId, time: this.#now(), key_id: this.#signer.keyId, detail };
+    let signed;
     try {
-      const signature = await this.#signer.sign(checkpointBytes(report));
-      await this.#witness.selfReport(this.#ledgerId, { report, signature });
+      signed = { report, signature: await this.#signer.sign(checkpointBytes(report)) };
     } catch (e) {
       this.#lastError = e.message || String(e);
+      return;
+    }
+    try {
+      await this.#witness.selfReport(this.#ledgerId, signed);
+    } catch (e) {
+      this.#lastError = e.message || String(e);
+      if (this.#unsentReports.length < MAX_UNSENT_REPORTS) this.#unsentReports.push(signed);
+    }
+  }
+
+  /** Self-reports the witness could not be reached for, oldest first; stops at the first failure. */
+  async #sendUnsentReports() {
+    while (this.#unsentReports.length && this.#witness && !this.#halted) {
+      try {
+        await this.#witness.selfReport(this.#ledgerId, this.#unsentReports[0]);
+      } catch (e) {
+        this.#lastError = e.message || String(e);
+        this.#retryAt = this.#now() + 30;
+        return;
+      }
+      this.#unsentReports.shift();
     }
   }
 

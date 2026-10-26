@@ -46,7 +46,7 @@ async function withWorld(fn) {
       const events = [];
       const cp = sink.createCheckpointer({
         signer: opts.signer || world.signer,
-        witness: new WitnessClient({ url }),
+        witness: opts.witness || new WitnessClient({ url }),
         witnessPublicKeyPem: world.witnessPub,
         intervalMs: 0,
         heartbeatMs: opts.heartbeatMs ?? 300_000,
@@ -155,6 +155,36 @@ test("a row edited in place without touching tiles is found by the audit and sel
     assert.ok(events.some((e) => e.name === "axis.ledger.audit_failed"));
     await new Promise((r) => setTimeout(r, 50));
     assert.ok(w.store.alarms({ ledgerId: cp.ledgerId }).some((a) => a.alarm === "self_reported"));
+  });
+});
+
+test("a desk started while the witness is down keeps its witnessed base and sends held self-reports once it is back", async () => {
+  await withWorld(async (w) => {
+    let desk = w.openDesk();
+    w.enrollDesk(desk.cp.ledgerId);
+    work(desk.sink, 5);
+    await desk.cp.start();
+    await desk.cp.stop("stop");
+    const witnessed = desk.cp.health().witnessed_seq;
+    w.closeAll();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("UPDATE events SET data = replace(data, 'w-1', 'w-Y') WHERE id = (SELECT MIN(id) + 1 FROM events)").run();
+    ledger.close();
+
+    let down = true;
+    const fetchImpl = (...args) => (down ? Promise.reject(new TypeError("fetch failed")) : globalThis.fetch(...args));
+    desk = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }) });
+    await desk.cp.start();
+    await new Promise((r) => setTimeout(r, 50));
+    const reports = () => w.store.alarms({ ledgerId: desk.cp.ledgerId }).filter((a) => a.alarm === "self_reported").length;
+    assert.equal(desk.cp.health().witnessed_seq, witnessed);
+    assert.ok(desk.cp.health().audit_problems.length > 0);
+    assert.equal(reports(), 0);
+
+    down = false;
+    await desk.cp.tick("manual");
+    assert.equal(reports(), 1);
+    assert.equal(desk.cp.health().witnessed_seq, desk.cp.health().last_seq);
   });
 });
 
