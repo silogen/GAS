@@ -10,7 +10,8 @@
 //   root lease     With classification off every call runs on the root lease,
 //                  which has no envelope. It runs under ReadOnly, not under
 //                  AXIS_POLICY (the read-write native policy here): the
-//                  command runs, its workspace write is refused.
+//                  command runs, its workspace write is refused, and it can
+//                  still write its TMPDIR, the policy's {tmpdir}.
 //   swapped policy A read-write policy put in place of the ReadOnly one does
 //                  not match the ReadOnly pin: the call is refused and the
 //                  command never runs.
@@ -27,22 +28,27 @@
 //                  session starts and presented as AXIS_LEASE_ID, as a harness
 //                  sub-session presents its lease) can open a TCP connection to
 //                  a listener on the host's loopback.
+//   start gate     require_envelope_policies_load passes on this AXIS, and
+//                  refuses a pinned WriteCapable policy that names {deploy}
+//                  again, recording axis_refused on session_start.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectTcp, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
+import { digestFile } from "../shared/policy_digest.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
 
 const HALO = join(dirname(fileURLToPath(import.meta.url)), "..", "platforms", "halo");
@@ -104,7 +110,7 @@ console.log(`== AXIS_BIN=${axisBin} (${version.stdout.trim()})`);
 
 console.log("== Root lease, classification off, AXIS_POLICY = read-write native policy");
 await withGateway("root", {}, async ({ gw, env, workspace }) => {
-  const r = await gw.runTool("echo ran; echo x > probe.txt; echo create=$?");
+  const r = await gw.runTool('echo ran; echo x > probe.txt; echo create=$?; echo x > "$TMPDIR/scratch"; echo tmpdir=$?');
   const out = stdoutOf(r);
   check(!r.event.envelope, "the call ran on a lease without an envelope");
   check(/^ran$/m.test(out), `AXIS ran the command (exit ${r.result?.code}, outcome ${r.event.outcome})`);
@@ -112,6 +118,7 @@ await withGateway("root", {}, async ({ gw, env, workspace }) => {
     /^create=[1-9]/m.test(out) && !existsSync(join(workspace(r.event.lease_id), "probe.txt")),
     "the workspace write was refused: ReadOnly, not AXIS_POLICY",
   );
+  check(/^tmpdir=0$/m.test(out), "it can still write its TMPDIR, the policy's {tmpdir}");
   check(
     r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env).actual,
     "the call recorded the ReadOnly policy digest",
@@ -209,7 +216,9 @@ const listener = createServer((socket) => {
 });
 await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
 const { port } = listener.address();
-const dial = `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo connected || echo blocked`;
+// No 2>/dev/null: no Halo policy grants /dev/null, and a failed redirect would
+// print "blocked" without dialing.
+const dial = `(exec 3<>/dev/tcp/127.0.0.1/${port}) && echo connected || echo blocked`;
 /** Mint a root and a WriteCapable child with a github egress claim; present the child. */
 function presentEgressLease(env) {
   const sink = new SqliteEventSink({ dbPath: env.AUDIT_DB });
@@ -256,6 +265,46 @@ try {
   check(connections === 1, "the listener accepts a connection from outside the sandbox (control)");
 } finally {
   listener.close();
+}
+
+console.log("== Start gate: the installed AXIS loads and contains every envelope policy");
+const REQUIRE = join(dirname(fileURLToPath(import.meta.url)), "require_policy_digest.sh");
+function startGate(extraEnv) {
+  const env = { ...process.env };
+  for (const k of UNSET) delete env[k];
+  Object.assign(env, extraEnv);
+  return spawnSync("bash", ["-c", `source "${REQUIRE}" && require_envelope_policies_load`], { env, encoding: "utf8" });
+}
+const gateDir = mkdtempSync(join(tmpdir(), "lease-policy-gate-"));
+try {
+  const ok = startGate({ AUDIT_DB: join(gateDir, "ok.db") });
+  const okLines = ok.stderr.split("\n").filter((l) => /\] OK /.test(l));
+  check(ok.status === 0 && okLines.length === 3, `the start gate passes: ${okLines.length}/3 envelopes load and contain (exit ${ok.status})`);
+  if (ok.status !== 0) console.log(ok.stderr.trim().split("\n").map((l) => `        ${l}`).join("\n"));
+
+  const policies = join(gateDir, "policies");
+  mkdirSync(policies);
+  for (const f of ["readonly", "execlocal", "writecapable"]) {
+    copyFileSync(join(HALO, `axis-policy-${f}.yaml`), join(policies, `axis-policy-${f}.yaml`));
+    copyFileSync(join(HALO, `axis-policy-${f}.digest`), join(policies, `axis-policy-${f}.digest`));
+  }
+  const wc = join(policies, "axis-policy-writecapable.yaml");
+  writeFileSync(wc, readFileSync(wc, "utf8").replace('    - "{tmpdir}"\n', '    - "{tmpdir}"\n    - "{deploy}"\n'));
+  writeFileSync(join(policies, "axis-policy-writecapable.digest"), `${digestFile(wc)}\n`);
+  const auditDb = join(gateDir, "refused.db");
+  const refused = startGate({ AXIS_POLICY_DIR: policies, AUDIT_DB: auditDb });
+  check(
+    refused.status === 1 && /FAIL WriteCapable .*not_loaded/.test(refused.stderr),
+    `it refuses a pinned WriteCapable policy that names {deploy} (exit ${refused.status})`,
+  );
+  const db = new Database(auditDb, { readonly: true });
+  const reason = db
+    .prepare("SELECT json_extract(data, '$.attestation.policy_digest_reason') AS r FROM events WHERE event = 'axis.session_start'")
+    .get()?.r;
+  db.close();
+  check(reason === "axis_refused", `session_start records policy_digest_reason=axis_refused (${reason})`);
+} finally {
+  rmSync(gateDir, { recursive: true, force: true });
 }
 
 if (fails.length) {

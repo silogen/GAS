@@ -49,13 +49,13 @@ function seed(dir) {
   }
 }
 
-/** Digest of the seeded tree (excluding the gateway's tmp/inbox dirs). */
+/** Digest of the seeded tree (excluding AXIS's .axis-tmp and the gateway's inbox). */
 function treeDigest(dir) {
   const h = createHash("sha256");
   const walk = (d, rel) => {
     if (!existsSync(d)) return;
     for (const name of readdirSync(d).sort()) {
-      if (!rel && ["tmp", "inbox"].includes(name)) continue;
+      if (!rel && [".axis-tmp", "inbox"].includes(name)) continue;
       const p = join(d, name);
       const r = rel ? `${rel}/${name}` : name;
       if (statSync(p).isDirectory()) walk(p, r);

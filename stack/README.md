@@ -325,7 +325,7 @@ This two-process seam is locked at the code level by
 | `GATEWAY_PORT` | `13400` | unified daemon listen port (inference + `/mcp`) |
 | `GATEWAY_BIND` | `127.0.0.1` | bind host (loopback-only by default) |
 | `GATEWAY_MCP_TOKEN` | _(minted)_ | bearer token required on `/mcp`; printed at startup if unset |
-| `AXIS_BIN` | `axis` | AXIS binary (needs the `workspace_read_only` patch for ReadOnly) |
+| `AXIS_BIN` | `axis` | AXIS binary: ROCm/axis at the commit `platforms/halo/versions.env` pins (the 0.3.5 release rejects ReadOnly's `workspace_read_only`). `run_unified.sh` refuses to start unless the AXIS that runs the calls (this one, or the session sandbox's with `SANDBOX_SOCKET`) loads every envelope policy and each contains: `scripts/probe_envelope_policies.mjs`. Commands get `TMPDIR` at the policy's `{tmpdir}`, `<lease>/.axis-tmp`, which AXIS creates for each call |
 | `AXIS_POLICY_DIR` | `platforms/halo` | dir holding the 3 envelope policies + pins |
 | `AXIS_POLICY` | `<policy_dir>/axis-policy-readonly.yaml` | the policy the start gate pins and the AMD rules read deny paths from. Tool calls never run under it: every lease runs under its envelope policy, a lease without an envelope (the root) under ReadOnly, and a call whose policy fails its pin (ReadOnly included) is refused |
 | `AXIS_CATALOG` | `catalog/deskside.catalog.json` | capability catalog |

@@ -50,9 +50,12 @@ export function workspacePath(stateRoot, lease_id) {
   return join(resolve(stateRoot), id);
 }
 
+/** The lease's TMPDIR: AXIS's {tmpdir} for a call run in the lease directory.
+ *  AXIS creates <lease>/.axis-tmp at the start of each call, exclusively, and
+ *  removes it at the end, so it is pointed at but never created here. */
 export function tmpPath(stateRoot, lease_id) {
   const root = workspacePath(stateRoot, lease_id);
-  return root ? join(root, "tmp") : null;
+  return root ? join(root, ".axis-tmp") : null;
 }
 
 export function inboxPath(stateRoot, lease_id) {
@@ -63,7 +66,6 @@ export function inboxPath(stateRoot, lease_id) {
 export function ensureLeaseWorkspace(stateRoot, lease_id) {
   const root = workspacePath(stateRoot, lease_id);
   if (!root) return null;
-  mkdirSync(join(root, "tmp"), { recursive: true });
   mkdirSync(join(root, "inbox"), { recursive: true });
   return root;
 }

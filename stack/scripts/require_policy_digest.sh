@@ -109,6 +109,23 @@ require_envelope_policy_digests() {
   return 0
 }
 
+# H0 proves each envelope policy is the agreed file; this proves the AXIS that
+# will enforce it loads it and that it contains (probe_envelope_policies.mjs,
+# run where the gateway's calls run). A policy AXIS cannot load would fail
+# every call that uses it.
+require_envelope_policies_load() {
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if node "$here/probe_envelope_policies.mjs"; then
+    return 0
+  fi
+  echo "[policy-probe] FATAL: the installed AXIS does not load or contain every envelope policy — do not start" >&2
+  if [ -n "${AUDIT_DB:-}" ]; then
+    node "$here/emit_policy_digest_session_start.mjs" axis_refused >/dev/null 2>&1 || true
+  fi
+  return 1
+}
+
 # Catalog is the authority alphabet. Pin it the same way as AXIS yaml (H10).
 require_catalog_digest() {
   local here catalog pin expected required
