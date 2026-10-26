@@ -16,10 +16,10 @@ import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { commitLineageStart, commitTurnChild } from "../broker.js";
+import { commitCatalogChildren, commitLineageStart, commitTurnChild } from "../broker.js";
 import { mintTurnChild } from "../turn_lease.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
-import { verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
+import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
 
 const digestOf = (envelope) => verifyEnvelopePolicyDigest(envelope, {}).actual;
 
@@ -67,6 +67,25 @@ test("proxy classification is read back from the ledger by (session, turn)", asy
     });
     assert.equal(sink.latestTurnEnvelope("turn-sess", 2).envelope, "WriteCapable");
     assert.equal(sink.latestTurnEnvelope("turn-sess", 99), null);
+  });
+});
+
+test("a catalog child carries its decision's AXIS capabilities and the composed policy digest", async () => {
+  await withRoot(({ sink, root, dir }) => {
+    const env = { AUDIT_DB: join(dir, "audit.db") };
+    const [gpu, plain] = commitCatalogChildren(sink, {
+      parent_lease_id: root,
+      decisions: [
+        { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: ["rocm", "gpu"] },
+        { label: "Investigation", mint: true, envelope: "ReadOnly", egress: [], axis: [] },
+      ],
+      env,
+    });
+    const lease = sink.leases().get(gpu.lease_id);
+    assert.deepEqual(lease.axis, ["gpu", "rocm"]);
+    assert.equal(lease.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["gpu", "rocm"] }, env).policyDigest);
+    assert.deepEqual(sink.leases().get(plain.lease_id).axis, []);
+    assert.equal(sink.leases().get(plain.lease_id).policy_digest, digestOf("ReadOnly"));
   });
 });
 

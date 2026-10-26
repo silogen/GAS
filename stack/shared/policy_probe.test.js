@@ -4,13 +4,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ENVELOPE, policyPathForEnvelope, verifyEnvelopePolicyDigest } from "./envelope_policy.js";
-import { probeCommand, probeEnvelopePolicies, probeFindings } from "./policy_probe.js";
+import { digestFile } from "./policy_digest.js";
+import { catalogRoles, probeCommand, probeEnvelopePolicies, probeFindings } from "./policy_probe.js";
 import { tmpPath } from "./state_namespace.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
@@ -88,7 +89,10 @@ test("an AXIS that refuses one policy fails that envelope only", async () => {
     const axis = fakeAxis({ [ENVELOPE.ReadOnly]: refused });
     const results = await probeEnvelopePolicies({ env: {}, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1 });
     assert.deepEqual(results[0], {
+      name: ENVELOPE.ReadOnly,
       envelope: ENVELOPE.ReadOnly,
+      axis: [],
+      leaseId: "policy-probe-readonly",
       ok: false,
       findings: ["not_loaded"],
       policyDigest: verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly).actual,
@@ -96,6 +100,32 @@ test("an AXIS that refuses one policy fails that envelope only", async () => {
       detail: "AXIS: unknown field `workspace_read_only`",
     });
     assert.equal(results[1].ok && results[2].ok, true);
+  });
+});
+
+test("each envelope + capabilities a catalog row grants is probed under its composed policy", async () => {
+  await withStateRoot(async (stateRoot) => {
+    const env = { AUDIT_DB: join(stateRoot, "audit.db") };
+    const catalog = {
+      rows: [
+        { label: "Testing", envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "gpu"] },
+        { label: "Again", envelope: ENVELOPE.ExecuteLocal, axis: ["gpu", "rocm"] },
+        { label: "Plain", envelope: ENVELOPE.ReadOnly, axis: [] },
+      ],
+    };
+    const roles = catalogRoles(catalog);
+    assert.deepEqual(roles, [{ envelope: ENVELOPE.ExecuteLocal, axis: ["gpu", "rocm"] }]);
+    const axis = fakeAxis();
+    const results = await probeEnvelopePolicies({ env, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1, roles });
+    assert.equal(results.length, 4);
+    const role = results[3];
+    assert.equal(role.name, "ExecuteLocal+gpu+rocm");
+    assert.equal(role.leaseId, "policy-probe-executelocal-gpu-rocm");
+    assert.equal(role.ok, true);
+    const composed = axis.calls[3].policyPath;
+    assert.notEqual(composed, policyPathForEnvelope(ENVELOPE.ExecuteLocal));
+    assert.match(await readFile(composed, "utf8"), /\/dev\/kfd/);
+    assert.equal(role.policyDigest, digestFile(composed));
   });
 });
 

@@ -62,7 +62,7 @@ import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
-import { selectPolicyForLease } from "../shared/envelope_policy.js";
+import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "../shared/envelope_policy.js";
 import {
   stateRootFromAuditDb,
   tmpPath,
@@ -126,6 +126,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   } catch (e) {
     if (isProduction(env)) throw e;
     log("catalog load failed:", e.message || e);
+  }
+  // A row naming a capability this platform does not define: production refuses
+  // to start; otherwise such a lease runs under ReadOnly, call by call.
+  try {
+    if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, env);
+  } catch (e) {
+    if (isProduction(env)) throw e;
+    log("catalog AXIS capabilities:", e.message || e);
   }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
@@ -210,6 +218,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       env,
       envelopeSource: turnSource(),
       approver: isTainted() ? null : env.GATEWAY_APPROVER || null,
+      catalog: gatewayCatalog,
     });
     if (r.minted) {
       lastMintedTurn = turn;
@@ -296,6 +305,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           env,
           envelopeSource: turnState.source(),
           approver: d.approver,
+          catalog: gatewayCatalog,
         });
         if (r.minted && !r.held) {
           identity.turnLeaseId = r.lease.lease_id;
@@ -469,7 +479,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     if (!cls || !exceedsTaintCap(from)) return null;
     retireLeaseCone(sink, identity.turnLeaseId);
     identity.turnLeaseId = null;
-    const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null });
+    const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null, catalog: gatewayCatalog });
     if (!r.minted) return { from, to: null };
     identity.turnLeaseId = r.lease.lease_id;
     if (cls.decisions) admitTurnCatalog(cls, cls.decisions, r);
@@ -640,6 +650,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
               envelope: call.lineage.envelope,
               policy_digest: call.lineage.policy_digest,
               egress: call.lineage.egress,
+              axis: call.lineage.axis,
             }
           : null,
       },

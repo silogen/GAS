@@ -17,6 +17,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { commitLineageStart } from "../broker.js";
 import { mintTurnChild } from "../turn_lease.js";
 import { TurnEnvelopeState } from "../../../shared/turn_envelope_state.js";
+import { selectPolicyForLease } from "../../../shared/envelope_policy.js";
 
 async function withRoot(fn) {
   const dir = await mkdtemp(join(tmpdir(), "env-src-"));
@@ -24,7 +25,7 @@ async function withRoot(fn) {
   const identity = new SessionIdentity({ AXIS_SESSION: "u", AXIS_USER: "alice" });
   commitLineageStart(sink, { identity, env: {} });
   try {
-    await fn({ sink, identity, root: identity.lineage.lease_id });
+    await fn({ sink, identity, root: identity.lineage.lease_id, env: { AUDIT_DB: join(dir, "audit.db") } });
   } finally {
     sink.close();
     await rm(dir, { recursive: true, force: true });
@@ -68,6 +69,31 @@ test("a classified Publish turn keeps the catalog row's egress on its lease; hel
       assert.equal(r.envelope, approver ? "WriteCapable" : "ReadOnly");
       assert.deepEqual(r.lease.egress, approver ? github : []);
       assert.deepEqual(identity.lineage.egress, approver ? github : []);
+    });
+  }
+});
+
+test("a turn whose catalog row grants AXIS capabilities mints them with the composed digest; held, none", async () => {
+  const catalog = {
+    rows: [{ role_id: 0, label: "Remediation", envelope: "WriteCapable", approval: "require_approval", axis: ["gpu", "rocm"] }],
+  };
+  for (const approver of ["ops", null]) {
+    await withRoot(({ sink, identity, env }) => {
+      const mem = new TurnEnvelopeState();
+      // The proposal's own axis is ignored: the broker reads the row.
+      mem.set("u", 1, { envelope: "WriteCapable", category: "Remediation", approval: "require_approval", axis: ["root-everything"] });
+      const r = mintTurnChild({ sink, identity, turn: 1, env, envelopeSource: mem.source(), approver, catalog });
+      assert.equal(r.minted, true);
+      if (approver) {
+        assert.deepEqual(r.lease.axis, ["gpu", "rocm"]);
+        const sel = selectPolicyForLease({ envelope: "WriteCapable", axis: ["gpu", "rocm"] }, env);
+        assert.equal(r.lease.policy_digest, sel.policyDigest);
+        assert.deepEqual(identity.lineage.axis, ["gpu", "rocm"]);
+      } else {
+        assert.equal(r.envelope, "ReadOnly");
+        assert.deepEqual(r.lease.axis, []);
+        assert.deepEqual(identity.lineage.axis, []);
+      }
     });
   }
 });

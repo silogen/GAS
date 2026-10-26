@@ -18,11 +18,14 @@
 // This is the opposite of the inference router's fail-open: authority narrows on
 // doubt, capability does not.
 
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, parse as parsePath, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { assertCatalogCapabilities, composePolicyText, loadCapabilities } from "./axis_capabilities.js";
+import { normalizeAxis } from "./catalog.js";
+import { digestFile, digestText, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_POLICY_DIR = resolve(HERE, "../platforms/halo");
@@ -115,10 +118,58 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
  * The policy for the lease making a call. A lease without an envelope (the
  * root, so every call while turn classification is off) runs under ReadOnly
  * like an unknown one; no call falls back to a process-wide AXIS_POLICY.
+ * A lease granted AXIS capabilities (lineage.axis) runs under its envelope's
+ * policy plus those (shared/axis_capabilities.js), written to
+ * composedPolicyDir; when they cannot be applied (the capability file fails
+ * its pin, a name is undefined) the lease gets ReadOnly without them.
  * `policy` is null when even ReadOnly fails its pin: refuse the call.
  */
 export function selectPolicyForLease(lineage, env = process.env) {
-  return selectPolicyForEnvelope(lineage?.envelope ?? null, env);
+  const sel = selectPolicyForEnvelope(lineage?.envelope ?? null, env);
+  const names = Array.isArray(lineage?.axis) ? lineage.axis : [];
+  if (names.length === 0 || !sel.verified) return sel;
+  const caps = loadCapabilities(policyDir(env));
+  if (caps.ok) {
+    try {
+      const text = composePolicyText(readFileSync(sel.policy, "utf8"), names, caps.defs, {
+        envelope: sel.envelope,
+        capabilitiesDigest: caps.digest,
+      });
+      const policyDigest = digestText(text);
+      return { ...sel, policy: writeComposedPolicy(env, policyDigest, text), policyDigest, axis: normalizeAxis(names) };
+    } catch {
+      // an undefined name: fall through to ReadOnly
+    }
+  }
+  const ro = selectPolicyForEnvelope(DEFAULT_ENVELOPE, env);
+  return { ...ro, verified: false, reason: caps.ok ? "capabilities_invalid" : caps.reason };
+}
+
+/** Throws unless this platform's capability file passes its pin and defines
+ *  every capability `catalog` names (assertCatalogCapabilities). */
+export function assertCatalogCapabilitiesFromEnv(catalog, env = process.env) {
+  const caps = loadCapabilities(policyDir(env));
+  if (!caps.ok) throw new Error(`axis-capabilities ${caps.reason}${caps.error ? `: ${caps.error}` : ""}`);
+  assertCatalogCapabilities(catalog, caps.defs);
+}
+
+/** Where composed lease policies live: beside the audit DB, outside the state
+ *  root and so outside every lease's writable paths. */
+export function composedPolicyDir(env = process.env) {
+  const db = parsePath(resolve(env.AUDIT_DB || "./audit.db"));
+  return join(db.dir, `${db.name}.policies`);
+}
+
+/** Content-addressed, so a lease's policy file is never rewritten in place. */
+function writeComposedPolicy(env, policyDigest, text) {
+  const dir = composedPolicyDir(env);
+  const path = join(dir, `${policyDigest.slice("sha256:".length)}.yaml`);
+  if (existsSync(path) && digestFile(path) === policyDigest) return path;
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  const tmp = `${path}.${process.pid}.${randomUUID()}`;
+  writeFileSync(tmp, text, { mode: 0o644 });
+  renameSync(tmp, path);
+  return path;
 }
 
 /**

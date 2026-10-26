@@ -130,6 +130,9 @@ export class SessionIdentity {
     if (lease.egress !== undefined) {
       this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
     }
+    // Never carried over from the previously bound lease: a lease without the
+    // field has no capabilities.
+    this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
     this.lineageBound = true;
   }
 
@@ -140,6 +143,7 @@ export class SessionIdentity {
       lineage: {
         ...this.lineage,
         egress: Array.isArray(this.lineage.egress) ? [...this.lineage.egress] : [],
+        axis: Array.isArray(this.lineage.axis) ? [...this.lineage.axis] : [],
       },
     };
   }

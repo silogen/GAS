@@ -51,7 +51,7 @@ import {
   stateRootFromAuditDb,
   tmpPath,
 } from "../../shared/state_namespace.js";
-import { policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
 
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
@@ -71,12 +71,20 @@ const fallback = new JsonlFallbackSink({
 const log = (...a) => console.error("[axis-mcp]", ...a);
 
 function tryLoadCatalog(env) {
+  let catalog;
   try {
-    return loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
+    catalog = loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
   } catch (e) {
     log("catalog load failed:", e.message || e);
     return null;
   }
+  // A lease from a row naming a capability this platform does not define runs under ReadOnly.
+  try {
+    assertCatalogCapabilitiesFromEnv(catalog, env);
+  } catch (e) {
+    log("catalog AXIS capabilities:", e.message || e);
+  }
+  return catalog;
 }
 const gatewayCatalog = tryLoadCatalog(process.env);
 const roleHelp = catalogRoleHelp(gatewayCatalog);
@@ -170,6 +178,7 @@ function maybeMintTurnChild(trace) {
     turn,
     env: process.env,
     approver: process.env.GATEWAY_APPROVER || null,
+    catalog: gatewayCatalog,
   });
   if (r.minted) {
     log(

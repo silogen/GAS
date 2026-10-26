@@ -7,11 +7,13 @@
 // the installed AXIS accepts it: the 0.3.5 release rejects ReadOnly's
 // workspace_read_only, any placeholder other than {workspace} and {tmpdir}
 // rejects the whole policy, and a policy AXIS cannot load fails every call
-// that uses it. Each envelope's policy runs one command the way a lease's call
-// runs (its own lease directory as cwd, TMPDIR at its {tmpdir}), and markers
-// the command prints say what the policy let it do.
+// that uses it. Each envelope's policy, and each envelope + AXIS capabilities
+// a catalog row grants, runs one command the way a lease's call runs (its own
+// lease directory as cwd, TMPDIR at its {tmpdir}), and markers the command
+// prints say what the policy let it do.
 
-import { ENVELOPE, verifyEnvelopePolicyDigest } from "./envelope_policy.js";
+import { ENVELOPE, selectPolicyForLease } from "./envelope_policy.js";
+import { normalizeAxis } from "./catalog.js";
 import { ensureLeaseWorkspace, tmpPath } from "./state_namespace.js";
 
 /** `outside` is a path no policy grants; `port` a listener on the host's loopback. */
@@ -46,31 +48,46 @@ export function probeFindings(envelope, stdout) {
   return findings;
 }
 
+/** The distinct envelope + capabilities combinations the catalog's rows grant. */
+export function catalogRoles(catalog) {
+  const seen = new Map();
+  for (const row of catalog?.rows ?? []) {
+    const axis = normalizeAxis(row.axis);
+    if (axis.length === 0) continue;
+    seen.set(`${row.envelope}+${axis.join("+")}`, { envelope: row.envelope, axis });
+  }
+  return [...seen.values()];
+}
+
 /**
- * Probe every envelope policy. `exec(command, { cwd, policyPath, lease, tmp })`
- * runs one command the way the gateway runs a lease's call and resolves to a
- * result with `code`, `stdout` and `stderr`. Returns one
- * { envelope, ok, findings, policyDigest, exit, detail } per envelope.
+ * Probe each envelope policy, then each of `roles` ({ envelope, axis }).
+ * `exec(command, { cwd, policyPath, lease, tmp })` runs one command the way the
+ * gateway runs a lease's call and resolves to a result with `code`, `stdout`
+ * and `stderr`. Returns one { name, envelope, axis, leaseId, ok, findings,
+ * policyDigest, exit, detail } per target.
  */
-export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port }) {
+export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port, roles = [] }) {
+  const targets = [...Object.values(ENVELOPE).map((envelope) => ({ envelope, axis: [] })), ...roles];
   const results = [];
-  for (const envelope of Object.values(ENVELOPE)) {
-    const pin = verifyEnvelopePolicyDigest(envelope, env);
-    if (!pin.ok) {
-      results.push({ envelope, ok: false, findings: [`pin_${pin.reason}`], policyDigest: pin.actual, exit: null, detail: "" });
+  for (const { envelope, axis } of targets) {
+    const name = [envelope, ...axis].join("+");
+    const leaseId = `policy-probe-${[envelope, ...axis].join("-").toLowerCase()}`;
+    const sel = selectPolicyForLease({ envelope, axis }, env);
+    if (!sel.verified || sel.envelope !== envelope) {
+      const reason = sel.reason.startsWith("capabilities_") ? sel.reason : `pin_${sel.reason}`;
+      results.push({ name, envelope, axis, leaseId, ok: false, findings: [reason], policyDigest: null, exit: null, detail: "" });
       continue;
     }
-    const leaseId = `policy-probe-${envelope.toLowerCase()}`;
     const cwd = ensureLeaseWorkspace(stateRoot, leaseId);
     const result = await exec(probeCommand({ outside, port }), {
       cwd,
-      policyPath: pin.policyPath,
+      policyPath: sel.policy,
       lease: { lease_id: leaseId },
       tmp: tmpPath(stateRoot, leaseId),
     });
     const findings = probeFindings(envelope, result?.stdout);
     const detail = String(result?.stderr || "").trim().split("\n").pop().slice(0, 200);
-    results.push({ envelope, ok: findings.length === 0, findings, policyDigest: pin.actual, exit: result?.code ?? null, detail });
+    results.push({ name, envelope, axis, leaseId, ok: findings.length === 0, findings, policyDigest: sel.policyDigest, exit: result?.code ?? null, detail });
   }
   return results;
 }

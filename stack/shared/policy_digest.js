@@ -20,6 +20,12 @@ export function digestFile(path) {
   return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
 }
 
+/** digestFile of a file holding `text`. */
+export function digestText(text) {
+  const buf = canonicalPolicyBytes(Buffer.from(String(text), "utf8"));
+  return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
+}
+
 export function normalizeDigest(value) {
   const s = String(value || "").trim().toLowerCase();
   if (!s) return "";

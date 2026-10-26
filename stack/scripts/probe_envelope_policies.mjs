@@ -5,14 +5,16 @@
 
 // Start gate (require_envelope_policies_load in require_policy_digest.sh, run
 // by gateway/run_unified.sh): exit 0 only when the AXIS that enforces the
-// envelope policies loads every one and each contains (shared/policy_probe.js).
-// The probe runs where the gateway's calls run: in the session sandbox when
+// envelope policies loads every one, and every envelope + AXIS capabilities a
+// catalog row grants, and each contains (shared/policy_probe.js). A catalog
+// naming a capability this platform does not define fails it too. The probe
+// runs where the gateway's calls run: in the session sandbox when
 // SANDBOX_SOCKET is set, else under host AXIS (AXIS_BIN). Its lease
 // directories are made under the gateway's state root, which a session-sandbox
 // helper must be able to import, and removed afterwards.
 //
-// Env: AXIS_BIN, AXIS_POLICY_DIR, AUDIT_DB / AXIS_STATE_ROOT, SANDBOX_SOCKET,
-// SANDBOX_PROFILE.
+// Env: AXIS_BIN, AXIS_POLICY_DIR, AXIS_CATALOG, AUDIT_DB / AXIS_STATE_ROOT,
+// SANDBOX_SOCKET, SANDBOX_PROFILE.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
@@ -20,13 +22,23 @@ import { createServer } from "node:net";
 
 import { runInSandbox, sandboxEnvAllowlist } from "../gateway/tool_plane/axis.js";
 import { routeExec, sessionSandboxFromEnv } from "../gateway/tool_plane/session_sandbox.js";
-import { ENVELOPE } from "../shared/envelope_policy.js";
-import { probeEnvelopePolicies } from "../shared/policy_probe.js";
+import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
+import { assertCatalogCapabilitiesFromEnv } from "../shared/envelope_policy.js";
+import { catalogRoles, probeEnvelopePolicies } from "../shared/policy_probe.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
 
 const env = process.env;
 const log = (...a) => console.error("[policy-probe]", ...a);
 const stateRoot = stateRootFromAuditDb(env.AUDIT_DB, env);
+let roles = [];
+try {
+  const catalog = loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
+  assertCatalogCapabilitiesFromEnv(catalog, env);
+  roles = catalogRoles(catalog);
+} catch (e) {
+  log(`FAIL catalog: ${e.message || e}`);
+  process.exit(1);
+}
 const outside = `/tmp/gas-policy-probe-${randomUUID()}`;
 let connections = 0;
 const listener = createServer((socket) => {
@@ -51,14 +63,14 @@ const exec = (command, { cwd, policyPath, lease, tmp }) =>
       }),
   });
 
-let results;
+let results = [];
 try {
-  results = await probeEnvelopePolicies({ env, stateRoot, exec, outside, port: listener.address().port });
+  results = await probeEnvelopePolicies({ env, stateRoot, exec, outside, port: listener.address().port, roles });
 } finally {
   await sandboxing.executor?.close();
   listener.close();
-  for (const envelope of Object.values(ENVELOPE)) {
-    const dir = workspacePath(stateRoot, `policy-probe-${envelope.toLowerCase()}`);
+  for (const r of results) {
+    const dir = workspacePath(stateRoot, r.leaseId);
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -68,8 +80,8 @@ for (const r of results) {
   const digest = r.policyDigest ? r.policyDigest.slice(7, 19) : "-";
   log(
     r.ok
-      ? `OK   ${r.envelope} (${digest}) loads and contains under ${where}`
-      : `FAIL ${r.envelope} (${digest}): ${r.findings.join(", ")} (exit ${r.exit}${r.detail ? `: ${r.detail}` : ""})`,
+      ? `OK   ${r.name} (${digest}) loads and contains under ${where}`
+      : `FAIL ${r.name} (${digest}): ${r.findings.join(", ")} (exit ${r.exit}${r.detail ? `: ${r.detail}` : ""})`,
   );
 }
 const escaped = [];

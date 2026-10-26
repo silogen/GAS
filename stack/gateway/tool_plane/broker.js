@@ -18,7 +18,8 @@ import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { capMintToEnvelope } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
-import { ENVELOPE, selectPolicyForEnvelope } from "../../shared/envelope_policy.js";
+import { ENVELOPE, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { rowCapabilities } from "../../shared/axis_capabilities.js";
 import {
   auditRequired,
   envFlag,
@@ -402,6 +403,8 @@ export function commitTurnChild(sink, {
   approver = null,
   parent_lease_id = null,
   egress = [],
+  catalog = null,
+  category = null,
   env = process.env,
 } = {}) {
   // Derive the hold from the envelope, not the proposal plane. WriteCapable (and
@@ -421,8 +424,11 @@ export function commitTurnChild(sink, {
   if (!parent) {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
+  // The AXIS capabilities come from the broker's own catalog row for the turn's
+  // category, not from the proposal, and only when the turn got the row's envelope.
+  const axis = held ? [] : rowCapabilities(catalog, category, effective);
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
-  const sel = selectPolicyForEnvelope(effective, env);
+  const sel = selectPolicyForLease({ envelope: effective, axis }, env);
   const lease_id = randomUUID();
   const mint = sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,
@@ -432,6 +438,7 @@ export function commitTurnChild(sink, {
     envelope: sel.envelope,
     policy_digest: sel.policyDigest,
     egress: held ? [] : egress,
+    axis: sel.axis ?? [],
   });
   if (!mint?.ok) {
     return {
@@ -470,6 +477,7 @@ export function commitCatalogChildren(sink, {
   decisions,
   leaseIdFor = null,
   maxEnvelope = null,
+  env = process.env,
 } = {}) {
   if (!parent_lease_id || !Array.isArray(decisions)) return [];
   const capped = capMintToEnvelope(decisions, maxEnvelope);
@@ -485,6 +493,9 @@ export function commitCatalogChildren(sink, {
     }
     const lease_id = (typeof leaseIdFor === "function" && leaseIdFor(d.label))
       || randomUUID();
+    // The decision is the broker's own (decideBroker over its pinned catalog).
+    const sel = selectPolicyForLease({ envelope: d.envelope ?? null, axis: d.axis ?? [] }, env);
+    const granted = sel.verified && sel.envelope === d.envelope;
     const mint = apply({
       command_id: `mint:${lease_id}`,
       op: LEASE_OP.mint,
@@ -492,6 +503,8 @@ export function commitCatalogChildren(sink, {
       parent_lease_id,
       envelope: d.envelope ?? null,
       egress: d.egress ?? [],
+      policy_digest: granted ? sel.policyDigest : null,
+      axis: granted ? (sel.axis ?? []) : [],
     });
     if (!mint?.ok) {
       return {

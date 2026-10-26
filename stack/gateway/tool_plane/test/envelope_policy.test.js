@@ -6,12 +6,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm, copyFile, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { digestFile } from "../../../shared/policy_digest.js";
 import {
   ENVELOPE,
   DEFAULT_ENVELOPE,
+  composedPolicyDir,
   normalizeEnvelope,
   policyForEnvelope,
   policyPathForEnvelope,
@@ -135,6 +137,48 @@ test("a lease whose policy fails its pin gets ReadOnly; with ReadOnly failing to
       assert.equal(none.policyDigest, null);
       assert.equal(none.verified, false);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lease with AXIS capabilities runs under its envelope policy plus them, content-addressed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "env-pol-caps-"));
+  try {
+    const env = { AUDIT_DB: join(dir, "audit.db") };
+    const sel = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "gpu"] }, env);
+    assert.equal(sel.verified, true);
+    assert.equal(sel.envelope, ENVELOPE.ExecuteLocal);
+    assert.deepEqual(sel.axis, ["gpu", "rocm"]);
+    assert.equal(dirname(sel.policy), composedPolicyDir(env));
+    assert.equal(sel.policyDigest, digestFile(sel.policy));
+    assert.notEqual(sel.policyDigest, verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal).actual);
+    assert.match(await readFile(sel.policy, "utf8"), /- \/dev\/kfd/);
+    assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["gpu", "rocm"] }, env).policy, sel.policy);
+    assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: [] }, env).policy, policyPathForEnvelope(ENVELOPE.ExecuteLocal));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("capabilities that cannot be applied give the lease ReadOnly without them", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "env-pol-caps-bad-"));
+  try {
+    for (const f of ["readonly", "execlocal", "writecapable"]) {
+      await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(dir, `axis-policy-${f}.yaml`));
+      await copyFile(join(HALO, `axis-policy-${f}.digest`), join(dir, `axis-policy-${f}.digest`));
+    }
+    await copyFile(join(HALO, "axis-capabilities.digest"), join(dir, "axis-capabilities.digest"));
+    await writeFile(join(dir, "axis-capabilities.yaml"), `${await readFile(join(HALO, "axis-capabilities.yaml"), "utf8")}# edited\n`);
+    const env = { AXIS_POLICY_DIR: dir, AUDIT_DB: join(dir, "audit.db") };
+    const changed = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["gpu"] }, env);
+    assert.equal(changed.envelope, ENVELOPE.ReadOnly);
+    assert.equal(changed.policy, join(dir, "axis-policy-readonly.yaml"));
+    assert.equal(changed.verified, false);
+    assert.equal(changed.reason, "capabilities_mismatch");
+    const unknown = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["logs"] }, { AUDIT_DB: env.AUDIT_DB });
+    assert.equal(unknown.envelope, ENVELOPE.ReadOnly);
+    assert.equal(unknown.reason, "capabilities_invalid");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

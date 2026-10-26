@@ -106,6 +106,15 @@ require_envelope_policy_digests() {
     fi
     echo "[policy-digest] OK envelope=$p actual=$expected" >&2
   done
+  # The named AXIS capabilities catalog rows may grant are pinned the same way.
+  if [ -f "$dir/axis-capabilities.yaml" ]; then
+    expected="$(grep -E '^sha256:[0-9a-f]{64}' "$dir/axis-capabilities.digest" 2>/dev/null | head -1 | tr -d '\r')"
+    if [ -z "$expected" ] || ! node "$here/hash_policy.mjs" --check "$dir/axis-capabilities.yaml" "$expected" >/dev/null; then
+      echo "[policy-digest] FATAL: axis-capabilities pin missing or mismatched — do not start" >&2
+      return 1
+    fi
+    echo "[policy-digest] OK axis-capabilities actual=$expected" >&2
+  fi
   return 0
 }
 

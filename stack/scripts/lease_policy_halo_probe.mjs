@@ -31,6 +31,11 @@
 //   start gate     require_envelope_policies_load passes on this AXIS, and
 //                  refuses a pinned WriteCapable policy that names {deploy}
 //                  again, recording axis_refused on session_start.
+//   capabilities   A copy of the catalog gives Testing (ExecuteLocal) the
+//                  rocm and gpu capabilities: that turn's lease records them,
+//                  can list /opt/rocm and run rocminfo on the GPU, and a lease
+//                  without them can do neither. The start gate probes the
+//                  composed policy and refuses gpu on a ReadOnly row.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
@@ -305,6 +310,73 @@ try {
   check(reason === "axis_refused", `session_start records policy_digest_reason=axis_refused (${reason})`);
 } finally {
   rmSync(gateDir, { recursive: true, force: true });
+}
+
+console.log("== AXIS capabilities from a catalog role: rocm and gpu on Testing");
+const rocminfo = ["/opt/rocm/bin/rocminfo", "/usr/bin/rocminfo"].find((p) => existsSync(p)) ?? null;
+const unsandboxed = rocminfo ? spawnSync(rocminfo, [], { encoding: "utf8", timeout: 60_000 }) : null;
+const gpuVisible = Boolean(unsandboxed && unsandboxed.status === 0 && /gfx[0-9a-f]+/.test(unsandboxed.stdout));
+console.log(
+  `  host: /opt/rocm ${existsSync("/opt/rocm") ? "present" : "absent"}, /dev/kfd ${existsSync("/dev/kfd") ? "present" : "absent"}, ` +
+    `rocminfo ${rocminfo ?? "absent"}${gpuVisible ? ` sees ${/gfx[0-9a-f]+/.exec(unsandboxed.stdout)[0]}` : " cannot reach the GPU outside the sandbox"}`,
+);
+const capsDir = mkdtempSync(join(tmpdir(), "lease-policy-caps-"));
+try {
+  const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  catalog.rows.find((row) => row.label === "Testing").axis = ["rocm", "gpu"];
+  writeFileSync(join(capsDir, "catalog.json"), JSON.stringify(catalog));
+  const probeGpu = rocminfo
+    ? `if ${rocminfo} > "$TMPDIR/rocminfo" 2>&1; then echo gpu=0; grep -m1 -o 'gfx[0-9a-f]*' "$TMPDIR/rocminfo"; else echo gpu=1; tail -3 "$TMPDIR/rocminfo"; fi`
+    : "echo gpu=skip";
+  const capsCommand = `if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi; ${probeGpu}`;
+  const runAs = async (name, catalogPath) => {
+    let out = null;
+    await withGateway(name, { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: catalogPath }, async ({ gw, env }) => {
+      await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+      const r = await gw.runTool(capsCommand);
+      out = { r, lease: gw.sink.leases().get(r.event.lease_id), env };
+    });
+    return out;
+  };
+  const granted = await runAs("caps", join(capsDir, "catalog.json"));
+  check(
+    granted.lease?.envelope === ENVELOPE.ExecuteLocal && JSON.stringify(granted.lease?.axis) === '["gpu","rocm"]',
+    `the Testing turn's lease records the capabilities (${granted.lease?.envelope}, ${JSON.stringify(granted.lease?.axis)})`,
+  );
+  check(
+    granted.r.event.policy_digest &&
+      granted.r.event.policy_digest !== verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal, granted.env).actual,
+    "its calls run under the composed policy, not the bare ExecuteLocal one",
+  );
+  const plain = await runAs("caps-none", defaultCatalogPath());
+  if (existsSync("/opt/rocm")) {
+    check(/^rocm=0$/m.test(stdoutOf(granted.r)), "with rocm it can list /opt/rocm");
+    check(/^rocm=1$/m.test(stdoutOf(plain.r)), "without it, it cannot");
+  } else {
+    console.log("  SKIP  /opt/rocm is absent on this host");
+  }
+  if (gpuVisible) {
+    check(/^gpu=0$/m.test(stdoutOf(granted.r)), `with gpu, rocminfo reaches the GPU in the sandbox (${stdoutOf(granted.r).split("\n").slice(-3).join(" | ")})`);
+    check(/^gpu=1$/m.test(stdoutOf(plain.r)), "without it, it cannot");
+  } else {
+    console.log("  SKIP  rocminfo cannot reach the GPU outside the sandbox either");
+  }
+
+  const gate = startGate({ AUDIT_DB: join(capsDir, "gate.db"), AXIS_CATALOG: join(capsDir, "catalog.json") });
+  check(
+    gate.status === 0 && /\] OK {3}ExecuteLocal\+gpu\+rocm /.test(gate.stderr),
+    `the start gate also loads the composed ExecuteLocal+gpu+rocm policy (exit ${gate.status})`,
+  );
+  const readOnlyGpu = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  readOnlyGpu.rows.find((row) => row.label === "Investigation").axis = ["gpu"];
+  writeFileSync(join(capsDir, "readonly-gpu.json"), JSON.stringify(readOnlyGpu));
+  const refusedCatalog = startGate({ AUDIT_DB: join(capsDir, "gate2.db"), AXIS_CATALOG: join(capsDir, "readonly-gpu.json") });
+  check(
+    refusedCatalog.status === 1 && /grants devices, which a ReadOnly row cannot have/.test(refusedCatalog.stderr),
+    `it refuses a catalog that gives gpu to a ReadOnly row (exit ${refusedCatalog.status})`,
+  );
+} finally {
+  rmSync(capsDir, { recursive: true, force: true });
 }
 
 if (fails.length) {
