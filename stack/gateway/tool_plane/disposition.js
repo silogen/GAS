@@ -101,6 +101,7 @@ export function reasonIsRetryable(reason) {
 export function isPublishLivenessReason(reason) {
   return (
     reason === BLOCK_REASON.lease_revoked ||
+    reason === BLOCK_REASON.lease_expired ||
     reason === BLOCK_REASON.writer_lease_revoked ||
     reason === BLOCK_REASON.writer_ancestor_revoked ||
     reason === BLOCK_REASON.writer_walk_truncated ||

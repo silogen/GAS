@@ -54,6 +54,7 @@ const catalog = {
   rows: [
     {
       label: "MailPublish",
+      role_id: 0,
       description: "Named ops-notice on the operator recipient.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -62,6 +63,7 @@ const catalog = {
     },
     {
       label: "MailOther",
+      role_id: 1,
       description: "Second operator recipient.",
       envelope: "WriteCapable",
       authority_boundary: true,

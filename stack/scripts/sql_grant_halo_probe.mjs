@@ -101,6 +101,7 @@ const catalog = {
   rows: [
     {
       label: "SqlPublish",
+      role_id: 0,
       description: "Named approve-order on the operator dest.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -109,6 +110,7 @@ const catalog = {
     },
     {
       label: "SqlOther",
+      role_id: 1,
       description: "Second operator dest.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -134,6 +136,7 @@ try {
     rows: [
       {
         label: "Files",
+        role_id: 0,
         description: "x",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -142,6 +145,7 @@ try {
       },
       {
         label: "Sql",
+        role_id: 1,
         description: "x",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -161,6 +165,7 @@ try {
     rows: [
       {
         label: "Files",
+        role_id: 0,
         description: "x",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -169,6 +174,7 @@ try {
       },
       {
         label: "Sql",
+        role_id: 1,
         description: "x",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -188,6 +194,7 @@ try {
     rows: [
       {
         label: "Upsert",
+        role_id: 0,
         description: "x",
         envelope: "WriteCapable",
         authority_boundary: true,

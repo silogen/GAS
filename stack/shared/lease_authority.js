@@ -727,14 +727,15 @@ export class LeaseAuthority {
     this.#setExpiry.run({ lease_id: row.lease_id, expiry });
   }
 
-  /** Writer + descendants. Used by M1 envelopes; not a new id namespace. */
+  /** Writer + descendants. Used by M1 envelopes; not a new id namespace.
+   *  UNION, not UNION ALL: a tampered parent cycle must end the walk. */
   cone(lease_id) {
     if (!lease_id) return [];
     return this.#db
       .prepare(
         `WITH RECURSIVE tree(lease_id) AS (
            SELECT lease_id FROM leases WHERE lease_id = ?
-           UNION ALL
+           UNION
            SELECT l.lease_id FROM leases l JOIN tree t ON l.parent_lease_id = t.lease_id
          )
          SELECT lease_id FROM tree`,

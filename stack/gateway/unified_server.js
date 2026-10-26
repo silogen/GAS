@@ -47,7 +47,7 @@ import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
-import { startExpiryWatcher } from "../shared/in_flight.js";
+import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
@@ -119,7 +119,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   const identity = new SessionIdentity(env);
   const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
-  startExpiryWatcher(() => sink.leases());
+  const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
   if (standingIntent.length) {
@@ -385,8 +385,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   // admits on those leases refuse.
   async function onApproverStop(msg) {
     if (msg.session !== identity.session) return;
-    const root = identity.lineage.campaign_id || identity.lineage.lease_id;
+    // Unbound, campaign_id is only the claimed id: not this session's root.
+    const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
     const revoked = root ? retireLeaseCone(sink, root) : [];
+    killInFlight(revoked);
     identity.turnLeaseId = null;
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
     emitApproval("stop", {
@@ -636,6 +638,15 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     // the turn's llm.request (the proxy's traceState is in-process here).
     const trace = infProxy.traceState.ensure();
     await awaitChecks();
+    // A start that did not bind is retried on the session, not only the call:
+    // a call binds only itself, and the next call would see its root as a
+    // resume candidate.
+    if (!identity.lineageBound) {
+      const s = commitLineageStart(sink, { identity, env });
+      if (s?.ok && typeof identity.rememberWallet === "function") {
+        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+      }
+    }
     mintTurnIfNeeded(currentTurn);
     const call = identity.forCall();
     return withCatalogBind(
@@ -842,6 +853,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   });
 
   async function close() {
+    stopExpiryWatcher();
     deviceSampler.stop();
     approver?.close();
     await outside.close();

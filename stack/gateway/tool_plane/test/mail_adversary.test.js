@@ -42,6 +42,7 @@ function catalogFor(to = "alice@amd.com") {
     rows: [
       {
         label: "Mail0",
+        role_id: 0,
         description: "Send an approved notice.",
         envelope: "WriteCapable",
         authority_boundary: true,

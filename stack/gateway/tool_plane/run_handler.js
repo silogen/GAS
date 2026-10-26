@@ -288,6 +288,19 @@ export async function handleRun({
       leaseCompleting = started.code === LEASE_CODE.lease_completing;
       resumeUnresolved = started.code === LEASE_CODE.resume_unresolved;
       conflictingIntent = started.code === LEASE_CODE.conflicting_intent;
+      // A start refusal this list does not name still refuses, including a
+      // write transaction that threw (runInWriteTx returns no code).
+      if (
+        !leaseRevoked &&
+        !unknownLease &&
+        !leaseExpired &&
+        !leaseCompleted &&
+        !leaseCompleting &&
+        !resumeUnresolved &&
+        !conflictingIntent
+      ) {
+        unknownLease = true;
+      }
       if (leaseExpired && started.lease?.lease_id) {
         const auth = typeof sink.leases === "function" ? sink.leases() : null;
         const ids =
@@ -823,6 +836,8 @@ export async function handleRun({
   } finally {
     unregisterInFlight(tracked);
   }
+  // Killed on expiry: host AXIS reports a plain non-zero exit for an abort.
+  if (ac.signal.aborted && result && !result.timedOut) result = { ...result, timedOut: true };
   const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
     admitted: true,
     result,

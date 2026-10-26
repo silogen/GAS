@@ -619,16 +619,19 @@ export class SqliteSink {
     const existingId = this.publishGrantById(grant_id);
     if (existingId) return { ok: true, reason: "replay", grant: existingId };
 
-    const publisher = this.#leases?.get(publish_lease_id) ?? null;
+    // Expiry is lazy: evaluate it in this write, so a lease past its TTL that
+    // is still ACTIVE on disk gets no grant.
+    const live = (id) => this.#leases?.evaluateExpiry(id) ?? null;
+    const publisher = live(publish_lease_id);
     if (!publisher || publisher.state !== LEASE_STATE.ACTIVE) {
       return this.#refusePublishGrant({
-        reason: "lease_revoked",
+        reason: publisher?.state === LEASE_STATE.EXPIRED ? "lease_expired" : "lease_revoked",
         command_id,
         writer_lease_id,
         publish_lease_id,
       });
     }
-    const walked = walkForPublish((id) => this.#leases?.get(id) ?? null, writer_lease_id);
+    const walked = walkForPublish(live, writer_lease_id);
     if (!walked.ok) {
       return this.#refusePublishGrant({
         reason: walked.reason,

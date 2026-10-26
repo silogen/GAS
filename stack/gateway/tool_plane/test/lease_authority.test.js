@@ -420,6 +420,16 @@ test("walkForPublish: missing row / cycle truncate; ancestors before self", asyn
   });
 });
 
+test("cone() ends on a tampered parent cycle", async () => {
+  await withStore((store, db) => {
+    mint(store, "Rc");
+    mint(store, "Pc", "Rc");
+    mint(store, "Wc", "Pc");
+    db.prepare("UPDATE leases SET parent_lease_id = 'Wc' WHERE lease_id = 'Rc'").run();
+    assert.deepEqual(store.cone("Rc").sort(), ["Pc", "Rc", "Wc"]);
+  });
+});
+
 test("child mint expiry is min(own, parent); root has a future expiry", async () => {
   await withStore((store) => {
     mint(store, "L1");

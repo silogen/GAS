@@ -221,6 +221,15 @@ server.tool(
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
+    // A start that did not bind is retried on the session, not only the call:
+    // a call binds only itself, and the next call would see its root as a
+    // resume candidate.
+    if (!identity.lineageBound) {
+      const s = commitLineageStart(sink, { identity, env: process.env });
+      if (s?.ok && typeof identity.rememberWallet === "function") {
+        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+      }
+    }
     // New user turn → mint a child under the work-root at the turn's envelope and
     // switch the acting lease to it, before any lease-scoped work is computed.
     maybeMintTurnChild(trace);

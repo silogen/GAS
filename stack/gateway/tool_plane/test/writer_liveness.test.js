@@ -227,6 +227,28 @@ test("T10: publisher DRAINING, writer ACTIVE → lease_revoked, not a writer_* r
   });
 });
 
+test("a writer or publisher past its expiry but still ACTIVE on disk gets no grant", async () => {
+  await withSink((sink, dbPath) => {
+    mint(sink, "W-exp", null, { envelope: ENVELOPE.ExecuteLocal });
+    mintPublisher(sink, "P-exp");
+    const db = new Database(dbPath);
+    db.prepare("UPDATE leases SET expiry = 1 WHERE lease_id = 'W-exp'").run();
+    db.close();
+    assert.equal(sink.leases().get("W-exp").state, LEASE_STATE.ACTIVE);
+    const writer = sink.recordPublishGrant(gitGrant("C-exp-w", "W-exp", "P-exp"));
+    assertRefuse(sink, dbPath, writer, { command_id: "C-exp-w", reason: BLOCK_REASON.writer_lease_revoked });
+    assert.equal(sink.leases().get("W-exp").state, LEASE_STATE.EXPIRED);
+
+    mint(sink, "W-ok", null, { envelope: ENVELOPE.ExecuteLocal });
+    mintPublisher(sink, "P-exp2");
+    const db2 = new Database(dbPath);
+    db2.prepare("UPDATE leases SET expiry = 1 WHERE lease_id = 'P-exp2'").run();
+    db2.close();
+    const publisher = sink.recordPublishGrant(gitGrant("C-exp-p", "W-ok", "P-exp2"));
+    assertRefuse(sink, dbPath, publisher, { command_id: "C-exp-p", reason: BLOCK_REASON.lease_expired });
+  });
+});
+
 test("liveness refuse commits the EVENTS row (does not throw / roll back with the grant)", async () => {
   await withSink((sink, dbPath) => {
     mint(sink, "W-ev", null, { envelope: ENVELOPE.ExecuteLocal });

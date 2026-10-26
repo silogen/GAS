@@ -66,6 +66,7 @@ function catalogFor(destA, destB) {
     rows: [
       {
         label: "SqlA",
+        role_id: 0,
         description: "Named approve-order.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -74,6 +75,7 @@ function catalogFor(destA, destB) {
       },
       {
         label: "SqlB",
+        role_id: 1,
         description: "Other dest.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -97,6 +99,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
       rows: [
         {
           label: "Bad",
+          role_id: 0,
           description: "x",
           envelope: "WriteCapable",
           authority_boundary: true,
@@ -162,6 +165,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
     rows: [
       {
         label: "SqlA",
+        role_id: 0,
         description: "Named approve-order.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -208,6 +212,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "Files",
+            role_id: 0,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -216,6 +221,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
           },
           {
             label: "Sql",
+            role_id: 1,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -233,6 +239,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "Files",
+            role_id: 0,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -241,6 +248,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
           },
           {
             label: "Sql",
+            role_id: 1,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -258,6 +266,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "Create",
+            role_id: 0,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -286,6 +295,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "Sel",
+            role_id: 0,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -316,6 +326,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "Upsert",
+            role_id: 0,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -346,6 +357,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "N",
+            role_id: 0,
             description: "n",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -366,6 +378,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
         rows: [
           {
             label: "N",
+            role_id: 0,
             description: "n",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -384,6 +397,7 @@ test("catalog owns the statement; dest_root and SQL text are not grant fields", 
     rows: [
       {
         label: "Orders",
+        role_id: 0,
         description: "x",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -482,6 +496,7 @@ test("sql hop dest table is catalog-owned; AUDIT_DB dest refuses to start", { sk
     rows: [
       {
         label: "Orders",
+        role_id: 0,
         description: "Named orders table.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -663,6 +678,7 @@ test("sql hop apply, CAS reasons, registry, grant_id recovery", { skip: !haveSql
       rows: [
         {
           label: "Ident",
+          role_id: 0,
           description: "x",
           envelope: "WriteCapable",
           authority_boundary: true,
@@ -966,6 +982,7 @@ test("sql hop: dest sidecar refused before journal_mode; receipt is grant_id+res
         rows: [
           {
             label: "Files",
+            role_id: 0,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -974,6 +991,7 @@ test("sql hop: dest sidecar refused before journal_mode; receipt is grant_id+res
           },
           {
             label: "Sql",
+            role_id: 1,
             description: "x",
             envelope: "WriteCapable",
             authority_boundary: true,
@@ -1133,6 +1151,7 @@ test("sql hop: caller lease id, audit symlink, journal no-follow, RETURNING re-r
       rows: [
         {
           label: "SqlA",
+          role_id: 0,
           description: "Named approve-order.",
           envelope: "WriteCapable",
           authority_boundary: true,
@@ -1158,6 +1177,7 @@ test("sql hop: caller lease id, audit symlink, journal no-follow, RETURNING re-r
         },
         {
           label: "SqlB",
+          role_id: 1,
           description: "Other dest.",
           envelope: "WriteCapable",
           authority_boundary: true,
@@ -1274,6 +1294,7 @@ test("executeSqlGrant accepts ledger lease_id; quoted returning still CAS", { sk
     rows: [
       {
         label: "SqlA",
+        role_id: 0,
         description: "Named approve-order.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -1299,6 +1320,7 @@ test("executeSqlGrant accepts ledger lease_id; quoted returning still CAS", { sk
       },
       {
         label: "SqlB",
+        role_id: 1,
         description: "Other dest.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -1390,6 +1412,7 @@ test("sql hop: lock staging hardlink is repaired; lock db identity is recovered"
     rows: [
       {
         label: "SqlA",
+        role_id: 0,
         description: "db a.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -1398,6 +1421,7 @@ test("sql hop: lock staging hardlink is repaired; lock db identity is recovered"
       },
       {
         label: "SqlB",
+        role_id: 1,
         description: "db b.",
         envelope: "WriteCapable",
         authority_boundary: true,
@@ -1406,6 +1430,7 @@ test("sql hop: lock staging hardlink is repaired; lock db identity is recovered"
       },
       {
         label: "SqlC",
+        role_id: 2,
         description: "other dest.",
         envelope: "WriteCapable",
         authority_boundary: true,

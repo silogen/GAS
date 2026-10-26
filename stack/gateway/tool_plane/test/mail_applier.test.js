@@ -54,6 +54,7 @@ function catalogFor(slots) {
     source: "test",
     rows: slots.map(([slot, from, to], i) => ({
       label: `Mail${i}`,
+      role_id: i,
       description: "Send an approved notice.",
       envelope: "WriteCapable",
       authority_boundary: true,

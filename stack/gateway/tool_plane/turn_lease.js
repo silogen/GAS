@@ -26,6 +26,8 @@ import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_polic
  * }}
  */
 export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null }) {
+  // A session its start did not bind has no root; a claimed campaign id is not one.
+  if (!identity?.lineageBound) return { acted: false, reason: "unbound" };
   const resolve =
     envelopeSource ||
     (typeof sink?.latestTurnEnvelope === "function"

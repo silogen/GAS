@@ -436,9 +436,24 @@ function writeHoldExclusive(path, row) {
 }
 
 function compilePeercred(outPath) {
-  execFileSync("cc", ["-O2", "-std=c11", "-o", String(outPath), PEERCRED_SRC], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  // Same hardening as the file applier's helper.
+  execFileSync(
+    "cc",
+    [
+      "-O2",
+      "-std=c11",
+      "-U_FORTIFY_SOURCE",
+      "-D_FORTIFY_SOURCE=2",
+      "-fstack-protector-strong",
+      "-fPIE",
+      "-pie",
+      "-Wl,-z,relro,-z,now",
+      "-o",
+      String(outPath),
+      PEERCRED_SRC,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
   try {
     chmodSync(outPath, 0o700);
   } catch {
@@ -468,9 +483,9 @@ function readPeerCred(socket, bin) {
   }
 }
 
+/** A peer that could not be read (no SO_PEERCRED off Linux) does not match. */
 function peerMatchesPin(peer, pin) {
-  if (peer?.skipped) return true;
-  return Boolean(peer) && Number.isInteger(peer.uid) && peer.uid === pin;
+  return Boolean(peer) && !peer.skipped && Number.isInteger(peer.uid) && peer.uid === pin;
 }
 
 function sockInUse(path) {
