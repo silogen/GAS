@@ -108,6 +108,8 @@ export class SessionIdentity {
     if (!lease?.lease_id) {
       throw new Error("bindLease requires lease_id");
     }
+    // The broker rebinds the acting lease on every call's renew.
+    const sameLease = this.lineage.lease_id === lease.lease_id;
     this.lineage.lease_id = lease.lease_id;
     this.lineage.parent_lease_id = lease.parent_lease_id ?? null;
     this.lineage.lease_epoch = lease.lease_epoch;
@@ -133,7 +135,7 @@ export class SessionIdentity {
     // Never carried over from the previously bound lease: a lease without the
     // field has no capabilities, and why another lease was narrowed is not this one's.
     this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
-    this.lineage.policy_digest_reason = null;
+    if (!sameLease) this.lineage.policy_digest_reason = null;
     this.lineageBound = true;
   }
 
