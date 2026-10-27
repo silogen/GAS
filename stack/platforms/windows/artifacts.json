@@ -1,0 +1,24 @@
+{
+  "tag": "windows-v0.1.0",
+  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.1.0",
+  "archives": [
+    {
+      "name": "gas-windows-host-windows-v0.1.0.tar.gz",
+      "sha256": "43140f236f2398c339ee3110982202fe72eb7eec0e0da293f2e5037dce5bb54e",
+      "files": {
+        "console-interrupt.exe": "3ad83f2b1b5949e88b9450cc6366ac09ef5090667fbb4b411fa5e13773b0d14f",
+        "openvmm.exe": "14b85536ec85f9688806cfc1a4a09d90e4f29ebbae7dec8b7fd554ebc196d870",
+        "ovmm-helper.exe": "9af131df6d7995499ec30e8470af6baee3b9098bb07c274f914d4d1ecda23e9f"
+      }
+    },
+    {
+      "name": "gas-guest-windows-v0.1.0.tar.gz",
+      "sha256": "4d348ab73a7abd08be463f91b4d1387fdd9574139689988f94038149b82c09b5",
+      "files": {
+        "rootfs.ext4": "d5e3990da9ce43af3532956afa4105b0a5b404cd376bb982889bf3f6281ad1a3",
+        "vmlinux-6.18": "729b0a1c16fccc92da24c05d5382966d77c622956fb4b587a3dfdcb5c0b3ae6f",
+        "workspace.ext4": "61c40357563b35ce5044f3b99bc54fe2cbe7ffc315a323f304d5099cc883bde8"
+      }
+    }
+  ]
+}

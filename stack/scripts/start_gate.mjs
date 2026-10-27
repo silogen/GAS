@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The start-up gate of run_unified.sh without bash: every envelope policy and
+// the catalog must match their committed pins, or the gateway does not start.
+// Same checks as require_envelope_policy_digests and require_catalog_digest.
+//
+// Usage: node scripts/start_gate.mjs   (exit 0 pass, 1 refuse)
+// Env:   AXIS_POLICY_DIR, AXIS_CATALOG, AXIS_CATALOG_DIGEST, GAS_PROFILE
+
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { digestFile, digestsMatch } from "../shared/policy_digest.js";
+
+const ENVELOPES = [
+  "readonly",
+  "execlocal",
+  "writecapable",
+  "readonly-gateway",
+  "execlocal-gateway",
+  "writecapable-gateway",
+];
+
+function readPin(path) {
+  const line = readFileSync(path, "utf8")
+    .split(/\r?\n/)
+    .find((l) => /^sha256:[0-9a-f]{64}/.test(l));
+  return line ? line.slice(0, 71) : "";
+}
+
+export function startGate(env = process.env, stack = resolve(dirname(fileURLToPath(import.meta.url)), "..")) {
+  const problems = [];
+  const ok = [];
+  const dir = env.AXIS_POLICY_DIR || join(stack, "platforms", "halo");
+  for (const p of ENVELOPES) {
+    const yaml = join(dir, `axis-policy-${p}.yaml`);
+    const pin = join(dir, `axis-policy-${p}.digest`);
+    if (!existsSync(yaml) || !existsSync(pin)) {
+      problems.push(`envelope policy or pin missing for '${p}' (${yaml})`);
+      continue;
+    }
+    const expected = readPin(pin);
+    if (!expected || !digestsMatch(digestFile(yaml), expected)) {
+      problems.push(`envelope '${p}' digest mismatch`);
+      continue;
+    }
+    ok.push(`envelope=${p} ${expected}`);
+  }
+  const catalog = env.AXIS_CATALOG || join(stack, "catalog", "deskside.catalog.json");
+  const pin = env.AXIS_CATALOG_DIGEST || catalog.replace(/\.json$/, ".digest");
+  if (!existsSync(catalog)) {
+    problems.push(`catalog not found (${catalog})`);
+  } else if (!existsSync(pin)) {
+    if (env.GAS_PROFILE === "production") problems.push(`catalog pin missing (${pin})`);
+    else ok.push("catalog pin unset, skipped");
+  } else {
+    const expected = readPin(pin);
+    if (!expected || !digestsMatch(digestFile(catalog), expected)) problems.push("catalog digest mismatch");
+    else ok.push(`catalog ${expected}`);
+  }
+  return { ok: problems.length === 0, problems, passed: ok };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const g = startGate();
+  for (const l of g.passed) console.error(`[policy-digest] OK ${l}`);
+  for (const l of g.problems) console.error(`[policy-digest] FATAL: ${l}`);
+  if (!g.ok) {
+    console.error("[gateway] policies or catalog do not match their pins — refusing to start");
+    process.exit(1);
+  }
+}
