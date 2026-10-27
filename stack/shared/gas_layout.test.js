@@ -14,6 +14,7 @@ import { productionGuard } from "./gas_profile.js";
 
 const GAS = 990;
 const CRED = 985;
+const SANDBOX = 975;
 const DESK = 1000;
 
 const dir = (uid = 0, mode = 0o755) => ({ type: "dir", uid, mode });
@@ -27,6 +28,7 @@ function installed() {
     "/opt/gas": dir(),
     "/opt/gas/bin": dir(),
     "/opt/gas/bin/node": file(0, 0o755),
+    "/opt/gas/bin/sandbox-helper": file(0, 0o755),
     "/opt/gas/stack": dir(),
     "/opt/gas/stack/gateway": dir(),
     "/opt/gas/stack/gateway/unified_server.js": file(),
@@ -49,7 +51,7 @@ function installed() {
     "/var/lib/gas/audit.db-wal": file(GAS, 0o600),
     "/var/lib/gas/audit.state": dir(GAS, 0o700),
     "/run": dir(),
-    "/run/gas-sandbox": dir(GAS, 0o755),
+    "/run/gas-sandbox": dir(SANDBOX, 0o711),
     "/run/gas-approver": dir(980, 0o755),
     "/run/gas-cred": dir(CRED, 0o711),
     "/run/gas-cred/ticket.sock": file(CRED, 0o660),
@@ -61,6 +63,7 @@ function installed() {
 const ENV = {
   AUDIT_DB: "/var/lib/gas/audit.db",
   SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock",
+  SANDBOX_TREE_BIN: "/opt/gas/bin/sandbox-helper",
   APPROVER_GATEWAY_SOCKET: "/run/gas-approver/gateway.sock",
   LEDGER_TPM_AUTH_FILE: "/etc/gas/ledger-key.auth",
   LEDGER_TPM_PUBKEY_FILE: "/etc/gas/ledger-key.pub.pem",
@@ -70,6 +73,7 @@ const ENV = {
 
 const PASSWD = [
   "root:x:0:0:root:/root:/bin/bash",
+  "gas-sandbox:x:975:975::/var/lib/gas-sandbox:/usr/sbin/nologin",
   "gas-approver:x:980:980::/nonexistent:/usr/sbin/nologin",
   "gas-cred:x:985:985::/nonexistent:/usr/sbin/nologin",
   "gas:x:990:990::/var/lib/gas:/usr/sbin/nologin",
@@ -179,6 +183,22 @@ test("secrets the gateway reads cannot be read by anyone else", () => {
 test("tool commands run in the microVM, through a socket only services could plant", () => {
   some(problems(() => {}, { env: { ...ENV, SANDBOX_SOCKET: "" } }), /SANDBOX_SOCKET unset/);
   some(problems((f) => { f["/run/gas-sandbox"] = dir(DESK, 0o755); }), /SANDBOX_SOCKET: \/run\/gas-sandbox is owned by login uid 1000/);
+  some(problems((f) => { delete f["/run/gas-sandbox"]; }), /SANDBOX_SOCKET: \/run\/gas-sandbox is missing/);
+});
+
+test("the sandbox helper is another account, and the gateway does the state tree's file work itself", () => {
+  some(problems((f) => { f["/run/gas-sandbox"] = dir(GAS, 0o700); }), /SANDBOX_SOCKET: \/run\/gas-sandbox is this gateway's own/);
+  some(problems(() => {}, { env: { ...ENV, SANDBOX_TREE_BIN: "" } }), /SANDBOX_TREE_BIN unset/);
+  some(problems((f) => { f["/opt/gas/bin/sandbox-helper"] = file(DESK, 0o755); }), /SANDBOX_TREE_BIN: .* owned by uid 1000/);
+  some(
+    problems(
+      (f) => {
+        f["/home/test/sandbox-helper"] = file(DESK, 0o755);
+      },
+      { env: { ...ENV, SANDBOX_TREE_BIN: "/home/test/sandbox-helper" } },
+    ),
+    /SANDBOX_TREE_BIN: \/home\/test is owned by uid 1000/,
+  );
 });
 
 test("the gateway refuses a ticket socket its own account owns; a proxy not running yet is fine", () => {

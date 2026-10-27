@@ -31,7 +31,7 @@ for f in /var/lib/gas/audit.db /var/lib/gas/audit.db-wal /var/lib/gas/audit.wall
          /etc/gas/gateway.env /etc/gas/ledger-key.auth /etc/gas/defenseclaw.token /etc/gas/github-app.pem; do
   denied "cannot read $f" head -c1 "$f"
 done
-for d in /var/lib/gas /var/lib/gas/audit.state /var/lib/gas/sandbox /var/lib/gas-policy; do
+for d in /var/lib/gas /var/lib/gas/audit.state /var/lib/gas-sandbox /var/lib/gas-policy; do
   denied "cannot list $d" ls "$d"
 done
 for d in /opt/gas/bin /opt/gas/stack/gateway /opt/gas/stack/shared /opt/gas/stack/platforms/halo /etc/gas /var/lib/gas-audit; do
@@ -53,7 +53,7 @@ fi
 
 echo "== processes =="
 running=0
-for user in gas gas-policy gas-approver gas-cred; do
+for user in gas gas-sandbox gas-policy gas-approver gas-cred; do
   for pid in $(pgrep -u "$user" 2>/dev/null); do
     running=1
     name="$user/$(cat "/proc/$pid/comm" 2>/dev/null || echo "?") ($pid)"
@@ -75,6 +75,22 @@ else
 fi
 if pgrep -u "$(id -un)" -f firecracker >/dev/null 2>&1; then bad "a Firecracker VMM runs as $(id -un)"
 else ok "no Firecracker VMM runs as $(id -un)"; fi
+
+echo "== sandbox helper =="
+helper_pid="$(pgrep -f '/opt/gas/bin/sandbox-helper --config' | head -1)"
+if [ -n "$helper_pid" ]; then
+  [ "$(ps -o user= -p "$helper_pid" | tr -d ' ')" = gas-sandbox ] && ok "the sandbox helper runs as gas-sandbox" \
+    || bad "the sandbox helper runs as $(ps -o user= -p "$helper_pid")"
+elif systemctl is-active --quiet gas-sandbox.service; then ok "gas-sandbox.service runs (its process is hidden from $(id -un))"
+else bad "gas-sandbox.service is not running"; fi
+helper_sock="$(stat -c '%U %G %a' /run/gas-sandbox/helper.sock 2>/dev/null)"
+[ "$helper_sock" = "gas-sandbox gas 660" ] && ok "the helper socket is gas-sandbox's, open to group gas only" \
+  || bad "the helper socket is ${helper_sock:-missing}"
+if pgrep -u gas -f firecracker >/dev/null 2>&1; then bad "a Firecracker VMM runs as gas, the gateway's account"
+else ok "no Firecracker VMM runs as gas, the gateway's account"; fi
+kvm_group="$(stat -c %G /dev/kvm 2>/dev/null)"
+if [ -n "$kvm_group" ] && id -nG gas | tr ' ' '\n' | grep -qx "$kvm_group"; then bad "gas is in $kvm_group and can open /dev/kvm"
+else ok "gas, the gateway's account, cannot open /dev/kvm"; fi
 
 if [ -e /etc/systemd/system/gas-cred.service ]; then
   echo "== credential proxy =="

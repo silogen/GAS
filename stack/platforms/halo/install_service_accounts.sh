@@ -38,20 +38,23 @@
 #                       mcp-token (root:gas-users, 0640), defenseclaw.token (gas, 0600),
 #                       github-app.pem (gas-cred, 0600; the --github-app-key file is
 #                       removed), credential-proxy.env, catalog.json and its pin
-#   /var/lib/gas        gas, 0700: the ledger, wallet, state tree, sandbox state
+#   /var/lib/gas        gas, 0700: the ledger, wallet, state tree
+#   /var/lib/gas-sandbox gas-sandbox, 0700: the microVMs' disks and the snapshot template
 #   /var/lib/gas-audit  gas:gas-audit, 2750: read-only ledger snapshots
 #   /var/lib/gas-policy gas-policy, 0700: DefenseClaw's home
-#   accounts            gas (gateway and sandbox helper; joins the kvm and TPM groups),
-#                       gas-policy (DefenseClaw), gas-cred (the credential proxy; joins
-#                       gas's group to hand it the ticket socket); groups gas-users (may
-#                       read the /mcp token) and gas-audit (may read snapshots), both
-#                       given to --desk-user
+#   accounts            gas (gateway; joins the TPM group), gas-sandbox (sandbox helper
+#                       and its Firecracker VMMs; joins the kvm group, and gas's group
+#                       to hand it the helper socket), gas-policy (DefenseClaw), gas-cred
+#                       (the credential proxy; joins gas's group to hand it the ticket
+#                       socket); groups gas-users (may read the /mcp token) and gas-audit
+#                       (may read snapshots), both given to --desk-user
 #   units               gas-sandbox, gas-policy, gas-gateway, gas-cred with an App, and
 #                       gas-approver (install_approver.sh) when --approver is given
 #
-# The sandbox helper runs as gas for now: sync-back swaps directories into the
-# gateway's state tree and the helper checks they belong to its caller. Its own
-# account comes with the per-VM jailer.
+# The sandbox helper cannot open the gateway's state tree: the gateway packs a
+# lease directory itself and sends the tar, and applies the sandbox's tar at
+# sync-back itself (SANDBOX_TREE_BIN, the helper binary run as gas). Every VMM
+# still runs as gas-sandbox; a uid per VM comes with Firecracker's jailer.
 #
 # The ledger key is the one install_ledger_key.sh made, so its key id and the
 # witness enrollment stay. --promote moves an existing single-user ledger in
@@ -61,7 +64,7 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO_DIR/../.." && pwd)"
-OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas AUDIT=/var/lib/gas-audit POLICY=/var/lib/gas-policy
+OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas AUDIT=/var/lib/gas-audit POLICY=/var/lib/gas-policy SANDBOX=/var/lib/gas-sandbox
 UNITS=/etc/systemd/system
 say(){ printf '\n\033[1;36m[gas-install]\033[0m %s\n' "$*"; }
 die(){ echo "install_service_accounts: $*" >&2; exit 2; }
@@ -74,7 +77,7 @@ uninstall(){
   systemctl daemon-reload
   rm -rf "$OPT"
   echo "removed the gas-gateway, gas-cred, gas-policy and gas-sandbox units and $OPT"
-  echo "kept: $ETC (with the App key), $VAR (the ledger), $AUDIT, $POLICY, the accounts, and gas-approver if installed"
+  echo "kept: $ETC (with the App key), $VAR (the ledger), $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
@@ -184,18 +187,25 @@ say "accounts"
 getent group gas-users >/dev/null || groupadd --system gas-users
 getent group gas-audit >/dev/null || groupadd --system gas-audit
 id gas >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --no-create-home --shell /usr/sbin/nologin gas
+id gas-sandbox >/dev/null 2>&1 || useradd --system --home-dir "$SANDBOX" --no-create-home --shell /usr/sbin/nologin gas-sandbox
 id gas-policy >/dev/null 2>&1 || useradd --system --home-dir "$POLICY" --no-create-home --shell /usr/sbin/nologin gas-policy
+# Handing the helper socket to gas's group needs membership of that group.
+usermod -aG gas gas-sandbox
+if id -nG gas | tr ' ' '\n' | grep -qx gas-sandbox; then die "gas is in the gas-sandbox group (gpasswd -d gas gas-sandbox)"; fi
 if [ "$CRED" = 1 ]; then
   id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
   # Handing the ticket socket to gas's group needs membership of that group.
   usermod -aG gas gas-cred
   if id -nG gas | tr ' ' '\n' | grep -qx gas-cred; then die "gas is in the gas-cred group (gpasswd -d gas gas-cred)"; fi
 fi
-for dev in /dev/kvm /dev/tpmrm0; do
+for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas; do
+  dev="${pair%%:*}" who="${pair#*:}"
   [ -e "$dev" ] || continue
   g="$(stat -c %G "$dev")"
-  if [ "$g" = root ]; then echo "warning: $dev belongs to group root; gas cannot open it" >&2
-  else usermod -aG "$g" gas; fi
+  if [ "$g" = root ]; then echo "warning: $dev belongs to group root; $who cannot open it" >&2; continue; fi
+  usermod -aG "$g" "$who"
+  # Earlier installs gave the gateway's account the VMMs' group.
+  if [ "$who" != gas ] && id -nG gas | tr ' ' '\n' | grep -qx "$g"; then gpasswd -d gas "$g" >/dev/null; fi
 done
 usermod -aG gas-users,gas-audit "$DESK_USER"
 
@@ -283,6 +293,7 @@ fi
   echo "GATEWAY_BIND=127.0.0.1"
   echo "GATEWAY_PORT=$GW_PORT"
   echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
+  echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
   echo "SANDBOX_PROFILE=high_assurance"
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
@@ -309,9 +320,10 @@ chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 cat > "$ETC/sandbox-helper.json" <<EOF
 {
   "control_socket": "/run/gas-sandbox/helper.sock",
-  "state_dir": "$VAR/sandbox/vms",
-  "export_root": "$VAR/sandbox/exports",
-  "workspace_roots": ["$VAR/audit.state"],
+  "control_socket_group": $(id -g gas),
+  "allowed_uids": [$(id -u gas)],
+  "state_dir": "$SANDBOX/vms",
+  "export_root": "$SANDBOX/exports",
   "require_enforcement": true,
   "profile": "high_assurance",
   "backend": {
@@ -327,8 +339,11 @@ cat > "$ETC/sandbox-helper.json" <<EOF
 EOF
 chmod 0644 "$ETC/sandbox-helper.json"
 
-say "state in $VAR, snapshots in $AUDIT"
-install -d -o gas -g gas -m 0700 "$VAR" "$VAR/sandbox"
+say "state in $VAR, the microVMs in $SANDBOX, snapshots in $AUDIT"
+install -d -o gas -g gas -m 0700 "$VAR"
+install -d -o gas-sandbox -g gas-sandbox -m 0700 "$SANDBOX"
+# The helper kept its VMs here while it ran as gas; it recreates them at start.
+rm -rf "$VAR/sandbox"
 install -d -o gas -g gas-audit -m 2750 "$AUDIT"
 
 if [ "$NO_DC" = 0 ]; then
@@ -363,14 +378,14 @@ Description=GAS session sandbox helper (Firecracker microVMs)
 After=network.target
 
 [Service]
-User=gas
-Group=gas
+User=gas-sandbox
+Group=gas-sandbox
 RuntimeDirectory=gas-sandbox
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0711
 Environment=RUST_LOG=info
 ExecStart=$OPT/bin/sandbox-helper --config $ETC/sandbox-helper.json
 Restart=on-failure
-ReadWritePaths=$VAR
+ReadWritePaths=$SANDBOX
 # No RestrictSUIDSGID here: its filter answers openat2 with ENOSYS, and bubblewrap
 # then cannot build the Firecracker jail ("Can't mkdir parents for /dev").
 $HARDEN

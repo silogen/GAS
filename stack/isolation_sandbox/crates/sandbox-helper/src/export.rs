@@ -181,6 +181,18 @@ pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult
     Ok(result)
 }
 
+/// Reads every entry of `archive` to its end and writes nothing: an archive
+/// that fails here would fail `extract_untrusted` too.
+pub fn check_archive(archive: &[u8]) -> io::Result<()> {
+    let mut tar = tar::Archive::new(archive);
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        entry.path()?;
+        io::copy(&mut entry, &mut io::sink())?;
+    }
+    Ok(())
+}
+
 /// Extracts the sandbox archive next to `source`, carries the host copies of
 /// `keep` and of refused entries over, then swaps it in with two renames and
 /// drops the old tree.
@@ -521,6 +533,24 @@ mod tests {
             result.skipped,
             vec![".git (refused)", "sub/.git (refused)", "a.txt (conflict)", "b/c (conflict)"]
         );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn check_archive_fails_where_extraction_would() {
+        let big = vec![b'a'; 40_000];
+        let bytes = archive(|builder| {
+            file(builder, "a.txt", &big);
+            file(builder, "b.txt", b"tail");
+        });
+        check_archive(&bytes).unwrap();
+        // A run of the stream delivered twice, as an export over WSL2's vsock can arrive.
+        let mut doubled = bytes[..1024].to_vec();
+        doubled.extend_from_slice(&bytes[512..]);
+        doubled.truncate(bytes.len());
+        assert!(check_archive(&doubled).is_err());
+        let dest = temp("check");
+        assert!(extract_untrusted(&doubled, &dest).is_err());
         let _ = fs::remove_dir_all(&dest);
     }
 

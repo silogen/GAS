@@ -203,7 +203,10 @@ bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can 
 ```
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
-With a GitHub App, the credential proxy runs as `gas-cred`. Its key moves to
+The sandbox helper and its Firecracker VMMs run as `gas-sandbox`, which cannot
+open the gateway's ledger or state tree: the gateway packs and applies lease
+directories itself (`SANDBOX_TREE_BIN`). With a GitHub App, the credential
+proxy runs as `gas-cred`. Its key moves to
 `/etc/gas/github-app.pem`, which neither the desk user nor the gateway's
 account can read, and only the gateway's group can open its ticket socket. The
 proxy refuses to start as the gateway's account, with a key or socket

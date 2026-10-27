@@ -6,8 +6,9 @@
 //   system (default)  the installed services (platforms/halo/install_service_accounts.sh):
 //                     code, Node and policies owned by root, the ledger owned by the
 //                     gateway's own account, the GitHub App key by the credential
-//                     proxy's, tool commands in the session microVM. Nothing
-//                     running as the desk user can change or read any of it.
+//                     proxy's, tool commands in the session microVM, which the
+//                     sandbox helper runs under its own account. Nothing running
+//                     as the desk user can change or read any of it.
 //   user              the single-user layout of a checkout (development, laptops,
 //                     test scripts). The desk user can change GAS code, policies and
 //                     the ledger; the gateway says so at start and records it.
@@ -216,17 +217,21 @@ function socketDir(io, socketPath, uid, what, out) {
 }
 
 /**
- * The credential proxy's ticket socket: its directory belongs to another
- * service account, so the proxy, and the App key it reads, are not this one's.
- * A proxy that is not running (no directory yet) only means no publish.
+ * A socket of a service that must not be this account (the credential proxy,
+ * the sandbox helper): its directory belongs to another service account, so
+ * only that service could have planted it. `required`: a missing directory
+ * is a problem (the sandbox helper), not just a service that is down.
  */
-function proxySocketDir(io, socketPath, uid, what, out) {
+function otherServiceSocketDir(io, socketPath, uid, what, out, { required = false } = {}) {
   const sock = resolve(socketPath);
   const dir = dirname(sock);
   ancestorsRootOnly(io, dir, what, out);
   const st = io.lstat(dir);
-  if (!st) return;
-  if (st.uid === uid) out.add(`${what}: ${dir} is this gateway's own (uid ${uid}); the proxy runs under its own account`);
+  if (!st) {
+    if (required) out.add(`${what}: ${dir} is missing`);
+    return;
+  }
+  if (st.uid === uid) out.add(`${what}: ${dir} is this gateway's own (uid ${uid}); that service runs under its own account`);
   else if (st.uid >= io.uidMin) out.add(`${what}: ${dir} is owned by login uid ${st.uid}`);
   if (st.mode & 0o022) out.add(`${what}: ${dir} is writable by group or others (${octal(st.mode)})`);
   if (io.lstat(sock)?.uid === uid) out.add(`${what}: ${sock} is this gateway's own (uid ${uid})`);
@@ -302,11 +307,16 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
   ledgerFiles(io, env, uid, out);
   const sandbox = String(env.SANDBOX_SOCKET || "").trim();
   if (!sandbox) out.add("SANDBOX_SOCKET unset: tool commands would run on the host as the gateway's account");
-  else socketDir(io, sandbox, uid, "SANDBOX_SOCKET", out);
+  else {
+    otherServiceSocketDir(io, sandbox, uid, "SANDBOX_SOCKET", out, { required: true });
+    const tree = String(env.SANDBOX_TREE_BIN || "").trim();
+    if (!tree) out.add("SANDBOX_TREE_BIN unset: the sandbox helper's account cannot read or write the state tree");
+    else rootOnlyPath(io, tree, "SANDBOX_TREE_BIN", out);
+  }
   const approver = String(env.APPROVER_GATEWAY_SOCKET || "").trim();
   if (approver) socketDir(io, approver, uid, "APPROVER_GATEWAY_SOCKET", out);
   const tickets = String(env.GATEWAY_CREDENTIAL_TICKET_SOCK || "").trim();
-  if (tickets) proxySocketDir(io, tickets, uid, "GATEWAY_CREDENTIAL_TICKET_SOCK", out);
+  if (tickets) otherServiceSocketDir(io, tickets, uid, "GATEWAY_CREDENTIAL_TICKET_SOCK", out);
   return out.list;
 }
 
