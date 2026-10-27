@@ -18,12 +18,20 @@
 //   * inbox/ (envelopes land there on the host) is pushed again before a
 //     call whenever it changed;
 //   * the lease directory is synced back to the host when the lease is
-//     released (revoke, stale epoch, unknown lease, session end), after a
-//     named export (`syncLease`, without release), or after every call with
-//     SANDBOX_SYNC=each. inbox/ is never synced back: a lease cannot forge
-//     its own deliveries.
+//     released (revoke, stale epoch, unknown lease, turn end, session end),
+//     after a named export (`syncLease`, without release), or after every
+//     call with SANDBOX_SYNC=each. inbox/ is never synced back: a lease
+//     cannot forge its own deliveries.
 // Other sessions' leases never enter the sandbox, and only directories of
 // leases this session ran are written back.
+//
+// The helper deletes a sandbox idle for its idle_timeout_ms (30 min by
+// default), and with it whatever was not synced. Before that,
+// SANDBOX_IDLE_CLOSE_MS (25 min by default; 0 never) after the last call,
+// every lease is synced back and the sandbox destroyed; the next call boots
+// a new one. A lease that does not sync keeps the sandbox, and the failure is
+// recorded; so does session end. Every release records whether the lease's
+// directory reached the host.
 //
 // A sandbox that cannot be created or refuses (not_enforcing), and any other
 // failure, fails the call closed with an AXIS-stamped refusal, which
@@ -61,6 +69,20 @@ export function packBlockReason(error) {
 
 const HOST_AUTHORITATIVE = ["inbox"];
 const DEAD_KINDS = new Set(["unavailable", "not_found"]);
+/** Five minutes before the helper's default idle_timeout_ms. */
+export const DEFAULT_IDLE_CLOSE_MS = 25 * 60 * 1000;
+
+/** SANDBOX_IDLE_CLOSE_MS: unset is the default, 0 never closes. */
+export function idleCloseMsFromEnv(env) {
+  const raw = String(env.SANDBOX_IDLE_CLOSE_MS ?? "").trim();
+  if (!raw) return DEFAULT_IDLE_CLOSE_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_IDLE_CLOSE_MS;
+}
+
+function syncError(e) {
+  return packBlockReason(e) || e?.message || "sync_failed";
+}
 
 /** Names, sizes and mtimes under dir; "" when it does not exist. */
 export function treeFingerprint(dir) {
@@ -125,7 +147,7 @@ function readOnlyPolicyPath(env) {
 /** SANDBOX_SOCKET / SANDBOX_PROFILE / SANDBOX_SYNC wiring shared by the stdio
  *  connector and the unified gateway. The helper's workspace_roots must
  *  include the state root. */
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -141,8 +163,10 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         syncEach: env.SANDBOX_SYNC === "each",
         floorPolicyPath: readOnlyPolicyPath(env),
         requireAssurance: profile.requireAssurance,
+        idleCloseMs: idleCloseMsFromEnv(env),
         log,
         onRelease,
+        onSyncFailed,
       })
     : null;
   return { profile, executor };
@@ -165,9 +189,13 @@ export class SessionSandboxExecutor {
    * @param {{ socketPath: string, sessionId: string, stateRoot: string,
    *   syncEach?: boolean, create?: typeof createSessionSandbox,
    *   readPolicy?: (path: string) => string, log?: (...a: unknown[]) => void,
-   *   requireAssurance?: string | null,
+   *   requireAssurance?: string | null, idleCloseMs?: number,
    *   onRelease?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
-   *     reason: string, synced: any }) => void }} opts
+   *     reason: string, synced: any, syncError: string | null }) => void,
+   *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
+   *     reason: string, syncError: string }) => void }} opts
+   *   synced is the helper's sync-back result, null when the directory did not
+   *   reach the host; syncError then says why.
    */
   constructor({
     socketPath,
@@ -179,7 +207,9 @@ export class SessionSandboxExecutor {
     readPolicy = (path) => readFileSync(path, "utf8"),
     log = () => {},
     requireAssurance = null,
+    idleCloseMs = 0,
     onRelease = () => {},
+    onSyncFailed = () => {},
   }) {
     this.socketPath = socketPath;
     this.sessionId = sessionId;
@@ -190,13 +220,19 @@ export class SessionSandboxExecutor {
     this.readPolicy = readPolicy;
     this.log = log;
     this.requireAssurance = requireAssurance;
+    this.idleCloseMs = idleCloseMs;
     this.onRelease = onRelease;
+    this.onSyncFailed = onSyncFailed;
     /** @type {Promise<any> | null} */
     this.ready = null;
     /** @type {Map<string, { dir: string, inboxSeen: string }>} leases imported into the sandbox */
     this.leases = new Map();
+    /** @type {Map<string, string>} released leases whose sync-back failed: lease id → dir */
+    this.unsynced = new Map();
     this.turn = Promise.resolve();
     this.closing = false;
+    this.lastActivity = Date.now();
+    this.idleTimer = null;
   }
 
   /**
@@ -280,11 +316,16 @@ export class SessionSandboxExecutor {
   }
 
   /** Imports the lease's directory on its first call, and its inbox/ again
-   *  whenever it changed on the host. */
+   *  whenever it changed on the host. A released lease whose sync-back
+   *  failed keeps its sandbox copy, which has work the host copy lacks. */
   async #bringIn(sandbox, leaseId, dir) {
     const inbox = treeFingerprint(join(this.stateRoot, dir, "inbox"));
     const seen = this.leases.get(leaseId);
-    if (!seen) {
+    if (!seen && this.unsynced.has(leaseId)) {
+      this.unsynced.delete(leaseId);
+      await sandbox.importPath(`${dir}/inbox`);
+      this.leases.set(leaseId, { dir, inboxSeen: inbox });
+    } else if (!seen) {
       await sandbox.importPath(dir);
       this.leases.set(leaseId, { dir, inboxSeen: inbox });
     } else if (inbox !== seen.inboxSeen) {
@@ -352,40 +393,151 @@ export class SessionSandboxExecutor {
   }
 
   async #release(leaseId, reason) {
+    return (await this.#releaseLease(leaseId, reason)).synced;
+  }
+
+  async #releaseLease(leaseId, reason) {
     const lease = this.leases.get(leaseId);
-    if (!lease || !this.ready) return null;
+    if (!lease || !this.ready) return { released: false, synced: null, error: null };
     this.leases.delete(leaseId);
     let sandbox;
     try {
       sandbox = await this.ready;
     } catch {
-      return null;
+      return { released: false, synced: null, error: null };
     }
-    let synced = null;
-    try {
-      synced = await sandbox.syncBack({ path: lease.dir, keep: HOST_AUTHORITATIVE });
-    } catch (e) {
-      this.log(`sync-back of ${leaseId} failed: ${e.message}`);
-    }
+    const { synced, error } = await this.#syncBack(sandbox, leaseId, lease.dir);
+    if (!synced) this.unsynced.set(leaseId, lease.dir);
     this.log(`released ${leaseId} from sandbox ${sandbox.handle?.sandbox_id} (${reason})`);
-    this.#emitRelease(sandbox, leaseId, reason, synced);
-    return synced;
+    this.#emitRelease(sandbox, leaseId, reason, synced, error);
+    return { released: true, synced, error };
   }
 
-  /** Session end: syncs every lease back, then destroys the sandbox. */
+  async #syncBack(sandbox, leaseId, dir) {
+    try {
+      const synced = await sandbox.syncBack({ path: dir, keep: HOST_AUTHORITATIVE });
+      return { synced: synced ?? { files: 0, bytes: 0, skipped: [] }, error: null, dead: false };
+    } catch (e) {
+      this.log(`sync-back of ${leaseId} failed: ${e.message}`);
+      return { synced: null, error: syncError(e), dead: DEAD_KINDS.has(e.kind) };
+    }
+  }
+
+  /** Before another lease copies this lease's directory: releases it with
+   *  sync-back if this sandbox ran it. `current` is false when the sandbox
+   *  holds work of the lease that did not reach the host. */
+  settle(leaseId, { reason = "turn_end" } = {}) {
+    return this.#serial(async () => {
+      if (this.leases.has(leaseId)) {
+        const { synced, error } = await this.#releaseLease(leaseId, reason);
+        return synced ? { current: true, inSandbox: true } : { current: false, inSandbox: true, error };
+      }
+      if (this.unsynced.has(leaseId)) {
+        const sandbox = this.ready ? await this.ready.catch(() => null) : null;
+        if (sandbox) await this.#retryUnsynced(sandbox, reason, [leaseId]);
+        return this.unsynced.has(leaseId)
+          ? { current: false, inSandbox: true, error: "sync_failed" }
+          : { current: true, inSandbox: true };
+      }
+      return { current: true, inSandbox: false };
+    });
+  }
+
+  /** Syncs back released leases whose sync-back failed; a success is
+   *  recorded as a release, a failure as such. */
+  async #retryUnsynced(sandbox, reason, ids = [...this.unsynced.keys()]) {
+    for (const leaseId of ids) {
+      const dir = this.unsynced.get(leaseId);
+      if (!dir) continue;
+      const { synced, error } = await this.#syncBack(sandbox, leaseId, dir);
+      if (synced) {
+        this.unsynced.delete(leaseId);
+        this.#emitRelease(sandbox, leaseId, reason, synced, null);
+      } else {
+        this.#emitSyncFailed(sandbox, leaseId, reason, error);
+      }
+    }
+  }
+
+  /** Session end: syncs every lease back, then destroys the sandbox. A lease
+   *  that did not sync keeps the sandbox for the helper's idle reap, which
+   *  exports the workspace before it deletes it. */
   close({ reason = "session_end" } = {}) {
     this.closing = true;
+    this.#disarmIdle();
     return this.#serial(async () => {
-      for (const leaseId of [...this.leases.keys()]) await this.#release(leaseId, reason);
       const ready = this.ready;
+      let sandbox = null;
+      if (ready) sandbox = await ready.catch(() => null);
+      if (sandbox) await this.#retryUnsynced(sandbox, reason);
+      for (const leaseId of [...this.leases.keys()]) await this.#release(leaseId, reason);
       this.ready = null;
-      if (!ready) return;
+      if (!sandbox) return;
+      if (this.unsynced.size) {
+        this.log(
+          `keeping session sandbox ${sandbox.handle?.sandbox_id} for the helper: ` +
+            `${[...this.unsynced.keys()].join(", ")} did not sync back`,
+        );
+        return;
+      }
       try {
-        await (await ready).close();
+        await sandbox.close();
       } catch (e) {
         this.log(`destroy session sandbox: ${e.message}`);
       }
     });
+  }
+
+  /** SANDBOX_IDLE_CLOSE_MS after the last call: every lease synced back, then
+   *  the sandbox destroyed, before the helper reaps it. Any lease that does
+   *  not sync keeps the sandbox and its leases. */
+  async #idleClose() {
+    this.idleTimer = null;
+    if (this.closing || !this.ready) return;
+    const idle = Date.now() - this.lastActivity;
+    if (idle < this.idleCloseMs) {
+      this.#armIdle(this.idleCloseMs - idle);
+      return;
+    }
+    const sandbox = await this.ready.catch(() => null);
+    if (!sandbox) return;
+    const results = [];
+    for (const [leaseId, { dir }] of this.leases) results.push([leaseId, await this.#syncBack(sandbox, leaseId, dir)]);
+    for (const [leaseId, dir] of this.unsynced) results.push([leaseId, await this.#syncBack(sandbox, leaseId, dir)]);
+    if (results.some(([, r]) => r.dead)) {
+      await this.#lost(sandbox);
+      return;
+    }
+    const failed = results.filter(([, r]) => !r.synced);
+    if (failed.length) {
+      for (const [leaseId, r] of results) {
+        if (r.synced && this.unsynced.delete(leaseId)) this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+      }
+      for (const [leaseId, r] of failed) this.#emitSyncFailed(sandbox, leaseId, "idle", r.error);
+      this.log(
+        `idle: keeping session sandbox ${sandbox.handle?.sandbox_id}: ` +
+          `${failed.map(([id]) => id).join(", ")} did not sync back`,
+      );
+      return;
+    }
+    for (const [leaseId, r] of results) this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
+    this.leases.clear();
+    this.unsynced.clear();
+    this.ready = null;
+    await sandbox.close().catch((e) => this.log(`destroy idle session sandbox: ${e.message}`));
+    this.log(`idle: synced ${results.length} lease(s) back, destroyed session sandbox ${sandbox.handle?.sandbox_id}`);
+  }
+
+  #armIdle(ms) {
+    if (!this.idleCloseMs || this.closing || !this.ready) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => void this.#serial(() => this.#idleClose(), { activity: false }), ms);
+    this.idleTimer.unref?.();
+  }
+
+  #disarmIdle() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
   }
 
   /** Approver stop: destroys the sandbox now, without waiting for the running
@@ -395,6 +547,7 @@ export class SessionSandboxExecutor {
     const ready = this.ready;
     if (!ready) return false;
     this.ready = null;
+    this.#disarmIdle();
     let sandbox;
     try {
       sandbox = await ready;
@@ -403,8 +556,9 @@ export class SessionSandboxExecutor {
     }
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
-      this.#emitRelease(sandbox, leaseId, reason, null);
+      this.#emitRelease(sandbox, leaseId, reason, null, "discarded");
     }
+    this.unsynced.clear();
     await sandbox.close().catch((e) => this.log(`stop session sandbox: ${e.message}`));
     return true;
   }
@@ -414,27 +568,45 @@ export class SessionSandboxExecutor {
   async #lost(sandbox) {
     if (!this.ready) return;
     this.ready = null;
+    this.#disarmIdle();
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
-      this.#emitRelease(sandbox, leaseId, "sandbox_lost", null);
+      this.#emitRelease(sandbox, leaseId, "sandbox_lost", null, "sandbox_lost");
     }
+    this.unsynced.clear();
     await sandbox.close().catch(() => {});
   }
 
-  #emitRelease(sandbox, leaseId, reason, synced) {
+  #emitRelease(sandbox, leaseId, reason, synced, error) {
     try {
-      const info = this.#info(sandbox);
       this.onRelease({
         leaseId,
-        sandboxId: info.sandbox_id ?? sandbox.handle?.sandbox_id ?? null,
-        backend: info.backend ?? null,
-        assurance: info.assurance ?? null,
+        ...this.#where(sandbox),
         reason,
         synced,
+        syncError: synced ? null : error || "sync_failed",
       });
     } catch (e) {
       this.log(`release hook for ${leaseId}: ${e.message}`);
     }
+  }
+
+  #emitSyncFailed(sandbox, leaseId, reason, error) {
+    this.log(`sync-back of ${leaseId} failed (${reason}); the sandbox keeps its work: ${error}`);
+    try {
+      this.onSyncFailed({ leaseId, ...this.#where(sandbox), reason, syncError: error || "sync_failed" });
+    } catch (e) {
+      this.log(`sync-failed hook for ${leaseId}: ${e.message}`);
+    }
+  }
+
+  #where(sandbox) {
+    const info = this.#info(sandbox);
+    return {
+      sandboxId: info.sandbox_id ?? sandbox.handle?.sandbox_id ?? null,
+      backend: info.backend ?? null,
+      assurance: info.assurance ?? null,
+    };
   }
 
   #info(sandbox) {
@@ -454,12 +626,16 @@ export class SessionSandboxExecutor {
     return relative(this.stateRoot, resolve(workspace)) === id ? id : null;
   }
 
-  #serial(fn) {
+  /** One sandbox operation at a time. Each but the idle close itself counts
+   *  as activity and restarts the idle clock. */
+  #serial(fn, { activity = true } = {}) {
     const run = this.turn.then(fn);
-    this.turn = run.then(
-      () => {},
-      () => {},
-    );
+    const settled = () => {
+      if (!activity) return;
+      this.lastActivity = Date.now();
+      this.#armIdle(this.idleCloseMs);
+    };
+    this.turn = run.then(settled, settled);
     return run;
   }
 

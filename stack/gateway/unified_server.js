@@ -34,6 +34,9 @@ import {
   buildSessionStart,
   buildSessionEnd,
   buildSandboxRelease,
+  buildSandboxSyncFailed,
+  buildWorkspaceSeed,
+  buildHarnessConversation,
   buildApprovalEvent,
   buildTaintEvent,
   buildOutsideToolsEvent,
@@ -51,6 +54,8 @@ import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
+import { bindHarnessConversation } from "../shared/work_conversation.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
@@ -151,8 +156,19 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     log,
     onRelease: (released) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+    onSyncFailed: (failed) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
+  // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).
+  const seeder = createWorkspaceSeeder({
+    sink,
+    stateRoot,
+    executor: sandboxing.executor,
+    record: (who, seed) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
+    log,
+  });
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
@@ -182,6 +198,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         } else if (s?.ok && typeof identity.rememberWallet === "function") {
           identity.rememberWallet({ lease_id: identity.lineage.lease_id });
         }
+        if (s?.ok) bindConversation();
         try {
           sink.emit(buildSessionStart(identity, extra));
         } catch (e) {
@@ -209,6 +226,26 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     return sessionStart;
   }
 
+  // The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)
+  // belongs to the work-root the broker bound for this session, once.
+  let conversationBound = false;
+  function bindConversation() {
+    if (conversationBound || !identity.lineageBound) return;
+    conversationBound = true;
+    try {
+      const bound = bindHarnessConversation({
+        env,
+        auditDb: cfg.auditDb,
+        rootLeaseId: identity.lineage.campaign_id || identity.lineage.lease_id,
+      });
+      if (bound) {
+        emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildHarnessConversation(identity, bound) });
+      }
+    } catch (e) {
+      log("harness conversation binding failed:", e.message || e);
+    }
+  }
+
   // Mint once per turn after the envelope is in memory. Classify path does this
   // before inference; runTool is the fallback when classify did not run.
   // Previous turn's cone is revoked so catalog children do not accumulate.
@@ -216,6 +253,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     if (turn === lastMintedTurn) return;
     if (identity.turnLeaseId) {
       retireLeaseCone(sink, identity.turnLeaseId);
+      seeder.retired(identity.turnLeaseId);
       identity.turnLeaseId = null;
     }
     const r = mintTurnChild({
@@ -303,6 +341,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       } else {
         clearTaint(approval, d);
         retireLeaseCone(sink, identity.turnLeaseId);
+        seeder.retired(identity.turnLeaseId);
         identity.turnLeaseId = null;
         const r = mintTurnChild({
           sink,
@@ -485,6 +524,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     };
     if (!cls || !exceedsTaintCap(from)) return null;
     retireLeaseCone(sink, identity.turnLeaseId);
+    seeder.retired(identity.turnLeaseId);
     identity.turnLeaseId = null;
     const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null });
     if (!r.minted) return { from, to: null };
@@ -646,8 +686,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       if (s?.ok && typeof identity.rememberWallet === "function") {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
+      if (s?.ok) bindConversation();
     }
     mintTurnIfNeeded(currentTurn);
+    const turnLease = identity.turnLeaseId;
     const call = identity.forCall();
     return withCatalogBind(
       {
@@ -670,6 +712,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           : null,
       },
       async ({ resolved, bound }) => {
+        if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         const actingEnvelope = call.lineage.envelope || null;
         let leasePolicy = cfg.axisPolicy;

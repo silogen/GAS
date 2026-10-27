@@ -18,7 +18,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +39,13 @@ const okExec = async () => ({
   timedOut: false,
   durationMs: 1,
 });
+
+/** Stands in for `cat marker.txt` in the call's lease workspace. */
+const readMarker = async (_command, ctx = {}) => {
+  const path = ctx.cwd ? join(ctx.cwd, "marker.txt") : null;
+  const text = path && existsSync(path) ? readFileSync(path, "utf8") : "";
+  return { code: text ? 0 : 1, stdout: text, stderr: "", stderrRaw: "", timedOut: false, durationMs: 1 };
+};
 
 function identity(session, extra = {}) {
   return new SessionIdentity({
@@ -107,13 +114,14 @@ async function runReconnect(dir, dbPath, extraEnv, session) {
     ...extraEnv,
   };
   const out = await handleRun({
-    command: "echo reconnect",
+    command: "cat marker.txt",
     identity: identity(session, env),
     seq: 0,
     sink,
     fallback,
     env,
-    exec: okExec,
+    stateRoot: stateRootFromAuditDb(dbPath),
+    exec: readMarker,
   });
   sink.close();
   return out;
@@ -190,10 +198,14 @@ async function armDeath() {
   if (!resume.ran) fail(`explicit resume refused: ${resume.event?.admission?.reason}`);
   if (resume.receipt.lease_id !== lease_id) fail("resume changed lease_id");
   pass("explicit resume keeps lease_id with a new handle");
+  if (resume.result.stdout !== "saved-work\n") fail("explicit resume does not see the worker's marker.txt");
+  pass("explicit resume reads the worker's marker.txt back");
 
   const fresh = await runReconnect(dir, dbPath, { AXIS_NEW_WORK: "1" }, "reconnect-new");
   if (!fresh.ran) fail(`AXIS_NEW_WORK refused: ${fresh.event?.admission?.reason}`);
   if (fresh.receipt.lease_id === lease_id) fail("AXIS_NEW_WORK reused the declined root");
+  if (fresh.result.stdout !== "") fail("AXIS_NEW_WORK sees the declined work's marker.txt");
+  pass("AXIS_NEW_WORK sees none of the declined work's files");
   const sink = new SqliteEventSink({ dbPath });
   const row = sink.leases().get(fresh.receipt.lease_id);
   sink.close();

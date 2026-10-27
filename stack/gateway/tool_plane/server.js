@@ -32,8 +32,13 @@ import {
   buildSessionStart,
   buildSessionEnd,
   buildSandboxRelease,
+  buildSandboxSyncFailed,
+  buildWorkspaceSeed,
+  buildHarnessConversation,
 } from "./sqlite_events.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
+import { createWorkspaceSeeder } from "./workspace_seed.js";
+import { bindHarnessConversation } from "../../shared/work_conversation.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
@@ -106,7 +111,35 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
   log,
   onRelease: (released) =>
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+  onSyncFailed: (failed) =>
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
 });
+// Each turn's lease starts with its work's files (workspace_seed.js).
+const seeder = createWorkspaceSeeder({
+  sink,
+  stateRoot,
+  executor: sandboxing.executor,
+  record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
+  log,
+});
+
+// The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)
+// belongs to the work-root the broker bound for this session, once.
+let conversationBound = false;
+function bindConversation() {
+  if (conversationBound || !identity.lineageBound) return;
+  conversationBound = true;
+  try {
+    const bound = bindHarnessConversation({
+      env: process.env,
+      auditDb: cfg.auditDb,
+      rootLeaseId: identity.lineage.campaign_id || identity.lineage.lease_id,
+    });
+    if (bound) emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildHarnessConversation(identity, bound) });
+  } catch (e) {
+    log("harness conversation binding failed:", e.message || e);
+  }
+}
 
 let admission;
 try {
@@ -139,6 +172,7 @@ async function ensureSessionStarted() {
       } else if (started?.ok && typeof identity.rememberWallet === "function") {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
+      if (started?.ok) bindConversation();
       sink.emit(buildSessionStart(identity, extra));
       if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
@@ -175,6 +209,7 @@ async function ensureSessionStarted() {
 // Inert when no proxy writes classifications (latestTurnEnvelope → null): the
 // session keeps acting under the root, preserving legacy behaviour.
 let lastTurn = -1;
+let turnLeaseId = null;
 
 function maybeMintTurnChild(trace) {
   const turn = trace?.turn ?? 0;
@@ -188,6 +223,7 @@ function maybeMintTurnChild(trace) {
     approver: process.env.GATEWAY_APPROVER || null,
   });
   if (r.minted) {
+    turnLeaseId = r.lease.lease_id;
     log(
       `turn ${turn}: minted child ${r.lease.lease_id} ` +
         `envelope=${r.envelope} category=${r.category || "?"}`,
@@ -229,10 +265,12 @@ server.tool(
       if (s?.ok && typeof identity.rememberWallet === "function") {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
+      if (s?.ok) bindConversation();
     }
     // New user turn → mint a child under the work-root at the turn's envelope and
     // switch the acting lease to it, before any lease-scoped work is computed.
     maybeMintTurnChild(trace);
+    const turnLease = turnLeaseId;
     const call = identity.forCall();
     return withCatalogBind(
       {
@@ -244,6 +282,7 @@ server.tool(
         seq,
       },
       async ({ resolved, bound }) => {
+    if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Select the AXIS policy for the acting lease's envelope. Root / legacy
     // leases carry no envelope → keep the process-default policy (backward
