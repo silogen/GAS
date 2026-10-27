@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 
 import {
   buildAxisArgv,
+  inCgroup,
   ulimitPrefix,
   runInSandbox,
   sandboxEnvAllowlist,
@@ -181,6 +182,32 @@ test("runInSandbox passes cwd through to execFile", async () => {
     fakeExec,
   );
   assert.equal(res.code, 0);
+});
+
+test("inCgroup joins the cgroup in a shell that then execs argv, so nothing runs outside it", () => {
+  assert.deepEqual(inCgroup(["axis", "run", "x"], "/cg/lease-L/cgroup.procs"), [
+    "/bin/sh",
+    "-c",
+    'echo $$ > "$0" && exec "$@"',
+    "/cg/lease-L/cgroup.procs",
+    "axis",
+    "run",
+    "x",
+  ]);
+});
+
+test("runInSandbox with cgroupProcs starts AXIS in that cgroup; without, AXIS directly", async () => {
+  const seen = [];
+  const fakeExec = (bin, args, opts, cb) => {
+    seen.push([bin, ...args]);
+    cb(null, "ok", "");
+  };
+  const base = { axisBin: "axis", policy: "/p.yaml", command: "echo x", env: {} };
+  await runInSandbox({ ...base, cgroupProcs: "/cg/lease-L/cgroup.procs" }, fakeExec);
+  await runInSandbox(base, fakeExec);
+  const argv = buildAxisArgv(base);
+  assert.deepEqual(seen[0], inCgroup(argv, "/cg/lease-L/cgroup.procs"));
+  assert.deepEqual(seen[1], argv);
 });
 
 test("runInSandbox never inherits GITHUB_PAT / FRONTIER_AUTH_KEY", async () => {

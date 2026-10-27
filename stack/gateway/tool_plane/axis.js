@@ -86,19 +86,27 @@ export function buildAxisArgv({ axisBin, policy, command, env }) {
   return [axisBin, "run", "--policy", policy, "--", "bash", "-c", wrapped];
 }
 
+/** `argv` started in the cgroup whose cgroup.procs is `procs`: the shell joins
+ *  it, then execs, so the process and everything it forks start there. */
+export function inCgroup(argv, procs) {
+  return ["/bin/sh", "-c", 'echo $$ > "$0" && exec "$@"', procs, ...argv];
+}
+
 /** Run `command` inside AXIS, capturing stdout/stderr/exit. `execFileImpl` is
  *  injectable for tests; defaults to node's execFile. Both streams are run
- *  through stripAxisLogs to leave only the command's real output. */
+ *  through stripAxisLogs to leave only the command's real output. With
+ *  `cgroupProcs`, AXIS starts in that cgroup (a lease's, lease_cgroups.js). */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, cgroupProcs = null },
   execFileImpl = execFile,
 ) {
-  const [bin, ...args] = buildAxisArgv({
+  const argv = buildAxisArgv({
     axisBin,
     policy,
     command,
     env: ulimitEnv || env || {},
   });
+  const [bin, ...args] = cgroupProcs ? inCgroup(argv, cgroupProcs) : argv;
   const startedAt = Date.now();
   return new Promise((resolve) => {
     const opts = {

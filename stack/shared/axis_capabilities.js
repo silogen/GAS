@@ -14,22 +14,12 @@ import { join } from "node:path";
 import { parse as parseYaml, parseDocument } from "yaml";
 
 import { normalizeAxis } from "./catalog.js";
-import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 const DEFINITION_KEYS = new Set(["description", "read_only", "devices"]);
 
 export function capabilitiesPath(dir) {
   return join(dir, "axis-capabilities.yaml");
-}
-
-function pinnedDigest(pinPath) {
-  if (!existsSync(pinPath)) return null;
-  return (
-    readFileSync(pinPath, "utf8")
-      .split("\n")
-      .map((l) => l.trim())
-      .find((l) => /^sha256:[0-9a-f]{64}$/.test(l)) || null
-  );
 }
 
 function plainAbsolute(path) {

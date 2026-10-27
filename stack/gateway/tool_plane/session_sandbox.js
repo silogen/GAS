@@ -98,6 +98,11 @@ export function sandboxProfile(env) {
   return { name: "high_assurance", requireAssurance: "high", hostFallback: false, requested: value };
 }
 
+/** Whether calls here run on host AXIS: no SANDBOX_SOCKET, standard profile. */
+export function hostAxisRuns(env) {
+  return !env.SANDBOX_SOCKET && sandboxProfile(env).hostFallback;
+}
+
 export function refusedResult(kind, message) {
   const line = `AXIS: session sandbox refused (${kind}): ${message}`;
   return {

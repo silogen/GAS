@@ -34,6 +34,7 @@ import {
   buildSandboxRelease,
 } from "./sqlite_events.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
+import { leaseCgroupsForProcess, runUnderLeaseLimits } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
@@ -107,6 +108,18 @@ try {
   log(e.message || e);
   process.exit(2);
 }
+
+// Each lease's host AXIS calls run in its own cgroup under its envelope's
+// limits; where the platform sets limits and they cannot be applied, no start.
+const limits = leaseCgroupsForProcess(process.env);
+if (limits.required && !limits.cgroups) {
+  log(
+    `refusing to start: ${limits.reason}. Each lease's limits need this process in a delegated cgroup v2 ` +
+      "(a Delegate=yes unit, or a login with a systemd user manager; GAS_LEASE_LIMITS=off skips them, outside production).",
+  );
+  process.exit(2);
+}
+const leaseCgroups = limits.cgroups;
 
 async function ensureSessionStarted() {
   if (identity.start()) {
@@ -272,19 +285,30 @@ server.tool(
           lease: call.lineage,
           policyPath: leasePolicy,
           host: () =>
-            runInSandbox({
-              axisBin: cfg.axisBin,
-              policy: leasePolicy,
-              command: cmd,
-              cwd: ctx.cwd,
-              env: sandboxEnv,
+            runUnderLeaseLimits({
+              env: process.env,
+              leaseCgroups,
+              leaseId: call.lineage.lease_id,
+              envelope: sel.envelope,
+              run: (cgroupProcs) =>
+                runInSandbox({
+                  axisBin: cfg.axisBin,
+                  policy: leasePolicy,
+                  command: cmd,
+                  cwd: ctx.cwd,
+                  env: sandboxEnv,
+                  cgroupProcs,
+                }),
             }),
         }),
     });
-    if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
-      await sandboxing.executor.release(out.event.lease_id, {
-        reason: out.event.block_reason,
-      });
+    if (RELEASE_ON.has(out.event.block_reason)) {
+      if (sandboxing.executor) {
+        await sandboxing.executor.release(out.event.lease_id, {
+          reason: out.event.block_reason,
+        });
+      }
+      await leaseCgroups?.release(out.event.lease_id);
     }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
@@ -325,7 +349,8 @@ async function main() {
   await server.connect(transport);
   log(
     `connected; session=${identity.session} axis=${cfg.axisBin} policies=${policyDir(process.env)} ` +
-      `audit_db=${cfg.auditDb} admission=${admission.label}`,
+      `audit_db=${cfg.auditDb} admission=${admission.label} ` +
+      `lease_limits=${leaseCgroups ? leaseCgroups.root : "off"}`,
   );
 
   let shuttingDown = false;
@@ -335,6 +360,7 @@ async function main() {
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
     }
+    await leaseCgroups?.close();
     if (identity.end()) {
       try {
         sink.emit(buildSessionEnd(identity));

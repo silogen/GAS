@@ -36,12 +36,21 @@
 //                  /opt/rocm, and a lease without it cannot. The start gate
 //                  probes the composed policy and refuses a catalog naming a
 //                  capability the platform does not define.
+//   lease limits   Every call above already ran in its lease's own cgroup,
+//                  under the probe's delegated one. A call runs inside it,
+//                  with its envelope's limits from lease-limits.yaml:
+//                  forking, busy loops and an allocation past ReadOnly's
+//                  limits hit pids.max, cpu.max and memory.max, and an
+//                  ExecuteLocal lease gets ExecuteLocal's. Closing the gateway
+//                  kills and removes the cgroup. Without lease cgroups a call
+//                  is refused, and the gateway process makes its own on start,
+//                  or refuses to start when it cannot.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectTcp, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -49,10 +58,12 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
+import { LeaseCgroups } from "../gateway/tool_plane/lease_cgroups.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
+import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
 
@@ -77,7 +88,7 @@ function check(ok, msg) {
 
 /** `extraEnv` may be a function of the env: it runs before the gateway starts,
  *  so it can seed the session's ledger (env.AUDIT_DB). */
-async function withGateway(name, extraEnv, fn) {
+async function withGateway(name, extraEnv, fn, { leaseCgroups = cgroups } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `lease-policy-${name}-`));
   const env = { ...process.env };
   for (const k of UNSET) delete env[k];
@@ -91,7 +102,7 @@ async function withGateway(name, extraEnv, fn) {
     LEMON_CLASSIFY: "off",
   });
   Object.assign(env, typeof extraEnv === "function" ? extraEnv(env) : extraEnv);
-  const gw = createUnifiedGateway({ env });
+  const gw = createUnifiedGateway({ env, leaseCgroups });
   try {
     await fn({ gw, env, workspace: (leaseId) => workspacePath(stateRootFromAuditDb(env.AUDIT_DB, env), leaseId) });
   } finally {
@@ -112,6 +123,16 @@ if (version.error || version.status !== 0) {
   process.exit(1);
 }
 console.log(`== AXIS_BIN=${axisBin} (${version.stdout.trim()})`);
+
+// Every call below runs in its lease's cgroup, as the gateway's own do.
+const delegated = LeaseCgroups.forProcess();
+if (!delegated.cgroups) {
+  console.log(`  FAIL  no delegated cgroup v2 for the lease cgroups: ${delegated.reason}`);
+  console.log("\nLEASE POLICY PROBE: FAIL (1)");
+  process.exit(1);
+}
+const cgroups = delegated.cgroups;
+console.log(`== Lease cgroups under ${cgroups.root}`);
 
 console.log("== Root lease, classification off, AXIS_POLICY = read-write native policy");
 await withGateway("root", {}, async ({ gw, env, workspace }) => {
@@ -362,6 +383,145 @@ try {
 } finally {
   rmSync(capsDir, { recursive: true, force: true });
 }
+
+console.log("== Lease limits: each lease in its own cgroup, with its envelope's limits");
+const limitSets = loadLeaseLimits(HALO).limits;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const readCg = (dir, file) => {
+  try {
+    return readFileSync(join(dir, file), "utf8").trim();
+  } catch {
+    return null;
+  }
+};
+const procsIn = (dir) => (readCg(dir, "cgroup.procs") ?? "").split(/\s+/).filter(Boolean);
+const counter = (dir, file, key) => Number(new RegExp(`^${key} (\\d+)$`, "m").exec(readCg(dir, file) ?? "")?.[1] ?? 0);
+const limitsOf = (dir) => `pids.max ${readCg(dir, "pids.max")}, memory.max ${readCg(dir, "memory.max")}, cpu.max ${readCg(dir, "cpu.max")}`;
+const hasLimits = (dir, set) =>
+  readCg(dir, "pids.max") === String(set.tasks) &&
+  readCg(dir, "memory.max") === String(set.memory_mb * 1024 * 1024) &&
+  readCg(dir, "cpu.max") === `${Math.round(set.cpus * 100_000)} 100000`;
+const alive = (pid) => existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test(readCg(`/proc/${pid}`, "status") ?? "");
+const ro = limitSets.get(ENVELOPE.ReadOnly);
+let leaseDir = null;
+let survivors = [];
+await withGateway("limits", {}, async ({ gw }) => {
+  const call = gw.runTool("sleep 2; echo slept");
+  let seen = null;
+  for (let i = 0; i < 150 && !seen; i++) {
+    await sleep(10);
+    for (const name of readdirSync(cgroups.root).filter((n) => n.startsWith("lease-"))) {
+      const procs = procsIn(join(cgroups.root, name));
+      if (procs.length > 0) seen = { name, procs };
+    }
+  }
+  const r = await call;
+  leaseDir = join(cgroups.root, `lease-${r.event.lease_id}`);
+  check(
+    seen?.name === `lease-${r.event.lease_id}` && /^slept$/m.test(stdoutOf(r)),
+    `the call ran inside its lease's cgroup (${seen?.procs.length ?? 0} processes in ${seen?.name ?? "no lease cgroup"} while it ran)`,
+  );
+  check(hasLimits(leaseDir, ro), `the cgroup has ReadOnly's limits (${limitsOf(leaseDir)})`);
+
+  await gw.runTool(`for i in $(seq 1 ${ro.tasks + 64}); do sleep 3 & done; wait; echo forked`);
+  const refusedForks = counter(leaseDir, "pids.events", "max");
+  check(refusedForks > 0, `forking past ${ro.tasks} tasks hits the lease's pids.max (${refusedForks} forks refused)`);
+  for (let i = 0; i < 400 && procsIn(leaseDir).length > 0; i++) await sleep(25);
+
+  const loops = ro.cpus * 2;
+  await gw.runTool(`p=""; for i in $(seq 1 ${loops}); do (while :; do :; done) & p="$p $!"; done; sleep 2; kill $p; echo spun`);
+  const throttled = counter(leaseDir, "cpu.stat", "nr_throttled");
+  check(throttled > 0, `${loops} busy loops are throttled to ${ro.cpus} CPUs (nr_throttled ${throttled})`);
+
+  if (existsSync("/usr/bin/python3")) {
+    const mb = ro.memory_mb + 1024;
+    const hog = await gw.runTool(`python3 -c "b = bytearray(${mb} * 1024 * 1024)"; echo exit=$?`);
+    const kills = counter(leaseDir, "memory.events", "oom_kill");
+    check(
+      kills > 0 && !/^exit=0$/m.test(stdoutOf(hog)),
+      `a ${mb} MB allocation is killed at the lease's memory.max (oom_kill ${kills}, ${/^exit=\d+$/m.exec(stdoutOf(hog))?.[0] ?? "no exit"})`,
+    );
+  } else {
+    console.log("  SKIP  no python3 for the memory check");
+  }
+
+  await gw.runTool('sleep 300 > "$TMPDIR/background.log" 2>&1 &');
+  survivors = procsIn(leaseDir);
+});
+for (let i = 0; i < 50 && survivors.some(alive); i++) await sleep(20);
+check(!existsSync(leaseDir), "closing the gateway removes the lease's cgroup");
+check(
+  !survivors.some(alive),
+  survivors.length ? `and kills the ${survivors.length} processes that outlived their call` : "no process outlived its call",
+);
+
+await withGateway("limits-execlocal", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" }, async ({ gw }) => {
+  await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+  const r = await gw.runTool("true");
+  const dir = join(cgroups.root, `lease-${r.event.lease_id}`);
+  check(
+    r.event.envelope === ENVELOPE.ExecuteLocal && hasLimits(dir, limitSets.get(ENVELOPE.ExecuteLocal)),
+    `an ExecuteLocal lease's cgroup has ExecuteLocal's limits (${r.event.envelope}: ${limitsOf(dir)})`,
+  );
+});
+
+await withGateway(
+  "limits-none",
+  {},
+  async ({ gw }) => {
+    const r = await gw.runTool("echo ran");
+    check(
+      !/^ran$/m.test(stdoutOf(r)) && r.event.outcome === "sandbox_error",
+      `without lease cgroups the call is refused and never runs (outcome ${r.event.outcome})`,
+    );
+  },
+  { leaseCgroups: null },
+);
+
+const SERVER = join(dirname(fileURLToPath(import.meta.url)), "..", "gateway", "unified_server.js");
+/** Start the gateway process; its stderr once it serves, or once it exits. */
+async function startGateway(name, extraEnv) {
+  const dir = mkdtempSync(join(tmpdir(), `lease-policy-${name}-`));
+  const env = { ...process.env };
+  for (const k of UNSET) delete env[k];
+  Object.assign(env, {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_SESSION: `lease-policy-${name}`,
+    GAS_POLICY_AUTHORITY: "none",
+    LEMON_CLASSIFY: "off",
+    AXIS_POLICY: NATIVE,
+    GATEWAY_PORT: "0",
+    ...extraEnv,
+  });
+  const child = spawn(process.execPath, [SERVER], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  const exited = new Promise((resolve) => child.on("exit", (code) => resolve(code)));
+  const serving = new Promise((resolve) =>
+    child.stderr.on("data", (d) => {
+      stderr += d;
+      if (/lease limits: one cgroup per lease under/.test(stderr)) resolve("serving");
+    }),
+  );
+  const first = await Promise.race([serving, exited.then(() => "exited"), sleep(20_000).then(() => "timeout")]);
+  if (first !== "exited") child.kill("SIGTERM");
+  const code = await exited;
+  rmSync(dir, { recursive: true, force: true });
+  return { first, code, stderr };
+}
+const started = await startGateway("start", {});
+check(
+  started.first === "serving",
+  `the gateway process makes its own lease cgroups on start (${/under (\S+)/.exec(started.stderr)?.[1] ?? started.stderr.trim().split("\n").pop()})`,
+);
+const noBus = await startGateway("start-nobus", {
+  DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent",
+  XDG_RUNTIME_DIR: "/nonexistent",
+});
+check(
+  noBus.first === "exited" && noBus.code === 1 && /refusing to start/.test(noBus.stderr),
+  `with no delegated cgroup to be had it refuses to start (exit ${noBus.code})`,
+);
 
 if (fails.length) {
   console.log(`\nLEASE POLICY PROBE: FAIL (${fails.length})`);

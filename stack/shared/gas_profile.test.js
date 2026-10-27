@@ -35,6 +35,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
     GATEWAY_APPROVER: "ops",
     GAS_POLICY_AUTHORITY: "none",
     GAS_INGRESS: "off",
+    GAS_LEASE_LIMITS: "off",
   });
   assert.equal(g.ok, false);
   assert.ok(g.reasons.includes("LEMON_CLASSIFY=off"));
@@ -44,6 +45,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GATEWAY_APPROVER self-approval"));
   assert.ok(g.reasons.includes("GAS_POLICY_AUTHORITY=none"));
   assert.ok(g.reasons.includes("GAS_INGRESS=off"));
+  assert.ok(g.reasons.includes("GAS_LEASE_LIMITS=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
 });
 
