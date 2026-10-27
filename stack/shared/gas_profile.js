@@ -131,6 +131,25 @@ export function productionGuard(env = process.env) {
   return { ok: reasons.length === 0, reasons, selector: mode };
 }
 
+/**
+ * Windows has no host AXIS, so every command must run in the session sandbox:
+ * without SANDBOX_SOCKET a gateway would admit commands it cannot confine.
+ * @returns {{ ok: boolean, reasons: string[] }}
+ */
+export function platformGuard(env = process.env, platform = process.platform) {
+  const reasons = [];
+  if (platform === "win32" && !String(env.SANDBOX_SOCKET || "").trim()) {
+    reasons.push("Windows has no host AXIS; set SANDBOX_SOCKET to the session sandbox helper's pipe");
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+export function assertPlatformReady(env = process.env, platform = process.platform) {
+  const g = platformGuard(env, platform);
+  if (g.ok) return g;
+  throw new Error(`refused to start: ${g.reasons.join("; ")}`);
+}
+
 export function assertProductionReady(env = process.env) {
   const g = productionGuard(env);
   if (g.ok) return g;

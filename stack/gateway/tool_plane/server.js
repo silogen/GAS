@@ -40,6 +40,7 @@ import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
+import { assertPlatformReady } from "../../shared/gas_profile.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -99,6 +100,7 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
 
 let admission;
 try {
+  assertPlatformReady(process.env);
   admission = connectorAdmission(process.env);
 } catch (e) {
   log(e.message || e);

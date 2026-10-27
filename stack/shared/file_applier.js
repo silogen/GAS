@@ -381,7 +381,7 @@ export function writeRootsFile(slots, path) {
 
 export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_MS } = {}) {
   if (process.platform !== "linux") {
-    return Promise.reject(new Error("no_openat2"));
+    return Promise.reject(new Error("file_effects_linux_only: the file applier needs openat2"));
   }
   const slots = fileSlotsFromCatalog(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_file_slot"));

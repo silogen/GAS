@@ -331,14 +331,24 @@ test("high_assurance refuses a weaker sandbox and one that is not enforcing", as
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
-  assert.deepEqual(sandboxProfile({}), { name: "standard", requireAssurance: null, hostFallback: true });
-  assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }).name, "high_assurance");
+  assert.deepEqual(sandboxProfile({}, "linux"), { name: "standard", requireAssurance: null, hostFallback: true });
+  assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }, "linux").name, "high_assurance");
   const host = async () => ({ code: 0, ran: "host" });
-  assert.equal((await routeExec({ profile: sandboxProfile({}), executor: null }, { host })).ran, "host");
+  assert.equal((await routeExec({ profile: sandboxProfile({}, "linux"), executor: null }, { host })).ran, "host");
   const refused = await routeExec(
-    { profile: sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }), executor: null },
+    { profile: sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }, "linux"), executor: null },
     { host },
   );
   assert.equal(refused.code, SANDBOX_REFUSED_CODE);
   assert.match(refused.stderr, /no_sandbox/);
+});
+
+test("profiles: Windows never falls back to host AXIS, whatever SANDBOX_PROFILE says", async () => {
+  for (const value of [undefined, "standard", "high_assurance"]) {
+    const profile = sandboxProfile(value ? { SANDBOX_PROFILE: value } : {}, "win32");
+    assert.equal(profile.hostFallback, false);
+    assert.equal(profile.requireAssurance, "high");
+    const r = await routeExec({ profile, executor: null }, { host: async () => ({ code: 0, ran: "host" }) });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+  }
 });

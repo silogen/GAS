@@ -10,14 +10,25 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  assertPlatformReady,
   assertProductionReady,
   isProduction,
   layaResolvable,
+  platformGuard,
   productionGuard,
   verifyCatalogPin,
 } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
 import { defaultCatalogPath } from "./catalog.js";
+
+test("Windows refuses to start without a session sandbox; Linux does not need one", () => {
+  const g = platformGuard({}, "win32");
+  assert.equal(g.ok, false);
+  assert.match(g.reasons[0], /no host AXIS.*SANDBOX_SOCKET/);
+  assert.throws(() => assertPlatformReady({ SANDBOX_SOCKET: " " }, "win32"), /refused to start/);
+  assert.doesNotThrow(() => assertPlatformReady({ SANDBOX_SOCKET: "\\\\.\\pipe\\gas-sandbox" }, "win32"));
+  assert.equal(platformGuard({}, "linux").ok, true);
+});
 
 test("dev profile is a no-op", () => {
   assert.equal(isProduction({}), false);
