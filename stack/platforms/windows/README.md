@@ -28,11 +28,15 @@ No step after enabling WHP needs administrator rights.
 From a terminal (PowerShell or cmd), in the repo:
 
 ```powershell
-git clone https://github.com/silogen/GAS.git; cd GAS
+git -c http.sslBackend=schannel clone https://github.com/silogen/GAS.git; cd GAS
 stack\platforms\windows\gas.cmd check      # what is there, what is missing
 stack\platforms\windows\gas.cmd install    # npm deps, host tools, guest image, DefenseClaw
 stack\platforms\windows\gas.cmd e2e        # two Claude Code turns in a fresh session, then checks the ledger
 ```
+
+`schannel` makes Git for Windows check certificates against the Windows store,
+which holds the corporate proxy's root; Git's own store does not, and the
+clone fails with "SSL peer certificate ... was not OK".
 
 `install` downloads the release named in [`artifacts.json`](./artifacts.json)
 (the host tools and the guest image) and DefenseClaw 1.0.2, and refuses
@@ -99,6 +103,11 @@ managed device; enterprise policy may forbid virtualization.
   its pipes are yours. The agent's commands, in the VM, cannot reach them.
 - **Catalog file effects are off.** The file applier needs Linux `openat2`;
   on Windows those requests are refused with `file_effects_linux_only`.
+- **The corporate proxy blocks the host tools.** On the AMD network, Zscaler
+  cuts off the download of `gas-windows-host-<tag>.tar.gz` (unsigned `.exe`
+  files) just before the end; `install` then reports a sha256 mismatch. Until
+  that is cleared, take the archive from a machine that has it with
+  `install -From <dir>`.
 - **The release is a preview.** `windows-v0.1.0` is a GitHub prerelease. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
   `openvmm.exe` from OpenVMM's CI build; the guest image is `install.sh`'s
