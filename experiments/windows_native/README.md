@@ -227,7 +227,7 @@ AXIS in the guest still confines them.
 On native Windows, GAS runs every agent command in the session microVM: a
 Linux VM per session under OpenVMM on WHP, with the same guest kernel,
 rootfs, `sandbox-runner`, AXIS binary and policies as Linux. This is the only
-supported way on Windows:
+way it can run on Windows today:
 
 - The gateway must be given a sandbox helper (`SANDBOX_SOCKET`, the helper's
   named pipe). Without it the tool plane would run commands through host
@@ -240,21 +240,46 @@ supported way on Windows:
 - Commands run in Linux. Workloads that need Windows tools inside the
   sandbox (PowerShell, MSVC, native Windows builds) wait for host AXIS.
 
-What is left before this is product code rather than a prototype:
+### Not ready for users
 
-1. A Windows backend for the Rust `sandbox-helper` (28 compile errors today),
-   with the seams the Go prototype shows: `Vmm` (OpenVMM), `RunnerTransport`
-   (hybrid vsock over AF_UNIX), `PeerAuth` (named-pipe caller SID).
-2. File-system confinement of the VMM process (Linux uses bubblewrap; the
-   prototype has only a kill-on-close job object).
-3. The gateway refusing to start on Windows without `SANDBOX_SOCKET`, so the
-   host path fails closed with a clear reason.
-4. Launch scripts and the start-up digest gate in Node instead of bash.
-5. Faster VM start (OpenVMM save/restore in place of Firecracker snapshots),
-   and Windows performance counters for the device sampler.
+The checks above ran end to end, but with a prototype host side, so native
+Windows is not supported for users yet. Each of these blocks it, and each is
+GAS work (none waits on MXC):
+
+1. **Sandbox helper.** The commands ran through `ovmm/`, the Go prototype.
+   The product `sandbox-helper` (Rust) is Linux-only: 28 compile errors for a
+   Windows target. It needs a Windows backend with the seams the prototype
+   shows: `Vmm` (OpenVMM), `RunnerTransport` (hybrid vsock over AF_UNIX),
+   `PeerAuth` (named-pipe caller SID).
+2. **VMM confinement.** OpenVMM runs with only a kill-on-close job object; on
+   Linux bubblewrap also limits what files the VMM process can reach. The
+   agent's commands are still confined by the VM and AXIS; a compromised VMM
+   process is not.
+3. **Fail closed.** Outside the production profile, the gateway still starts
+   on Windows without `SANDBOX_SOCKET`, and its commands then fail at host
+   AXIS. It should refuse to start, with the reason.
+4. **Launch and start-up gate.** `run_unified.sh`, `claude_job.sh` and
+   `require_policy_digest.sh` are bash. For these runs the gateway was
+   started with `node` directly, so the start-up check of the envelope
+   policies and catalog against their pins did not run (the per-lease digest
+   check did).
+5. **Approver.** The approver service listens on a Unix socket (its 11 tests
+   skip on Windows), so a turn held for approval stays ReadOnly: nobody can
+   grant it.
+6. **File effects.** The catalog's file slots (writes outside the lease
+   workspace) use the `openat2` applier, which is Linux-only.
+7. **One machine.** All of this ran on one laptop. Not yet tried: another
+   Windows machine or build, a managed (enterprise) device, the Claude Code
+   hook live, the credential proxy and GitHub App token on Windows, the
+   semantic router.
+
+Not blockers, but behind Linux: a VM starts in about 1 s (no snapshot yet;
+OpenVMM save/restore would do it), and the device sampler has no Windows
+source (performance counters).
 
 WHP has to be enabled as a Windows feature (once, by an administrator); after
-that no step needs administrator rights.
+that no step needs administrator rights. Workloads that need Windows tools
+inside the sandbox need host AXIS, which waits on MXC.
 
 ## What runs on native Windows
 
@@ -273,6 +298,8 @@ that no step needs administrator rights.
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
 | Claude Code | works | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode |
+| Approver service | no | Unix socket; held turns stay ReadOnly |
+| Catalog file effects (`openat2` applier) | no | Linux-only |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
 | DefenseClaw | works | 1.0.2 Windows release: policy authority, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
 | Semantic router | not tried | |
