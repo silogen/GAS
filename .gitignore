@@ -17,6 +17,8 @@ audit.db
 audit.db-*
 audit.db.log
 audit.db.log.1
+# Composed lease policies (envelope + AXIS capabilities) beside the default AUDIT_DB
+audit.policies/
 
 # Temp Claude Code settings files written by claude_job.sh
 /tmp/cc-settings-*.json

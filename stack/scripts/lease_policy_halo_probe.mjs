@@ -31,11 +31,12 @@
 //   start gate     require_envelope_policies_load passes on this AXIS, and
 //                  refuses a pinned WriteCapable policy that names {deploy}
 //                  again, recording axis_refused on session_start.
-//   capabilities   A copy of the catalog gives Testing (ExecuteLocal) the rocm
+//   capabilities   The shipped catalog gives Testing (ExecuteLocal) the rocm
 //                  capability: that turn's lease records it and can list
-//                  /opt/rocm, and a lease without it cannot. The start gate
-//                  probes the composed policy and refuses a catalog naming a
-//                  capability the platform does not define.
+//                  /opt/rocm, and a lease from a copy without it cannot. The
+//                  start gate probes the composed ExecuteLocal+rocm policy too,
+//                  and refuses a catalog naming a capability the platform does
+//                  not define.
 //   lease limits   Every call above already ran in its lease's own cgroup,
 //                  under the probe's delegated one. A call runs inside it,
 //                  with its envelope's limits from lease-limits.yaml:
@@ -50,10 +51,11 @@
 //                  to a Firecracker session sandbox. With small limits, a
 //                  ReadOnly call runs inside the guest's call cgroup with
 //                  ReadOnly's limits and hits all three; the next turn's
-//                  ExecuteLocal call, in the same VM, gets ExecuteLocal's; a
-//                  call can write its TMPDIR; the runner refuses a call it
-//                  cannot limit; and the start gate passes in the microVM
-//                  with Halo's limits.
+//                  ExecuteLocal call, in the same VM, gets ExecuteLocal's, and
+//                  runs with Testing's rocm although the guest has no
+//                  /opt/rocm; a call can write its TMPDIR; the runner refuses
+//                  a call it cannot limit; and the start gate passes in the
+//                  microVM with Halo's limits.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
@@ -70,7 +72,7 @@ import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { LeaseCgroups } from "../gateway/tool_plane/lease_cgroups.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
-import { ENVELOPE, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { ENVELOPE, selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
@@ -224,8 +226,8 @@ await withGateway("execlocal", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "key
     `the workspace write succeeded (exit ${r.result?.code})`,
   );
   check(
-    r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal, env).actual,
-    "the call recorded the ExecuteLocal policy digest",
+    r.event.policy_digest === selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }, env).policyDigest,
+    "the call recorded its policy digest: ExecuteLocal with the rocm the shipped catalog grants Testing",
   );
   const logPath = `${env.AUDIT_DB}.log`;
   const lines = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
@@ -357,16 +359,20 @@ function startGate(extraEnv) {
 }
 const gateDir = mkdtempSync(join(tmpdir(), "lease-policy-gate-"));
 try {
+  // The three envelopes, and ExecuteLocal + rocm: the shipped catalog grants Testing rocm.
   const ok = startGate({ AUDIT_DB: join(gateDir, "ok.db") });
   const okLines = ok.stderr.split("\n").filter((l) => /\] OK /.test(l));
-  check(ok.status === 0 && okLines.length === 3, `the start gate passes: ${okLines.length}/3 envelopes load and contain (exit ${ok.status})`);
+  check(
+    ok.status === 0 && okLines.length === 4 && okLines.some((l) => /\] OK {3}ExecuteLocal\+rocm /.test(l)),
+    `the start gate passes: ${okLines.length}/4 policies (3 envelopes, ExecuteLocal+rocm) load and contain (exit ${ok.status})`,
+  );
   if (ok.status !== 0) console.log(ok.stderr.trim().split("\n").map((l) => `        ${l}`).join("\n"));
 
   const policies = join(gateDir, "policies");
   mkdirSync(policies);
-  for (const f of ["readonly", "execlocal", "writecapable"]) {
-    copyFileSync(join(HALO, `axis-policy-${f}.yaml`), join(policies, `axis-policy-${f}.yaml`));
-    copyFileSync(join(HALO, `axis-policy-${f}.digest`), join(policies, `axis-policy-${f}.digest`));
+  for (const f of ["axis-policy-readonly", "axis-policy-execlocal", "axis-policy-writecapable", "axis-capabilities"]) {
+    copyFileSync(join(HALO, `${f}.yaml`), join(policies, `${f}.yaml`));
+    copyFileSync(join(HALO, `${f}.digest`), join(policies, `${f}.digest`));
   }
   const wc = join(policies, "axis-policy-writecapable.yaml");
   writeFileSync(wc, readFileSync(wc, "utf8").replace('    - "{tmpdir}"\n', '    - "{tmpdir}"\n    - "{deploy}"\n'));
@@ -387,12 +393,12 @@ try {
   rmSync(gateDir, { recursive: true, force: true });
 }
 
-console.log("== AXIS capabilities from a catalog role: rocm on Testing");
+console.log("== AXIS capabilities: the shipped catalog grants Testing rocm");
 const capsDir = mkdtempSync(join(tmpdir(), "lease-policy-caps-"));
 try {
-  const catalog = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
-  catalog.rows.find((row) => row.label === "Testing").axis = ["rocm"];
-  writeFileSync(join(capsDir, "catalog.json"), JSON.stringify(catalog));
+  const withoutRocm = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
+  delete withoutRocm.rows.find((row) => row.label === "Testing").axis;
+  writeFileSync(join(capsDir, "without-rocm.json"), JSON.stringify(withoutRocm));
   const capsCommand = 'if ls /opt/rocm > "$TMPDIR/ls" 2>&1; then echo rocm=0; else echo rocm=1; fi';
   const runAs = async (name, catalogPath) => {
     let out = null;
@@ -403,7 +409,7 @@ try {
     });
     return out;
   };
-  const granted = await runAs("caps", join(capsDir, "catalog.json"));
+  const granted = await runAs("caps", defaultCatalogPath());
   check(
     granted.lease?.envelope === ENVELOPE.ExecuteLocal && JSON.stringify(granted.lease?.axis) === '["rocm"]',
     `the Testing turn's lease records the capability (${granted.lease?.envelope}, ${JSON.stringify(granted.lease?.axis)})`,
@@ -413,7 +419,7 @@ try {
       granted.r.event.policy_digest !== verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal, granted.env).actual,
     "its calls run under the composed policy, not the bare ExecuteLocal one",
   );
-  const plain = await runAs("caps-none", defaultCatalogPath());
+  const plain = await runAs("caps-none", join(capsDir, "without-rocm.json"));
   if (existsSync("/opt/rocm")) {
     check(/^rocm=0$/m.test(stdoutOf(granted.r)), "with rocm it can list /opt/rocm");
     check(/^rocm=1$/m.test(stdoutOf(plain.r)), "without it, it cannot");
@@ -421,11 +427,6 @@ try {
     console.log("  SKIP  /opt/rocm is absent on this host");
   }
 
-  const gate = startGate({ AUDIT_DB: join(capsDir, "gate.db"), AXIS_CATALOG: join(capsDir, "catalog.json") });
-  check(
-    gate.status === 0 && /\] OK {3}ExecuteLocal\+rocm /.test(gate.stderr),
-    `the start gate also loads the composed ExecuteLocal+rocm policy (exit ${gate.status})`,
-  );
   const undefinedCap = JSON.parse(readFileSync(defaultCatalogPath(), "utf8"));
   undefinedCap.rows.find((row) => row.label === "Testing").axis = ["gpu"];
   writeFileSync(join(capsDir, "undefined-gpu.json"), JSON.stringify(undefinedCap));
@@ -605,6 +606,8 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
       writeFileSync(yaml, text.replace("  read_only:\n", "  read_only:\n    - /sys/fs/cgroup\n"));
       writeFileSync(join(dir, `axis-policy-${f}.digest`), `${digestFile(yaml)}\n`);
     }
+    // The shipped catalog grants Testing rocm, which this platform defines.
+    for (const f of ["axis-capabilities.yaml", "axis-capabilities.digest"]) copyFileSync(join(HALO, f), join(dir, f));
     const limits = join(dir, "lease-limits.yaml");
     writeFileSync(
       limits,
@@ -651,7 +654,7 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
     const hog = 'python3 -c "b = bytearray(400 * 1024 * 1024)"; echo exit=$?';
 
     const viaMicrovm = { SANDBOX_SOCKET: sock, AXIS_POLICY_DIR: policies, LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" };
-    await withGateway("microvm", viaMicrovm, async ({ gw }) => {
+    await withGateway("microvm", viaMicrovm, async ({ gw, env }) => {
       // No turn classified yet: the root lease, under ReadOnly.
       const r = await gw.runTool(show);
       const out = stdoutOf(r);
@@ -692,6 +695,10 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
           mark(stdoutOf(el), "cpu.max") === "100000 100000",
         `the next turn's ExecuteLocal call, in the same VM, gets ExecuteLocal's (${el.event.envelope}: ${shown(el)})`,
       );
+      check(
+        el.event.policy_digest === selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }, env).policyDigest,
+        "it runs ExecuteLocal with Testing's rocm; the guest has no /opt/rocm, and AXIS skips it",
+      );
       const fits = await gw.runTool(hog);
       check(/^exit=0$/m.test(stdoutOf(fits)), `there the same allocation fits (${/^exit=\d+$/m.exec(stdoutOf(fits))?.[0] ?? "no exit"})`);
     }, { leaseCgroups: null });
@@ -707,8 +714,8 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
     const gate = startGate({ SANDBOX_SOCKET: sock, AUDIT_DB: join(base, "gate.db") });
     const gateOk = gate.stderr.split("\n").filter((l) => /\] OK .*under the session sandbox/.test(l));
     check(
-      gate.status === 0 && gateOk.length === 3,
-      `the start gate passes in the session microVM, with Halo's limits: ${gateOk.length}/3 envelopes (exit ${gate.status})`,
+      gate.status === 0 && gateOk.length === 4,
+      `the start gate passes in the session microVM, with Halo's limits: ${gateOk.length}/4 policies (exit ${gate.status})`,
     );
     if (gate.status !== 0) console.log(gate.stderr.trim().split("\n").map((l) => `        ${l}`).join("\n"));
   } finally {

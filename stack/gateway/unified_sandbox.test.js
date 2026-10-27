@@ -17,7 +17,7 @@ import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { callLimits } from "./tool_plane/session_sandbox.js";
-import { policyPathForEnvelope, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { policyPathForEnvelope, selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { loadLeaseLimits } from "../shared/lease_limits.js";
 import { digestFile } from "../shared/policy_digest.js";
@@ -88,7 +88,10 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
     const execs = helper.calls.filter((c) => c.op === "exec");
     assert.deepEqual(execs.map((c) => c.cwd), [a.event.lease_id, b.event.lease_id]);
     assert.equal(execs[0].policy, await readFile(policyPathForEnvelope("ReadOnly", env), "utf8"));
-    assert.equal(execs[1].policy, await readFile(policyPathForEnvelope("ExecuteLocal", env), "utf8"));
+    // The shipped catalog grants Testing the rocm capability: ExecuteLocal composed with it.
+    const testing = selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env);
+    assert.equal(execs[1].policy, await readFile(testing.policy, "utf8"));
+    assert.match(execs[1].policy, /\/opt\/rocm/);
     assert.deepEqual(a.event.sandbox, { id: "sbx-1", backend: "firecracker", assurance: "high", reported_by: "sandbox" });
     // Each call carries its lease's limits to the sandbox, and the ledger records them.
     assert.deepEqual([a.event.limits, b.event.limits], [LIMITS.get("ReadOnly"), LIMITS.get("ExecuteLocal")]);
