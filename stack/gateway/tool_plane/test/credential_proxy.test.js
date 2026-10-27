@@ -5,7 +5,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { GITHUB_CREDENTIAL_HANDLE } from "../../../shared/effect_grant.js";
 import {
@@ -114,6 +116,44 @@ test("unix socket mints tickets; TCP /ticket does not", async () => {
     assert.equal(bad.ok, false);
   } finally {
     await proxy.close();
+  }
+});
+
+test("a fixed ticket socket is 0660 to the gateway's group, or 0600 without one", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-cred-test-"));
+  const path = join(dir, "ticket.sock");
+  try {
+    const shared = await startCredentialProxy({ secret: "ghp_standing", ticketSockPath: path, ticketSockGid: process.getgid() });
+    try {
+      assert.equal(shared.ticketSock, path);
+      const st = statSync(path);
+      assert.equal(st.mode & 0o777, 0o660);
+      assert.equal(st.gid, process.getgid());
+      assert.equal((await issueTicketHttp(path, GITHUB_CREDENTIAL_HANDLE)).ok, true);
+    } finally {
+      await shared.close();
+    }
+    const own = await startCredentialProxy({ secret: "ghp_standing", ticketSockPath: path });
+    try {
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+    } finally {
+      await own.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a ticket socket this account cannot give its group refuses to start", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-cred-test-"));
+  const notMine = Math.max(process.getgid(), ...process.getgroups()) + 4242;
+  try {
+    await assert.rejects(
+      startCredentialProxy({ secret: "ghp_standing", ticketSockPath: join(dir, "ticket.sock"), ticketSockGid: notMine }),
+      /ticket socket .*ticket\.sock: EPERM/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -12,13 +12,22 @@
 #     --desk-user <user> --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
-#     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]...
+#     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
+#     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
+#     [--catalog <catalog.json>] [--cred-port 13410]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
-# copies this stack. Re-run it to update; it keeps the ledger and tokens.
-# --port is the gateway's loopback port, --defenseclaw-port DefenseClaw's API
-# (its guardrail proxy takes the next port); all must be free.
+# copies this stack. Re-run it to update; it keeps the ledger, the tokens, the
+# GitHub App and the catalog. --port is the gateway's loopback port,
+# --defenseclaw-port DefenseClaw's API (its guardrail proxy takes the next
+# port), --cred-port the credential proxy's git hop; all must be free.
+#
+# Publishing to GitHub needs a GitHub App: its id, its installation id and its
+# private key, and a --catalog whose github egress row names the repository and
+# its repository_id. The credential proxy then runs as gas-cred: neither the
+# desk user nor the gateway's account can read the key or the proxy's memory,
+# and only gas can ask it for tickets. Without an App there is no publish.
 #
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
@@ -26,15 +35,19 @@
 #                       DefenseClaw and its rule packs
 #   /etc/gas            root: gateway.env (0600, systemd reads it), sandbox-helper.json,
 #                       ledger-key.auth (gas, 0600; the copy in --ledger-key is removed),
-#                       mcp-token (root:gas-users, 0640), defenseclaw.token (gas, 0600)
+#                       mcp-token (root:gas-users, 0640), defenseclaw.token (gas, 0600),
+#                       github-app.pem (gas-cred, 0600; the --github-app-key file is
+#                       removed), credential-proxy.env, catalog.json and its pin
 #   /var/lib/gas        gas, 0700: the ledger, wallet, state tree, sandbox state
 #   /var/lib/gas-audit  gas:gas-audit, 2750: read-only ledger snapshots
 #   /var/lib/gas-policy gas-policy, 0700: DefenseClaw's home
 #   accounts            gas (gateway and sandbox helper; joins the kvm and TPM groups),
-#                       gas-policy (DefenseClaw); groups gas-users (may read the /mcp
-#                       token) and gas-audit (may read snapshots), both given to --desk-user
-#   units               gas-sandbox, gas-policy, gas-gateway, and gas-approver
-#                       (install_approver.sh) when --approver is given
+#                       gas-policy (DefenseClaw), gas-cred (the credential proxy; joins
+#                       gas's group to hand it the ticket socket); groups gas-users (may
+#                       read the /mcp token) and gas-audit (may read snapshots), both
+#                       given to --desk-user
+#   units               gas-sandbox, gas-policy, gas-gateway, gas-cred with an App, and
+#                       gas-approver (install_approver.sh) when --approver is given
 #
 # The sandbox helper runs as gas for now: sync-back swaps directories into the
 # gateway's state tree and the helper checks they belong to its caller. Its own
@@ -54,18 +67,19 @@ say(){ printf '\n\033[1;36m[gas-install]\033[0m %s\n' "$*"; }
 die(){ echo "install_service_accounts: $*" >&2; exit 2; }
 
 uninstall(){
-  for u in gas-gateway gas-policy gas-sandbox; do
+  for u in gas-gateway gas-cred gas-policy gas-sandbox; do
     systemctl disable --now "$u.service" 2>/dev/null || true
     rm -f "$UNITS/$u.service"
   done
   systemctl daemon-reload
   rm -rf "$OPT"
-  echo "removed the gas-gateway, gas-policy and gas-sandbox units and $OPT"
-  echo "kept: $ETC, $VAR (the ledger), $AUDIT, $POLICY, the accounts, and gas-approver if installed"
+  echo "removed the gas-gateway, gas-cred, gas-policy and gas-sandbox units and $OPT"
+  echo "kept: $ETC (with the App key), $VAR (the ledger), $AUDIT, $POLICY, the accounts, and gas-approver if installed"
 }
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
 TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970
+APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT=""
 APPROVERS=() EXTRA_ENV=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -84,6 +98,11 @@ while [ $# -gt 0 ]; do
     --defenseclaw-port) DC_API_PORT="$2"; shift 2 ;;
     --promote) PROMOTE="$2"; shift 2 ;;
     --env) EXTRA_ENV+=("$2"); shift 2 ;;
+    --github-app-id) APP_ID="$2"; shift 2 ;;
+    --github-app-installation) APP_INSTALL="$2"; shift 2 ;;
+    --github-app-key) APP_KEY="$2"; shift 2 ;;
+    --catalog) CATALOG="$2"; shift 2 ;;
+    --cred-port) CRED_PORT="$2"; shift 2 ;;
     *) die "unknown option $1 (see the header of $0)" ;;
   esac
 done
@@ -92,7 +111,7 @@ done
 command -v systemctl >/dev/null || die "systemd is required"
 [ -n "$DESK_USER" ] || die "--desk-user is required"
 id "$DESK_USER" >/dev/null 2>&1 || die "no user $DESK_USER"
-[ "$DESK_USER" != root ] && [ "$DESK_USER" != gas ] || die "--desk-user is the human's login account"
+case "$DESK_USER" in root|gas|gas-*) die "--desk-user is the human's login account" ;; esac
 DESK_HOME="$(getent passwd "$DESK_USER" | cut -d: -f6)"
 TOOLS="$DESK_HOME/halo-toolchain"
 NODE="${NODE:-}"
@@ -122,7 +141,42 @@ for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
   [ "$u" != "$DESK_USER" ] || die "--approver $u: the desk user's processes would approve their own turns"
 done
 [ -z "$PROMOTE" ] || [ -s "$PROMOTE" ] || die "no ledger at $PROMOTE"
-for p in "$GW_PORT" "$DC_API_PORT"; do
+CRED_ENV="$ETC/credential-proxy.env"
+saved(){ [ -r "$CRED_ENV" ] || return 0; sed -n "s/^$1=//p" "$CRED_ENV" | tail -1; }
+if [ -n "$APP_ID$APP_INSTALL$APP_KEY" ]; then
+  [ -n "$APP_ID" ] && [ -n "$APP_INSTALL" ] && [ -n "$APP_KEY" ] \
+    || die "--github-app-id, --github-app-installation and --github-app-key go together"
+  [[ "$APP_ID" =~ ^[0-9]+$ ]] && [[ "$APP_INSTALL" =~ ^[0-9]+$ ]] || die "the App id and installation id are numbers"
+  [ -f "$APP_KEY" ] && [ ! -L "$APP_KEY" ] || die "no App key file at $APP_KEY"
+  grep -q -- '-----BEGIN .*PRIVATE KEY-----' "$APP_KEY" || die "$APP_KEY is not a PEM private key"
+  CRED=1
+elif [ -s "$CRED_ENV" ] && [ -s "$ETC/github-app.pem" ]; then
+  APP_ID="$(saved GITHUB_APP_ID)" APP_INSTALL="$(saved GITHUB_APP_INSTALLATION_ID)"
+  CRED=1
+else
+  CRED=0
+fi
+CRED_PORT="${CRED_PORT:-$(saved CREDENTIAL_PROXY_PORT)}"
+CRED_PORT="${CRED_PORT:-13410}"
+if [ -n "$CATALOG" ]; then
+  [ -s "$CATALOG" ] || die "no catalog at $CATALOG"
+  "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$CATALOG" \
+    || die "$CATALOG is not a catalog GAS loads"
+fi
+if [ "$CRED" = 1 ]; then
+  dest_catalog="${CATALOG:-$ETC/catalog.json}"
+  [ -s "$dest_catalog" ] || die "the App needs --catalog <a catalog whose github egress row has a repository_id>"
+  dest="$("$NODE" --input-type=module -e "
+    import { githubCatalogDest, loadCatalogFile } from '$STACK/shared/catalog.js';
+    const d = githubCatalogDest(loadCatalogFile(process.argv[1]));
+    if (!d.ok) { console.error(d.reason); process.exit(1); }
+    console.log(d.repo + ' (repository_id ' + d.repository_id + ')');" "$dest_catalog")" \
+    || die "$dest_catalog has no single github dest with a repository_id"
+  if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx gas; then
+    die "$DESK_USER is in group gas, so it could ask the credential proxy for tickets (gpasswd -d $DESK_USER gas)"
+  fi
+fi
+for p in "$GW_PORT" "$DC_API_PORT" "$CRED_PORT"; do
   [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1024 ] && [ "$p" -lt 65535 ] || die "port $p: want 1025-65534"
 done
 
@@ -131,6 +185,12 @@ getent group gas-users >/dev/null || groupadd --system gas-users
 getent group gas-audit >/dev/null || groupadd --system gas-audit
 id gas >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --no-create-home --shell /usr/sbin/nologin gas
 id gas-policy >/dev/null 2>&1 || useradd --system --home-dir "$POLICY" --no-create-home --shell /usr/sbin/nologin gas-policy
+if [ "$CRED" = 1 ]; then
+  id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
+  # Handing the ticket socket to gas's group needs membership of that group.
+  usermod -aG gas gas-cred
+  if id -nG gas | tr ' ' '\n' | grep -qx gas-cred; then die "gas is in the gas-cred group (gpasswd -d gas gas-cred)"; fi
+fi
 for dev in /dev/kvm /dev/tpmrm0; do
   [ -e "$dev" ] || continue
   g="$(stat -c %G "$dev")"
@@ -140,12 +200,13 @@ done
 usermod -aG gas-users,gas-audit "$DESK_USER"
 
 say "stopping the services while their files change"
-systemctl stop gas-gateway.service gas-sandbox.service gas-policy.service 2>/dev/null || true
+systemctl stop gas-gateway.service gas-cred.service gas-sandbox.service gas-policy.service 2>/dev/null || true
 ports=("$GW_PORT")
 [ "$NO_DC" = 1 ] || ports+=("$DC_API_PORT" "$((DC_API_PORT + 1))")
+[ "$CRED" = 0 ] || ports+=("$CRED_PORT")
 for p in "${ports[@]}"; do
   if held="$(ss -ltnpH "sport = :$p" 2>/dev/null)" && [ -n "$held" ]; then
-    die "port $p is in use: $held (pick another with --port / --defenseclaw-port)"
+    die "port $p is in use: $held (pick another with --port / --defenseclaw-port / --cred-port)"
   fi
 done
 
@@ -188,6 +249,30 @@ install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
 token(){ [ -s "$1" ] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$1"); }
 token "$ETC/mcp-token"; chown root:gas-users "$ETC/mcp-token"; chmod 0640 "$ETC/mcp-token"
 if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/defenseclaw.token"; chmod 0600 "$ETC/defenseclaw.token"; fi
+if [ -n "$CATALOG" ]; then install -m 0644 "$CATALOG" "$ETC/catalog.json.new"; mv "$ETC/catalog.json.new" "$ETC/catalog.json"; fi
+if [ -s "$ETC/catalog.json" ]; then
+  chown root:root "$ETC/catalog.json"; chmod 0644 "$ETC/catalog.json"
+  "$OPT/bin/node" --input-type=module -e "import { digestFile } from '$OPT/stack/shared/policy_digest.js'; console.log(digestFile(process.argv[1]));" \
+    "$ETC/catalog.json" > "$ETC/catalog.digest"
+  chmod 0644 "$ETC/catalog.digest"
+fi
+if [ "$CRED" = 1 ]; then
+  if [ -n "$APP_KEY" ] && [ "$(realpath "$APP_KEY")" != "$ETC/github-app.pem" ]; then
+    install -o gas-cred -g gas-cred -m 0600 "$APP_KEY" "$ETC/github-app.pem"
+    if cmp -s "$APP_KEY" "$ETC/github-app.pem"; then
+      rm -f "$APP_KEY"
+      echo "moved the App key into $ETC: with it, $DESK_USER could mint push tokens for the App's repositories"
+    fi
+  fi
+  chown gas-cred:gas-cred "$ETC/github-app.pem"; chmod 0600 "$ETC/github-app.pem"
+  {
+    echo "# Written by install_service_accounts.sh; re-run it to change this."
+    echo "GITHUB_APP_ID=$APP_ID"
+    echo "GITHUB_APP_INSTALLATION_ID=$APP_INSTALL"
+    echo "CREDENTIAL_PROXY_PORT=$CRED_PORT"
+  } > "$CRED_ENV.new"
+  chmod 0644 "$CRED_ENV.new"; mv "$CRED_ENV.new" "$CRED_ENV"
+fi
 
 {
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
@@ -212,6 +297,11 @@ if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/de
     echo "GAS_POLICY_AUTHORITY=amd"
   fi
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
+  [ ! -s "$ETC/catalog.json" ] || echo "AXIS_CATALOG=$ETC/catalog.json"
+  if [ "$CRED" = 1 ]; then
+    echo "GATEWAY_CREDENTIAL_PROXY=http://127.0.0.1:$CRED_PORT"
+    echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
+  fi
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do echo "$kv"; done
 } > "$ETC/gateway.env.new"
 chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
@@ -313,12 +403,47 @@ WantedBy=multi-user.target
 EOF
 fi
 
+if [ "$CRED" = 1 ]; then
+cat > "$UNITS/gas-cred.service" <<EOF
+[Unit]
+Description=GAS credential proxy (holds the GitHub App key)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=gas-cred
+Group=gas-cred
+RuntimeDirectory=gas-cred
+RuntimeDirectoryMode=0711
+EnvironmentFile=$CRED_ENV
+Environment=GAS_LAYOUT=system
+Environment=GATEWAY_UID=$(id -u gas)
+Environment=CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock
+Environment=CREDENTIAL_TICKET_GID=$(id -g gas)
+Environment=GITHUB_APP_PRIVATE_KEY_FILE=$ETC/github-app.pem
+Environment=CATALOG_PATH=$ETC/catalog.json
+ExecStart=$OPT/bin/node $OPT/stack/scripts/credential_proxy_server.mjs
+Restart=on-failure
+RestartSec=5
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+$HARDEN
+
+[Install]
+WantedBy=multi-user.target
+EOF
+else
+  systemctl disable --now gas-cred.service 2>/dev/null || true
+  rm -f "$UNITS/gas-cred.service"
+fi
+
 cat > "$UNITS/gas-gateway.service" <<EOF
 [Unit]
 Description=GAS gateway (inference, /mcp and the ledger)
 Requires=gas-sandbox.service
 $([ "$NO_DC" = 1 ] || echo "Wants=gas-policy.service")
-After=network.target gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
+$([ "$CRED" = 0 ] || echo "Wants=gas-cred.service")
+After=network.target gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "$CRED" = 0 ] || echo " gas-cred.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
 
 [Service]
 User=gas
@@ -350,6 +475,15 @@ fi
 say "starting"
 systemctl enable --now gas-sandbox.service
 [ "$NO_DC" = 1 ] || systemctl enable --now gas-policy.service
+if [ "$CRED" = 1 ]; then
+  systemctl enable --now gas-cred.service
+  for _ in $(seq 1 75); do
+    [ -S /run/gas-cred/ticket.sock ] && break
+    systemctl is-active --quiet gas-cred.service || break
+    sleep 0.2
+  done
+  [ -S /run/gas-cred/ticket.sock ] || systemctl --no-pager --lines=12 status gas-cred.service || true
+fi
 systemctl enable --now gas-gateway.service
 for _ in $(seq 1 150); do
   curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" && break
@@ -362,6 +496,11 @@ cat <<EOF
 
 GAS runs as protected services (GAS_LAYOUT=system).
   gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
+$(if [ "$CRED" = 1 ]; then
+  echo "  publish     gas-cred holds the App key for $dest; git hop 127.0.0.1:$CRED_PORT, logs: journalctl -u gas-cred -f"
+else
+  echo "  publish     none: no GitHub App (--github-app-id, --github-app-installation, --github-app-key)"
+fi)
   /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it)
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify

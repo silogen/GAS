@@ -9,10 +9,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { LAYOUT_FIX, enforceLayout, layoutMode, systemLayoutProblems } from "./gas_layout.js";
+import { LAYOUT_FIX, credentialProxyLayoutProblems, enforceLayout, layoutMode, systemLayoutProblems } from "./gas_layout.js";
 import { productionGuard } from "./gas_profile.js";
 
 const GAS = 990;
+const CRED = 985;
 const DESK = 1000;
 
 const dir = (uid = 0, mode = 0o755) => ({ type: "dir", uid, mode });
@@ -39,6 +40,8 @@ function installed() {
     "/etc/gas/ledger-key.auth": file(GAS, 0o600),
     "/etc/gas/ledger-key.pub.pem": file(),
     "/etc/gas/defenseclaw.token": file(0, 0o640),
+    "/etc/gas/github-app.pem": file(CRED, 0o600),
+    "/etc/gas/catalog.json": file(),
     "/var": dir(),
     "/var/lib": dir(),
     "/var/lib/gas": dir(GAS, 0o700),
@@ -48,6 +51,8 @@ function installed() {
     "/run": dir(),
     "/run/gas-sandbox": dir(GAS, 0o755),
     "/run/gas-approver": dir(980, 0o755),
+    "/run/gas-cred": dir(CRED, 0o711),
+    "/run/gas-cred/ticket.sock": file(CRED, 0o660),
     "/home": dir(),
     "/home/test": dir(DESK, 0o750),
   };
@@ -66,11 +71,22 @@ const ENV = {
 const PASSWD = [
   "root:x:0:0:root:/root:/bin/bash",
   "gas-approver:x:980:980::/nonexistent:/usr/sbin/nologin",
+  "gas-cred:x:985:985::/nonexistent:/usr/sbin/nologin",
   "gas:x:990:990::/var/lib/gas:/usr/sbin/nologin",
   "test:x:1000:1000::/home/test:/bin/bash",
 ].join("\n");
 
-function host({ files = installed(), uid = GAS, execPath = "/opt/gas/bin/node", platform = "linux" } = {}) {
+const GROUP = ["root:x:0:", "gas-approver:x:980:", "gas-cred:x:985:", "gas:x:990:gas-cred", "test:x:1000:"].join("\n");
+
+const PROXY_ENV = {
+  GATEWAY_UID: String(GAS),
+  CREDENTIAL_TICKET_SOCK: "/run/gas-cred/ticket.sock",
+  CREDENTIAL_TICKET_GID: String(GAS),
+  GITHUB_APP_PRIVATE_KEY_FILE: "/etc/gas/github-app.pem",
+  CATALOG_PATH: "/etc/gas/catalog.json",
+};
+
+function host({ files = installed(), uid = GAS, execPath = "/opt/gas/bin/node", platform = "linux", group = GROUP } = {}) {
   const entries = new Map(Object.entries(files));
   const stat = (e) => ({ uid: e.uid, mode: e.mode, isDirectory: () => e.type === "dir", isSymbolicLink: () => e.type === "link" });
   return {
@@ -87,6 +103,7 @@ function host({ files = installed(), uid = GAS, execPath = "/opt/gas/bin/node", 
     },
     realpath: (p) => (entries.get(p)?.type === "link" ? entries.get(p).target : entries.has(p) ? p : null),
     passwd: () => PASSWD,
+    group: () => group,
     stateRoot: (db, env) => env.AXIS_STATE_ROOT || db.replace(/\.db$/, ".state"),
   };
 }
@@ -95,6 +112,12 @@ function problems(change = () => {}, { env = ENV, ...opts } = {}) {
   const files = installed();
   change(files);
   return systemLayoutProblems(env, host({ files, ...opts }));
+}
+
+function proxyProblems(change = () => {}, { env = PROXY_ENV, uid = CRED, ...opts } = {}) {
+  const files = installed();
+  change(files);
+  return credentialProxyLayoutProblems(env, host({ files, uid, ...opts }));
 }
 
 const some = (list, re) => assert.ok(list.some((p) => re.test(p)), `expected ${re} in ${JSON.stringify(list, null, 2)}`);
@@ -156,6 +179,57 @@ test("secrets the gateway reads cannot be read by anyone else", () => {
 test("tool commands run in the microVM, through a socket only services could plant", () => {
   some(problems(() => {}, { env: { ...ENV, SANDBOX_SOCKET: "" } }), /SANDBOX_SOCKET unset/);
   some(problems((f) => { f["/run/gas-sandbox"] = dir(DESK, 0o755); }), /SANDBOX_SOCKET: \/run\/gas-sandbox is owned by login uid 1000/);
+});
+
+test("the gateway refuses a ticket socket its own account owns; a proxy not running yet is fine", () => {
+  const env = { ...ENV, GATEWAY_CREDENTIAL_PROXY: "http://127.0.0.1:13410", GATEWAY_CREDENTIAL_TICKET_SOCK: "/run/gas-cred/ticket.sock" };
+  assert.deepEqual(problems(() => {}, { env }), []);
+  some(problems((f) => { f["/run/gas-cred"] = dir(GAS, 0o711); }, { env }), /\/run\/gas-cred is this gateway's own/);
+  some(problems((f) => { f["/run/gas-cred/ticket.sock"] = file(GAS, 0o660); }, { env }), /ticket\.sock is this gateway's own/);
+  some(problems((f) => { f["/run/gas-cred"] = dir(DESK, 0o755); }, { env }), /owned by login uid 1000/);
+  assert.deepEqual(
+    problems((f) => {
+      delete f["/run/gas-cred"];
+      delete f["/run/gas-cred/ticket.sock"];
+    }, { env }),
+    [],
+  );
+});
+
+test("the installed credential proxy: its own key and socket, and a ticket group of the gateway alone", () => {
+  assert.deepEqual(proxyProblems(), []);
+});
+
+test("the credential proxy refuses the gateway's account and a login account", () => {
+  some(proxyProblems(() => {}, { uid: GAS }), /running as the gateway's account \(uid 990\)/);
+  some(proxyProblems(() => {}, { uid: DESK }), /running as test, a login account/);
+  some(proxyProblems(() => {}, { env: { ...PROXY_ENV, GATEWAY_UID: "" } }), /GATEWAY_UID unset/);
+});
+
+test("the credential proxy refuses an App key or catalog another account could read or change", () => {
+  some(proxyProblems((f) => { f["/etc/gas/github-app.pem"] = file(GAS, 0o600); }), /GITHUB_APP_PRIVATE_KEY_FILE: .* owned by uid 990, not this account/);
+  some(proxyProblems((f) => { f["/etc/gas/github-app.pem"] = file(CRED, 0o640); }), /GITHUB_APP_PRIVATE_KEY_FILE: .* open to group or others/);
+  some(proxyProblems((f) => { f["/etc/gas/github-app.pem"] = link("/home/test/app.pem", CRED); }), /github-app\.pem is a link/);
+  some(proxyProblems((f) => { f["/etc/gas"] = dir(DESK); }), /GITHUB_APP_PRIVATE_KEY_FILE: \/etc\/gas is owned by uid 1000/);
+  some(proxyProblems((f) => { f["/etc/gas/catalog.json"] = file(DESK); }), /CATALOG_PATH: .* owned by uid 1000/);
+});
+
+test("the credential proxy refuses a socket directory others could change, and a ticket group wider than the gateway", () => {
+  some(proxyProblems((f) => { f["/run/gas-cred"] = dir(DESK, 0o755); }), /CREDENTIAL_TICKET_SOCK: \/run\/gas-cred is owned by uid 1000/);
+  some(proxyProblems((f) => { f["/run/gas-cred"] = dir(CRED, 0o733); }), /CREDENTIAL_TICKET_SOCK: .* writable by group or others/);
+  some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_SOCK: "" } }), /CREDENTIAL_TICKET_SOCK unset/);
+  some(proxyProblems(() => {}, { group: GROUP.replace("gas:x:990:gas-cred", "gas:x:990:gas-cred,test") }), /test is in group gas, so it could ask for tickets/);
+  some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_GID: "1000" } }), /test is in group test/);
+  some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_GID: "" } }), /CREDENTIAL_TICKET_GID unset/);
+});
+
+test("the credential proxy under GAS_LAYOUT=user warns about the App key; under system it refuses with the fix", () => {
+  const lines = [];
+  const proxy = { component: "credential-proxy", checks: credentialProxyLayoutProblems, exposes: "change GAS code and read the GitHub App key" };
+  enforceLayout({ ...proxy, env: { GAS_LAYOUT: "user" }, io: host({ uid: DESK }), log: (m) => lines.push(m) });
+  assert.match(lines.join("\n"), /\[credential-proxy\] GAS_LAYOUT=user: unprotected\. Anything running as test can change GAS code and read the GitHub App key/);
+  assert.equal(enforceLayout({ ...proxy, env: PROXY_ENV, io: host({ uid: CRED }), log: () => {} }).layout, "system");
+  assert.throws(() => enforceLayout({ ...proxy, env: PROXY_ENV, io: host({ uid: GAS }) }), (e) => /running as the gateway's account/.test(e.message) && e.message.includes(LAYOUT_FIX));
 });
 
 test("the system layout is Linux only", () => {

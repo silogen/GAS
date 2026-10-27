@@ -5,8 +5,9 @@
 // GAS_LAYOUT: who can change what the gateway runs.
 //   system (default)  the installed services (platforms/halo/install_service_accounts.sh):
 //                     code, Node and policies owned by root, the ledger owned by the
-//                     gateway's own account, tool commands in the session microVM.
-//                     Nothing running as the desk user can change any of it.
+//                     gateway's own account, the GitHub App key by the credential
+//                     proxy's, tool commands in the session microVM. Nothing
+//                     running as the desk user can change or read any of it.
 //   user              the single-user layout of a checkout (development, laptops,
 //                     test scripts). The desk user can change GAS code, policies and
 //                     the ledger; the gateway says so at start and records it.
@@ -60,6 +61,7 @@ export function hostIo() {
     readdir: safe(readdirSync),
     realpath: safe(realpathSync),
     passwd: () => safe(readFileSync)("/etc/passwd")?.toString("utf8") ?? "",
+    group: () => safe(readFileSync)("/etc/group")?.toString("utf8") ?? "",
     uidMin: loginUidMin(safe(readFileSync)("/etc/login.defs")?.toString("utf8") ?? ""),
     stateRoot: stateRootFromAuditDb,
   };
@@ -88,12 +90,38 @@ class Problems {
   }
 }
 
-function account(io, uid) {
+function passwdEntries(io) {
+  const out = [];
   for (const line of io.passwd().split("\n")) {
     const f = line.split(":");
-    if (f.length >= 7 && Number(f[2]) === uid) return { name: f[0], shell: f[6].trim() };
+    if (f.length >= 7) out.push({ name: f[0], uid: Number(f[2]), gid: Number(f[3]), shell: f[6].trim() });
   }
-  return null;
+  return out;
+}
+
+function account(io, uid) {
+  return passwdEntries(io).find((e) => e.uid === uid) ?? null;
+}
+
+/** Not root and not a login account: a service account of its own. */
+function serviceAccount(io, uid, role, out) {
+  if (uid === 0) return out.add(`running as root; the ${role} runs as its own service account`);
+  const who = account(io, uid);
+  if (!who) out.add(`uid ${uid} has no /etc/passwd entry`);
+  else if (!NOLOGIN.has(who.shell)) out.add(`running as ${who.name}, a login account (shell ${who.shell})`);
+}
+
+/** This stack and the Node running it are root's; returns the stack's real path. */
+function codeAndNode(io, out) {
+  const code = io.realpath(io.codeRoot) ?? io.codeRoot;
+  rootOnlyPath(io, code, "code", out);
+  rootOnlyPath(io, io.execPath, "node", out);
+  return code;
+}
+
+function idSetting(value) {
+  const v = String(value ?? "").trim();
+  return /^\d+$/.test(v) ? Number(v) : null;
 }
 
 /** Every directory above `path` is root's and only root can write it. */
@@ -173,7 +201,7 @@ function ownedPrivate(io, p, uid, what, out, { dir = false } = {}) {
   if (!st) return out.add(`${what}: ${p} is missing`);
   if (st.isSymbolicLink()) return out.add(`${what}: ${p} is a link`);
   if (dir && !st.isDirectory()) return out.add(`${what}: ${p} is not a directory`);
-  if (st.uid !== uid) out.add(`${what}: ${p} is owned by uid ${st.uid}, not this gateway (uid ${uid})`);
+  if (st.uid !== uid) out.add(`${what}: ${p} is owned by uid ${st.uid}, not this account (uid ${uid})`);
   if (st.mode & 0o077) out.add(`${what}: ${p} is open to group or others (${octal(st.mode)})`);
 }
 
@@ -185,6 +213,50 @@ function socketDir(io, socketPath, uid, what, out) {
   if (!st) return out.add(`${what}: ${dir} is missing`);
   if (st.uid !== 0 && st.uid !== uid && st.uid >= io.uidMin) out.add(`${what}: ${dir} is owned by login uid ${st.uid}`);
   if (st.mode & 0o022) out.add(`${what}: ${dir} is writable by group or others (${octal(st.mode)})`);
+}
+
+/**
+ * The credential proxy's ticket socket: its directory belongs to another
+ * service account, so the proxy, and the App key it reads, are not this one's.
+ * A proxy that is not running (no directory yet) only means no publish.
+ */
+function proxySocketDir(io, socketPath, uid, what, out) {
+  const sock = resolve(socketPath);
+  const dir = dirname(sock);
+  ancestorsRootOnly(io, dir, what, out);
+  const st = io.lstat(dir);
+  if (!st) return;
+  if (st.uid === uid) out.add(`${what}: ${dir} is this gateway's own (uid ${uid}); the proxy runs under its own account`);
+  else if (st.uid >= io.uidMin) out.add(`${what}: ${dir} is owned by login uid ${st.uid}`);
+  if (st.mode & 0o022) out.add(`${what}: ${dir} is writable by group or others (${octal(st.mode)})`);
+  if (io.lstat(sock)?.uid === uid) out.add(`${what}: ${sock} is this gateway's own (uid ${uid})`);
+}
+
+/** This account's own socket: nobody but it and root could replace it. */
+function ownSocketDir(io, socketPath, uid, what, out) {
+  const dir = dirname(resolve(socketPath));
+  ancestorsRootOnly(io, dir, what, out);
+  const st = io.lstat(dir);
+  if (!st) return out.add(`${what}: ${dir} is missing`);
+  if (st.uid !== 0 && st.uid !== uid) out.add(`${what}: ${dir} is owned by uid ${st.uid}, not this account (uid ${uid})`);
+  if (st.mode & 0o022) out.add(`${what}: ${dir} is writable by group or others (${octal(st.mode)})`);
+}
+
+/** Group `gid` has no account outside `allowed`, as a member or as its primary group. */
+function groupOnly(io, gid, allowed, what, out) {
+  const users = passwdEntries(io);
+  const entry = io
+    .group()
+    .split("\n")
+    .map((line) => line.split(":"))
+    .find((f) => f.length >= 4 && Number(f[2]) === gid);
+  if (!entry) return out.add(`${what}: no group has gid ${gid}`);
+  const names = new Set(entry[3].split(",").map((n) => n.trim()).filter(Boolean));
+  for (const u of users) if (u.gid === gid) names.add(u.name);
+  for (const name of names) {
+    const u = users.find((e) => e.name === name);
+    if (!u || !allowed.has(u.uid)) out.add(`${what}: ${name} is in group ${entry[0]}, so it could ask for tickets`);
+  }
 }
 
 function catalogPin(path) {
@@ -217,15 +289,8 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
   if (io.platform !== "linux") return [`the system layout is Linux only (this is ${io.platform})`];
   const out = new Problems();
   const uid = io.uid;
-  if (uid === 0) out.add("running as root; the gateway runs as its own service account");
-  else {
-    const who = account(io, uid);
-    if (!who) out.add(`uid ${uid} has no /etc/passwd entry`);
-    else if (!NOLOGIN.has(who.shell)) out.add(`running as ${who.name}, a login account (shell ${who.shell})`);
-  }
-  const code = io.realpath(io.codeRoot) ?? io.codeRoot;
-  rootOnlyPath(io, code, "code", out);
-  rootOnlyPath(io, io.execPath, "node", out);
+  serviceAccount(io, uid, "gateway", out);
+  const code = codeAndNode(io, out);
   for (const [what, p] of configPaths(env)) {
     const real = io.realpath(p) ?? resolve(p);
     if (!inside(real, code)) rootOnlyPath(io, real, what, out);
@@ -240,6 +305,42 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
   else socketDir(io, sandbox, uid, "SANDBOX_SOCKET", out);
   const approver = String(env.APPROVER_GATEWAY_SOCKET || "").trim();
   if (approver) socketDir(io, approver, uid, "APPROVER_GATEWAY_SOCKET", out);
+  const tickets = String(env.GATEWAY_CREDENTIAL_TICKET_SOCK || "").trim();
+  if (tickets) proxySocketDir(io, tickets, uid, "GATEWAY_CREDENTIAL_TICKET_SOCK", out);
+  return out.list;
+}
+
+/**
+ * The credential proxy as install_service_accounts.sh runs it (gas-cred): only
+ * its account and root can read the App key or replace its ticket socket, and
+ * no account but the gateway's shares the socket's group.
+ */
+export function credentialProxyLayoutProblems(env = process.env, io = hostIo()) {
+  if (io.platform !== "linux") return [`the system layout is Linux only (this is ${io.platform})`];
+  const out = new Problems();
+  const uid = io.uid;
+  serviceAccount(io, uid, "credential proxy", out);
+  const gateway = idSetting(env.GATEWAY_UID);
+  if (gateway === null) out.add("GATEWAY_UID unset: the ticket socket is for the gateway's account");
+  else if (gateway === uid) out.add(`running as the gateway's account (uid ${uid}), which could then read the App key`);
+  const code = codeAndNode(io, out);
+  const catalog = String(env.CATALOG_PATH || "").trim();
+  if (catalog) {
+    const real = io.realpath(catalog) ?? resolve(catalog);
+    if (!inside(real, code)) rootOnlyPath(io, real, "CATALOG_PATH", out);
+  }
+  const key = String(env.GITHUB_APP_PRIVATE_KEY_FILE || "").trim();
+  if (!key) out.add("GITHUB_APP_PRIVATE_KEY_FILE unset");
+  else {
+    ancestorsRootOnly(io, resolve(key), "GITHUB_APP_PRIVATE_KEY_FILE", out);
+    ownedPrivate(io, resolve(key), uid, "GITHUB_APP_PRIVATE_KEY_FILE", out);
+  }
+  const sock = String(env.CREDENTIAL_TICKET_SOCK || "").trim();
+  if (!sock) out.add("CREDENTIAL_TICKET_SOCK unset: the gateway could not find the ticket socket");
+  else ownSocketDir(io, sock, uid, "CREDENTIAL_TICKET_SOCK", out);
+  const gid = idSetting(env.CREDENTIAL_TICKET_GID);
+  if (gid === null) out.add("CREDENTIAL_TICKET_GID unset: the gateway's account could not open the ticket socket");
+  else groupOnly(io, gid, new Set([uid, gateway]), "CREDENTIAL_TICKET_GID", out);
   return out.list;
 }
 
@@ -247,17 +348,27 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
  * At a gateway's start. GAS_LAYOUT=user runs with a warning; otherwise an
  * unprotected layout refuses. `userOnly` entry points (the stdio tool plane,
  * the standalone inference proxy) run as the desk user by design, so they
- * only run with GAS_LAYOUT=user. Returns the axis.gateway.layout fields.
+ * only run with GAS_LAYOUT=user. `checks` is the component's own list
+ * (credentialProxyLayoutProblems for the proxy) and `exposes` what the warning
+ * names. Returns the axis.gateway.layout fields.
  */
-export function enforceLayout({ env = process.env, component = "gateway", userOnly = false, io = hostIo(), log = (m) => console.error(m) } = {}) {
+export function enforceLayout({
+  env = process.env,
+  component = "gateway",
+  userOnly = false,
+  checks = systemLayoutProblems,
+  exposes = "change GAS code, policies and this ledger",
+  io = hostIo(),
+  log = (m) => console.error(m),
+} = {}) {
   const mode = layoutMode(env);
   if (mode === null) throw new Error(`[${component}] GAS_LAYOUT must be system or user; got ${JSON.stringify(env.GAS_LAYOUT)}`);
   const record = { layout: mode, uid: io.uid, code_root: io.codeRoot };
   if (mode === LAYOUT.user) {
     const who = io.uid === null ? "this user" : account(io, io.uid)?.name || `uid ${io.uid}`;
     log(
-      `[${component}] GAS_LAYOUT=user: unprotected. Anything running as ${who} can change GAS code, ` +
-        "policies and this ledger. Outside development, run the installed services.",
+      `[${component}] GAS_LAYOUT=user: unprotected. Anything running as ${who} can ${exposes}. ` +
+        "Outside development, run the installed services.",
     );
     return record;
   }
@@ -267,7 +378,7 @@ export function enforceLayout({ env = process.env, component = "gateway", userOn
         "the installed services run the unified gateway",
     );
   }
-  const problems = systemLayoutProblems(env, io);
+  const problems = checks(env, io);
   if (problems.length) {
     throw new Error(`[${component}] refusing to start unprotected:\n  - ${problems.join("\n  - ")}\nTo fix: ${LAYOUT_FIX}.`);
   }

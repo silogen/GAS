@@ -167,6 +167,9 @@ is a refusal, not a rewrite. Fetch and push use
 key still sits in the Node heap after load; a mode-600 file is a reduction,
 not elimination. After this path is live, revoke any standing PAT in GitHub,
 CI, and this box — deleting the injection site does not revoke the credential.
+From a checkout, `GAS_LAYOUT=user node scripts/credential_proxy_server.mjs`
+runs the proxy as the desk user, so everything running as that user can read
+the key. The installed services run it as its own account (below).
 
 **Ledger checkpoints and the witness.** Required by `GAS_PROFILE=production`,
 off otherwise. The ledger signs checkpoints of its authority log, events and
@@ -194,11 +197,18 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
+With a GitHub App, the credential proxy runs as `gas-cred`. Its key moves to
+`/etc/gas/github-app.pem`, which neither the desk user nor the gateway's
+account can read, and only the gateway's group can open its ticket socket. The
+proxy refuses to start as the gateway's account, with a key or socket
+directory another account could change, or with anyone but the gateway in that
+group.
 `--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6): the old path
 is left with a tombstone that a gateway refuses to open. Auditors in the
 `gas-audit` group read `/var/lib/gas-audit/audit.db`, a snapshot the gateway

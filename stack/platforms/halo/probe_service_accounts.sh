@@ -5,7 +5,8 @@
 
 # probe_service_accounts.sh — run as the desk user (not root) once
 # install_service_accounts.sh has the services up. Everything a process running
-# as the desk user must not reach, then what it still needs. Exit 1 on any FAIL.
+# as the desk user must not reach (with a GitHub App installed, also the App key
+# and the credential proxy's tickets), then what it still needs. Exit 1 on any FAIL.
 #
 #   [GAS_PORT=13400] bash stack/platforms/halo/probe_service_accounts.sh
 set -uo pipefail
@@ -27,7 +28,7 @@ fi
 
 echo "== files =="
 for f in /var/lib/gas/audit.db /var/lib/gas/audit.db-wal /var/lib/gas/audit.wallet.json \
-         /etc/gas/gateway.env /etc/gas/ledger-key.auth /etc/gas/defenseclaw.token; do
+         /etc/gas/gateway.env /etc/gas/ledger-key.auth /etc/gas/defenseclaw.token /etc/gas/github-app.pem; do
   denied "cannot read $f" head -c1 "$f"
 done
 for d in /var/lib/gas /var/lib/gas/audit.state /var/lib/gas/sandbox /var/lib/gas-policy; do
@@ -47,11 +48,12 @@ if ! command -v python3 >/dev/null && ! command -v node >/dev/null; then
 else
   denied "cannot connect to the sandbox helper" connect /run/gas-sandbox/helper.sock
   [ ! -S /run/gas-approver/gateway.sock ] || denied "cannot connect to the approver's gateway socket" connect /run/gas-approver/gateway.sock
+  [ ! -S /run/gas-cred/ticket.sock ] || denied "cannot connect to the credential proxy's ticket socket" connect /run/gas-cred/ticket.sock
 fi
 
 echo "== processes =="
 running=0
-for user in gas gas-policy gas-approver; do
+for user in gas gas-policy gas-approver gas-cred; do
   for pid in $(pgrep -u "$user" 2>/dev/null); do
     running=1
     name="$user/$(cat "/proc/$pid/comm" 2>/dev/null || echo "?") ($pid)"
@@ -73,6 +75,28 @@ else
 fi
 if pgrep -u "$(id -un)" -f firecracker >/dev/null 2>&1; then bad "a Firecracker VMM runs as $(id -un)"
 else ok "no Firecracker VMM runs as $(id -un)"; fi
+
+if [ -e /etc/systemd/system/gas-cred.service ]; then
+  echo "== credential proxy =="
+  key="$(stat -c '%U %a' /etc/gas/github-app.pem 2>/dev/null)"
+  [ "$key" = "gas-cred 600" ] && ok "the App key is gas-cred's alone (0600)" || bad "the App key is ${key:-missing}"
+  if id -nG gas 2>/dev/null | tr ' ' '\n' | grep -qx gas-cred; then bad "gas is in group gas-cred"
+  else ok "gas, the gateway's account, is not in group gas-cred"; fi
+  if id -nG | tr ' ' '\n' | grep -qx gas; then bad "$(id -un) is in group gas, so it could ask for tickets"
+  else ok "$(id -un) is not in group gas"; fi
+  sock="$(stat -c '%U %G %a' /run/gas-cred/ticket.sock 2>/dev/null)"
+  [ "$sock" = "gas-cred gas 660" ] && ok "the ticket socket is gas-cred's, open to group gas only" || bad "the ticket socket is ${sock:-missing}"
+  proxy_pid="$(pgrep -f '/opt/gas/stack/scripts/credential_proxy_server.mjs' | head -1)"
+  if [ -n "$proxy_pid" ]; then
+    [ "$(ps -o user= -p "$proxy_pid" | tr -d ' ')" = gas-cred ] && ok "the credential proxy runs as gas-cred from /opt/gas" \
+      || bad "the credential proxy runs as $(ps -o user= -p "$proxy_pid")"
+  elif systemctl is-active --quiet gas-cred.service; then ok "gas-cred.service runs (its process is hidden from $(id -un))"
+  else bad "gas-cred.service is not running"; fi
+  cred_port="$(sed -n 's/^CREDENTIAL_PROXY_PORT=//p' /etc/gas/credential-proxy.env 2>/dev/null)"
+  code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' -u tkt_probe:x \
+    "http://127.0.0.1:${cred_port:-13410}/tls/github.com/probe/probe.git/info/refs?service=git-receive-pack")"
+  [ "$code" = 401 ] && ok "the git hop refuses a made-up ticket" || bad "the git hop answered a made-up ticket with ${code:-nothing}"
+fi
 
 echo "== what the desk user still needs =="
 allowed "can read the /mcp token (gas-users; log in again after the install)" head -c1 /etc/gas/mcp-token
