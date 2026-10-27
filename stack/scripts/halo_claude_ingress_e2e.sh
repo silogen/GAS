@@ -15,7 +15,7 @@
 #      next is held at ReadOnly although GATEWAY_APPROVER would grant it.
 #      (Read in a Testing turn because Halo's AXIS 0.3.5 runs only the
 #      ExecuteLocal policy: it rejects the ReadOnly policy's
-#      workspace_read_only and does not expand WriteCapable's {deploy}.)
+#      workspace_read_only.)
 #   B  outside content: the agent asks a stand-in Q&A MCP server
 #      (scripts/fake_qa_mcp.mjs), registered with the gateway (GAS_MCP_SERVERS)
 #      and so reached as mcp__axis__qa__ask. The clean answer reaches the model
