@@ -99,7 +99,10 @@ mod tests {
     use tokio::net::UnixListener;
 
     async fn pair() -> (UnixStream, UnixStream, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("hfwd-{}", std::process::id()));
+        // Tests run in parallel in one process: a pid alone is not a unique dir.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hfwd-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
