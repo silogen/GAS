@@ -20,12 +20,13 @@
   gas.ps1 stop      stop the gateway (syncs leases back), the helper, DefenseClaw
   gas.ps1 e2e       two Claude Code turns in a fresh session, then check the ledger
   gas.ps1 check     what install would do; installs nothing
+  gas.ps1 uninstall stop everything and delete GAS home (the repo stays)
 
   Everything goes to $env:GAS_HOME (default $env:USERPROFILE\.gas). No step
   needs administrator rights once the Windows Hypervisor Platform is on.
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet("install", "check", "start", "stop", "status", "claude", "approve", "e2e")][string]$Command = "status",
+  [Parameter(Position = 0)][ValidateSet("install", "check", "start", "stop", "status", "claude", "approve", "e2e", "uninstall")][string]$Command = "status",
   [string]$Prompt = "",
   [string]$From = "",
   [string]$Model = "",
@@ -562,6 +563,17 @@ function Show-Status {
   }
 }
 
+# DefenseClaw leaves files whose DACL denies the owner WRITE_DAC, which
+# Remove-Item -Force cannot delete; File.Delete only needs the parent's rights.
+function Remove-Tree([string]$dir) {
+  if (-not (Test-Path $dir)) { return }
+  Get-ChildItem -LiteralPath $dir -Recurse -Force -File | ForEach-Object {
+    if ($_.IsReadOnly) { $_.IsReadOnly = $false }
+    [IO.File]::Delete($_.FullName)
+  }
+  Remove-Item -LiteralPath $dir -Recurse -Force
+}
+
 # --- main --------------------------------------------------------------------
 
 New-Item -ItemType Directory -Force -Path $GasHome, $Run, $Logs | Out-Null
@@ -579,6 +591,13 @@ switch ($Command) {
     Start-Gas $Data $session
   }
   "stop" { Stop-Gas }
+  "uninstall" {
+    Stop-Gas
+    $vr = Get-VmRoot
+    if ($vr -notlike "$GasHome*") { Remove-Tree $vr }
+    Remove-Tree $GasHome
+    Say "removed $GasHome"
+  }
   "approve" {
     $ErrorActionPreference = "Continue"
     if (-not (PidOf "approver")) { Fail "the approver is not running: gas.ps1 start" }

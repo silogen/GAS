@@ -69,6 +69,9 @@ with the AMD rules alone). `GAS_HOME` moves everything (default
 `%USERPROFILE%\.gas`); `GATEWAY_PORT` (13400) and `DEFENSECLAW_PORT` (18970)
 move the ports; `LEMON_CLASSIFY_MODE` picks the turn classifier.
 
+`gas.cmd uninstall` stops everything and deletes `%USERPROFILE%\.gas`
+(lease directories and the ledger included).
+
 Logs are in `%USERPROFILE%\.gas\logs`, the ledger in
 `%USERPROFILE%\.gas\data\audit.db`, approver decisions in
 `%USERPROFILE%\.gas\approver\decisions.jsonl`.
