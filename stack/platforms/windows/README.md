@@ -99,10 +99,10 @@ managed device; enterprise policy may forbid virtualization.
   its pipes are yours. The agent's commands, in the VM, cannot reach them.
 - **Catalog file effects are off.** The file applier needs Linux `openat2`;
   on Windows those requests are refused with `file_effects_linux_only`.
-- **The release is a preview, built by hand.** `windows-v0.1.0` is a GitHub
-  prerelease packed with `pack_release.sh` (`openvmm.exe` from OpenVMM's CI
-  build; the guest image from `install.sh`'s build on Linux), not by CI. A CI
-  build will replace it under a new tag.
+- **The release is a preview.** `windows-v0.1.0` is a GitHub prerelease. CI
+  (`.github/workflows/windows-release.yml`) builds the host tools, with
+  `openvmm.exe` from OpenVMM's CI build; the guest image is `install.sh`'s
+  build on Linux, attached by hand.
 - **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.

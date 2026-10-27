@@ -281,7 +281,8 @@ Still open:
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
    tools and guest image and pins them in `artifacts.json`. `windows-v0.1.0`
-   is a GitHub prerelease packed by hand; CI does not build it yet.
+   is a GitHub prerelease: CI builds the host tools, the guest image is
+   attached by hand.
    `openvmm.exe` comes from OpenVMM's CI build (OpenVMM publishes no Windows
    binary).
 6. **One machine.** All of this ran on one laptop. Not yet tried: another
