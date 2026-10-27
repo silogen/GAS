@@ -140,3 +140,47 @@ test("bindLease overwrites a forged campaign claim with the lease row's campaign
   assert.equal(id.lineage.campaign_id, "lease-root");
   assert.equal(id.lineage.claimed_campaign_id, "forged-other-tree");
 });
+
+test("forCall: the call's lineage is its own; sequence numbers and the mismatch record are the session's", () => {
+  const session = new SessionIdentity({ AXIS_USER: "alice", AXIS_SESSION: "s-call" });
+  session.bindLease({ lease_id: "L-A", parent_lease_id: "L-ROOT", lease_epoch: 1, envelope: "WriteCapable", egress: ["git"] });
+  const call = session.forCall();
+  session.bindLease({ lease_id: "L-B", parent_lease_id: "L-ROOT", lease_epoch: 1, envelope: "ReadOnly", egress: [] });
+  assert.equal(call.lineage.lease_id, "L-A");
+  assert.equal(call.lineage.envelope, "WriteCapable");
+  assert.deepEqual(call.lineage.egress, ["git"]);
+
+  call.bindLease({ lease_id: "L-C", parent_lease_id: "L-ROOT", lease_epoch: 2 });
+  assert.equal(session.lineage.lease_id, "L-B");
+
+  assert.equal(call.nextSeq(), 0);
+  assert.equal(session.nextSeq(), 1);
+  assert.equal(call.session, session.session);
+  assert.equal(call.campaignMismatchKeys, session.campaignMismatchKeys);
+  assert.ok(call instanceof SessionIdentity);
+});
+
+test("snapshotLineage / restoreLineage round-trips the process holder", () => {
+  const id = new SessionIdentity({
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: "lease-root",
+    AXIS_NODE_ID: "node-root",
+  });
+  id.bindLease({
+    lease_id: "lease-child",
+    parent_lease_id: "lease-root",
+    lease_epoch: 1,
+    envelope: "ExecuteLocal",
+  });
+  const snap = id.snapshotLineage();
+  id.bindLease({
+    lease_id: "other",
+    parent_lease_id: "lease-root",
+    lease_epoch: 2,
+    envelope: "ReadOnly",
+  });
+  assert.equal(id.lineage.lease_id, "other");
+  id.restoreLineage(snap);
+  assert.equal(id.lineage.lease_id, "lease-child");
+  assert.equal(id.lineage.envelope, "ExecuteLocal");
+});

@@ -88,4 +88,4 @@ rules:
     severity: MEDIUM
     action: require_approval
     match:
-      regex: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)(?=\s|$)|filter-branch\b|filter-repo\b)'
+      regex: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease(?:=\S*)?)?|-[A-Za-z]*f[A-Za-z]*|\+\S+)(?=\s|$)|filter-branch\b|filter-repo\b)'

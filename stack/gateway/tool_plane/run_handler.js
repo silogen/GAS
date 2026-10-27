@@ -177,7 +177,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   destFetch?: (ticket: string, ctx: object) => Promise<object>,
  *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
+ *   resultBodies?: boolean,
  * }} args
+ *   resultBodies false returns exit and hashes to the agent, not the output.
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
@@ -205,6 +207,7 @@ export async function handleRun({
   destFetch = null,
   issueTicket = null,
   syncLease = null,
+  resultBodies = true,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
@@ -212,6 +215,7 @@ export async function handleRun({
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
+    ingress: identity.taint?.digests ?? [],
   });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;
@@ -518,7 +522,7 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result),
+      mcpText: formatToolResult(result, { bodies: resultBodies }),
     };
   }
 
@@ -650,7 +654,7 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result),
+      mcpText: formatToolResult(result, { bodies: resultBodies }),
     };
   }
 
@@ -688,6 +692,6 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: formatToolResult(result),
+    mcpText: formatToolResult(result, { bodies: resultBodies }),
   };
 }

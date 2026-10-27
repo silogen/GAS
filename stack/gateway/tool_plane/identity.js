@@ -79,6 +79,29 @@ export class SessionIdentity {
     this.seq = 0;
     this.catalogAdmit = null;
     this.harness = null;
+    this.campaignMismatchKeys = new Set();
+    // Untrusted content the model has seen this session (the unified gateway's
+    // ingress screen). null until a tool result taints the session.
+    this.taint = null;
+  }
+
+  /** This session as one tool call sees it. The lineage is the call's own, so
+   *  a catalog bind for the call stays in the call, and a turn that rebinds
+   *  the session while the call waits on admission, the broker or AXIS does
+   *  not change which lease, policy or workspace the call uses. Everything
+   *  else, sequence numbers and session start/end included, is the session's. */
+  forCall() {
+    const session = this;
+    const call = Object.create(session);
+    call.lineage = {
+      ...session.lineage,
+      egress: Array.isArray(session.lineage.egress) ? [...session.lineage.egress] : [],
+    };
+    call.lineageBound = session.lineageBound;
+    call.nextSeq = () => session.nextSeq();
+    call.start = () => session.start();
+    call.end = () => session.end();
+    return call;
   }
 
   /** Bind a broker start/lookup return. Does not mint. */
@@ -110,6 +133,26 @@ export class SessionIdentity {
     }
     this.lineage.network_mode = networkModeForEgress(this.lineage.egress);
     this.lineageBound = true;
+  }
+
+  /** Process holder snapshot. Catalog bind is for the call, then restore. */
+  snapshotLineage() {
+    return {
+      lineageBound: this.lineageBound,
+      lineage: {
+        ...this.lineage,
+        egress: Array.isArray(this.lineage.egress) ? [...this.lineage.egress] : [],
+      },
+    };
+  }
+
+  restoreLineage(snap) {
+    if (!snap) return;
+    this.lineageBound = snap.lineageBound;
+    this.lineage = {
+      ...snap.lineage,
+      egress: Array.isArray(snap.lineage.egress) ? [...snap.lineage.egress] : [],
+    };
   }
 
   /** D1 references stamped on every axis.toolcall. */

@@ -2,39 +2,66 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The connector's admission engine, from ADMISSION_ENGINE, ADMISSION_MODE and
-// ADMISSION_RULES, at startup. A setting that cannot be used stops the
-// connector, rather than turning into a per-call surprise.
+// The connector's policy authority, from GAS_POLICY_AUTHORITY and that
+// authority's own settings, at startup. Exactly one authority judges every
+// call and its verdict is enforced; the other is not loaded, not asked and not
+// recorded. A setting that cannot be used stops the connector, rather than
+// turning into a per-call surprise. The default is DefenseClaw, so a machine
+// without it does not start until it is set up or another authority is named.
+//
+//   defenseclaw  (default) Cisco DefenseClaw decides. DEFENSECLAW_URL,
+//                DEFENSECLAW_TOKEN_FILE (required), DEFENSECLAW_TIMEOUT_MS,
+//                DEFENSECLAW_VERSION, DEFENSECLAW_ROUTE
+//   amd          the AMD rules decide, in process. ADMISSION_RULES (default
+//                platforms/halo/admission-rules.yaml)
+//   none         no policy check: only the lease and AXIS stop a call. For
+//                tests that exercise the planes without a policy.
+//
+// ADMISSION_ENGINE and ADMISSION_MODE, which this replaced, stop the connector
+// when set, so an old configuration cannot silently change meaning.
 
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AmdRulesAdmission } from "./amd_rules.js";
+import { DefenseClawAdmission, ROUTES, tokenInTheClear } from "./defenseclaw.js";
 
-export const ADMISSION_ENGINES = Object.freeze(["none", "amd"]);
+export const POLICY_AUTHORITIES = Object.freeze(["defenseclaw", "amd", "none"]);
+export const DEFAULT_AUTHORITY = "defenseclaw";
+const REPLACED = Object.freeze(["ADMISSION_ENGINE", "ADMISSION_MODE"]);
 export const DEFAULT_RULES = fileURLToPath(new URL("../../platforms/halo/admission-rules.yaml", import.meta.url));
 
 /** True if an AXIS_POLICY value names a file rather than a built-in policy. */
 const looksLikePath = (v) => v.includes("/") || /\.ya?ml$/i.test(v);
 
 /**
- * @returns {{ engine: object|null, mode: "observe"|"enforce" }} engine is null
- *   for ADMISSION_ENGINE=none
+ * @returns {{ name: string, engine: object|null, mode: "enforce" }}
+ *   name is the authority; engine is null only for GAS_POLICY_AUTHORITY=none
  * @throws {Error} naming every setting that cannot be used
  */
 export function admissionFromEnv(env = process.env, opts = {}) {
-  const name = (env.ADMISSION_ENGINE || "none").trim();
-  const mode = (env.ADMISSION_MODE || "observe").trim();
-  const rulesPath = env.ADMISSION_RULES || DEFAULT_RULES;
-  const problems = [];
-  if (!ADMISSION_ENGINES.includes(name)) {
-    problems.push(
-      `ADMISSION_ENGINE=${name} is not one of ${ADMISSION_ENGINES.join(", ")}. ` +
-        `DefenseClaw is not a connector engine: it runs only behind the optional Claude Code hook.`,
-    );
+  const name = (env.GAS_POLICY_AUTHORITY || DEFAULT_AUTHORITY).trim();
+  const mode = "enforce";
+  const problems = REPLACED.filter((k) => env[k] !== undefined).map(
+    (k) => `${k} is no longer read: GAS_POLICY_AUTHORITY (${POLICY_AUTHORITIES.join(", ")}) names the authority, and its verdict is always enforced`,
+  );
+  if (!POLICY_AUTHORITIES.includes(name)) {
+    problems.push(`GAS_POLICY_AUTHORITY=${name} is not one of ${POLICY_AUTHORITIES.join(", ")}`);
   }
-  if (!["observe", "enforce"].includes(mode)) problems.push(`ADMISSION_MODE=${mode} must be observe or enforce`);
   if (problems.length) throw new Error(`invalid admission configuration:\n  - ${problems.join("\n  - ")}`);
-  if (name === "none") return { engine: null, mode };
+  if (name === "none") return { name, engine: null, mode };
+  if (name === "defenseclaw") {
+    try {
+      return { name, engine: defenseClawFromEnv(env, mode, opts), mode };
+    } catch (e) {
+      if (env.GAS_POLICY_AUTHORITY) throw e;
+      throw new Error(
+        `${e.message}\nGAS_POLICY_AUTHORITY defaults to defenseclaw: start it with platforms/halo/start_defenseclaw.sh, ` +
+          "or name the AMD rules (GAS_POLICY_AUTHORITY=amd)",
+      );
+    }
+  }
 
+  const rulesPath = env.ADMISSION_RULES || DEFAULT_RULES;
   const axisPolicy = env.AXIS_POLICY || "";
   try {
     const engine = AmdRulesAdmission.fromFiles({
@@ -43,8 +70,46 @@ export function admissionFromEnv(env = process.env, opts = {}) {
       mode,
       ...opts,
     });
-    return { engine, mode };
+    return { name, engine, mode };
   } catch (e) {
-    throw new Error(`ADMISSION_ENGINE=amd could not load ${rulesPath}: ${e.message || e}`);
+    throw new Error(`GAS_POLICY_AUTHORITY=amd could not load ${rulesPath}: ${e.message || e}`);
   }
+}
+
+function defenseClawFromEnv(env, mode, opts) {
+  const problems = [];
+  const url = (env.DEFENSECLAW_URL || "http://127.0.0.1:18970").trim();
+  if (!/^https?:\/\/[^/]+/.test(url)) problems.push(`DEFENSECLAW_URL=${url} is not an http(s) URL`);
+  else if (tokenInTheClear(url)) {
+    problems.push(`DEFENSECLAW_URL=${url} would send the gateway token in the clear: use https, or a loopback host`);
+  }
+  const route = (env.DEFENSECLAW_ROUTE || "claudecode-hook").trim();
+  if (!ROUTES.includes(route)) problems.push(`DEFENSECLAW_ROUTE=${route} is not one of ${ROUTES.join(", ")}`);
+  const timeoutMs = Number(env.DEFENSECLAW_TIMEOUT_MS || 2000);
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    problems.push(`DEFENSECLAW_TIMEOUT_MS=${env.DEFENSECLAW_TIMEOUT_MS} must be a positive integer`);
+  }
+  let token = "";
+  const tokenFile = env.DEFENSECLAW_TOKEN_FILE || "";
+  if (!tokenFile) {
+    problems.push("GAS_POLICY_AUTHORITY=defenseclaw needs DEFENSECLAW_TOKEN_FILE, the gateway token's file");
+  } else {
+    try {
+      token = readFileSync(tokenFile, "utf8").trim();
+      if (!token) problems.push(`DEFENSECLAW_TOKEN_FILE=${tokenFile} is empty`);
+    } catch (e) {
+      problems.push(`DEFENSECLAW_TOKEN_FILE=${tokenFile} cannot be read: ${e.code || e.message}`);
+    }
+  }
+  if (problems.length) throw new Error(`invalid admission configuration:\n  - ${problems.join("\n  - ")}`);
+  return new DefenseClawAdmission({
+    url,
+    token,
+    mode,
+    route,
+    timeoutMs,
+    version: env.DEFENSECLAW_VERSION || null,
+    clientName: "deskside-connector",
+    ...opts,
+  });
 }

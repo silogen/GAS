@@ -387,6 +387,27 @@ export class SessionSandboxExecutor {
     });
   }
 
+  /** Approver stop: destroys the sandbox now, without waiting for the running
+   *  command and without sync-back, so nothing the stopped work wrote lands on
+   *  the host. The next call boots a fresh sandbox. */
+  async stop({ reason = "approver_stop" } = {}) {
+    const ready = this.ready;
+    if (!ready) return false;
+    this.ready = null;
+    let sandbox;
+    try {
+      sandbox = await ready;
+    } catch {
+      return false;
+    }
+    for (const leaseId of [...this.leases.keys()]) {
+      this.leases.delete(leaseId);
+      this.#emitRelease(sandbox, leaseId, reason, null);
+    }
+    await sandbox.close().catch((e) => this.log(`stop session sandbox: ${e.message}`));
+    return true;
+  }
+
   /** The helper tore the sandbox down (crash, idle reap) or cannot reach it.
    *  Its leases are released without sync-back; the next call boots anew. */
   async #lost(sandbox) {

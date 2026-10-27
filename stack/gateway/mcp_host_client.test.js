@@ -29,6 +29,7 @@ test("a generic MCP-over-HTTP host (gaia-class) drives the unified gateway's run
   const dir = await mkdtemp(join(tmpdir(), "mcp-host-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gaia-like-host",
@@ -74,7 +75,7 @@ test("a generic MCP-over-HTTP host (gaia-class) drives the unified gateway's run
 
 test("the /mcp tool endpoint rejects a missing/wrong bearer token (401) and bad Origin (403)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-auth-"));
-  const env = { AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"), AXIS_SESSION: "auth-test", LEMON_CLASSIFY: "off", GATEWAY_MCP_TOKEN: "right-token" };
+  const env = { GAS_POLICY_AUTHORITY: "none", AUDIT_DB: join(dir, "audit.db"), AXIS_STATE_ROOT: join(dir, "state"), AXIS_SESSION: "auth-test", LEMON_CLASSIFY: "off", GATEWAY_MCP_TOKEN: "right-token" };
   const gw = createUnifiedGateway({ env, exec: echoExec });
   await new Promise((res) => gw.httpServer.listen(0, res));
   const port = gw.httpServer.address().port;

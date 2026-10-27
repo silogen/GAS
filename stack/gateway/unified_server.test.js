@@ -33,6 +33,7 @@ async function withGateway(fn) {
   const dir = await mkdtemp(join(tmpdir(), "unified-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw",
@@ -87,6 +88,26 @@ test("inference classify sets memory and mints the turn child; tool call reuses 
     const cls = db.prepare("SELECT COUNT(*) n FROM events WHERE event='llm.turn_classified'").get();
     assert.equal(cls.n, 2);
     db.close();
+  });
+});
+
+test("ReadOnly turn caps Testing even when the selector scored it", async () => {
+  await withGateway(async ({ gw, env, dir }) => {
+    const both = await writeReplay(dir, "both.json", {
+      Investigation: { noul: 0.98 },
+      Testing: { noul: 0.91 },
+      Remediation: { noul: 0.1 },
+      Research: { noul: 0.1 },
+    });
+    env.AXIS_JEV_REPLAY = both;
+    const c = await gw.classifyRequest(newTurn("investigate and reproduce"));
+    assert.equal(c.envelope, "ReadOnly");
+    const byLabel = Object.fromEntries(
+      (gw.identity.catalogAdmit?.authorities || []).map((a) => [a.label, a]),
+    );
+    assert.equal(byLabel.Investigation?.mint, true);
+    assert.equal(byLabel.Testing?.mint, false);
+    assert.equal(byLabel.Testing?.reason, "exceeds_turn_envelope");
   });
 });
 

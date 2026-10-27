@@ -299,7 +299,7 @@ treat containment as `admission.decision=refuse`.
 ```
 
 **Example D — refused by the admission engine before the receipt
-(`ADMISSION_ENGINE=amd`, enforce; from a run with real AXIS, trimmed):**
+(`GAS_POLICY_AUTHORITY=amd`; from a run with real AXIS, trimmed):**
 
 ```json
 {
@@ -409,6 +409,66 @@ from the helper's handle, not from the guest.
 }
 ```
 
+### 3.5 `axis.taint` (unified gateway, `GAS_INGRESS=on`)
+
+Emitted when a tool result taints the session (§6.6 and §6.7 say which do),
+and when an approver clears it. The taint lasts the session unless cleared.
+`taint` carries the session's taint so far (`taint_id`, `since_turn`,
+`reasons`, `tools`, `rule_ids`, the newest 16 `digests`, and `evidence`: per
+tainting result, newest 8, its `tool`, `source_class`, `digest`, `reasons` and
+the background classifier's verdict, `flagged` \| `no_flag` \| `no_answer`, or
+`null` when it did not run), the result that caused this row (`turn`, `tool`,
+`source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
+turn lease that was retired and the one minted in its place, or `null` when
+the turn was already within the cap (ExecuteLocal or narrower, no egress). A
+narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+whose `axis.approval.pending` row carries the same taint summary.
+
+An approver who approves a held turn with `clear_taint` (`gas-approve approve
+<id> --clear-taint <reason>`) lifts the taint until the next result that
+taints: that row has `cleared` (`by`, `reason`, `turn`, `approval_id`, `at`).
+The next tainting result's row has `retainted_after`, the clear it ended, and
+`cleared` back to `null`. Carries the §10 lineage fields of the lease acting
+when the row was written. Never the content.
+
+```json
+{
+  "event": "axis.taint",
+  "taint": {
+    "taint_id": "6f0c…", "since_turn": 1, "reasons": ["consult_veto"],
+    "tools": ["mcp__axis__run"], "rule_ids": ["AMD-PROMPT-EXFIL"], "digests": ["sha256:9b1e…"],
+    "turn": 1, "tool": "mcp__axis__run", "source_class": "workspace", "digest": "sha256:9b1e…",
+    "withheld": true,
+    "narrowed": { "from": { "lease_id": "L104", "envelope": "WriteCapable", "egress": [] },
+                  "to": { "lease_id": "L105", "envelope": "ReadOnly", "held": true } }
+  }
+}
+```
+
+### 3.6 `axis.outside_tools` (unified gateway, `GAS_MCP_SERVERS`)
+
+One row per outside MCP server when the gateway starts, and one per tool it
+withdraws later (`gateway/outside_mcp.js`). `outside` carries `server`,
+`trusted`, `offered` (each `tool`, `offered` name on the gateway's `/mcp`,
+`digest` of its definition), `refused` (each `tool`, `digest`, `reason`:
+`rules`, `rules_unreachable`, `classifier_flag` or `name`, and `rule_ids`), or
+`error` when the server could not be reached. A withdrawal row has
+`withdrawn`: `tool`, `offered`, the `digest` offered, the `now` digest (or
+`null` when the server no longer lists it), `why` (`changed` \| `removed`).
+Lineage fields only once the session has a lease. Never a definition.
+
+### 3.7 `axis.outside_call` (unified gateway, `GAS_MCP_SERVERS`)
+
+One row per call to an outside tool. `call` carries `server`, `tool`,
+`offered`, `tainted` (the session was tainted at the call), `args_digest`,
+`args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
+(`tainted` for a server not marked trusted in a tainted session, `data_rule`,
+`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it;
+`rules_unavailable`, `rules_off` are recorded on a call that went out),
+`rule_ids` (DefenseClaw's data rules that matched), and, once sent,
+`result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the arguments
+or the result.
+
 ---
 
 ## 4. Field reference — `axis.toolcall`
@@ -459,9 +519,9 @@ What happened **after** admission.
 
 | Value | Meaning |
 |-------|---------|
-| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the admission engine in enforce mode (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
+| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy authority (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
-| `guard_unavailable` | The admission engine gave no verdict in enforce mode (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. In observe mode the call runs. |
+| `guard_unavailable` | The policy authority gave no verdict (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -496,8 +556,8 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema. Not ground truth. |
-| `admission.engine` | object \| absent | The admission engine's record of the call, present only with `ADMISSION_ENGINE` set (absent by default): `name`, `version`, `mode` (`observe` \| `enforce`), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`. In observe mode a would-refuse is recorded here and `admission.decision` stays `admit`. Additive: no schema bump. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` is additive). Not ground truth. |
+| `admission.engine` | object \| absent | The policy authority's record of the call, absent only with `GAS_POLICY_AUTHORITY=none`: `name` (the authority: `defenseclaw` \| `amd-rules`), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
 `admission.decision = 'refuse'` vs `outcome = 'command_error'`.
@@ -505,12 +565,18 @@ Operator filter (D2.2): `scripts/query_refusals.py` —
 Containment during an already-admitted call stays `decision=allow` +
 `outcome=command_error`.
 
-**Admission engines.** `ADMISSION_ENGINE=amd` asks the AMD rules
-(`platforms/halo/admission-rules.yaml`, `ADMISSION_RULES` to override) about each
-call before the broker commits it; `ADMISSION_MODE=observe` (the default) only
-records the verdict, `enforce` acts on it. `none`, the default, leaves the
-broker and AXIS as the gates. DefenseClaw is not a connector engine: it only
-logs, from the optional Claude Code hook (§15).
+**Policy authority.** `GAS_POLICY_AUTHORITY` names the one authority whose
+verdict is enforced; `admission.engine.name` records it on every call.
+`defenseclaw`, the default, asks a DefenseClaw gateway about each call before
+the broker commits it, on its Claude Code PreToolUse route; its policy digest
+is `sha256:` and the content hash of DefenseClaw's running configuration
+(`/health` `provenance.content_hash`), which pins the rule pack.
+`amd` asks the AMD rules (`platforms/halo/admission-rules.yaml`,
+`ADMISSION_RULES` to override) instead, and its digest is the rules file's.
+`none`, for tests, leaves the broker and AXIS as the gates and records no
+`admission.engine`. Whatever the authority, the lease checks and their
+precedence above are the connector's own.
+The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
 
 ### `harness`
 
@@ -599,6 +665,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
+| `request.tools_removed` | string[] \| absent | MCP tools the gateway does not serve, taken out of the tool list the model was offered (`GAS_UNGOVERNED_TOOLS=strip`) |
 | `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
@@ -693,6 +760,40 @@ One `llm.request` is one measured request record. Where each item lives:
 
 Not emitted: a DefenseClaw agent-inventory id, MCP-server inventory, spend, or node-level coverage.
 One gateway session serves one agent client. `harness.client` is that join, labelled as harness, not as CIS-AGT-01.
+
+### 6.6 `llm.ingress` (`GAS_INGRESS=on`)
+
+One row per tool result, the first time the proxy sees it (the harness
+re-sends its history on every request; a result is keyed by `tool_use_id` and
+digest). Written before the request is routed. Carries `turn`, the §10 join
+fields when a lease is bound, and `ingress`:
+
+| Field | Meaning |
+|-------|---------|
+| `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run` and `mcp__axis__session_info`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
+| `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
+| `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
+| `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
+| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
+| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
+| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned` |
+
+Never the result's text.
+
+### 6.7 `llm.ingress_classified` (`GAS_ROUTER_CHECKS=on`, experimental)
+
+One row per result the router's jailbreak check read in the background: every
+result the rules did not withhold, outside ones included. Written when the
+verdict is in (or the deadline passed), after the request went on. `ingress`
+carries `tool_use_id`, `tool`, `source_class`, `digest` (the join to §6.6 and
+`axis.taint`), `classifier` (`producer` `semantic-router`, `verdict`
+`flagged` \| `no_flag` \| `no_answer`, the highest `confidence` among flagged
+pieces, `pieces` (how many pieces of at most 500 bytes it went to the router
+in; null when the deadline passed first), `latency_ms`, and `reason` when there was
+no answer that counts), and `taint`: `classifier_flag` or
+`classifier_unreachable`, or empty.
+Never the result's text.
 
 ---
 

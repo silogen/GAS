@@ -27,6 +27,7 @@
 //     verify/pre-stage it in a trusted environment.
 
 import { questionsFromCatalog } from "./catalog.js";
+import { DEFAULT_TOP_FLOOR } from "./catalog_admit.js";
 
 let _instancePromise = null;
 let _loaderOverride = null;
@@ -61,11 +62,34 @@ function withTimeout(p, ms) {
 }
 
 /**
+ * LAYA scores rank well but rarely clear 0.7 on paraphrased prompts, so the
+ * default is the top label (selector_eval_heldout.json). AXIS_SELECTOR_RULE=threshold
+ * restores per-label cutoffs.
+ */
+export function layaSelectionFromEnv(env = {}) {
+  const rule = String(env.AXIS_SELECTOR_RULE || "").trim() === "threshold" ? "threshold" : "top";
+  const floor = Number(env.AXIS_SELECTOR_FLOOR);
+  return {
+    rule,
+    floor: Number.isFinite(floor) && floor > 0 && floor <= 1 ? floor : DEFAULT_TOP_FLOOR,
+    threshold: Number(env.AXIS_JEV_THRESHOLD) || 0.7,
+  };
+}
+
+/**
  * Score catalog labels for `state` using the local LAYA model. Returns a
  * JEV-shaped object consumed unchanged by decideBroker.
- * @param {{ catalog: object, state: string, threshold?: number, laya?: object, timeoutMs?: number }} args
+ * @param {{ catalog: object, state: string, threshold?: number, rule?: string, floor?: number, laya?: object, timeoutMs?: number }} args
  */
-export async function callLayaLocal({ catalog, state, threshold = 0.7, laya = null, timeoutMs = 8000 } = {}) {
+export async function callLayaLocal({
+  catalog,
+  state,
+  threshold = 0.7,
+  rule = "threshold",
+  floor = DEFAULT_TOP_FLOOR,
+  laya = null,
+  timeoutMs = 8000,
+} = {}) {
   const questions = questionsFromCatalog(catalog);
   const instance = laya || (await getLaya());
   const result = await withTimeout(instance.systemOne(state, questions), timeoutMs);
@@ -87,6 +111,8 @@ export async function callLayaLocal({ catalog, state, threshold = 0.7, laya = nu
     model: "laya-system1",
     state,
     threshold,
+    rule,
+    floor,
     questions: normalized,
     usage: result.usage || null,
   };

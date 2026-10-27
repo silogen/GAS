@@ -9,7 +9,25 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { catalogFullName, parseRepositoryId } from "./github_app_token.js";
+/** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
+function parseRepositoryId(value) {
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || !Number.isSafeInteger(value) || value <= 0) return null;
+    return value;
+  }
+  const s = String(value ?? "").trim();
+  if (!/^[1-9][0-9]{0,15}$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  return n;
+}
+
+/** owner/name from the catalog row. Empty if the shape is wrong. */
+function catalogFullName(value) {
+  const s = String(value || "").trim();
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(s)) return "";
+  return s;
+}
 
 const APPROVALS = new Set(["allow", "require_approval"]);
 
@@ -148,8 +166,10 @@ export function assertCatalog(catalog) {
     throw new Error("catalog.rows required");
   }
   const seen = new Set();
+  const seenRole = new Set();
   const fileRoots = [];
-  for (const row of catalog.rows) {
+  for (let i = 0; i < catalog.rows.length; i += 1) {
+    const row = catalog.rows[i];
     if (!row?.label || !row.description) {
       throw new Error("catalog row needs label and description");
     }
@@ -157,6 +177,13 @@ export function assertCatalog(catalog) {
       throw new Error(`duplicate catalog label ${row.label}`);
     }
     seen.add(row.label);
+    if (!Number.isInteger(row.role_id) || row.role_id !== i) {
+      throw new Error(`catalog ${row.label} role_id must be the row ordinal ${i}`);
+    }
+    if (seenRole.has(row.role_id)) {
+      throw new Error(`duplicate catalog role_id ${row.role_id}`);
+    }
+    seenRole.add(row.role_id);
     if (!row.envelope) {
       throw new Error(`catalog ${row.label} needs envelope`);
     }
@@ -219,4 +246,16 @@ export function questionsFromCatalog(catalog) {
 export function catalogByLabel(catalog) {
   assertCatalog(catalog);
   return new Map(catalog.rows.map((row) => [row.label, row]));
+}
+
+/** Ordinal → row. The model-facing PIP argument is this integer, not a label. */
+export function catalogByRoleId(catalog) {
+  assertCatalog(catalog);
+  return new Map(catalog.rows.map((row) => [row.role_id, row]));
+}
+
+/** Gateway-authored commentary for the run tool. Not a grant. */
+export function catalogRoleHelp(catalog) {
+  if (!catalog?.rows?.length) return "";
+  return catalog.rows.map((row) => `${row.role_id}=${row.label}`).join(", ");
 }

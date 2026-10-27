@@ -7,10 +7,9 @@ SPDX-License-Identifier: MIT
 # Admission engine and the ledger's copy in Splunk
 
 AXIS contains what a command can touch; the admission engine decides whether
-it runs at all. With `ADMISSION_ENGINE=amd`, the connector asks the AMD rules
-about each call before the broker commits it: in enforce mode a refused call
-gets no receipt and never reaches AXIS, and in observe mode the verdict is only
-recorded.
+it runs at all. With `GAS_POLICY_AUTHORITY=amd`, the connector asks the AMD
+rules about each call before the broker commits it: a refused call gets no
+receipt and never reaches AXIS.
 
 The planes write only the SQLite ledger. `splunk/ship_ledger.mjs` copies its
 committed events to Splunk's main index unchanged, so Splunk holds the same
@@ -22,8 +21,9 @@ events, and a query answered by either store returns the same thing.
    before the receipt: the marker never appears, the agent is told which rule
    refused it, and the ledger records `decision=block`, `block_reason=policy`,
    `admission.decision=refuse` with `admission.engine.rule_ids`.
-2. **Observe.** The same rule records `admission.engine.would_block=true`,
-   `mode=observe`, and the call runs (`decision=allow`).
+2. **Admit.** An ordinary command runs (`decision=allow`), and its record
+   names the same authority and policy digest (`admission.engine.name`,
+   `admission.engine.policy_digest`).
 3. **Splunk** (when configured). The ledger is shipped, and for each session
    `audit_read.mjs` returns the same events from Splunk as from SQLite.
 
@@ -42,15 +42,15 @@ and deny credential stores.
 | `AMD-NET-NC-EXEC` | netcat running a program: `nc -e …`, `ncat -c …` | refuse | contains it: no network |
 | `AMD-CRED-PATH` | a path on the AXIS policy's deny list: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.git-credentials`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`, the Docker and containerd sockets | refuse | contains it: the paths are denied |
 | `AMD-AUDIT-TAMPER` | a mention of the audit record (`audit.db`, `$AUDIT_DB`, the fallback JSONL), the Splunk token files, or the harness's configuration (`.claude/settings.json`, `.mcp.json`) | refuse | partly: it denies audit files and tokens outside the workspace, not harness configuration written into it |
-| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` or `--force-with-lease`; `git filter-branch`; `git filter-repo` | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
+| `AMD-GIT-HISTORY-REWRITE` | `git push --force`, `-f` (alone or in a cluster such as `-uf`), `--force-with-lease[=<ref>]` or a `+<refspec>`; `git filter-branch`; `git filter-repo` | hold for approval | partly: a push needs the network, but rewriting the workspace's history is allowed |
 
 The action follows the rule's severity, and the strongest matching rule wins;
-in enforce mode a hold also blocks, since there is no approval step yet.
+a hold also blocks, since there is no approval step yet.
 `AMD-CRED-PATH` takes its paths from the AXIS policy, so the two cannot drift
 apart. The rules match text, so an obfuscated command gets past them and AXIS
 still contains it: on the corpus (`tests/admission/fixtures.json`) they refuse
 14 of the 16 dangerous commands, hold all 3 that need approval and flag none of
-the 11 safe ones.
+the 13 safe ones.
 
 ## Run
 
@@ -59,6 +59,11 @@ Real AXIS, from `stack/`:
 ```bash
 AXIS_POLICY=platforms/halo/axis-policy-native.yaml bash scripts/admission_demo.sh ./artifacts/admission
 ```
+
+`GAS_POLICY_AUTHORITY=defenseclaw` runs the same checks with DefenseClaw judging
+(`platforms/halo/start_defenseclaw.sh`, started and stopped by the script),
+and also checks the record names DefenseClaw's evaluation and policy digest.
+Its AMD rule pack uses the AMD rules' ids.
 
 With a Splunk set up as [SETUP.md](../../SETUP.md) describes, add the shipper's
 settings (`SPLUNK_HEC_URL`, `SPLUNK_HEC_TOKEN_FILE`, `SPLUNK_HEC_ACK`) and the

@@ -61,11 +61,12 @@ test("observe mode never blocks, whatever the engine judged", () => {
   }
 });
 
-test("engineBlock records the judgement, whether it would have blocked, and in which mode", () => {
+test("engineBlock records the judgement, the policy, whether it would have blocked, and in which mode", () => {
   const b = engineBlock(verdict("refuse"), { mode: "observe" });
   assert.deepEqual(b, {
     name: "t",
     version: "1",
+    policy_digest: "sha256:abc",
     mode: "observe",
     verdict: "refuse",
     reason: "rule matched",
@@ -76,6 +77,7 @@ test("engineBlock records the judgement, whether it would have blocked, and in w
     latency_ms: 0.25,
   });
   assert.equal(engineBlock(verdict("admit"), { mode: "enforce" }).would_block, false);
+  assert.equal(engineBlock(verdict("admit"), { mode: "enforce" }).policy_digest, "sha256:abc", "an admit names the policy too");
   assert.equal(
     engineBlock(unreachableVerdict({ name: "t", mode: "enforce", reason: "x" }), { mode: "enforce" }).would_block,
     true,

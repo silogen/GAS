@@ -73,7 +73,7 @@ session() { # dir turns session_json
   work="$(mktemp -d)"; home="$(mktemp -d)"; tmp="$(mktemp -d)"
   # The inference proxy mints the trace each tool call belongs to and writes it
   # to AXIS_TRACE_STATE; the connector and the hook read it from there.
-  printf '{"mcpServers":{"axis":{"command":"%s","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"%s","AXIS_USER":"%s","AXIS_TENANT":"%s","AXIS_DEVICE_ID":"%s","AXIS_TRACE_STATE":"%s","ADMISSION_ENGINE":"amd","ADMISSION_MODE":"enforce"}}}}' \
+  printf '{"mcpServers":{"axis":{"command":"%s","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"%s","AXIS_USER":"%s","AXIS_TENANT":"%s","AXIS_DEVICE_ID":"%s","AXIS_TRACE_STATE":"%s","GAS_POLICY_AUTHORITY":"amd"}}}}' \
     "$(command -v node)" "$STACK/gateway/tool_plane/server.js" "$(command -v axis)" \
     "$STACK/platforms/halo/axis-policy-native.yaml" "$d/ledger.db" "$name" \
     "$AXIS_USER" "$AXIS_TENANT" "$AXIS_DEVICE_ID" "$tmp/trace.json" > "$tmp/mcp.json"

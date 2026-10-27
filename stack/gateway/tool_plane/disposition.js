@@ -49,8 +49,9 @@ import { createHash } from "node:crypto";
 // export_too_many is the inode cap. These are not a generic tar failure.
 // admission.evidence[] cites harness/skill/policy/retrieve/… digests the gate
 // used. Filled kinds today: policy, envelope, chokepoint, harness when those
-// sources exist. skill / retrieve / parent_skill / attach / base_model stay
-// unused until a skill store exists. Not a third identity namespace. Not ground truth.
+// sources exist, and ingress for each tool result that tainted the session
+// (shared/ingress.js). skill / retrieve / parent_skill / attach / base_model
+// stay unused until a skill store exists. Not a third identity namespace. Not ground truth.
 
 export const BLOCK_REASON = {
   policy: "policy",
@@ -85,6 +86,7 @@ export const EVIDENCE_KIND = {
   parent_skill: "parent_skill",
   attach: "attach",
   base_model: "base_model",
+  ingress: "ingress",
 };
 
 export function digestOf(value) {
@@ -94,12 +96,14 @@ export function digestOf(value) {
 }
 
 /** Citations we can back from the live admit path. Omit kinds with no source.
- *  Do not invent skill / retrieve / attach / base_model. */
+ *  `ingress` is the digests of the tool results that tainted the session; the
+ *  newest 16 are cited. Do not invent skill / retrieve / attach / base_model. */
 export function citeAdmissionEvidence({
   policyDigest = null,
   envelope = null,
   chokepoint = null,
   harness = null,
+  ingress = [],
 } = {}) {
   const out = [];
   const policy = typeof policyDigest === "string" && policyDigest.trim() ? policyDigest.trim() : null;
@@ -115,6 +119,9 @@ export function citeAdmissionEvidence({
       kind: EVIDENCE_KIND.harness,
       digest: digestOf(version ? `${name}@${version}` : String(name)),
     });
+  }
+  for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
+    if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });
   }
   return out;
 }
@@ -152,7 +159,7 @@ function normalizeEvidence(evidence) {
     const digest = item.digest ?? null;
     if (!EVIDENCE_KINDS.has(kind)) {
       throw new Error(
-        `admission.evidence.kind must be harness|skill|policy|retrieve|envelope|chokepoint|parent_skill|attach|base_model, got ${kind}`,
+        `admission.evidence.kind must be harness|skill|policy|retrieve|envelope|chokepoint|parent_skill|attach|base_model|ingress, got ${kind}`,
       );
     }
     if (digest != null && typeof digest !== "string") {

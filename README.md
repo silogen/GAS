@@ -168,8 +168,10 @@ For `LEMON_ROUTER=on`, start the router first:
 (`--stop` to stop).
 
 **DefenseClaw.** `bash stack/platforms/halo/start_defenseclaw.sh` prints
-`DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`; with `CLAUDE_HOOK=log` the
-Claude Code hook records DefenseClaw's verdict next to each tool call (see the
+`DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`. With
+`GAS_POLICY_AUTHORITY=defenseclaw` (the default) it judges each `run` call, with the AMD rule
+pack, and the connector enforces its verdict; with `CLAUDE_HOOK=log` the
+Claude Code hook records its verdict next to each tool call (see the
 [Claude Code test's README](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook)).
 DefenseClaw refuses a data directory with a group- or other-writable parent,
 `$HOME` included: `chmod go-w ~`, or set `DEFENSECLAW_HOME` elsewhere.
@@ -306,7 +308,7 @@ This blueprint integrates the following open-source components, each governed by
 | [Lemonade SDK](https://github.com/lemonade-sdk/lemonade) | Local LLM inference server (CPU/APU, GGUF models) | Apache-2.0 |
 | [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) | Per-prompt difficulty-based routing (consult-only) | Apache-2.0 |
 | [gaia](https://github.com/amd/gaia) | AMD agent framework (second MCP host in the gaia demo) | MIT |
-| [DefenseClaw](https://github.com/cisco-ai-defense/defenseclaw) | Optional tool-call verdicts for the Claude Code hook | Apache-2.0 |
+| [DefenseClaw](https://github.com/cisco-ai-defense/defenseclaw) | Optional admission engine, and tool-call verdicts for the Claude Code hook | Apache-2.0 |
 | [Firecracker](https://github.com/firecracker-microvm/firecracker) | Optional session microVM | Apache-2.0 |
 | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | Synchronous SQLite bindings for Node.js — audit event sink | MIT |
 

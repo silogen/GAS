@@ -14,6 +14,11 @@
 //   llm.session_start { event, time, identity, policy{id,source}, platform? }
 //   llm.request       { event, time, identity, policy, campaign_id/lease_id when
 //                       bound, request{...}, decision, result{...}, routing{...}, gpu }
+//   llm.ingress       { event, time, identity, turn, ingress{tool, source_class,
+//                       digest, consult, withheld, taint[]} } — one per tool result
+//   llm.ingress_classified { event, time, identity, turn, ingress{tool,
+//                       source_class, digest, classifier{verdict, ...}, taint[]} }
+//                       — one per result the background classifier read
 //   llm.session_end   { event, time, identity }
 //
 // Schema:
@@ -137,6 +142,50 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     approval: classification.approval ?? "allow",
     scores_digest: classification.scores_digest ?? null,
     source: classification.source ?? null,
+    task_digest: classification.task_digest ?? null,
+    task_source: classification.task_source ?? null,
+    consult: classification.consult ?? null,
+    hidden_chars: classification.hidden_chars ?? 0,
+  };
+}
+
+/** One tool result the proxy screened before the model saw it
+ *  (inference_plane/ingress_screen.js). Names the result by digest and the tool
+ *  that returned it; never carries its text. */
+export function buildLlmIngress(identity, trace, ingress, lineage = null) {
+  return {
+    event: "llm.ingress",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    ingress,
+  };
+}
+
+/** The background classifier's verdict on one result the rules let through
+ *  (inference_plane/ingress_screen.js). Joins llm.ingress by digest; never
+ *  carries the text. */
+export function buildLlmIngressClassified(identity, trace, record, lineage = null) {
+  return {
+    event: "llm.ingress_classified",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    ingress: record,
   };
 }
 
@@ -170,6 +219,7 @@ export function buildLlmRequest({
   gpu,
   lineage,
   harness = null,
+  toolsRemoved = [],
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -213,6 +263,7 @@ export function buildLlmRequest({
       stream: Boolean(stream),
       messages: messages ?? null,
       prompt_chars: promptChars ?? null,
+      ...(toolsRemoved.length ? { tools_removed: toolsRemoved } : {}),
     },
     decision,
     routing: routingBlock(routing),
