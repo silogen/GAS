@@ -542,9 +542,10 @@ the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
 `AUDIT_UNAVAILABLE`. That path must not use `better-sqlite3`.
 
 **Gateway log.** The gateway's and the stdio connector's own log lines are
-diagnostics, not events: they go to stderr and to `$AUDIT_DB.log`
-(`GATEWAY_LOG`), stamped with the time and session and redacted like
-`argv_redacted`. Nothing this contract records is found only there.
+for operators debugging the gateway, not events: they go to stderr and to
+`$AUDIT_DB.log` (`GATEWAY_LOG`), stamped with the time and session and
+redacted like `argv_redacted`. No lease can read the file. Nothing this
+contract records is found only there.
 
 **Joint invariant** (asserted in tests):
 

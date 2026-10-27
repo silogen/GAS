@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 // The gateway's own log lines, kept beside the ledger in <AUDIT_DB>.log as
-// well as on stderr: diagnostics and the gateway's running commentary, which
-// are not ledger events. The file copy is stamped with the time and session
-// and redacted as the ledger redacts a command. It sits beside AUDIT_DB, never
-// under the state root, so no lease's policy grants it, and it is not part of
-// the ledger snapshots, so it is not shipped.
+// well as on stderr, for operators debugging the gateway: diagnostics and its
+// running commentary, which are not ledger events. The file copy is stamped
+// with the time and session and redacted as the ledger redacts a command. It
+// sits beside AUDIT_DB, never under the state root, so no lease's policy
+// grants it, and it is not part of the ledger snapshots, so it is not shipped.
 
 import { appendFileSync, renameSync, statSync } from "node:fs";
 import { format } from "node:util";
