@@ -541,6 +541,11 @@ the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
 (default `$AUDIT_DB.fallback.jsonl`) and emit a stderr line containing
 `AUDIT_UNAVAILABLE`. That path must not use `better-sqlite3`.
 
+**Gateway log.** The gateway's and the stdio connector's own log lines are
+diagnostics, not events: they go to stderr and to `$AUDIT_DB.log`
+(`GATEWAY_LOG`), stamped with the time and session and redacted like
+`argv_redacted`. Nothing this contract records is found only there.
+
 **Joint invariant** (asserted in tests):
 
 1. `allow` ⇒ `outcome ≠ not_run` ∧ `block_reason = null`

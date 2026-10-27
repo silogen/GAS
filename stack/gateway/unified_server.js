@@ -50,6 +50,7 @@ import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
+import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
@@ -119,7 +120,7 @@ export function createUnifiedGateway({
   const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
-  const log = (...a) => console.error("[gateway]", ...a);
+  const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
   let gatewayCatalog = null;
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   try {

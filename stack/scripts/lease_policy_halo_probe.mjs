@@ -59,7 +59,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect as connectTcp, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -226,6 +226,13 @@ await withGateway("execlocal", { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "key
   check(
     r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal, env).actual,
     "the call recorded the ExecuteLocal policy digest",
+  );
+  const logPath = `${env.AUDIT_DB}.log`;
+  const lines = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
+  check(
+    (statSync(logPath, { throwIfNoEntry: false })?.mode & 0o777) === 0o600 &&
+      lines.some((l) => / session=lease-policy-execlocal \[gateway\] turn \d+: classified ExecuteLocal/.test(l)),
+    `the gateway's log lines land beside the ledger, 0600, stamped with the session (${lines.length} lines in ${logPath})`,
   );
 });
 

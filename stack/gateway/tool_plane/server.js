@@ -25,7 +25,8 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { createDebugLog, debugLogPath } from "./debug_log.js";
 import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
   SqliteEventSink,
@@ -69,7 +70,7 @@ const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
 });
 
-const log = (...a) => console.error("[axis-mcp]", ...a);
+const log = createDebugLog({ path: debugLogPath(cfg.auditDb, process.env), prefix: "[axis-mcp]", session: identity.session });
 
 function tryLoadCatalog(env) {
   let catalog;
@@ -319,7 +320,7 @@ server.tool(
     }
     log(
       `run seq=${seq} session=${identity.session} trace=${trace.trace_id} ` +
-        `lease=${out.event.lease_id} envelope=${call.lineage.envelope || "none"} policy=${sel.envelope}: ${command} -> ` +
+        `lease=${out.event.lease_id} envelope=${call.lineage.envelope || "none"} policy=${sel.envelope}: ${redactCommand(command)} -> ` +
         `decision=${out.event.decision} outcome=${out.event.outcome} ` +
         `admission=${out.event.admission.decision}`,
     );

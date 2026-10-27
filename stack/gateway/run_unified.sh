@@ -24,6 +24,8 @@
 #   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   pinned at start; tool
 #                                          calls run under their lease's envelope policy
 #   AUDIT_DB              ./audit.db       shared SQLite ledger
+#   GATEWAY_LOG           <AUDIT_DB>.log   the gateway's own log lines, also on stderr
+#                                          (redacted, capped at 10 MB + .1); off: stderr only
 #   AXIS_STATE_ROOT       <beside AUDIT_DB>  per-lease workspaces
 #   AXIS_CATALOG          catalog/deskside.catalog.json
 #   LEMON_UPSTREAM        http://127.0.0.1:13305   inference upstream (local Lemonade
