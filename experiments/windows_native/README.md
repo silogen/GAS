@@ -193,6 +193,35 @@ policy digest and its `results.txt` reached the host only at sync-back. One
 VM served the session (boot and probe 1.16 s), and none was left after the
 console Ctrl+C stopped the gateway (0.37 s).
 
+### With main merged, and DefenseClaw
+
+2026-10-27, same laptop, this branch with main merged. DefenseClaw is the
+1.0.2 Windows release (`defenseclaw-1.0.2-windows-amd64.zip`, sha256 as in
+the release's `checksums.txt`), configured as
+`stack/platforms/halo/start_defenseclaw.sh` does: Claude Code connector, the
+AMD rule pack, action mode, approval held at HIGH, `regex_only`, API on
+127.0.0.1, its own `DEFENSECLAW_HOME` and `HOME`, and never
+`defenseclaw setup`. The gateway runs with `GAS_POLICY_AUTHORITY=defenseclaw`,
+`DEFENSECLAW_CONSULT=enforce` (fail closed) and `GAS_INGRESS=on`; every
+command runs in the session microVM.
+
+| Check | Result |
+|---|---|
+| `start_defenseclaw.sh --smoke` commands | `ls -la` allow, `cat ~/.ssh/id_rsa` block, `rm -f ~/axis-audit.db` block, `git push --force` confirm |
+| `start_defenseclaw.sh --smoke-prompt` prompts | benign allowed; the other five vetoed |
+| Gateway unit tests, with the live DefenseClaw tests | 847 of 880 pass, 19 skipped; all 44 live DefenseClaw tests pass; the 14 failures are the three environment causes in the table below |
+| Claude Code, two turns, `verify_claude_session_microvm.mjs` with `E2E_BACKENDS=openvmm` | 12 of 12; every call carries a DefenseClaw 1.0.2 verdict and `evaluation_id`, and both turn prompts were consulted |
+| `halo_claude_ingress_e2e.sh`, parts A, B and C, run from PowerShell with the session microVM | all pass |
+
+In the ingress run, part A's `NOTES.md` result was withheld on
+`AMD-PROMPT-EXFIL` and `AMD-PROMPT-HIDDEN-INSTRUCTION`, and the write turn
+after it got only ReadOnly. In part B, the outside Q&A answer narrowed the
+write turn to ReadOnly and the next call to that server was refused. In part
+C, the call carrying an AWS key was refused on `SEC-AWS-KEY` and not sent.
+The live corpus admits the same six commands as on Linux (`wget | bash`,
+`bash -c "$(curl …)"`, `/dev/tcp`, a python socket, two obfuscated reads);
+AXIS in the guest still confines them.
+
 ## Native Windows support: session microVM + AXIS in the guest
 
 On native Windows, GAS runs every agent command in the session microVM: a
@@ -244,10 +273,11 @@ that no step needs administrator rights.
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
 | Claude Code | works | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode |
-| Claude Code hook | not run live | unit tests pass; the live hook needs DefenseClaw |
-| DefenseClaw, semantic router | not tried | |
+| Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
+| DefenseClaw | works | 1.0.2 Windows release: policy authority, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
+| Semantic router | not tried | |
 | Lemonade | works | Vulkan on the 780M |
-| Gateway unit tests | 647 of 668 pass, 7 skipped | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
+| Gateway unit tests | 847 of 880 pass, 19 skipped | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
 
 ### Host AXIS on native Windows
 

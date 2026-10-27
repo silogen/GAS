@@ -194,7 +194,8 @@ KVM or WHP and its own sockets; the bubblewrap jail is the right tool there.
 ## Portability findings in the current code
 
 Gateway unit tests under Node 22 on native Windows, with `better-sqlite3`
-12.11.1 (its win32 prebuilt): 605 of 626 pass. Of the 14 failures, 11 are
+12.11.1 (its win32 prebuilt), with main merged: 847 of 880 pass, 19
+skipped. Of the 14 failures, 11 are
 tests that delete a SQLite file the test still has open (Windows refuses with
 EBUSY; close first), 1 needs symlink privilege, 2 need `python3`.
 
