@@ -49,7 +49,7 @@ import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
-import { leaseCgroupsForProcess, runUnderLeaseLimits } from "./tool_plane/lease_cgroups.js";
+import { leaseCgroupsForProcess, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
@@ -685,6 +685,8 @@ export function createUnifiedGateway({
           env,
           leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
         );
+        // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
+        const limits = leaseLimitsFor(env, sel.envelope);
         const runExec =
           execImpl ||
           ((cmd, ctx = {}) =>
@@ -693,12 +695,12 @@ export function createUnifiedGateway({
               cwd: ctx.cwd,
               lease: call.lineage,
               policyPath: leasePolicy,
+              limits,
               host: () =>
-                runUnderLeaseLimits({
-                  env,
+                runInLeaseCgroup({
                   leaseCgroups,
                   leaseId: call.lineage.lease_id,
-                  envelope: sel.envelope,
+                  values: limits.values,
                   run: (cgroupProcs) =>
                     runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs }),
                 }),

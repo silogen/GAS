@@ -188,21 +188,31 @@ export function leaseCgroupsForProcess(env = process.env, { forProcess = () => L
 }
 
 /**
- * Run a lease's host AXIS call: `run(cgroupProcs)` inside the lease's cgroup
- * when this platform limits leases, else `run(null)`. When it does and they
- * cannot be applied, the call is refused (limits_unavailable) and never runs.
+ * The limits a call at `envelope` runs under here: { values } ({ tasks,
+ * memory_mb, cpus }, or null where the platform sets none), or { refused }
+ * (limits_unavailable) where it sets limits that cannot be read.
  */
-export function runUnderLeaseLimits({ env = process.env, leaseCgroups, leaseId, envelope, run }) {
+export function leaseLimitsFor(env, envelope) {
   const loaded = loadLeaseLimits(policyDir(env));
-  if (!leaseLimitsRequired(loaded, env)) return run(null);
-  const limits = loaded.ok ? loaded.limits.get(envelope) : null;
-  if (!limits) return Promise.resolve(refusedResult("limits_unavailable", `lease limits ${loaded.reason}`));
+  if (!leaseLimitsRequired(loaded, env)) return { values: null, refused: null };
+  const values = loaded.ok ? loaded.limits.get(envelope) : null;
+  if (!values) return { values: null, refused: refusedResult("limits_unavailable", `lease limits ${loaded.reason}`) };
+  return { values, refused: null };
+}
+
+/**
+ * Run a lease's host AXIS call with its limits `values`: `run(cgroupProcs)`
+ * inside the lease's cgroup, or `run(null)` without limits. Refused
+ * (limits_unavailable), never run, where the cgroup cannot be had.
+ */
+export function runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) {
+  if (!values) return run(null);
   if (!leaseCgroups) {
     return Promise.resolve(refusedResult("limits_unavailable", "lease limits need the gateway in a delegated cgroup v2"));
   }
   let procs;
   try {
-    procs = leaseCgroups.procsFor(leaseId, limits);
+    procs = leaseCgroups.procsFor(leaseId, values);
   } catch (e) {
     return Promise.resolve(refusedResult("limits_unavailable", `lease cgroup: ${e.code || e.message}`));
   }

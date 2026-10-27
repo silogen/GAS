@@ -98,6 +98,12 @@ export function sandboxProfile(env) {
   return { name: "high_assurance", requireAssurance: "high", hostFallback: false, requested: value };
 }
 
+/** A lease's limits as the sandbox protocol's CallLimits; null without. */
+export function callLimits(limits) {
+  if (!limits) return null;
+  return { tasks: limits.tasks, memory_mb: limits.memory_mb, cpu_millis: Math.round(limits.cpus * 1000) };
+}
+
 /** Whether calls here run on host AXIS: no SANDBOX_SOCKET, standard profile. */
 export function hostAxisRuns(env) {
   return !env.SANDBOX_SOCKET && sandboxProfile(env).hostFallback;
@@ -154,15 +160,18 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
 }
 
 /** Where an admitted command runs: the session sandbox, a refusal (no
- *  verified policy for the lease, or high_assurance without a helper), or
- *  `host()` (host AXIS). */
-export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, host }) {
+ *  verified policy for the lease, limits that cannot be read, or
+ *  high_assurance without a helper), or `host()` (host AXIS). `limits` is
+ *  leaseLimitsFor's answer for the call (lease_cgroups.js): its values go to
+ *  the session sandbox with the call, and `host` applies them. */
+export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, host }) {
   if (!policyPath) {
     return Promise.resolve(
       refusedResult("policy_unavailable", "no AXIS policy for this lease matches its pin"),
     );
   }
-  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath });
+  if (limits?.refused) return Promise.resolve(limits.refused);
+  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null });
   if (!profile.hostFallback) {
     return Promise.resolve(
       refusedResult("no_sandbox", "SANDBOX_PROFILE=high_assurance needs SANDBOX_SOCKET"),
@@ -213,10 +222,12 @@ export class SessionSandboxExecutor {
   /**
    * Runs one admitted command for `lease` in the session sandbox, in the
    * lease's directory (`workspace`, its host path below the state root), under
-   * the policy file `policyPath` (unreadable or null: the ReadOnly floor). Same
-   * result shape as runInSandbox.
+   * the policy file `policyPath` (unreadable or null: the ReadOnly floor) and
+   * the lease's `limits` ({ tasks, memory_mb, cpus }; null: none), which the
+   * sandbox's runner applies or refuses the call. Same result shape as
+   * runInSandbox.
    */
-  exec({ command, workspace, lease, policyPath = null, timeoutMs = 120_000, env = process.env }) {
+  exec({ command, workspace, lease, policyPath = null, limits = null, timeoutMs = 120_000, env = process.env }) {
     const dir = this.#leaseDir(lease, workspace);
     if (!dir) {
       return Promise.resolve(
@@ -232,7 +243,7 @@ export class SessionSandboxExecutor {
     }
     const startedAt = Date.now();
     return this.#serial(() =>
-      this.#run({ leaseId: lease.lease_id, dir, command, policy, timeoutMs, env, startedAt }),
+      this.#run({ leaseId: lease.lease_id, dir, command, policy, limits: callLimits(limits), timeoutMs, env, startedAt }),
     );
   }
 
@@ -250,7 +261,7 @@ export class SessionSandboxExecutor {
     return null;
   }
 
-  async #run({ leaseId, dir, command, policy, timeoutMs, env, startedAt }) {
+  async #run({ leaseId, dir, command, policy, limits, timeoutMs, env, startedAt }) {
     let sandbox;
     try {
       sandbox = await this.#sandbox();
@@ -267,6 +278,7 @@ export class SessionSandboxExecutor {
         command: ulimitPrefix(env) + command,
         cwd: dir,
         policy,
+        limits,
         timeoutMs,
       });
     } catch (e) {

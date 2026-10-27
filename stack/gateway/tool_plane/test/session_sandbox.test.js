@@ -11,7 +11,9 @@ import path from "node:path";
 import {
   SessionSandboxExecutor,
   SANDBOX_REFUSED_CODE,
+  callLimits,
   packBlockReason,
+  refusedResult,
   routeExec,
   sandboxProfile,
 } from "../session_sandbox.js";
@@ -28,6 +30,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
   let n = 0;
   let running = 0;
   calls.maxRunning = 0;
+  calls.execLimits = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
@@ -36,8 +39,9 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
       handle: { sandbox_id: id },
       bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing }),
       importPath: async (p) => calls.push(["import", id, p]),
-      exec: async ({ command, cwd, policy }) => {
+      exec: async ({ command, cwd, policy, limits }) => {
         calls.push(["exec", id, command, cwd, policy]);
+        calls.execLimits.push(limits);
         calls.maxRunning = Math.max(calls.maxRunning, ++running);
         try {
           if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
@@ -367,4 +371,31 @@ test("a call without a verified policy is refused before the sandbox or host AXI
   }
   assert.equal(hostRuns, 0);
   assert.equal(calls.length, 0);
+});
+
+test("a call's lease limits go to the session sandbox with it; limits that cannot be read stop the call", async () => {
+  let hostRuns = 0;
+  const host = async () => {
+    hostRuns += 1;
+    return { code: 0 };
+  };
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  const call = { command: "true", cwd: workspace, lease: L2, policyPath: "/p/readonly.yaml", host };
+  const standard = sandboxProfile({});
+  await routeExec({ profile: standard, executor: ex }, { ...call, limits: { values: { tasks: 256, memory_mb: 8192, cpus: 1.5 }, refused: null } });
+  await routeExec({ profile: standard, executor: ex }, call);
+  assert.deepEqual(calls.execLimits, [{ tasks: 256, memory_mb: 8192, cpu_millis: 1500 }, null]);
+
+  const refused = refusedResult("limits_unavailable", "lease limits lease_limits_mismatch");
+  for (const executorOrNull of [null, ex]) {
+    const r = await routeExec({ profile: standard, executor: executorOrNull }, { ...call, limits: { values: null, refused } });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, /limits_unavailable/);
+  }
+  assert.equal(hostRuns, 0);
+  assert.equal(calls.execLimits.length, 2);
+  assert.equal(callLimits(null), null);
+  assert.deepEqual(callLimits({ tasks: 64, memory_mb: 256, cpus: 0.5 }), { tasks: 64, memory_mb: 256, cpu_millis: 500 });
 });

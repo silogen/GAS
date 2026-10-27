@@ -61,10 +61,10 @@ export function catalogRoles(catalog) {
 
 /**
  * Probe each envelope policy, then each of `roles` ({ envelope, axis }).
- * `exec(command, { cwd, policyPath, lease, tmp })` runs one command the way the
- * gateway runs a lease's call and resolves to a result with `code`, `stdout`
- * and `stderr`. Returns one { name, envelope, axis, leaseId, ok, findings,
- * policyDigest, exit, detail } per target.
+ * `exec(command, { cwd, policyPath, lease, tmp, envelope })` runs one command
+ * the way the gateway runs a lease's call and resolves to a result with
+ * `code`, `stdout` and `stderr`. Returns one { name, envelope, axis, leaseId,
+ * ok, findings, policyDigest, exit, detail } per target.
  */
 export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port, roles = [] }) {
   const targets = [...Object.values(ENVELOPE).map((envelope) => ({ envelope, axis: [] })), ...roles];
@@ -84,6 +84,7 @@ export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec
       policyPath: sel.policy,
       lease: { lease_id: leaseId },
       tmp: tmpPath(stateRoot, leaseId),
+      envelope,
     });
     const findings = probeFindings(envelope, result?.stdout);
     const detail = String(result?.stderr || "").trim().split("\n").pop().slice(0, 200);

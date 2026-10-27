@@ -48,6 +48,20 @@ impl EnforcementReport {
     }
 }
 
+/// Resource limits for one call's processes: those of the calling lease's
+/// envelope. The runner puts the call in a cgroup with them, and refuses a
+/// call it cannot limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallLimits {
+    /// Processes and threads together (`pids.max`).
+    pub tasks: u32,
+    /// Memory in MiB (`memory.max`), with no swap.
+    pub memory_mb: u64,
+    /// CPU time in thousandths of a CPU (`cpu.max`): 4000 is four CPUs.
+    pub cpu_millis: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerHello {
@@ -80,6 +94,9 @@ pub enum RunnerRequest {
         /// AXIS policy (YAML) for this call; `None` uses the baked policy.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<String>,
+        /// Limits for this call's processes; `None` runs it without.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<CallLimits>,
     },
     /// Stream the workspace (or `path`, a directory relative to it) back as
     /// a tar archive of at most `max_bytes`.
@@ -203,6 +220,38 @@ mod tests {
         let image = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,"image":"latest"}"#;
         assert!(serde_json::from_str::<RunnerRequest>(unknown).is_err());
         assert!(serde_json::from_str::<RunnerRequest>(image).is_err());
+    }
+
+    #[test]
+    fn exec_carries_limits_only_when_set_and_refuses_unknown_ones() {
+        let limited = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session","env":{},"timeout_ms":1000,
+            "limits":{"tasks":256,"memory_mb":8192,"cpu_millis":4000}}"#;
+        let RunnerRequest::Exec { limits, .. } = serde_json::from_str(limited).unwrap() else {
+            panic!("expected exec");
+        };
+        assert_eq!(
+            limits,
+            Some(CallLimits {
+                tasks: 256,
+                memory_mb: 8192,
+                cpu_millis: 4000
+            })
+        );
+        let unknown = limited.replace(r#""cpu_millis":4000"#, r#""cpu_millis":4000,"devices":["/dev/kfd"]"#);
+        assert!(serde_json::from_str::<RunnerRequest>(&unknown).is_err());
+
+        // A call without limits serializes as before, so a runner that predates them still parses it.
+        let plain = RunnerRequest::Exec {
+            version: 1,
+            request_id: "r2".into(),
+            argv: vec!["true".into()],
+            cwd: "/work/session".into(),
+            env: BTreeMap::new(),
+            timeout_ms: 1000,
+            policy: None,
+            limits: None,
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("limits"));
     }
 
     #[test]

@@ -34,7 +34,7 @@ import {
   buildSandboxRelease,
 } from "./sqlite_events.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
-import { leaseCgroupsForProcess, runUnderLeaseLimits } from "./lease_cgroups.js";
+import { leaseCgroupsForProcess, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
@@ -260,6 +260,8 @@ server.tool(
       process.env,
       leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
     );
+    // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
+    const limits = leaseLimitsFor(process.env, sel.envelope);
     // Claude Code stamps each call with the id its PreToolUse hook also sees.
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({
@@ -284,12 +286,12 @@ server.tool(
           cwd: ctx.cwd,
           lease: call.lineage,
           policyPath: leasePolicy,
+          limits,
           host: () =>
-            runUnderLeaseLimits({
-              env: process.env,
+            runInLeaseCgroup({
               leaseCgroups,
               leaseId: call.lineage.lease_id,
-              envelope: sel.envelope,
+              values: limits.values,
               run: (cgroupProcs) =>
                 runInSandbox({
                   axisBin: cfg.axisBin,

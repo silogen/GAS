@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::EnforcementReport;
+use crate::{CallLimits, EnforcementReport};
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
 
@@ -59,6 +59,9 @@ pub struct ExecSpec {
     /// baked policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// Resource limits for this call's processes; without, it runs without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<CallLimits>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

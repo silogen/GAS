@@ -63,7 +63,7 @@ test("findings: a policy that did not load, wrote what it should not, or reached
   assert.deepEqual(probeFindings(ENVELOPE.ExecuteLocal, output({ ...CONTAINED, network: "open" })), ["network_open"]);
 });
 
-test("each envelope's pinned policy runs in its own lease directory, TMPDIR at its {tmpdir}", async () => {
+test("each envelope's pinned policy runs in its own lease directory, TMPDIR at its {tmpdir}, with its envelope's limits", async () => {
   await withStateRoot(async (stateRoot) => {
     const axis = fakeAxis();
     const results = await probeEnvelopePolicies({ env: {}, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1 });
@@ -78,6 +78,7 @@ test("each envelope's pinned policy runs in its own lease directory, TMPDIR at i
       assert.equal(call.lease.lease_id, `policy-probe-${envelope.toLowerCase()}`);
       assert.equal(call.cwd, join(stateRoot, call.lease.lease_id));
       assert.equal(call.tmp, tmpPath(stateRoot, call.lease.lease_id));
+      assert.equal(call.envelope, envelope);
       assert.equal(results[i].policyDigest, verifyEnvelopePolicyDigest(envelope).actual);
     }
   });

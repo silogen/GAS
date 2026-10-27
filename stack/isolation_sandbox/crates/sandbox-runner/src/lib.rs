@@ -36,7 +36,7 @@ use nix::{
     unistd::Pid,
 };
 use sandbox_protocol::{
-    read_json_line, write_json_line, EnforcementReport, RunnerErrorKind, RunnerHello,
+    read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
@@ -55,6 +55,16 @@ pub const DEFAULT_POLICY_PATH: &str = "/etc/axis/policy.yaml";
 pub const DEFAULT_WORKSPACE_PATH: &str = "/work/session";
 pub const DEFAULT_SETPRIV_PATH: &str = "/usr/bin/setpriv";
 pub const DEFAULT_CALL_POLICY_DIR: &str = "/run/axis-call-policy";
+/// The cgroup v2 a call that carries limits runs in. Calls are serialised and
+/// a call's processes end with it, so one cgroup serves every call, each
+/// under its own limits.
+pub const DEFAULT_CALL_CGROUP: &str = "/sys/fs/cgroup/gas-call";
+const CALL_CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
+const CPU_PERIOD_US: u64 = 100_000;
+/// `sh -c` joins the cgroup whose `cgroup.procs` is `$0`, then execs the tool
+/// command, so nothing of the call starts outside the cgroup.
+const JOIN_CGROUP_SCRIPT: &str = r#"echo 0 > "$0" && exec "$@""#;
+const SH_PATH: &str = "/bin/sh";
 /// A lease policy is a few KiB of YAML.
 const MAX_CALL_POLICY_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -153,6 +163,9 @@ pub struct RunnerConfig {
     /// Where per-call policies are written: created at startup, before any
     /// tool runs, owned by the runner and not writable by the tool user.
     pub call_policy_dir: PathBuf,
+    /// The cgroup a call with limits runs in; its parent must offer cpu,
+    /// memory and pids. A call with limits is refused where it cannot be made.
+    pub call_cgroup: PathBuf,
     pub workspace_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
@@ -178,6 +191,7 @@ impl Default for RunnerConfig {
             axis_path: DEFAULT_AXIS_PATH.into(),
             policy_path: DEFAULT_POLICY_PATH.into(),
             call_policy_dir: DEFAULT_CALL_POLICY_DIR.into(),
+            call_cgroup: DEFAULT_CALL_CGROUP.into(),
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
@@ -208,6 +222,7 @@ impl RunnerConfig {
             axis_path: path_env("SANDBOX_RUNNER_AXIS", defaults.axis_path)?,
             policy_path: path_env("SANDBOX_RUNNER_POLICY", defaults.policy_path)?,
             call_policy_dir: path_env("SANDBOX_RUNNER_CALL_POLICY_DIR", defaults.call_policy_dir)?,
+            call_cgroup: path_env("SANDBOX_RUNNER_CALL_CGROUP", defaults.call_cgroup)?,
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
@@ -247,6 +262,7 @@ impl RunnerConfig {
             ("AXIS", &self.axis_path),
             ("policy", &self.policy_path),
             ("call policy dir", &self.call_policy_dir),
+            ("call cgroup", &self.call_cgroup),
             ("workspace", &self.workspace_path),
             ("setpriv", &self.setpriv_path),
         ] {
@@ -582,10 +598,12 @@ async fn dispatch(config: &RunnerConfig, request: RunnerRequest) -> Reply {
             env,
             timeout_ms,
             policy,
+            limits,
             ..
         } => {
             let started = Instant::now();
-            let outcome = match build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref()) {
+            let built = build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref(), limits.as_ref());
+            let outcome = match built {
                 Ok((command, timeout_ms)) => {
                     run_tool(config, &command, config.max_output_bytes, timeout_ms).await
                 }
@@ -771,7 +789,8 @@ async fn import_archive(
 /// Every tool invocation is `[setpriv ...] axis run --policy <P> -- argv`.
 /// The prefix cannot be influenced by a request. `<P>` is the baked policy,
 /// or a file the runner writes from the request's `policy` text: the caller
-/// picks the policy for each call, the tool cannot change it.
+/// picks the policy for each call, the tool cannot change it. With `limits`,
+/// the invocation starts inside the call cgroup, which carries them.
 pub fn build_tool_command(
     config: &RunnerConfig,
     argv: Vec<String>,
@@ -779,6 +798,7 @@ pub fn build_tool_command(
     env: BTreeMap<String, String>,
     timeout_ms: u64,
     policy: Option<&str>,
+    limits: Option<&CallLimits>,
 ) -> Result<(ToolCommandSpec, u64), RunnerError> {
     validate_argv(&argv)?;
     let cwd = PathBuf::from(cwd);
@@ -789,7 +809,68 @@ pub fn build_tool_command(
         Some(content) => write_call_policy(&config.call_policy_dir, content)?,
         None => config.policy_path.clone(),
     };
-    Ok((tool_command(config, argv, cwd, env, &policy_path), timeout_ms))
+    let command = tool_command(config, argv, cwd, env, &policy_path);
+    let command = match limits {
+        Some(limits) => in_cgroup(command, &limit_call(&config.call_cgroup, limits)?),
+        None => command,
+    };
+    Ok((command, timeout_ms))
+}
+
+/// Writes `limits` to the call cgroup, making it on first use, and returns
+/// its `cgroup.procs`. Where it cannot, the call is refused
+/// (`limits_unavailable`): a call that must be limited never runs unlimited.
+fn limit_call(cgroup: &Path, limits: &CallLimits) -> Result<PathBuf, RunnerError> {
+    if limits.tasks == 0 || limits.memory_mb == 0 || limits.cpu_millis < 10 {
+        return Err(RunnerError::InvalidRequest(
+            "limits need tasks and memory_mb above 0 and cpu_millis of at least 10".into(),
+        ));
+    }
+    let unavailable = |path: &Path, error: &dyn std::fmt::Display| {
+        RunnerError::Rejected(format!("limits_unavailable: {}: {error}", path.display()))
+    };
+    let write = |path: PathBuf, value: String| std::fs::write(&path, value).map_err(|error| unavailable(&path, &error));
+    let parent = cgroup.parent().unwrap_or(cgroup);
+    let offered = parent.join("cgroup.controllers");
+    let controllers = std::fs::read_to_string(&offered).map_err(|error| unavailable(&offered, &error))?;
+    let missing: Vec<&str> = CALL_CONTROLLERS
+        .into_iter()
+        .filter(|wanted| !controllers.split_whitespace().any(|have| have == *wanted))
+        .collect();
+    if !missing.is_empty() {
+        return Err(unavailable(&offered, &format!("no {} controller", missing.join(", "))));
+    }
+    write(parent.join("cgroup.subtree_control"), "+cpu +memory +pids".into())?;
+    match std::fs::create_dir(cgroup) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(unavailable(cgroup, &error)),
+        _ => {}
+    }
+    write(cgroup.join("pids.max"), limits.tasks.to_string())?;
+    write(cgroup.join("memory.max"), limits.memory_mb.saturating_mul(1024 * 1024).to_string())?;
+    // Without swap accounting there is no file, and no swap to limit.
+    let swap = cgroup.join("memory.swap.max");
+    if swap.exists() {
+        write(swap, "0".into())?;
+    }
+    let quota = u64::from(limits.cpu_millis) * (CPU_PERIOD_US / 1000);
+    write(cgroup.join("cpu.max"), format!("{quota} {CPU_PERIOD_US}"))?;
+    Ok(cgroup.join("cgroup.procs"))
+}
+
+/// `command`, started in the cgroup whose `cgroup.procs` is `procs`.
+fn in_cgroup(command: ToolCommandSpec, procs: &Path) -> ToolCommandSpec {
+    let mut args = vec![
+        "-c".to_owned(),
+        JOIN_CGROUP_SCRIPT.to_owned(),
+        procs.to_string_lossy().into_owned(),
+        command.program.to_string_lossy().into_owned(),
+    ];
+    args.extend(command.args);
+    ToolCommandSpec {
+        program: SH_PATH.into(),
+        args,
+        ..command
+    }
 }
 
 /// Makes the per-call policy dir before any tool runs, so no tool can have
@@ -1190,6 +1271,8 @@ async fn execute(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
+    // AXIS's {tmpdir}: the one scratch directory every lease policy grants.
+    let tmpdir = spec.cwd.join(AXIS_TMPDIR_NAME);
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -1197,7 +1280,9 @@ async fn execute(
         .env_clear()
         .env("PATH", TOOL_PATH)
         .env("HOME", "/tmp")
-        .env("TMPDIR", "/tmp")
+        .env("TMPDIR", &tmpdir)
+        .env("TMP", &tmpdir)
+        .env("TEMP", &tmpdir)
         .env("LANG", "C.UTF-8")
         .envs(&spec.env)
         .stdin(Stdio::null())
@@ -1466,6 +1551,7 @@ mod tests {
             BTreeMap::new(),
             100,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(command.program, Path::new(DEFAULT_SETPRIV_PATH));
@@ -1498,6 +1584,146 @@ mod tests {
         dir
     }
 
+    /// A cgroup v2 parent as plain files: what it offers, and its subtree_control.
+    fn fake_cgroup_parent(name: &str, controllers: &str) -> PathBuf {
+        let root = scratch(name);
+        std::fs::write(root.join("cgroup.controllers"), format!("{controllers}\n")).unwrap();
+        std::fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        root
+    }
+
+    const LIMITS: CallLimits = CallLimits {
+        tasks: 256,
+        memory_mb: 8192,
+        cpu_millis: 4000,
+    };
+
+    fn build_limited(config: &RunnerConfig, limits: &CallLimits) -> Result<ToolCommandSpec, RunnerError> {
+        build_tool_command(
+            config,
+            vec!["true".into()],
+            "/work/session",
+            BTreeMap::new(),
+            100,
+            None,
+            Some(limits),
+        )
+        .map(|(command, _)| command)
+    }
+
+    #[test]
+    fn a_limited_call_starts_in_the_call_cgroup_with_its_limits() {
+        let root = fake_cgroup_parent("call-cgroup", "cpuset cpu io memory pids");
+        let cgroup = root.join("gas-call");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("memory.swap.max"), "max").unwrap();
+        let config = RunnerConfig {
+            call_cgroup: cgroup.clone(),
+            ..config()
+        };
+        let plain = build_tool_command(&config, vec!["true".into()], "/work/session", BTreeMap::new(), 100, None, None)
+            .unwrap()
+            .0;
+        let limited = build_limited(&config, &LIMITS).unwrap();
+        assert_eq!(limited.program, Path::new(SH_PATH));
+        let procs = cgroup.join("cgroup.procs");
+        assert_eq!(
+            limited.args[..4],
+            [
+                "-c".to_owned(),
+                JOIN_CGROUP_SCRIPT.to_owned(),
+                procs.to_string_lossy().into_owned(),
+                plain.program.to_string_lossy().into_owned()
+            ]
+        );
+        assert_eq!(limited.args[4..], plain.args[..]);
+        let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(), "+cpu +memory +pids");
+        assert_eq!(read("pids.max"), "256");
+        assert_eq!(read("memory.max"), (8192_u64 * 1024 * 1024).to_string());
+        assert_eq!(read("memory.swap.max"), "0");
+        assert_eq!(read("cpu.max"), "400000 100000");
+
+        // The next call brings its own lease's limits.
+        build_limited(&config, &CallLimits { tasks: 64, memory_mb: 256, cpu_millis: 500 }).unwrap();
+        assert_eq!(read("pids.max"), "64");
+        assert_eq!(read("memory.max"), (256_u64 * 1024 * 1024).to_string());
+        assert_eq!(read("cpu.max"), "50000 100000");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_limited_call_is_refused_where_its_cgroup_cannot_be_made() {
+        let no_memory = fake_cgroup_parent("call-cgroup-no-memory", "cpu pids");
+        let missing = scratch("call-cgroup-missing").join("absent");
+        for (parent, expect) in [(&no_memory, "no memory controller"), (&missing, "cgroup.controllers")] {
+            let config = RunnerConfig {
+                call_cgroup: parent.join("gas-call"),
+                ..config()
+            };
+            let error = build_limited(&config, &LIMITS).unwrap_err();
+            assert!(
+                matches!(&error, RunnerError::Rejected(message) if message.starts_with("limits_unavailable:") && message.contains(expect)),
+                "{error:?}"
+            );
+            assert!(!parent.join("gas-call").exists());
+        }
+        let ok = fake_cgroup_parent("call-cgroup-bad-limits", "cpu memory pids");
+        let config = RunnerConfig {
+            call_cgroup: ok.join("gas-call"),
+            ..config()
+        };
+        for bad in [
+            CallLimits { tasks: 0, ..LIMITS },
+            CallLimits { memory_mb: 0, ..LIMITS },
+            CallLimits { cpu_millis: 9, ..LIMITS },
+        ] {
+            assert!(matches!(build_limited(&config, &bad), Err(RunnerError::InvalidRequest(_))), "{bad:?}");
+        }
+        for dir in [no_memory, ok, missing.parent().unwrap().to_path_buf()] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cgroup_join_runs_the_command_only_once_it_joined() {
+        let dir = scratch("cgroup-join");
+        let procs = dir.join("cgroup.procs");
+        let echo = |procs: &Path| {
+            in_cgroup(
+                ToolCommandSpec {
+                    program: PathBuf::from("/bin/echo"),
+                    args: vec!["ran".into()],
+                    cwd: dir.clone(),
+                    env: BTreeMap::new(),
+                },
+                procs,
+            )
+        };
+        let joined = execute(&echo(&procs), 4096, 5_000).await.unwrap();
+        assert_eq!((joined.exit_code, joined.stdout.as_slice()), (0, b"ran\n".as_slice()));
+        assert_eq!(std::fs::read_to_string(&procs).unwrap(), "0\n");
+        let refused = execute(&echo(&dir.join("absent/cgroup.procs")), 4096, 5_000).await.unwrap();
+        assert_ne!(refused.exit_code, 0);
+        assert!(refused.stdout.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tools_get_their_axis_tmpdir_as_tmpdir() {
+        let dir = scratch("tool-tmpdir");
+        let spec = ToolCommandSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), r#"echo "$TMPDIR $TMP $TEMP""#.into()],
+            cwd: dir.clone(),
+            env: BTreeMap::new(),
+        };
+        let output = execute(&spec, 4096, 5_000).await.unwrap();
+        let tmpdir = dir.join(AXIS_TMPDIR_NAME).to_string_lossy().into_owned();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{tmpdir} {tmpdir} {tmpdir}\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn policy_arg(command: &ToolCommandSpec) -> PathBuf {
         let at = command.args.iter().position(|arg| arg == "--policy").unwrap();
         PathBuf::from(&command.args[at + 1])
@@ -1523,6 +1749,7 @@ mod tests {
                 BTreeMap::new(),
                 100,
                 policy,
+                None,
             )
             .unwrap()
             .0

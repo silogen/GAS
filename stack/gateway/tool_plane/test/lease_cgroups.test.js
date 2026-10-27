@@ -14,8 +14,9 @@ import { join } from "node:path";
 import {
   LeaseCgroups,
   leaseCgroupsForProcess,
+  leaseLimitsFor,
   ownCgroupPath,
-  runUnderLeaseLimits,
+  runInLeaseCgroup,
 } from "../lease_cgroups.js";
 import { leaseLimitsPath } from "../../../shared/lease_limits.js";
 import { digestFile } from "../../../shared/policy_digest.js";
@@ -158,66 +159,51 @@ test("release kills what is left in the lease's cgroup, then removes it; close r
     assert.equal(existsSync(l3) || existsSync(l4), false);
   }));
 
-test("runUnderLeaseLimits runs the call in its lease's cgroup with its envelope's limits", () =>
-  withDir(async (dir) => {
-    const env = { AXIS_POLICY_DIR: limitsDir(dir) };
-    let asked = null;
-    const cgroups = {
-      procsFor: (leaseId, set) => {
-        asked = { leaseId, set };
-        return "/cg/lease-L1/cgroup.procs";
-      },
-    };
-    const out = await runUnderLeaseLimits({ env, leaseCgroups: cgroups, leaseId: "L1", envelope: "ExecuteLocal", run: (p) => p });
-    assert.equal(out, "/cg/lease-L1/cgroup.procs");
-    assert.deepEqual(asked, { leaseId: "L1", set: { tasks: 2048, memory_mb: 32768, cpus: 16 } });
-  }));
-
-test("runUnderLeaseLimits refuses a call whose limits cannot be applied; it never runs", () =>
-  withDir(async (dir) => {
-    const never = () => assert.fail("the command ran");
-    const env = { AXIS_POLICY_DIR: limitsDir(dir) };
-    const noCgroups = await runUnderLeaseLimits({ env, leaseCgroups: null, leaseId: "L1", envelope: "ReadOnly", run: never });
-    assert.match(noCgroups.stderr, /limits_unavailable/);
-
-    const denied = await runUnderLeaseLimits({
-      env,
-      leaseCgroups: {
-        procsFor: () => {
-          throw Object.assign(new Error("denied"), { code: "EACCES" });
-        },
-      },
-      leaseId: "L1",
-      envelope: "ReadOnly",
-      run: never,
+test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets none or they are off", () =>
+  withDir((dir) => {
+    assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: dir }, "ReadOnly"), { values: null, refused: null });
+    const limited = limitsDir(dir);
+    assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: limited }, "ExecuteLocal"), {
+      values: { tasks: 2048, memory_mb: 32768, cpus: 16 },
+      refused: null,
     });
-    assert.match(denied.stderr, /limits_unavailable.*EACCES/);
+    assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: limited, GAS_LEASE_LIMITS: "off" }, "ReadOnly"), { values: null, refused: null });
 
     const edited = mkdtempSync(join(dir, "edited-"));
     limitsDir(edited, LIMITS, { edit: (t) => t.replace("tasks: 256", "tasks: 99999") });
-    const mismatch = await runUnderLeaseLimits({
-      env: { AXIS_POLICY_DIR: edited },
-      leaseCgroups: { procsFor: () => "/cg/x" },
-      leaseId: "L1",
-      envelope: "ReadOnly",
-      run: never,
-    });
-    assert.match(mismatch.stderr, /limits_unavailable.*lease_limits_mismatch/);
+    const mismatch = leaseLimitsFor({ AXIS_POLICY_DIR: edited }, "ReadOnly");
+    assert.equal(mismatch.values, null);
+    assert.match(mismatch.refused.stderr, /limits_unavailable.*lease_limits_mismatch/);
   }));
 
-test("runUnderLeaseLimits runs without a cgroup where the platform sets no limits, or they are off", () =>
-  withDir(async (dir) => {
-    const none = await runUnderLeaseLimits({ env: { AXIS_POLICY_DIR: dir }, leaseCgroups: null, leaseId: "L1", envelope: "ReadOnly", run: (p) => ({ p }) });
-    assert.deepEqual(none, { p: null });
-    const off = await runUnderLeaseLimits({
-      env: { AXIS_POLICY_DIR: limitsDir(dir), GAS_LEASE_LIMITS: "off" },
-      leaseCgroups: null,
-      leaseId: "L1",
-      envelope: "ReadOnly",
-      run: (p) => ({ p }),
-    });
-    assert.deepEqual(off, { p: null });
-  }));
+test("runInLeaseCgroup runs the call in its lease's cgroup, or refuses it where it cannot be had", async () => {
+  let asked = null;
+  const cgroups = {
+    procsFor: (leaseId, set) => {
+      asked = { leaseId, set };
+      return "/cg/lease-L1/cgroup.procs";
+    },
+  };
+  const values = { tasks: 2048, memory_mb: 32768, cpus: 16 };
+  assert.equal(await runInLeaseCgroup({ leaseCgroups: cgroups, leaseId: "L1", values, run: (p) => p }), "/cg/lease-L1/cgroup.procs");
+  assert.deepEqual(asked, { leaseId: "L1", set: values });
+  assert.deepEqual(await runInLeaseCgroup({ leaseCgroups: null, leaseId: "L1", values: null, run: (p) => ({ p }) }), { p: null });
+
+  const never = () => assert.fail("the command ran");
+  const noCgroups = await runInLeaseCgroup({ leaseCgroups: null, leaseId: "L1", values, run: never });
+  assert.match(noCgroups.stderr, /limits_unavailable/);
+  const denied = await runInLeaseCgroup({
+    leaseCgroups: {
+      procsFor: () => {
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      },
+    },
+    leaseId: "L1",
+    values,
+    run: never,
+  });
+  assert.match(denied.stderr, /limits_unavailable.*EACCES/);
+});
 
 test("leaseCgroupsForProcess: needed only where host AXIS runs calls under limits", () =>
   withDir((dir) => {

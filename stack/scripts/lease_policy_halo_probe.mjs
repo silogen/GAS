@@ -45,6 +45,15 @@
 //                  kills and removes the cgroup. Without lease cgroups a call
 //                  is refused, and the gateway process makes its own on start,
 //                  or refuses to start when it cannot.
+//   session microVM With PROBE_SANDBOX_HELPER and PROBE_MICROVM_{FIRECRACKER,
+//                  KERNEL,ROOTFS} (this branch's helper and rootfs), calls go
+//                  to a Firecracker session sandbox. With small limits, a
+//                  ReadOnly call runs inside the guest's call cgroup with
+//                  ReadOnly's limits and hits all three; the next turn's
+//                  ExecuteLocal call, in the same VM, gets ExecuteLocal's; a
+//                  call can write its TMPDIR; the runner refuses a call it
+//                  cannot limit; and the start gate passes in the microVM
+//                  with Halo's limits.
 //
 // Env: AXIS_BIN (default axis). Exit 1 on any failed check.
 
@@ -522,6 +531,137 @@ check(
   noBus.first === "exited" && noBus.code === 1 && /refusing to start/.test(noBus.stderr),
   `with no delegated cgroup to be had it refuses to start (exit ${noBus.code})`,
 );
+
+console.log("== Session microVM: each call with its lease's limits, TMPDIR at its {tmpdir}");
+const microvm = {
+  helper: process.env.PROBE_SANDBOX_HELPER,
+  firecracker: process.env.PROBE_MICROVM_FIRECRACKER,
+  kernel: process.env.PROBE_MICROVM_KERNEL,
+  rootfs: process.env.PROBE_MICROVM_ROOTFS,
+};
+const absent = Object.entries(microvm).filter(([, path]) => !path || !existsSync(path)).map(([name]) => name);
+if (absent.length > 0) {
+  console.log(`  SKIP  no session microVM to test (no ${absent.join(", ")}: the Halo runner builds them)`);
+} else {
+  await microvmChecks(microvm);
+}
+
+async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
+  // The helper's unix socket path must stay under 108 bytes.
+  const base = mkdtempSync("/tmp/gas-mv-");
+  // Halo's policies, each also letting a call read /sys/fs/cgroup so it can show
+  // its own cgroup, re-pinned; limits a 1 GiB, 2 vCPU VM can hit.
+  const policyDir = (name, readOnly) => {
+    const dir = join(base, name);
+    mkdirSync(dir);
+    for (const f of ["readonly", "execlocal", "writecapable"]) {
+      const yaml = join(dir, `axis-policy-${f}.yaml`);
+      const text = readFileSync(join(HALO, `axis-policy-${f}.yaml`), "utf8");
+      writeFileSync(yaml, text.replace("  read_only:\n", "  read_only:\n    - /sys/fs/cgroup\n"));
+      writeFileSync(join(dir, `axis-policy-${f}.digest`), `${digestFile(yaml)}\n`);
+    }
+    const limits = join(dir, "lease-limits.yaml");
+    writeFileSync(
+      limits,
+      `version: 1\nenvelopes:\n  ReadOnly: ${readOnly}\n` +
+        "  ExecuteLocal: { tasks: 128, memory_mb: 640, cpus: 1 }\n  WriteCapable: { tasks: 128, memory_mb: 640, cpus: 1 }\n",
+    );
+    writeFileSync(join(dir, "lease-limits.digest"), `${digestFile(limits)}\n`);
+    return dir;
+  };
+  const policies = policyDir("policies", "{ tasks: 64, memory_mb: 256, cpus: 0.5 }");
+  // 0.001 CPU is a thousandth of the least the runner will set.
+  const tiny = policyDir("tiny", "{ tasks: 64, memory_mb: 256, cpus: 0.001 }");
+  const sock = join(base, "h.sock");
+  writeFileSync(
+    join(base, "helper.json"),
+    JSON.stringify({
+      control_socket: sock,
+      state_dir: join(base, "state"),
+      export_root: join(base, "export"),
+      workspace_roots: [tmpdir(), base],
+      require_enforcement: true,
+      backend: { kind: "firecracker", firecracker_bin: firecracker, kernel, rootfs, snapshot_template: true },
+    }),
+  );
+  const child = spawn(helper, ["--config", join(base, "helper.json")], {
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, RUST_LOG: "warn" },
+  });
+  child.stderr.pipe(process.stderr);
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  try {
+    for (let i = 0; i < 300 && !existsSync(sock) && child.exitCode === null; i++) await sleep(100);
+    if (!existsSync(sock)) {
+      check(false, `the sandbox helper started with this branch's rootfs (exit ${child.exitCode}; its log is in the gateway log)`);
+      return;
+    }
+    const cg = "/sys/fs/cgroup/gas-call";
+    const show =
+      `echo "pids.current=$(cat ${cg}/pids.current)"; ` +
+      `for f in pids.max memory.max cpu.max; do echo "$f=$(cat ${cg}/$f)"; done; ` +
+      'echo x > "$TMPDIR/scratch"; echo tmpdir=$?';
+    const mark = (out, name) => new RegExp(`^${name}=(.*)$`, "m").exec(out)?.[1] ?? null;
+    const shown = (r) => ["pids.max", "memory.max", "cpu.max"].map((f) => `${f} ${mark(stdoutOf(r), f)}`).join(", ");
+    const hog = 'python3 -c "b = bytearray(400 * 1024 * 1024)"; echo exit=$?';
+
+    const viaMicrovm = { SANDBOX_SOCKET: sock, AXIS_POLICY_DIR: policies, LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" };
+    await withGateway("microvm", viaMicrovm, async ({ gw }) => {
+      // No turn classified yet: the root lease, under ReadOnly.
+      const r = await gw.runTool(show);
+      const out = stdoutOf(r);
+      check(r.event.sandbox?.backend === "firecracker", `the calls run in the session microVM (${r.event.sandbox?.backend ?? r.result?.stderr})`);
+      check(Number(mark(out, "pids.current")) > 0, `a ReadOnly call runs inside the call cgroup (pids.current ${mark(out, "pids.current")})`);
+      check(
+        mark(out, "pids.max") === "64" && mark(out, "memory.max") === String(256 * 1024 * 1024) && mark(out, "cpu.max") === "50000 100000",
+        `with ReadOnly's limits (${shown(r)})`,
+      );
+      check(mark(out, "tmpdir") === "0", "it can write its TMPDIR, the policy's {tmpdir}");
+
+      const killed = await gw.runTool(`${hog}; grep '^oom_kill' ${cg}/memory.events`);
+      check(
+        /^exit=137$/m.test(stdoutOf(killed)) && Number(/^oom_kill (\d+)$/m.exec(stdoutOf(killed))?.[1] ?? 0) > 0,
+        `a 400 MB allocation is killed at ReadOnly's 256 MB (${(stdoutOf(killed).match(/^(exit=\d+|oom_kill \d+)$/gm) ?? []).join(", ")})`,
+      );
+      const forks = await gw.runTool(`for i in $(seq 1 100); do sleep 2 & done; wait; grep '^max' ${cg}/pids.events`);
+      check(Number(/^max (\d+)$/m.exec(stdoutOf(forks))?.[1] ?? 0) > 0, `forking past 64 tasks hits pids.max (${/^max \d+$/m.exec(stdoutOf(forks))?.[0] ?? "no pids.events"})`);
+      const spin = await gw.runTool(`(while :; do :; done) & p=$!; sleep 1; kill $p; grep '^nr_throttled' ${cg}/cpu.stat`);
+      check(Number(/^nr_throttled (\d+)$/m.exec(stdoutOf(spin))?.[1] ?? 0) > 0, `a busy loop is throttled to half a CPU (${/^nr_throttled \d+$/m.exec(stdoutOf(spin))?.[0] ?? "no cpu.stat"})`);
+
+      await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+      const el = await gw.runTool(show);
+      check(
+        el.event.envelope === ENVELOPE.ExecuteLocal &&
+          mark(stdoutOf(el), "pids.max") === "128" &&
+          mark(stdoutOf(el), "memory.max") === String(640 * 1024 * 1024) &&
+          mark(stdoutOf(el), "cpu.max") === "100000 100000",
+        `the next turn's ExecuteLocal call, in the same VM, gets ExecuteLocal's (${el.event.envelope}: ${shown(el)})`,
+      );
+      const fits = await gw.runTool(hog);
+      check(/^exit=0$/m.test(stdoutOf(fits)), `there the same allocation fits (${/^exit=\d+$/m.exec(stdoutOf(fits))?.[0] ?? "no exit"})`);
+    }, { leaseCgroups: null });
+
+    await withGateway("microvm-tiny", { SANDBOX_SOCKET: sock, AXIS_POLICY_DIR: tiny }, async ({ gw }) => {
+      const r = await gw.runTool("echo ran");
+      check(
+        !/^ran$/m.test(stdoutOf(r)) && r.event.outcome === "sandbox_error",
+        `the runner refuses a call it cannot limit, and it never runs (outcome ${r.event.outcome})`,
+      );
+    }, { leaseCgroups: null });
+
+    const gate = startGate({ SANDBOX_SOCKET: sock, AUDIT_DB: join(base, "gate.db") });
+    const gateOk = gate.stderr.split("\n").filter((l) => /\] OK .*under the session sandbox/.test(l));
+    check(
+      gate.status === 0 && gateOk.length === 3,
+      `the start gate passes in the session microVM, with Halo's limits: ${gateOk.length}/3 envelopes (exit ${gate.status})`,
+    );
+    if (gate.status !== 0) console.log(gate.stderr.trim().split("\n").map((l) => `        ${l}`).join("\n"));
+  } finally {
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(10_000)]);
+    rmSync(base, { recursive: true, force: true });
+  }
+}
 
 if (fails.length) {
   console.log(`\nLEASE POLICY PROBE: FAIL (${fails.length})`);

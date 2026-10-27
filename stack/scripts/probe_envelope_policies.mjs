@@ -11,7 +11,9 @@
 // runs where the gateway's calls run: in the session sandbox when
 // SANDBOX_SOCKET is set, else under host AXIS (AXIS_BIN). Its lease
 // directories are made under the gateway's state root, which a session-sandbox
-// helper must be able to import, and removed afterwards.
+// helper must be able to import, and removed afterwards. In the session
+// sandbox each call carries its envelope's lease limits, so a sandbox that
+// cannot apply them fails it; limits that do not match their pin fail it too.
 //
 // Env: AXIS_BIN, AXIS_POLICY_DIR, AXIS_CATALOG, AUDIT_DB / AXIS_STATE_ROOT,
 // SANDBOX_SOCKET, SANDBOX_PROFILE.
@@ -21,6 +23,7 @@ import { existsSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 
 import { runInSandbox, sandboxEnvAllowlist } from "../gateway/tool_plane/axis.js";
+import { leaseLimitsFor } from "../gateway/tool_plane/lease_cgroups.js";
 import { routeExec, sessionSandboxFromEnv } from "../gateway/tool_plane/session_sandbox.js";
 import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
 import { assertCatalogCapabilitiesFromEnv } from "../shared/envelope_policy.js";
@@ -47,12 +50,13 @@ const listener = createServer((socket) => {
 });
 await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
 const sandboxing = sessionSandboxFromEnv(env, { sessionId: `policy-probe-${randomUUID()}`, stateRoot, log });
-const exec = (command, { cwd, policyPath, lease, tmp }) =>
+const exec = (command, { cwd, policyPath, lease, tmp, envelope }) =>
   routeExec(sandboxing, {
     command,
     cwd,
     lease,
     policyPath,
+    limits: leaseLimitsFor(env, envelope),
     host: () =>
       runInSandbox({
         axisBin: env.AXIS_BIN || "axis",
