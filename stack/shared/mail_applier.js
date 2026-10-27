@@ -1416,6 +1416,17 @@ export async function startMailApplier({
   };
   const applyPath = sockPath(dir, "applier.sock");
   const confirmPath = sockPath(dir, "confirm.sock");
+  // A unix socket path holds at most 107 bytes: a deeper hold root cannot listen.
+  if (
+    process.platform !== "win32" &&
+    Math.max(Buffer.byteLength(applyPath), Buffer.byteLength(confirmPath)) > 107
+  ) {
+    releaseRoot();
+    if (ownedFake) await ownedFake.close();
+    const err = new Error("hold_root_path_too_long");
+    err.reason = "hold_root_path_too_long";
+    return Promise.reject(err);
+  }
   if ((await sockInUse(applyPath)) || (await sockInUse(confirmPath))) {
     releaseRoot();
     if (ownedFake) await ownedFake.close();

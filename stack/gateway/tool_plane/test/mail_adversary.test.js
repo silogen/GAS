@@ -29,7 +29,13 @@ if (typeof process.getuid === "function") {
   process.env.CONFIRM_PEER_UID ??= "0";
 }
 
-const HOLD_BASE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "artifacts", "mail-test");
+// The applier's sockets live in the hold root, and a unix socket path holds
+// 107 bytes, which a deep checkout overruns. /var/tmp is short and on disk
+// (the applier refuses a tmpfs hold root).
+const HOLD_BASE =
+  process.platform === "linux"
+    ? join("/var/tmp", `gas-mail-test-${process.getuid()}`)
+    : join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "artifacts", "mail-test");
 
 async function mailHoldDir(prefix) {
   mkdirSync(HOLD_BASE, { recursive: true });
@@ -60,14 +66,20 @@ const GRANT_D = "11".repeat(32);
 
 async function boot(dir, { to, holdMs = 0 } = {}) {
   const fake = await startFakeSmtp();
-  const applier = await startMailApplier({
-    catalog: catalogFor(to),
-    smtp: { host: fake.host, port: fake.port },
-    holdMs,
-    holdRoot: join(dir, "hold"),
-    autoDrain: false,
-  });
-  return { fake, applier };
+  try {
+    const applier = await startMailApplier({
+      catalog: catalogFor(to),
+      smtp: { host: fake.host, port: fake.port },
+      holdMs,
+      holdRoot: join(dir, "hold"),
+      autoDrain: false,
+    });
+    return { fake, applier };
+  } catch (e) {
+    // An open fake SMTP server would keep this file's process alive.
+    await fake.close();
+    throw e;
+  }
 }
 
 test("CLOSED: caller To / SMTP / extra keys cannot steer the relay", async () => {

@@ -10,10 +10,17 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const testFile = fileURLToPath(new URL("../gateway/tool_plane/test/mail_adversary.test.js", import.meta.url));
-const r = spawnSync(process.execPath, ["--test", testFile], { encoding: "utf8" });
+// A test that leaves a server open keeps the file running; do not wait forever.
+const r = spawnSync(process.execPath, ["--test", testFile], {
+  encoding: "utf8",
+  timeout: 300_000,
+  killSignal: "SIGKILL",
+});
 process.stdout.write(r.stdout || "");
 process.stderr.write(r.stderr || "");
-if (r.status !== 0) {
+if (r.error?.code === "ETIMEDOUT") {
+  console.error("FAIL: mail_adversary.test.js did not finish in 300 s");
+} else if (r.status !== 0) {
   console.error("HOLE: mail_adversary.test.js failed (see names prefixed HOLE)");
 }
 process.exit(r.status === null ? 1 : r.status);

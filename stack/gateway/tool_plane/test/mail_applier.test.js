@@ -42,7 +42,13 @@ if (typeof process.getuid === "function") {
   process.env.CONFIRM_PEER_UID ??= "0";
 }
 
-const HOLD_BASE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "artifacts", "mail-test");
+// The applier's sockets live in the hold root, and a unix socket path holds
+// 107 bytes, which a deep checkout overruns. /var/tmp is short and on disk
+// (the applier refuses a tmpfs hold root).
+const HOLD_BASE =
+  process.platform === "linux"
+    ? join("/var/tmp", `gas-mail-test-${process.getuid()}`)
+    : join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "artifacts", "mail-test");
 
 async function mailHoldDir(prefix) {
   mkdirSync(HOLD_BASE, { recursive: true });
@@ -1127,6 +1133,26 @@ test("4xx RCPT is not_sent and returns to confirmed", async () => {
   } finally {
     await applier.close();
     await greylist.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hold root too deep for a unix socket path is hold_root_path_too_long", { skip: !linux }, async () => {
+  const dir = await mailHoldDir("fx-mail-deep-");
+  const fake = await startFakeSmtp();
+  try {
+    await assert.rejects(
+      startMailApplier({
+        catalog: catalogFor([["ops-notice", "gas@amd.com", "alice@amd.com"]]),
+        smtp: { host: fake.host, port: fake.port },
+        holdMs: 0,
+        holdRoot: join(dir, "d".repeat(120)),
+        autoDrain: false,
+      }),
+      (e) => e.reason === "hold_root_path_too_long",
+    );
+  } finally {
+    await fake.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
