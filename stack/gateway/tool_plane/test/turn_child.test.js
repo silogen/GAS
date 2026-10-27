@@ -8,9 +8,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
@@ -22,6 +23,7 @@ import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
 
 const digestOf = (envelope) => verifyEnvelopePolicyDigest(envelope, {}).actual;
+const HALO = fileURLToPath(new URL("../../../platforms/halo/", import.meta.url));
 
 async function withRoot(fn) {
   const dir = await mkdtemp(join(tmpdir(), "turn-child-"));
@@ -168,4 +170,35 @@ test("tool calls after binding the child carry the child lease_id + envelope on 
     assert.equal(out.event.envelope, "WriteCapable");
     assert.equal(out.event.policy_digest, digestOf("WriteCapable"));
   });
+});
+
+test("a turn whose envelope's policy fails its pin gets a ReadOnly child, and its calls say why", async () => {
+  const policies = await mkdtemp(join(tmpdir(), "turn-child-pins-"));
+  try {
+    for (const f of ["readonly", "execlocal", "writecapable"]) {
+      await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(policies, `axis-policy-${f}.yaml`));
+      await copyFile(join(HALO, `axis-policy-${f}.digest`), join(policies, `axis-policy-${f}.digest`));
+    }
+    await appendFile(join(policies, "axis-policy-execlocal.yaml"), "# edited\n");
+    const env = { AXIS_POLICY_DIR: policies };
+    await withRoot(async ({ sink, fallback, identity, root }) => {
+      classify(sink, { session: "turn-sess", turn: 1, envelope: "ExecuteLocal", category: "Testing" });
+      const r = mintTurnChild({ sink, identity, turn: 1, env });
+      assert.equal(r.minted, true);
+      assert.equal(r.lease.envelope, "ReadOnly");
+      assert.equal(identity.lineage.policy_digest_reason, "mismatch");
+      const out = await handleRun({
+        command: "echo hi", identity: identity.forCall(), seq: 0, sink, fallback, env: {}, exec: okExec,
+      });
+      assert.equal(out.event.envelope, "ReadOnly");
+      assert.equal(out.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+      assert.equal(out.event.policy_digest_reason, "mismatch");
+
+      // Binding another lease does not carry the reason over.
+      identity.bindLease(sink.leases().get(root));
+      assert.equal(identity.lineage.policy_digest_reason, null);
+    });
+  } finally {
+    await rm(policies, { recursive: true, force: true });
+  }
 });

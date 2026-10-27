@@ -187,6 +187,13 @@ export function leaseCgroupsForProcess(env = process.env, { forProcess = () => L
   return { ...forProcess(), required: true };
 }
 
+/** For session_start: the digest of the limits file this platform's leases
+ *  run under, or null where they run without limits. */
+export function leaseLimitsDigest(env = process.env) {
+  const loaded = loadLeaseLimits(policyDir(env));
+  return leaseLimitsRequired(loaded, env) ? loaded.digest : null;
+}
+
 /**
  * The limits a call at `envelope` runs under here: { values } ({ tasks,
  * memory_mb, cpus }, or null where the platform sets none), or { refused }

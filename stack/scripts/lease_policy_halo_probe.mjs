@@ -78,6 +78,7 @@ import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.j
 
 const HALO = join(dirname(fileURLToPath(import.meta.url)), "..", "platforms", "halo");
 const NATIVE = join(HALO, "axis-policy-native.yaml");
+const HALO_LIMITS = loadLeaseLimits(HALO).limits;
 // Host AXIS only, no approver, no production profile, the repo's own catalog and policies.
 const UNSET = [
   "SANDBOX_SOCKET",
@@ -158,6 +159,16 @@ await withGateway("root", {}, async ({ gw, env, workspace }) => {
     r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env).actual,
     "the call recorded the ReadOnly policy digest",
   );
+  check(
+    JSON.stringify(r.event.limits) === JSON.stringify(HALO_LIMITS.get(ENVELOPE.ReadOnly)) && !r.event.policy_digest_reason,
+    `the ledger records the limits it ran under, ReadOnly's (${JSON.stringify(r.event.limits)}), and no fallback`,
+  );
+  const db = new Database(env.AUDIT_DB, { readonly: true });
+  const started = db
+    .prepare("SELECT json_extract(data, '$.attestation.lease_limits_digest') AS d FROM events WHERE event = 'axis.session_start'")
+    .get()?.d;
+  db.close();
+  check(started === digestFile(join(HALO, "lease-limits.yaml")), `session_start records the lease limits digest (${started})`);
 });
 
 console.log("== Read-write policy swapped in for the ReadOnly one");
@@ -171,9 +182,36 @@ try {
     check(r.event.outcome === "sandbox_error", `the call was refused (outcome ${r.event.outcome})`);
     check(!existsSync(join(workspace(r.event.lease_id), "probe.txt")), "nothing was written");
     check(!r.event.policy_digest, "no policy digest was recorded");
+    check(r.event.policy_digest_reason === "mismatch", `the ledger records why: ${r.event.policy_digest_reason}`);
   });
 } finally {
   rmSync(swapped, { recursive: true, force: true });
+}
+
+console.log("== An ExecuteLocal policy that fails its pin: the turn's lease is ReadOnly, and the ledger says why");
+const edited = mkdtempSync(join(tmpdir(), "lease-policy-edited-"));
+try {
+  for (const f of readdirSync(HALO).filter((n) => /^(axis-policy-|axis-capabilities\.|lease-limits\.)/.test(n))) {
+    copyFileSync(join(HALO, f), join(edited, f));
+  }
+  writeFileSync(join(edited, "axis-policy-execlocal.yaml"), `${readFileSync(join(HALO, "axis-policy-execlocal.yaml"), "utf8")}# edited\n`);
+  await withGateway("fallback", { AXIS_POLICY_DIR: edited, LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword" }, async ({ gw, env, workspace }) => {
+    await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+    const r = await gw.runTool("echo x > probe.txt; echo create=$?");
+    check(r.event.envelope === ENVELOPE.ReadOnly, `the ExecuteLocal turn's lease is minted ReadOnly (${r.event.envelope})`);
+    check(
+      /^create=[1-9]/m.test(stdoutOf(r)) && !existsSync(join(workspace(r.event.lease_id), "probe.txt")),
+      "its workspace write is refused",
+    );
+    check(
+      r.event.policy_digest === verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env).actual &&
+        r.event.policy_digest_reason === "mismatch" &&
+        JSON.stringify(r.event.limits) === JSON.stringify(HALO_LIMITS.get(ENVELOPE.ReadOnly)),
+      `the ledger records ReadOnly's digest and limits, and why (${r.event.policy_digest_reason})`,
+    );
+  });
+} finally {
+  rmSync(edited, { recursive: true, force: true });
 }
 
 console.log("== ExecuteLocal turn (control)");
@@ -615,6 +653,10 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
       check(
         mark(out, "pids.max") === "64" && mark(out, "memory.max") === String(256 * 1024 * 1024) && mark(out, "cpu.max") === "50000 100000",
         `with ReadOnly's limits (${shown(r)})`,
+      );
+      check(
+        JSON.stringify(r.event.limits) === JSON.stringify({ tasks: 64, memory_mb: 256, cpus: 0.5 }),
+        `the ledger records the limits the runner applied (${JSON.stringify(r.event.limits)})`,
       );
       check(mark(out, "tmpdir") === "0", "it can write its TMPDIR, the policy's {tmpdir}");
 

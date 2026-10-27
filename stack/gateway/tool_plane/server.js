@@ -34,7 +34,7 @@ import {
   buildSandboxRelease,
 } from "./sqlite_events.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
-import { leaseCgroupsForProcess, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
+import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
@@ -129,6 +129,8 @@ async function ensureSessionStarted() {
       const extra = {};
       if (gating_attested !== undefined) extra.gating_attested = gating_attested;
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+      const limitsDigest = leaseLimitsDigest(process.env);
+      if (limitsDigest) extra.lease_limits_digest = limitsDigest;
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,
@@ -250,6 +252,8 @@ server.tool(
     const sel = selectPolicyForLease(call.lineage, process.env);
     const leasePolicy = sel.policy;
     call.lineage.policy_digest = sel.policyDigest;
+    // Why it fell back now, else why its lease was minted narrower (turn_lease.js).
+    call.lineage.policy_digest_reason = sel.verified ? (call.lineage.policy_digest_reason ?? null) : sel.reason;
     if (!sel.verified) {
       log(
         `lease policy unavailable (${call.lineage.envelope ?? "no envelope"}: ${sel.reason}); ` +
@@ -262,6 +266,7 @@ server.tool(
     );
     // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
     const limits = leaseLimitsFor(process.env, sel.envelope);
+    call.lineage.limits = limits.values;
     // Claude Code stamps each call with the id its PreToolUse hook also sees.
     const toolUseId = extra?._meta?.["claudecode/toolUseId"] ?? null;
     const out = await handleRun({

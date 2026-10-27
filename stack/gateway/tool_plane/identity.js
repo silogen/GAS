@@ -131,8 +131,9 @@ export class SessionIdentity {
       this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
     }
     // Never carried over from the previously bound lease: a lease without the
-    // field has no capabilities.
+    // field has no capabilities, and why another lease was narrowed is not this one's.
     this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
+    this.lineage.policy_digest_reason = null;
     this.lineageBound = true;
   }
 

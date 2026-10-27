@@ -448,7 +448,15 @@ export function commitTurnChild(sink, {
       reason: mint?.code || "mint_failed",
     };
   }
-  return { minted: true, held, envelope: sel.envelope, policyDigest: sel.policyDigest, lease: mint.lease };
+  // policyReason: why the child is ReadOnly when the effective envelope's policy did not verify.
+  return {
+    minted: true,
+    held,
+    envelope: sel.envelope,
+    policyDigest: sel.policyDigest,
+    policyReason: sel.verified ? null : sel.reason,
+    lease: mint.lease,
+  };
 }
 
 /**

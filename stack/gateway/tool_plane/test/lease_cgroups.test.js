@@ -14,6 +14,7 @@ import { join } from "node:path";
 import {
   LeaseCgroups,
   leaseCgroupsForProcess,
+  leaseLimitsDigest,
   leaseLimitsFor,
   ownCgroupPath,
   runInLeaseCgroup,
@@ -174,6 +175,14 @@ test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets 
     const mismatch = leaseLimitsFor({ AXIS_POLICY_DIR: edited }, "ReadOnly");
     assert.equal(mismatch.values, null);
     assert.match(mismatch.refused.stderr, /limits_unavailable.*lease_limits_mismatch/);
+  }));
+
+test("leaseLimitsDigest: the limits file's digest where leases run under it, else null", () =>
+  withDir((dir) => {
+    assert.equal(leaseLimitsDigest({ AXIS_POLICY_DIR: dir }), null);
+    const limited = limitsDir(dir);
+    assert.equal(leaseLimitsDigest({ AXIS_POLICY_DIR: limited }), digestFile(leaseLimitsPath(limited)));
+    assert.equal(leaseLimitsDigest({ AXIS_POLICY_DIR: limited, GAS_LEASE_LIMITS: "off" }), null);
   }));
 
 test("runInLeaseCgroup runs the call in its lease's cgroup, or refuses it where it cannot be had", async () => {

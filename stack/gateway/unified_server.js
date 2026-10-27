@@ -49,7 +49,7 @@ import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
-import { leaseCgroupsForProcess, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
+import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
@@ -175,6 +175,8 @@ export function createUnifiedGateway({
         const extra = {};
         if (gating_attested !== undefined) extra.gating_attested = gating_attested;
         if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+        const limitsDigest = leaseLimitsDigest(env);
+        if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         // Bind first, then emit: session_start is the campaign bookend.
         const s = commitLineageStart(sink, { identity, env });
         if (s && !s.ok) {
@@ -675,6 +677,8 @@ export function createUnifiedGateway({
         const sel = selectPolicyForLease(call.lineage, env);
         const leasePolicy = sel.policy;
         call.lineage.policy_digest = sel.policyDigest;
+        // Why it fell back now, else why its lease was minted narrower (turn_lease.js).
+        call.lineage.policy_digest_reason = sel.verified ? (call.lineage.policy_digest_reason ?? null) : sel.reason;
         if (!sel.verified) {
           log(
             `lease policy unavailable (${call.lineage.envelope ?? "no envelope"}: ${sel.reason}); ` +
@@ -687,6 +691,7 @@ export function createUnifiedGateway({
         );
         // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
         const limits = leaseLimitsFor(env, sel.envelope);
+        call.lineage.limits = limits.values;
         const runExec =
           execImpl ||
           ((cmd, ctx = {}) =>

@@ -60,6 +60,8 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
   if (res.minted) {
     identity.bindLease(res.lease); // copies envelope + policy_digest from the row
     identity.lineage.policy_digest = res.policyDigest ?? null;
+    // The lease's calls say why it is narrower than the turn asked for.
+    identity.lineage.policy_digest_reason = res.policyReason ?? null;
     return {
       acted: true,
       minted: true,
