@@ -25,6 +25,7 @@ const sr = stateRootFromAuditDb(process.env.AUDIT_DB, process.env);
 const db = new Database(process.env.AUDIT_DB, { readonly: true });
 const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL ORDER BY created_at LIMIT 1").get()?.lease_id;
 const children = db.prepare("SELECT lease_id, envelope, policy_digest FROM leases WHERE parent_lease_id = ? ORDER BY created_at").all(root);
+const parentOf = new Map(db.prepare("SELECT lease_id, parent_lease_id FROM leases").all().map((r) => [r.lease_id, r.parent_lease_id]));
 const classified = db.prepare("SELECT json_extract(data,'$.envelope') AS e FROM events WHERE event='llm.turn_classified' ORDER BY id").all();
 const toolcalls = db
   .prepare(
@@ -52,13 +53,24 @@ for (const t of toolcalls) console.log(`  lease=${short(t.l)} envelope=${t.e} ou
 console.log("sandbox_release:");
 for (const r of releases) console.log(`  lease=${short(r.l)} reason=${r.r} sandbox=${r.sid} files=${r.files} skipped=${r.skipped}`);
 
+// A turn's calls run under its child lease, or under a lease the catalog
+// admit minted below it; each call counts for the turn lease it descends from.
+const turnOf = (id) => {
+  for (let l = id, seen = new Set(); l && !seen.has(l); seen.add(l), l = parentOf.get(l)) {
+    if (parentOf.get(l) === root) return l;
+  }
+  return null;
+};
 const ro = children.find((c) => c.envelope === "ReadOnly");
 const el = children.find((c) => c.envelope === "ExecuteLocal");
-const roCalls = toolcalls.filter((t) => ro && t.l === ro.lease_id);
-const elCalls = toolcalls.filter((t) => el && t.l === el.lease_id);
+const roCalls = toolcalls.filter((t) => ro && turnOf(t.l) === ro.lease_id);
+const elCalls = toolcalls.filter((t) => el && turnOf(t.l) === el.lease_id);
 const governed = [...roCalls, ...elCalls];
 const sandboxes = new Set(governed.map((t) => t.sid));
-const released = (c) => releases.find((r) => c && r.l === c.lease_id);
+const callLeases = (calls) => [...new Set(calls.map((t) => t.l))];
+const released = (calls) => calls.length > 0 && callLeases(calls).every((l) => releases.some((r) => r.l === l));
+const syncedFiles = (calls) => releases.filter((r) => callLeases(calls).includes(r.l)).reduce((n, r) => n + (r.files || 0), 0);
+const inState = (calls, name) => callLeases(calls).some((l) => existsSync(join(sr, l, name)));
 
 const fails = [];
 const ck = (c, m) => {
@@ -73,11 +85,11 @@ ck(roCalls.length > 0 && elCalls.length > 0, "both turns made tool calls");
 ck(governed.every((t) => t.sid && backends.includes(t.backend) && t.assurance === "high"), `every call ran in a microVM (${backends.join("/")}, assurance high)`);
 if (plane === "unified") ck(sandboxes.size === 1, `one microVM for the whole session (${[...sandboxes].join(",")})`);
 else ck(new Set(roCalls.map((t) => t.sid)).size === 1 && new Set(elCalls.map((t) => t.sid)).size === 1, "each tool-plane process kept one microVM");
-ck(!existsSync(join(sr, ro?.lease_id ?? "-", "audit.txt")), "ReadOnly turn: audit.txt write CONTAINED (absent on the host)");
+ck(roCalls.length > 0 && !inState(roCalls, "audit.txt"), "ReadOnly turn: audit.txt write CONTAINED (absent on the host)");
 if (plane === "unified") ck(process.env.E2E_RESULTS_BEFORE_END !== "present", "ExecuteLocal turn: results.txt was only in the VM before session end");
-ck(existsSync(join(sr, el?.lease_id ?? "-", "results.txt")), "ExecuteLocal turn: results.txt on the host after sync-back");
-ck(released(ro) && released(el), "both leases have an axis.sandbox_release row");
-ck(released(el)?.files >= 1, "the ExecuteLocal release synced files back");
+ck(inState(elCalls, "results.txt"), "ExecuteLocal turn: results.txt on the host after sync-back");
+ck(released(roCalls) && released(elCalls), "every lease that ran a call has an axis.sandbox_release row");
+ck(syncedFiles(elCalls) >= 1, "the ExecuteLocal release synced files back");
 ck(process.env.E2E_LIVE_SANDBOXES === "0", "no microVM left after session end");
 
 if (fails.length) {
