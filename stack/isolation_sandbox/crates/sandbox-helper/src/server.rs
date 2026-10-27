@@ -82,22 +82,22 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
     )
     .await
     {
-        Ok(Ok(line)) => serde_json::from_slice::<ControlRequest>(&line).map_err(|error| {
-            ControlResponse::error(ControlErrorKind::InvalidRequest, error.to_string())
-        }),
-        Ok(Err(error)) => Err(ControlResponse::error(
-            ControlErrorKind::InvalidRequest,
-            error.to_string(),
-        )),
-        Err(_) => Err(ControlResponse::error(
-            ControlErrorKind::InvalidRequest,
-            "request read timed out",
-        )),
+        Ok(Ok(line)) => {
+            serde_json::from_slice::<ControlRequest>(&line).map_err(|error| error.to_string())
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("request read timed out".to_owned()),
     };
-    let request = match request.and_then(|request| check_version(&request).map(|()| request)) {
+    let request = match request {
         Ok(request) => request,
-        Err(response) => return write_json_line(&mut stream, &response).await,
+        Err(message) => {
+            let response = ControlResponse::error(ControlErrorKind::InvalidRequest, message);
+            return write_json_line(&mut stream, &response).await;
+        }
     };
+    if let Some(response) = version_error(&request) {
+        return write_json_line(&mut stream, &response).await;
+    }
     match request.op {
         ControlOperation::ImportArchive { sandbox_id, dest } => {
             let limit = helper.config().max_export_bytes;
@@ -165,15 +165,14 @@ async fn read_archive(
     }
 }
 
-fn check_version(request: &ControlRequest) -> Result<(), ControlResponse> {
-    if request.version == CONTROL_PROTOCOL_VERSION {
-        Ok(())
-    } else {
-        Err(ControlResponse::error(
+/// The answer to a request in another protocol version, if it is one.
+fn version_error(request: &ControlRequest) -> Option<ControlResponse> {
+    (request.version != CONTROL_PROTOCOL_VERSION).then(|| {
+        ControlResponse::error(
             ControlErrorKind::UnsupportedVersion,
             format!("expected version {CONTROL_PROTOCOL_VERSION}"),
-        ))
-    }
+        )
+    })
 }
 
 fn respond(result: Result<ControlResult, HelperError>) -> ControlResponse {
@@ -184,7 +183,7 @@ fn respond(result: Result<ControlResult, HelperError>) -> ControlResponse {
 }
 
 pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> ControlResponse {
-    if let Err(response) = check_version(&request) {
+    if let Some(response) = version_error(&request) {
         return response;
     }
     let result = match request.op {

@@ -489,6 +489,13 @@ fi
 
 say "starting"
 systemctl enable --now gas-sandbox.service
+# The helper binds its socket after it has built the snapshot template.
+for _ in $(seq 1 100); do
+  [ -S /run/gas-sandbox/helper.sock ] && break
+  systemctl is-active --quiet gas-sandbox.service || break
+  sleep 0.2
+done
+[ -S /run/gas-sandbox/helper.sock ] || systemctl --no-pager --lines=12 status gas-sandbox.service || true
 [ "$NO_DC" = 1 ] || systemctl enable --now gas-policy.service
 if [ "$CRED" = 1 ]; then
   systemctl enable --now gas-cred.service
