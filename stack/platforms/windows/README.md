@@ -1,0 +1,107 @@
+# GAS on native Windows
+
+Claude Code on Windows, with every command it runs in a Linux microVM:
+OpenVMM on the Windows Hypervisor Platform (WHP), the same guest kernel,
+rootfs and AXIS as the Linux session microVM. No WSL, no Docker.
+
+```text
+Claude Code ─▶ GAS gateway (Node) ─▶ sandbox helper ─▶ OpenVMM (WHP) ─▶ Linux guest ─▶ AXIS ─▶ command
+                    │  └─ DefenseClaw judges each turn, command and tool result
+                    └─ approver: held turns wait for you (gas.ps1 approve)
+```
+
+## What the machine needs
+
+| Need | Check | If missing |
+|------|-------|------------|
+| Windows 11 (tested: 24H2, build 26100) | `gas.cmd check` | |
+| Windows Hypervisor Platform | `gas.cmd check` asks WHP itself | an administrator runs `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform` once and reboots; virtualization must be on in the firmware |
+| Node 22.15 or later | | `winget install OpenJS.NodeJS.LTS` |
+| Git for Windows | Claude Code needs its bash | `winget install Git.Git` |
+| Claude Code | | `winget install Anthropic.ClaudeCode` |
+| A model | Lemonade on `127.0.0.1:13305` with a model, or an Anthropic-compatible endpoint | [Lemonade](https://lemonade-server.ai) |
+
+No step after enabling WHP needs administrator rights.
+
+## Install and run
+
+From a terminal (PowerShell or cmd), in the repo:
+
+```powershell
+git clone https://github.com/silogen/GAS.git; cd GAS
+stack\platforms\windows\gas.cmd check      # what is there, what is missing
+stack\platforms\windows\gas.cmd install    # npm deps, host tools, guest image, DefenseClaw
+stack\platforms\windows\gas.cmd e2e        # two Claude Code turns in a fresh session, then checks the ledger
+```
+
+`install` downloads the release named in [`artifacts.json`](./artifacts.json)
+(the host tools and the guest image) and DefenseClaw 1.0.2, and refuses
+anything whose sha256 differs from the pin. Until that release is published,
+pass the directory holding it: `gas.cmd install -From <dir>`.
+
+Then, for your own tasks:
+
+```powershell
+stack\platforms\windows\gas.cmd start
+stack\platforms\windows\gas.cmd claude -Prompt "Run the tests and write a summary to results.txt"
+stack\platforms\windows\gas.cmd claude      # an interactive Claude Code session
+stack\platforms\windows\gas.cmd status
+stack\platforms\windows\gas.cmd stop        # syncs every lease back, then stops
+```
+
+A turn that asks for changes (fix, edit, write, create) is held for approval.
+`claude` waits; in a second terminal:
+
+```powershell
+stack\platforms\windows\gas.cmd approve              # list what is held
+stack\platforms\windows\gas.cmd approve approve <id>
+stack\platforms\windows\gas.cmd approve deny <id>
+```
+
+Unapproved, the turn runs ReadOnly. Every turn gets its own lease directory
+under `%USERPROFILE%\.gas\data\state\<lease_id>`; what the agent wrote there
+in the VM is synced back at session end (`gas.cmd stop`). As on Linux, the
+agent does not see your other files.
+
+Options: `-Model <id>` and `-Upstream <url>` pick the model and its endpoint;
+`-NoDefenseClaw` runs without DefenseClaw (the gateway then judges commands
+with the AMD rules alone). `GAS_HOME` moves everything (default
+`%USERPROFILE%\.gas`); `GATEWAY_PORT` (13400) and `DEFENSECLAW_PORT` (18970)
+move the ports; `LEMON_CLASSIFY_MODE` picks the turn classifier.
+
+Logs are in `%USERPROFILE%\.gas\logs`, the ledger in
+`%USERPROFILE%\.gas\data\audit.db`, approver decisions in
+`%USERPROFILE%\.gas\approver\decisions.jsonl`.
+
+## Limitations
+
+Tested on one machine: a Ryzen 7 PRO 7840U laptop, Windows 11 24H2 build
+26100.9168, Node 22.23, Claude Code 2.1.220, Lemonade with Qwen3-8B on the
+Radeon 780M. Not yet tried on another machine, another Windows build or a
+managed device; enterprise policy may forbid virtualization.
+
+- **Linux commands only.** Commands run in the Linux guest; Windows tools
+  (PowerShell, MSVC, .NET) are not available inside the sandbox. That needs
+  host AXIS on Windows, which waits on MXC (see
+  [`experiments/windows_native/README.md`](../../../experiments/windows_native/README.md#host-axis-on-native-windows)).
+- **Sandbox helper is a prototype.** The host side is the Go helper in
+  `experiments/windows_native/ovmm`, not the Rust `sandbox-helper` (Linux
+  only today). The OpenVMM process runs in a kill-on-close job object with
+  no further confinement; the agent's commands are still confined by the VM
+  and AXIS, a compromised VMM process is not.
+- **Approver runs as you.** On Linux it runs as its own user so the gateway
+  cannot approve its own turns; that needs an administrator to create. Here
+  its pipes are yours. The agent's commands, in the VM, cannot reach them.
+- **Catalog file effects are off.** The file applier needs Linux `openat2`;
+  on Windows those requests are refused with `file_effects_linux_only`.
+- **Release artifacts are not published yet.** `pack_release.sh` builds them
+  (`openvmm.exe` from OpenVMM's CI build; the guest image from `install.sh`'s
+  build on Linux); `install -From` takes a local copy.
+- **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
+  as in development on Linux. The `llm` classifier with Qwen3-8B produced no
+  usable category here; Linux measured it with Qwen3-Coder-30B.
+- **Slower start.** A VM boots in about 1 s (no snapshots yet); a session's
+  first command waits for it.
+- **Not wired yet:** the Claude Code hook (`CLAUDE_HOOK=log`), the credential
+  proxy and GitHub App token, the semantic router, and the device sampler
+  (it reads `/proc` and `/sys`).

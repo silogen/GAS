@@ -54,6 +54,10 @@ How the components fit together is in the
 
 Linux x86_64 (Ubuntu/Debian), no sudo. Tested on AMD Strix Halo (Ryzen AI Max+ 395).
 
+On Windows (no WSL), see [`stack/platforms/windows/`](./stack/platforms/windows/README.md):
+`gas.cmd install`, then `gas.cmd start` and `gas.cmd claude`. Every command
+runs in a Linux microVM there; its limitations are listed in that README.
+
 What the box needs first:
 
 | Need | For | If missing |

@@ -240,35 +240,50 @@ way it can run on Windows today:
 - Commands run in Linux. Workloads that need Windows tools inside the
   sandbox (PowerShell, MSVC, native Windows builds) wait for host AXIS.
 
-### Not ready for users
+### Status for users
 
-The checks above ran end to end, but with a prototype host side, so native
-Windows is not supported for users yet. Each of these blocks it, and each is
-GAS work (none waits on MXC):
+[`stack/platforms/windows/`](../../stack/platforms/windows/README.md) installs
+and runs this from a clone (`gas.cmd install`, `start`, `claude`, `approve`,
+`stop`, `e2e`), with no WSL. On the test laptop, from a fresh clone and an
+empty `%USERPROFILE%\.gas`, install took under a minute and the two-turn
+Claude Code check passed 12 of 12; a held write turn, approved with
+`gas.cmd approve`, wrote its file in the VM and it was synced back.
 
-1. **Sandbox helper.** The commands ran through `ovmm/`, the Go prototype.
-   The product `sandbox-helper` (Rust) is Linux-only: 28 compile errors for a
-   Windows target. It needs a Windows backend with the seams the prototype
-   shows: `Vmm` (OpenVMM), `RunnerTransport` (hybrid vsock over AF_UNIX),
+Done for that:
+
+- **Fail closed.** On Windows the gateway refuses to start without
+  `SANDBOX_SOCKET`, whatever `SANDBOX_PROFILE` says, and catalog file effects
+  are refused by name (`file_effects_linux_only`).
+- **Launch and start-up gate.** `gas.ps1` replaces `run_unified.sh` and
+  `claude_job.sh`; `stack/scripts/start_gate.mjs` checks the envelope
+  policies and catalog against their pins before the gateway starts.
+- **Approver.** The approver service listens on named pipes (its tests run on
+  Windows); it runs as the desk user (see the limits below).
+- **WriteCapable.** Its policies named a `{deploy}` path AXIS never expands,
+  so a WriteCapable command failed to start on every platform; they now rely
+  on `{workspace}`, which holds the lease's `deploy/`.
+
+Still open:
+
+1. **Sandbox helper.** The host side is `ovmm/`, the Go prototype. The product
+   `sandbox-helper` (Rust) is Linux-only: 28 compile errors for a Windows
+   target. It needs a Windows backend with the seams the prototype shows:
+   `Vmm` (OpenVMM), `RunnerTransport` (hybrid vsock over AF_UNIX),
    `PeerAuth` (named-pipe caller SID).
 2. **VMM confinement.** OpenVMM runs with only a kill-on-close job object; on
    Linux bubblewrap also limits what files the VMM process can reach. The
    agent's commands are still confined by the VM and AXIS; a compromised VMM
    process is not.
-3. **Fail closed.** Outside the production profile, the gateway still starts
-   on Windows without `SANDBOX_SOCKET`, and its commands then fail at host
-   AXIS. It should refuse to start, with the reason.
-4. **Launch and start-up gate.** `run_unified.sh`, `claude_job.sh` and
-   `require_policy_digest.sh` are bash. For these runs the gateway was
-   started with `node` directly, so the start-up check of the envelope
-   policies and catalog against their pins did not run (the per-lease digest
-   check did).
-5. **Approver.** The approver service listens on a Unix socket (its 11 tests
-   skip on Windows), so a turn held for approval stays ReadOnly: nobody can
-   grant it.
-6. **File effects.** The catalog's file slots (writes outside the lease
-   workspace) use the `openat2` applier, which is Linux-only.
-7. **One machine.** All of this ran on one laptop. Not yet tried: another
+3. **Approver principal.** On Linux the approver runs as its own user, so the
+   gateway cannot approve its own turns. Creating that user on Windows needs
+   an administrator, so here the approver runs as the desk user.
+4. **File effects.** The catalog's file slots (writes outside the lease
+   workspace) use the `openat2` applier, which is Linux-only; they are off.
+5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
+   tools and guest image and pins them in `artifacts.json`; they are not
+   published yet, so `install -From <dir>` takes a local copy. `openvmm.exe`
+   comes from OpenVMM's CI build (OpenVMM publishes no Windows binary).
+6. **One machine.** All of this ran on one laptop. Not yet tried: another
    Windows machine or build, a managed (enterprise) device, the Claude Code
    hook live, the credential proxy and GitHub App token on Windows, the
    semantic router.
@@ -287,9 +302,9 @@ inside the sandbox need host AXIS, which waits on MXC.
 |---|---|---|
 | Gateway inference plane | works | Node 22, unchanged |
 | Gateway tool plane (stdio and unified `/mcp`) | works | unchanged; sandbox socket is a named pipe path |
-| Ledger (SQLite) | works | `better-sqlite3` 12.11.1; the lockfile's 9.6.0 has no win32 prebuilt for Node 22 |
+| Ledger (SQLite) | works | `better-sqlite3` 12.11.1 (9.6.0 had no win32 prebuilt for Node 22) |
 | Runtime policy digests (per lease) | works | |
-| Start-up digest gate, launch scripts | no | bash scripts (`run_unified.sh`, `run_integration.sh`, `require_policy_digest.sh`, `claude_job.sh`) |
+| Start-up digest gate, launch | works | `stack/scripts/start_gate.mjs` and `stack/platforms/windows/gas.ps1`; `run_integration.sh` stays bash |
 | Session microVM | works | OpenVMM on WHP, no admin rights; same guest image as Linux |
 | AXIS inside the guest | works | same binary and policies; enforcement hello checked at every boot |
 | AXIS on the host | no | blocked in MXC and the Windows build, not needed for the microVM path; see [below](#host-axis-on-native-windows) |
@@ -298,8 +313,8 @@ inside the sandbox need host AXIS, which waits on MXC.
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
 | Device sampler (GPU, power) | no | reads `/proc` and `/sys`; Windows performance counters give the same data without admin |
 | Claude Code | works | needs `MCP_CONNECTION_NONBLOCKING=false` in `-p` mode |
-| Approver service | no | Unix socket; held turns stay ReadOnly |
-| Catalog file effects (`openat2` applier) | no | Linux-only |
+| Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
+| Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
 | DefenseClaw | works | 1.0.2 Windows release: policy authority, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
 | Semantic router | not tried | |
