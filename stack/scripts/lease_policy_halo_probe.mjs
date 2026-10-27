@@ -623,8 +623,14 @@ async function microvmChecks({ helper, firecracker, kernel, rootfs }) {
         /^exit=137$/m.test(stdoutOf(killed)) && Number(/^oom_kill (\d+)$/m.exec(stdoutOf(killed))?.[1] ?? 0) > 0,
         `a 400 MB allocation is killed at ReadOnly's 256 MB (${(stdoutOf(killed).match(/^(exit=\d+|oom_kill \d+)$/gm) ?? []).join(", ")})`,
       );
-      const forks = await gw.runTool(`for i in $(seq 1 100); do sleep 2 & done; wait; grep '^max' ${cg}/pids.events`);
-      check(Number(/^max (\d+)$/m.exec(stdoutOf(forks))?.[1] ?? 0) > 0, `forking past 64 tasks hits pids.max (${/^max \d+$/m.exec(stdoutOf(forks))?.[0] ?? "no pids.events"})`);
+      // A refused fork can end the forking shell, so the count is read by the next call.
+      const forks = await gw.runTool("for i in $(seq 1 100); do sleep 2 & done; wait");
+      const events = stdoutOf(await gw.runTool(`grep '^max' ${cg}/pids.events`));
+      const forkEnd = `the forking call exited ${forks.result?.code}: ${String(forks.result?.stderr ?? "").trim().split("\n").pop()}`;
+      check(
+        Number(/^max (\d+)$/m.exec(events)?.[1] ?? 0) > 0,
+        `forking past 64 tasks hits pids.max (${/^max \d+$/m.exec(events)?.[0] ?? "no pids.events"}; ${forkEnd})`,
+      );
       const spin = await gw.runTool(`(while :; do :; done) & p=$!; sleep 1; kill $p; grep '^nr_throttled' ${cg}/cpu.stat`);
       check(Number(/^nr_throttled (\d+)$/m.exec(stdoutOf(spin))?.[1] ?? 0) > 0, `a busy loop is throttled to half a CPU (${/^nr_throttled \d+$/m.exec(stdoutOf(spin))?.[0] ?? "no cpu.stat"})`);
 
