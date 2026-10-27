@@ -173,6 +173,60 @@ with the model loaded on the same machine), exec 18 to 38 ms, import 8 to
 nearly all of it the model. A console Ctrl+C stopped the gateway, with
 sync-back and destroy, in 0.9 s.
 
+### Retest on this branch's head
+
+2026-10-27, same laptop, everything built from this branch's head: the Go
+prototype, and the guest image with the streaming-import `sandbox-runner`
+(its `sandbox-init` and guest AXIS policy match the branch byte for byte).
+
+| Check | Result |
+|---|---|
+| Go `hostfs` and `guest` tests, on Windows and on Linux | pass, `go vet` clean for both targets |
+| Claude Code, two turns, `verify_claude_session_microvm.mjs` with `E2E_BACKENDS=openvmm` | 12 of 12 |
+| Trace replay, 20 sessions, 388 calls, 4 at a time | 0 errors; startup p50 1174 ms, first call p50 38 ms, steady p50 / p95 17.8 / 31.7 ms |
+| SWE-bench session (`pallets__flask-5014`, gold patch), 3 sessions | all resolved, 59 tests pass; boot 0.77 to 1.12 s, first call 101 to 169 ms |
+| Gateway unit tests under Node 22 | 647 of 668 pass, 7 skipped; the 14 failures are the three environment causes in the table below |
+
+In the Claude Code run, turn 1 got a ReadOnly lease and its `audit.txt`
+write stayed in the VM; turn 2 got an ExecuteLocal lease with a different
+policy digest and its `results.txt` reached the host only at sync-back. One
+VM served the session (boot and probe 1.16 s), and none was left after the
+console Ctrl+C stopped the gateway (0.37 s).
+
+## Native Windows support: session microVM + AXIS in the guest
+
+On native Windows, GAS runs every agent command in the session microVM: a
+Linux VM per session under OpenVMM on WHP, with the same guest kernel,
+rootfs, `sandbox-runner`, AXIS binary and policies as Linux. This is the only
+supported way on Windows:
+
+- The gateway must be given a sandbox helper (`SANDBOX_SOCKET`, the helper's
+  named pipe). Without it the tool plane would run commands through host
+  AXIS, which Windows cannot provide (next sections). On main, the production
+  profile (`GAS_PROFILE=production`) already requires `SANDBOX_SOCKET` on
+  every platform.
+- The enforcement boundary is the hypervisor plus AXIS's Linux backend
+  (Landlock, seccomp) inside the guest, as with Firecracker on Linux. MXC is
+  not involved.
+- Commands run in Linux. Workloads that need Windows tools inside the
+  sandbox (PowerShell, MSVC, native Windows builds) wait for host AXIS.
+
+What is left before this is product code rather than a prototype:
+
+1. A Windows backend for the Rust `sandbox-helper` (28 compile errors today),
+   with the seams the Go prototype shows: `Vmm` (OpenVMM), `RunnerTransport`
+   (hybrid vsock over AF_UNIX), `PeerAuth` (named-pipe caller SID).
+2. File-system confinement of the VMM process (Linux uses bubblewrap; the
+   prototype has only a kill-on-close job object).
+3. The gateway refusing to start on Windows without `SANDBOX_SOCKET`, so the
+   host path fails closed with a clear reason.
+4. Launch scripts and the start-up digest gate in Node instead of bash.
+5. Faster VM start (OpenVMM save/restore in place of Firecracker snapshots),
+   and Windows performance counters for the device sampler.
+
+WHP has to be enabled as a Windows feature (once, by an administrator); after
+that no step needs administrator rights.
+
 ## What runs on native Windows
 
 | Component | Native Windows | Notes |
@@ -184,7 +238,7 @@ sync-back and destroy, in 0.9 s.
 | Start-up digest gate, launch scripts | no | bash scripts (`run_unified.sh`, `run_integration.sh`, `require_policy_digest.sh`, `claude_job.sh`) |
 | Session microVM | works | OpenVMM on WHP, no admin rights; same guest image as Linux |
 | AXIS inside the guest | works | same binary and policies; enforcement hello checked at every boot |
-| AXIS on the host | no | MXC BaseContainer is not enabled on build 26100.9168; see [below](#host-axis-on-native-windows) |
+| AXIS on the host | no | blocked in MXC and the Windows build, not needed for the microVM path; see [below](#host-axis-on-native-windows) |
 | `sandbox-helper` (Rust) | no | Linux-only today (28 compile errors for a Windows target); the Go prototype stands in |
 | Caller authentication | works (prototype) | named pipe with an owner-only DACL, caller SID from the client's token |
 | VMM confinement | partial | kill-on-close job object; no file-system confinement of the VMM yet |
@@ -193,45 +247,84 @@ sync-back and destroy, in 0.9 s.
 | Claude Code hook | not run live | unit tests pass; the live hook needs DefenseClaw |
 | DefenseClaw, semantic router | not tried | |
 | Lemonade | works | Vulkan on the 780M |
-| Gateway unit tests | 605 of 626 pass | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
+| Gateway unit tests | 647 of 668 pass, 7 skipped | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |
 
 ### Host AXIS on native Windows
 
-Host AXIS does not run commands on the test laptop (Windows 11 24H2 build
-26100.9168, no administrator rights). GAS and AXIS cannot change this without
-weakening AXIS; the causes are in MXC and the Windows build:
+Host AXIS (AXIS's Windows backend, MXC ProcessContainer on BaseContainer)
+does not run commands on the test laptop, Windows 11 24H2 build 26100.9168
+without administrator rights. The causes are in MXC and the Windows build,
+not in GAS or AXIS, and three layers must clear before host AXIS can run an
+agent's commands. Rechecked on 2026-10-27:
 
-- AXIS pins MXC `1736b48`, which starts BaseContainer through
-  `Experimental_CreateProcessInSandbox`. On this build the API is present but
-  its OS feature keys (`61389575`, `61155944`) are off, so every `axis run`
-  fails before the child starts with `WIN32_ERROR(120)` / `E_NOTIMPL`.
-  Turning the keys on needs administrator rights. AXIS fails closed here by
-  design ([microsoft/mxc#495](https://github.com/microsoft/mxc/issues/495)).
-- Current MXC (v1) uses the native PSEC API instead
-  ([microsoft/mxc#1182](https://github.com/microsoft/mxc/pull/1182)), which
-  Windows ships from 24H2 build 26100.9278 and 25H2 build 26200.9278
-  ([OS version support](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md)).
-  It has removed the AppContainer/BFS and DACL fallback tiers
-  ([microsoft/mxc#1558](https://github.com/microsoft/mxc/pull/1558)) and does
-  not support LPAC under BaseContainer
-  ([microsoft/mxc#1496](https://github.com/microsoft/mxc/issues/1496)). Host
-  AXIS on those builds therefore needs AXIS on MXC v1. Not tested yet: no
-  machine with such a build.
-- With BaseContainer available, open MXC issues still break common tools:
-  - [microsoft/mxc#1464](https://github.com/microsoft/mxc/issues/1464):
-    `GetFinalPathNameByHandleW` fails, so `git` cannot find its working
-    directory and Node's `fs.realpathSync.native` fails.
-  - [microsoft/mxc#1061](https://github.com/microsoft/mxc/issues/1061):
-    Git Bash and other MSYS2 runtimes cannot start.
-  - [microsoft/mxc#1465](https://github.com/microsoft/mxc/issues/1465):
-    anything that loads USER32 (PowerShell, Node) fails when started from
-    session 0, which includes running the gateway as a service.
-  - [microsoft/mxc#1467](https://github.com/microsoft/mxc/issues/1467):
-    `cd` into a read-only granted directory fails.
+1. **The Windows build.** AXIS pins MXC `1736b48`, which starts BaseContainer
+   through `Experimental_CreateProcessInSandbox`. On this build the API is
+   present but its OS feature keys are off, and the unpatched AXIS 0.3.5 with
+   that `wxc-exec` fails closed before the child starts:
 
-Relaunching on MXC's older AppContainer tier and dropping LPAC did run
-`cmd`, `git`, PowerShell and Node on this laptop, but upstream has deleted
-that tier and both weaken AXIS's isolation, so neither is used here.
+   ```text
+   Experimental_CreateProcessInSandbox returned E_NOTIMPL. The following velocity
+   keys are not enabled: 61389575, 61155944.
+   ```
+
+   Turning the keys on needs administrator rights
+   ([microsoft/mxc#495](https://github.com/microsoft/mxc/issues/495)). MXC v1
+   uses the shipped PSEC API instead
+   ([microsoft/mxc#1182](https://github.com/microsoft/mxc/pull/1182)), from
+   24H2 build 26100.9278 and 25H2 build 26200.9278 (KB5120998,
+   [OS version support](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md)).
+   The MXC v1.0.1 release's probe on this laptop reports
+   `baseContainerApiPresent: false` and would select AppContainer + DACL.
+2. **MXC v1 cannot host AXIS on Windows yet.** AXIS keeps Windows on
+   `1736b48` while it moves Linux to MXC v1
+   ([ROCm/axis#53](https://github.com/ROCm/axis/pull/53)), for two reasons:
+   - BaseContainer cannot launch least-privilege AppContainer (LPAC) children
+     without host DACL changes, which AXIS forbids; MXC answered that LPAC is
+     not supported for BaseContainer
+     ([microsoft/mxc#1496](https://github.com/microsoft/mxc/issues/1496)).
+   - The ProcessContainer proxy contract cannot route to an unpackaged
+     loopback proxy without opening inbound and host-loopback access (the
+     probe above: `baseContainerSupportsIdentitylessLoopbackProxy: false`).
+     GAS needs exactly that route: sandboxed commands reach the gateway on
+     `127.0.0.1:13400`.
+
+   MXC has also removed the AppContainer/BFS and DACL fallback tiers
+   ([microsoft/mxc#1558](https://github.com/microsoft/mxc/pull/1558)): on a
+   build without BaseContainer it now refuses to run.
+3. **Open MXC bugs break the tools an agent uses**, even with BaseContainer:
+   - [microsoft/mxc#1464](https://github.com/microsoft/mxc/issues/1464):
+     `GetFinalPathNameByHandleW` fails, so `git` cannot find its working
+     directory and Node's `fs.realpathSync.native` fails.
+   - [microsoft/mxc#1061](https://github.com/microsoft/mxc/issues/1061):
+     Git Bash and other MSYS2 runtimes cannot start.
+   - [microsoft/mxc#1465](https://github.com/microsoft/mxc/issues/1465):
+     anything that loads USER32 (PowerShell, Node) fails when started from
+     session 0, which includes running the gateway as a service.
+   - [microsoft/mxc#1467](https://github.com/microsoft/mxc/issues/1467):
+     `cd` into a read-only granted directory fails.
+   - [microsoft/mxc#1455](https://github.com/microsoft/mxc/issues/1455):
+     with `pwsh` on `PATH` the tools policy grants read access to the whole
+     system drive; MXC plans to remove that behaviour
+     ([microsoft/mxc#1463](https://github.com/microsoft/mxc/pull/1463)).
+
+Relaunching on MXC's AppContainer tier and dropping LPAC did run `cmd`,
+`git`, PowerShell and Node on this laptop, but that tier rewrites ACLs on
+the host's files (and two runs of one container wipe each other's entries),
+needs LPAC loosened, and upstream has deleted it. Neither is used here.
+
+How host AXIS becomes possible, in order:
+
+| Step | Owner | Tracking |
+|---|---|---|
+| A machine on 26100.9278 / 26200.9278 or later; test MXC's `wxc-exec`, then AXIS's `e2e/windows`, then GAS | GAS | this PR |
+| LPAC under BaseContainer, without host DACL changes | MXC | microsoft/mxc#1496, ROCm/axis#53 |
+| A loopback proxy route for an unpackaged proxy | MXC | ROCm/axis#53 |
+| AXIS's Windows backend on MXC v1 | AXIS | after the two above |
+| git, Node, Git Bash and session-0 fixes | MXC | microsoft/mxc#1464, #1061, #1465, #1467 |
+
+Until then GAS on native Windows uses the session microVM
+([above](#native-windows-support-session-microvm--axis-in-the-guest)),
+which needs none of this.
 
 ## Running it
 
