@@ -157,6 +157,29 @@ test("a ticket socket this account cannot give its group refuses to start", { sk
   }
 });
 
+test("the Halo check's proxy swaps a ticket for its made-up token and never reaches GitHub", { skip: process.platform === "win32" }, async () => {
+  const { startCheckProxy } = await import("../../../scripts/credential_proxy_check_server.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "gas-cred-check-"));
+  const proxy = await startCheckProxy({ CREDENTIAL_TICKET_SOCK: join(dir, "ticket.sock"), CREDENTIAL_TICKET_GID: String(process.getgid()) });
+  try {
+    const issued = await issueTicketHttp(proxy.ticketSock, GITHUB_CREDENTIAL_HANDLE);
+    assert.equal(issued.ok, true);
+    const path = "/tls/github.com/check/check.git/info/refs?service=git-receive-pack";
+    assert.equal(await proxyHop(proxy, issued.ticket, path), 200);
+    assert.equal(await proxyHop(proxy, "tkt_made_up", path), 401);
+    const anonymous = await new Promise((resolve, reject) => {
+      http.get({ hostname: "127.0.0.1", port: new URL(proxy.url).port, path }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      }).on("error", reject);
+    });
+    assert.equal(anonymous, 401);
+  } finally {
+    await proxy.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function proxyHop(proxy, ticket, path) {
   const auth = `Basic ${Buffer.from(`x-access-token:${ticket}`).toString("base64")}`;
   return new Promise((resolve, reject) => {

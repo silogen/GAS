@@ -208,7 +208,8 @@ With a GitHub App, the credential proxy runs as `gas-cred`. Its key moves to
 account can read, and only the gateway's group can open its ticket socket. The
 proxy refuses to start as the gateway's account, with a key or socket
 directory another account could change, or with anyone but the gateway in that
-group.
+group. Without an App, `sudo bash /opt/gas/stack/platforms/halo/probe_credential_proxy.sh`
+checks the same separation with a made-up token and a pretend GitHub.
 `--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6): the old path
 is left with a tombstone that a gateway refuses to open. Auditors in the
 `gas-audit` group read `/var/lib/gas-audit/audit.db`, a snapshot the gateway
