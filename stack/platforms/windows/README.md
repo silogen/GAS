@@ -36,8 +36,10 @@ stack\platforms\windows\gas.cmd e2e        # two Claude Code turns in a fresh se
 
 `install` downloads the release named in [`artifacts.json`](./artifacts.json)
 (the host tools and the guest image) and DefenseClaw 1.0.2, and refuses
-anything whose sha256 differs from the pin. Until that release is published,
-pass the directory holding it: `gas.cmd install -From <dir>`.
+anything whose sha256 differs from the pin. The GAS repo is private, so the
+release download signs in as you: with `GITHUB_TOKEN`, `gh`, or the GitHub
+login Git for Windows stored when you cloned. `gas.cmd install -From <dir>`
+takes a local copy instead.
 
 Then, for your own tasks:
 
@@ -97,9 +99,10 @@ managed device; enterprise policy may forbid virtualization.
   its pipes are yours. The agent's commands, in the VM, cannot reach them.
 - **Catalog file effects are off.** The file applier needs Linux `openat2`;
   on Windows those requests are refused with `file_effects_linux_only`.
-- **Release artifacts are not published yet.** `pack_release.sh` builds them
-  (`openvmm.exe` from OpenVMM's CI build; the guest image from `install.sh`'s
-  build on Linux); `install -From` takes a local copy.
+- **The release is a preview, built by hand.** `windows-v0.1.0` is a GitHub
+  prerelease packed with `pack_release.sh` (`openvmm.exe` from OpenVMM's CI
+  build; the guest image from `install.sh`'s build on Linux), not by CI. A CI
+  build will replace it under a new tag.
 - **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.

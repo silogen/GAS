@@ -280,9 +280,10 @@ Still open:
 4. **File effects.** The catalog's file slots (writes outside the lease
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
-   tools and guest image and pins them in `artifacts.json`; they are not
-   published yet, so `install -From <dir>` takes a local copy. `openvmm.exe`
-   comes from OpenVMM's CI build (OpenVMM publishes no Windows binary).
+   tools and guest image and pins them in `artifacts.json`. `windows-v0.1.0`
+   is a GitHub prerelease packed by hand; CI does not build it yet.
+   `openvmm.exe` comes from OpenVMM's CI build (OpenVMM publishes no Windows
+   binary).
 6. **One machine.** All of this ran on one laptop. Not yet tried: another
    Windows machine or build, a managed (enterprise) device, the Claude Code
    hook live, the credential proxy and GitHub App token on Windows, the

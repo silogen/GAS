@@ -151,13 +151,51 @@ function Show-Check {
 
 # --- install -----------------------------------------------------------------
 
+# A GitHub token for a private repo's release: GITHUB_TOKEN, else gh's, else
+# the one Git for Windows stores. Never prompts.
+function Get-GitHubToken {
+  $ErrorActionPreference = "Continue"
+  if ($env:GITHUB_TOKEN) { return $env:GITHUB_TOKEN }
+  if (Get-Command gh -ErrorAction SilentlyContinue) {
+    $t = (& gh auth token 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $t) { return $t }
+  }
+  if (Get-Command git -ErrorAction SilentlyContinue) {
+    $env:GCM_INTERACTIVE = "never"; $env:GIT_TERMINAL_PROMPT = "0"
+    $out = "protocol=https`nhost=github.com`n`n" | & git -c credential.interactive=false credential fill 2>$null
+    $t = ($out | Where-Object { $_ -like "password=*" } | Select-Object -First 1)
+    if ($t) { return $t.Substring(9) }
+  }
+  return $null
+}
+
+function Save-Release($base, $name, $dst) {
+  Say "downloading $base/$name"
+  if ($base -notmatch '^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)$') {
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $dst; return
+  }
+  $repo, $tag = $Matches[1], $Matches[2]
+  $token = Get-GitHubToken
+  if (-not $token) {
+    try { Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $dst; return }
+    catch { Fail "cannot download $name from $repo; for a private repo, sign in with gh (gh auth login) or set GITHUB_TOKEN" }
+  }
+  $h = @{ Authorization = "Bearer $token"; "User-Agent" = "gas.ps1" }
+  try { $rel = Invoke-RestMethod -UseBasicParsing -Headers $h -Uri "https://api.github.com/repos/$repo/releases/tags/$tag" }
+  catch { Fail "release $tag not found in $repo with your GitHub credentials ($($_.Exception.Message))" }
+  $asset = $rel.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
+  if (-not $asset) { Fail "release $tag in $repo has no $name" }
+  $h.Accept = "application/octet-stream"
+  Invoke-WebRequest -UseBasicParsing -Headers $h -Uri $asset.url -OutFile $dst
+}
+
 function Get-Artifact($name, $sha) {
   New-Item -ItemType Directory -Force -Path $Dl | Out-Null
   $dst = Join-Path $Dl $name
   if ((Test-Path $dst) -and ((Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower() -eq $sha)) { return $dst }
   $base = if ($From) { $From } elseif ($env:GAS_RELEASE_URL) { $env:GAS_RELEASE_URL } else { $Artifacts.base_url }
   if (Test-Path $base -PathType Container) { Copy-Item (Join-Path $base $name) $dst -Force }
-  else { Say "downloading $base/$name"; Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $dst }
+  else { Save-Release $base $name $dst }
   $got = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
   if ($got -ne $sha) { Remove-Item $dst -Force; Fail "$name sha256 $got, artifacts.json pins $sha" }
   return $dst
