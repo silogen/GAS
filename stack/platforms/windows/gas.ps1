@@ -13,6 +13,9 @@
   gas.ps1 start     start DefenseClaw, the sandbox helper and the gateway
   gas.ps1 claude    run Claude Code against the gateway (-Prompt for one task,
                     none for an interactive session)
+  gas.ps1 approve   decide held turns and commands, from a second terminal:
+                    approve [list] | approve approve <id> | approve deny <id> |
+                    approve stop <session>
   gas.ps1 status    what is running, and where the results are
   gas.ps1 stop      stop the gateway (syncs leases back), the helper, DefenseClaw
   gas.ps1 e2e       two Claude Code turns in a fresh session, then check the ledger
@@ -22,12 +25,13 @@
   needs administrator rights once the Windows Hypervisor Platform is on.
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet("install", "check", "start", "stop", "status", "claude", "e2e")][string]$Command = "status",
+  [Parameter(Position = 0)][ValidateSet("install", "check", "start", "stop", "status", "claude", "approve", "e2e")][string]$Command = "status",
   [string]$Prompt = "",
   [string]$From = "",
   [string]$Model = "",
   [string]$Upstream = "",
-  [switch]$NoDefenseClaw
+  [switch]$NoDefenseClaw,
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -47,6 +51,8 @@ $Data = if ($env:GAS_DATA) { $env:GAS_DATA } else { Join-Path $GasHome "data" }
 $Port = if ($env:GATEWAY_PORT) { [int]$env:GATEWAY_PORT } else { 13400 }
 $DcPort = if ($env:DEFENSECLAW_PORT) { [int]$env:DEFENSECLAW_PORT } else { 18970 }
 $Pipe = "\\.\pipe\gas-sandbox-$env:USERNAME"
+$ApproverPipe = "\\.\pipe\gas-approver-gateway-$env:USERNAME"
+$AdminPipe = "\\.\pipe\gas-approver-admin-$env:USERNAME"
 $Lemonade = if ($Upstream) { $Upstream } elseif ($env:LEMON_UPSTREAM) { $env:LEMON_UPSTREAM } else { "http://127.0.0.1:13305" }
 
 function Say($m) { Write-Host "[gas] $m" }
@@ -54,9 +60,24 @@ function Fail($m) { Write-Host "[gas] $m" -ForegroundColor Red; exit 2 }
 
 # --- checks ------------------------------------------------------------------
 
+# Asks the API OpenVMM uses rather than the feature list: on Windows 11 the
+# Virtual Machine Platform feature alone can provide it.
 function Get-Whp {
-  $f = Get-CimInstance -ClassName Win32_OptionalFeature -Filter "Name='HypervisorPlatform'" -ErrorAction SilentlyContinue
-  return ($f -and $f.InstallState -eq 1)
+  if (-not (Test-Path "$env:SystemRoot\System32\WinHvPlatform.dll")) { return $false }
+  if (-not ("GasWhp" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public static class GasWhp {
+  [DllImport("WinHvPlatform.dll")]
+  static extern int WHvGetCapability(int code, out int buffer, int size, out int written);
+  public static bool Present() {
+    int present, written;
+    return WHvGetCapability(0, out present, 4, out written) == 0 && present != 0;
+  }
+}
+"@
+  }
+  try { return [GasWhp]::Present() } catch { return $false }
 }
 
 function Get-NodeExe {
@@ -94,7 +115,11 @@ function Get-VmRoot {
 function Get-Model {
   if ($Model) { return $Model }
   if ($env:GAS_MODEL) { return $env:GAS_MODEL }
-  try { $h = Invoke-RestMethod -TimeoutSec 3 "$Lemonade/api/v1/health"; if ($h.model_loaded) { return $h.model_loaded } } catch {}
+  try { $h = Invoke-RestMethod -TimeoutSec 3 "$Lemonade/api/v1/health"; if ($h.model_loaded) { return $h.model_loaded } } catch { return "" }
+  try {
+    $d = @((Invoke-RestMethod -TimeoutSec 3 "$Lemonade/api/v1/models").data | Where-Object { $_.downloaded -ne $false })
+    if ($d.Count -eq 1) { return $d[0].id }
+  } catch {}
   return ""
 }
 
@@ -105,8 +130,9 @@ function Show-Check {
   Say "Windows $($os.Major).$($os.Minor).$($os.Build).$ubr (tested: 10.0.26100, Windows 11 24H2)"
   if (Get-Whp) { Say "Windows Hypervisor Platform: on" } else {
     $ok = $false
-    Say "Windows Hypervisor Platform: OFF. An administrator runs this once, then reboots:"
+    Say "Windows Hypervisor Platform: not available. An administrator runs this once, then reboots:"
     Say "  Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform"
+    Say "  (virtualization must also be on in the firmware; a managed device may forbid it)"
   }
   $n = Get-NodeExe
   if ($n) { Say "Node: $(& $n --version) ($n)" } else { $ok = $false; Say "Node 22.15 or later: missing. winget install OpenJS.NodeJS.LTS" }
@@ -137,6 +163,7 @@ function Get-Artifact($name, $sha) {
 }
 
 function Install-Vmm {
+  $ErrorActionPreference = "Continue"  # native stderr is not an error in Windows PowerShell 5.1
   New-Item -ItemType Directory -Force -Path $Vmm | Out-Null
   foreach ($a in $Artifacts.archives) {
     $f = Get-Artifact $a.name $a.sha256
@@ -160,6 +187,7 @@ function Install-Vmm {
 }
 
 function Install-DefenseClaw {
+  $ErrorActionPreference = "Continue"
   $v = $Versions.defenseclaw
   $bin = Join-Path $Dc "bin\defenseclaw-gateway.exe"
   $zip = Join-Path $Dl "defenseclaw-$($v.version)-windows-amd64.zip"
@@ -181,10 +209,11 @@ function Install-DefenseClaw {
   $src = Join-Path $Dc "src"
   if (-not (Test-Path (Join-Path $src "policies\guardrail\default"))) {
     Remove-Item -Recurse -Force $src -ErrorAction SilentlyContinue
-    & git clone -q --filter=blob:none --no-checkout $v.git $src
+    # schannel: the Windows certificate store, which knows a corporate TLS proxy's root.
+    & git -c http.sslBackend=schannel clone -q --filter=blob:none --no-checkout $v.git $src
     if ($LASTEXITCODE -ne 0) { Fail "could not clone $($v.git)" }
     & git -C $src sparse-checkout set policies
-    & git -C $src checkout -q $v.commit
+    & git -c http.sslBackend=schannel -C $src checkout -q $v.commit
     if ($LASTEXITCODE -ne 0) { Fail "could not check out DefenseClaw $($v.commit)" }
   }
   $head = (& git -C $src rev-parse HEAD).Trim()
@@ -193,6 +222,7 @@ function Install-DefenseClaw {
 }
 
 function Install-Npm {
+  $ErrorActionPreference = "Continue"
   $n = Get-NodeExe
   $npm = Join-Path (Split-Path $n) "npm.cmd"
   Push-Location $Stack
@@ -231,12 +261,83 @@ function Wait-Until([scriptblock]$ok, [int]$seconds, [int]$watchPid, [string]$wh
   Fail "$what not ready after $seconds s"
 }
 
+# Start-Process hands the child every inheritable handle we hold, the
+# caller's stdout pipe included, so a daemon started that way keeps the
+# caller of gas.ps1 start waiting until it exits. This passes only NUL and
+# the two log files.
+function Start-Daemon([string]$exe, [string[]]$argv, [string]$out, [string]$err, [string]$cwd) {
+  if (-not ("GasSpawn" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class GasSpawn {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct STARTUPINFO {
+    public int cb; public string lpReserved, lpDesktop, lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct STARTUPINFOEX { public STARTUPINFO si; public IntPtr attrs; }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int pid, tid; }
+  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr sd; public bool inherit; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr attr, IntPtr val, IntPtr size, IntPtr prev, IntPtr ret);
+  [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateFileW(string name, uint access, uint share, ref SECURITY_ATTRIBUTES sa, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  static IntPtr Open(string path, uint access, uint disposition) {
+    var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), inherit = true };
+    IntPtr h = CreateFileW(path, access, 3, ref sa, disposition, 0x80, IntPtr.Zero);
+    if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
+    return h;
+  }
+  public static int Start(string exe, string cmdline, string cwd, string outPath, string errPath) {
+    IntPtr[] hs = { Open("NUL", 0x80000000, 3), Open(outPath, 0x40000000, 2), Open(errPath, 0x40000000, 2) };
+    IntPtr size = IntPtr.Zero, list = IntPtr.Zero, arr = Marshal.AllocHGlobal(IntPtr.Size * 3);
+    try {
+      for (int i = 0; i < 3; i++) Marshal.WriteIntPtr(arr, i * IntPtr.Size, hs[i]);
+      InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+      list = Marshal.AllocHGlobal(size);
+      if (!InitializeProcThreadAttributeList(list, 1, 0, ref size)) throw new Win32Exception();
+      if (!UpdateProcThreadAttribute(list, 0, new IntPtr(0x20002), arr, new IntPtr(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+      var si = new STARTUPINFOEX();
+      si.si.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+      si.si.dwFlags = 0x101;
+      si.si.hStdInput = hs[0]; si.si.hStdOutput = hs[1]; si.si.hStdError = hs[2];
+      si.attrs = list;
+      PROCESS_INFORMATION pi;
+      // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE (hidden): console-interrupt needs a console to send Ctrl+C to.
+      if (!CreateProcessW(exe, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x80010, IntPtr.Zero, cwd, ref si, out pi)) throw new Win32Exception(Marshal.GetLastWin32Error(), exe);
+      CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+      return pi.pid;
+    } finally {
+      if (list != IntPtr.Zero) { DeleteProcThreadAttributeList(list); Marshal.FreeHGlobal(list); }
+      Marshal.FreeHGlobal(arr);
+      foreach (var h in hs) CloseHandle(h);
+    }
+  }
+}
+"@
+  }
+  $q = { param($a) if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a } }
+  $line = (@($exe) + @($argv) | ForEach-Object { & $q $_ }) -join " "
+  if (-not $cwd) { $cwd = (Get-Location).Path }
+  $id = [GasSpawn]::Start($exe, $line, $cwd, $out, $err)
+  return [pscustomobject]@{ Id = $id }
+}
+
 function Test-Port($p) {
   $c = New-Object System.Net.Sockets.TcpClient
   try { $c.Connect("127.0.0.1", $p); return $true } catch { return $false } finally { $c.Close() }
 }
 
 function Start-DefenseClaw {
+  $ErrorActionPreference = "Continue"
   if (PidOf "defenseclaw") { return }
   $bin = Join-Path $Dc "bin\defenseclaw-gateway.exe"
   $h = Join-Path $Dc "home"; $tok = Join-Path $h "token"
@@ -282,7 +383,7 @@ gateway:
   $env:DEFENSECLAW_HOME = $h; $env:DEFENSECLAW_GATEWAY_TOKEN = (Get-Content $tok -Raw).Trim()
   $env:HOME = Join-Path $h "home"; $env:USERPROFILE = Join-Path $h "home"
   try {
-    $p = Start-Process -FilePath $bin -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $Logs "defenseclaw.out") -RedirectStandardError (Join-Path $Logs "defenseclaw.log")
+    $p = Start-Daemon $bin @() (Join-Path $Logs "defenseclaw.out") (Join-Path $Logs "defenseclaw.log") ""
   } finally {
     Remove-Item Env:DEFENSECLAW_GATEWAY_TOKEN -ErrorAction SilentlyContinue
     foreach ($k in $saved.Keys) {
@@ -303,10 +404,30 @@ function Start-Helper([string]$state) {
   }
   $log = Join-Path $Logs "helper.log"
   $hargs = @("-pipe", $Pipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace")
-  $p = Start-Process -FilePath (Join-Path $Vmm "ovmm-helper.exe") -ArgumentList $hargs -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $Logs "helper.out") -RedirectStandardError $log
+  $p = Start-Daemon (Join-Path $Vmm "ovmm-helper.exe") $hargs (Join-Path $Logs "helper.out") $log ""
   Set-Content -Path (Join-Path $Run "helper.pid") -Value $p.Id
   Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "listening on" } 30 $p.Id "sandbox helper" $log
   Say "sandbox helper on $Pipe (pid $($p.Id))"
+}
+
+# Linux runs the approver as its own user so the gateway cannot approve its
+# own turns; creating that user needs an administrator, so here it runs as
+# the desk user. Commands in the VM cannot reach its pipes.
+function Start-Approver {
+  if (PidOf "approver") { return }
+  $n = Get-NodeExe
+  $dir = Join-Path $GasHome "approver"
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
+  $env:APPROVER_ADMIN_SOCKET = $AdminPipe
+  $env:APPROVER_LOG = Join-Path $dir "decisions.jsonl"
+  if (-not $env:APPROVER_TIMEOUT_S) { $env:APPROVER_TIMEOUT_S = "600" }
+  $log = Join-Path $Logs "approver.log"
+  $p = Start-Daemon $n @("approver\approverd.mjs") (Join-Path $Logs "approver.out") $log $Stack
+  Set-Content -Path (Join-Path $Run "approver.pid") -Value $p.Id
+  Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "approver listening" } 30 $p.Id "approver" $log
+  Remove-Item Env:APPROVER_ADMIN_SOCKET, Env:APPROVER_LOG -ErrorAction SilentlyContinue
+  Say "approver on $AdminPipe (pid $($p.Id)); held turns: gas.ps1 approve list"
 }
 
 function Set-GatewayEnv([string]$data, [string]$session) {
@@ -326,6 +447,7 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
   $env:SANDBOX_SOCKET = $Pipe
   $env:SANDBOX_PROFILE = "high_assurance"
+  $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
     $env:GAS_POLICY_AUTHORITY = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
   } else {
@@ -339,6 +461,7 @@ function Set-GatewayEnv([string]$data, [string]$session) {
 }
 
 function Start-Gas([string]$data, [string]$session) {
+  $ErrorActionPreference = "Continue"
   if (-not (Test-Path (Join-Path $Vmm "installed.json"))) { Fail "not installed: run gas.ps1 install" }
   if (-not (Get-Whp)) { Fail "the Windows Hypervisor Platform is off; see gas.ps1 check" }
   $n = Get-NodeExe; if (-not $n) { Fail "Node 22.15 or later is not on PATH" }
@@ -352,9 +475,10 @@ function Start-Gas([string]$data, [string]$session) {
     if ($LASTEXITCODE -ne 0) { Fail "policies or catalog do not match their pins; not starting" }
   } finally { Pop-Location }
   if (-not $NoDefenseClaw) { Start-DefenseClaw }
+  Start-Approver
   Start-Helper (Join-Path $data "state")
   $log = Join-Path $Logs "gateway.log"
-  $p = Start-Process -FilePath $n -ArgumentList @("gateway\unified_server.js") -WorkingDirectory $Stack -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $Logs "gateway.out") -RedirectStandardError $log
+  $p = Start-Daemon $n @("gateway\unified_server.js") (Join-Path $Logs "gateway.out") $log $Stack
   Set-Content -Path (Join-Path $Run "gateway.pid") -Value $p.Id
   Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
   $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
@@ -364,6 +488,7 @@ function Start-Gas([string]$data, [string]$session) {
 }
 
 function Stop-Gas {
+  $ErrorActionPreference = "Continue"
   $g = PidOf "gateway"
   if ($g) {
     # A console Ctrl+C lets the gateway sync every lease back and destroy its VM.
@@ -372,7 +497,7 @@ function Stop-Gas {
     if (Get-Process -Id $g -ErrorAction SilentlyContinue) { Stop-Process -Id $g -Force; Say "gateway did not stop in 30 s; killed" } else { Say "gateway stopped" }
     Remove-Item (Join-Path $Run "gateway.pid") -Force -ErrorAction SilentlyContinue
   }
-  foreach ($name in "helper", "defenseclaw") {
+  foreach ($name in "helper", "approver", "defenseclaw") {
     $p = PidOf $name
     if ($p) { Stop-Process -Id $p -Force; Remove-Item (Join-Path $Run "$name.pid") -Force; Say "$name stopped" }
   }
@@ -410,6 +535,7 @@ function Set-ClaudeEnv {
 }
 
 function Invoke-Claude([string]$text, [string]$out) {
+  $ErrorActionPreference = "Continue"
   Set-ClaudeEnv
   Push-Location $script:ClaudeCwd
   try {
@@ -424,7 +550,7 @@ function Show-Result([string]$jsonl) {
 }
 
 function Show-Status {
-  foreach ($name in "defenseclaw", "helper", "gateway") {
+  foreach ($name in "defenseclaw", "approver", "helper", "gateway") {
     $p = PidOf $name
     Say ("{0,-12} {1}" -f $name, $(if ($p) { "running (pid $p)" } else { "stopped" }))
   }
@@ -453,8 +579,18 @@ switch ($Command) {
     Start-Gas $Data $session
   }
   "stop" { Stop-Gas }
+  "approve" {
+    $ErrorActionPreference = "Continue"
+    if (-not (PidOf "approver")) { Fail "the approver is not running: gas.ps1 start" }
+    $env:APPROVER_ADMIN_SOCKET = $AdminPipe
+    $a = @($Rest | Where-Object { $_ })
+    if ($a.Count -eq 0) { $a = @("list") }
+    & (Get-NodeExe) (Join-Path $Stack "approver\gas-approve.mjs") @a
+    exit $LASTEXITCODE
+  }
   "status" { Show-Status }
   "claude" {
+    $ErrorActionPreference = "Continue"
     if ($Prompt) {
       $out = Join-Path $Logs ("claude-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".jsonl")
       $rc = Invoke-Claude $Prompt $out
@@ -468,6 +604,7 @@ switch ($Command) {
     exit $LASTEXITCODE
   }
   "e2e" {
+    $ErrorActionPreference = "Continue"
     if (PidOf "gateway") { Fail "a gateway is running; gas.ps1 stop first" }
     $tag = Get-Date -Format "yyyyMMdd-HHmmss"
     $d = Join-Path $GasHome "e2e\$tag"

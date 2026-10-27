@@ -22,7 +22,8 @@ import { approvalClientFromEnv } from "./approval_client.js";
 import { startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
 
-const skip = process.platform === "win32" ? "unix sockets" : false;
+const ipc = (dir, name) =>
+  process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
 });
@@ -38,7 +39,7 @@ async function waitFor(pred, ms = 2000) {
 
 async function withApprover(fn, { timeoutS = 30, env: extraEnv = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "approver-"));
-  const sockets = { gateway: join(dir, "gw.sock"), admin: join(dir, "admin.sock") };
+  const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
   const logPath = join(dir, "decisions.jsonl");
   const approver = await startApprover({
     gatewaySocket: sockets.gateway,
@@ -78,7 +79,7 @@ async function withApprover(fn, { timeoutS = 30, env: extraEnv = {} } = {}) {
   }
 }
 
-test("approved: the held turn's WriteCapable child is minted and recorded with approver and latency", { skip }, async () => {
+test("approved: the held turn's WriteCapable child is minted and recorded with approver and latency", async () => {
   await withApprover(async ({ gw, approver, admin, approvalRows, logPath }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
     assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
@@ -114,7 +115,7 @@ const AMD_RULES = {
 
 // A local rewrite: approval lifts the policy hold only, so an approved
 // `git push` would still meet the egress check.
-test("a held command waits for the approver; approved, it runs once and its record names the approval", { skip }, async () => {
+test("a held command waits for the approver; approved, it runs once and its record names the approval", async () => {
   await withApprover(
     async ({ approver, admin, approvalRows, gw }) => {
       const run = gw.runTool("git filter-branch --force HEAD");
@@ -141,7 +142,7 @@ test("a held command waits for the approver; approved, it runs once and its reco
   );
 });
 
-test("a denied held command stays blocked and the denial is recorded", { skip }, async () => {
+test("a denied held command stays blocked and the denial is recorded", async () => {
   await withApprover(
     async ({ approver, admin, approvalRows, gw }) => {
       const run = gw.runTool("git push --force origin main");
@@ -159,7 +160,7 @@ test("a denied held command stays blocked and the denial is recorded", { skip },
   );
 });
 
-test("denied and expired: the turn stays ReadOnly and the decision is recorded", { skip }, async () => {
+test("denied and expired: the turn stays ReadOnly and the decision is recorded", async () => {
   await withApprover(async ({ gw, approver, admin, approvalRows }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
     await waitFor(() => approver.pending.size === 1);
@@ -184,7 +185,7 @@ test("denied and expired: the turn stays ReadOnly and the decision is recorded",
   );
 });
 
-test("an approval for a turn the user has moved past is stale and mints nothing", { skip }, async () => {
+test("an approval for a turn the user has moved past is stale and mints nothing", async () => {
   await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
     await waitFor(() => approver.pending.size === 1);
@@ -199,7 +200,7 @@ test("an approval for a turn the user has moved past is stale and mints nothing"
   });
 });
 
-test("stop revokes the session's leases; the next call refuses", { skip }, async () => {
+test("stop revokes the session's leases; the next call refuses", async () => {
   await withApprover(async ({ gw, env, admin, approvalRows }) => {
     await gw.classifyRequest(newTurn("run the build"));
     assert.equal((await gw.runTool("echo before")).ran, true);
@@ -216,7 +217,7 @@ test("stop revokes the session's leases; the next call refuses", { skip }, async
   });
 });
 
-test("the gateway socket cannot approve, deny, or stop", { skip }, async () => {
+test("the gateway socket cannot approve, deny, or stop", async () => {
   await withApprover(async ({ sockets }) => {
     for (const op of ["approve", "deny", "stop", "list"]) {
       const reply = await requestOnce(sockets.gateway, { op, approval_id: "x", session: "s", approver: "mallory" });
@@ -225,7 +226,7 @@ test("the gateway socket cannot approve, deny, or stop", { skip }, async () => {
   });
 });
 
-test("a gateway connection closing abandons its pending requests", { skip }, async () => {
+test("a gateway connection closing abandons its pending requests", async () => {
   await withApprover(async ({ approver, sockets }) => {
     const socket = net.createConnection(sockets.gateway);
     const queued = new Promise((resolve) => readLines(socket, resolve));
@@ -236,7 +237,7 @@ test("a gateway connection closing abandons its pending requests", { skip }, asy
   });
 });
 
-test("production refuses an approver socket owned by the gateway's own uid", { skip }, async () => {
+test("production refuses an approver socket owned by the gateway's own uid", { skip: process.platform === "win32" && "no uids; on Windows the approver runs as the desk user" }, async () => {
   await withApprover(async ({ sockets }) => {
     const owner = statSync(sockets.gateway).uid;
     const env = { APPROVER_GATEWAY_SOCKET: sockets.gateway };

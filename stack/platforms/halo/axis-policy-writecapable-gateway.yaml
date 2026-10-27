@@ -28,7 +28,6 @@ filesystem:
     # Sink devices: git, pytest and shells redirect output here.
     - /dev/null
     - /dev/zero
-    - "{deploy}"
   deny:
     - "~/.ssh"
     - "~/.gnupg"
