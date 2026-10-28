@@ -582,9 +582,11 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
   const dir = await mkdtemp(join(tmpdir(), "lease-legacy-"));
   const db = new Database(join(dir, "audit.db"));
   try {
+    mint(new LeaseAuthority(db, { clock: () => now, ttlSec: 10 }), "Llegacy");
+    // A ledger from before expiry and the authority log, adopted as it stands.
+    db.exec(`DELETE FROM authority_log; DELETE FROM ledger_meta WHERE key = 'l4_started';
+             UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'`);
     const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
-    mint(store, "Llegacy");
-    db.prepare("UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'").run();
     assert.equal(store.get("Llegacy").expiry, null);
     now = 10_000;
     store.touchRootExpiry("Llegacy");
@@ -594,6 +596,7 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
     now = 10_011;
     const late = store.evaluateExpiry("Llegacy");
     assert.equal(late.state, LEASE_STATE.EXPIRED);
+    assert.equal(store.integrityReport().ok, true);
   } finally {
     db.close();
     await rm(dir, { recursive: true, force: true });

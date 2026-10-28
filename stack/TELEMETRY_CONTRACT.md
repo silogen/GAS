@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS leases (
   scope           TEXT,   -- reserved
   budget          TEXT,   -- reserved
   depth           TEXT,   -- reserved
-  expiry          TEXT,   -- reserved; EXPIRED is not implemented
-  state           TEXT NOT NULL DEFAULT 'ACTIVE'  -- ACTIVE | DRAINING | REVOKED
+  expiry          TEXT,   -- epoch seconds; the root's slides with each admitted call
+  state           TEXT NOT NULL DEFAULT 'ACTIVE'  -- ACTIVE | DRAINING | REVOKED | COMPLETING | COMPLETED | EXPIRED
 );
 CREATE TABLE IF NOT EXISTS lease_commands (
   command_id  TEXT PRIMARY KEY,  -- apply-once replay log; not on axis.toolcall
@@ -1116,8 +1116,10 @@ lease is bound, so a campaign query includes the bookends.
 
 **Lease row** (`leases` table, same `AUDIT_DB`): `lease_id`, `parent_lease_id`,
 `campaign_id` (root `lease_id`, derived at mint, never updated),
-`lease_epoch`, `state` (`ACTIVE` \| `DRAINING` \| `REVOKED`). Reserved null
-`scope` / `budget` / `depth` / `expiry`. `EXPIRED` is not implemented.
+`lease_epoch`, `state` (`ACTIVE` \| `DRAINING` \| `REVOKED` \| `COMPLETING` \|
+`COMPLETED` \| `EXPIRED`), `expiry` (epoch seconds: the root's is now + TTL,
+slid by each admitted call; a child's is never later than its parent's).
+Reserved null `scope` / `budget` / `depth`.
 (`lease_id`, `lease_epoch`) is the authority snapshot later evidence and hardware
 attestation attach to — not the toolcall. `state` lives on the lease row, not on
 every `axis.toolcall`. The parent chain is the ground truth; `campaign_id` is
@@ -1365,15 +1367,22 @@ Operations: `stack/witness/README.md`.
 
 **Authority log** (`authority_log`, `shared/authority_log.js`). One hash-linked
 chain of authority transitions in the frozen L4 envelope: `seq`, `type`
-(`mint` root · `hop` child · `renew` epoch bump · `revoke` to DRAINING then
-REVOKED · `end` · `admission` key gate), `lease_id`, `parent_lease_id`, `epoch`,
-`state`, `spec_id`, `prev_hash`, `payload_sha256`, plus `payload` (canonical
-JSON: campaign_id, envelope, policy_digest, egress, cred_ref on mint/hop; grant
-digests on admission), `record` (the exact L4Record bytes) and `head`
-(`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the STATE
-change. The per-call `renew` that fences an admit changes nothing and writes
-nothing here. Publish grants are `admission` records at mint (`grant.mint`) and
-apply (`grant.apply`). `shared/authority_log.vectors.json` pins the bytes.
+(`mint` root · `hop` child · `renew` epoch bump, a legacy root's first expiry
+(`op: touch`) or an identity stamp (`op: stamp`) · `revoke` to DRAINING then
+REVOKED · `end` to COMPLETING or COMPLETED (`op: complete`), an idle cone
+joining COMPLETED (`op: join`), or EXPIRED (`op: expire`) · `admission` key
+gate), `lease_id`, `parent_lease_id`, `epoch`, `state`, `spec_id`, `prev_hash`,
+`payload_sha256`, plus `payload` (canonical JSON: campaign_id, envelope,
+policy_digest, egress, axis, cred_ref, principal_*, expiry and `ttl_sec` on
+mint/hop; grant digests on admission), `record` (the exact L4Record bytes) and
+`head` (`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the
+STATE change. The per-call `renew` that fences an admit changes nothing and
+writes nothing here. An admitted call slides its root's expiry (and its own,
+for a child) and is not recorded here either: its `axis.toolcall.intent`
+carries `expiry: {root_lease_id, root, lease, log_seq}`, `log_seq` being the
+last `seq` before it. Publish grants are `admission` records at mint
+(`grant.mint`) and apply (`grant.apply`). `shared/authority_log.vectors.json`
+pins the bytes.
 
 On first open an existing ledger's leases and grants are recorded once as the
 starting snapshot (`op: adopt`, with `legacy_authority_head`, the tip of the
@@ -1384,7 +1393,9 @@ written for its readers; checkpoints cover `authority_log`.
 
 **STATE vs log.** The lease authority replays the log and compares every row
 it acts on (lease and parent: epoch, state, parent, campaign_id, envelope,
-policy_digest, egress, cred_ref). A row that disagrees refuses
+policy_digest, egress, axis, cred_ref, principal_*, expiry). The expiry it
+expects is the latest of the log's (mint, touch) and the intents' for that
+lease, ordered by `(log seq, event id)`. A row that disagrees refuses
 (`block_reason=ledger_state_mismatch`). A grant row whose fixed columns or apply
 outcome disagree reads as absent, so nothing publishes on it. At open,
 `sink.integrity()` reports every mismatch; production refuses to start on one.

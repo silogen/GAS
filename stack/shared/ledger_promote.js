@@ -59,7 +59,7 @@ function has(db, table) {
 export function stateMatchesLog(db) {
   const fold = new AuthorityFold().sync(db);
   if (fold.broken) return { ok: false, why: fold.broken };
-  for (const raw of db.prepare("SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases").all()) {
+  for (const raw of db.prepare("SELECT * FROM leases").all()) {
     const m = fold.compareLease(raw);
     if (m) return { ok: false, why: `lease ${raw.lease_id} ${m.field}` };
   }

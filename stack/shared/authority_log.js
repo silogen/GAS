@@ -14,13 +14,18 @@
 // pins it so a verifier in another language can reproduce it.
 //
 // Only transitions are recorded: mint (root), hop (child mint), renew (epoch
-// bump), revoke (to DRAINING, then to REVOKED), end, and admission for key
-// gates (publish grant mint and apply). The per-call renew that fences an admit
-// changes nothing and writes nothing here: toolcalls never enter this log.
+// bump, a legacy root's first expiry, an identity stamp), revoke (to DRAINING,
+// then to REVOKED), end (to COMPLETING, COMPLETED or EXPIRED), and admission
+// for key gates (publish grant mint and apply). The per-call renew that fences
+// an admit changes nothing and writes nothing here: toolcalls never enter this
+// log. The sliding expiry an admitted call moves is carried by that call's
+// axis.toolcall.intent event instead (`expiry`); a mint record notes the TTL
+// its lease slides by (`ttl_sec`).
 //
-// AuthorityFold replays the log into what STATE must say. The lease authority
-// compares every row it is about to act on with the fold, so a leases or
-// publish_grants row edited outside the broker is refused, not believed.
+// AuthorityFold replays the log, and those intents, into what STATE must say.
+// The lease authority compares every row it is about to act on with the fold,
+// so a leases or publish_grants row edited outside the broker is refused, not
+// believed.
 //
 // authority_history (authority_chain.js) is the older pointer chain. It is
 // still written for its readers; checkpoints cover this log, not that one.
@@ -41,7 +46,15 @@ const L4_TYPES = new Set(Object.values(L4_TYPE));
 
 export const GENESIS_PREV = "0".repeat(64);
 
-/** Lease columns the log fixes. A row that differs from the fold is refused. */
+/** The event whose `expiry` explains an admitted call's sliding expiry. */
+export const INTENT_EVENT = "axis.toolcall.intent";
+
+const PRINCIPAL_FIELDS = ["principal_user", "principal_tenant", "principal_workspace"];
+
+/**
+ * Lease columns the log fixes, besides `expiry` (sameExpiry). A row that
+ * differs from the fold is refused.
+ */
 export const LEASE_FIELDS = [
   "parent_lease_id",
   "lease_epoch",
@@ -50,7 +63,9 @@ export const LEASE_FIELDS = [
   "envelope",
   "policy_digest",
   "egress",
+  "axis",
   "cred_ref",
+  ...PRINCIPAL_FIELDS,
 ];
 
 /**
@@ -100,6 +115,8 @@ export function l4TypeForLeaseOp(op, row) {
     case "revoke":
     case "complete_drain":
       return L4_TYPE.revoke;
+    case "complete":
+      return L4_TYPE.end;
     case "renew":
       return null;
     default:
@@ -207,6 +224,9 @@ export function bindAuthorityLog(db) {
     )
   `);
   return {
+    seq() {
+      return last.get()?.seq ?? 0;
+    },
     append({ type, lease_id, parent_lease_id = null, epoch = null, state = null, spec_id = null, payload = {}, time }) {
       if (!L4_TYPES.has(type)) throw new Error(`authority_log: unknown type ${type}`);
       if (!lease_id) throw new Error("authority_log: lease_id required");
@@ -276,14 +296,37 @@ export function grantApplyDigest(row) {
   return sha256hex(canonicalJson({ consumed_at: row?.consumed_at ?? null, apply_receipt: row?.apply_receipt ?? null }));
 }
 
-/** What STATE must say, replayed from the log. */
+/** An expiry as the lease authority reads it: a number, or null when absent or not one. */
+export function expiryValue(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** leases.expiry is a TEXT column: compare at the 15 significant digits any SQLite keeps. */
+function sameExpiry(a, b) {
+  const norm = (v) => {
+    const n = expiryValue(v);
+    return n == null ? null : Number(n.toPrecision(15));
+  };
+  return norm(a) === norm(b);
+}
+
+/** (log seq, event id): a log record is (seq, 0), an intent (the log seq it followed, its id). */
+function laterThan(a, b) {
+  return a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
+}
+
+/** What STATE must say, replayed from the log and the intents after it. */
 export class AuthorityFold {
   #seq = 0;
   #head = GENESIS_PREV;
+  #intent = { id: 0, data: null };
   #leases = new Map();
   #grants = new Map();
   #broken = null;
   #stmts = null;
+  #intentStmts = null;
 
   get seq() {
     return this.#seq;
@@ -304,29 +347,69 @@ export class AuthorityFold {
   reset() {
     this.#seq = 0;
     this.#head = GENESIS_PREV;
+    this.#intent = { id: 0, data: null };
     this.#leases = new Map();
     this.#grants = new Map();
     this.#broken = null;
   }
 
-  /** Catch up with the log. A rolled-back or replaced tail is rebuilt from scratch. */
+  /** Catch up with the log, then the intents. A rolled-back or replaced tail is rebuilt from scratch. */
   sync(db) {
     this.#stmts ||= {
       at: db.prepare("SELECT head FROM authority_log WHERE seq = ?"),
       after: db.prepare("SELECT * FROM authority_log WHERE seq > ? ORDER BY seq"),
     };
+    const intents = this.#intents(db);
     if (this.#seq > 0 && this.#stmts.at.get(this.#seq)?.head !== this.#head) this.reset();
+    if (this.#intent.id > 0 && intents?.at.get(this.#intent.id)?.data !== this.#intent.data) this.reset();
+    if (this.#broken) return this;
     const rows = this.#stmts.after.all(this.#seq);
-    if (rows.length === 0 || this.#broken) return this;
-    const v = verifyAuthorityRows(rows, { prevSeq: this.#seq, prevHead: this.#head });
-    if (!v.ok) {
-      this.#broken = v.error;
-      return this;
+    if (rows.length > 0) {
+      const v = verifyAuthorityRows(rows, { prevSeq: this.#seq, prevHead: this.#head });
+      if (!v.ok) {
+        this.#broken = v.error;
+        return this;
+      }
+      for (const row of rows) this.#apply(row);
+      this.#seq = v.seq;
+      this.#head = v.head;
     }
-    for (const row of rows) this.#apply(row);
-    this.#seq = v.seq;
-    this.#head = v.head;
+    if (intents) {
+      for (const row of intents.after.iterate(this.#intent.id, INTENT_EVENT)) this.#applyIntent(row);
+    }
     return this;
+  }
+
+  #intents(db) {
+    if (!this.#intentStmts && tableExists(db, "events")) {
+      this.#intentStmts = {
+        at: db.prepare("SELECT data FROM events WHERE id = ?"),
+        after: db.prepare("SELECT id, data FROM events WHERE id > ? AND event = ? ORDER BY id"),
+      };
+    }
+    return this.#intentStmts;
+  }
+
+  /** An admitted call's slide: the root's expiry and its lease's. */
+  #applyIntent(row) {
+    this.#intent = { id: row.id, data: row.data };
+    let e;
+    try {
+      e = JSON.parse(row.data);
+    } catch {
+      return;
+    }
+    const x = e?.expiry;
+    if (!x || typeof x !== "object") return;
+    const at = [Number(x.log_seq) || 0, row.id];
+    this.#slide(x.root_lease_id, x.root, at);
+    if (e.lease_id && e.lease_id !== x.root_lease_id) this.#slide(e.lease_id, x.lease, at);
+  }
+
+  #slide(lease_id, expiry, at) {
+    const cur = lease_id ? this.#leases.get(lease_id) : null;
+    if (!cur || expiryValue(expiry) == null || !laterThan(at, cur.expiry_at)) return;
+    this.#leases.set(lease_id, { ...cur, expiry, expiry_at: at });
   }
 
   #apply(row) {
@@ -339,8 +422,8 @@ export class AuthorityFold {
     }
     switch (row.type) {
       case L4_TYPE.mint:
-      case L4_TYPE.hop:
-        this.#leases.set(row.lease_id, {
+      case L4_TYPE.hop: {
+        const lease = {
           parent_lease_id: row.parent_lease_id ?? null,
           lease_epoch: row.epoch,
           state: row.state,
@@ -348,9 +431,15 @@ export class AuthorityFold {
           envelope: p.envelope ?? null,
           policy_digest: p.policy_digest ?? null,
           egress: p.egress ?? null,
+          axis: p.axis ?? null,
           cred_ref: p.cred_ref ?? null,
-        });
+          expiry: p.expiry ?? null,
+          expiry_at: [row.seq, 0],
+        };
+        for (const f of PRINCIPAL_FIELDS) lease[f] = p[f] ?? null;
+        this.#leases.set(row.lease_id, lease);
         break;
+      }
       case L4_TYPE.renew:
       case L4_TYPE.revoke:
       case L4_TYPE.end: {
@@ -359,7 +448,10 @@ export class AuthorityFold {
           this.#broken = `authority_log ${row.type} for unknown lease ${row.lease_id} at seq ${row.seq}`;
           return;
         }
-        this.#leases.set(row.lease_id, { ...cur, lease_epoch: row.epoch, state: row.state });
+        const next = { ...cur, lease_epoch: row.epoch, state: row.state };
+        if (p.expiry !== undefined) Object.assign(next, { expiry: p.expiry, expiry_at: [row.seq, 0] });
+        for (const f of PRINCIPAL_FIELDS) if (p[f] !== undefined) next[f] = p[f];
+        this.#leases.set(row.lease_id, next);
         break;
       }
       case L4_TYPE.admission:
@@ -388,6 +480,9 @@ export class AuthorityFold {
       const have = raw[f] ?? null;
       if (have !== (want[f] ?? null)) return { field: f, row_value: have, log_value: want[f] ?? null };
     }
+    if (!sameExpiry(raw.expiry, want.expiry)) {
+      return { field: "expiry", row_value: raw.expiry ?? null, log_value: want.expiry ?? null };
+    }
     return null;
   }
 
@@ -410,9 +505,10 @@ export class AuthorityFold {
  * whose start marker is gone, or whose log is empty under leases or grants it
  * would have recorded, is broken, not re-adopted. A started ledger that has
  * minted nothing yet is empty and fine; deleting its witnessed history is the
- * checkpoints' and the witness's to find.
+ * checkpoints' and the witness's to find. `ttlSec`: the sliding TTL adopted
+ * leases renew with.
  */
-export function startAuthorityLog(db, log) {
+export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
   const meta = db.prepare("SELECT value FROM ledger_meta WHERE key = 'l4_started'").get();
   const count = db.prepare("SELECT COUNT(*) AS n FROM authority_log").get().n;
   if (meta) {
@@ -429,7 +525,8 @@ export function startAuthorityLog(db, log) {
   const leases = tableExists(db, "leases")
     ? db
         .prepare(
-          `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref
+          `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress,
+                  axis, cred_ref, principal_user, principal_tenant, principal_workspace
              FROM leases ORDER BY created_at, rowid`,
         )
         .all()
@@ -451,7 +548,13 @@ export function startAuthorityLog(db, log) {
           envelope: raw.envelope ?? null,
           policy_digest: raw.policy_digest ?? null,
           egress: raw.egress ?? null,
+          axis: raw.axis ?? null,
           cred_ref: raw.cred_ref ?? null,
+          principal_user: raw.principal_user ?? null,
+          principal_tenant: raw.principal_tenant ?? null,
+          principal_workspace: raw.principal_workspace ?? null,
+          expiry: expiryValue(raw.expiry),
+          ttl_sec: ttlSec,
           legacy_authority_head,
         },
       });
@@ -476,6 +579,11 @@ export function startAuthorityLog(db, log) {
     );
   })();
   return { broken: null };
+}
+
+/** True once this ledger's authority log has been started (its leases are then recorded, not adopted). */
+export function authorityLogStarted(db) {
+  return tableExists(db, "ledger_meta") && Boolean(db.prepare("SELECT 1 FROM ledger_meta WHERE key = 'l4_started'").get());
 }
 
 function tableExists(db, name) {

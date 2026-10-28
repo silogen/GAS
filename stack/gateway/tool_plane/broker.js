@@ -500,6 +500,9 @@ export function commitRunAdmit(sink, args) {
     if (typeof sink.insertHandleNested !== "function") {
       throw new Error("handle store unavailable");
     }
+    // Only an admitted call slides the lease's expiry; its intent carries the
+    // result, which is what explains that expiry to the ledger check.
+    const expiry = sink.leases()?.slideExpiry?.(lease_id) ?? null;
     const handle_id = sink.insertHandleNested({
       handle_id: randomUUID(),
       lease_id,
@@ -525,6 +528,7 @@ export function commitRunAdmit(sink, args) {
       command: { seq, argv_redacted: argvRedacted },
       admission: admission.policyAdmission,
       trace_id: trace?.trace_id ?? null,
+      ...(expiry ? { expiry } : {}),
     });
 
     return {

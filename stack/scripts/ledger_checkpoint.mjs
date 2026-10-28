@@ -50,7 +50,7 @@ function stateVsLog(db) {
   const fold = new AuthorityFold().sync(db);
   if (fold.broken) return { ok: false, broken: fold.broken };
   const mismatches = [];
-  for (const raw of db.prepare("SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases").all()) {
+  for (const raw of db.prepare("SELECT * FROM leases").all()) {
     const m = fold.compareLease(raw);
     if (m) mismatches.push({ lease_id: raw.lease_id, ...m });
   }

@@ -142,6 +142,15 @@ await probe("P2", "widening a lease's envelope in SQLite is refused", async () =
   return "ReadOnly → WriteCapable edit: state_mismatch";
 });
 
+await probe("P2b", "extending a lease's expiry in SQLite is refused", async () => {
+  const d = freshDesk();
+  d.sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+  edit(d.dbPath, "UPDATE leases SET expiry = ? WHERE lease_id = 'R'", Date.now() / 1000 + 365 * 86400);
+  const r = d.sink.applyLeaseCommand({ command_id: "renew:R", op: LEASE_OP.renew, lease_id: "R", expected_epoch: 1 });
+  expect(r.code === LEASE_CODE.state_mismatch, `renew returned ${r.code}`);
+  return "expiry pushed a year out: state_mismatch";
+});
+
 await probe("P3", "rewriting a witnessed row (tiles rebuilt to match) is refused by the witness", async () => {
   const d = freshDesk();
   work(d.sink, 8);

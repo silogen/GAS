@@ -10,9 +10,13 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import {
+  AuthorityFold,
+  INTENT_EVENT,
   L4_TYPE,
+  bindAuthorityLog,
   encodeRecord,
   l4TypeForLeaseOp,
+  migrateAuthorityLog,
   recordHead,
   sha256hex,
   verifyAuthorityRows,
@@ -56,6 +60,7 @@ test("every lease op has an L4 mapping; renew writes nothing; unknown ops throw"
   assert.equal(l4TypeForLeaseOp("authority_change", {}), L4_TYPE.renew);
   assert.equal(l4TypeForLeaseOp("revoke", {}), L4_TYPE.revoke);
   assert.equal(l4TypeForLeaseOp("complete_drain", {}), L4_TYPE.revoke);
+  assert.equal(l4TypeForLeaseOp("complete", {}), L4_TYPE.end);
   assert.equal(l4TypeForLeaseOp("renew", {}), null);
   assert.throws(() => l4TypeForLeaseOp("expire", {}), /no L4 type/);
 });
@@ -228,5 +233,154 @@ test("publish grants: tampered fixed columns or a reset apply read as absent", a
     } finally {
       sink.close();
     }
+  });
+});
+
+test("completing, an idle cone joining COMPLETED and expiry each enter the log", async () => {
+  await withDb((db) => {
+    let now = 1_000;
+    const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
+    mint(store, "R");
+    mint(store, "C", "R");
+    assert.equal(store.apply({ command_id: "done", op: LEASE_OP.complete, lease_id: "R" }).lease.state, "COMPLETING");
+    store.apply({ command_id: "v", op: LEASE_OP.revoke, lease_id: "C" });
+    store.apply({ command_id: "d", op: LEASE_OP.complete_drain, lease_id: "C" });
+    assert.equal(store.get("R").state, "COMPLETED");
+    mint(store, "X");
+    now = 1_020;
+    assert.equal(store.evaluateExpiry("X").state, "EXPIRED");
+    assert.deepEqual(
+      logRows(db)
+        .slice(2)
+        .map((r) => [r.type, r.lease_id, r.state, JSON.parse(r.payload).op]),
+      [
+        ["end", "R", "COMPLETING", "complete"],
+        ["revoke", "C", "DRAINING", "revoke"],
+        ["revoke", "C", "REVOKED", "complete_drain"],
+        ["end", "R", "COMPLETED", "join"],
+        ["mint", "X", "ACTIVE", "mint"],
+        ["end", "X", "EXPIRED", "expire"],
+      ],
+    );
+    assert.equal(new LeaseAuthority(db, { clock: () => now, ttlSec: 10 }).integrityReport().ok, true);
+  });
+});
+
+test("an expiry, an AXIS grant or an owner edited outside the broker is refused", async () => {
+  await withDb((db) => {
+    const store = new LeaseAuthority(db);
+    for (const id of ["L1", "L2", "L3"]) {
+      mint(store, id, null, { axis: ["gpu"], principal_user: "alice", principal_tenant: "t" });
+    }
+    db.prepare("UPDATE leases SET expiry = ? WHERE lease_id = 'L1'").run(Date.now() / 1000 + 365 * 86400);
+    db.prepare(`UPDATE leases SET axis = '["gpu","net"]' WHERE lease_id = 'L2'`).run();
+    db.prepare("UPDATE leases SET principal_user = 'mallory' WHERE lease_id = 'L3'").run();
+    for (const id of ["L1", "L2", "L3"]) {
+      const r = store.apply({ command_id: `r:${id}`, op: LEASE_OP.renew, lease_id: id, expected_epoch: 1 });
+      assert.equal(r.code, LEASE_CODE.state_mismatch, id);
+    }
+    assert.deepEqual(
+      store.integrityReport().mismatches.map((m) => [m.lease_id, m.field]),
+      [
+        ["L1", "expiry"],
+        ["L2", "axis"],
+        ["L3", "principal_user"],
+      ],
+    );
+  });
+});
+
+test("a root's expiry nulled outside the broker is not touched into a fresh TTL", async () => {
+  await withDb((db) => {
+    let now = 1_000;
+    const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
+    mint(store, "R");
+    now = 1_009;
+    db.prepare("UPDATE leases SET expiry = NULL WHERE lease_id = 'R'").run();
+    store.touchRootExpiry("R");
+    assert.equal(store.get("R").expiry, null);
+    assert.equal(logRows(db).length, 1);
+    const r = store.apply({ command_id: "r", op: LEASE_OP.renew, lease_id: "R", expected_epoch: 1 });
+    assert.equal(r.code, LEASE_CODE.state_mismatch);
+  });
+});
+
+test("a slide is explained only by its intent, and a rolled-back intent is forgotten", async () => {
+  await withDb((db) => {
+    db.exec(`CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL, event TEXT, session TEXT,
+                                  campaign_id TEXT, lease_id TEXT, data TEXT)`);
+    const intent = db.prepare("INSERT INTO events (time, event, lease_id, data) VALUES (?, ?, ?, ?)");
+    let now = 1_000;
+    const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
+    mint(store, "R");
+    now = 1_005;
+    const admit = ({ withIntent = true, abort = false } = {}) =>
+      db.transaction(() => {
+        const expiry = store.slideExpiry("R");
+        if (withIntent) intent.run(now, INTENT_EVENT, "R", JSON.stringify({ event: INTENT_EVENT, lease_id: "R", expiry }));
+        assert.ok(store.getVerified("R") || !withIntent);
+        if (abort) throw new Error("abort");
+        return expiry;
+      })();
+
+    assert.throws(() => admit({ abort: true }), /abort/);
+    assert.equal(store.get("R").expiry, 1_010);
+    assert.ok(store.getVerified("R"), "the rolled-back slide is not expected");
+
+    now = 1_006;
+    assert.equal(admit().root, 1_016);
+    assert.equal(store.integrityReport().ok, true);
+
+    now = 1_007;
+    admit({ withIntent: false });
+    assert.deepEqual(
+      store.integrityReport().mismatches.map((m) => [m.lease_id, m.field, m.log_value]),
+      [["R", "expiry", 1_016]],
+    );
+  });
+});
+
+test("an intent explains a slide on a lease an older log minted without ttl_sec", async () => {
+  await withDb((db) => {
+    migrateAuthorityLog(db);
+    db.exec(`CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL, event TEXT, session TEXT,
+                                  campaign_id TEXT, lease_id TEXT, data TEXT)`);
+    const log = bindAuthorityLog(db);
+    log.append({ type: L4_TYPE.mint, lease_id: "R", epoch: 1, state: "ACTIVE", payload: { op: "mint", campaign_id: "R" } });
+    log.append({ type: L4_TYPE.renew, lease_id: "R", epoch: 1, state: "ACTIVE", payload: { op: "touch", expiry: 1_010, campaign_id: "R" } });
+    const expiry = { root_lease_id: "R", root: 1_020, lease: 1_020, log_seq: log.seq() };
+    db.prepare("INSERT INTO events (time, event, lease_id, data) VALUES (1, ?, 'R', ?)").run(
+      INTENT_EVENT,
+      JSON.stringify({ event: INTENT_EVENT, lease_id: "R", expiry }),
+    );
+    const fold = new AuthorityFold().sync(db);
+    const row = { lease_id: "R", parent_lease_id: null, lease_epoch: 1, state: "ACTIVE", campaign_id: "R", expiry: "1020" };
+    assert.equal(fold.compareLease(row), null);
+    assert.equal(fold.compareLease({ ...row, expiry: "1030" }).field, "expiry");
+  });
+});
+
+test("a started ledger's identity stamp is logged", async () => {
+  await withDb(async (_db, dir) => {
+    const dbPath = join(dir, "stamp.db");
+    let sink = new SqliteSink({ dbPath });
+    try {
+      assert.equal(sink.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" }).ok, true);
+      sink.emit({ event: "axis.session_start", time: 1, lease_id: "R", identity: { session: "s", user: "alice", tenant: "t" } });
+    } finally {
+      sink.close();
+    }
+    sink = new SqliteSink({ dbPath });
+    try {
+      assert.equal(sink.leases().get("R").principal_user, "alice");
+      assert.equal(sink.leases().integrityReport().ok, true);
+    } finally {
+      sink.close();
+    }
+    const db = new Database(dbPath, { readonly: true });
+    const last = db.prepare("SELECT type, payload FROM authority_log ORDER BY seq DESC LIMIT 1").get();
+    db.close();
+    assert.equal(last.type, L4_TYPE.renew);
+    assert.deepEqual(JSON.parse(last.payload), { op: "stamp", principal_user: "alice", principal_tenant: "t", campaign_id: "R" });
   });
 });
