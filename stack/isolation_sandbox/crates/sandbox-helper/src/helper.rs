@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -33,6 +33,7 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
+    broker::{policy_digest, Redeem},
     config::HelperConfig,
     export::{
         extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
@@ -63,6 +64,8 @@ struct Session {
     channel: Mutex<RunnerChannel>,
     process: Mutex<Child>,
     last_used_ms: AtomicU64,
+    /// A command ran, so the workspace may hold work that is nowhere else.
+    ran_exec: AtomicBool,
     /// Held across a whole sync-back or import, which touch the host tree.
     host_tree: Mutex<()>,
 }
@@ -222,6 +225,7 @@ impl Helper {
             enforcement: hello.enforcement,
             lease: spec.lease,
             workspace_source: workspace_source.map(|path| path.to_string_lossy().into_owned()),
+            receipts: self.config.broker.is_some(),
         };
         let session = Arc::new(Session {
             handle: handle.clone(),
@@ -234,6 +238,7 @@ impl Helper {
             }),
             process: Mutex::new(process),
             last_used_ms: AtomicU64::new(self.now_ms()),
+            ran_exec: AtomicBool::new(false),
             host_tree: Mutex::new(()),
         });
         self.sessions.lock().await.insert(sandbox_id, session);
@@ -250,6 +255,22 @@ impl Helper {
             )));
         }
         let cwd = guest_cwd(&session.workspace_path, spec.cwd.as_deref())?;
+        if let Some(broker) = &self.config.broker {
+            let receipt = spec
+                .receipt
+                .as_deref()
+                .ok_or_else(|| HelperError::Rejected("exec without a broker receipt".into()))?;
+            let policy = spec.policy.as_deref().ok_or_else(|| {
+                HelperError::Rejected("a receipted exec carries the policy it runs under".into())
+            })?;
+            let redeem = Redeem {
+                command_id: receipt,
+                session: &session.handle.session_id,
+                lease_id: receipt_lease(spec.cwd.as_deref())?,
+                policy_sha256: &policy_digest(policy),
+            };
+            crate::broker::redeem(broker, &redeem).await?;
+        }
         let started = Instant::now();
         let mut channel = session.channel.lock().await;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
@@ -262,6 +283,7 @@ impl Helper {
             env: spec.env,
             timeout_ms: spec.timeout_ms,
             policy: spec.policy,
+            limits: spec.limits,
         };
         let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
         let response = match round_trip(&mut channel, &request, deadline).await {
@@ -270,6 +292,7 @@ impl Helper {
         };
         drop(channel);
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        session.ran_exec.store(true, Ordering::Relaxed);
         let duration_ms = millis(started.elapsed());
         match response {
             RunnerResponse::Executed {
@@ -302,15 +325,7 @@ impl Helper {
                     duration_ms,
                     reported_by: "sandbox".into(),
                 }),
-                sandbox_protocol::RunnerErrorKind::InvalidRequest => {
-                    Err(HelperError::InvalidRequest(error.message))
-                }
-                // The call's own doing, not a lost sandbox.
-                sandbox_protocol::RunnerErrorKind::OutputTooLarge
-                | sandbox_protocol::RunnerErrorKind::SpawnFailed => {
-                    Err(HelperError::Rejected(error.message))
-                }
-                _ => Err(HelperError::Unavailable(error.message)),
+                kind => Err(exec_refusal(kind, error.message)),
             },
             other => Err(self
                 .poison(&session, format!("unexpected runner response {other:?}"))
@@ -320,11 +335,21 @@ impl Helper {
 
     pub async fn export(&self, caller: u32, sandbox_id: &str) -> Result<ExportResult, HelperError> {
         let session = self.owned(caller, sandbox_id).await?;
-        let archive = self.fetch_archive(&session, None).await?;
+        self.export_session(&session, true).await
+    }
+
+    /// Copies the workspace to a fresh directory under `export_root`. With
+    /// `poison` false a broken runner channel leaves the sandbox as it is.
+    async fn export_session(
+        &self,
+        session: &Arc<Session>,
+        poison: bool,
+    ) -> Result<ExportResult, HelperError> {
+        let archive = self.fetch_archive(session, None, poison).await?;
         let dest = fresh_export_dir(
             &self.config.export_root,
             &session.handle.session_id,
-            sandbox_id,
+            &session.handle.sandbox_id,
         )
         .map_err(|error| HelperError::Internal(format!("export dir: {error}")))?;
         tokio::task::spawn_blocking(move || extract_untrusted(&archive, &dest))
@@ -362,7 +387,7 @@ impl Helper {
         let path = relative.map(|r| r.to_string_lossy().into_owned());
         let mut attempt = 1;
         loop {
-            let archive = self.fetch_archive(&session, path.clone()).await?;
+            let archive = self.fetch_archive(&session, path.clone(), true).await?;
             let (target, keep) = (target.clone(), keep.clone());
             let result = tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
                 .await
@@ -476,6 +501,7 @@ impl Helper {
         &self,
         session: &Arc<Session>,
         path: Option<String>,
+        poison: bool,
     ) -> Result<Vec<u8>, HelperError> {
         let mut channel = session.channel.lock().await;
         let request_id = next_request_id(&mut channel);
@@ -488,6 +514,7 @@ impl Helper {
         let deadline = Duration::from_secs(300);
         let header = match round_trip(&mut channel, &request, deadline).await {
             Ok(header) => header,
+            Err(error) if !poison => return Err(error),
             Err(error) => return Err(self.channel_failed(session, channel, error).await),
         };
         let bytes = match header {
@@ -508,6 +535,12 @@ impl Helper {
                     _ => HelperError::Unavailable(error.message),
                 });
             }
+            other if !poison => {
+                channel.broken = true;
+                return Err(HelperError::Unavailable(format!(
+                    "bad export header {other:?}"
+                )));
+            }
             other => {
                 drop(channel);
                 return Err(self
@@ -524,6 +557,9 @@ impl Helper {
         if !matches!(read, Ok(Ok(_))) {
             channel.broken = true;
             let error = HelperError::Unavailable("export stream failed".into());
+            if !poison {
+                return Err(error);
+            }
             return Err(self.channel_failed(session, channel, error).await);
         }
         drop(channel);
@@ -550,7 +586,12 @@ impl Helper {
     }
 
     /// Destroys sandboxes idle longer than `idle_timeout_ms`, so a crashed
-    /// connector cannot leave VMs running forever.
+    /// connector cannot leave VMs running forever. Its connector syncs a
+    /// sandbox back and destroys it before then; one it did not, that ran a
+    /// command, is first exported to a fresh directory under `export_root`,
+    /// never into its workspace source, where a stale copy could replace newer
+    /// work. A sandbox that cannot be exported is kept, and that is logged at
+    /// every tick until its owner destroys it.
     pub async fn reap_idle(&self) {
         if self.config.idle_timeout_ms == 0 {
             return;
@@ -573,6 +614,26 @@ impl Helper {
                 .collect()
         };
         for session in idle {
+            if session.ran_exec.load(Ordering::Relaxed) {
+                match self.export_session(&session, false).await {
+                    Ok(export) => tracing::warn!(
+                        sandbox = %session.handle.sandbox_id,
+                        path = %export.path,
+                        files = export.files,
+                        "idle sandbox was not closed by its connector; workspace exported before reaping"
+                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            sandbox = %session.handle.sandbox_id,
+                            %error,
+                            "idle sandbox kept: its workspace could not be exported"
+                        );
+                        let id = session.handle.sandbox_id.clone();
+                        self.sessions.lock().await.insert(id, session);
+                        continue;
+                    }
+                }
+            }
             tracing::info!(sandbox = %session.handle.sandbox_id, "reaping idle sandbox");
             teardown(&self.backend, &session).await;
         }
@@ -814,6 +875,17 @@ fn guest_cwd(workspace: &str, cwd: Option<&str>) -> Result<String, HelperError> 
     }
 }
 
+/// A receipted exec runs in one lease's directory, named by the lease id the
+/// broker checks the receipt against.
+fn receipt_lease(cwd: Option<&str>) -> Result<&str, HelperError> {
+    let cwd = cwd.ok_or_else(|| {
+        HelperError::Rejected("a receipted exec runs in its lease directory".into())
+    })?;
+    validate_id("cwd", cwd)
+        .map_err(|_| HelperError::Rejected(format!("cwd {cwd:?} is not a lease directory")))?;
+    Ok(cwd)
+}
+
 /// `base/relative`, which must be a directory not reached through a symlink.
 fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> {
     let target = base.join(relative);
@@ -890,6 +962,21 @@ fn unix_ms() -> u64 {
         .map_or(0, millis)
 }
 
+/// A runner's error for an exec that did not time out. Only an error that
+/// says the runner itself failed counts as a lost sandbox.
+fn exec_refusal(kind: sandbox_protocol::RunnerErrorKind, message: String) -> HelperError {
+    use sandbox_protocol::RunnerErrorKind;
+    match kind {
+        RunnerErrorKind::InvalidRequest => HelperError::InvalidRequest(message),
+        // The call's own doing: its output, its spawn, or a call the runner
+        // will not run as asked (limits it cannot apply).
+        RunnerErrorKind::OutputTooLarge | RunnerErrorKind::SpawnFailed | RunnerErrorKind::Rejected => {
+            HelperError::Rejected(message)
+        }
+        _ => HelperError::Unavailable(message),
+    }
+}
+
 impl HelperError {
     #[must_use]
     pub const fn kind(&self) -> ControlErrorKind {
@@ -907,6 +994,18 @@ impl HelperError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exec_the_runner_refuses_does_not_lose_the_sandbox() {
+        use sandbox_protocol::RunnerErrorKind as Kind;
+        for kind in [Kind::OutputTooLarge, Kind::SpawnFailed, Kind::Rejected] {
+            assert_eq!(exec_refusal(kind, "x".into()).kind(), ControlErrorKind::Rejected, "{kind:?}");
+        }
+        assert_eq!(exec_refusal(Kind::InvalidRequest, "x".into()).kind(), ControlErrorKind::InvalidRequest);
+        for kind in [Kind::Io, Kind::Internal, Kind::UnsupportedVersion] {
+            assert_eq!(exec_refusal(kind, "x".into()).kind(), ControlErrorKind::Unavailable, "{kind:?}");
+        }
+    }
 
     #[test]
     fn ids_are_restricted() {
@@ -940,6 +1039,17 @@ mod tests {
         assert_eq!(guest_cwd(ws, Some("/work/session/L1")).unwrap(), "/work/session/L1");
         for bad in ["", ".", "../x", "L1/../../x"] {
             assert!(guest_cwd(ws, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_receipted_exec_names_one_lease_directory() {
+        assert_eq!(receipt_lease(Some("L1")).unwrap(), "L1");
+        for bad in [None, Some(""), Some("L1/sub"), Some("/work/session/L1"), Some("..")] {
+            assert!(
+                matches!(receipt_lease(bad), Err(HelperError::Rejected(_))),
+                "{bad:?}"
+            );
         }
     }
 

@@ -18,7 +18,8 @@
       "envelope": "ExecuteLocal",
       "authority_boundary": true,
       "approval": "allow",
-      "egress": []
+      "egress": [],
+      "axis": ["rocm"]
     },
     {
       "role_id": 2,

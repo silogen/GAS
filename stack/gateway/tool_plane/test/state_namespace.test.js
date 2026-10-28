@@ -20,6 +20,7 @@ import {
   migrateEnvelopes,
   resolveInWorkspace,
   stateRootFromAuditDb,
+  tmpPath,
   workspacePath,
 } from "../../../shared/state_namespace.js";
 
@@ -28,6 +29,18 @@ test("state root is a sibling of AUDIT_DB unless AXIS_STATE_ROOT is set", () => 
   assert.equal(stateRootFromAuditDb(db, {}), join(tmpdir(), "axis-audit.state"));
   const override = join(tmpdir(), "lease-state");
   assert.equal(stateRootFromAuditDb(db, { AXIS_STATE_ROOT: override }), resolve(override));
+});
+
+test("a lease's TMPDIR is AXIS's {tmpdir}, <lease>/.axis-tmp, which the gateway never creates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "m1-tmp-"));
+  try {
+    const ws = ensureLeaseWorkspace(dir, "L-A");
+    assert.equal(tmpPath(dir, "L-A"), join(ws, ".axis-tmp"));
+    assert.equal(existsSync(join(ws, ".axis-tmp")), false);
+    assert.equal(tmpPath(dir, "../L-A"), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("resolveInWorkspace does not name a sibling lease path", async () => {

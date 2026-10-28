@@ -4,21 +4,23 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm, copyFile } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, copyFile, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { digestFile } from "../../../shared/policy_digest.js";
 import {
   ENVELOPE,
   DEFAULT_ENVELOPE,
+  composedPolicyDir,
   normalizeEnvelope,
   policyForEnvelope,
   policyPathForEnvelope,
-  selectPolicyForEnvelope,
+  selectPolicyForLease,
   verifyEnvelopePolicyDigest,
 } from "../../../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../../../shared/network_mode.js";
+import { parse as parseYaml } from "yaml";
 
 const HALO = fileURLToPath(new URL("../../../platforms/halo/", import.meta.url));
 
@@ -42,6 +44,17 @@ test("each real envelope resolves to a distinct policy file that matches its pin
     assert.equal(v.envelope, env);
   }
   assert.equal(paths.size, 3, "the three envelopes map to three distinct files");
+});
+
+test("every Halo policy uses only the placeholders AXIS expands", async () => {
+  const files = (await readdir(HALO)).filter((f) => /^axis-policy-.*\.ya?ml$/.test(f));
+  assert.ok(files.length >= 3);
+  for (const f of files) {
+    const body = (await readFile(join(HALO, f), "utf8")).replace(/#.*$/gm, "");
+    for (const [placeholder] of body.matchAll(/\{[^}\s]*\}/g)) {
+      assert.ok(["{workspace}", "{tmpdir}"].includes(placeholder), `${f} uses ${placeholder}`);
+    }
+  }
 });
 
 test("an unknown envelope selects the ReadOnly policy (fail-closed)", () => {
@@ -73,24 +86,102 @@ test("a tampered policy file fails the digest gate (H0 per policy)", async () =>
   }
 });
 
-test("gateway-only selects pinned *-gateway.yaml for each envelope", () => {
-  const paths = new Set();
-  for (const env of [ENVELOPE.ReadOnly, ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]) {
-    const p = policyForEnvelope(env, {}, NETWORK_MODE.gatewayOnly);
-    assert.ok(p, `${env} gateway policy should exist`);
-    assert.match(p.replaceAll("\\", "/"), /-gateway\.yaml$/);
-    paths.add(p);
-    const v = verifyEnvelopePolicyDigest(env, {}, { networkMode: NETWORK_MODE.gatewayOnly });
-    assert.equal(v.ok, true, `${env} gateway digest (${v.reason})`);
-    const block = policyPathForEnvelope(env);
-    assert.notEqual(p, block);
+test("no Halo policy opens the sandbox's network", async () => {
+  const files = (await readdir(HALO)).filter((f) => /^axis-policy-.*\.ya?ml$/.test(f));
+  assert.ok(files.length >= 3);
+  for (const f of files) {
+    const doc = parseYaml(await readFile(join(HALO, f), "utf8"));
+    assert.equal(doc?.network?.mode, "block", `${f} network.mode`);
   }
-  assert.equal(paths.size, 3);
-  const fail = selectPolicyForEnvelope("nonsense", {}, { networkMode: NETWORK_MODE.gatewayOnly });
+});
+
+test("a lease with an egress claim runs under its envelope's policy, network blocked", () => {
+  const egress = [{ audience: "github", scopes: ["repo.push"] }];
+  const sel = selectPolicyForLease({ envelope: ENVELOPE.WriteCapable, egress });
+  assert.equal(sel.policy, policyPathForEnvelope(ENVELOPE.WriteCapable));
+  assert.equal(sel.verified, true);
+  const fail = selectPolicyForLease({ envelope: "nonsense", egress });
   assert.equal(fail.envelope, DEFAULT_ENVELOPE);
-  assert.match(fail.policy.replaceAll("\\", "/"), /axis-policy-readonly\.yaml$/);
-  assert.equal(fail.policy.includes("-gateway.yaml"), false);
+  assert.equal(fail.policy, policyPathForEnvelope(ENVELOPE.ReadOnly));
   assert.equal(fail.verified, true);
+});
+
+test("a lease without an envelope runs under ReadOnly, never AXIS_POLICY", () => {
+  const env = { AXIS_POLICY: join(HALO, "axis-policy-native.yaml") };
+  for (const lineage of [{ envelope: null }, {}, null]) {
+    const sel = selectPolicyForLease(lineage, env);
+    assert.equal(sel.policy, policyPathForEnvelope(ENVELOPE.ReadOnly, env));
+    assert.equal(sel.envelope, ENVELOPE.ReadOnly);
+    assert.equal(sel.verified, true);
+    assert.equal(sel.policyDigest, verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env).actual);
+  }
+});
+
+test("a lease whose policy fails its pin gets ReadOnly; with ReadOnly failing too it gets none", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "env-pol-lease-"));
+  try {
+    for (const f of ["axis-policy-readonly.yaml", "axis-policy-readonly.digest", "axis-policy-execlocal.digest"]) {
+      await copyFile(join(HALO, f), join(dir, f));
+    }
+    await writeFile(join(dir, "axis-policy-execlocal.yaml"), "version: 1\nname: tampered\n");
+    const env = { AXIS_POLICY_DIR: dir, AXIS_POLICY: join(HALO, "axis-policy-native.yaml") };
+    const narrowed = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal }, env);
+    assert.equal(narrowed.policy, join(dir, "axis-policy-readonly.yaml"));
+    assert.equal(narrowed.envelope, ENVELOPE.ReadOnly);
+    assert.equal(narrowed.verified, false);
+
+    await writeFile(join(dir, "axis-policy-readonly.yaml"), "version: 1\nname: tampered\n");
+    for (const lineage of [{ envelope: ENVELOPE.ExecuteLocal }, { envelope: null }]) {
+      const none = selectPolicyForLease(lineage, env);
+      assert.equal(none.policy, null);
+      assert.equal(none.policyDigest, null);
+      assert.equal(none.verified, false);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lease with AXIS capabilities runs under its envelope policy plus them, content-addressed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "env-pol-caps-"));
+  try {
+    const env = { AUDIT_DB: join(dir, "audit.db") };
+    const sel = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }, env);
+    assert.equal(sel.verified, true);
+    assert.equal(sel.envelope, ENVELOPE.ExecuteLocal);
+    assert.deepEqual(sel.axis, ["rocm"]);
+    assert.equal(dirname(sel.policy), composedPolicyDir(env));
+    assert.equal(sel.policyDigest, digestFile(sel.policy));
+    assert.notEqual(sel.policyDigest, verifyEnvelopePolicyDigest(ENVELOPE.ExecuteLocal).actual);
+    assert.match(await readFile(sel.policy, "utf8"), /- \/opt\/rocm/);
+    assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm", "rocm"] }, env).policy, sel.policy);
+    assert.equal(selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: [] }, env).policy, policyPathForEnvelope(ENVELOPE.ExecuteLocal));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("capabilities that cannot be applied give the lease ReadOnly without them", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "env-pol-caps-bad-"));
+  try {
+    for (const f of ["readonly", "execlocal", "writecapable"]) {
+      await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(dir, `axis-policy-${f}.yaml`));
+      await copyFile(join(HALO, `axis-policy-${f}.digest`), join(dir, `axis-policy-${f}.digest`));
+    }
+    await copyFile(join(HALO, "axis-capabilities.digest"), join(dir, "axis-capabilities.digest"));
+    await writeFile(join(dir, "axis-capabilities.yaml"), `${await readFile(join(HALO, "axis-capabilities.yaml"), "utf8")}# edited\n`);
+    const env = { AXIS_POLICY_DIR: dir, AUDIT_DB: join(dir, "audit.db") };
+    const changed = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["rocm"] }, env);
+    assert.equal(changed.envelope, ENVELOPE.ReadOnly);
+    assert.equal(changed.policy, join(dir, "axis-policy-readonly.yaml"));
+    assert.equal(changed.verified, false);
+    assert.equal(changed.reason, "capabilities_mismatch");
+    const unknown = selectPolicyForLease({ envelope: ENVELOPE.ExecuteLocal, axis: ["logs"] }, { AUDIT_DB: env.AUDIT_DB });
+    assert.equal(unknown.envelope, ENVELOPE.ReadOnly);
+    assert.equal(unknown.reason, "capabilities_invalid");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a missing pin is a skipped abort when required (default)", async () => {

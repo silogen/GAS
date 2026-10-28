@@ -15,7 +15,6 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 
 /** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
  *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
@@ -33,7 +32,6 @@ export const SANDBOX_ENV_ALLOW = [
   "TMPDIR",
   "TMP",
   "TEMP",
-  "AXIS_DEPLOY",
 ];
 
 function splitEnvList(raw) {
@@ -73,13 +71,6 @@ export function ulimitPrefix(env = process.env) {
   return parts.length ? parts.join("; ") + "; " : "";
 }
 
-/** AXIS_POLICY as `axis run --policy` takes it from inside a lease workspace:
- *  a policy file made absolute against the gateway's own directory, a built-in
- *  policy name (minimal, coding-agent, ...) as given. */
-export function axisPolicyArg(policy) {
-  return policy.includes("/") || /\.ya?ml$/i.test(policy) ? resolve(policy) : policy;
-}
-
 /** Build the argv that runs `command` inside an AXIS sandbox. Non-login
  *  `bash -c` (not `-lc`) so the sandbox doesn't trip on profile scripts the
  *  landlock policy forbids. */
@@ -95,19 +86,27 @@ export function buildAxisArgv({ axisBin, policy, command, env }) {
   return [axisBin, "run", "--policy", policy, "--", "bash", "-c", wrapped];
 }
 
+/** `argv` started in the cgroup whose cgroup.procs is `procs`: the shell joins
+ *  it, then execs, so the process and everything it forks start there. */
+export function inCgroup(argv, procs) {
+  return ["/bin/sh", "-c", 'echo $$ > "$0" && exec "$@"', procs, ...argv];
+}
+
 /** Run `command` inside AXIS, capturing stdout/stderr/exit. `execFileImpl` is
  *  injectable for tests; defaults to node's execFile. Both streams are run
- *  through stripAxisLogs to leave only the command's real output. */
+ *  through stripAxisLogs to leave only the command's real output. With
+ *  `cgroupProcs`, AXIS starts in that cgroup (a lease's, lease_cgroups.js). */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, signal, cgroupProcs = null },
   execFileImpl = execFile,
 ) {
-  const [bin, ...args] = buildAxisArgv({
+  const argv = buildAxisArgv({
     axisBin,
     policy,
     command,
     env: ulimitEnv || env || {},
   });
+  const [bin, ...args] = cgroupProcs ? inCgroup(argv, cgroupProcs) : argv;
   const startedAt = Date.now();
   return new Promise((resolve) => {
     const opts = {
@@ -115,6 +114,7 @@ export function runInSandbox(
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       env: sandboxEnvAllowlist(env || {}),
+      ...(signal ? { signal } : {}),
     };
     execFileImpl(
       bin,

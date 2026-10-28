@@ -30,7 +30,6 @@ import {
 } from "../gateway/tool_plane/session_sandbox.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../shared/network_mode.js";
 import { startCredentialProxy } from "../shared/credential_proxy.js";
 
 const STACK = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -124,7 +123,7 @@ const sandboxing = sessionSandboxFromEnv(env, {
 });
 if (!sandboxing.executor) fail("session sandbox executor missing");
 
-const testPolicy = policyPathForEnvelope(ENVELOPE.ExecuteLocal, POLICY, NETWORK_MODE.block);
+const testPolicy = policyPathForEnvelope(ENVELOPE.ExecuteLocal, POLICY);
 const execFor = (identity, policyPath) => (cmd, ctx = {}) =>
   routeExec(sandboxing, {
     command: cmd,

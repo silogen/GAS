@@ -45,6 +45,7 @@ const catalog = {
   rows: [
     {
       label: "FilePublish",
+      role_id: 0,
       description: "Write an approved file into the operator dest root.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -53,6 +54,7 @@ const catalog = {
     },
     {
       label: "FileOther",
+      role_id: 1,
       description: "Second operator root.",
       envelope: "WriteCapable",
       authority_boundary: true,

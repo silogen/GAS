@@ -10,6 +10,11 @@
 // Path escape is a correctness property of openat2 in the helper, not a
 // trust boundary. Same-uid does not make the gateway unable to write.
 // RESOLVE_NO_SYMLINKS is a chosen policy for a fresh dest-root.
+//
+// With a broker (GAS_BROKER_PROXY_SOCKET), an apply or resolve runs only
+// when the broker confirms a file grant for exactly this slot, path and
+// from -> to whose publish and writer leases are still ACTIVE (and, for an
+// apply, unspent and unexpired). The grant_id format alone is not enough.
 
 import http from "node:http";
 import { execFile, execFileSync } from "node:child_process";
@@ -19,7 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { assertCatalog, fileSlotOnLease, isPinnedDestRoot, normalizeEgress } from "./catalog.js";
+import { assertCatalog, assertHeldCatalogDests, fileSlotOnLease, isPinnedDestRoot, normalizeEgress, slotOnLease } from "./catalog.js";
 import { APPLY_STATUS } from "./effect_grant.js";
 
 const ZEROS40 = "0".repeat(40);
@@ -32,7 +37,7 @@ const RELPATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?:\/|$))[A-Za-
 const FILE_HASH = /^(?:0{40}|sha256:[a-f0-9]{64})$/;
 const GRANT_HEX = /^[a-f0-9]{8,64}$/;
 
-export { isPinnedDestRoot, fileSlotOnLease };
+export { isPinnedDestRoot, fileSlotOnLease, slotOnLease };
 
 function validFileHash(value) {
   return FILE_HASH.test(String(value || ""));
@@ -207,6 +212,15 @@ function validPath(path) {
   return p;
 }
 
+/** Without a broker, true. With one, its answer; a refusal is sent here. */
+async function brokerAllows(ctx, res, check) {
+  if (!ctx.broker) return true;
+  const answer = await ctx.broker({ op: "file.check", ...check });
+  if (answer.ok) return true;
+  sendJson(res, 403, { ok: false, reason: answer.error || "broker_refused" });
+  return false;
+}
+
 async function handle(req, res, ctx) {
   const url = String(req.url || "").split("?")[0];
   if (req.method !== "POST") {
@@ -313,6 +327,7 @@ async function handle(req, res, ctx) {
       sendJson(res, 400, { ok: false, reason: "usage" });
       return;
     }
+    if (!(await brokerAllows(ctx, res, { grant_id: grant, slot, path, from, to, resolve: false }))) return;
     const out = await runHelper(
       ctx.bin,
       ctx.rootsPath,
@@ -339,6 +354,7 @@ async function handle(req, res, ctx) {
       sendJson(res, 400, { ok: false, reason: "usage" });
       return;
     }
+    if (!(await brokerAllows(ctx, res, { grant_id: grant, slot, path, from, to, resolve: true }))) return;
     const out = await runHelper(ctx.bin, ctx.rootsPath, [
       "--op",
       "resolve",
@@ -379,11 +395,12 @@ export function writeRootsFile(slots, path) {
   return path;
 }
 
-export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_MS } = {}) {
+export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_MS, broker = null } = {}) {
   if (process.platform !== "linux") {
     return Promise.reject(new Error("file_effects_linux_only: the file applier needs openat2"));
   }
   const slots = fileSlotsFromCatalog(catalog);
+  assertHeldCatalogDests(catalog);
   if (slots.size === 0) return Promise.reject(new Error("no_file_slot"));
   const dir = join(tmpdir(), `gas-file-run-${randomBytes(6).toString("hex")}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -399,7 +416,7 @@ export async function startFileApplier({ catalog, bin, ttlMs = FILE_TICKET_TTL_M
   const rootsPath = join(dir, "roots");
   writeRootsFile(slots, rootsPath);
   const tickets = new FileTickets({ ttlMs });
-  const ctx = { slots, bin: helper, rootsPath, tickets };
+  const ctx = { slots, bin: helper, rootsPath, tickets, broker };
   const path = join(dir, "applier.sock");
   try {
     unlinkSync(path);

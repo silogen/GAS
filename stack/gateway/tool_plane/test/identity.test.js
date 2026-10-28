@@ -123,6 +123,16 @@ test("child lineage keeps a campaign claim and actor/principal as distinct field
   assert.equal(id.lineage.principal, "alice");
 });
 
+test("bindLease keeps why its lease was narrowed across the broker's renew, not onto another lease", () => {
+  const id = new SessionIdentity({ AXIS_SESSION: "s-reason", AXIS_USER: "alice" });
+  id.bindLease({ lease_id: "L1", lease_epoch: 1, envelope: "ReadOnly" });
+  id.lineage.policy_digest_reason = "mismatch";
+  id.bindLease({ lease_id: "L1", lease_epoch: 2, envelope: "ReadOnly" });
+  assert.equal(id.lineage.policy_digest_reason, "mismatch");
+  id.bindLease({ lease_id: "L2", lease_epoch: 1, envelope: "ExecuteLocal" });
+  assert.equal(id.lineage.policy_digest_reason, null);
+});
+
 test("bindLease overwrites a forged campaign claim with the lease row's campaign_id", () => {
   const id = new SessionIdentity({
     AXIS_USER: "alice",

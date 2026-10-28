@@ -40,7 +40,23 @@ pub struct HelperConfig {
     pub max_export_bytes: u64,
     #[serde(default)]
     pub profile: Profile,
+    /// The broker that redeems each exec's receipt. Unset, execs need none;
+    /// the gateway's production profile runs with a broker.
+    #[serde(default)]
+    pub broker: Option<BrokerConfig>,
     pub backend: BackendConfig,
+}
+
+/// The broker's helper socket and the uid that must be on the other end.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConfig {
+    pub socket: PathBuf,
+    /// Kernel uid of the broker process. A socket answered by any other uid
+    /// is refused, so a principal that can replace the socket cannot answer.
+    pub uid: u32,
+    #[serde(default = "default_broker_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -194,6 +210,9 @@ const fn default_max_timeout_ms() -> u64 {
 const fn default_max_export_bytes() -> u64 {
     2 * 1024 * 1024 * 1024
 }
+const fn default_broker_timeout_ms() -> u64 {
+    5_000
+}
 const fn default_vcpus() -> u8 {
     2
 }
@@ -337,6 +356,13 @@ impl HelperConfig {
                 "max_sessions, boot_timeout_ms, max_timeout_ms must be non-zero".into(),
             ));
         }
+        if let Some(broker) = &self.broker {
+            if !broker.socket.is_absolute() || broker.timeout_ms == 0 {
+                return Err(HelperError::Config(
+                    "broker needs an absolute socket and a non-zero timeout_ms".into(),
+                ));
+            }
+        }
         self.backend.validate(self.profile)
     }
 
@@ -426,6 +452,27 @@ mod tests {
             panic!("firecracker");
         };
         assert!(!fc.snapshot_template);
+    }
+
+    #[test]
+    fn broker_is_optional_and_validated() {
+        assert!(config(None, FIRECRACKER).unwrap().broker.is_none());
+        let with = |broker: &str| {
+            let text = format!(
+                r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
+                    "broker": {broker}, "backend": {FIRECRACKER}}}"#
+            );
+            let config: HelperConfig = serde_json::from_str(&text).unwrap();
+            config.validate().map(|()| config)
+        };
+        let broker = with(r#"{"socket": "/run/gas-broker/helper.sock", "uid": 991}"#)
+            .unwrap()
+            .broker
+            .unwrap();
+        assert_eq!(broker.uid, 991);
+        assert_eq!(broker.timeout_ms, 5_000);
+        assert!(with(r#"{"socket": "helper.sock", "uid": 991}"#).is_err());
+        assert!(with(r#"{"socket": "/s.sock", "uid": 991, "timeout_ms": 0}"#).is_err());
     }
 
     #[test]

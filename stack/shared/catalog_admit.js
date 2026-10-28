@@ -5,7 +5,7 @@
 // Catalog + selector scores → mint | fold | require_approval.
 // Jev never authors envelopes. Selector scores are not a grant.
 
-import { catalogByLabel, normalizeEgress } from "./catalog.js";
+import { catalogByLabel, normalizeAxis, normalizeEgress } from "./catalog.js";
 import { exceedsTaintCap } from "./ingress.js";
 
 // "unreachable" is only produced when the consult is configured fail-closed.
@@ -125,6 +125,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         mint: false,
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
+        axis: normalizeAxis(row.axis),
         authority_boundary: row.authority_boundary === true,
         reason: "catalog_require_approval",
         role_id: row.role_id,
@@ -141,6 +142,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         mint: false,
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
+        axis: normalizeAxis(row.axis),
         authority_boundary: false,
         fold_to: "parent",
         reason: "no_authority_boundary",
@@ -158,6 +160,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         mint: false,
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
+        axis: normalizeAxis(row.axis),
         authority_boundary: true,
         reason: "consult_confirm",
         role_id: row.role_id,
@@ -173,6 +176,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
       mint: true,
       envelope: row.envelope,
       egress: normalizeEgress(row.egress),
+      axis: normalizeAxis(row.axis),
       authority_boundary: true,
       reason: "catalog_allow",
       role_id: row.role_id,

@@ -9,9 +9,13 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  DEFAULT_IDLE_CLOSE_MS,
   SessionSandboxExecutor,
   SANDBOX_REFUSED_CODE,
+  idleCloseMsFromEnv,
+  callLimits,
   packBlockReason,
+  refusedResult,
   routeExec,
   sandboxProfile,
 } from "../session_sandbox.js";
@@ -23,21 +27,23 @@ function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
 }
 
-function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true } = {}) {
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts } = {}) {
   const calls = [];
   let n = 0;
   let running = 0;
   calls.maxRunning = 0;
+  calls.execLimits = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
     const id = `sbx-${++n}`;
     return {
       handle: { sandbox_id: id },
-      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing }),
+      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
-      exec: async ({ command, cwd, policy }) => {
+      exec: async ({ command, cwd, policy, limits }) => {
         calls.push(["exec", id, command, cwd, policy]);
+        calls.execLimits.push(limits);
         calls.maxRunning = Math.max(calls.maxRunning, ++running);
         try {
           if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
@@ -67,6 +73,7 @@ const only = (calls, kind) => calls.filter((c) => c[0] === kind);
 
 function executor(root, opts = {}, fake = fakeFactory(opts)) {
   const released = [];
+  const failed = [];
   const ex = new SessionSandboxExecutor({
     socketPath: "/x",
     sessionId: "s",
@@ -75,10 +82,13 @@ function executor(root, opts = {}, fake = fakeFactory(opts)) {
     readPolicy: (p) => `policy of ${path.basename(p)}`,
     floorPolicyPath: "/p/floor.yaml",
     onRelease: (r) => released.push(r),
+    onSyncFailed: (r) => failed.push(r),
     ...opts,
   });
-  return { ex, calls: fake.calls, released };
+  return { ex, calls: fake.calls, released, failed };
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const L2 = { lease_id: "L2", campaign_id: "L1", lease_epoch: 3 };
 const L3 = { lease_id: "L3" };
@@ -207,6 +217,29 @@ test("a lease policy that cannot be read runs under the ReadOnly floor, never th
   assert.deepEqual(only(calls, "exec").map((c) => c[4]), ["policy of floor.yaml"]);
 });
 
+test("the call's receipt goes to the helper with its exec", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  const receipts = [];
+  const create = async (opts) => {
+    const sandbox = await fake.create(opts);
+    const exec = sandbox.exec;
+    sandbox.exec = (args) => {
+      receipts.push(args.receipt);
+      return exec(args);
+    };
+    return sandbox;
+  };
+  const { ex } = executor(root, { create });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await routeExec(
+    { profile: sandboxProfile({}, "linux"), executor: ex },
+    { command: "true", cwd: w2, lease: L2, policyPath: "/p/readonly.yaml", receipt: { command_id: "run:s:n:0" } },
+  );
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.deepEqual(receipts, ["run:s:n:0", undefined]);
+});
+
 test("without a readable lease policy or floor the call is refused", async () => {
   const root = stateRoot();
   for (const opts of [
@@ -252,7 +285,10 @@ test("a lost sandbox releases its leases without sync-back; the next call boots 
   };
   const r = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
   assert.equal(r.code, SANDBOX_REFUSED_CODE);
-  assert.deepEqual(released.map((x) => [x.leaseId, x.reason, x.synced]), [["L2", "sandbox_lost", null]]);
+  assert.deepEqual(
+    released.map((x) => [x.leaseId, x.reason, x.synced, x.syncError]),
+    [["L2", "sandbox_lost", null, "sandbox_lost"]],
+  );
   assert.equal(only(calls, "sync_back").length, 0);
   lose = false;
   const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
@@ -270,13 +306,133 @@ test("a call failing for its own reasons keeps the sandbox", async () => {
   assert.ok(ex.ready);
 });
 
-test("a failed sync-back is recorded as null and does not stop the release", async () => {
+test("a failed sync-back at session end is recorded, and the sandbox is kept for the helper", async () => {
   const root = stateRoot();
   const { ex, calls, released } = executor(root, { failSync: "unavailable" });
   await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
   await ex.close();
-  assert.deepEqual(released.map((r) => [r.leaseId, r.synced]), [["L2", null]]);
+  assert.deepEqual(
+    released.map((r) => [r.leaseId, r.synced, r.syncError]),
+    [["L2", null, "unavailable: sync failed"]],
+  );
+  assert.equal(only(calls, "destroy").length, 0);
+});
+
+test("idle close syncs every lease back, keeping the host inbox, then destroys the sandbox", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root, { idleCloseMs: 40 });
+  ensureLeaseWorkspace(root, "OTHER-SESSION");
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  await sleep(150);
+  assert.deepEqual(
+    calls.filter((c) => c[0] === "sync_back" || c[0] === "destroy"),
+    [["sync_back", "sbx-1", "L2", "inbox"], ["sync_back", "sbx-1", "L3", "inbox"], ["destroy", "sbx-1"]],
+  );
+  assert.deepEqual(
+    released.map((r) => [r.leaseId, r.reason, r.synced.files, r.syncError]),
+    [["L2", "idle", 1, null], ["L3", "idle", 1, null]],
+  );
+  assert.equal(ex.leases.size, 0);
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.sandboxId, "sbx-2");
+  assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-1", "L3"], ["sbx-2", "L2"]]);
+  await ex.close();
+});
+
+test("idle close keeps the sandbox and its leases when a lease does not sync back", async () => {
+  const root = stateRoot();
+  const { ex, calls, released, failed } = executor(root, {
+    idleCloseMs: 40,
+    failSync: { kind: "rejected", message: "export_too_many" },
+  });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  await sleep(150);
+  assert.equal(only(calls, "destroy").length, 0);
+  assert.equal(released.length, 0);
+  assert.deepEqual(failed.map((r) => [r.leaseId, r.reason, r.syncError, r.sandboxId]), [["L2", "idle", "export_too_many", "sbx-1"]]);
+  assert.deepEqual([...ex.leases.keys()], ["L2"]);
+  // Kept, not lost: the next call runs in the same sandbox, on the same copy.
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.sandboxId, "sbx-1");
+  assert.equal(only(calls, "import").length, 1);
+});
+
+test("calls restart the idle clock; without SANDBOX_IDLE_CLOSE_MS nothing closes", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root, { idleCloseMs: 120 });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  for (let i = 0; i < 4; i++) {
+    await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+    await sleep(50);
+  }
+  assert.equal(only(calls, "destroy").length, 0);
+  await sleep(250);
   assert.equal(only(calls, "destroy").length, 1);
+
+  const offRoot = stateRoot();
+  const off = executor(offRoot, { idleCloseMs: 0 });
+  await off.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(offRoot, "L2"), lease: L2, env: {} });
+  await sleep(60);
+  assert.equal(only(off.calls, "destroy").length, 0);
+  assert.ok(off.ex.ready);
+});
+
+test("SANDBOX_IDLE_CLOSE_MS: unset is five minutes before the helper's default reap, 0 is never", () => {
+  assert.equal(idleCloseMsFromEnv({}), DEFAULT_IDLE_CLOSE_MS);
+  assert.equal(DEFAULT_IDLE_CLOSE_MS, 25 * 60 * 1000);
+  assert.equal(idleCloseMsFromEnv({ SANDBOX_IDLE_CLOSE_MS: "0" }), 0);
+  assert.equal(idleCloseMsFromEnv({ SANDBOX_IDLE_CLOSE_MS: "5000" }), 5000);
+  assert.equal(idleCloseMsFromEnv({ SANDBOX_IDLE_CLOSE_MS: "soon" }), DEFAULT_IDLE_CLOSE_MS);
+});
+
+test("a released lease whose sync failed keeps its sandbox copy and is retried before close", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  const { ex, calls, released } = executor(root, {}, fake);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  const sandbox = await ex.ready;
+  const realSync = sandbox.syncBack;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("unavailable", "helper busy");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.deepEqual([...ex.unsynced.keys()], ["L2"]);
+  sandbox.syncBack = realSync;
+  await ex.close();
+  assert.deepEqual(
+    released.map((r) => [r.leaseId, r.reason, r.synced ? "synced" : r.syncError]),
+    [["L2", "lease_revoked", "unavailable: helper busy"], ["L2", "session_end", "synced"]],
+  );
+  assert.equal(only(calls, "destroy").length, 1);
+});
+
+test("settle syncs back and releases a lease the sandbox ran; a lease it never ran is the host's", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.deepEqual(await ex.settle("L2"), { current: true, inSandbox: true });
+  assert.deepEqual(released.map((r) => [r.leaseId, r.reason]), [["L2", "turn_end"]]);
+  assert.deepEqual(only(calls, "sync_back"), [["sync_back", "sbx-1", "L2", "inbox"]]);
+  assert.deepEqual(await ex.settle("L9"), { current: true, inSandbox: false });
+
+  const bad = executor(stateRoot(), { failSync: "unavailable" });
+  await bad.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(bad.ex.stateRoot, "L2"), lease: L2, env: {} });
+  const settled = await bad.ex.settle("L2");
+  assert.equal(settled.current, false);
+  assert.match(settled.error, /unavailable/);
+});
+
+test("approver stop records each lease as discarded, never synced", async () => {
+  const root = stateRoot();
+  const { ex, calls, released } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(await ex.stop(), true);
+  assert.equal(only(calls, "sync_back").length, 0);
+  assert.deepEqual(released.map((r) => [r.leaseId, r.reason, r.synced, r.syncError]), [["L2", "approver_stop", null, "discarded"]]);
 });
 
 test("syncLease copies the lease back without releasing it", async () => {
@@ -330,14 +486,28 @@ test("high_assurance refuses a weaker sandbox and one that is not enforcing", as
   }
 });
 
+test("production refuses a helper that does not redeem receipts with the broker", async () => {
+  const root = stateRoot();
+  const refused = executor(root, { requireReceipts: true });
+  const r = await refused.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(r.code, SANDBOX_REFUSED_CODE);
+  assert.match(r.stderr, /does not redeem receipts/);
+  assert.equal(only(refused.calls, "exec").length, 0);
+  const { ex, calls } = executor(root, { requireReceipts: true, receipts: true });
+  const ran = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(ran.code, 0);
+  assert.equal(only(calls, "exec").length, 1);
+});
+
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
   assert.deepEqual(sandboxProfile({}, "linux"), { name: "standard", requireAssurance: null, hostFallback: true });
   assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }, "linux").name, "high_assurance");
   const host = async () => ({ code: 0, ran: "host" });
-  assert.equal((await routeExec({ profile: sandboxProfile({}, "linux"), executor: null }, { host })).ran, "host");
+  const policyPath = "/p/readonly.yaml";
+  assert.equal((await routeExec({ profile: sandboxProfile({}, "linux"), executor: null }, { host, policyPath })).ran, "host");
   const refused = await routeExec(
     { profile: sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }, "linux"), executor: null },
-    { host },
+    { host, policyPath },
   );
   assert.equal(refused.code, SANDBOX_REFUSED_CODE);
   assert.match(refused.stderr, /no_sandbox/);
@@ -348,7 +518,59 @@ test("profiles: Windows never falls back to host AXIS, whatever SANDBOX_PROFILE 
     const profile = sandboxProfile(value ? { SANDBOX_PROFILE: value } : {}, "win32");
     assert.equal(profile.hostFallback, false);
     assert.equal(profile.requireAssurance, "high");
-    const r = await routeExec({ profile, executor: null }, { host: async () => ({ code: 0, ran: "host" }) });
+    const r = await routeExec({ profile, executor: null }, { host: async () => ({ code: 0, ran: "host" }), policyPath: "/p/readonly.yaml" });
     assert.equal(r.code, SANDBOX_REFUSED_CODE);
   }
+});
+
+test("a call without a verified policy is refused before the sandbox or host AXIS", async () => {
+  let hostRuns = 0;
+  const host = async () => {
+    hostRuns += 1;
+    return { code: 0 };
+  };
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  for (const executorOrNull of [null, ex]) {
+    for (const policyPath of [null, undefined, ""]) {
+      const r = await routeExec(
+        { profile: sandboxProfile({}, "linux"), executor: executorOrNull },
+        { command: "true", cwd: workspace, lease: L2, policyPath, host },
+      );
+      assert.equal(r.code, SANDBOX_REFUSED_CODE);
+      assert.match(r.stderr, /policy_unavailable/);
+      const d = classifyToolCall({ admitted: true, result: r, stderrRaw: r.stderrRaw, stdoutRaw: r.stdoutRaw });
+      assert.equal(d.outcome, "sandbox_error");
+    }
+  }
+  assert.equal(hostRuns, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("a call's lease limits go to the session sandbox with it; limits that cannot be read stop the call", async () => {
+  let hostRuns = 0;
+  const host = async () => {
+    hostRuns += 1;
+    return { code: 0 };
+  };
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  const call = { command: "true", cwd: workspace, lease: L2, policyPath: "/p/readonly.yaml", host };
+  const standard = sandboxProfile({}, "linux");
+  await routeExec({ profile: standard, executor: ex }, { ...call, limits: { values: { tasks: 256, memory_mb: 8192, cpus: 1.5 }, refused: null } });
+  await routeExec({ profile: standard, executor: ex }, call);
+  assert.deepEqual(calls.execLimits, [{ tasks: 256, memory_mb: 8192, cpu_millis: 1500 }, null]);
+
+  const refused = refusedResult("limits_unavailable", "lease limits lease_limits_mismatch");
+  for (const executorOrNull of [null, ex]) {
+    const r = await routeExec({ profile: standard, executor: executorOrNull }, { ...call, limits: { values: null, refused } });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, /limits_unavailable/);
+  }
+  assert.equal(hostRuns, 0);
+  assert.equal(calls.execLimits.length, 2);
+  assert.equal(callLimits(null), null);
+  assert.deepEqual(callLimits({ tasks: 64, memory_mb: 256, cpus: 0.5 }), { tasks: 64, memory_mb: 256, cpu_millis: 500 });
 });

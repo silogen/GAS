@@ -14,13 +14,14 @@ import {
   LEASE_CODE,
   LEASE_OP,
   LEASE_STATE,
+  walkForPublish,
 } from "../../../shared/lease_authority.js";
 
-async function withStore(fn) {
+async function withStore(fn, opts = {}) {
   const dir = await mkdtemp(join(tmpdir(), "lease-auth-"));
   const db = new Database(join(dir, "audit.db"));
   try {
-    const store = new LeaseAuthority(db);
+    const store = new LeaseAuthority(db, opts);
     await fn(store, db);
   } finally {
     db.close();
@@ -41,17 +42,33 @@ test("lease snapshot carries id/parent/epoch/state + envelope/policy_digest; new
   await withStore((store) => {
     const r = mint(store, "L1");
     assert.equal(r.ok, true);
-    assert.deepEqual(r.lease, {
-      lease_id: "L1",
-      parent_lease_id: null,
-      campaign_id: "L1",
-      lease_epoch: 1,
-      state: LEASE_STATE.ACTIVE,
-      envelope: null,
-      policy_digest: null,
-      egress: [],
-      cred_ref: null,
-    });
+    assert.equal(r.lease.lease_id, "L1");
+    assert.equal(r.lease.parent_lease_id, null);
+    assert.equal(r.lease.campaign_id, "L1");
+    assert.equal(r.lease.lease_epoch, 1);
+    assert.equal(r.lease.state, LEASE_STATE.ACTIVE);
+    assert.equal(r.lease.envelope, null);
+    assert.equal(r.lease.policy_digest, null);
+    assert.deepEqual(r.lease.egress, []);
+    assert.deepEqual(r.lease.axis, []);
+    assert.equal(r.lease.cred_ref, null);
+    assert.equal(typeof r.lease.expiry, "number");
+    assert.ok(r.lease.expiry > Date.now() / 1000);
+  });
+});
+
+test("mint persists the AXIS capability names, sorted; a mint without them replays as before", async () => {
+  await withStore((store) => {
+    const cmd = { command_id: "mint:LG", op: LEASE_OP.mint, lease_id: "LG", envelope: "ExecuteLocal", axis: ["rocm", "gpu", "rocm"] };
+    const r = store.apply(cmd);
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.lease.axis, ["gpu", "rocm"]);
+    assert.deepEqual(store.get("LG").axis, ["gpu", "rocm"]);
+    assert.equal(store.apply(cmd).replay, true);
+    assert.equal(store.apply({ ...cmd, axis: ["rocm"] }).code, "conflict");
+    const plain = { command_id: "mint:LN", op: LEASE_OP.mint, lease_id: "LN", envelope: "ExecuteLocal" };
+    assert.equal(store.apply(plain).ok, true);
+    assert.equal(store.apply({ ...plain, axis: [] }).replay, true);
   });
 });
 
@@ -381,5 +398,239 @@ test("failed command_id replays the first result", async () => {
     assert.equal(twice.ok, false);
     assert.equal(twice.replay, true);
     assert.equal(twice.code, LEASE_CODE.epoch_mismatch);
+  });
+});
+
+test("walkForPublish: missing row / cycle truncate; ancestors before self", async () => {
+  await withStore((store, db) => {
+    mint(store, "R");
+    mint(store, "P", "R");
+    mint(store, "W", "P");
+    const get = (id) => store.get(id);
+    const live = walkForPublish(get, "W");
+    assert.equal(live.ok, true);
+    assert.equal(live.reached_root, true);
+    assert.equal(live.walked_depth, 3);
+
+    const missing = walkForPublish(get, "NOPE");
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason, "writer_walk_truncated");
+    assert.equal(missing.reached_root, false);
+
+    store.apply({ command_id: "rev-W", op: LEASE_OP.revoke, lease_id: "W" });
+    const self = walkForPublish(get, "W");
+    assert.equal(self.ok, false);
+    assert.equal(self.reason, "writer_lease_revoked");
+    assert.equal(self.reached_root, true);
+
+    store.apply({ command_id: "rev-P", op: LEASE_OP.revoke, lease_id: "P" });
+    const parent = walkForPublish(get, "W");
+    assert.equal(parent.ok, false);
+    assert.equal(parent.reason, "writer_ancestor_revoked");
+
+    db.prepare("UPDATE leases SET parent_lease_id = 'W' WHERE lease_id = 'R'").run();
+    const cycle = walkForPublish(get, "W");
+    assert.equal(cycle.ok, false);
+    assert.equal(cycle.reason, "writer_walk_truncated");
+    assert.equal(cycle.reached_root, false);
+  });
+});
+
+test("cone() ends on a tampered parent cycle", async () => {
+  await withStore((store, db) => {
+    mint(store, "Rc");
+    mint(store, "Pc", "Rc");
+    mint(store, "Wc", "Pc");
+    db.prepare("UPDATE leases SET parent_lease_id = 'Wc' WHERE lease_id = 'Rc'").run();
+    assert.deepEqual(store.cone("Rc").sort(), ["Pc", "Rc", "Wc"]);
+  });
+});
+
+test("child mint expiry is min(own, parent); root has a future expiry", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    const parent = store.get("L1");
+    const child = store.get("L2");
+    assert.ok(parent.expiry > Date.now() / 1000);
+    assert.equal(typeof child.expiry, "number");
+    assert.ok(child.expiry <= parent.expiry);
+  });
+});
+
+test("complete live descendant → COMPLETING; child renews; idle cone joins COMPLETED", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    const busy = store.apply({
+      command_id: "complete-busy",
+      op: LEASE_OP.complete,
+      lease_id: "L1",
+    });
+    assert.equal(busy.ok, true);
+    assert.equal(busy.lease.state, LEASE_STATE.COMPLETING);
+    const childMint = mint(store, "L2b", "L1", "mint-L2b");
+    assert.equal(childMint.ok, false);
+    assert.equal(childMint.code, LEASE_CODE.parent_not_active);
+    const childRenew = store.apply({
+      command_id: "renew-L2-completing",
+      op: LEASE_OP.renew,
+      lease_id: "L2",
+      expected_epoch: 1,
+    });
+    assert.equal(childRenew.ok, true);
+    const parentRenew = store.apply({
+      command_id: "renew-L1-completing",
+      op: LEASE_OP.renew,
+      lease_id: "L1",
+      expected_epoch: 1,
+    });
+    assert.equal(parentRenew.ok, false);
+    assert.equal(parentRenew.code, LEASE_CODE.lease_completing);
+    store.apply({ command_id: "rev-child", op: LEASE_OP.revoke, lease_id: "L2" });
+    store.apply({
+      command_id: "drain-child",
+      op: LEASE_OP.complete_drain,
+      lease_id: "L2",
+    });
+    assert.equal(store.get("L1").state, LEASE_STATE.COMPLETED);
+    const renew = store.apply({
+      command_id: "renew-done",
+      op: LEASE_OP.renew,
+      lease_id: "L1",
+      expected_epoch: 1,
+    });
+    assert.equal(renew.ok, false);
+    assert.equal(renew.code, LEASE_CODE.lease_completed);
+    assert.notEqual(renew.code, LEASE_CODE.not_active);
+  });
+});
+
+test("complete requires a root", async () => {
+  await withStore((store) => {
+    mint(store, "L1");
+    mint(store, "L2", "L1");
+    const child = store.apply({
+      command_id: "complete-child",
+      op: LEASE_OP.complete,
+      lease_id: "L2",
+    });
+    assert.equal(child.ok, false);
+    assert.equal(child.code, LEASE_CODE.invalid_op);
+  });
+});
+
+test("sliding ttl: admit inside window; idle past ttl expires, not revoke", async () => {
+  let now = 1_000;
+  await withStore(
+    (store) => {
+      const minted = store.apply({
+        command_id: "mint:Lttl",
+        op: LEASE_OP.mint,
+        lease_id: "Lttl",
+      });
+      assert.equal(minted.ok, true);
+      now = 1_005;
+      const renew = store.apply({
+        command_id: "renew-in-window",
+        op: LEASE_OP.renew,
+        lease_id: "Lttl",
+        expected_epoch: 1,
+      });
+      assert.equal(renew.ok, true);
+      assert.equal(renew.lease.state, LEASE_STATE.ACTIVE);
+      now = 1_020;
+      const late = store.apply({
+        command_id: "renew-late",
+        op: LEASE_OP.renew,
+        lease_id: "Lttl",
+        expected_epoch: 1,
+      });
+      assert.equal(late.ok, false);
+      assert.equal(late.code, LEASE_CODE.lease_expired);
+      assert.notEqual(late.code, LEASE_CODE.not_active);
+      assert.equal(store.get("Lttl").state, LEASE_STATE.EXPIRED);
+    },
+    { clock: () => now, ttlSec: 10 },
+  );
+});
+
+test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () => {
+  let now = 10_000;
+  const dir = await mkdtemp(join(tmpdir(), "lease-legacy-"));
+  const db = new Database(join(dir, "audit.db"));
+  try {
+    const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
+    mint(store, "Llegacy");
+    db.prepare("UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'").run();
+    assert.equal(store.get("Llegacy").expiry, null);
+    now = 10_000;
+    store.touchRootExpiry("Llegacy");
+    const touched = store.get("Llegacy");
+    assert.equal(touched.state, LEASE_STATE.ACTIVE);
+    assert.equal(touched.expiry, 10_010);
+    now = 10_011;
+    const late = store.evaluateExpiry("Llegacy");
+    assert.equal(late.state, LEASE_STATE.EXPIRED);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("nested ttl: child cannot outlive parent; expireDueAll expires the cone", async () => {
+  let now = 1_000;
+  await withStore(
+    (store) => {
+      mint(store, "Lroot");
+      mint(store, "Lchild", "Lroot");
+      assert.ok(store.get("Lchild").expiry <= store.get("Lroot").expiry);
+      now = 1_020;
+      const ids = store.expireDueAll();
+      assert.ok(ids.includes("Lroot"));
+      assert.ok(ids.includes("Lchild"));
+      assert.equal(store.get("Lroot").state, LEASE_STATE.EXPIRED);
+      assert.equal(store.get("Lchild").state, LEASE_STATE.EXPIRED);
+    },
+    { clock: () => now, ttlSec: 10 },
+  );
+});
+
+test("listResumableRoots is identity-scoped; empty user list is all stamped-or-not roots", async () => {
+  await withStore((store) => {
+    store.apply({
+      command_id: "mint:La",
+      op: LEASE_OP.mint,
+      lease_id: "La",
+      principal_user: "alice",
+      principal_tenant: "t",
+      principal_workspace: "/a",
+    });
+    store.apply({
+      command_id: "mint:Lb",
+      op: LEASE_OP.mint,
+      lease_id: "Lb",
+      principal_user: "bob",
+      principal_tenant: "t",
+      principal_workspace: "/a",
+    });
+    const alice = store.listResumableRoots({
+      user: "alice",
+      tenant: "t",
+      workspace: "/a",
+    });
+    assert.deepEqual(
+      alice.map((c) => c.lease_id),
+      ["La"],
+    );
+    const bob = store.listResumableRoots({
+      user: "bob",
+      tenant: "t",
+      workspace: "/a",
+    });
+    assert.deepEqual(
+      bob.map((c) => c.lease_id),
+      ["Lb"],
+    );
   });
 });

@@ -26,7 +26,7 @@ export class SandboxError extends Error {
 }
 
 /** Sends one control request and resolves with the response `body`. */
-export function controlRequest(socketPath, op, { timeoutMs = 60_000 } = {}) {
+export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     const chunks = [];
@@ -36,6 +36,13 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000 } = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal && onAbort) {
+        try {
+          signal.removeEventListener("abort", onAbort);
+        } catch {
+          /* already removed */
+        }
+      }
       socket.destroy();
       fn(value);
     };
@@ -43,6 +50,15 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000 } = {}) {
       () => finish(reject, new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)),
       timeoutMs,
     );
+    const onAbort = () =>
+      finish(reject, new SandboxError("killed", "lease expired; in-flight exec aborted"));
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     socket.on("connect", () => {
       socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
     });
@@ -100,8 +116,12 @@ export class SessionSandbox {
 
   /** Runs `command` via `bash -c` inside this session's sandbox, under AXIS.
    *  `cwd` may be relative to the workspace; it is AXIS's `{workspace}`.
-   *  `policy` is AXIS policy YAML for this call only (default: the baked one). */
-  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy }) {
+   *  `policy` is AXIS policy YAML for this call only (default: the baked one).
+   *  `limits` ({ tasks, memory_mb, cpu_millis }) bound the call's processes;
+   *  a runner that cannot apply them refuses the call. `receipt` is the
+   *  broker's command_id for this call; a helper configured with a broker
+   *  redeems it, and refuses the call without one. */
+  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy, limits, receipt, signal }) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const startedAt = Date.now();
     const body = await controlRequest(
@@ -115,9 +135,11 @@ export class SessionSandbox {
           env,
           timeout_ms: timeoutMs,
           ...(policy ? { policy } : {}),
+          ...(limits ? { limits } : {}),
+          ...(receipt ? { receipt } : {}),
         },
       },
-      { timeoutMs: timeoutMs + 15_000 },
+      { timeoutMs: timeoutMs + 15_000, signal },
     );
     const r = body.result;
     return {
@@ -150,6 +172,7 @@ export class SessionSandbox {
       ),
       boot_ms: h.boot_ms,
       lease: h.lease ?? null,
+      receipts: h.receipts === true,
     };
   }
 

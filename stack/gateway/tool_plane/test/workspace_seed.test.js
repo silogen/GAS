@@ -1,0 +1,238 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { SqliteEventSink } from "../sqlite_events.js";
+import { LEASE_OP } from "../../../shared/lease_authority.js";
+import { createWorkspaceSeeder, holdsNoWork, readHead, writeHead } from "../workspace_seed.js";
+
+async function setup() {
+  const dir = await mkdtemp(join(tmpdir(), "workspace-seed-"));
+  const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+  const stateRoot = join(dir, "state");
+  mkdirSync(stateRoot);
+  const records = [];
+  const mint = (lease_id, parent_lease_id = null) => {
+    const r = sink.applyLeaseCommand({ command_id: `mint:${lease_id}`, op: LEASE_OP.mint, lease_id, parent_lease_id });
+    assert.equal(r.ok, true, r.code);
+    return lease_id;
+  };
+  const write = (lease, rel, text) => {
+    const path = join(stateRoot, lease, rel);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, text);
+  };
+  const read = (lease, rel) => {
+    const path = join(stateRoot, lease, rel);
+    return existsSync(path) ? readFileSync(path, "utf8") : null;
+  };
+  const seeder = (executor = null) =>
+    createWorkspaceSeeder({ sink, stateRoot, executor, record: (_who, seed) => records.push(seed) });
+  const call = (lease_id) => ({ lineage: { lease_id } });
+  const cleanup = async () => {
+    sink.close();
+    await rm(dir, { recursive: true, force: true });
+  };
+  return { sink, stateRoot, records, mint, write, read, seeder, call, cleanup };
+}
+
+test("a turn lease starts with the previous turn's files; inbox, tmp and links stay behind", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("T1", root);
+    t.mint("T2", root);
+    const s = t.seeder();
+    assert.deepEqual(await s.ensure(t.call("T1")), { lease_id: "T1", source_lease_id: null, source_synced: null });
+    t.write("T1", "notes.txt", "hello\n");
+    t.write("T1", "src/app.py", "print(1)\n");
+    t.write("T1", "inbox/env-1.json", "{}");
+    t.write("T1", "tmp/scratch", "x");
+    if (process.platform !== "win32") symlinkSync("/etc/passwd", join(t.stateRoot, "T1", "link"));
+
+    const seed = await s.ensure(t.call("T2"));
+    assert.equal(seed.source_lease_id, "T1");
+    assert.equal(seed.files, 2);
+    assert.match(seed.digest, /^sha256:[0-9a-f]{64}$/);
+    assert.equal(t.read("T2", "notes.txt"), "hello\n");
+    assert.equal(t.read("T2", "src/app.py"), "print(1)\n");
+    assert.equal(t.read("T2", "inbox/env-1.json"), null);
+    assert.equal(t.read("T2", "tmp/scratch"), null);
+    if (process.platform !== "win32") {
+      assert.equal(existsSync(join(t.stateRoot, "T2", "link")), false);
+      assert.deepEqual(seed.skipped, ["link (symlink)"]);
+    }
+    assert.equal(readHead(t.stateRoot, root), "T2");
+    // Once per lease: a later call of T2 does not copy again.
+    assert.equal(await s.ensure(t.call("T2")), seed);
+    assert.equal(t.records.length, 2);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a seed copies, never links: revoking or deleting one lease's directory leaves the other", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("T1", root);
+    t.mint("T2", root);
+    const s = t.seeder();
+    await s.ensure(t.call("T1"));
+    t.write("T1", "notes.txt", "hello\n");
+    await s.ensure(t.call("T2"));
+    t.write("T2", "notes.txt", "changed in T2\n");
+    assert.equal(t.read("T1", "notes.txt"), "hello\n");
+    t.sink.applyLeaseCommand({ command_id: "revoke:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+    rmSync(join(t.stateRoot, "T1"), { recursive: true, force: true });
+    assert.equal(t.read("T2", "notes.txt"), "changed in T2\n");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("the head the sandbox ran is synced back before the copy; one that did not sync seeds nothing", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2", "T3"]) t.mint(id, root);
+    const order = [];
+    const executor = {
+      settle: async (leaseId, { reason }) => {
+        order.push(["settle", leaseId, reason]);
+        // The sandbox's copy reaches the host only now.
+        t.write(leaseId, "built.txt", "from the sandbox\n");
+        return { current: true, inSandbox: true };
+      },
+    };
+    const s = t.seeder(executor);
+    await s.ensure(t.call("T1"));
+    order.length = 0;
+    const seed = await s.ensure(t.call("T2"));
+    assert.deepEqual(order, [["settle", "T1", "turn_end"]]);
+    assert.equal(seed.source_synced, true);
+    assert.equal(t.read("T2", "built.txt"), "from the sandbox\n");
+
+    executor.settle = async () => ({ current: false, inSandbox: true, error: "export_too_many" });
+    const refused = await s.ensure(t.call("T3"));
+    assert.equal(refused.refused, "source_not_synced");
+    assert.equal(refused.sync_error, "export_too_many");
+    assert.equal(refused.source_synced, false);
+    assert.equal(holdsNoWork(join(t.stateRoot, "T3")), true);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("works never mix: a head pointer naming another work's lease seeds nothing", async () => {
+  const t = await setup();
+  try {
+    const a = t.mint("RA");
+    t.mint("A1", a);
+    const b = t.mint("RB");
+    t.mint("B1", b);
+    t.mint("B2", b);
+    t.write("A1", "secret.txt", "work A\n");
+    t.write("RA", "root-file.txt", "work A root\n");
+    writeHead(t.stateRoot, b, "A1");
+    const s = t.seeder();
+    const seed = await s.ensure(t.call("B1"));
+    assert.equal(seed.refused, "cross_work");
+    assert.equal(seed.source_lease_id, "A1");
+    assert.equal(holdsNoWork(join(t.stateRoot, "B1")), true);
+    // The pointer now names B1, and B2 starts from B1's (empty) directory.
+    assert.equal(readHead(t.stateRoot, b), "B1");
+    const next = await s.ensure(t.call("B2"));
+    assert.equal(next.refused, undefined);
+    assert.equal(next.source_lease_id, "B1");
+    assert.equal(t.read("B2", "secret.txt"), null);
+    assert.equal(t.read("B2", "root-file.txt"), null);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a new work starts empty while another work has files", async () => {
+  const t = await setup();
+  try {
+    const a = t.mint("RA");
+    t.mint("A1", a);
+    const s = t.seeder();
+    await s.ensure(t.call("A1"));
+    t.write("A1", "notes.txt", "work A\n");
+    const fresh = t.mint("RNEW");
+    t.mint("N1", fresh);
+    const seed = await s.ensure(t.call("N1"));
+    assert.deepEqual(seed, { lease_id: "N1", source_lease_id: null, source_synced: null });
+    assert.equal(holdsNoWork(join(t.stateRoot, "N1")), true);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("after a restart the next turn lease starts from the last seeded one", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2"]) t.mint(id, root);
+    const first = t.seeder();
+    await first.ensure(t.call("T1"));
+    t.write("T1", "notes.txt", "turn 1\n");
+    // A new gateway process: nothing in memory, the same state root and ledger.
+    const second = t.seeder();
+    const seed = await second.ensure(t.call("T2"));
+    assert.equal(seed.source_lease_id, "T1");
+    assert.equal(t.read("T2", "notes.txt"), "turn 1\n");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a head revoked by someone else seeds nothing; one this session retired at a turn boundary does", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2", "T3"]) t.mint(id, root);
+    const s = t.seeder();
+    await s.ensure(t.call("T1"));
+    t.write("T1", "notes.txt", "turn 1\n");
+    t.sink.applyLeaseCommand({ command_id: "retire:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+    s.retired("T1");
+    assert.equal((await s.ensure(t.call("T2"))).source_lease_id, "T1");
+    assert.equal(t.read("T2", "notes.txt"), "turn 1\n");
+
+    t.sink.applyLeaseCommand({ command_id: "revoke:T2", op: LEASE_OP.revoke, lease_id: "T2" });
+    const seed = await t.seeder().ensure(t.call("T3"));
+    assert.equal(seed.refused, "source_not_active");
+    assert.equal(holdsNoWork(join(t.stateRoot, "T3")), true);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("the work-root's own directory seeds the first turn lease; a root or a lease with files is never seeded", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("T1", root);
+    t.mint("T2", root);
+    t.write("R", "from-root.txt", "root worked here\n");
+    const s = t.seeder();
+    const seed = await s.ensure(t.call("T1"));
+    assert.equal(seed.source_lease_id, "R");
+    assert.equal(t.read("T1", "from-root.txt"), "root worked here\n");
+    assert.equal(await s.ensure(t.call("R")), null);
+    t.write("T2", "own.txt", "already working\n");
+    assert.equal(await s.ensure(t.call("T2")), null);
+    assert.equal(t.read("T2", "from-root.txt"), null);
+  } finally {
+    await t.cleanup();
+  }
+});

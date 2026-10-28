@@ -16,6 +16,9 @@ import {
   buildSessionEnd,
   buildToolCall,
   buildSandboxRelease,
+  buildSandboxSyncFailed,
+  buildWorkspaceSeed,
+  buildHarnessConversation,
   harnessBlock,
   buildAuthorityMismatch,
 } from "../sqlite_events.js";
@@ -105,9 +108,60 @@ test("sandbox_release names the released lease, the sandbox and what sync-back r
   assert.equal(e.lease_id, "L-child");
   assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "container", assurance: "low" });
   assert.deepEqual(e.sync_back, { files: 2, bytes: 30, skipped: [".envrc (refused)"] });
-  const lost = buildSandboxRelease(id(), { sandboxId: "sbx-1", reason: "sandbox_lost", synced: null });
+  assert.equal(e.synced, true);
+  assert.equal(e.sync_error, null);
+  const lost = buildSandboxRelease(id(), { sandboxId: "sbx-1", reason: "sandbox_lost", synced: null, syncError: "sandbox_lost" });
   assert.equal(lost.lease_id, "lease-stamp");
   assert.equal(lost.sync_back, null);
+  assert.equal(lost.synced, false);
+  assert.equal(lost.sync_error, "sandbox_lost");
+  assert.equal(buildSandboxRelease(id(), { sandboxId: "sbx-1", reason: "x", synced: null }).sync_error, "sync_failed");
+});
+
+test("sandbox_sync_failed says the sandbox kept a lease's work it could not sync", () => {
+  const e = buildSandboxSyncFailed(id(), {
+    leaseId: "L-child",
+    sandboxId: "sbx-1",
+    backend: "firecracker",
+    assurance: "high",
+    reason: "idle",
+    syncError: "export_too_many",
+  });
+  assert.equal(e.event, "axis.sandbox_sync_failed");
+  assert.equal(e.lease_id, "L-child");
+  assert.equal(e.reason, "idle");
+  assert.equal(e.sync_error, "export_too_many");
+  assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "firecracker", assurance: "high" });
+});
+
+test("workspace_seed and harness.conversation carry ids, counts and digests only", () => {
+  const seed = buildWorkspaceSeed(id(), {
+    lease_id: "L-turn2",
+    source_lease_id: "L-turn1",
+    source_synced: true,
+    files: 2,
+    bytes: 11,
+    digest: "sha256:ab",
+    skipped: ["link (symlink)"],
+  });
+  assert.equal(seed.event, "axis.workspace_seed");
+  assert.equal(seed.lease_id, "L-turn2");
+  assert.equal(seed.source_lease_id, "L-turn1");
+  assert.equal(seed.source_synced, true);
+  assert.equal(seed.refused, null);
+  assert.deepEqual(
+    Object.keys(seed).filter((k) => /content|text|body/.test(k)),
+    [],
+  );
+  const convo = buildHarnessConversation(id(), {
+    harness: "claude-code",
+    conversation_id: "0f8fad5b-d9cb-469f-a165-70867728950e",
+    resumed: true,
+  });
+  assert.equal(convo.event, "axis.harness.conversation");
+  assert.equal(convo.campaign_id, "lease-stamp");
+  assert.equal(convo.conversation_id, "0f8fad5b-d9cb-469f-a165-70867728950e");
+  assert.equal(convo.resumed, true);
 });
 
 test("buildSessionStart carries identity + policy", () => {
@@ -187,6 +241,34 @@ test("buildSessionStart H0 policy digest does not set chokepoint verified", () =
   assert.equal(e.attestation.policy_digest_reason, "mismatch");
   assert.ok(!("chokepoint" in e.attestation));
   assert.ok(!("gating_attested" in e));
+});
+
+test("buildSessionStart carries the digest of the lease limits the session runs under", () => {
+  const digest = "sha256:" + "c".repeat(64);
+  assert.equal(buildSessionStart(id(), { lease_limits_digest: digest, platform: null }).attestation.lease_limits_digest, digest);
+  const both = buildSessionStart(id(), { chokepoint: "verified", lease_limits_digest: digest, platform: null });
+  assert.deepEqual(both.attestation, { chokepoint: "verified", lease_limits_digest: digest });
+  assert.ok(!("attestation" in buildSessionStart(id(), { lease_limits_digest: null, platform: null })));
+});
+
+test("buildToolCall records the lease's envelope, policy digest, why it fell back, and its limits", () => {
+  const identity = id();
+  Object.assign(identity.lineage, {
+    envelope: "ExecuteLocal",
+    policy_digest: "sha256:" + "d".repeat(64),
+    policy_digest_reason: "mismatch",
+    limits: { tasks: 256, memory_mb: 8192, cpus: 4 },
+  });
+  const e = toolCall({ identity });
+  assert.equal(e.envelope, "ExecuteLocal");
+  assert.equal(e.policy_digest, "sha256:" + "d".repeat(64));
+  assert.equal(e.policy_digest_reason, "mismatch");
+  assert.deepEqual(e.limits, { tasks: 256, memory_mb: 8192, cpus: 4 });
+
+  const plain = toolCall();
+  for (const field of ["envelope", "policy_digest", "policy_digest_reason", "limits"]) {
+    assert.ok(!(field in plain), field);
+  }
 });
 
 test("buildSessionStart can be D0 verified and H0 mismatch", () => {

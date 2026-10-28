@@ -48,18 +48,41 @@ export const REVERSIBILITY = Object.freeze({
 });
 
 /** Outcome of apply. Not a run receipt. Replay of applied is a no-op;
- *  stale (dest moved) and rejected (policy/hook) are not. */
+ *  stale (dest moved) and rejected (policy/hook) are not. Mail hold is
+ *  never applied: the grant is spent as one of MAIL_APPLY_STATUS. */
 export const APPLY_STATUS = Object.freeze({
   applied: "applied",
   stale: "stale",
   rejected: "rejected",
 });
 
+/** Directory-per-state mail outcomes. Not APPLY_STATUS.applied. */
+export const MAIL_APPLY_STATUS = Object.freeze({
+  held: "held",
+  confirmed: "confirmed",
+  attempting: "attempting",
+  receipted: "receipted",
+  canceled: "canceled",
+  quarantined: "quarantined",
+});
+
+export function isMailApplyStatus(status) {
+  return (
+    status === MAIL_APPLY_STATUS.held ||
+    status === MAIL_APPLY_STATUS.confirmed ||
+    status === MAIL_APPLY_STATUS.attempting ||
+    status === MAIL_APPLY_STATUS.receipted ||
+    status === MAIL_APPLY_STATUS.canceled ||
+    status === MAIL_APPLY_STATUS.quarantined
+  );
+}
+
 function isApplyStatus(status) {
   return (
     status === APPLY_STATUS.applied ||
     status === APPLY_STATUS.stale ||
-    status === APPLY_STATUS.rejected
+    status === APPLY_STATUS.rejected ||
+    isMailApplyStatus(status)
   );
 }
 
@@ -297,9 +320,30 @@ export function canonicalDest(grant, descriptor) {
   const raw = grant?.dest && typeof grant.dest === "object" && !Array.isArray(grant.dest) ? grant.dest : {};
   let dest = null;
   if (desc.effect_type === EFFECT_TYPE.sqlUpdate) {
+    if (
+      raw.dest_root != null ||
+      raw.destRoot != null ||
+      raw.root != null ||
+      raw.db != null ||
+      raw.dbPath != null ||
+      raw.dsn != null
+    ) {
+      return null;
+    }
+    if (
+      raw.sql != null ||
+      raw.statement != null ||
+      raw.query != null ||
+      raw.text != null ||
+      raw.version != null
+    ) {
+      return null;
+    }
     const resource = String(raw.resource || "").trim();
+    const slot = String(raw.slot || "").trim();
     if (!/^[A-Za-z0-9._-]+$/.test(resource)) return null;
-    dest = { resource };
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
+    dest = { slot, resource };
   } else if (desc.effect_type === EFFECT_TYPE.fileWrite) {
     if (raw.dest_root != null || raw.destRoot != null || raw.root != null) return null;
     const path = String(raw.path || "").trim().replaceAll("\\", "/");
@@ -309,9 +353,24 @@ export function canonicalDest(grant, descriptor) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
     dest = { path, slot };
   } else if (desc.effect_type === EFFECT_TYPE.mailSend) {
-    const to = String(raw.to || "").trim();
-    if (!isNamedHuman(to)) return null;
-    dest = { to };
+    if (
+      raw.to != null ||
+      raw.from != null ||
+      raw.cc != null ||
+      raw.bcc != null ||
+      raw.smtp != null ||
+      raw.dsn != null ||
+      raw.relay != null ||
+      raw.host != null ||
+      raw.dest_root != null ||
+      raw.destRoot != null ||
+      raw.root != null
+    ) {
+      return null;
+    }
+    const slot = String(raw.slot || "").trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) return null;
+    dest = { slot };
   }
   if (!dest || destLooksLikeSecret(JSON.stringify(dest))) return null;
   return dest;
