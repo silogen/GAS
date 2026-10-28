@@ -153,6 +153,20 @@ export function fileSlotOnLease(egress, slot) {
   }
 }
 
+/** A row's AXIS capability names, sorted and unique. Whether the platform
+ *  defines them is checked where its axis-capabilities.yaml is loaded
+ *  (shared/axis_capabilities.js). */
+export function normalizeAxis(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("axis must be an array of capability names");
+  for (const name of raw) {
+    if (typeof name !== "string" || !/^[a-z][a-z0-9-]*$/.test(name)) {
+      throw new Error(`axis entry ${JSON.stringify(name)} is not a capability name`);
+    }
+  }
+  return [...new Set(raw)].sort();
+}
+
 export function defaultCatalogPath() {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "catalog", "deskside.catalog.json");
 }
@@ -196,6 +210,11 @@ export function assertCatalog(catalog) {
     row.egress = normalizeEgress(row.egress);
     for (const item of row.egress) {
       if (item.audience === "file" && item.dest_root) fileRoots.push(item.dest_root);
+    }
+    try {
+      row.axis = normalizeAxis(row.axis);
+    } catch (e) {
+      throw new Error(`catalog ${row.label}: ${e.message}`);
     }
   }
   const sorted = fileRoots.map((p) => String(p).replaceAll("\\", "/").replace(/\/+$/, "")).sort();

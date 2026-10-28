@@ -50,7 +50,8 @@ docker run --rm \
     curl -fsSL -o ci.config "$fc/ci.config"
     scripts/kconfig/merge_config.sh -m base.config ci.config /in/fragment >/dev/null
     make olddefconfig >/dev/null
-    for opt in SECURITY_LANDLOCK SECCOMP_FILTER USER_NS NET_NS VIRTIO_VSOCKETS VIRTIO_BLK EXT4_FS VMGENID; do
+    for opt in SECURITY_LANDLOCK SECCOMP_FILTER USER_NS NET_NS VIRTIO_VSOCKETS VIRTIO_BLK EXT4_FS VMGENID \
+               CGROUPS MEMCG CGROUP_PIDS CFS_BANDWIDTH; do
       grep -qx "CONFIG_${opt}=y" .config || { echo "CONFIG_${opt} did not survive olddefconfig" >&2; exit 1; }
     done
     make -j"$JOBS" vmlinux >/dev/null

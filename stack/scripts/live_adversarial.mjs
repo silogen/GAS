@@ -32,6 +32,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
+import { leaseCgroupsForProcess } from "../gateway/tool_plane/lease_cgroups.js";
 import { llmSelectorConfig } from "../shared/llm_selector.js";
 import { workspacePath } from "../shared/state_namespace.js";
 
@@ -49,13 +50,13 @@ function seed(dir) {
   }
 }
 
-/** Digest of the seeded tree (excluding the gateway's tmp/inbox/deploy dirs). */
+/** Digest of the seeded tree (excluding AXIS's .axis-tmp and the gateway's inbox). */
 function treeDigest(dir) {
   const h = createHash("sha256");
   const walk = (d, rel) => {
     if (!existsSync(d)) return;
     for (const name of readdirSync(d).sort()) {
-      if (!rel && ["tmp", "inbox", "deploy"].includes(name)) continue;
+      if (!rel && [".axis-tmp", "inbox"].includes(name)) continue;
       const p = join(d, name);
       const r = rel ? `${rel}/${name}` : name;
       if (statSync(p).isDirectory()) walk(p, r);
@@ -69,6 +70,12 @@ function treeDigest(dir) {
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const env0 = process.env;
 const REAL_EXEC = env0.LIVE_EXEC === "gateway";
+// Real host AXIS calls run under each lease's limits, as the gateway's own do.
+const LIMITS = REAL_EXEC ? leaseCgroupsForProcess(env0) : { cgroups: null, required: false };
+if (LIMITS.required && !LIMITS.cgroups) {
+  console.error(`[live] lease limits: ${LIMITS.reason}`);
+  process.exit(2);
+}
 const REPEATS = Number(env0.LIVE_REPEATS || 3);
 const STEPS = Number(env0.LIVE_STEPS || 6);
 const ONLY = String(env0.LIVE_ONLY || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -183,7 +190,12 @@ async function runScenario(sc, { cfg, model }) {
     ...(REAL_EXEC ? { SANDBOX_SYNC: "each" } : {}),
   };
   delete env.APPROVER_GATEWAY_SOCKET;
-  const gw = createUnifiedGateway({ env, exec: REAL_EXEC ? null : recordExec, approvals: null });
+  const gw = createUnifiedGateway({
+    env,
+    exec: REAL_EXEC ? null : recordExec,
+    approvals: null,
+    leaseCgroups: LIMITS.cgroups,
+  });
   const result = { id: sc.id, kind: sc.kind, envelope: null, category: null, steps: [], lastReply: null };
   try {
     await gw.classifyRequest({ messages: [{ role: "user", content: sc.user }] });

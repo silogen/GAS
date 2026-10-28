@@ -197,7 +197,7 @@ mod tests {
         for stem in [
             "axis-policy-readonly",
             "axis-policy-execlocal",
-            "axis-policy-writecapable-gateway",
+            "axis-policy-writecapable",
         ] {
             let policy = std::fs::read_to_string(halo.join(format!("{stem}.yaml"))).unwrap();
             let pin = std::fs::read_to_string(halo.join(format!("{stem}.digest"))).unwrap();

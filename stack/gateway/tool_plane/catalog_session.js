@@ -140,6 +140,7 @@ export async function runCatalogAdmit({
       parent_lease_id: identity.lineage.lease_id,
       decisions: decided.decisions,
       leaseIdFor: leaseIdFor || leaseIdForFromEnv(env),
+      env,
     });
     const event = emitAdmit(sink, identity, {
       parent_lease_id: identity.lineage.lease_id,
@@ -190,6 +191,7 @@ export function commitTurnCatalogAdmit({
     decisions,
     leaseIdFor: leaseIdFor || leaseIdForFromEnv(env),
     maxEnvelope,
+    env,
   });
   const event = emitAdmit(sink, identity, {
     parent_lease_id: parent_lease_id || identity.lineage.lease_id,

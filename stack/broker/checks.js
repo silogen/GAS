@@ -9,9 +9,6 @@
 // the time of asking, so a lease revoked after admission stops the exec, the
 // push or the write.
 
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
-
 import { egressHasAudience } from "../shared/catalog.js";
 import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
 import {
@@ -20,8 +17,6 @@ import {
   verifyEnvelopePolicyDigest,
 } from "../shared/envelope_policy.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
-import { networkModeForEgress } from "../shared/network_mode.js";
-import { digestFile } from "../shared/policy_digest.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 
 // Covers a first call that boots the sandbox and imports a large lease
@@ -53,16 +48,12 @@ export function liveLease(sink, lease_id) {
   }
 }
 
-function defaultPolicyPath(env) {
-  const policy = String(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml");
-  return policy.includes("/") || /\.ya?ml$/i.test(policy) ? resolve(policy) : null;
-}
-
 /**
  * The policy digests a lease may run under: the policy its envelope selects
  * (and the digest minted on it) and the ReadOnly floor every call may fall
- * back to. A lease without an envelope (the work-root) runs the default
- * AXIS_POLICY, as the gateway does. Paths and pins are this process's own.
+ * back to. A lease without an envelope (the work-root) is entitled to
+ * ReadOnly only, never a process-wide AXIS_POLICY. Paths and pins are this
+ * process's own.
  */
 export function entitledPolicyDigests(lease, env = process.env) {
   const out = new Set();
@@ -73,14 +64,7 @@ export function entitledPolicyDigests(lease, env = process.env) {
   if (floor.ok) add(floor.actual);
   if (lease?.envelope) {
     add(lease.policy_digest);
-    add(
-      selectPolicyForEnvelope(lease.envelope, env, {
-        networkMode: networkModeForEgress(lease.egress),
-      }).policyDigest,
-    );
-  } else {
-    const path = defaultPolicyPath(env);
-    if (path && existsSync(path)) add(digestFile(path));
+    add(selectPolicyForEnvelope(lease.envelope, env).policyDigest);
   }
   return out;
 }

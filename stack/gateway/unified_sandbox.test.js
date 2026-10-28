@@ -9,15 +9,22 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { policyPathForEnvelope } from "../shared/envelope_policy.js";
+import { callLimits } from "./tool_plane/session_sandbox.js";
+import { policyPathForEnvelope, selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
+import { loadLeaseLimits } from "../shared/lease_limits.js";
+import { digestFile } from "../shared/policy_digest.js";
 
+const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
+const NATIVE = join(HALO, "axis-policy-native.yaml");
+const LIMITS = loadLeaseLimits(HALO).limits;
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 
 function fakeHelper() {
@@ -28,8 +35,8 @@ function fakeHelper() {
       handle: { sandbox_id: "sbx-1" },
       bindInfo: () => ({ sandbox_id: "sbx-1", backend: "firecracker", assurance: "high", boot_ms: 1, enforcing: true }),
       importPath: async (path) => calls.push({ op: "import", path }),
-      exec: async ({ cwd, policy }) => {
-        calls.push({ op: "exec", cwd, policy });
+      exec: async ({ cwd, policy, limits }) => {
+        calls.push({ op: "exec", cwd, policy, limits });
         return { code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false };
       },
       syncBack: async ({ path, keep }) => {
@@ -42,7 +49,7 @@ function fakeHelper() {
   return { create, calls };
 }
 
-async function withGateway(fn) {
+async function withGateway(fn, extraEnv = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-sbx-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
@@ -54,6 +61,7 @@ async function withGateway(fn) {
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     SANDBOX_SOCKET: join(dir, "helper.sock"),
+    ...extraEnv,
   };
   const helper = fakeHelper();
   const gw = createUnifiedGateway({ env, createSandbox: helper.create });
@@ -80,8 +88,17 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
     const execs = helper.calls.filter((c) => c.op === "exec");
     assert.deepEqual(execs.map((c) => c.cwd), [a.event.lease_id, b.event.lease_id]);
     assert.equal(execs[0].policy, await readFile(policyPathForEnvelope("ReadOnly", env), "utf8"));
-    assert.equal(execs[1].policy, await readFile(policyPathForEnvelope("ExecuteLocal", env), "utf8"));
+    // The shipped catalog grants Testing the rocm capability: ExecuteLocal composed with it.
+    const testing = selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env);
+    assert.equal(execs[1].policy, await readFile(testing.policy, "utf8"));
+    assert.match(execs[1].policy, /\/opt\/rocm/);
     assert.deepEqual(a.event.sandbox, { id: "sbx-1", backend: "firecracker", assurance: "high", reported_by: "sandbox" });
+    // Each call carries its lease's limits to the sandbox, and the ledger records them.
+    assert.deepEqual([a.event.limits, b.event.limits], [LIMITS.get("ReadOnly"), LIMITS.get("ExecuteLocal")]);
+    assert.deepEqual(
+      execs.map((c) => c.limits),
+      [callLimits(LIMITS.get("ReadOnly")), callLimits(LIMITS.get("ExecuteLocal"))],
+    );
 
     await gw.close();
     const synced = helper.calls.filter((c) => c.op === "sync_back").map((c) => c.path);
@@ -91,12 +108,53 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
     const rows = db
       .prepare("SELECT json_extract(data,'$.lease_id') l, json_extract(data,'$.reason') r FROM events WHERE event='axis.sandbox_release' ORDER BY id")
       .all();
+    const started = db
+      .prepare("SELECT json_extract(data,'$.attestation.lease_limits_digest') d FROM events WHERE event='axis.session_start'")
+      .get();
     db.close();
     assert.deepEqual(rows, [
       { l: a.event.lease_id, r: "session_end" },
       { l: b.event.lease_id, r: "session_end" },
     ]);
+    assert.equal(started.d, digestFile(join(HALO, "lease-limits.yaml")));
   });
+});
+
+test("unified + sandbox: with classification off, the root lease runs under ReadOnly, not AXIS_POLICY", async () => {
+  await withGateway(
+    async ({ gw, env, helper }) => {
+      const r = await gw.runTool("ls -la");
+      assert.equal(r.ran, true);
+      assert.equal(r.event.envelope, undefined);
+      const execs = helper.calls.filter((c) => c.op === "exec");
+      assert.equal(execs.length, 1);
+      assert.equal(execs[0].policy, await readFile(policyPathForEnvelope("ReadOnly", env), "utf8"));
+      assert.equal(r.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+      assert.equal(r.event.policy_digest_reason, undefined, "ReadOnly is the policy of a lease without an envelope, not a fallback");
+      assert.deepEqual(r.event.limits, LIMITS.get("ReadOnly"));
+    },
+    { LEMON_CLASSIFY: "off", AXIS_POLICY: NATIVE },
+  );
+});
+
+test("unified + sandbox: a call with no policy matching its pin is refused and nothing runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uni-sbx-pol-"));
+  try {
+    await copyFile(join(HALO, "axis-policy-readonly.digest"), join(dir, "axis-policy-readonly.digest"));
+    await writeFile(join(dir, "axis-policy-readonly.yaml"), "version: 1\nname: tampered\n");
+    await withGateway(
+      async ({ gw, helper }) => {
+        const r = await gw.runTool("echo should-not-run");
+        assert.equal(r.event.outcome, "sandbox_error");
+        assert.equal(r.event.policy_digest, undefined);
+        assert.equal(r.event.policy_digest_reason, "mismatch");
+        assert.equal(helper.calls.filter((c) => c.op === "exec").length, 0);
+      },
+      { LEMON_CLASSIFY: "off", AXIS_POLICY_DIR: dir, AXIS_POLICY: NATIVE },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("unified + sandbox: a revoked lease is synced back on its refused call, the sandbox stays", async () => {

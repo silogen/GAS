@@ -39,7 +39,7 @@ tool cannot change it.
 |---|---|---|---|
 | `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
 | `sandbox-helper` | host, as the desk user | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards calls; reaps idle and orphaned VMs; verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says |
-| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), kills every tool process when the call ends, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
+| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every tool process when the call ends, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
 | `guest/` | build time | rootfs (runner, AXIS, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
 
 ## What a sandbox costs
@@ -149,6 +149,15 @@ rootless podman.
   and that no one else can write it, so a tool can read the policy but never
   change it. Without policy text a call uses the baked policy. The canary probe
   runs with the baked policy only.
+- **Per-call limits.** A call may carry limits (`tasks`, `memory_mb`,
+  `cpu_millis`). The runner writes them to `/sys/fs/cgroup/gas-call`
+  (`pids.max`, `memory.max` with no swap, `cpu.max`) and starts the call in
+  that cgroup, so AXIS and everything it forks share them. Calls run one at a
+  time and end with their processes, so one cgroup serves every call, each
+  under its own limits. Where the runner cannot make the cgroup (no cgroup v2,
+  a controller missing), it refuses the call rather than run it unlimited.
+- **Scratch space.** A tool's `TMPDIR` (and `TMP`, `TEMP`) is
+  `<cwd>/.axis-tmp`, AXIS's `{tmpdir}`, which every lease policy grants.
 - **Env allowlist.** A request may set only allowlisted variables (`TERM`,
   `LANG`, `GIT_AUTHOR_*`, …). `LD_*`, `GCONV_PATH` and `BASH_ENV` can never
   reach a tool.
@@ -206,6 +215,10 @@ the jail.
   server and query it, even within one call.
 - Leases of one session share one tool uid, so their calls run one at a time.
   Running them in parallel needs a uid per lease.
+- Per-call limits need a cgroup v2 the runner can write. The Firecracker guest
+  has one; the container backend mounts it read-only, so there a call that
+  carries limits is refused, and a platform with lease limits needs the
+  Firecracker backend (or `GAS_LEASE_LIMITS=off`, outside production).
 - No GPU. Firecracker has no PCI or GPU passthrough, so tools in the microVM cannot
   use ROCm (`/dev/kfd`, `/dev/dri`). GPU is not needed today. If it becomes needed,
   either run GPU calls in a container backend at a lower assurance level, or move
@@ -263,6 +276,12 @@ command runs changes.
   leases' directories. Every call carries a policy: if the lease's cannot be
   read, the pinned ReadOnly policy is sent, and with neither the call is
   refused. The guest's baked policy grants workspace writes and is never used.
+- **Limits.** Where the platform pins lease limits
+  (`platforms/halo/lease-limits.yaml`), each call also carries its lease's
+  envelope's, and the runner applies them inside the VM, whose own size
+  (`vcpus`, `mem_mib`) caps them further. The gateway's start gate sends them
+  too, so a rootfs whose runner cannot apply them stops the gateway from
+  starting.
 - **Envelopes.** The broker delivers envelopes into the host `inbox/`. Before a
   call, the gateway pushes the lease's `inbox/` into the VM if it changed
   (`import`: regular files only; planted links in the VM are replaced, not

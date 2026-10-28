@@ -22,8 +22,8 @@ import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { capMintToEnvelope } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
-import { ENVELOPE, selectPolicyForEnvelope } from "../../shared/envelope_policy.js";
-import { networkModeForEgress } from "../../shared/network_mode.js";
+import { ENVELOPE, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { rowCapabilities } from "../../shared/axis_capabilities.js";
 import {
   auditRequired,
   envFlag,
@@ -393,9 +393,10 @@ export function commitRunAdmit(sink, args) {
  * the broker GRANTS, and it derives the approval requirement from the ENVELOPE
  * itself (it does NOT trust the proposal plane's `approval` field): WriteCapable
  * requires an explicit `approver`; without one the turn is DOWNGRADED to ReadOnly
- * (fail-closed) but still minted, so every turn has its own attributable lease at
- * the GRANTED envelope. The policy digest is computed (and H0-verified) for the
- * effective envelope here — a stale/forged caller digest is never trusted. A
+ * (fail-closed) and minted without its egress claim, so every turn has its own
+ * attributable lease at the GRANTED envelope. The policy digest is computed (and
+ * H0-verified) for the effective envelope here — a stale/forged caller digest is
+ * never trusted. A
  * revoked/draining root makes the mint fail parent_not_active (the cascade),
  * which holds the turn.
  *
@@ -409,6 +410,8 @@ export function commitTurnChild(sink, {
   approver = null,
   parent_lease_id = null,
   egress = [],
+  catalog = null,
+  category = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
@@ -431,10 +434,11 @@ export function commitTurnChild(sink, {
   if (!parent) {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
+  // The AXIS capabilities come from the broker's own catalog row for the turn's
+  // category, not from the proposal, and only when the turn got the row's envelope.
+  const axis = held ? [] : rowCapabilities(catalog, category, effective);
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
-  const sel = selectPolicyForEnvelope(effective, env, {
-    networkMode: networkModeForEgress(egress),
-  });
+  const sel = selectPolicyForLease({ envelope: effective, axis }, env);
   const lease_id = randomUUID();
   const mint = sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,
@@ -443,7 +447,8 @@ export function commitTurnChild(sink, {
     parent_lease_id: parent,
     envelope: sel.envelope,
     policy_digest: sel.policyDigest,
-    egress,
+    egress: held ? [] : egress,
+    axis: sel.axis ?? [],
   });
   if (!mint?.ok) {
     return {
@@ -453,7 +458,15 @@ export function commitTurnChild(sink, {
       reason: mint?.code || "mint_failed",
     };
   }
-  return { minted: true, held, envelope: sel.envelope, policyDigest: sel.policyDigest, lease: mint.lease };
+  // policyReason: why the child is ReadOnly when the effective envelope's policy did not verify.
+  return {
+    minted: true,
+    held,
+    envelope: sel.envelope,
+    policyDigest: sel.policyDigest,
+    policyReason: sel.verified ? null : sel.reason,
+    lease: mint.lease,
+  };
 }
 
 /**
@@ -483,6 +496,7 @@ export function commitCatalogChildren(sink, {
   decisions,
   leaseIdFor = null,
   maxEnvelope = null,
+  env = process.env,
 } = {}) {
   if (!parent_lease_id || !Array.isArray(decisions)) return [];
   if (sink?.brokerRemote) {
@@ -501,6 +515,9 @@ export function commitCatalogChildren(sink, {
     }
     const lease_id = (typeof leaseIdFor === "function" && leaseIdFor(d.label))
       || randomUUID();
+    // The decision is the broker's own (decideBroker over its pinned catalog).
+    const sel = selectPolicyForLease({ envelope: d.envelope ?? null, axis: d.axis ?? [] }, env);
+    const granted = sel.verified && sel.envelope === d.envelope;
     const mint = apply({
       command_id: `mint:${lease_id}`,
       op: LEASE_OP.mint,
@@ -508,6 +525,8 @@ export function commitCatalogChildren(sink, {
       parent_lease_id,
       envelope: d.envelope ?? null,
       egress: d.egress ?? [],
+      policy_digest: granted ? sel.policyDigest : null,
+      axis: granted ? (sel.axis ?? []) : [],
     });
     if (!mint?.ok) {
       return {

@@ -13,7 +13,6 @@
 import { randomUUID } from "node:crypto";
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
-import { networkModeForEgress } from "../../shared/network_mode.js";
 import {
   lookup as walletLookup,
   remember as walletRemember,
@@ -109,6 +108,8 @@ export class SessionIdentity {
     if (!lease?.lease_id) {
       throw new Error("bindLease requires lease_id");
     }
+    // The broker rebinds the acting lease on every call's renew.
+    const sameLease = this.lineage.lease_id === lease.lease_id;
     this.lineage.lease_id = lease.lease_id;
     this.lineage.parent_lease_id = lease.parent_lease_id ?? null;
     this.lineage.lease_epoch = lease.lease_epoch;
@@ -120,8 +121,8 @@ export class SessionIdentity {
       this.lineage.campaign_id = lease.parent_lease_id ?? lease.lease_id;
     }
     // Acting policy follows the bound lease's envelope. A row without one (root /
-    // legacy) leaves envelope null → the connector falls back to its default
-    // policy; a classified child carries its capability class here.
+    // legacy) leaves envelope null → the call runs under ReadOnly; a classified
+    // child carries its capability class here.
     if (lease.envelope !== undefined && lease.envelope !== null) {
       this.lineage.envelope = lease.envelope;
     }
@@ -131,7 +132,10 @@ export class SessionIdentity {
     if (lease.egress !== undefined) {
       this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
     }
-    this.lineage.network_mode = networkModeForEgress(this.lineage.egress);
+    // Never carried over from the previously bound lease: a lease without the
+    // field has no capabilities, and why another lease was narrowed is not this one's.
+    this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
+    if (!sameLease) this.lineage.policy_digest_reason = null;
     this.lineageBound = true;
   }
 
@@ -142,6 +146,7 @@ export class SessionIdentity {
       lineage: {
         ...this.lineage,
         egress: Array.isArray(this.lineage.egress) ? [...this.lineage.egress] : [],
+        axis: Array.isArray(this.lineage.axis) ? [...this.lineage.axis] : [],
       },
     };
   }

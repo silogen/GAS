@@ -82,6 +82,7 @@ function leaseForBind(minted, leaseGet) {
     envelope: minted.envelope ?? null,
     policy_digest: minted.policy_digest ?? null,
     egress: minted.egress ?? [],
+    axis: minted.axis ?? [],
     state: LEASE_STATE.ACTIVE,
   };
 }
@@ -162,6 +163,7 @@ export function resolveRunAuthority({
         campaign_id: fallbackLease.campaign_id ?? null,
         lease_epoch: fallbackLease.lease_epoch ?? 1,
         egress: fallbackLease.egress ?? [],
+        axis: fallbackLease.axis ?? [],
         policy_digest: fallbackLease.policy_digest ?? null,
       }
     : narrowestActiveMinted(authorities, leaseGet);

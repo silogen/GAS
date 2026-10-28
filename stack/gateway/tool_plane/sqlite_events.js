@@ -13,7 +13,8 @@
 //                         policy{id, source}, D1 lineage when lease_id is bound,
 //                         platform? (unprivileged DMI/sysfs snapshot),
 //                         gating_attested?, attestation.chokepoint?,
-//                         attestation.policy_digest*? (H0 abort; not verified) }
+//                         attestation.policy_digest*? (H0 abort; not verified),
+//                         attestation.lease_limits_digest? }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -21,6 +22,8 @@
 //                         decision, outcome, block_reason, sandbox_hint,
 //                         admission{decision, reason, policy_digest, approver, evidence[]},
 //                         result{exit, duration_ms, timed_out},
+//                         envelope?, policy_digest?, policy_digest_reason?,
+//                         limits?{tasks, memory_mb, cpus},
 //                         sandbox?{id, backend, assurance, reported_by} }
 //   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
 //                         sync_back{files, bytes, skipped[]} | null }
@@ -83,6 +86,7 @@ export function buildSessionStart(identity, {
   expected_policy_digest,
   policy_digest_match,
   policy_digest_reason,
+  lease_limits_digest,
   platform,
 } = {}) {
   const ev = {
@@ -118,6 +122,10 @@ export function buildSessionStart(identity, {
       ev.attestation.policy_digest_match = policy_digest_match;
     }
     if (policy_digest_reason) ev.attestation.policy_digest_reason = policy_digest_reason;
+  }
+  if (lease_limits_digest) {
+    ev.attestation = ev.attestation || {};
+    ev.attestation.lease_limits_digest = lease_limits_digest;
   }
   return ev;
 }
@@ -233,12 +241,18 @@ export function buildToolCall({
   if (commandId) ev.command_id = commandId;
   if (handleId) ev.handle_id = handleId;
   // Record the capability class + the AXIS policy digest the call actually ran
-  // under, when the acting lease carries them (classified children). Omitted for
-  // the root / legacy leases that run under the process-default policy.
+  // under. A root / legacy lease has no envelope; its calls carry the digest of
+  // the ReadOnly policy they ran under. policy_digest_reason says why a call
+  // did not get the policy it was meant to (ReadOnly instead, or none), and
+  // limits are what the call's processes ran under.
   const envelope = identity.lineage?.envelope ?? null;
   const policyDigest = identity.lineage?.policy_digest ?? null;
+  const policyReason = identity.lineage?.policy_digest_reason ?? null;
+  const limits = identity.lineage?.limits ?? null;
   if (envelope) ev.envelope = envelope;
   if (policyDigest) ev.policy_digest = policyDigest;
+  if (policyReason) ev.policy_digest_reason = policyReason;
+  if (limits) ev.limits = { tasks: limits.tasks, memory_mb: limits.memory_mb, cpus: limits.cpus };
   if (result?.sandboxId) {
     ev.sandbox = {
       id: result.sandboxId,

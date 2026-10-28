@@ -101,9 +101,11 @@ export class SessionSandbox {
   /** Runs `command` via `bash -c` inside this session's sandbox, under AXIS.
    *  `cwd` may be relative to the workspace; it is AXIS's `{workspace}`.
    *  `policy` is AXIS policy YAML for this call only (default: the baked one).
-   *  `receipt` is the broker's command_id for this call; a helper configured
-   *  with a broker redeems it, and refuses the call without one. */
-  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy, receipt }) {
+   *  `limits` ({ tasks, memory_mb, cpu_millis }) bound the call's processes;
+   *  a runner that cannot apply them refuses the call. `receipt` is the
+   *  broker's command_id for this call; a helper configured with a broker
+   *  redeems it, and refuses the call without one. */
+  async exec({ command, cwd, timeoutMs = 120_000, env = {}, policy, limits, receipt }) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const startedAt = Date.now();
     const body = await controlRequest(
@@ -117,6 +119,7 @@ export class SessionSandbox {
           env,
           timeout_ms: timeoutMs,
           ...(policy ? { policy } : {}),
+          ...(limits ? { limits } : {}),
           ...(receipt ? { receipt } : {}),
         },
       },

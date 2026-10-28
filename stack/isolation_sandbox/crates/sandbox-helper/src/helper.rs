@@ -276,6 +276,7 @@ impl Helper {
             env: spec.env,
             timeout_ms: spec.timeout_ms,
             policy: spec.policy,
+            limits: spec.limits,
         };
         let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
         let response = match round_trip(&mut channel, &request, deadline).await {
@@ -316,15 +317,7 @@ impl Helper {
                     duration_ms,
                     reported_by: "sandbox".into(),
                 }),
-                sandbox_protocol::RunnerErrorKind::InvalidRequest => {
-                    Err(HelperError::InvalidRequest(error.message))
-                }
-                // The call's own doing, not a lost sandbox.
-                sandbox_protocol::RunnerErrorKind::OutputTooLarge
-                | sandbox_protocol::RunnerErrorKind::SpawnFailed => {
-                    Err(HelperError::Rejected(error.message))
-                }
-                _ => Err(HelperError::Unavailable(error.message)),
+                kind => Err(exec_refusal(kind, error.message)),
             },
             other => Err(self
                 .poison(&session, format!("unexpected runner response {other:?}"))
@@ -872,6 +865,21 @@ fn unix_ms() -> u64 {
         .map_or(0, millis)
 }
 
+/// A runner's error for an exec that did not time out. Only an error that
+/// says the runner itself failed counts as a lost sandbox.
+fn exec_refusal(kind: sandbox_protocol::RunnerErrorKind, message: String) -> HelperError {
+    use sandbox_protocol::RunnerErrorKind;
+    match kind {
+        RunnerErrorKind::InvalidRequest => HelperError::InvalidRequest(message),
+        // The call's own doing: its output, its spawn, or a call the runner
+        // will not run as asked (limits it cannot apply).
+        RunnerErrorKind::OutputTooLarge | RunnerErrorKind::SpawnFailed | RunnerErrorKind::Rejected => {
+            HelperError::Rejected(message)
+        }
+        _ => HelperError::Unavailable(message),
+    }
+}
+
 impl HelperError {
     #[must_use]
     pub const fn kind(&self) -> ControlErrorKind {
@@ -889,6 +897,18 @@ impl HelperError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exec_the_runner_refuses_does_not_lose_the_sandbox() {
+        use sandbox_protocol::RunnerErrorKind as Kind;
+        for kind in [Kind::OutputTooLarge, Kind::SpawnFailed, Kind::Rejected] {
+            assert_eq!(exec_refusal(kind, "x".into()).kind(), ControlErrorKind::Rejected, "{kind:?}");
+        }
+        assert_eq!(exec_refusal(Kind::InvalidRequest, "x".into()).kind(), ControlErrorKind::InvalidRequest);
+        for kind in [Kind::Io, Kind::Internal, Kind::UnsupportedVersion] {
+            assert_eq!(exec_refusal(kind, "x".into()).kind(), ControlErrorKind::Unavailable, "{kind:?}");
+        }
+    }
 
     #[test]
     fn ids_are_restricted() {

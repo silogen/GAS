@@ -8,10 +8,9 @@
 // cannot load the policy (an AXIS without workspace_read_only, a bad field),
 // every call fails before the sandbox starts and nothing is written either. So
 // run the policy the gateway selects for ReadOnly the way the gateway runs it
-// (runInSandbox, the lease workspace as cwd, the lease's tmp/ as TMPDIR, which
-// the policy's {tmpdir} grant depends on) and read the outcome from markers the
-// command prints inside the sandbox: the read must succeed, and changing or
-// creating a workspace file must fail.
+// (runInSandbox, the lease workspace as cwd, TMPDIR at the policy's {tmpdir})
+// and read the outcome from markers the command prints inside the sandbox: the
+// read must succeed, and changing or creating a workspace file must fail.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

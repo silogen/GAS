@@ -50,8 +50,24 @@ test("lease snapshot carries id/parent/epoch/state + envelope/policy_digest; new
       envelope: null,
       policy_digest: null,
       egress: [],
+      axis: [],
       cred_ref: null,
     });
+  });
+});
+
+test("mint persists the AXIS capability names, sorted; a mint without them replays as before", async () => {
+  await withStore((store) => {
+    const cmd = { command_id: "mint:LG", op: LEASE_OP.mint, lease_id: "LG", envelope: "ExecuteLocal", axis: ["rocm", "gpu", "rocm"] };
+    const r = store.apply(cmd);
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.lease.axis, ["gpu", "rocm"]);
+    assert.deepEqual(store.get("LG").axis, ["gpu", "rocm"]);
+    assert.equal(store.apply(cmd).replay, true);
+    assert.equal(store.apply({ ...cmd, axis: ["rocm"] }).code, "conflict");
+    const plain = { command_id: "mint:LN", op: LEASE_OP.mint, lease_id: "LN", envelope: "ExecuteLocal" };
+    assert.equal(store.apply(plain).ok, true);
+    assert.equal(store.apply({ ...plain, axis: [] }).replay, true);
   });
 });
 

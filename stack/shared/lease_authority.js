@@ -65,6 +65,8 @@ function payloadOf(cmd) {
     // verification artifact and deliberately stays out of the replay key.
     envelope: cmd.envelope ?? null,
     egress: egressPayload(cmd.egress),
+    // Only when present, so a mint without capabilities replays as before.
+    ...(axisPayload(cmd.axis) ? { axis: axisPayload(cmd.axis) } : {}),
   };
 }
 
@@ -84,6 +86,25 @@ function egressPayload(raw) {
   return list.length === 0 ? null : JSON.stringify(list);
 }
 
+/** A lease's AXIS capability names (catalog `axis`), sorted and unique. */
+function parseAxis(raw) {
+  let list = raw;
+  if (typeof raw === "string") {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((n) => typeof n === "string" && n))].sort();
+}
+
+function axisPayload(raw) {
+  const list = parseAxis(raw);
+  return list.length === 0 ? null : JSON.stringify(list);
+}
+
 function snapshot(row) {
   if (!row) return null;
   return {
@@ -95,6 +116,7 @@ function snapshot(row) {
     envelope: row.envelope ?? null,
     policy_digest: row.policy_digest ?? null,
     egress: parseEgress(row.egress),
+    axis: parseAxis(row.axis),
     cred_ref: row.cred_ref ?? null,
   };
 }
@@ -146,6 +168,7 @@ export function migrateLeaseAuthority(db) {
       envelope         TEXT,
       policy_digest    TEXT,
       egress           TEXT,
+      axis             TEXT,
       cred_ref         TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
@@ -182,6 +205,10 @@ export function migrateLeaseAuthority(db) {
   }
   if (!cols.includes("egress")) {
     db.exec("ALTER TABLE leases ADD COLUMN egress TEXT");
+  }
+  // The AXIS capability names the lease was granted (catalog `axis`).
+  if (!cols.includes("axis")) {
+    db.exec("ALTER TABLE leases ADD COLUMN axis TEXT");
   }
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
@@ -314,13 +341,13 @@ export class LeaseAuthority {
     migrateLeaseAuthority(db);
     this.#db = db;
     this.#getLease = db.prepare(
-      "SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, cred_ref FROM leases WHERE lease_id = ?",
+      "SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, envelope, policy_digest, egress, axis, cred_ref FROM leases WHERE lease_id = ?",
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
-        lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, envelope, policy_digest, egress, cred_ref
+        lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, envelope, policy_digest, egress, axis, cred_ref
       ) VALUES (
-        @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest, @egress, @cred_ref
+        @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @envelope, @policy_digest, @egress, @axis, @cred_ref
       )
     `);
     this.#updateLease = db.prepare(`
@@ -487,6 +514,7 @@ export class LeaseAuthority {
       envelope: cmd.envelope ?? null,
       policy_digest: cmd.policy_digest ?? null,
       egress: egressPayload(cmd.egress),
+      axis: axisPayload(cmd.axis),
       cred_ref: cmd.cred_ref ?? null,
     });
     return okResult(this.get(lease_id));
