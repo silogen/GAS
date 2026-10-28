@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { classifyTurn } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
+import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 
 async function withReplay(scores, fn) {
   const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
@@ -93,6 +94,21 @@ test("keyword classifier maps prompts to envelopes deterministically", async () 
   const fix = await classifyTurn("apply the fix and patch the file", env);
   assert.equal(fix.envelope, "WriteCapable");
   assert.equal(fix.approval, "require_approval");
+});
+
+test("a given catalog is used instead of AXIS_CATALOG; a null one fails closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "turn-cls-cat-"));
+  try {
+    const env = { LEMON_CLASSIFY_MODE: "keyword", AXIS_CATALOG: join(dir, "missing.catalog.json") };
+    assert.equal((await classifyTurn("investigate the logs", env)).source, "fail_closed");
+    const catalog = loadCatalogFile(defaultCatalogPath());
+    const r = await classifyTurn("investigate the logs", env, { catalog });
+    assert.equal(r.source, "keyword");
+    assert.equal(r.category, "Investigation");
+    assert.equal((await classifyTurn("investigate the logs", env, { catalog: null })).source, "fail_closed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("the selector classifies the visible prompt; the consult sees the whole of it", async () => {

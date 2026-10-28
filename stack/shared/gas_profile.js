@@ -8,7 +8,7 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 
-import { defaultCatalogPath } from "./catalog.js";
+import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
@@ -55,6 +55,27 @@ export function verifyCatalogPin(catalogPath, { required = false } = {}) {
     expectedDigest: expected,
     required: required || Boolean(expected),
   });
+}
+
+/** The one catalog a gateway process mints from, read and pin-checked once at
+ *  start. Production refuses a load or pin failure. Dev logs it and keeps what
+ *  loaded (null when nothing did). */
+export function loadGatewayCatalog(env = process.env, { log = () => {} } = {}) {
+  const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+  try {
+    const catalog = loadCatalogFile(catalogPath);
+    const pin = verifyCatalogPin(catalogPath, { required: isProduction(env) });
+    if (pin.abort) {
+      const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;
+      if (isProduction(env)) throw new Error(msg);
+      log(msg);
+    }
+    return catalog;
+  } catch (e) {
+    if (isProduction(env)) throw e;
+    log("catalog load failed:", e.message || e);
+    return null;
+  }
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);

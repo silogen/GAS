@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-import { defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
+import { assertCatalog, defaultCatalogPath, loadCatalogFile } from "../../shared/catalog.js";
 import { decideBroker } from "../../shared/catalog_admit.js";
 import { callJevLive } from "../../shared/jev_selector.js";
 import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.js";
@@ -108,20 +108,25 @@ function leaseIdForFromEnv(env = {}) {
   return (label) => map[label] || null;
 }
 
+/** `catalog` is the gateway's startup copy; null admits nothing. Omitted, the
+ *  file at AXIS_CATALOG is read here. */
 export async function runCatalogAdmit({
   sink,
   identity,
   env = {},
   consult = undefined,
   leaseIdFor = null,
+  catalog: gatewayCatalog = undefined,
 } = {}) {
   const state = catalogTask(env);
   if (!state) {
     return { skipped: true, reason: "no_AXIS_TASK", authorities: [] };
   }
   try {
-    const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
-    const catalog = loadCatalogFile(catalogPath);
+    const catalog =
+      gatewayCatalog === undefined
+        ? loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath())
+        : assertCatalog(gatewayCatalog);
     const jev = await loadJevScores({ catalog, state, env });
     const decided = decideBroker({
       catalog,

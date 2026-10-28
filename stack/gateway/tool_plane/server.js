@@ -48,10 +48,9 @@ import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { assertPlatformReady, isProduction, loadGatewayCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
-import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
-import { assertPlatformReady } from "../../shared/gas_profile.js";
+import { catalogRoleHelp } from "../../shared/catalog.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -93,23 +92,19 @@ if (standingIntent.length) {
   );
 }
 
-function tryLoadCatalog(env) {
-  let catalog;
-  try {
-    catalog = loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath());
-  } catch (e) {
-    log("catalog load failed:", e.message || e);
-    return null;
-  }
-  // A lease from a row naming a capability this platform does not define runs under ReadOnly.
-  try {
-    assertCatalogCapabilitiesFromEnv(catalog, env);
-  } catch (e) {
-    log("catalog AXIS capabilities:", e.message || e);
-  }
-  return catalog;
+let gatewayCatalog;
+try {
+  gatewayCatalog = loadGatewayCatalog(process.env, { log });
+} catch (e) {
+  log(e.message || e);
+  process.exit(2);
 }
-const gatewayCatalog = tryLoadCatalog(process.env);
+// A lease from a row naming a capability this platform does not define runs under ReadOnly.
+try {
+  if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, process.env);
+} catch (e) {
+  log("catalog AXIS capabilities:", e.message || e);
+}
 const roleHelp = catalogRoleHelp(gatewayCatalog);
 
 // SANDBOX_SOCKET: run admitted commands in this session's sandbox behind the
@@ -208,6 +203,7 @@ async function ensureSessionStarted() {
           sink,
           identity,
           env: process.env,
+          catalog: gatewayCatalog,
         });
       }
       if (identity.catalogAdmit?.error) {

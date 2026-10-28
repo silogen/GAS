@@ -68,10 +68,10 @@ import {
   runCatalogAdmit,
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
-import { assertPlatformReady, assertProductionReady, verifyCatalogPin, isProduction } from "../shared/gas_profile.js";
+import { assertPlatformReady, assertProductionReady, isProduction, loadGatewayCatalog } from "../shared/gas_profile.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
-import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
+import { catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
@@ -145,20 +145,8 @@ export function createUnifiedGateway({
       standingIntent.join(","),
     );
   }
-  let gatewayCatalog = null;
-  const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
-  try {
-    gatewayCatalog = loadCatalogFile(catalogPath);
-    const pin = verifyCatalogPin(catalogPath, { required: isProduction(env) });
-    if (pin.abort) {
-      const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;
-      if (isProduction(env) || pin.reason === "mismatch") throw new Error(msg);
-      log(msg);
-    }
-  } catch (e) {
-    if (isProduction(env)) throw e;
-    log("catalog load failed:", e.message || e);
-  }
+  // Every turn, session admit, and run in this process uses this one copy.
+  const gatewayCatalog = loadGatewayCatalog(env, { log });
   // A row naming a capability this platform does not define: production refuses
   // to start; otherwise such a lease runs under ReadOnly, call by call.
   try {
@@ -244,7 +232,7 @@ export function createUnifiedGateway({
             };
           } else {
             try {
-              identity.catalogAdmit = await runCatalogAdmit({ sink, identity, env });
+              identity.catalogAdmit = await runCatalogAdmit({ sink, identity, env, catalog: gatewayCatalog });
             } catch (e) {
               log("catalog admit failed:", e.message || e);
               identity.catalogAdmit = { error: e.message || String(e), authorities: [] };
@@ -659,6 +647,7 @@ export function createUnifiedGateway({
         : null,
     harnessOf: () => identity.harness || null,
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
+    catalog: gatewayCatalog,
   });
 
   const deviceSampler = startDeviceSampler({
@@ -703,7 +692,7 @@ export function createUnifiedGateway({
     await ensureSession();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(info.lastUserText || info.promptText, env);
+    const cls = await classifyTurn(info.lastUserText || info.promptText, env, { catalog: gatewayCatalog });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
     await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };

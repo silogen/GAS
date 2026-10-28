@@ -49,7 +49,7 @@ import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { isProduction, loadGatewayCatalog } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 
 await applyUpstreamTimeout();
@@ -79,6 +79,7 @@ function parseJsonEnv(v) {
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
+ *   catalog?: object|null,               // the process's startup catalog (classifyTurn)
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -92,6 +93,7 @@ export function createInferenceProxy({
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
+  catalog = undefined,
 } = {}) {
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
@@ -281,7 +283,7 @@ export function createInferenceProxy({
     if (cfg.classifyEnabled && newTurn) {
       try {
         const classifyText = reqInfo.lastUserText || reqInfo.promptText;
-        const cls = await classifyTurn(classifyText, env);
+        const cls = await classifyTurn(classifyText, env, { catalog });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
           await onTurnClassified(identity.session, trace.turn ?? 0, cls);
@@ -544,7 +546,9 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
-  const _default = createInferenceProxy();
+  const _default = createInferenceProxy({
+    catalog: loadGatewayCatalog(process.env, { log: (...a) => console.error("[lemon-proxy]", ...a) }),
+  });
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
