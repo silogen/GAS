@@ -33,6 +33,7 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
+    broker::{policy_digest, Redeem},
     config::HelperConfig,
     export::{
         extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
@@ -218,6 +219,7 @@ impl Helper {
             enforcement: hello.enforcement,
             lease: spec.lease,
             workspace_source: workspace_source.map(|path| path.to_string_lossy().into_owned()),
+            receipts: self.config.broker.is_some(),
         };
         let session = Arc::new(Session {
             handle: handle.clone(),
@@ -246,6 +248,22 @@ impl Helper {
             )));
         }
         let cwd = guest_cwd(&session.workspace_path, spec.cwd.as_deref())?;
+        if let Some(broker) = &self.config.broker {
+            let receipt = spec
+                .receipt
+                .as_deref()
+                .ok_or_else(|| HelperError::Rejected("exec without a broker receipt".into()))?;
+            let policy = spec.policy.as_deref().ok_or_else(|| {
+                HelperError::Rejected("a receipted exec carries the policy it runs under".into())
+            })?;
+            let redeem = Redeem {
+                command_id: receipt,
+                session: &session.handle.session_id,
+                lease_id: receipt_lease(spec.cwd.as_deref())?,
+                policy_sha256: &policy_digest(policy),
+            };
+            crate::broker::redeem(broker, &redeem).await?;
+        }
         let started = Instant::now();
         let mut channel = session.channel.lock().await;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
@@ -760,6 +778,17 @@ fn guest_cwd(workspace: &str, cwd: Option<&str>) -> Result<String, HelperError> 
     }
 }
 
+/// A receipted exec runs in one lease's directory, named by the lease id the
+/// broker checks the receipt against.
+fn receipt_lease(cwd: Option<&str>) -> Result<&str, HelperError> {
+    let cwd = cwd.ok_or_else(|| {
+        HelperError::Rejected("a receipted exec runs in its lease directory".into())
+    })?;
+    validate_id("cwd", cwd)
+        .map_err(|_| HelperError::Rejected(format!("cwd {cwd:?} is not a lease directory")))?;
+    Ok(cwd)
+}
+
 /// `base/relative`, which must be a directory not reached through a symlink.
 fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> {
     let target = base.join(relative);
@@ -913,6 +942,17 @@ mod tests {
         assert_eq!(guest_cwd(ws, Some("/work/session/L1")).unwrap(), "/work/session/L1");
         for bad in ["", ".", "../x", "L1/../../x"] {
             assert!(guest_cwd(ws, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_receipted_exec_names_one_lease_directory() {
+        assert_eq!(receipt_lease(Some("L1")).unwrap(), "L1");
+        for bad in [None, Some(""), Some("L1/sub"), Some("/work/session/L1"), Some("..")] {
+            assert!(
+                matches!(receipt_lease(bad), Err(HelperError::Rejected(_))),
+                "{bad:?}"
+            );
         }
     }
 

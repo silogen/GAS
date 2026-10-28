@@ -111,6 +111,12 @@ function migrateHandles(db) {
     );
     CREATE INDEX IF NOT EXISTS handles_by_lease ON handles(lease_id);
   `);
+  // A receipt is redeemed once, by the sandbox helper, right before its exec,
+  // and only by the session it was admitted for.
+  const cols = new Set(db.prepare("PRAGMA table_info(handles)").all().map((c) => c.name));
+  if (!cols.has("session")) db.exec("ALTER TABLE handles ADD COLUMN session TEXT");
+  if (!cols.has("redeemed_at")) db.exec("ALTER TABLE handles ADD COLUMN redeemed_at REAL");
+  if (!cols.has("redeemed_policy")) db.exec("ALTER TABLE handles ADD COLUMN redeemed_policy TEXT");
 }
 
 function migratePublish(db) {
@@ -285,8 +291,8 @@ export class SqliteSink {
         "SELECT data FROM events ORDER BY id DESC LIMIT 1",
       );
       this.#insertHandle = this.#db.prepare(
-        `INSERT INTO handles (handle_id, lease_id, campaign_id, tenant, fingerprint, harness_id, command_id, lease_epoch, created_at)
-         VALUES (@handle_id, @lease_id, @campaign_id, @tenant, @fingerprint, @harness_id, @command_id, @lease_epoch, @created_at)`,
+        `INSERT INTO handles (handle_id, lease_id, campaign_id, tenant, fingerprint, harness_id, command_id, lease_epoch, session, created_at)
+         VALUES (@handle_id, @lease_id, @campaign_id, @tenant, @fingerprint, @harness_id, @command_id, @lease_epoch, @session, @created_at)`,
       );
       this.#handleByCommand = this.#db.prepare(
         "SELECT handle_id FROM handles WHERE command_id = ?",
@@ -473,9 +479,38 @@ export class SqliteSink {
       harness_id: row.harness_id ? String(row.harness_id) : null,
       command_id,
       lease_epoch: row.lease_epoch ?? null,
+      session: row.session ? String(row.session) : null,
       created_at: row.created_at ?? Date.now() / 1000,
     });
     return handle_id;
+  }
+
+  /** The handle a run receipt names, or null. */
+  receiptHandle(command_id) {
+    if (!this.#db || !command_id) return null;
+    try {
+      return (
+        this.#db
+          .prepare(
+            `SELECT handle_id, lease_id, lease_epoch, command_id, session, created_at, redeemed_at, redeemed_policy
+               FROM handles WHERE command_id = ?`,
+          )
+          .get(String(command_id)) ?? null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /** Spend a receipt. Must run in write tx. False when it was already spent. */
+  redeemReceiptNested({ command_id, policy_digest, at = Date.now() / 1000 }) {
+    if (!this.#db) throw new Error("handle store unavailable");
+    const info = this.#db
+      .prepare(
+        "UPDATE handles SET redeemed_at = ?, redeemed_policy = ? WHERE command_id = ? AND redeemed_at IS NULL",
+      )
+      .run(at, policy_digest ? String(policy_digest) : null, String(command_id));
+    return info.changes === 1;
   }
 
   /** Broker-only: record an EffectGrant bound to this run's receipt. Git is adapter one. */

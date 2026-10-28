@@ -62,6 +62,11 @@ pub struct ExecSpec {
     /// Resource limits for this call's processes; without, it runs without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<CallLimits>,
+    /// The broker's receipt for this call (its command_id). A helper
+    /// configured with a broker redeems it before the exec and refuses the
+    /// call without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -139,6 +144,9 @@ pub struct SandboxHandle {
     pub lease: Option<LeaseRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_source: Option<String>,
+    /// Every exec on this sandbox is redeemed with the broker first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipts: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -264,6 +272,18 @@ mod tests {
                 "{extra}"
             );
         }
+    }
+
+    #[test]
+    fn exec_carries_the_broker_receipt() {
+        let request = r#"{"version":1,"op":{"operation":"exec","spec":{
+            "sandbox_id":"sbx-1","argv":["true"],"timeout_ms":1000,"cwd":"L1",
+            "policy":"version: 1\n","receipt":"run:s1:n:0"}}}"#;
+        let request: ControlRequest = serde_json::from_str(request).unwrap();
+        let ControlOperation::Exec { spec } = request.op else {
+            panic!("expected exec");
+        };
+        assert_eq!(spec.receipt.as_deref(), Some("run:s1:n:0"));
     }
 
     #[test]

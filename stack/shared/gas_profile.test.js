@@ -25,7 +25,7 @@ test("dev profile is a no-op", () => {
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, no policy authority, ingress off, missing sandbox", () => {
+test("production refuses replay, keyword, classify-off, self-approval, no policy authority, ingress off, missing sandbox or broker", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
     LEMON_CLASSIFY: "off",
@@ -47,6 +47,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GAS_INGRESS=off"));
   assert.ok(g.reasons.includes("GAS_LEASE_LIMITS=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
+  assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
 });
 
 const CONSULT = { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_TOKEN_FILE: fileURLToPath(import.meta.url) };
@@ -63,7 +64,13 @@ test("production requires the DefenseClaw consult in enforce mode, on loopback, 
 });
 
 test("production allows llm only with a pinned model, a loopback URL, and the LAYA cross-check", () => {
-  const base = { GAS_PROFILE: "production", LEMON_CLASSIFY_MODE: "llm", SANDBOX_SOCKET: "/run/s.sock", ...CONSULT };
+  const base = {
+    GAS_PROFILE: "production",
+    LEMON_CLASSIFY_MODE: "llm",
+    SANDBOX_SOCKET: "/run/s.sock",
+    GAS_BROKER_SOCKET: "/run/gas-broker/gateway.sock",
+    ...CONSULT,
+  };
   const ok = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M" });
   assert.deepEqual(ok.reasons, layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"]);
   assert.equal(ok.selector, "llm");

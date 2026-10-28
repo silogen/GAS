@@ -13,6 +13,10 @@
 // not mint the root. presented id is lookup, not mint. Missing presented id
 // is unknown_lease — never upsert. expected_epoch is last granted, not a GET
 // echo. Gateway-chosen AXIS_HANDLE_ID is ignored. Not in this module: L3 quote.
+//
+// With GAS_BROKER_SOCKET the broker is its own process (stack/broker/) and
+// these functions run there, on the ledger it owns. The gateway's sink is
+// then a RemoteLedger, and each function forwards to its brokerRemote.
 
 import { randomUUID } from "node:crypto";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
@@ -88,6 +92,7 @@ function blockedAdmit(env, extra = {}) {
  * Returns null when the sink is not a ledger (unit-test memSink).
  */
 export function commitLineageStart(sink, { identity, env = {} } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitLineageStart({ identity, env });
   if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
     return null;
   }
@@ -187,6 +192,7 @@ export function commitLineageStart(sink, { identity, env = {} } = {}) {
  * Does not mint the root. Returns null when the sink is not a ledger.
  */
 export function commitRunAdmit(sink, args) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitRunAdmit(args);
   if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
     return null;
   }
@@ -346,6 +352,7 @@ export function commitRunAdmit(sink, args) {
         String(env.AXIS_HARNESS_ID || "").trim() || identity.policyId || null,
       command_id,
       lease_epoch: identity.lineage.lease_epoch,
+      session: identity.session,
     });
 
     sink.insertEvent({
@@ -407,6 +414,9 @@ export function commitTurnChild(sink, {
   category = null,
   env = process.env,
 } = {}) {
+  if (sink?.brokerRemote) {
+    return sink.brokerRemote.commitTurnChild({ identity, envelope, approval, approver, parent_lease_id, egress, env });
+  }
   // Derive the hold from the envelope, not the proposal plane. WriteCapable (and
   // any require_approval proposal) needs an explicit approver; else downgrade.
   let effective = envelope ?? ENVELOPE.ReadOnly;
@@ -465,6 +475,7 @@ export function commitTurnChild(sink, {
  */
 /** Revoke a lease and every descendant. Next admit on those ids refuses. */
 export function retireLeaseCone(sink, lease_id) {
+  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireLeaseCone(lease_id) : [];
   if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return [];
   const store = typeof sink.leases === "function" ? sink.leases() : null;
   const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
@@ -488,6 +499,9 @@ export function commitCatalogChildren(sink, {
   env = process.env,
 } = {}) {
   if (!parent_lease_id || !Array.isArray(decisions)) return [];
+  if (sink?.brokerRemote) {
+    return sink.brokerRemote.commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor, maxEnvelope });
+  }
   const capped = capMintToEnvelope(decisions, maxEnvelope);
   const apply = typeof sink?.applyLeaseCommand === "function"
     ? (cmd) => sink.applyLeaseCommand(cmd)
@@ -528,6 +542,7 @@ export function commitCatalogChildren(sink, {
 
 /** Broker writes the PublishGrant. Gateway only looks it up. */
 export function commitPublishGrant(sink, grant) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitPublishGrant(grant);
   if (typeof sink?.recordPublishGrant !== "function") {
     return { ok: false, reason: "no_ledger", grant: null };
   }
@@ -536,6 +551,7 @@ export function commitPublishGrant(sink, grant) {
 
 /** Broker spends the grant slot and stamps apply outcome. Gateway does not UPDATE the row itself. */
 export function consumePublishGrant(sink, command_id, receipt) {
+  if (sink?.brokerRemote) return sink.brokerRemote.consumePublishGrant(command_id, receipt);
   if (typeof sink?.consumePublishGrant !== "function") {
     return { ok: false, reason: "no_ledger", grant: null };
   }
@@ -544,6 +560,7 @@ export function consumePublishGrant(sink, command_id, receipt) {
 
 /** Broker records freeze intent (paths) before the gateway copies. */
 export function commitPublishExport(sink, row) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitPublishExport(row);
   if (typeof sink?.recordPublishExport !== "function") {
     return { ok: false, reason: "no_ledger" };
   }
@@ -552,6 +569,7 @@ export function commitPublishExport(sink, row) {
 
 /** Broker stamps hashes after copy-at-freeze. */
 export function freezePublishExport(sink, command_id, paths) {
+  if (sink?.brokerRemote) return sink.brokerRemote.freezePublishExport(command_id, paths);
   if (typeof sink?.freezePublishExport !== "function") {
     return { ok: false, reason: "no_ledger" };
   }
@@ -559,6 +577,7 @@ export function freezePublishExport(sink, command_id, paths) {
 }
 
 export function campaignPublishExport(sink, campaign_id) {
+  if (sink?.brokerRemote) return sink.brokerRemote.campaignPublishExport(campaign_id);
   if (typeof sink?.campaignPublishExport !== "function") {
     return { ok: false, reason: "no_ledger", writer_lease_id: null, manifest: [] };
   }

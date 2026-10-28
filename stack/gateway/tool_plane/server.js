@@ -40,6 +40,8 @@ import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
+import { brokerLedgerFromEnv } from "../../broker/client.js";
+import { isProduction } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
 import { commitLineageStart } from "./broker.js";
@@ -65,7 +67,9 @@ const identity = new SessionIdentity(process.env);
 // Reads the per-turn trace the inference proxy writes to the shared statefile so
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
-const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
+const sink =
+  brokerLedgerFromEnv(process.env, { production: isProduction(process.env) }) ??
+  new SqliteEventSink({ dbPath: cfg.auditDb });
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
 });
@@ -290,6 +294,7 @@ server.tool(
         routeExec(sandboxing, {
           command: cmd,
           cwd: ctx.cwd,
+          receipt: ctx.receipt,
           lease: call.lineage,
           policyPath: leasePolicy,
           limits,

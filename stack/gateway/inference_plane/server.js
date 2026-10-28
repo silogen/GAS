@@ -49,6 +49,7 @@ import { classifyTurn } from "./turn_classify.js";
 import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, stripUngovernedTools } from "../../shared/ingress.js";
 import { isProduction } from "../../shared/gas_profile.js";
+import { brokerLedgerFromEnv } from "../../broker/client.js";
 
 function parseJsonEnv(v) {
   if (!v) return {};
@@ -154,7 +155,10 @@ export function createInferenceProxy({
   // routes local (fail-safe) but is recorded so the operator sees the gap.
   const frontierReady = Boolean(cfg.frontierAuthKey);
   const ownSink = !sink;
-  const theSink = sink || new SqliteLlmEventSink({ dbPath: cfg.auditDb });
+  const theSink =
+    sink ||
+    brokerLedgerFromEnv(env, { production: isProduction(env) }) ||
+    new SqliteLlmEventSink({ dbPath: cfg.auditDb });
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
   const ingress = ingressCfg.enabled
     ? createIngressScreen({

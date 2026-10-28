@@ -1,0 +1,62 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Test fixture: brokerd.mjs as a child process on temp sockets and ledger. A
+// separate process, as in production: the gateway side blocks its thread on
+// each call, so a broker in the same process could never answer.
+
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+
+import { RemoteLedger } from "./client.js";
+import { requestOnce } from "./protocol.js";
+import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
+
+const BROKERD = fileURLToPath(new URL("./brokerd.mjs", import.meta.url));
+
+export async function startBrokerProcess(t, extraEnv = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-broker-"));
+  const env = {
+    PATH: process.env.PATH,
+    BROKER_AUDIT_DB: join(dir, "audit.db"),
+    BROKER_GATEWAY_SOCKET: join(dir, "gateway.sock"),
+    BROKER_HELPER_SOCKET: join(dir, "helper.sock"),
+    BROKER_PROXY_SOCKET: join(dir, "proxy.sock"),
+    AXIS_POLICY: policyPathForEnvelope(ENVELOPE.ReadOnly, {}),
+    ...extraEnv,
+  };
+  const child = spawn(process.execPath, [BROKERD], { env, stdio: ["ignore", "ignore", "pipe"] });
+  await new Promise((resolve, reject) => {
+    let err = "";
+    child.stderr.on("data", (c) => {
+      err += c;
+      if (err.includes("broker listening")) resolve();
+    });
+    child.on("exit", (code) => reject(new Error(`brokerd exited ${code}: ${err}`)));
+  });
+  const ledgers = [];
+  t.after(async () => {
+    for (const l of ledgers) await l.close();
+    child.kill("SIGTERM");
+    await new Promise((done) => child.once("exit", done));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    dir,
+    env,
+    ledger: () => {
+      const l = new RemoteLedger({ socketPath: env.BROKER_GATEWAY_SOCKET, timeoutMs: 3000 });
+      ledgers.push(l);
+      return l;
+    },
+    helper: (msg) => requestOnce(env.BROKER_HELPER_SOCKET, msg),
+    proxy: (msg) => requestOnce(env.BROKER_PROXY_SOCKET, msg),
+    gateway: (msg) => requestOnce(env.BROKER_GATEWAY_SOCKET, msg),
+    db: () => new Database(env.BROKER_AUDIT_DB, { readonly: true }),
+  };
+}

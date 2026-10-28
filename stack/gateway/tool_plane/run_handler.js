@@ -162,7 +162,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   trace?: object | null,
  *   sink: { ok: () => boolean, emit?: Function },
  *   fallback: object,
- *   exec: (command: string, ctx?: { cwd?: string }) => Promise<object>,
+ *   exec: (command: string, ctx?: { cwd?: string, receipt?: object | null }) => Promise<object>,
  *   env?: NodeJS.ProcessEnv,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
@@ -565,7 +565,12 @@ export async function handleRun({
     }
     const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
     const testSeam = Boolean(destFetch || egressForward);
-    const fetchIssued = await resolveApplyTicket(handle, env, { issueTicket, testSeam });
+    // Fetch only: the broker checks this run's frozen export and live writer.
+    const fetchIssued = await resolveApplyTicket(handle, env, {
+      issueTicket,
+      testSeam,
+      scope: { purpose: "fetch", command_id: commandId, campaign_id },
+    });
     if (!fetchIssued.ok) {
       return refuseEgress();
     }
@@ -658,7 +663,8 @@ export async function handleRun({
     };
   }
 
-  const result = await exec(command, cwd ? { cwd } : {});
+  // The session sandbox's helper redeems the receipt with the broker before it execs.
+  const result = await exec(command, { ...(cwd ? { cwd } : {}), receipt });
   const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
     admitted: true,
     result,

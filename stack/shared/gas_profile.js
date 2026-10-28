@@ -123,6 +123,11 @@ export function productionGuard(env = process.env) {
   if (!String(env.SANDBOX_SOCKET || "").trim()) {
     reasons.push("SANDBOX_SOCKET unset");
   }
+  // The ledger belongs to the broker process; a gateway that opens it itself
+  // can write its own authority.
+  if (!String(env.GAS_BROKER_SOCKET || "").trim()) {
+    reasons.push("GAS_BROKER_SOCKET unset");
+  }
   reasons.push(...consultReasons(env));
 
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();

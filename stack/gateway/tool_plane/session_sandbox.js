@@ -38,6 +38,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
+import { isProduction } from "../../shared/gas_profile.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
@@ -152,6 +153,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         syncEach: env.SANDBOX_SYNC === "each",
         floorPolicyPath: readOnlyPolicyPath(env),
         requireAssurance: profile.requireAssurance,
+        requireReceipts: isProduction(env),
         log,
         onRelease,
       })
@@ -163,15 +165,17 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
  *  verified policy for the lease, limits that cannot be read, or
  *  high_assurance without a helper), or `host()` (host AXIS). `limits` is
  *  leaseLimitsFor's answer for the call (lease_cgroups.js): its values go to
- *  the session sandbox with the call, and `host` applies them. */
-export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, host }) {
+ *  the session sandbox with the call, and `host` applies them. `receipt` is
+ *  the broker's for this call; a helper configured with a broker redeems it
+ *  before it execs. */
+export function routeExec({ profile, executor }, { command, cwd, lease, policyPath, limits = null, receipt = null, host }) {
   if (!policyPath) {
     return Promise.resolve(
       refusedResult("policy_unavailable", "no AXIS policy for this lease matches its pin"),
     );
   }
   if (limits?.refused) return Promise.resolve(limits.refused);
-  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null });
+  if (executor) return executor.exec({ command, workspace: cwd, lease, policyPath, limits: limits?.values ?? null, receipt });
   if (!profile.hostFallback) {
     return Promise.resolve(
       refusedResult("no_sandbox", "SANDBOX_PROFILE=high_assurance needs SANDBOX_SOCKET"),
@@ -185,9 +189,10 @@ export class SessionSandboxExecutor {
    * @param {{ socketPath: string, sessionId: string, stateRoot: string,
    *   syncEach?: boolean, create?: typeof createSessionSandbox,
    *   readPolicy?: (path: string) => string, log?: (...a: unknown[]) => void,
-   *   requireAssurance?: string | null,
+   *   requireAssurance?: string | null, requireReceipts?: boolean,
    *   onRelease?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, synced: any }) => void }} opts
+   *   requireReceipts refuses a helper that does not redeem receipts with the broker.
    */
   constructor({
     socketPath,
@@ -199,6 +204,7 @@ export class SessionSandboxExecutor {
     readPolicy = (path) => readFileSync(path, "utf8"),
     log = () => {},
     requireAssurance = null,
+    requireReceipts = false,
     onRelease = () => {},
   }) {
     this.socketPath = socketPath;
@@ -210,6 +216,7 @@ export class SessionSandboxExecutor {
     this.readPolicy = readPolicy;
     this.log = log;
     this.requireAssurance = requireAssurance;
+    this.requireReceipts = requireReceipts;
     this.onRelease = onRelease;
     /** @type {Promise<any> | null} */
     this.ready = null;
@@ -225,9 +232,10 @@ export class SessionSandboxExecutor {
    * the policy file `policyPath` (unreadable or null: the ReadOnly floor) and
    * the lease's `limits` ({ tasks, memory_mb, cpus }; null: none), which the
    * sandbox's runner applies or refuses the call. Same result shape as
-   * runInSandbox.
+   * runInSandbox. `receipt` is the broker's for this call; a helper
+   * configured with a broker redeems it before it execs.
    */
-  exec({ command, workspace, lease, policyPath = null, limits = null, timeoutMs = 120_000, env = process.env }) {
+  exec({ command, workspace, lease, policyPath = null, limits = null, receipt = null, timeoutMs = 120_000, env = process.env }) {
     const dir = this.#leaseDir(lease, workspace);
     if (!dir) {
       return Promise.resolve(
@@ -243,7 +251,7 @@ export class SessionSandboxExecutor {
     }
     const startedAt = Date.now();
     return this.#serial(() =>
-      this.#run({ leaseId: lease.lease_id, dir, command, policy, limits: callLimits(limits), timeoutMs, env, startedAt }),
+      this.#run({ leaseId: lease.lease_id, dir, command, policy, limits: callLimits(limits), receipt, timeoutMs, env, startedAt }),
     );
   }
 
@@ -261,7 +269,7 @@ export class SessionSandboxExecutor {
     return null;
   }
 
-  async #run({ leaseId, dir, command, policy, limits, timeoutMs, env, startedAt }) {
+  async #run({ leaseId, dir, command, policy, limits, receipt, timeoutMs, env, startedAt }) {
     let sandbox;
     try {
       sandbox = await this.#sandbox();
@@ -280,6 +288,7 @@ export class SessionSandboxExecutor {
         policy,
         limits,
         timeoutMs,
+        ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
       });
     } catch (e) {
       if (DEAD_KINDS.has(e.kind)) await this.#lost(sandbox);
@@ -508,13 +517,15 @@ export class SessionSandboxExecutor {
   }
 
   async #checkAssurance(sandbox) {
-    if (!this.requireAssurance) return sandbox;
+    if (!this.requireAssurance && !this.requireReceipts) return sandbox;
     const info = sandbox.bindInfo();
     let refusal = null;
-    if (info.assurance !== this.requireAssurance) {
+    if (this.requireAssurance && info.assurance !== this.requireAssurance) {
       refusal = `backend ${info.backend} (assurance ${info.assurance ?? "unknown"}) is not ${this.requireAssurance}`;
-    } else if (info.enforcing !== true) {
+    } else if (this.requireAssurance && info.enforcing !== true) {
       refusal = `backend ${info.backend} does not report AXIS enforcing`;
+    } else if (this.requireReceipts && info.receipts !== true) {
+      refusal = "the helper does not redeem receipts with the broker";
     }
     if (!refusal) return sandbox;
     await sandbox.close().catch(() => {});
