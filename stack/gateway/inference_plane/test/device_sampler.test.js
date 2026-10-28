@@ -376,3 +376,140 @@ test("a failing read is skipped, not thrown", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("rows carry source; gateway by default", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const a = sampler(sink);
+  const b = sampler(sink, { source: "service" });
+  try {
+    const list = rows(dbPath, "SELECT source, data FROM device_samples ORDER BY id");
+    assert.deepEqual(list.map((r) => r.source), ["gateway", "service"]);
+    assert.equal(JSON.parse(list[1].data).source, "service", "source is in the chain");
+    assertChain(list);
+  } finally {
+    a.stop();
+    b.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("GPU error totals come from the sampled card; none without a GPU", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const seen = [];
+  const errors = (device) => {
+    seen.push(device);
+    return { gpu_ras_ue: 0, gpu_ras_ce: 3, gpu_aer_cor: 5, gpu_aer_nonfatal: 0, gpu_aer_fatal: null };
+  };
+  const withGpu = sampler(sink, { sample: () => ({ ...SAMPLE, device: "/sys/class/drm/card1/device" }), errors });
+  const noGpu = sampler(sink, { sample: () => null, errors });
+  try {
+    const [r, n] = rows(dbPath, "SELECT * FROM device_samples ORDER BY id");
+    assert.deepEqual(seen, ["/sys/class/drm/card1/device"]);
+    assert.equal(r.gpu_ras_ce, 3);
+    assert.equal(r.gpu_aer_cor, 5);
+    assert.equal(r.gpu_aer_fatal, null);
+    for (const c of ["gpu_ras_ue", "gpu_ras_ce", "gpu_aer_cor", "gpu_aer_nonfatal", "gpu_aer_fatal"]) assert.equal(n[c], null, c);
+  } finally {
+    withGpu.stop();
+    noGpu.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("failing error counters leave them NULL and still record the row", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const s = sampler(sink, {
+    sample: () => ({ ...SAMPLE, device: "/x" }),
+    errors: () => { throw new Error("EIO"); },
+  });
+  try {
+    const r = rows(dbPath, "SELECT * FROM device_samples")[0];
+    assert.equal(r.gpu_busy_percent, 42);
+    assert.equal(r.gpu_ras_ce, null);
+  } finally {
+    s.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a health probe, each timed tick records that probe's result", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const states = [
+    { lemonade_up: 1, lemonade_ms: 4.2, lemonade_model: "m", router_up: null, router_ms: null },
+    { lemonade_up: 0, lemonade_ms: null, lemonade_model: null, router_up: null, router_ms: null },
+  ];
+  let last = { lemonade_up: null };
+  let refreshes = 0;
+  const health = { latest: () => last, refresh: async () => { last = states[refreshes++]; return last; } };
+  const s = sampler(sink, { health });
+  try {
+    assert.equal(rows(dbPath, "SELECT COUNT(*) AS n FROM device_samples")[0].n, 0, "first row waits for the probe");
+    await s.settled();
+    const r = rows(dbPath, "SELECT * FROM device_samples")[0];
+    assert.equal(r.lemonade_up, 1);
+    assert.equal(r.lemonade_ms, 4.2);
+    assert.equal(r.lemonade_model, "m");
+    assert.equal(JSON.parse(r.data).lemonade_up, 1);
+    await health.refresh();
+    assert.equal(s.tick(), true);
+    assert.equal(rows(dbPath, "SELECT lemonade_up FROM device_samples ORDER BY id DESC LIMIT 1")[0].lemonade_up, 0);
+  } finally {
+    s.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a probe that rejects still records the row; stop() before it settles records nothing", async () => {
+  const { dir, dbPath, sink } = await tmpLedger();
+  const bad = sampler(sink, { health: { latest: () => ({}), refresh: async () => { throw new Error("boom"); } } });
+  try {
+    await bad.settled();
+    assert.equal(rows(dbPath, "SELECT COUNT(*) AS n FROM device_samples")[0].n, 1);
+  } finally {
+    bad.stop();
+  }
+  let release;
+  const slow = sampler(sink, { health: { latest: () => ({}), refresh: () => new Promise((r) => { release = r; }) } });
+  slow.stop();
+  while (!release) await new Promise((r) => setImmediate(r));
+  release();
+  await slow.settled();
+  try {
+    assert.equal(rows(dbPath, "SELECT COUNT(*) AS n FROM device_samples")[0].n, 1);
+  } finally {
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a ledger from before the new columns is migrated and its chain continues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "device-sampler-"));
+  const dbPath = join(dir, "audit.db");
+  const old = new Database(dbPath);
+  old.exec(`CREATE TABLE device_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT, interval_s REAL,
+    gpu_busy_percent INTEGER, uptime_s INTEGER, lease_id TEXT, campaign_id TEXT, user TEXT, data TEXT NOT NULL)`);
+  old.prepare("INSERT INTO device_samples (time, device_id, interval_s, gpu_busy_percent, data) VALUES (1, 'halo', 30, 7, ?)")
+    .run(JSON.stringify({ time: 1, device_id: "halo", interval_s: 30, gpu_busy_percent: 7, prev_hash: null }));
+  old.close();
+  const sink = new SqliteSink({ dbPath });
+  const s = sampler(sink, { errors: () => ({ gpu_ras_ce: 1 }), sample: () => ({ ...SAMPLE, device: "/x" }) });
+  try {
+    const list = rows(dbPath, "SELECT * FROM device_samples ORDER BY id");
+    assert.equal(list.length, 2);
+    assert.equal(list[0].source, null);
+    assert.equal(list[0].gpu_ras_ce, null);
+    assert.equal(list[1].source, "gateway");
+    assert.equal(list[1].gpu_ras_ce, 1);
+    assert.equal(list[1].mem_used_bytes, 10);
+    assertChain(list);
+  } finally {
+    s.stop();
+    await sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

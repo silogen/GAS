@@ -128,6 +128,8 @@ stack/
   gateway/                  the UNIFIED gateway — THE architecture
     unified_server.js       one daemon: inference (HTTP) + `run` tool (MCP-over-HTTP)
     run_unified.sh          launcher (verifies envelope policy pins, then serves)
+    device_daemon.js        node device sampler run as a user service (platforms/halo/install_service.sh),
+                            so device_samples continue with no gateway running
     mcp.json                example .mcp.json (HTTP transport) for the daemon
     mcp_stdio_bridge.js     adapts a stdio MCP host to the daemon's HTTP /mcp
     outside_mcp.js          outside MCP servers (GAS_MCP_SERVERS): offered through /mcp, definitions screened, calls checked
@@ -162,6 +164,8 @@ stack/
       gpu_metrics.js        APU gpu_metrics table: NPU, CPU power/clock, throttle
       host_metrics.js       /proc + k10temp + statfs: CPU busy/temp, memory, disk, uptime
       device_sampler.js     continuous device_samples ticks (unified daemon)
+      gpu_errors.js         GPU RAS / PCIe AER error totals for device_samples
+      runtime_health.js     Lemonade / router health check per device_samples tick
       test/                 node --test unit tests (routing, cross-plane, OTEL, trace, GPU, device)
   shared/                   plane-agnostic libraries (lease authority, catalog, wallet,
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
@@ -402,7 +406,8 @@ This two-process seam is locked at the code level by
 | `FRONTIER_AUTH_KEY` | `$GATEWAY_KEY` | frontier key; **absent ⇒ frontier decisions serve local (fail-safe)** |
 | `FRONTIER_EXTRA_HEADERS` | `{}` | JSON of extra headers per frontier call. Anthropic-direct: `{"anthropic-version":"2023-06-01"}`. **Some gateways are account-dependent** — a few require extra headers, e.g. `{"anthropic-version":"vertex-2023-10-16","user":"<username>"}`; others need none. If escalation returns 4xx, set these. |
 | `GPU_TELEMETRY` | `on` | `off` stops all amdgpu reads: no `llm.request.gpu` block, and the GPU/NPU/CPU-power columns of `device_samples` are NULL |
-| `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | continuous sampling interval into the `device_samples` table (GPU, NPU, CPU, memory, disk); `0` disables it (see `TELEMETRY_CONTRACT.md` §9) |
+| `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | continuous sampling interval into the `device_samples` table (GPU, NPU, CPU, memory, disk, hardware error totals, runtime health); `0` disables it (see `TELEMETRY_CONTRACT.md` §9) |
+| `RUNTIME_HEALTH` | `on` | `off` stops the per-tick Lemonade / router health check (`lemonade_*`, `router_*` NULL) |
 | `GPU_SYSFS_PATH` | _(auto-discovered)_ | pin the amdgpu card device dir (`/sys/class/drm/cardN/device`) instead of auto-detecting |
 | `LLM_USER` | `$AXIS_USER` | inference-plane user override; same `env`/`os` resolution + `user_source` as the tool plane |
 

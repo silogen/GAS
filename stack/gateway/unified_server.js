@@ -83,6 +83,7 @@ import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
 import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
+import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
 // Held catalog labels an approver can release. unknown_catalog_row is not one.
 const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm"]);
@@ -649,6 +650,7 @@ export function createUnifiedGateway({
 
   const deviceSampler = startDeviceSampler({
     sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),
+    health: createRuntimeHealth({ env }),
   });
 
   // Outside MCP servers reach the harness only through this gateway
