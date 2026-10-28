@@ -501,6 +501,10 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
   $env:SANDBOX_SOCKET = $Pipe
   $env:SANDBOX_PROFILE = "high_assurance"
+  # Claude runs on the host and reaches the gateway over TCP: the Windows
+  # helper has no harness drive or start_harness, and there is no axis-channel.
+  $env:HARNESS_IN_VM = "0"
+  $env:GATEWAY_CHANNEL = "0"
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
     $env:GAS_POLICY_AUTHORITY = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
