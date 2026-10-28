@@ -139,6 +139,35 @@ test("omitted claim with fallbackLease binds the turn envelope, not Investigatio
   assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.omitted);
 });
 
+test("an ordinal from the catalog the model was shown binds by label, not by a renumbered role_id", async () => {
+  const shown = loadCatalogFile(CATALOG_PATH);
+  const raw = JSON.parse(await readFile(CATALOG_PATH, "utf8"));
+  const renumbered = assertCatalog({
+    ...raw,
+    rows: raw.rows.filter((r) => r.label !== "Investigation").map((r, i) => ({ ...r, role_id: i })),
+  });
+  const jev = JSON.parse(await readFile(JEV_PATH, "utf8"));
+  const authorities = decideBroker({ catalog: renumbered, jev }).decisions.map((d) => ({
+    ...d,
+    lease_id: d.label === "Testing" ? "L103" : null,
+  }));
+  assert.equal(authorities.find((a) => a.label === "Testing").role_id, 0);
+  const args = {
+    catalog: shown,
+    catalogAdmit: { skipped: false, authorities },
+    leaseGet: leases(null, LEASE_STATE.ACTIVE),
+    fallbackLease: { lease_id: "TURN-1", envelope: "ReadOnly", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1 },
+  };
+
+  const investigation = resolveRunAuthority({ ...args, claimedRaw: 0 });
+  assert.equal(investigation.derived_lease_id, "TURN-1", "0 was Investigation; it must not land on Testing");
+  assert.equal(investigation.mismatch.reason, AUTHORITY_MISMATCH_REASON.not_minted);
+
+  const testing = resolveRunAuthority({ ...args, claimedRaw: 1 });
+  assert.equal(testing.derived_lease_id, "L103");
+  assert.equal(testing.mismatch, null);
+});
+
 test("no catalog session does not emit a mismatch and does not bind", async () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
   const out = resolveRunAuthority({

@@ -187,9 +187,9 @@ export function resolveRunAuthority({
     });
   }
 
-  const minted = authorities.find(
-    (a) => a.mint && a.lease_id && (a.role_id === parsed.claimed || a.label === row.label),
-  );
+  // By label: a child's role_id is its position in the catalog it was minted
+  // from, which need not be the copy the model was shown.
+  const minted = authorities.find((a) => a.mint && a.lease_id && a.label === row.label);
   if (!minted) {
     return failClosed({
       claimed: parsed.claimed,
