@@ -18,6 +18,9 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 mount -t proc -o nosuid,nodev,noexec proc /proc
 mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+# The runner puts each call that carries limits in a cgroup with them. Without
+# cgroup v2 the guest still boots, and the runner refuses those calls.
+mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup || true
 # Kernels built with CONFIG_DEVTMPFS_MOUNT have already mounted /dev.
 mountpoint -q /dev || mount -t devtmpfs -o nosuid,noexec devtmpfs /dev
 mkdir -p /dev/pts /dev/shm

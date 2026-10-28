@@ -21,7 +21,7 @@ use tokio::{process::Command, time::timeout};
 use crate::{
     backend::{
         accept_runner, bind_private, console_log, internal, write_private, LaunchRequest, Launched,
-        GUEST_WORKSPACE,
+        SocketDir, GUEST_WORKSPACE,
     },
     config::OciConfig,
     HelperError,
@@ -110,7 +110,7 @@ pub async fn launch(
     // The runner deletes the token after reading it, before any tool runs.
     write_private(&run.join("token"), request.token.as_bytes())?;
     let listener_path = run.join("runner.sock");
-    let listener = bind_private(&listener_path)?;
+    let listener = bind_private(&SocketDir::open(&run)?.path("runner.sock"))?;
     let console = console_log(dir)?;
 
     let seed = match request.workspace_source {

@@ -39,6 +39,7 @@ PROXY="$HERE/gateway/inference_plane/server.js"
 AXIS_BIN="${AXIS_BIN:-axis}"
 AXIS_POLICY="${AXIS_POLICY:-/etc/axis/coding-agent.yaml}"
 LEMONADE_PORT="${LEMONADE_PORT:-13305}"
+LEMONADE_HOST="${LEMONADE_HOST:-127.0.0.1}"
 LEMON_MODEL="${LEMON_MODEL:-Qwen3-8B-GGUF}"
 RUN_CC="${RUN_CC:-1}"
 AUDIT_DB="$ART/audit.db"
@@ -106,21 +107,21 @@ export AXIS_USER="${USER:-amd}"
 # --- 2. Lemonade (inference plane) ----------------------------------------
 log "=== Stage 2: Lemonade 7B GGUF on CPU ==="
 LEMON_OUT="$ART/lemonade_boot.txt"
-if LEMONADE_PORT="$LEMONADE_PORT" LEMON_MODEL="$LEMON_MODEL" bash "$HERE/lemonade/run_lemonade.sh" >"$LEMON_OUT" 2>&1; then
+if LEMONADE_HOST="$LEMONADE_HOST" LEMONADE_PORT="$LEMONADE_PORT" LEMON_MODEL="$LEMON_MODEL" bash "$HERE/lemonade/run_lemonade.sh" >"$LEMON_OUT" 2>&1; then
   LEMON_UP=1
   ANTHROPIC_BASE_URL="$(grep -oE 'ANTHROPIC_BASE_URL=.*' "$LEMON_OUT" | tail -1 | cut -d= -f2-)"
 else
   log "WARN: Lemonade failed to start; see $LEMON_OUT (inference-plane steps will be skipped)"
   LEMON_UP=0
 fi
-check "Lemonade server healthy" "[ ${LEMON_UP:-0} -eq 1 ] && curl -sf http://127.0.0.1:$LEMONADE_PORT/api/v1/health >/dev/null 2>&1"
+check "Lemonade server healthy" "[ ${LEMON_UP:-0} -eq 1 ] && curl -sf http://$LEMONADE_HOST:$LEMONADE_PORT/api/v1/health >/dev/null 2>&1"
 
 if [ "${LEMON_UP:-0}" -eq 1 ]; then
   BODY="{\"model\":\"$LEMON_MODEL\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"say ROCM_OK\"}]}"
-  curl -s "http://127.0.0.1:$LEMONADE_PORT/v1/messages" -H 'content-type: application/json' \
+  curl -s "http://$LEMONADE_HOST:$LEMONADE_PORT/v1/messages" -H 'content-type: application/json' \
     -d "$BODY" > "$ART/lemonade_messages_probe.json" 2>/dev/null
   if ! grep -q 'content' "$ART/lemonade_messages_probe.json" 2>/dev/null; then
-    curl -s "http://127.0.0.1:$LEMONADE_PORT/api/v1/chat/completions" -H 'content-type: application/json' \
+    curl -s "http://$LEMONADE_HOST:$LEMONADE_PORT/api/v1/chat/completions" -H 'content-type: application/json' \
       -d "$BODY" > "$ART/lemonade_messages_probe.json" 2>/dev/null
   fi
   check "Lemonade returns a completion (/v1/messages or /api/v1/chat/completions)" "grep -q 'content' '$ART/lemonade_messages_probe.json'"
@@ -163,7 +164,7 @@ if [ "${LEMON_UP:-0}" -eq 1 ]; then
   reset_audit_db
   AXIS_SESSION="$SESS" \
   LEMON_PROXY_PORT="$PROXY_PORT" \
-  LEMON_UPSTREAM="http://127.0.0.1:$LEMONADE_PORT" \
+  LEMON_UPSTREAM="http://$LEMONADE_HOST:$LEMONADE_PORT" \
   AUDIT_DB="$AUDIT_DB" \
   AXIS_TENANT="$AXIS_TENANT" AXIS_USER="$AXIS_USER" \
     node "$PROXY" >"$ART/proxy_boot.txt" 2>&1 &
@@ -232,6 +233,13 @@ if [ "${RUN_CC:-1}" -eq 1 ] && [ "${LEMON_UP:-0}" -eq 1 ] && command -v claude >
   reset_audit_db
   export AUDIT_DB
   export AXIS_SESSION="${AXIS_SESSION:-cc-itest-functional}"
+  # A user-level ~/.claude/settings.json "env" block outranks ANTHROPIC_BASE_URL
+  # and would send these calls to that upstream instead of Lemonade.
+  export CLAUDE_CONFIG_DIR="$ART/claude-config"
+  mkdir -p "$CLAUDE_CONFIG_DIR"
+  # Claude Code aborts and retries a request after 10 min; a ~10k-token prompt on
+  # a CPU-only 8B takes longer than that, so it would never complete.
+  export API_TIMEOUT_MS="${API_TIMEOUT_MS:-3600000}"
   GATING_WORKDIR="$ART/gating_workspace"
   mkdir -p "$GATING_WORKDIR"
   GATING_AUDIT="$ART/gating-audit.db"
@@ -243,7 +251,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && [ "${LEMON_UP:-0}" -eq 1 ] && command -v claude >
 EOF
   # Abort evidence lands on the functional AUDIT_DB / AXIS_SESSION, not the throwaway gating DB.
   if ! AUDIT_DB="$AUDIT_DB" AXIS_SESSION="$AXIS_SESSION" \
-      ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:$LEMONADE_PORT}" \
+      ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://$LEMONADE_HOST:$LEMONADE_PORT}" \
       ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-lemonade-local}" \
       ANTHROPIC_DEFAULT_OPUS_MODEL="$LEMON_MODEL" \
       ANTHROPIC_DEFAULT_SONNET_MODEL="$LEMON_MODEL" \
@@ -276,12 +284,12 @@ EOF
     "ATTESTATION_CHOKEPOINT": "verified",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
 EOF
-      ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:$LEMONADE_PORT}" \
+      ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://$LEMONADE_HOST:$LEMONADE_PORT}" \
       ANTHROPIC_AUTH_TOKEN="lemonade-local" \
       ANTHROPIC_DEFAULT_OPUS_MODEL="$LEMON_MODEL" \
       ANTHROPIC_DEFAULT_SONNET_MODEL="$LEMON_MODEL" \
       ANTHROPIC_DEFAULT_HAIKU_MODEL="$LEMON_MODEL" \
-        bash "$HERE/scripts/wrap_agent_axis.sh" timeout 1200 claude -p 'Use the run tool to execute exactly: uname -a && echo ROCM_OK. Then stop.' \
+        bash "$HERE/scripts/wrap_agent_axis.sh" timeout "${CC_TIMEOUT:-1200}" claude -p 'Use the run tool to execute exactly: uname -a && echo ROCM_OK. Then stop.' \
           --mcp-config "$ART/.mcp.json" \
           --allowedTools "$AXIS_ALLOWED_TOOLS" \
           --disallowedTools "$AXIS_DISALLOWED_TOOLS" \

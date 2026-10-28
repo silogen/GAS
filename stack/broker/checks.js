@@ -1,0 +1,200 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// What the broker answers the principals that act after admission. The
+// sandbox helper redeems a run receipt right before it execs; the credential
+// proxy asks whether a ticket is backed by a live export or grant; the file
+// hop asks the same before it writes. Each answer is read from the ledger at
+// the time of asking, so a lease revoked after admission stops the exec, the
+// push or the write.
+
+import { egressHasAudience } from "../shared/catalog.js";
+import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
+import {
+  ENVELOPE,
+  selectPolicyForEnvelope,
+  verifyEnvelopePolicyDigest,
+} from "../shared/envelope_policy.js";
+import { LEASE_STATE } from "../shared/lease_authority.js";
+import { safeLeaseId } from "../shared/state_namespace.js";
+
+// Covers a first call that boots the sandbox and imports a large lease
+// directory between admission and exec.
+export const DEFAULT_RECEIPT_TTL_S = 900;
+
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+const MAX_LINEAGE_DEPTH = 32;
+
+function refuse(reason) {
+  return { ok: false, reason };
+}
+
+/** The lease row, refused unless it and every ancestor are ACTIVE. */
+export function liveLease(sink, lease_id) {
+  const store = sink.leases?.();
+  if (!store) return { ok: false, reason: "store_unavailable", row: null };
+  const row = lease_id ? store.get(String(lease_id)) ?? null : null;
+  if (!row) return { ok: false, reason: "unknown_lease", row: null };
+  let at = row;
+  for (let depth = 0; ; depth += 1) {
+    if (at.state !== LEASE_STATE.ACTIVE) {
+      return { ok: false, reason: at === row ? "lease_not_active" : "parent_not_active", row };
+    }
+    if (!at.parent_lease_id) return { ok: true, reason: null, row };
+    if (depth >= MAX_LINEAGE_DEPTH) return { ok: false, reason: "lineage_too_deep", row };
+    at = store.get(at.parent_lease_id) ?? null;
+    if (!at) return { ok: false, reason: "parent_not_active", row };
+  }
+}
+
+/**
+ * The policy digests a lease may run under: the policy its envelope selects
+ * (and the digest minted on it) and the ReadOnly floor every call may fall
+ * back to. A lease without an envelope (the work-root) is entitled to
+ * ReadOnly only, never a process-wide AXIS_POLICY. Paths and pins are this
+ * process's own.
+ */
+export function entitledPolicyDigests(lease, env = process.env) {
+  const out = new Set();
+  const add = (digest) => {
+    if (typeof digest === "string" && DIGEST.test(digest)) out.add(digest);
+  };
+  const floor = verifyEnvelopePolicyDigest(ENVELOPE.ReadOnly, env);
+  if (floor.ok) add(floor.actual);
+  if (lease?.envelope) {
+    add(lease.policy_digest);
+    add(selectPolicyForEnvelope(lease.envelope, env).policyDigest);
+  }
+  return out;
+}
+
+/**
+ * The helper's redeem, right before exec. The receipt must exist, be unspent
+ * and fresh, belong to the sandbox's session, name the lease whose directory
+ * the call runs in, be at the epoch it was admitted at with the lease chain
+ * still ACTIVE, and the policy the helper is about to send must be one the
+ * lease is entitled to. Spending it, recording the policy, and the
+ * axis.receipt.redeemed event are one write.
+ */
+export function redeemReceipt(
+  sink,
+  { command_id, session, lease_id, policy_sha256 } = {},
+  { env = process.env, ttlS = DEFAULT_RECEIPT_TTL_S, now = Date.now() / 1000 } = {},
+) {
+  const cid = typeof command_id === "string" ? command_id : "";
+  const sid = typeof session === "string" ? session : "";
+  const lid = safeLeaseId(lease_id);
+  const digest = String(policy_sha256 || "").toLowerCase();
+  if (!cid || !sid || !lid) return refuse("invalid_receipt");
+  if (!DIGEST.test(digest)) return refuse("policy_unpinned");
+  const out = sink.runInWriteTx(() => {
+    const handle = sink.receiptHandle(cid);
+    if (!handle) return refuse("unknown_receipt");
+    if (handle.session !== sid) return refuse("wrong_session");
+    if (handle.redeemed_at != null) return refuse("receipt_spent");
+    if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
+    if (handle.lease_id !== lid) return refuse("wrong_lease");
+    const live = liveLease(sink, lid);
+    if (!live.ok) return refuse(live.reason);
+    if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
+    if (!entitledPolicyDigests(live.row, env).has(digest)) return refuse("policy_not_entitled");
+    if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
+      return refuse("receipt_spent");
+    }
+    sink.insertEvent({
+      event: "axis.receipt.redeemed",
+      time: now,
+      identity: { session: sid },
+      command_id: cid,
+      handle_id: handle.handle_id,
+      lease_id: lid,
+      lease_epoch: handle.lease_epoch,
+      policy_digest: digest,
+    });
+    return { ok: true, reason: null, lease_id: lid, envelope: live.row.envelope ?? null, policy_digest: digest };
+  });
+  return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
+}
+
+/**
+ * The credential proxy's question before it issues a ticket.
+ *   fetch: the asking run (command_id) was admitted under a lease that is
+ *     still ACTIVE and has github egress, and its campaign has one frozen
+ *     publish export from a different lease that is still ACTIVE. The fetch
+ *     reads the dest tip the grant will bind, so there is no grant yet; the
+ *     ticket it gets can only fetch.
+ *   push: the grant for command_id exists, is unspent and unexpired, and its
+ *     publish and writer leases are ACTIVE. The scope returned is what the
+ *     push must be: repo, ref, old tip and new commit.
+ */
+export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { now = Date.now() / 1000 } = {}) {
+  const cid = typeof command_id === "string" ? command_id : "";
+  if (!cid) return refuse("invalid_scope");
+  if (purpose === "fetch") {
+    const handle = sink.receiptHandle(cid);
+    if (!handle) return refuse("unknown_receipt");
+    const run = liveLease(sink, handle.lease_id);
+    if (!run.ok) return refuse(run.reason);
+    if (!egressHasAudience(run.row.egress, "github")) return refuse("no_github_egress");
+    const campaign = run.row.campaign_id || run.row.lease_id;
+    if (campaign_id != null && campaign_id !== campaign) return refuse("wrong_campaign");
+    const frozen = sink.campaignPublishExport(campaign);
+    if (!frozen?.ok) return refuse(frozen?.reason || "no_export");
+    if (frozen.writer_lease_id === handle.lease_id) return refuse("writer_is_publisher");
+    const writer = liveLease(sink, frozen.writer_lease_id);
+    if (!writer.ok) return refuse(`writer_${writer.reason}`);
+    return { ok: true, reason: null, scope: { purpose: "fetch", command_id: cid, campaign_id: campaign } };
+  }
+  if (purpose === "push") {
+    const grant = sink.publishGrant(cid);
+    if (!grant) return refuse("unknown_grant");
+    if ((grant.effect_type || EFFECT_TYPE.gitPush) !== EFFECT_TYPE.gitPush) return refuse("not_a_push_grant");
+    if (grant.consumed_at) return refuse("grant_spent");
+    if (grantExpired(grant, now)) return refuse("grant_expired");
+    const publisher = liveLease(sink, grant.publish_lease_id);
+    if (!publisher.ok) return refuse(publisher.reason);
+    const writer = liveLease(sink, grant.writer_lease_id);
+    if (!writer.ok) return refuse(`writer_${writer.reason}`);
+    return {
+      ok: true,
+      reason: null,
+      scope: {
+        purpose: "push",
+        command_id: cid,
+        repo: grant.repo,
+        ref: grant.ref,
+        precondition: grant.precondition,
+        commit_sha: grant.commit_sha,
+      },
+    };
+  }
+  return refuse("invalid_scope");
+}
+
+/**
+ * The file hop's question before it writes: a file grant for exactly this
+ * slot, path and from -> to, with its publish and writer leases ACTIVE.
+ * An apply also needs it unspent and unexpired; a resolve finishes an apply
+ * of the same grant that already started.
+ */
+export function checkFileGrant(
+  sink,
+  { grant_id, slot, path, from, to, resolve: finishing = false } = {},
+  { now = Date.now() / 1000 } = {},
+) {
+  const grant = typeof grant_id === "string" && grant_id ? sink.publishGrantById(grant_id) : null;
+  if (!grant) return refuse("unknown_grant");
+  if (grant.effect_type !== EFFECT_TYPE.fileWrite) return refuse("not_a_file_grant");
+  if (grant.dest?.slot !== slot || grant.dest?.path !== path) return refuse("grant_mismatch");
+  if (grant.precondition !== from || grant.effect_id !== to) return refuse("grant_mismatch");
+  if (!finishing) {
+    if (grant.consumed_at) return refuse("grant_spent");
+    if (grantExpired(grant, now)) return refuse("grant_expired");
+  }
+  const publisher = liveLease(sink, grant.publish_lease_id);
+  if (!publisher.ok) return refuse(publisher.reason);
+  const writer = liveLease(sink, grant.writer_lease_id);
+  if (!writer.ok) return refuse(`writer_${writer.reason}`);
+  return { ok: true, reason: null };
+}

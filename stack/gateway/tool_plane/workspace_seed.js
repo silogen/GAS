@@ -1,0 +1,274 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// A turn's lease starts with its work's files.
+//
+// Every turn mints a child lease under the work-root, and every lease runs in
+// its own directory below the state root. Before the first call of a turn
+// lease, that directory is filled with a copy of the work head: the directory
+// of the work's last seeded turn lease or, before the first one, the
+// work-root's own. A head the session sandbox ran is synced back first, and
+// released: a turn's lease does not run again once the next turn's has.
+//
+// The copy is files and directories only. Nothing is linked, so revoking or
+// deleting one lease's directory leaves the others; no symlink is followed;
+// inbox/ (envelopes addressed to that one lease) and tmp/ stay behind. A
+// directory that already holds files is never seeded. The new lease keeps its
+// own envelope policy: a ReadOnly lease can read the copy, not change it.
+//
+// Works never mix. The head is looked up by the target's root as the lease
+// authority stores it, and both leases must walk parent_lease_id to that same
+// root. A head outside the target's work, or one that is not ACTIVE and was
+// not retired by this session at a turn boundary, seeds nothing. Neither does
+// a head the sandbox ran that did not sync back. AXIS_NEW_WORK mints a new
+// root, whose work has no head.
+//
+// The head pointer lives in `<state root>.heads/`, beside the state root and
+// never inside a lease directory, so no sandbox sees or syncs it. It only
+// names a candidate; the checks above decide. axis.workspace_seed records each
+// seed: the source lease and a digest of the copied names, sizes and content
+// hashes, never content.
+
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+
+import { LEASE_STATE } from "../../shared/lease_authority.js";
+import { safeLeaseId, workspacePath } from "../../shared/state_namespace.js";
+
+/** Top-level names of a lease directory that a seed never copies. */
+export const SEED_SKIP = ["inbox", "tmp"];
+
+export function headsDir(stateRoot) {
+  return `${resolve(stateRoot)}.heads`;
+}
+
+/** The lease the work rooted at `rootId` was last seeded into, or null. */
+export function readHead(stateRoot, rootId) {
+  const id = safeLeaseId(rootId);
+  if (!id) return null;
+  try {
+    return safeLeaseId(JSON.parse(readFileSync(join(headsDir(stateRoot), `${id}.json`), "utf8")).lease_id);
+  } catch {
+    return null;
+  }
+}
+
+export function writeHead(stateRoot, rootId, leaseId) {
+  const id = safeLeaseId(rootId);
+  const head = safeLeaseId(leaseId);
+  if (!id || !head) return false;
+  const dir = headsDir(stateRoot);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `${id}.json`);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ lease_id: head, at: Date.now() / 1000 })}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+  return true;
+}
+
+/** The root `id` walks to through parent_lease_id; null when a row is
+ *  missing or the chain loops. */
+export function rootOf(get, id) {
+  const seen = new Set();
+  let row = get(id);
+  while (row?.parent_lease_id) {
+    if (seen.has(row.lease_id)) return null;
+    seen.add(row.lease_id);
+    row = get(row.parent_lease_id);
+  }
+  return row?.lease_id ?? null;
+}
+
+/** True when nothing but directories (and inbox/) is below `dir`, or it does
+ *  not exist: a lease that has not worked yet. */
+export function holdsNoWork(dir) {
+  const walk = (rel) => {
+    let entries;
+    try {
+      entries = readdirSync(join(dir, rel), { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      if (!rel && entry.name === "inbox") continue;
+      if (!entry.isDirectory()) return false;
+      if (!walk(rel ? `${rel}/${entry.name}` : entry.name)) return false;
+    }
+    return true;
+  };
+  return walk("");
+}
+
+function fileDigest(path) {
+  const hash = createHash("sha256");
+  const buf = Buffer.alloc(1 << 20);
+  const fd = openSync(path, "r");
+  try {
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) hash.update(buf.subarray(0, n));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+/**
+ * Copies the regular files and directories below `src` into `dst`, top-level
+ * `skip` names excepted, never following a link. Returns the counts, what was
+ * left out, and a digest of the copy (relative names, sizes, content hashes).
+ * On failure what it copied is removed again.
+ */
+export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
+  const hash = createHash("sha256");
+  const out = { files: 0, bytes: 0, skipped: [] };
+  const created = [];
+  const walk = (rel) => {
+    for (const entry of readdirSync(join(src, rel), { withFileTypes: true }).sort(byName)) {
+      if (!rel && skip.includes(entry.name)) continue;
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      const from = join(src, child);
+      const to = join(dst, child);
+      const st = lstatSync(from);
+      if (st.isDirectory()) {
+        mkdirSync(to, { recursive: true });
+        if (!rel) created.push(to);
+        hash.update(`d ${child}\n`);
+        walk(child);
+      } else if (st.isFile()) {
+        copyFileSync(from, to, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+        if (!rel) created.push(to);
+        hash.update(`f ${child} ${st.size} ${fileDigest(to)}\n`);
+        out.files += 1;
+        out.bytes += st.size;
+      } else {
+        out.skipped.push(`${child} (${st.isSymbolicLink() ? "symlink" : "not a regular file"})`);
+      }
+    }
+  };
+  mkdirSync(dst, { recursive: true });
+  try {
+    walk("");
+  } catch (e) {
+    for (const path of created) rmSync(path, { recursive: true, force: true });
+    throw e;
+  }
+  return { ...out, digest: `sha256:${hash.digest("hex")}` };
+}
+
+/**
+ * Seeds each turn lease's directory once, before its first call.
+ *
+ * @param {{ sink: object, stateRoot: string,
+ *   executor?: { settle: (leaseId: string, o?: { reason?: string }) =>
+ *     Promise<{ current: boolean, inSandbox: boolean, error?: string }> } | null,
+ *   record?: (identity: object, seed: object) => void,
+ *   log?: (...a: unknown[]) => void }} opts
+ *   executor is the session sandbox (null with host AXIS, whose lease
+ *   directories are the host's); record writes axis.workspace_seed.
+ */
+export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {} }) {
+  const retired = new Set();
+  const seeded = new Map();
+  const get = (id) => {
+    try {
+      return sink?.leases?.()?.get?.(id) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  /** Why `head` may not seed a lease of the work rooted at `root`, or null. */
+  function refusal(head, root) {
+    const row = get(head);
+    if (!row) return "unknown_source";
+    if (rootOf(get, head) !== root || (row.campaign_id && row.campaign_id !== root)) return "cross_work";
+    if (row.state === LEASE_STATE.ACTIVE) return null;
+    return head !== root && retired.has(head) ? null : "source_not_active";
+  }
+
+  async function seed(identity, target) {
+    const row = get(target);
+    // A root runs in its own directory, which outlives its sessions.
+    if (!row?.parent_lease_id) return null;
+    const root = rootOf(get, target);
+    if (!root || (row.campaign_id && row.campaign_id !== root)) return null;
+    const dst = workspacePath(stateRoot, target);
+    if (!dst || !holdsNoWork(dst)) return null;
+    const pointed = readHead(stateRoot, root);
+    const head = pointed && pointed !== target ? pointed : root;
+    const seedRecord = { lease_id: target, source_lease_id: head, source_synced: null };
+    const refused = refusal(head, root);
+    if (refused) {
+      seedRecord.refused = refused;
+    } else {
+      const settled = executor ? await executor.settle(head, { reason: "turn_end" }) : { current: true, inSandbox: false };
+      if (settled.inSandbox) seedRecord.source_synced = settled.current;
+      if (!settled.current) {
+        seedRecord.refused = "source_not_synced";
+        seedRecord.sync_error = settled.error ?? null;
+      } else {
+        const src = workspacePath(stateRoot, head);
+        if (holdsNoWork(src)) {
+          if (head === root && !pointed) seedRecord.source_lease_id = null;
+        } else {
+          try {
+            Object.assign(seedRecord, copyWorkTree(src, dst));
+          } catch (e) {
+            seedRecord.refused = "copy_failed";
+            log(`workspace seed copy ${head} -> ${target}: ${e.message}`);
+          }
+        }
+      }
+    }
+    try {
+      writeHead(stateRoot, root, target);
+    } catch (e) {
+      log(`workspace head of ${root}: ${e.message}`);
+    }
+    if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
+    try {
+      record(identity, seedRecord);
+    } catch (e) {
+      log(`workspace seed record for ${target}: ${e.message}`);
+    }
+    return seedRecord;
+  }
+
+  return {
+    /** This session retired `leaseId` at a turn boundary: it stays a head. */
+    retired(leaseId) {
+      if (leaseId) retired.add(leaseId);
+    },
+    /** Seeds the call's lease once; every call of that lease waits for it. */
+    ensure(identity) {
+      const target = safeLeaseId(identity?.lineage?.lease_id);
+      if (!target) return Promise.resolve(null);
+      if (!seeded.has(target)) {
+        seeded.set(
+          target,
+          seed(identity, target).catch((e) => {
+            log(`workspace seed for ${target}: ${e.message}`);
+            return null;
+          }),
+        );
+      }
+      return seeded.get(target);
+    },
+  };
+}

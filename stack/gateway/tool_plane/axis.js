@@ -14,6 +14,7 @@
 // unit tests can inject a fake execFile.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 
 /** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
  *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
@@ -31,7 +32,6 @@ export const SANDBOX_ENV_ALLOW = [
   "TMPDIR",
   "TMP",
   "TEMP",
-  "AXIS_DEPLOY",
 ];
 
 function splitEnvList(raw) {
@@ -75,23 +75,38 @@ export function ulimitPrefix(env = process.env) {
  *  `bash -c` (not `-lc`) so the sandbox doesn't trip on profile scripts the
  *  landlock policy forbids. */
 export function buildAxisArgv({ axisBin, policy, command, env }) {
-  const wrapped = ulimitPrefix(env) + command;
+  const e = env ?? process.env;
+  const wrapped = ulimitPrefix(e) + command;
+  // This AXIS CLI talks to axisd first. `axis run` then waits for Ctrl+C.
+  // A dead --socket forces standalone: Landlock the command, exit with it.
+  const socket = String(e.AXIS_SOCKET || "").trim();
+  if (socket) {
+    return [axisBin, "--socket", socket, "run", "--policy", policy, "--", "bash", "-c", wrapped];
+  }
   return [axisBin, "run", "--policy", policy, "--", "bash", "-c", wrapped];
+}
+
+/** `argv` started in the cgroup whose cgroup.procs is `procs`: the shell joins
+ *  it, then execs, so the process and everything it forks start there. */
+export function inCgroup(argv, procs) {
+  return ["/bin/sh", "-c", 'echo $$ > "$0" && exec "$@"', procs, ...argv];
 }
 
 /** Run `command` inside AXIS, capturing stdout/stderr/exit. `execFileImpl` is
  *  injectable for tests; defaults to node's execFile. Both streams are run
- *  through stripAxisLogs to leave only the command's real output. */
+ *  through stripAxisLogs to leave only the command's real output. With
+ *  `cgroupProcs`, AXIS starts in that cgroup (a lease's, lease_cgroups.js). */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000 },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, signal, cgroupProcs = null },
   execFileImpl = execFile,
 ) {
-  const [bin, ...args] = buildAxisArgv({
+  const argv = buildAxisArgv({
     axisBin,
     policy,
     command,
     env: ulimitEnv || env || {},
   });
+  const [bin, ...args] = cgroupProcs ? inCgroup(argv, cgroupProcs) : argv;
   const startedAt = Date.now();
   return new Promise((resolve) => {
     const opts = {
@@ -99,6 +114,7 @@ export function runInSandbox(
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       env: sandboxEnvAllowlist(env || {}),
+      ...(signal ? { signal } : {}),
     };
     execFileImpl(
       bin,
@@ -142,13 +158,33 @@ export function stripAxisLogs(stderr) {
     .trim();
 }
 
-/** Format a sandbox result into the text returned to the agent. */
-export function formatToolResult({ code, stdout, stderr, timedOut }) {
-  const parts = [];
-  if (stdout) parts.push(stdout.trimEnd());
-  if (stderr) parts.push(`[stderr]\n${stderr.trimEnd()}`);
+export function sha256Text(s) {
+  return createHash("sha256").update(String(s ?? ""), "utf8").digest("hex");
+}
+
+/** Format a sandbox result for model context. By default the output itself.
+ *  With bodies false (a call bound to a catalog child, whose output must not
+ *  reach the conversation its siblings share): exit, duration, hashes only. */
+export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, files } = {}, { bodies = true } = {}) {
+  if (bodies) {
+    const out = [];
+    if (stdout) out.push(stdout.trimEnd());
+    if (stderr) out.push(`[stderr]\n${stderr.trimEnd()}`);
+    if (timedOut) out.push("[command timed out]");
+    out.push(`[exit ${code}]`);
+    return out.join("\n");
+  }
+  const parts = [`[exit ${code ?? ""}]`];
+  if (durationMs != null) parts.push(`[duration_ms ${durationMs}]`);
   if (timedOut) parts.push("[command timed out]");
-  parts.push(`[exit ${code}]`);
+  parts.push(`[stdout_sha256 ${sha256Text(stdout)}]`);
+  parts.push(`[stderr_sha256 ${sha256Text(stderr)}]`);
+  if (Array.isArray(files)) {
+    for (const f of files) {
+      if (!f?.path || !f.sha256) continue;
+      parts.push(`[file ${f.path} sha256 ${f.sha256}]`);
+    }
+  }
   return parts.join("\n");
 }
 
@@ -174,7 +210,7 @@ export function redactCommand(command) {
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+):([^\s/@'"]+)@/gi, "$1:<redacted>@")
     // Known provider key shapes, wherever they appear in the command:
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "<redacted-aws-key>")
-    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "<redacted-github-token>")
+    .replace(/\bgh[pousr]_[A-Za-z0-9._-]{20,}\b/g, "<redacted-github-token>")
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "<redacted-github-token>")
     .replace(/\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, "<redacted-anthropic-key>")
     .replace(/\bsk-[A-Za-z0-9]{20,}\b/g, "<redacted-openai-key>")

@@ -1,0 +1,379 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Package guest boots the unmodified GAS guest (kernel, rootfs,
+// sandbox-runner, AXIS) under OpenVMM and speaks the runner protocol of
+// sandbox-protocol/src/runner.rs to it over OpenVMM's hybrid vsock.
+package guest
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Workspace is where the runner mounts the session workspace disk.
+const Workspace = "/work/session"
+
+// runnerPort is the vsock port sandbox-runner dials (sandbox-protocol RUNNER_PORT).
+const runnerPort = 10240
+
+// Image is the shared, read-only part of every VM.
+type Image struct {
+	OpenVMM   string // openvmm.exe
+	Kernel    string // vmlinux
+	Rootfs    string // rootfs.ext4, attached read-only
+	Workspace string // empty ext4 template, copied per VM
+	Mem       string // e.g. "1G"
+	VCPUs     int
+	// DenseDisk copies the workspace template byte for byte (for comparison).
+	DenseDisk bool
+}
+
+// ImageIn returns the image laid out as the experiment ships it in dir.
+func ImageIn(dir string) Image {
+	return Image{
+		OpenVMM:   filepath.Join(dir, "openvmm.exe"),
+		Kernel:    filepath.Join(dir, "vmlinux-6.18"),
+		Rootfs:    filepath.Join(dir, "rootfs.ext4"),
+		Workspace: filepath.Join(dir, "workspace.ext4"),
+		Mem:       "1G",
+		VCPUs:     2,
+	}
+}
+
+// Enforcement mirrors sandbox-protocol EnforcementReport.
+type Enforcement struct {
+	Probed        bool     `json:"probed"`
+	CanaryBlocked bool     `json:"canary_blocked"`
+	Degraded      []string `json:"degraded"`
+	AxisSHA256    string   `json:"axis_sha256"`
+	PolicySHA256  string   `json:"policy_sha256"`
+	Detail        string   `json:"detail,omitempty"`
+}
+
+// Enforcing matches EnforcementReport::enforcing.
+func (e Enforcement) Enforcing() bool {
+	return e.Probed && e.CanaryBlocked && len(e.Degraded) == 0
+}
+
+// Exec is the runner's Executed response.
+type Exec struct {
+	ExitCode   int      `json:"exit_code"`
+	Stdout     string   `json:"stdout"`
+	Stderr     string   `json:"stderr"`
+	Degraded   []string `json:"degraded"`
+	DurationMs uint64   `json:"duration_ms"`
+}
+
+// Limits mirrors sandbox-protocol CallLimits: the runner puts the call in a
+// cgroup with them and refuses a call it cannot limit.
+type Limits struct {
+	Tasks     uint32 `json:"tasks"`
+	MemoryMB  uint64 `json:"memory_mb"`
+	CPUMillis uint32 `json:"cpu_millis"`
+}
+
+// RunnerError is an Error response from the runner; Kind is a
+// sandbox-protocol RunnerErrorKind ("timed_out", "invalid_request", ...).
+type RunnerError struct {
+	Kind    string `json:"kind"`
+	Message string `json:"message"`
+}
+
+func (e *RunnerError) Error() string { return "runner " + e.Kind + ": " + e.Message }
+
+// reply is the envelope common to every runner response.
+type reply struct {
+	Status string       `json:"status"`
+	Error  *RunnerError `json:"error"`
+}
+
+func (r reply) check(want string) error {
+	if r.Status == want {
+		return nil
+	}
+	if r.Status == "error" && r.Error != nil {
+		return r.Error
+	}
+	return fmt.Errorf("runner answered %q, want %q", r.Status, want)
+}
+
+// Guest is one booted VM whose runner has connected and proved enforcement.
+// Its methods serialize requests: the runner channel carries one at a time.
+type Guest struct {
+	Enforcement Enforcement
+	DiskMs      float64
+	BootMs      float64
+
+	mu      sync.Mutex
+	conn    net.Conn
+	r       *bufio.Reader
+	seq     int
+	broken  bool
+	cleanup func()
+}
+
+// Boot starts a VM in vmDir (created, and removed again by Close). AF_UNIX
+// paths are capped at 108 bytes on Windows too and OpenVMM appends a 45-byte
+// port suffix to the vsock base, so vmDir must be short.
+func Boot(img Image, vmDir string) (g *Guest, err error) {
+	if n := len(filepath.Join(vmDir, "vsock")) + 45; n > 107 {
+		return nil, fmt.Errorf("vsock path would be %d bytes; AF_UNIX allows 107", n)
+	}
+	os.RemoveAll(vmDir)
+	if err := os.MkdirAll(vmDir, 0o755); err != nil {
+		return nil, err
+	}
+	var cleanups []func()
+	cleanup := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	cleanups = append(cleanups, func() { removeDir(vmDir) })
+	defer func() {
+		if err != nil {
+			cleanup()
+		}
+	}()
+
+	tDisk := time.Now()
+	copyDisk := copySparse
+	if img.DenseDisk {
+		copyDisk = copyDense
+	}
+	if err := copyDisk(img.Workspace, filepath.Join(vmDir, "workspace.ext4")); err != nil {
+		return nil, fmt.Errorf("workspace disk: %w", err)
+	}
+	tok := make([]byte, 32)
+	if _, err := rand.Read(tok); err != nil {
+		return nil, err
+	}
+	token := hex.EncodeToString(tok)
+	tokenImg := make([]byte, 4096)
+	copy(tokenImg, fmt.Sprintf("%s\n%d\n", token, time.Now().Unix()))
+	if err := os.WriteFile(filepath.Join(vmDir, "token.img"), tokenImg, 0o644); err != nil {
+		return nil, err
+	}
+	diskMs := ms(time.Since(tDisk))
+
+	base := filepath.Join(vmDir, "vsock")
+	ln, err := net.Listen("unix", fmt.Sprintf("%s_%08x-facb-11e6-bd58-64006a7986d3", base, runnerPort))
+	if err != nil {
+		return nil, fmt.Errorf("listen: %w", err)
+	}
+	cleanups = append(cleanups, func() { ln.Close() })
+	args := []string{"-k", img.Kernel,
+		"-c", "console=ttyS0 reboot=k panic=-1 quiet ro root=/dev/vda init=/sbin/sandbox-init i8042.noaux i8042.nomux i8042.dumbkbd",
+		"-m", img.Mem, "-p", fmt.Sprint(img.VCPUs), "--no-vmbus", "--com1", "file=" + filepath.Join(vmDir, "com1.log"),
+		"--pcie-root-complex", "rc0",
+		"--pcie-root-port", "rc0:rp0", "--pcie-root-port", "rc0:rp1", "--pcie-root-port", "rc0:rp2", "--pcie-root-port", "rc0:rp3",
+		"--virtio-blk", "file:" + img.Rootfs + ",ro,pcie_port=rp0",
+		"--virtio-blk", "file:" + filepath.Join(vmDir, "workspace.ext4") + ",pcie_port=rp1",
+		"--virtio-blk", "file:" + filepath.Join(vmDir, "token.img") + ",ro,pcie_port=rp2",
+		"--virtio-vsock-bus", "pcie:rp3", "--virtio-vsock-path", base}
+	tBoot := time.Now()
+	vm := exec.Command(img.OpenVMM, args...)
+	logf, err := os.Create(filepath.Join(vmDir, "ovmm.out"))
+	if err != nil {
+		return nil, err
+	}
+	vm.Stdout, vm.Stderr = logf, logf
+	stopVM, err := startContained(vm)
+	if err != nil {
+		logf.Close()
+		return nil, fmt.Errorf("openvmm: %w", err)
+	}
+	cleanups = append(cleanups, func() { stopVM(); logf.Close() })
+
+	type accepted struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan accepted, 1)
+	go func() { c, err := ln.Accept(); ch <- accepted{c, err} }()
+	var conn net.Conn
+	select {
+	case a := <-ch:
+		if a.err != nil {
+			return nil, fmt.Errorf("accept: %w", a.err)
+		}
+		conn = a.c
+	case <-time.After(60 * time.Second):
+		return nil, errors.New("runner did not connect in 60 s")
+	}
+	cleanups = append(cleanups, func() { conn.Close() })
+	r := bufio.NewReaderSize(conn, 1<<20)
+	var hello struct {
+		Token       string      `json:"token"`
+		Enforcement Enforcement `json:"enforcement"`
+	}
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if err := readJSON(r, &hello); err != nil {
+		return nil, fmt.Errorf("hello: %w", err)
+	}
+	conn.SetReadDeadline(time.Time{})
+	if hello.Token != token {
+		return nil, errors.New("runner hello carries the wrong token")
+	}
+	if !hello.Enforcement.Enforcing() {
+		return nil, fmt.Errorf("runner not enforcing: %+v", hello.Enforcement)
+	}
+	return &Guest{Enforcement: hello.Enforcement, DiskMs: diskMs, BootMs: ms(time.Since(tBoot)),
+		conn: conn, r: r, cleanup: cleanup}, nil
+}
+
+// Exec runs argv in the guest under AXIS with policy (empty: the runner's default).
+func (g *Guest) Exec(argv []string, cwd string, env map[string]string, timeout time.Duration, policy string, limits *Limits) (Exec, error) {
+	if env == nil {
+		env = map[string]string{}
+	}
+	req := map[string]any{"operation": "exec", "argv": argv, "cwd": cwd, "env": env, "timeout_ms": timeout.Milliseconds()}
+	if policy != "" {
+		req["policy"] = policy
+	}
+	if limits != nil {
+		req["limits"] = limits
+	}
+	var out struct {
+		Exec
+		reply
+	}
+	err := g.roundTrip(req, nil, timeout+30*time.Second, func(r *bufio.Reader) error { return readJSON(r, &out) })
+	if err != nil {
+		return Exec{}, err
+	}
+	if err := out.check("executed"); err != nil {
+		return Exec{}, err
+	}
+	return out.Exec, nil
+}
+
+// Import extracts a tar into Workspace/dest.
+func (g *Guest) Import(dest string, archive []byte) (files uint64, err error) {
+	var out struct {
+		reply
+		Files uint64 `json:"files"`
+	}
+	req := map[string]any{"operation": "import", "dest": dest, "bytes": len(archive)}
+	err = g.roundTrip(req, archive, 5*time.Minute, func(r *bufio.Reader) error { return readJSON(r, &out) })
+	if err != nil {
+		return 0, err
+	}
+	if err := out.check("imported"); err != nil {
+		return 0, err
+	}
+	return out.Files, nil
+}
+
+// Export returns a tar of Workspace/path (the whole workspace if path is empty).
+func (g *Guest) Export(path string, maxBytes int64) ([]byte, error) {
+	req := map[string]any{"operation": "export", "max_bytes": maxBytes}
+	if path != "" {
+		req["path"] = path
+	}
+	var body []byte
+	err := g.roundTrip(req, nil, 5*time.Minute, func(r *bufio.Reader) error {
+		var out struct {
+			reply
+			Bytes int64 `json:"bytes"`
+		}
+		if err := readJSON(r, &out); err != nil {
+			return err
+		}
+		if err := out.check("export_ready"); err != nil {
+			return err
+		}
+		if out.Bytes < 0 || out.Bytes > maxBytes {
+			return fmt.Errorf("runner announced %d bytes (limit %d)", out.Bytes, maxBytes)
+		}
+		body = make([]byte, out.Bytes)
+		_, err := io.ReadFull(r, body)
+		return err
+	})
+	return body, err
+}
+
+// Close asks the runner to shut down and tears the VM down.
+func (g *Guest) Close() {
+	g.mu.Lock()
+	if !g.broken {
+		g.seq++
+		g.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		writeJSON(g.conn, map[string]any{"operation": "shutdown", "version": 1, "request_id": fmt.Sprintf("r%d", g.seq)})
+	}
+	g.broken = true
+	g.mu.Unlock()
+	g.cleanup()
+}
+
+// roundTrip sends one request (plus an optional raw body) and reads its reply.
+// A transport failure or timeout leaves the channel out of step, so it is
+// marked broken and later requests fail fast.
+func (g *Guest) roundTrip(req map[string]any, body []byte, deadline time.Duration, read func(*bufio.Reader) error) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.broken {
+		return errors.New("runner channel is broken")
+	}
+	g.seq++
+	req["version"], req["request_id"] = 1, fmt.Sprintf("r%d", g.seq)
+	g.conn.SetDeadline(time.Now().Add(deadline))
+	defer g.conn.SetDeadline(time.Time{})
+	err := writeJSON(g.conn, req)
+	if err == nil && body != nil {
+		_, err = g.conn.Write(body)
+	}
+	if err == nil {
+		err = read(g.r)
+	}
+	// A RunnerError is a complete reply; anything else leaves the stream
+	// at an unknown offset.
+	var re *RunnerError
+	if err != nil && !errors.As(err, &re) {
+		g.broken = true
+	}
+	return err
+}
+
+func readJSON(r *bufio.Reader, v any) error {
+	line, err := r.ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(line, v)
+}
+
+func writeJSON(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
+// removeDir retries for a moment: Windows releases a dead process's file
+// handles asynchronously.
+func removeDir(dir string) {
+	for i := 0; i < 20; i++ {
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

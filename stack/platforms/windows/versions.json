@@ -1,0 +1,9 @@
+{
+  "defenseclaw": {
+    "version": "1.0.2",
+    "releases": "https://github.com/cisco-ai-defense/defenseclaw/releases",
+    "sha256": "b7689b971f86e8fe5869cdfb0f27421b234e3820a1fbffdb31bf59504d5715fb",
+    "git": "https://github.com/cisco-ai-defense/defenseclaw.git",
+    "commit": "f9c88b4bd348efd505b2b5b64114897511a61ce3"
+  }
+}

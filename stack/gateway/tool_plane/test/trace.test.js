@@ -61,5 +61,5 @@ test("TraceReader mints a stable fallback trace when no statefile exists", () =>
 
 test("connector and proxy resolve the SAME statefile path for a session", () => {
   const env = { TMPDIR: "/tmp" };
-  assert.equal(traceStatePath("cc-x", env), "/tmp/axis-trace-cc-x.json");
+  assert.equal(traceStatePath("cc-x", env), join("/tmp", "axis-trace-cc-x.json"));
 });

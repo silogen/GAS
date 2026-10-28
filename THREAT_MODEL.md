@@ -75,10 +75,11 @@ Out of scope:
 
 Assumptions:
 
-- Model-level defenses can be bypassed. Prompt-injection detectors and
-  guards, including the optional admission engine and DefenseClaw, reduce risk
-  but cannot be the only line of defense (Nasr et al., below). Any call may be
-  the first compromised one, and the design must bound what that call can do.
+- Model-level defenses can be bypassed. DefenseClaw is the default policy
+  authority and its verdicts are enforced, and with `GAS_INGRESS=on` it also
+  screens every tool result. Both reduce risk, but detectors and guards cannot
+  be the only line of defense (Nasr et al., below). Any call may be the first
+  compromised one, and the design must bound what that call can do.
 - AXIS enforces the policy it is given or refuses to start. The session
   sandbox probes this with a canary file before accepting work and reports
   `not_enforcing` otherwise.
@@ -91,9 +92,9 @@ per-call control that does.
 | Threat | With session isolation only | Per-call control in GAS |
 |---|---|---|
 | Persistence across calls | A call that runs untrusted code (for example `pytest` on repository code) leaves a background process, an `LD_PRELOAD`, or a shadowed `git` on `PATH`, and it waits for a later call that has more authority. | `axis run` destroys its sandbox when the command exits. The runner kills every tool-uid process after each call, including `cmd &` and `setsid`. `LD_*`, `GCONV_PATH` and `BASH_ENV` never reach a tool. |
-| Privilege accumulation | The session boundary must allow the union of what every call needs, so an untrusted test run gets the same network and credentials as the push. | Each call runs under its lease's envelope (`ReadOnly`, `ExecuteLocal`, `WriteCapable`), each mapped to its own digest-pinned AXIS policy. Unknown envelopes resolve to `ReadOnly`. `WriteCapable` without an approver is downgraded. |
-| Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Empty egress selects a block-mode policy. Any egress selects a `*-gateway` policy pinned to the gateway's loopback, never direct internet. The push is a governed egress hop that checks audience, envelope, destination and approver. |
-| Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | Admission, receipt and enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
+| Privilege accumulation | The session boundary must allow the union of what every call needs, so an untrusted test run gets the same network and credentials as the push. | Each call runs under its lease's envelope (`ReadOnly`, `ExecuteLocal`, `WriteCapable`), each mapped to its own digest-pinned AXIS policy and resource limits. Unknown envelopes resolve to `ReadOnly`. `WriteCapable` without an approver is downgraded. |
+| Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Every envelope policy keeps the sandbox's network blocked. A lease's egress claim is carried out on the host by the gateway's egress hop (the parsed git push), which checks audience, envelope, destination and approver. A tainted session gets no egress at all. |
+| Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | DefenseClaw's verdict, the receipt and AXIS enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
 | Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
 | Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc` or agent configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json` and similar files at any depth. |
@@ -103,8 +104,16 @@ per-call control that does.
 - **Steering the next call.** An injected instruction in call N's output can
   still influence which command the agent asks for in call N+1. Per-call
   isolation bounds what that command can do; it does not stop the request.
-  Information-flow control and plan-then-execute designs (CaMeL, FIDES, the
-  design-patterns paper below) address this layer.
+  With `GAS_INGRESS=on`, a flagged or outside result taints the session and
+  narrows it to `ExecuteLocal` with no egress, but workspace content is trusted
+  by where it comes from: an instruction reworded past DefenseClaw's rules in a
+  repo file or a dependency reaches the model untainted. Information-flow
+  control and plan-then-execute designs (CaMeL, FIDES, the design-patterns
+  paper below) address this layer more fully.
+- **Outside MCP servers.** Servers registered with `GAS_MCP_SERVERS` are
+  started by the gateway on the host, not inside AXIS or the session sandbox.
+  Their arguments and results are screened and a tainted session may call only
+  trusted ones, but a malicious server's own code is not contained.
 - **State inside a lease.** Files a call writes to its lease directory are
   visible to the next call of the same lease by design. Separation between
   leases comes from per-lease directories, inbox delivery that a lease cannot
@@ -114,13 +123,9 @@ per-call control that does.
   them apart.
 - **Weaker backends.** The `container` backend shares the host kernel
   (`assurance: low`). `SANDBOX_PROFILE=high_assurance` refuses it.
-- **Unpatched AXIS.** The `ReadOnly` envelope needs the `workspace_read_only`
-  flag from [ROCm/axis PR #40](https://github.com/ROCm/axis/pull/40). Stock
-  AXIS up to 0.3.5 grants the workspace read-write, so `ReadOnly` calls would
-  silently run read-write. `setup.sh` builds the patched fork by default.
 - **The Claude Code hook.** It only logs and runs in the agent's own process
-  tree, so it is not a control. The `mcp__axis__run` connector is the only way
-  commands run.
+  tree, so it is not a control, even though it calls DefenseClaw. The
+  `mcp__axis__run` connector is the only way commands run.
 
 Tool-call isolation complements session isolation; it does not replace it.
 

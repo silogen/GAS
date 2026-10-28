@@ -8,19 +8,22 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { commitLineageStart, commitTurnChild } from "../broker.js";
+import { commitCatalogChildren, commitLineageStart, commitTurnChild } from "../broker.js";
+import { mintTurnChild } from "../turn_lease.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
-import { verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
+import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
 
 const digestOf = (envelope) => verifyEnvelopePolicyDigest(envelope, {}).actual;
+const HALO = fileURLToPath(new URL("../../../platforms/halo/", import.meta.url));
 
 async function withRoot(fn) {
   const dir = await mkdtemp(join(tmpdir(), "turn-child-"));
@@ -39,7 +42,7 @@ async function withRoot(fn) {
   }
 }
 
-function classify(sink, { session, turn, envelope, category, approval }) {
+function classify(sink, { session, turn, envelope, category, approval, egress }) {
   sink.emit({
     event: "llm.turn_classified",
     time: 1,
@@ -48,6 +51,7 @@ function classify(sink, { session, turn, envelope, category, approval }) {
     envelope,
     category: category ?? null,
     approval: approval ?? "allow",
+    ...(egress ? { egress } : {}),
   });
 }
 
@@ -61,10 +65,43 @@ test("proxy classification is read back from the ledger by (session, turn)", asy
     classify(sink, { session: "turn-sess", turn: 1, envelope: "ReadOnly", category: "Investigation" });
     classify(sink, { session: "turn-sess", turn: 2, envelope: "WriteCapable", category: "Remediation", approval: "require_approval" });
     assert.deepEqual(sink.latestTurnEnvelope("turn-sess", 1), {
-      envelope: "ReadOnly", category: "Investigation", approval: "allow",
+      envelope: "ReadOnly", category: "Investigation", approval: "allow", egress: [],
     });
     assert.equal(sink.latestTurnEnvelope("turn-sess", 2).envelope, "WriteCapable");
     assert.equal(sink.latestTurnEnvelope("turn-sess", 99), null);
+  });
+});
+
+test("a catalog child carries its decision's AXIS capabilities and the composed policy digest", async () => {
+  await withRoot(({ sink, root, dir }) => {
+    const env = { AUDIT_DB: join(dir, "audit.db") };
+    const [rocm, plain] = commitCatalogChildren(sink, {
+      parent_lease_id: root,
+      decisions: [
+        { label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: ["rocm"] },
+        { label: "Investigation", mint: true, envelope: "ReadOnly", egress: [], axis: [] },
+      ],
+      env,
+    });
+    const lease = sink.leases().get(rocm.lease_id);
+    assert.deepEqual(lease.axis, ["rocm"]);
+    assert.equal(lease.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env).policyDigest);
+    assert.notEqual(lease.policy_digest, digestOf("ExecuteLocal"));
+    assert.deepEqual(sink.leases().get(plain.lease_id).axis, []);
+    assert.equal(sink.leases().get(plain.lease_id).policy_digest, digestOf("ReadOnly"));
+  });
+});
+
+test("a classified turn's egress is read back from the ledger and lands on the minted child", async () => {
+  const github = [{ audience: "github", scopes: ["repo.push"] }];
+  await withRoot(({ sink, identity }) => {
+    classify(sink, { session: "turn-sess", turn: 1, envelope: "WriteCapable", category: "Publish", approval: "require_approval", egress: github });
+    assert.deepEqual(sink.latestTurnEnvelope("turn-sess", 1).egress, github);
+    const r = mintTurnChild({ sink, identity, turn: 1, env: {}, approver: "ops" });
+    assert.equal(r.minted, true);
+    assert.equal(r.envelope, "WriteCapable");
+    assert.deepEqual(r.lease.egress, github);
+    assert.deepEqual(identity.lineage.egress, github);
   });
 });
 
@@ -133,4 +170,35 @@ test("tool calls after binding the child carry the child lease_id + envelope on 
     assert.equal(out.event.envelope, "WriteCapable");
     assert.equal(out.event.policy_digest, digestOf("WriteCapable"));
   });
+});
+
+test("a turn whose envelope's policy fails its pin gets a ReadOnly child, and its calls say why", async () => {
+  const policies = await mkdtemp(join(tmpdir(), "turn-child-pins-"));
+  try {
+    for (const f of ["readonly", "execlocal", "writecapable"]) {
+      await copyFile(join(HALO, `axis-policy-${f}.yaml`), join(policies, `axis-policy-${f}.yaml`));
+      await copyFile(join(HALO, `axis-policy-${f}.digest`), join(policies, `axis-policy-${f}.digest`));
+    }
+    await appendFile(join(policies, "axis-policy-execlocal.yaml"), "# edited\n");
+    const env = { AXIS_POLICY_DIR: policies };
+    await withRoot(async ({ sink, fallback, identity, root }) => {
+      classify(sink, { session: "turn-sess", turn: 1, envelope: "ExecuteLocal", category: "Testing" });
+      const r = mintTurnChild({ sink, identity, turn: 1, env });
+      assert.equal(r.minted, true);
+      assert.equal(r.lease.envelope, "ReadOnly");
+      assert.equal(identity.lineage.policy_digest_reason, "mismatch");
+      const out = await handleRun({
+        command: "echo hi", identity: identity.forCall(), seq: 0, sink, fallback, env: {}, exec: okExec,
+      });
+      assert.equal(out.event.envelope, "ReadOnly");
+      assert.equal(out.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+      assert.equal(out.event.policy_digest_reason, "mismatch");
+
+      // Binding another lease does not carry the reason over.
+      identity.bindLease(sink.leases().get(root));
+      assert.equal(identity.lineage.policy_digest_reason, null);
+    });
+  } finally {
+    await rm(policies, { recursive: true, force: true });
+  }
 });

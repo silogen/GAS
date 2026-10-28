@@ -144,10 +144,18 @@ need "$STACK/gateway/tool_plane/broker.js" "No receipt"
 need "$STACK/gateway/tool_plane/run_handler.js" "commitRunAdmit"
 need "$STACK/shared/wallet.js" "Not a grant"
 need "$STACK/shared/wallet.js" "user × tenant × workspace"
-need "$STACK/gateway/tool_plane/identity.js" "walletLookup"
+need "$STACK/shared/wallet.js" "Resume never attaches"
+need "$STACK/gateway/tool_plane/identity.js" "walletCandidates"
+must_not "$STACK/gateway/tool_plane/identity.js" "walletLookup"
 need "$STACK/gateway/tool_plane/identity.js" "do not fall back to ./audit.wallet.json"
 need "$STACK/gateway/tool_plane/run_handler.js" "rememberWallet"
+need "$STACK/gateway/tool_plane/broker.js" "resume_unresolved"
+need "$STACK/shared/lease_authority.js" "listResumableRoots"
+need "$STACK/shared/lease_authority.js" "COMPLETING"
+need "$STACK/shared/in_flight.js" "killInFlight"
+need "$CONN/test/resume_explicit.test.js" "empty wallet still refuses"
 need "$CONN/test/wallet.test.js" "revoked wallet hit still refuses"
+need "$CONN/test/wallet.test.js" "anti-attach"
 need "$ROOT/TESTING_TODO.md" "nvm use 22"
 need "$STACK/catalog/deskside.catalog.json" "authority_boundary"
 need "$STACK/shared/catalog.js" "label names and descriptions only"
@@ -157,6 +165,9 @@ need "$SCRIPTS/jev_broker_poster.mjs" "Remediation must never mint"
 need "$STACK/demos/jev_broker_poster/consult.replay.json" "/api/v1/inspect/tool"
 must_not "$STACK/demos/jev_broker_poster/consult.replay.json" "target_lease_id"
 need "$STACK/gateway/tool_plane/catalog_session.js" "AXIS_TASK requires"
+need "$STACK/shared/gas_profile.js" "GAS_PROFILE=production refused"
+need "$STACK/shared/selector_replay.js" "does not match prompt"
+need "$STACK/catalog/deskside.catalog.digest" "sha256:"
 need "$STACK/gateway/tool_plane/server.js" "runCatalogAdmit"
 need "$STACK/gateway/tool_plane/broker.js" "commitCatalogChildren"
 need "$STACK/gateway/tool_plane/test/catalog_session.test.js" "AXIS_TASK unset skips Jev"
@@ -184,6 +195,16 @@ actual="$(node "$SCRIPTS/hash_policy.mjs" "$YAML" | tr -d '\r\n')"
 expected="$(grep -E '^sha256:[0-9a-f]{64}' "$PIN" | head -1 | tr -d '\r')"
 if [ "$actual" != "$expected" ]; then
   echo "[ci_door] FAIL: pin $expected != hashed $YAML $actual" >&2
+  exit 1
+fi
+
+CATALOG="$STACK/catalog/deskside.catalog.json"
+CATALOG_PIN="$STACK/catalog/deskside.catalog.digest"
+need "$CATALOG_PIN" "sha256:"
+cat_actual="$(node "$SCRIPTS/hash_policy.mjs" "$CATALOG" | tr -d '\r\n')"
+cat_expected="$(grep -E '^sha256:[0-9a-f]{64}' "$CATALOG_PIN" | head -1 | tr -d '\r')"
+if [ "$cat_actual" != "$cat_expected" ]; then
+  echo "[ci_door] FAIL: catalog pin $cat_expected != hashed $CATALOG $cat_actual" >&2
   exit 1
 fi
 

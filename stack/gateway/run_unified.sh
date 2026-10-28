@@ -16,21 +16,61 @@
 #
 # Config (env; sensible defaults shown):
 #   GATEWAY_PORT          13400            listen port (inference + /mcp)
-#   AXIS_BIN              axis             AXIS sandbox binary (needs the
-#                                          workspace_read_only patch for ReadOnly)
+#   AXIS_BIN              axis             AXIS sandbox binary (ROCm/axis at the commit
+#                                          platforms/halo/versions.env pins); the start
+#                                          gate refuses one that cannot load or contain
+#                                          every envelope policy
 #   AXIS_POLICY_DIR       platforms/halo   dir holding the 3 envelope policies + pins
-#   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   root/fallback (narrowest)
+#   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   pinned at start; tool
+#                                          calls run under their lease's envelope policy
 #   AUDIT_DB              ./audit.db       shared SQLite ledger
+#   GATEWAY_LOG           <AUDIT_DB>.log   the gateway's own log lines, for debugging it;
+#                                          also on stderr (redacted, capped at 10 MB + .1;
+#                                          no lease reads it); off: stderr only
 #   AXIS_STATE_ROOT       <beside AUDIT_DB>  per-lease workspaces
 #   AXIS_CATALOG          catalog/deskside.catalog.json
 #   LEMON_UPSTREAM        http://127.0.0.1:13305   inference upstream (local Lemonade
 #                                          or an Anthropic-compatible gateway)
 #   LEMON_CLASSIFY        on               per-turn envelope classification
-#   LEMON_CLASSIFY_MODE   (JEV)            set 'keyword' for the deterministic local classifier
+#   LEMON_CLASSIFY_MODE   (JEV)            keyword (dev), llm (production default), laya
+#   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
+#                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
+#   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
+#                                          GAS_POLICY_AUTHORITY=none, GAS_INGRESS=off and
+#                                          GAS_LEASE_LIMITS=off; require catalog pin +
+#                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#   GAS_LEASE_LIMITS      on               each lease runs in its own cgroup with its
+#                                          envelope's limits (platforms/halo/lease-limits.yaml);
+#                                          the gateway refuses to start where it cannot make
+#                                          them. off: no limits (dev only)
+#   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
+#   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
+#                                          before admit (block → ReadOnly, confirm → held)
+#   GAS_INGRESS           off (production on)  on: screen each tool result before the
+#                                          model sees it; a vetoed result is withheld, and
+#                                          outside or flagged content taints the session
+#                                          (turns capped at ExecuteLocal, no egress)
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#                                          the gateway's own tools and the harness's
+#                                          bookkeeping: results trusted as the user's side
+#   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
+#                                          check on tool results (background; a flag taints)
+#   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
+#                                          agent: definitions screened, calls checked; a
+#                                          tainted session calls only trusted ones
+#   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
+#                                          tool the gateway does not serve
+#   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
+#   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
+#                                          platforms/halo/install_approver.sh). Unset: held
+#                                          turns stay ReadOnly
 #   FRONTIER_AUTH_HEADER  -                upstream auth header name (e.g. x-api-key,
 #                                          Ocp-Apim-Subscription-Key)
 #   FRONTIER_AUTH_KEY     -                upstream auth key
 #   FRONTIER_EXTRA_HEADERS {}              JSON of extra upstream headers
+#   UPSTREAM_TIMEOUT_MS   (Node: 300000)   upstream idle timeout; raise it (0 = none)
+#                                          for a CPU-only local model whose prefill
+#                                          outlasts 5 min (needs optional `undici`)
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
@@ -48,12 +88,22 @@ export AXIS_POLICY="${AXIS_POLICY:-$AXIS_POLICY_DIR/axis-policy-readonly.yaml}"
 export AXIS_CATALOG="${AXIS_CATALOG:-$stack/catalog/deskside.catalog.json}"
 export LEMON_CLASSIFY="${LEMON_CLASSIFY:-on}"
 
-# H0: verify every envelope policy matches its committed pin before serving.
-if ! bash "$stack/scripts/require_policy_digest.sh" >/dev/null 2>&1; then
-  # shellcheck source=/dev/null
-  source "$stack/scripts/require_policy_digest.sh"
-  require_envelope_policy_digests || { echo "[gateway] envelope policy digests do not match pins — refusing to start" >&2; exit 1; }
+if [ "${GAS_PROFILE:-}" = "production" ]; then
+  export LEMON_CLASSIFY=on
+  export LEMON_CLASSIFY_MODE="${LEMON_CLASSIFY_MODE:-llm}"
+  unset AXIS_JEV_REPLAY AXIS_CONSULT_REPLAY GATEWAY_APPROVER || true
 fi
+
+# H0: verify every envelope policy matches its committed pin before serving.
+# H10: pin the catalog the same way.
+# shellcheck source=/dev/null
+source "$stack/scripts/require_policy_digest.sh"
+if ! bash "$stack/scripts/require_policy_digest.sh" >/dev/null 2>&1; then
+  require_envelope_policy_digests || { echo "[gateway] envelope policy digests do not match pins — refusing to start" >&2; exit 1; }
+  require_catalog_digest || { echo "[gateway] catalog digest does not match pin — refusing to start" >&2; exit 1; }
+fi
+# The AXIS that enforces them must load every envelope policy, and each must contain.
+require_envelope_policies_load || { echo "[gateway] the installed AXIS does not load or contain every envelope policy — refusing to start" >&2; exit 1; }
 
 echo "[gateway] unified daemon on :$GATEWAY_PORT (inference + /mcp), policies=$AXIS_POLICY_DIR"
 exec node "$here/unified_server.js"

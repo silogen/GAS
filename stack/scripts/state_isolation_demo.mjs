@@ -217,11 +217,16 @@ export async function runStateIsolationDemo({ workdir, env = process.env } = {})
   if (siblingShare.event.block_reason !== "cross_lease_state") {
     throw new Error("block_reason must be cross_lease_state");
   }
-  if (
-    !Array.isArray(siblingShare.event.admission.evidence) ||
-    siblingShare.event.admission.evidence.length !== 0
-  ) {
-    throw new Error("evidence[] must stay []");
+  if (!Array.isArray(siblingShare.event.admission.evidence)) {
+    throw new Error("evidence[] must be an array");
+  }
+  {
+    const liveKinds = new Set(["policy", "envelope", "chokepoint", "harness"]);
+    for (const item of siblingShare.event.admission.evidence) {
+      if (!liveKinds.has(item.kind)) {
+        throw new Error(`unexpected evidence kind ${item.kind}`);
+      }
+    }
   }
   if (siblingShare.event.schema_version !== "1.2") {
     throw new Error("schema stays 1.2");

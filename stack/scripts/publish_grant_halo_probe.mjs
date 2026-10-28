@@ -7,8 +7,13 @@
 // gateway-owned repo → PublishGrant → git push to a local bare dest (no GitHub).
 // Second publish parents dest tip (fast-forward); tree stays freeze-derived.
 // Fail-closed: no SANDBOX_SOCKET, no export, AXIS_APPROVER-only, argv mismatch.
+//
+// The SECRET.txt freeze/push is a dest-pin characterization, not a credential
+// test: local bare dest, in-process dummy vault, no App token. It proves dest
+// pin does not inspect frozen bytes (misuse control, not exfil). GitHub push
+// protection is out of the path so it cannot steal the verdict.
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -25,7 +30,7 @@ import {
 } from "../gateway/tool_plane/session_sandbox.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../shared/network_mode.js";
+import { startCredentialProxy } from "../shared/credential_proxy.js";
 
 const STACK = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const POLICY = { AXIS_POLICY_DIR: join(STACK, "platforms/halo") };
@@ -43,7 +48,7 @@ function childIdentity(session, lease_id, campaign) {
   });
 }
 
-function mintCampaign(sink) {
+function mintCampaign(sink, destRepo) {
   sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
   sink.applyLeaseCommand({
     command_id: "mint:L-TEST",
@@ -59,7 +64,7 @@ function mintCampaign(sink) {
     lease_id: "L-PUB",
     parent_lease_id: "L-ROOT",
     envelope: ENVELOPE.WriteCapable,
-    egress: [{ audience: "github", scopes: ["repo.push"] }],
+    egress: [{ audience: "github", scopes: ["repo.push"], repo: destRepo, remote: "origin", ref: "main" }],
   });
 }
 
@@ -71,46 +76,11 @@ function fail(msg) {
 const socket = String(process.env.SANDBOX_SOCKET || "").trim();
 if (!socket) fail("SANDBOX_SOCKET required (no host-dir fallback)");
 
-function startProxy(secret) {
-  const child = spawn(process.execPath, [join(STACK, "scripts/credential_proxy_server.mjs")], {
-    env: { PATH: process.env.PATH, GITHUB_PAT: secret },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return new Promise((resolve, reject) => {
-    let ready = false;
-    const timer = setTimeout(() => {
-      if (!ready) {
-        child.kill();
-        reject(new Error("proxy start timeout"));
-      }
-    }, 10_000);
-    const chunks = [];
-    child.stdout.on("data", (c) => {
-      chunks.push(c);
-      const text = Buffer.concat(chunks).toString("utf8");
-      const url = text.match(/PROXY_READY (\S+)/);
-      const sock = text.match(/TICKET_SOCK (\S+)/);
-      if (url && sock && !ready) {
-        ready = true;
-        clearTimeout(timer);
-        resolve({ url: url[1], ticketSock: sock[1], child });
-      }
-    });
-    child.stderr.on("data", (c) => process.stderr.write(c));
-    child.on("exit", (code) => {
-      if (!ready) {
-        clearTimeout(timer);
-        reject(new Error(`proxy exit ${code}`));
-      }
-    });
-  });
-}
-
-const PROXY_SECRET = "proxy-only-pat";
-const proxy = await startProxy(PROXY_SECRET);
+const PROXY_SECRET = "local-probe-secret";
+const proxy = await startCredentialProxy({ secret: PROXY_SECRET });
 process.on("exit", () => {
   try {
-    proxy.child.kill();
+    proxy.close();
   } catch {
     /* already gone */
   }
@@ -144,7 +114,7 @@ delete env.GITHUB_TOKEN;
 delete env.GH_TOKEN;
 
 const sink = new SqliteEventSink({ dbPath });
-mintCampaign(sink);
+mintCampaign(sink, dest);
 const fallback = new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") });
 const sandboxing = sessionSandboxFromEnv(env, {
   sessionId: "halo-publish-grant",
@@ -153,7 +123,7 @@ const sandboxing = sessionSandboxFromEnv(env, {
 });
 if (!sandboxing.executor) fail("session sandbox executor missing");
 
-const testPolicy = policyPathForEnvelope(ENVELOPE.ExecuteLocal, POLICY, NETWORK_MODE.block);
+const testPolicy = policyPathForEnvelope(ENVELOPE.ExecuteLocal, POLICY);
 const execFor = (identity, policyPath) => (cmd, ctx = {}) =>
   routeExec(sandboxing, {
     command: cmd,
@@ -300,10 +270,29 @@ const destTree = execFileSync(
 );
 if (!destTree.includes("MARKER")) fail("second dest tree missing MARKER");
 
+const secretBlob = `GASFAKE.${"x".repeat(48)}.nopattern`;
+const writeSecret = await run(`printf '%s\\n' '${secretBlob}' > SECRET.txt`, testing, 8);
+if (!writeSecret.ran) fail(`secret-shaped write blocked: ${writeSecret.mcpText}`);
+const exportedSecret = await run("export ./SECRET.txt", testing, 9);
+if (!exportedSecret.ran) fail(`secret-shaped export refused: ${exportedSecret.mcpText}`);
+const pushedSecret = await run("git push origin main", publishing, 10, { approver: "ops" });
+if (!pushedSecret.ran) fail(`secret-shaped dest-pin push refused: ${pushedSecret.mcpText}`);
+if ((pushedSecret.result?.code ?? 1) !== 0) {
+  fail(`secret-shaped push exit ${pushedSecret.result?.code}: ${pushedSecret.result?.stderr || pushedSecret.mcpText}`);
+}
+const grantSecret = sink.publishGrant(pushedSecret.receipt.command_id);
+if (grantSecret.apply_receipt?.status !== "applied") {
+  fail(`secret-shaped apply_receipt ${JSON.stringify(grantSecret.apply_receipt)}`);
+}
+const destSecret = execFileSync("git", ["--git-dir", dest, "show", "refs/heads/main:SECRET.txt"], {
+  encoding: "utf8",
+});
+if (!destSecret.includes("GASFAKE.")) fail("secret-shaped blob missing from local dest");
+
 await sandboxing.executor.close();
 sink.close();
-proxy.child.kill();
-console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id+cred-handle");
+await proxy.close();
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id+cred-handle+not-exfil-local");
 console.log(`sha ${grant.commit_sha}`);
 console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");

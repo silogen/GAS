@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SemanticRouterClient } from "../router.js";
+import { SemanticRouterClient, FALLBACK_REASON, applyFrontierKey } from "../router.js";
 
 function fakeFetch(response) {
   const calls = [];
@@ -31,6 +31,7 @@ test("disabled router never calls out and stays local", async () => {
   const out = await r.route("prove sqrt(2) is irrational");
   assert.equal(out.enabled, false);
   assert.equal(out.tier, "local");
+  assert.equal(out.fallbackReason, FALLBACK_REASON.router_off);
   assert.equal(fetchImpl.calls.length, 0);
 });
 
@@ -40,6 +41,7 @@ test("empty prompt stays local without a classify call", async () => {
   const out = await r.route("");
   assert.equal(out.enabled, true);
   assert.equal(out.tier, "local");
+  assert.equal(out.fallbackReason, FALLBACK_REASON.empty_prompt);
   assert.equal(fetchImpl.calls.length, 0);
 });
 
@@ -56,6 +58,7 @@ test("reasoning prompt -> frontier tier (claude- model)", async () => {
   const out = await r.route("prove sqrt(2) is irrational step by step");
   assert.equal(out.tier, "frontier");
   assert.equal(out.reachable, true);
+  assert.equal(out.fallbackReason, null);
   assert.equal(out.selectedModel, "claude-opus-4.8");
   assert.equal(out.decision, "frontier-reasoning");
   assert.equal(out.complexity, "needs_reasoning:hard");
@@ -95,6 +98,7 @@ test("fail-open: classify error keeps the request local", async () => {
   assert.equal(out.enabled, true);
   assert.equal(out.reachable, false);
   assert.equal(out.tier, "local");
+  assert.equal(out.fallbackReason, FALLBACK_REASON.router_unreachable);
   assert.match(out.error, /connection refused/);
 });
 
@@ -104,6 +108,20 @@ test("fail-open: non-200 classify keeps the request local", async () => {
   const out = await r.route("anything");
   assert.equal(out.reachable, false);
   assert.equal(out.tier, "local");
+});
+
+test("applyFrontierKey demotes frontier without a key and is not router_off", () => {
+  const demoted = applyFrontierKey(
+    { enabled: true, reachable: true, tier: "frontier", selectedModel: "claude-opus-4.8", fallbackReason: null },
+    false,
+  );
+  assert.equal(demoted.tier, "local");
+  assert.equal(demoted.fallbackReason, FALLBACK_REASON.no_frontier_key);
+  const kept = applyFrontierKey(
+    { enabled: false, reachable: false, tier: "local", fallbackReason: FALLBACK_REASON.router_off },
+    false,
+  );
+  assert.equal(kept.fallbackReason, FALLBACK_REASON.router_off);
 });
 
 test("health returns true only on ok response", async () => {

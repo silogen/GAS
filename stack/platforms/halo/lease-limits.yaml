@@ -1,0 +1,27 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Resource limits per lease, one set per envelope. Under host AXIS every lease
+# gets its own cgroup with its envelope's set, so all of a lease's commands
+# share it and no lease's load counts against another's. In the session
+# microVM the guest's runner applies the set to each call, within the VM's own
+# size. Pinned like the envelope policies (lease-limits.digest); not in the
+# catalog, so a role cannot change them.
+#   tasks      processes and threads together (pids.max)
+#   memory_mb  memory.max, with no swap (memory.swap.max 0)
+#   cpus       CPUs' worth of time (cpu.max); Strix Halo has 32 threads
+version: 1
+envelopes:
+  ReadOnly:
+    tasks: 256
+    memory_mb: 8192
+    cpus: 4
+  ExecuteLocal:
+    tasks: 2048
+    memory_mb: 32768
+    cpus: 16
+  WriteCapable:
+    tasks: 2048
+    memory_mb: 32768
+    cpus: 16

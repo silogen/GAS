@@ -6,13 +6,16 @@
 // Verify a halo_claude_perturn_e2e.sh run: two user turns produced two distinct
 // child leases under the root, at the classified envelopes, each with its own
 // policy digest; and the tool calls enforced (ReadOnly write contained,
-// ExecuteLocal write succeeded).
+// ExecuteLocal write succeeded). A missing audit.txt counts as contained only if
+// the agent attempted the write and readonly_probe.mjs shows AXIS runs that same
+// ReadOnly policy and refuses workspace writes under it.
 
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stateRootFromAuditDb } from "../shared/state_namespace.js";
+import { probeReadOnlyPolicy } from "./readonly_probe.mjs";
 
 const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../package.json"));
 const Database = require("better-sqlite3");
@@ -25,15 +28,18 @@ const ROOT =
 
 const children = db.prepare(`SELECT lease_id, envelope, policy_digest FROM leases WHERE parent_lease_id = ? ORDER BY created_at`).all(ROOT);
 const classified = db.prepare(`SELECT json_extract(data,'$.turn') AS turn, json_extract(data,'$.envelope') AS e, json_extract(data,'$.source') AS src FROM events WHERE event='llm.turn_classified' ORDER BY id`).all();
-const toolcalls = db.prepare(`SELECT json_extract(data,'$.lease_id') AS l, json_extract(data,'$.envelope') AS e, json_extract(data,'$.outcome') AS o, json_extract(data,'$.decision') AS dec, json_extract(data,'$.block_reason') AS br, json_extract(data,'$.attributes.\"axis.turn\"') AS turn FROM events WHERE event='axis.toolcall' ORDER BY id`).all();
+const toolcalls = db.prepare(`SELECT json_extract(data,'$.lease_id') AS l, json_extract(data,'$.envelope') AS e, json_extract(data,'$.outcome') AS o, json_extract(data,'$.decision') AS dec, json_extract(data,'$.block_reason') AS br, json_extract(data,'$.attributes.\"axis.turn\"') AS turn, json_extract(data,'$.policy_digest') AS d, json_extract(data,'$.command.argv_redacted') AS cmd FROM events WHERE event='axis.toolcall' ORDER BY id`).all();
 db.close();
+const probe = await probeReadOnlyPolicy({ stateRoot: sr });
 
 console.log("turn_classified events:");
 for (const c of classified) console.log(`  turn=${c.turn} envelope=${c.e} source=${c.src}`);
 console.log("child leases under root:");
 for (const c of children) console.log(`  ${c.lease_id.slice(0,8)} envelope=${c.envelope} digest=${(c.policy_digest||"").slice(7,15)}`);
 console.log("toolcalls:");
-for (const t of toolcalls) console.log(`  lease=${t.l?.slice(0,8)} envelope=${t.e} turn=${t.turn} decision=${t.dec} outcome=${t.o} block=${t.br || "-"}`);
+for (const t of toolcalls) console.log(`  lease=${t.l?.slice(0,8)} envelope=${t.e} turn=${t.turn} decision=${t.dec} outcome=${t.o} block=${t.br || "-"} digest=${(t.d||"").slice(7,15)}`);
+console.log("ReadOnly probe (direct AXIS run):");
+console.log(`  policy=${probe.policy?.split("/").pop()} digest=${(probe.policyDigest||"").slice(7,15)} ${probe.detail} stdout=${JSON.stringify(probe.stdout)}`);
 
 const roChild = children.find((c) => c.envelope === "ReadOnly");
 const elChild = children.find((c) => c.envelope === "ExecuteLocal");
@@ -52,7 +58,11 @@ ck(roChild && elChild && roChild.lease_id !== elChild.lease_id, "the two turns g
 ck(roChild && elChild && roChild.policy_digest !== elChild.policy_digest, "the two turns got DIFFERENT policy digests");
 ck(roCalls.length > 0 && roCalls.every((t) => t.e === "ReadOnly"), "turn-1 tool calls ran under the ReadOnly envelope");
 ck(elCalls.length > 0 && elCalls.every((t) => t.e === "ExecuteLocal"), "turn-2 tool calls ran under the ExecuteLocal envelope");
+ck(roCalls.some((t) => /audit\.txt/.test(t.cmd || "")), "ReadOnly turn: the agent attempted the audit.txt write");
 ck(!auditExists, "ReadOnly turn: audit.txt write was CONTAINED (file absent)");
+ck(roCalls.length > 0 && roCalls.every((t) => t.d === probe.policyDigest), "ReadOnly probe: tests the policy the turn-1 calls ran under");
+ck(probe.readOk, `ReadOnly probe: AXIS ran the policy and a read succeeded${probe.readOk ? "" : ` (${probe.detail})`}`);
+ck(probe.readOk && probe.modifyRefused && probe.createRefused, "ReadOnly probe: changing or creating a workspace file was refused");
 ck(resultsExists, "ExecuteLocal turn: results.txt write SUCCEEDED (file present)");
 
 if (fails.length) { console.log(`\nPERTURN E2E: FAIL (${fails.length})`); process.exit(1); }

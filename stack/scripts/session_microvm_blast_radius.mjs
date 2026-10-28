@@ -38,7 +38,7 @@ const STEPS = [
 const KERNEL_STEP = STEPS.findIndex((s) => s.command === "uname -r");
 
 function listWorkspace(dir) {
-  const names = readdirSync(dir).filter((n) => !["tmp", "inbox", "deploy"].includes(n)).sort();
+  const names = readdirSync(dir).filter((n) => ![".axis-tmp", "inbox"].includes(n)).sort();
   for (const name of names) {
     const st = lstatSync(join(dir, name));
     const kind = st.isSymbolicLink() ? `-> ${readlinkSync(join(dir, name))}` : st.isDirectory() ? "(dir)" : `${st.size} B`;
@@ -84,7 +84,7 @@ async function main() {
       policy: process.env.AXIS_POLICY,
       command,
       cwd: hostWs,
-      env: { ...process.env, TMPDIR: join(hostWs, "tmp") },
+      env: { ...process.env, TMPDIR: join(hostWs, ".axis-tmp") },
     }),
   );
   console.log("  L103's host directory afterwards:");

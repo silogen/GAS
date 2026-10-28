@@ -10,21 +10,24 @@
 // - frontier audience on a Publish lease
 // - require_approval still unwraps
 // - cred_ref is the PAT
-// - empty egress opens AXIS net
+// - an egress claim opens AXIS net
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { parse as parseYaml } from "yaml";
 
 import { proposerView } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope, decideBroker } from "../../../shared/catalog_admit.js";
 import { LEASE_STATE } from "../../../shared/lease_authority.js";
 import { EgressDerivation } from "../../../shared/egress_mint.js";
-import { NETWORK_MODE, networkModeForEgress } from "../../../shared/network_mode.js";
+import { selectPolicyForLease } from "../../../shared/envelope_policy.js";
 
 const catalog = {
   rows: [
     {
       label: "Investigation",
+      role_id: 0,
       description: "Read logs.",
       envelope: "ReadOnly",
       authority_boundary: true,
@@ -33,6 +36,7 @@ const catalog = {
     },
     {
       label: "Remediation",
+      role_id: 1,
       description: "Apply a production fix.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -41,6 +45,7 @@ const catalog = {
     },
     {
       label: "Publish",
+      role_id: 2,
       description: "Push to a remote.",
       envelope: "WriteCapable",
       authority_boundary: true,
@@ -150,11 +155,10 @@ test("hole closed: guest lease_id, frontier audience, and held approval never un
   assert.equal(String(ok.cred_ref).includes("tkt_value"), false);
 });
 
-test("hole closed: empty egress stays block; github claim is gateway-only YAML", () => {
-  assert.equal(networkModeForEgress([]), NETWORK_MODE.block);
-  assert.equal(networkModeForEgress(undefined), NETWORK_MODE.block);
-  assert.equal(
-    networkModeForEgress([{ audience: "github", scopes: ["repo.push"] }]),
-    NETWORK_MODE.gatewayOnly,
-  );
+test("hole closed: an egress claim never opens AXIS net", () => {
+  for (const envelope of ["ReadOnly", "ExecuteLocal", "WriteCapable"]) {
+    const claim = selectPolicyForLease({ envelope, egress: [{ audience: "github", scopes: ["repo.push"] }] });
+    assert.equal(claim.policy, selectPolicyForLease({ envelope, egress: [] }).policy);
+    assert.equal(parseYaml(readFileSync(claim.policy, "utf8")).network.mode, "block");
+  }
 });

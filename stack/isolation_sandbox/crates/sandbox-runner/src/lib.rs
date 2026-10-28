@@ -36,7 +36,7 @@ use nix::{
     unistd::Pid,
 };
 use sandbox_protocol::{
-    read_json_line, write_json_line, EnforcementReport, RunnerErrorKind, RunnerHello,
+    read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
@@ -55,6 +55,16 @@ pub const DEFAULT_POLICY_PATH: &str = "/etc/axis/policy.yaml";
 pub const DEFAULT_WORKSPACE_PATH: &str = "/work/session";
 pub const DEFAULT_SETPRIV_PATH: &str = "/usr/bin/setpriv";
 pub const DEFAULT_CALL_POLICY_DIR: &str = "/run/axis-call-policy";
+/// The cgroup v2 a call that carries limits runs in. Calls are serialised and
+/// a call's processes end with it, so one cgroup serves every call, each
+/// under its own limits.
+pub const DEFAULT_CALL_CGROUP: &str = "/sys/fs/cgroup/gas-call";
+const CALL_CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
+const CPU_PERIOD_US: u64 = 100_000;
+/// `sh -c` joins the cgroup whose `cgroup.procs` is `$0`, then execs the tool
+/// command, so nothing of the call starts outside the cgroup.
+const JOIN_CGROUP_SCRIPT: &str = r#"echo 0 > "$0" && exec "$@""#;
+const SH_PATH: &str = "/bin/sh";
 /// A lease policy is a few KiB of YAML.
 const MAX_CALL_POLICY_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -153,6 +163,9 @@ pub struct RunnerConfig {
     /// Where per-call policies are written: created at startup, before any
     /// tool runs, owned by the runner and not writable by the tool user.
     pub call_policy_dir: PathBuf,
+    /// The cgroup a call with limits runs in; its parent must offer cpu,
+    /// memory and pids. A call with limits is refused where it cannot be made.
+    pub call_cgroup: PathBuf,
     pub workspace_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
@@ -178,6 +191,7 @@ impl Default for RunnerConfig {
             axis_path: DEFAULT_AXIS_PATH.into(),
             policy_path: DEFAULT_POLICY_PATH.into(),
             call_policy_dir: DEFAULT_CALL_POLICY_DIR.into(),
+            call_cgroup: DEFAULT_CALL_CGROUP.into(),
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
@@ -208,6 +222,7 @@ impl RunnerConfig {
             axis_path: path_env("SANDBOX_RUNNER_AXIS", defaults.axis_path)?,
             policy_path: path_env("SANDBOX_RUNNER_POLICY", defaults.policy_path)?,
             call_policy_dir: path_env("SANDBOX_RUNNER_CALL_POLICY_DIR", defaults.call_policy_dir)?,
+            call_cgroup: path_env("SANDBOX_RUNNER_CALL_CGROUP", defaults.call_cgroup)?,
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
@@ -247,6 +262,7 @@ impl RunnerConfig {
             ("AXIS", &self.axis_path),
             ("policy", &self.policy_path),
             ("call policy dir", &self.call_policy_dir),
+            ("call cgroup", &self.call_cgroup),
             ("workspace", &self.workspace_path),
             ("setpriv", &self.setpriv_path),
         ] {
@@ -502,22 +518,24 @@ where
             version,
         } = request
         {
-            // The payload is on the wire whatever we answer; drain it first so
-            // the stream stays framed.
-            let archive = read_payload(&mut stream, bytes, config.max_export_bytes).await?;
-            Reply::Frame(match archive {
-                Err(error) => error_response(request_id, &error),
-                Ok(_) if version != RUNNER_PROTOCOL_VERSION => {
-                    error_response(request_id, &RunnerError::UnsupportedVersion(version))
-                }
-                Ok(archive) => match import_archive(config, &dest, archive).await {
-                    Ok(files) => RunnerResponse::Imported {
-                        version: RUNNER_PROTOCOL_VERSION,
-                        request_id,
-                        files,
-                    },
-                    Err(error) => error_response(request_id, &error),
+            // The payload is on the wire whatever we answer; it is always read
+            // to its end so the stream stays framed.
+            let imported = if bytes > config.max_export_bytes {
+                drain_payload(&mut stream, bytes).await?;
+                Err(RunnerError::OutputTooLarge(config.max_export_bytes))
+            } else if version != RUNNER_PROTOCOL_VERSION {
+                drain_payload(&mut stream, bytes).await?;
+                Err(RunnerError::UnsupportedVersion(version))
+            } else {
+                import_stream(config, &dest, &mut stream, bytes).await?
+            };
+            Reply::Frame(match imported {
+                Ok(files) => RunnerResponse::Imported {
+                    version: RUNNER_PROTOCOL_VERSION,
+                    request_id,
+                    files,
                 },
+                Err(error) => error_response(request_id, &error),
             })
         } else {
             dispatch(config, request).await
@@ -582,10 +600,12 @@ async fn dispatch(config: &RunnerConfig, request: RunnerRequest) -> Reply {
             env,
             timeout_ms,
             policy,
+            limits,
             ..
         } => {
             let started = Instant::now();
-            let outcome = match build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref()) {
+            let built = build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref(), limits.as_ref());
+            let outcome = match built {
                 Ok((command, timeout_ms)) => {
                     run_tool(config, &command, config.max_output_bytes, timeout_ms).await
                 }
@@ -636,33 +656,90 @@ async fn dispatch(config: &RunnerConfig, request: RunnerRequest) -> Reply {
     }
 }
 
-/// Reads exactly `bytes` of payload. Over `limit` the bytes are still drained
-/// so the next frame parses, and the request fails.
-async fn read_payload<R>(
-    stream: &mut R,
-    bytes: u64,
-    limit: u64,
-) -> Result<Result<Vec<u8>, RunnerError>, RunnerError>
+async fn drain_payload<R>(stream: &mut R, bytes: u64) -> Result<(), RunnerError>
 where
     R: AsyncRead + Unpin,
 {
-    let io_error = |error: io::Error| RunnerError::Io(format!("import payload: {error}"));
-    if bytes > limit {
-        tokio::io::copy(&mut (&mut *stream).take(bytes), &mut tokio::io::sink())
-            .await
-            .map_err(io_error)?;
-        return Ok(Err(RunnerError::OutputTooLarge(limit)));
-    }
-    let mut archive = Vec::with_capacity(usize::try_from(bytes).unwrap_or(0));
-    (&mut *stream)
-        .take(bytes)
-        .read_to_end(&mut archive)
+    let copied = tokio::io::copy(&mut (&mut *stream).take(bytes), &mut tokio::io::sink())
         .await
-        .map_err(io_error)?;
-    if archive.len() as u64 != bytes {
+        .map_err(|error| RunnerError::Io(format!("import payload: {error}")))?;
+    if copied != bytes {
         return Err(RunnerError::Io("import payload truncated".into()));
     }
-    Ok(Ok(archive))
+    Ok(())
+}
+
+const IMPORT_CHUNK: u64 = 64 * 1024;
+const IMPORT_QUEUE_CHUNKS: usize = 16;
+
+/// Unpacks the payload while it arrives: the archive is never held whole in
+/// guest memory, where every fresh page is a costly fault under nested
+/// virtualization, and unpacking overlaps the transfer. The payload is read to
+/// its end even when unpacking stops early. The outer error means the stream
+/// itself failed.
+async fn import_stream<R>(
+    config: &RunnerConfig,
+    dest: &str,
+    stream: &mut R,
+    bytes: u64,
+) -> Result<Result<u64, RunnerError>, RunnerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let (chunks, receiver) = tokio::sync::mpsc::channel(IMPORT_QUEUE_CHUNKS);
+    let feed = async {
+        let chunks = chunks;
+        let mut remaining = bytes;
+        let mut unpacking = true;
+        while remaining > 0 {
+            let mut chunk = vec![0_u8; usize::try_from(remaining.min(IMPORT_CHUNK)).unwrap_or(0)];
+            stream.read_exact(&mut chunk).await?;
+            remaining -= chunk.len() as u64;
+            if unpacking && chunks.send(chunk).await.is_err() {
+                unpacking = false;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let (payload, imported) = tokio::join!(
+        feed,
+        import_archive(
+            config,
+            dest,
+            ChunkReader {
+                receiver,
+                chunk: Vec::new(),
+                at: 0
+            }
+        )
+    );
+    payload.map_err(|error| RunnerError::Io(format!("import payload: {error}")))?;
+    Ok(imported)
+}
+
+/// The unpacker's end of `import_stream`'s queue.
+struct ChunkReader {
+    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    at: usize,
+}
+
+impl io::Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.chunk.len() {
+            match self.receiver.blocking_recv() {
+                Some(chunk) => {
+                    self.chunk = chunk;
+                    self.at = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.chunk.len() - self.at);
+        buf[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 fn relative_normal(path: &Path) -> Option<PathBuf> {
@@ -708,7 +785,7 @@ fn chown_tool(path: &Path, owner: Option<ToolUser>) -> io::Result<()> {
 async fn import_archive(
     config: &RunnerConfig,
     dest: &str,
-    archive: Vec<u8>,
+    archive: impl io::Read + Send + 'static,
 ) -> Result<u64, RunnerError> {
     let dest = relative_normal(Path::new(dest))
         .filter(|path| !path.as_os_str().is_empty())
@@ -719,7 +796,7 @@ async fn import_archive(
         let io_error = |error: io::Error| RunnerError::Io(format!("import: {error}"));
         let root = ensure_real_dir(&workspace, &dest, owner).map_err(io_error)?;
         let mut files = 0;
-        let mut tar = tar::Archive::new(archive.as_slice());
+        let mut tar = tar::Archive::new(archive);
         for entry in tar.entries().map_err(io_error)? {
             let mut entry = entry.map_err(io_error)?;
             let raw = entry.path().map_err(io_error)?.into_owned();
@@ -771,14 +848,16 @@ async fn import_archive(
 /// Every tool invocation is `[setpriv ...] axis run --policy <P> -- argv`.
 /// The prefix cannot be influenced by a request. `<P>` is the baked policy,
 /// or a file the runner writes from the request's `policy` text: the caller
-/// picks the policy for each call, the tool cannot change it.
+/// picks the policy for each call, the tool cannot change it. With `limits`,
+/// the invocation starts inside the call cgroup, which carries them.
 pub fn build_tool_command(
     config: &RunnerConfig,
     argv: Vec<String>,
     cwd: &str,
-    mut env: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     timeout_ms: u64,
     policy: Option<&str>,
+    limits: Option<&CallLimits>,
 ) -> Result<(ToolCommandSpec, u64), RunnerError> {
     validate_argv(&argv)?;
     let cwd = PathBuf::from(cwd);
@@ -786,17 +865,71 @@ pub fn build_tool_command(
     validate_environment(&env, &config.env_allow)?;
     let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
     let policy_path = match policy {
-        Some(content) => {
-            let deploy = cwd.join("deploy");
-            if std::fs::symlink_metadata(&deploy).is_ok_and(|meta| meta.is_dir()) {
-                // The lease's `{deploy}`; only a policy that names it uses it.
-                env.insert("AXIS_DEPLOY".into(), deploy.to_string_lossy().into_owned());
-            }
-            write_call_policy(&config.call_policy_dir, content)?
-        }
+        Some(content) => write_call_policy(&config.call_policy_dir, content)?,
         None => config.policy_path.clone(),
     };
-    Ok((tool_command(config, argv, cwd, env, &policy_path), timeout_ms))
+    let command = tool_command(config, argv, cwd, env, &policy_path);
+    let command = match limits {
+        Some(limits) => in_cgroup(command, &limit_call(&config.call_cgroup, limits)?),
+        None => command,
+    };
+    Ok((command, timeout_ms))
+}
+
+/// Writes `limits` to the call cgroup, making it on first use, and returns
+/// its `cgroup.procs`. Where it cannot, the call is refused
+/// (`limits_unavailable`): a call that must be limited never runs unlimited.
+fn limit_call(cgroup: &Path, limits: &CallLimits) -> Result<PathBuf, RunnerError> {
+    if limits.tasks == 0 || limits.memory_mb == 0 || limits.cpu_millis < 10 {
+        return Err(RunnerError::InvalidRequest(
+            "limits need tasks and memory_mb above 0 and cpu_millis of at least 10".into(),
+        ));
+    }
+    let unavailable = |path: &Path, error: &dyn std::fmt::Display| {
+        RunnerError::Rejected(format!("limits_unavailable: {}: {error}", path.display()))
+    };
+    let write = |path: PathBuf, value: String| std::fs::write(&path, value).map_err(|error| unavailable(&path, &error));
+    let parent = cgroup.parent().unwrap_or(cgroup);
+    let offered = parent.join("cgroup.controllers");
+    let controllers = std::fs::read_to_string(&offered).map_err(|error| unavailable(&offered, &error))?;
+    let missing: Vec<&str> = CALL_CONTROLLERS
+        .into_iter()
+        .filter(|wanted| !controllers.split_whitespace().any(|have| have == *wanted))
+        .collect();
+    if !missing.is_empty() {
+        return Err(unavailable(&offered, &format!("no {} controller", missing.join(", "))));
+    }
+    write(parent.join("cgroup.subtree_control"), "+cpu +memory +pids".into())?;
+    match std::fs::create_dir(cgroup) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(unavailable(cgroup, &error)),
+        _ => {}
+    }
+    write(cgroup.join("pids.max"), limits.tasks.to_string())?;
+    write(cgroup.join("memory.max"), limits.memory_mb.saturating_mul(1024 * 1024).to_string())?;
+    // Without swap accounting there is no file, and no swap to limit.
+    let swap = cgroup.join("memory.swap.max");
+    if swap.exists() {
+        write(swap, "0".into())?;
+    }
+    let quota = u64::from(limits.cpu_millis) * (CPU_PERIOD_US / 1000);
+    write(cgroup.join("cpu.max"), format!("{quota} {CPU_PERIOD_US}"))?;
+    Ok(cgroup.join("cgroup.procs"))
+}
+
+/// `command`, started in the cgroup whose `cgroup.procs` is `procs`.
+fn in_cgroup(command: ToolCommandSpec, procs: &Path) -> ToolCommandSpec {
+    let mut args = vec![
+        "-c".to_owned(),
+        JOIN_CGROUP_SCRIPT.to_owned(),
+        procs.to_string_lossy().into_owned(),
+        command.program.to_string_lossy().into_owned(),
+    ];
+    args.extend(command.args);
+    ToolCommandSpec {
+        program: SH_PATH.into(),
+        args,
+        ..command
+    }
 }
 
 /// Makes the per-call policy dir before any tool runs, so no tool can have
@@ -1197,6 +1330,8 @@ async fn execute(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
+    // AXIS's {tmpdir}: the one scratch directory every lease policy grants.
+    let tmpdir = spec.cwd.join(AXIS_TMPDIR_NAME);
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -1204,7 +1339,9 @@ async fn execute(
         .env_clear()
         .env("PATH", TOOL_PATH)
         .env("HOME", "/tmp")
-        .env("TMPDIR", "/tmp")
+        .env("TMPDIR", &tmpdir)
+        .env("TMP", &tmpdir)
+        .env("TEMP", &tmpdir)
         .env("LANG", "C.UTF-8")
         .envs(&spec.env)
         .stdin(Stdio::null())
@@ -1473,6 +1610,7 @@ mod tests {
             BTreeMap::new(),
             100,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(command.program, Path::new(DEFAULT_SETPRIV_PATH));
@@ -1505,6 +1643,146 @@ mod tests {
         dir
     }
 
+    /// A cgroup v2 parent as plain files: what it offers, and its subtree_control.
+    fn fake_cgroup_parent(name: &str, controllers: &str) -> PathBuf {
+        let root = scratch(name);
+        std::fs::write(root.join("cgroup.controllers"), format!("{controllers}\n")).unwrap();
+        std::fs::write(root.join("cgroup.subtree_control"), "").unwrap();
+        root
+    }
+
+    const LIMITS: CallLimits = CallLimits {
+        tasks: 256,
+        memory_mb: 8192,
+        cpu_millis: 4000,
+    };
+
+    fn build_limited(config: &RunnerConfig, limits: &CallLimits) -> Result<ToolCommandSpec, RunnerError> {
+        build_tool_command(
+            config,
+            vec!["true".into()],
+            "/work/session",
+            BTreeMap::new(),
+            100,
+            None,
+            Some(limits),
+        )
+        .map(|(command, _)| command)
+    }
+
+    #[test]
+    fn a_limited_call_starts_in_the_call_cgroup_with_its_limits() {
+        let root = fake_cgroup_parent("call-cgroup", "cpuset cpu io memory pids");
+        let cgroup = root.join("gas-call");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("memory.swap.max"), "max").unwrap();
+        let config = RunnerConfig {
+            call_cgroup: cgroup.clone(),
+            ..config()
+        };
+        let plain = build_tool_command(&config, vec!["true".into()], "/work/session", BTreeMap::new(), 100, None, None)
+            .unwrap()
+            .0;
+        let limited = build_limited(&config, &LIMITS).unwrap();
+        assert_eq!(limited.program, Path::new(SH_PATH));
+        let procs = cgroup.join("cgroup.procs");
+        assert_eq!(
+            limited.args[..4],
+            [
+                "-c".to_owned(),
+                JOIN_CGROUP_SCRIPT.to_owned(),
+                procs.to_string_lossy().into_owned(),
+                plain.program.to_string_lossy().into_owned()
+            ]
+        );
+        assert_eq!(limited.args[4..], plain.args[..]);
+        let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap(), "+cpu +memory +pids");
+        assert_eq!(read("pids.max"), "256");
+        assert_eq!(read("memory.max"), (8192_u64 * 1024 * 1024).to_string());
+        assert_eq!(read("memory.swap.max"), "0");
+        assert_eq!(read("cpu.max"), "400000 100000");
+
+        // The next call brings its own lease's limits.
+        build_limited(&config, &CallLimits { tasks: 64, memory_mb: 256, cpu_millis: 500 }).unwrap();
+        assert_eq!(read("pids.max"), "64");
+        assert_eq!(read("memory.max"), (256_u64 * 1024 * 1024).to_string());
+        assert_eq!(read("cpu.max"), "50000 100000");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_limited_call_is_refused_where_its_cgroup_cannot_be_made() {
+        let no_memory = fake_cgroup_parent("call-cgroup-no-memory", "cpu pids");
+        let missing = scratch("call-cgroup-missing").join("absent");
+        for (parent, expect) in [(&no_memory, "no memory controller"), (&missing, "cgroup.controllers")] {
+            let config = RunnerConfig {
+                call_cgroup: parent.join("gas-call"),
+                ..config()
+            };
+            let error = build_limited(&config, &LIMITS).unwrap_err();
+            assert!(
+                matches!(&error, RunnerError::Rejected(message) if message.starts_with("limits_unavailable:") && message.contains(expect)),
+                "{error:?}"
+            );
+            assert!(!parent.join("gas-call").exists());
+        }
+        let ok = fake_cgroup_parent("call-cgroup-bad-limits", "cpu memory pids");
+        let config = RunnerConfig {
+            call_cgroup: ok.join("gas-call"),
+            ..config()
+        };
+        for bad in [
+            CallLimits { tasks: 0, ..LIMITS },
+            CallLimits { memory_mb: 0, ..LIMITS },
+            CallLimits { cpu_millis: 9, ..LIMITS },
+        ] {
+            assert!(matches!(build_limited(&config, &bad), Err(RunnerError::InvalidRequest(_))), "{bad:?}");
+        }
+        for dir in [no_memory, ok, missing.parent().unwrap().to_path_buf()] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cgroup_join_runs_the_command_only_once_it_joined() {
+        let dir = scratch("cgroup-join");
+        let procs = dir.join("cgroup.procs");
+        let echo = |procs: &Path| {
+            in_cgroup(
+                ToolCommandSpec {
+                    program: PathBuf::from("/bin/echo"),
+                    args: vec!["ran".into()],
+                    cwd: dir.clone(),
+                    env: BTreeMap::new(),
+                },
+                procs,
+            )
+        };
+        let joined = execute(&echo(&procs), 4096, 5_000).await.unwrap();
+        assert_eq!((joined.exit_code, joined.stdout.as_slice()), (0, b"ran\n".as_slice()));
+        assert_eq!(std::fs::read_to_string(&procs).unwrap(), "0\n");
+        let refused = execute(&echo(&dir.join("absent/cgroup.procs")), 4096, 5_000).await.unwrap();
+        assert_ne!(refused.exit_code, 0);
+        assert!(refused.stdout.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tools_get_their_axis_tmpdir_as_tmpdir() {
+        let dir = scratch("tool-tmpdir");
+        let spec = ToolCommandSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), r#"echo "$TMPDIR $TMP $TEMP""#.into()],
+            cwd: dir.clone(),
+            env: BTreeMap::new(),
+        };
+        let output = execute(&spec, 4096, 5_000).await.unwrap();
+        let tmpdir = dir.join(AXIS_TMPDIR_NAME).to_string_lossy().into_owned();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{tmpdir} {tmpdir} {tmpdir}\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn policy_arg(command: &ToolCommandSpec) -> PathBuf {
         let at = command.args.iter().position(|arg| arg == "--policy").unwrap();
         PathBuf::from(&command.args[at + 1])
@@ -1514,7 +1792,7 @@ mod tests {
     fn per_call_policy_is_written_by_the_runner_and_used() {
         let root = scratch("call-policy");
         let workspace = root.join("work");
-        std::fs::create_dir_all(workspace.join("L1/deploy")).unwrap();
+        std::fs::create_dir_all(workspace.join("L1")).unwrap();
         let config = RunnerConfig {
             call_policy_dir: root.join("policies"),
             workspace_path: workspace.clone(),
@@ -1530,6 +1808,7 @@ mod tests {
                 BTreeMap::new(),
                 100,
                 policy,
+                None,
             )
             .unwrap()
             .0
@@ -1539,17 +1818,12 @@ mod tests {
         let used = policy_arg(&command);
         assert_eq!(used.parent(), Some(config.call_policy_dir.as_path()));
         assert_eq!(std::fs::read_to_string(&used).unwrap(), "version: 1\nname: readonly\n");
-        assert_eq!(
-            command.env.get("AXIS_DEPLOY").map(PathBuf::from),
-            Some(cwd.join("deploy"))
-        );
         // Same text, same file; other text, another file.
         assert_eq!(policy_arg(&build(Some("version: 1\nname: readonly\n"))), used);
         assert_ne!(policy_arg(&build(Some("version: 1\nname: execlocal\n"))), used);
 
         let baked = build(None);
         assert_eq!(policy_arg(&baked), Path::new(DEFAULT_POLICY_PATH));
-        assert!(!baked.env.contains_key("AXIS_DEPLOY"));
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1797,11 +2071,13 @@ mod tests {
             ..RunnerConfig::default()
         };
 
-        let files = import_archive(&config, "inbox", archive).await.unwrap();
+        let files = import_archive(&config, "inbox", io::Cursor::new(archive))
+            .await
+            .unwrap();
         let inbox = std::fs::symlink_metadata(workspace.join("inbox")).unwrap();
         let written = std::fs::read_to_string(workspace.join("inbox/note")).unwrap();
         let leaked = outside.join("note").exists();
-        let refused = import_archive(&config, "../x", Vec::new()).await.is_err();
+        let refused = import_archive(&config, "../x", io::empty()).await.is_err();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(files, 1);
         assert!(inbox.is_dir() && !inbox.file_type().is_symlink());
@@ -1830,6 +2106,68 @@ mod tests {
         assert!(validate_token("").is_err());
         assert!(validate_token("line\nbreak").is_err());
         assert!(validate_token("one-time-secret").is_ok());
+    }
+
+    #[tokio::test]
+    async fn import_stays_framed_when_unpacking_stops_early() {
+        let workspace =
+            std::env::temp_dir().join(format!("sbx-runner-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = RunnerConfig {
+            workspace_path: workspace.clone(),
+            ..RunnerConfig::default()
+        };
+        // Larger than the unpacker's queue, so the rest must be drained.
+        let big = vec![7_u8; 3 * 1024 * 1024];
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(big.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "big.bin", big.as_slice())
+            .unwrap();
+        let archive = builder.into_inner().unwrap();
+        let (runner_stream, host_stream) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            serve_stream(
+                runner_stream,
+                &config,
+                "secret".into(),
+                EnforcementReport::default(),
+            )
+            .await
+        });
+        let mut host = BufReader::new(host_stream);
+        let mut line = String::new();
+        host.read_line(&mut line).await.unwrap();
+        let mut replies = Vec::new();
+        for (id, dest) in [("bad", "../x"), ("good", "inbox")] {
+            let request = format!(
+                "{{\"operation\":\"import\",\"version\":1,\"request_id\":\"{id}\",\"dest\":\"{dest}\",\"bytes\":{}}}\n",
+                archive.len()
+            );
+            host.get_mut().write_all(request.as_bytes()).await.unwrap();
+            host.get_mut().write_all(&archive).await.unwrap();
+            line.clear();
+            host.read_line(&mut line).await.unwrap();
+            replies.push(serde_json::from_str::<RunnerResponse>(line.trim_end()).unwrap());
+        }
+        drop(host);
+        task.await.unwrap().unwrap();
+        let written = std::fs::read(workspace.join("inbox/big.bin")).unwrap();
+        let _ = std::fs::remove_dir_all(&workspace);
+        assert!(
+            matches!(replies[0], RunnerResponse::Error { .. }),
+            "{:?}",
+            replies[0]
+        );
+        assert!(
+            matches!(replies[1], RunnerResponse::Imported { files: 1, .. }),
+            "{:?}",
+            replies[1]
+        );
+        assert_eq!(written, big);
     }
 
     #[tokio::test]

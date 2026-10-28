@@ -52,6 +52,19 @@ function mintCampaignLeases(sink, writers) {
       true,
     );
   }
+  if (!writers.includes("L-PUB")) {
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-PUB",
+        op: LEASE_OP.mint,
+        lease_id: "L-PUB",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.WriteCapable,
+        egress: [{ audience: "github", scopes: ["repo.push"], repo: "amd/foo", remote: "origin", ref: "main" }],
+      }).ok,
+      true,
+    );
+  }
 }
 
 test("parseWorkspaceExport is path-shaped, not shell export", () => {
@@ -66,18 +79,37 @@ test("parseWorkspaceExport is path-shaped, not shell export", () => {
   assert.equal(parseWorkspaceExport("echo export MARKER"), null);
 });
 
-test("publishDestFrom prefers operator pin; argv match does not invent dest", () => {
+test("publishDestFrom uses catalog dest; env must agree and is not a dest source", () => {
   const lease = {
-    egress: [{ audience: "github", scopes: ["repo.push"], repo: "from-catalog", remote: "origin", ref: "main" }],
+    egress: [{ audience: "github", scopes: ["repo.push"], repo: "amd/foo", remote: "origin", ref: "main" }],
   };
+  assert.deepEqual(publishDestFrom(lease, {}), {
+    ok: true,
+    reason: null,
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+  });
   assert.deepEqual(
     publishDestFrom(lease, {
-      GATEWAY_PUBLISH_REPO: "from-env",
+      GATEWAY_PUBLISH_REPO: "https://github.com/amd/foo.git",
       GATEWAY_PUBLISH_REMOTE: "origin",
       GATEWAY_PUBLISH_REF: "main",
     }),
-    { ok: true, reason: null, repo: "from-env", remote: "origin", ref: "main" },
+    { ok: true, reason: null, repo: "amd/foo", remote: "origin", ref: "main" },
   );
+  assert.deepEqual(
+    publishDestFrom(lease, { GATEWAY_PUBLISH_REPO: "amd/other" }),
+    { ok: false, reason: "publish_repo_mismatch", repo: "", remote: "", ref: "" },
+  );
+  assert.deepEqual(
+    publishDestFrom(
+      { egress: [{ audience: "github", scopes: ["repo.push"], repo: "from-catalog", remote: "origin", ref: "main" }] },
+      { GATEWAY_PUBLISH_REPO: "from-env", GATEWAY_PUBLISH_REMOTE: "origin", GATEWAY_PUBLISH_REF: "main" },
+    ),
+    { ok: false, reason: "publish_repo_mismatch", repo: "", remote: "", ref: "" },
+  );
+  assert.equal(publishDestFrom({ egress: [] }, { GATEWAY_PUBLISH_REPO: "amd/foo" }).ok, false);
   assert.equal(publishDestFrom({ egress: [] }, {}).ok, false);
   assert.equal(argvMatchesGrant({ remote: "", ref: "", argvRemote: false, argvRef: false }, { remote: "origin", ref: "main" }), true);
   assert.equal(argvMatchesGrant({ remote: "origin", ref: "main", argvRemote: true, argvRef: true }, { remote: "origin", ref: "main" }), true);
@@ -300,6 +332,41 @@ test("grantMatches requires two leases, a SHA, and precondition", () => {
   assert.equal(grantMatches({ ...grant, approval: "held" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, credential_handle: "ghp_not_a_handle" }, { publishLease, dest }), false);
   assert.equal(grantMatches({ ...grant, credential_handle: undefined }, { publishLease, dest }), false);
+  assert.equal(
+    grantMatches(grant, { publishLease, dest: { ...dest, repo: "amd/attacker" } }),
+    false,
+  );
+});
+
+test("dest pin does not inspect frozen bytes (not an exfil control)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-not-exfil-"));
+  try {
+    const ws = join(dir, "L-TEST");
+    const repo = join(dir, "publish-repo");
+    await mkdir(ws, { recursive: true });
+    const blob = `GASFAKE.${"x".repeat(48)}.nopattern\n`;
+    await writeFile(join(ws, "SECRET.txt"), blob);
+    assert.equal(ensurePublishRepo(repo, {}).ok, true);
+    const copied = copyExportPaths({ workspace: ws, paths: ["SECRET.txt"], repoDir: repo });
+    assert.equal(copied.ok, true);
+    assert.equal(verifyFrozenManifest(repo, copied.copied).ok, true);
+    assert.equal(readFileSync(join(repo, "SECRET.txt"), "utf8"), blob);
+    const dest = { ok: true, repo: "amd/foo", remote: "origin", ref: "main" };
+    const grant = {
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      credential_handle: "cred://github",
+      commit_sha: "a".repeat(40),
+      precondition: "0".repeat(40),
+    };
+    assert.equal(grantMatches(grant, { publishLease: { lease_id: "L-PUB" }, dest }), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("ledger grant and campaign export freeze a single writer", async () => {
@@ -447,7 +514,10 @@ test("ledger grant and campaign export freeze a single writer", async () => {
     assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).ok, true);
     assert.ok(sink.publishGrant("C1").consumed_at);
     assert.equal(sink.publishGrant("C1").apply_receipt.status, APPLY_STATUS.applied);
-    assert.equal(sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied }).reason, "already_consumed");
+    const again = sink.consumePublishGrant("C1", { status: APPLY_STATUS.applied });
+    assert.equal(again.ok, true);
+    assert.equal(again.reason, "replay");
+    assert.equal(again.grant.apply_receipt.status, APPLY_STATUS.applied);
     assert.equal(
       sink.recordPublishExport({
         command_id: "E1",
@@ -623,6 +693,7 @@ test("pushGrantedSha spends the slot on success and does not re-push", async () 
       forwarded += 1;
       assert.equal(ticket, "tkt_test");
       assert.equal(ticket.includes("must-not-unseal"), false);
+      assert.equal(ctx.remote, "https://github.com/amd/foo.git");
       assert.equal(ctx.sha, sha);
       assert.equal(ctx.expected_old, ZERO_OID);
       return { code: 0, stdout: "pushed", stderr: "", stdoutRaw: "pushed", stderrRaw: "" };

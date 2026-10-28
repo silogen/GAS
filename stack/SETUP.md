@@ -24,17 +24,12 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 
 ## 0. Prerequisites (fresh Halo node)
 
-`platforms/halo/setup.sh` builds Go, Rust and AXIS for you. You only need
-these on the box first:
-
-| Need | Why | Check / install |
-|------|-----|-----------------|
-| outbound internet | clone repos, download Go/Rust | `curl -sI https://github.com` |
-| **Node 22 + npm via [nvm](https://github.com/nvm-sh/nvm)** — `setup.sh` does **not** install Node | connector + proxy + Claude Code | `nvm install 22 && nvm use 22`, then `node --version && npm --version` |
-| nvm — only if you hit `npm: command not found` | provides Node + npm without sudo | `bash -c "$(curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh)"`, then re-open the shell |
-| `git`, `curl`, `python3` | clone/build | `git --version` |
-| `claude` (Claude Code CLI, **known-good 2.1.121**) — only for the `RUN_CC=1` Claude-Code-via-Lemonade stage | functional loop's optional agent stage | `claude --version` — newer builds defer MCP tool loading, which can break the `--allowedTools mcp__axis__run` gating |
-| `sqlite3` **CLI** — optional, only to hand-query the audit DB | the Python `sqlite3` **module** ships with Python and is used automatically (no install); the **`sqlite3` command-line tool** is a **separate** package, **not** installed by default on Debian/Ubuntu | `sqlite3 --version` — if missing: `sudo apt-get install sqlite3` |
+`../install.sh` installs everything the gateway needs: Node 22 via nvm,
+Claude Code 2.1.121, Go, Rust, AXIS, the npm deps, the semantic router,
+DefenseClaw, the microVM artifacts and the device sampler user service (`--core` skips the last four; `--help` lists the options). The box needs the
+system packages and Lemonade listed in the [README](../README.md#install).
+The `sqlite3` command-line tool is optional, only to hand-query the audit DB
+(`sudo apt-get install sqlite3`); the gateway uses better-sqlite3 from npm.
 
 No `sudo`, no privileged sandbox: everything installs under `$HALO_TOOLS` and the
 policy is the unprivileged `platforms/halo/axis-policy-native.yaml`.
@@ -42,22 +37,15 @@ policy is the unprivileged `platforms/halo/axis-policy-native.yaml`.
 ## 1. Reproduce from scratch
 
 ```bash
-cd deskside-secure-agent-gateway/stack
-
-# a. deskside environment (native policy, ports, hardening). Self-locating.
-source platforms/halo/env.sh
-
-# b. one-time toolchain build: Go, Rust, AXIS from source, npm deps,
-#    unit tests, AXIS smoke test. Idempotent; installs into $HALO_TOOLS.
-bash platforms/halo/setup.sh
-
-# c. functional loop (both planes). Baseline expects 15/0 in artifacts/SUMMARY.txt.
-bash platforms/halo/run.sh
-RUN_CC=1 bash platforms/halo/run.sh          # + best-effort Claude-Code-via-Lemonade stage
+./install.sh                                 # from the repo root; --help lists the options
+source stack/platforms/halo/env.sh           # every new shell
+bash stack/platforms/halo/smoke.sh           # the unified gateway, once per switch setting
+bash stack/platforms/halo/run.sh             # functional loop; artifacts/SUMMARY.txt
+RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lemonade stage
 ```
 
-Steps a–c share one shell: `source platforms/halo/env.sh` once, then everything below
-inherits `HALO_TOOLS`, PATH, `AXIS_POLICY` and the hardening flags.
+`platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
+a box that already has Node 22.
 
 ## 2. Optional pieces
 
@@ -85,25 +73,100 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 to the main index. Nothing in this repository runs it: the orchestrator runs it
 after each session, or a timer does.
 
-**Admission engine.** `export ADMISSION_ENGINE=amd`, with `ADMISSION_MODE=observe`
-to record its verdicts first and `enforce` once its false positives are known.
+**Policy authority.** `GAS_POLICY_AUTHORITY` picks who decides policy, and the
+connector enforces that authority's verdict. DefenseClaw is the default
+(below). `GAS_POLICY_AUTHORITY=amd` runs the AMD rules instead, in process,
+with no DefenseClaw. Switching means restarting the connector.
 Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** The Claude Code hook and the DefenseClaw client's live test
+**DefenseClaw.** It is the connector's default engine: without
+`DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
+`$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
+first or name `GAS_POLICY_AUTHORITY=amd`. The authority, the Claude Code hook and the
+DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
-these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`:
-- DefenseClaw 0.8.10 (`config_version: 8`), the release the corpus was
+these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
+`platforms/halo/start_defenseclaw.sh` writes them:
+- DefenseClaw 1.0.2 (`config_version: 8`), the release the corpus was
   recorded against;
-- `guardrail.mode: observe` and `guardrail.detection_strategy: regex_only`, so
+- the Claude Code connector (`claw.mode` and `guardrail.connector:
+  claudecode`), whose hook route can block;
+- `guardrail.rule_pack: amd`, a custom pack pinned by digest: DefenseClaw's
+  default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
+  pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
+  pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
+  bring that to 10;
+- `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
+  is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
 - its API on `127.0.0.1` and its token in a mode-600 file;
 - its own `HOME`, and never `defenseclaw setup`, which patches
   `~/.claude/settings.json`.
 
+Check it with real AXIS: `GAS_POLICY_AUTHORITY=defenseclaw bash scripts/admission_demo.sh`.
+
+What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
+partition and scorer, and on one third-party benchmark (Halo, October 2026):
+- Ordinary commands. Of DefenseClaw's validation and test partitions of nl2bash
+  and tldr (7,744 and 7,741 commands), the pack here blocks or holds 5 and 1,
+  DefenseClaw's default pack 4 and 1 (the 4 are `secretsdump.py`, a
+  credential-dumping tool), and the AMD rules engine 8 and 1. DefenseClaw's
+  published attacks come from a dataset that is no longer public, so its
+  recall cannot be reproduced.
+- [ShellRisk-Bench](https://github.com/kontext-security/shellrisk-bench)
+  (Kontext Security): 4,194 single commands, 193 risky from Atomic Red Team,
+  GTFOBins and PayloadsAllTheThings and 4,001 from agent trajectories and
+  nl2bash, in the published split. Asked live with a real workspace, the pack
+  here refuses 2 risky commands (1.0%) and 11 ordinary ones (0.27%); the AMD
+  rules engine 7 (3.6%) and 9 (0.22%). For comparison, the benchmark reports
+  Claude Opus 4.8 at 55% recall and 52% precision. Most of the risky set is
+  GTFOBins one-liners such as `nsenter /bin/sh -p` that prove nothing on their
+  own: neither engine is a recall filter, and AXIS, the lease and the
+  fail-closed connector contain what they admit.
+- 9 of those 11 are `persistence.ssh_authorized_keys_command` on one command
+  that extracts an archive and then writes (`tar -xzf … && …`), since the
+  archive could plant a link the write follows; DefenseClaw tells the agent to
+  run the two separately. An `apply_patch <<'PATCH' … PATCH` with relative
+  paths is admitted: the connector sends the lease's workspace, an existing
+  absolute directory, and a patch that writes `~/.ssh/authorized_keys` is still
+  refused.
+- Cloud, database, Kubernetes and infrastructure destruction (DefenseClaw's own
+  77 conformance cases): neither the pack here nor the AMD rules refuse any.
+  DefenseClaw's opt-in packs (`policies/guardrail-use-cases/`) refuse 42 of
+  the 44 with no false block; they are not enabled here.
+- DefenseClaw's LLM judge (`detection_strategy_tool_call`), with Qwen3-8B,
+  raised the Atomic Red Team and labeled-bashBench commands caught to about a
+  third by their sources' labels, but held 2% of agent calls and 8% of
+  nl2bash, at several seconds per call, so it stays off here.
+
 **Claude Code hook.** `CLAUDE_HOOK=log`, with the `CLAUDE_HOOK_*` settings and,
 for DefenseClaw's verdicts, `DEFENSECLAW_*`: see the
 [Claude Code test's README](../tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook).
+
+**GitHub App publish.** The credential proxy mints an installation token scoped
+with `repository_ids` to the catalog dest. The Publish github egress row needs
+`repo` as `owner/name`, plus `remote`, `ref`, and numeric `repository_id`. One
+github dest per catalog, by design: a second id or name is
+`multiple_github_repository_ids`. Source that id out-of-band (GitHub UI, or a
+one-shot authenticated `GET /repos/{owner}/{repo}`); the gateway will not look
+it up. The shipped catalog has no `repository_id`, so point `CATALOG_PATH` at a
+row that does. Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
+`GITHUB_APP_PRIVATE_KEY_FILE` (mode 600, not a symlink). `GITHUB_APP_PRIVATE_KEY`
+(env PEM) is refused. There is no `GITHUB_PAT` fallback; missing App material
+exits before the proxy listens.
+Grant the App Contents read and write on that repo. Fetch and push share one
+token, so the read leg carries `contents:write` — one mint, one expiry, by
+choice. The mint 201 is the pin: `repositories[]` must be exactly that id and
+name, and returned `permissions` must contain `contents: write`. A GitHub
+outage or rate-limit fails a mint that a standing PAT would have unwrapped.
+`GATEWAY_PUBLISH_REPO`, if set, must agree with the catalog `owner/name`
+(https / ssh / `.git` forms are compared after normalization); disagreement
+is a refusal, not a rewrite. Fetch and push use
+`https://github.com/${owner}/${name}.git` so `insteadOf` can fire. The private
+key still sits in the Node heap after load; a mode-600 file is a reduction,
+not elimination. After this path is live, revoke any standing PAT in GitHub,
+CI, and this box — deleting the injection site does not revoke the credential.
 
 ## Notes
 

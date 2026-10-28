@@ -7,7 +7,7 @@
 // this same digest into PCR 16; the chip does not mint lease_id.
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 export const POLICY_DIGEST_PCR = 16;
 
@@ -17,6 +17,23 @@ export function canonicalPolicyBytes(buf) {
 
 export function digestFile(path) {
   const buf = canonicalPolicyBytes(readFileSync(path));
+  return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
+}
+
+/** The sha256:<hex> line of a .digest pin file, or null when it has none. */
+export function pinnedDigest(pinPath) {
+  if (!existsSync(pinPath)) return null;
+  return (
+    readFileSync(pinPath, "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => /^sha256:[0-9a-f]{64}$/.test(l)) || null
+  );
+}
+
+/** digestFile of a file holding `text`. */
+export function digestText(text) {
+  const buf = canonicalPolicyBytes(Buffer.from(String(text), "utf8"));
   return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
 }
 

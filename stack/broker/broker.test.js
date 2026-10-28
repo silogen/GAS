@@ -1,0 +1,311 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The broker as its own process: the gateway reaches the ledger only through
+// it, the helper redeems receipts, the proxy checks tickets.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { RemoteLedger, verifyBrokerSocket } from "./client.js";
+import { startBrokerProcess as startBroker } from "./test_support.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import {
+  commitLineageStart,
+  commitPublishExport,
+  commitPublishGrant,
+  commitRunAdmit,
+  commitTurnChild,
+  consumePublishGrant,
+  freezePublishExport,
+  retireLeaseCone,
+} from "../gateway/tool_plane/broker.js";
+import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
+import { digestFile } from "../shared/policy_digest.js";
+
+const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
+const WRITE_CAPABLE = digestFile(policyPathForEnvelope(ENVELOPE.WriteCapable, {}));
+const EXEC_LOCAL = digestFile(policyPathForEnvelope(ENVELOPE.ExecuteLocal, {}));
+const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
+
+function identityFor(session) {
+  return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1" });
+}
+
+function admit(sink, identity, seq) {
+  return commitRunAdmit(sink, { identity, seq, env: {}, argvRedacted: ["bash", "-c", "true"], evidence: [] });
+}
+
+test("the gateway admits through the broker process and the helper redeems the receipt once", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  assert.equal(sink.ok(), true);
+  const identity = identityFor("s-redeem");
+  const started = commitLineageStart(sink, { identity, env: {} });
+  assert.equal(started.ok, true);
+  assert.equal(started.minted, true);
+  assert.equal(identity.lineageBound, true);
+  const lease_id = identity.lineage.lease_id;
+  assert.equal(identity.lineage.campaign_id, lease_id);
+  assert.equal(sink.leases().get(lease_id).state, "ACTIVE");
+
+  const admitted = admit(sink, identity, 0);
+  assert.equal(admitted.admission.run, true);
+  const { receipt } = admitted;
+  assert.equal(receipt.lease_id, lease_id);
+  assert.equal(receipt.command_id, `run:s-redeem:${identity.runNonce}:0`);
+
+  const redeem = { op: "receipt.redeem", command_id: receipt.command_id, session: "s-redeem", lease_id, policy_sha256: READONLY };
+  const first = await b.helper(redeem);
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.lease_id, lease_id);
+  const again = await b.helper(redeem);
+  assert.equal(again.ok, false);
+  assert.equal(again.error, "receipt_spent");
+
+  const db = b.db();
+  const handle = db.prepare("SELECT session, redeemed_at, redeemed_policy FROM handles WHERE command_id = ?").get(receipt.command_id);
+  assert.equal(handle.session, "s-redeem");
+  assert.ok(handle.redeemed_at > 0);
+  assert.equal(handle.redeemed_policy, READONLY);
+  const events = db.prepare("SELECT event FROM events ORDER BY id").all().map((r) => r.event);
+  assert.deepEqual(events, ["axis.toolcall.intent", "axis.receipt.redeemed"]);
+  db.close();
+});
+
+test("a receipt is refused for another session, another lease, an unentitled policy, or a revoked lease", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-refuse");
+  commitLineageStart(sink, { identity, env: {} });
+  const root = identity.lineage.lease_id;
+  const ask = (receipt, over = {}) =>
+    b.helper({
+      op: "receipt.redeem",
+      command_id: receipt.command_id,
+      session: "s-refuse",
+      lease_id: receipt.lease_id,
+      policy_sha256: READONLY,
+      ...over,
+    });
+
+  const r0 = admit(sink, identity, 0).receipt;
+  assert.equal((await ask(r0, { session: "s-other" })).error, "wrong_session");
+  assert.equal((await ask(r0, { lease_id: "L-other" })).error, "wrong_lease");
+  assert.equal((await ask(r0, { policy_sha256: WRITE_CAPABLE })).error, "policy_not_entitled");
+  assert.equal((await ask(r0, { policy_sha256: "sha256:nope" })).error, "policy_unpinned");
+  assert.equal((await ask({ command_id: "run:s-refuse:x:9", lease_id: root })).error, "unknown_receipt");
+  // None of the refusals spent it.
+  assert.equal((await ask(r0)).ok, true);
+
+  // A turn child may run its envelope's policy, not a wider one.
+  const child = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} });
+  assert.equal(child.minted, true);
+  identity.bindLease(child.lease);
+  const r1 = admit(sink, identity, 1).receipt;
+  assert.equal(r1.lease_id, child.lease.lease_id);
+  assert.equal((await ask(r1, { policy_sha256: WRITE_CAPABLE })).error, "policy_not_entitled");
+  assert.equal((await ask(r1, { policy_sha256: EXEC_LOCAL })).ok, true);
+
+  // Admitted, then the root is revoked before the exec: the helper is refused.
+  const r2 = admit(sink, identity, 2).receipt;
+  assert.ok(r2);
+  assert.deepEqual(retireLeaseCone(sink, root).sort(), [root, child.lease.lease_id].sort());
+  assert.equal((await ask(r2)).error, "lease_not_active");
+});
+
+test("each socket answers only its own principal's operations", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-sockets");
+  commitLineageStart(sink, { identity, env: {} });
+  const { receipt } = admit(sink, identity, 0);
+  const redeem = { op: "receipt.redeem", command_id: receipt.command_id, session: "s-sockets", lease_id: receipt.lease_id, policy_sha256: READONLY };
+  assert.equal((await b.gateway(redeem)).error, "op_not_allowed");
+  assert.equal((await b.proxy(redeem)).error, "op_not_allowed");
+  assert.equal((await b.helper({ op: "commitRunAdmit", args: {} })).error, "op_not_allowed");
+  assert.equal((await b.proxy({ op: "emit", event: { event: "x" } })).error, "op_not_allowed");
+  assert.equal((await b.helper(redeem)).ok, true);
+});
+
+test("the gateway cannot write an event the broker owns", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  sink.emit({ event: "axis.session_start", time: 1, identity: { session: "s-ev" } });
+  assert.equal(sink.ok(), true);
+  sink.emit({ event: "axis.toolcall.intent", time: 2, identity: { session: "s-ev" }, command_id: "run:s-ev:0" });
+  assert.equal(sink.ok(), false);
+  const db = b.db();
+  assert.deepEqual(db.prepare("SELECT event FROM events").all().map((r) => r.event), ["axis.session_start"]);
+  db.close();
+});
+
+test("no broker: the ledger is not ok and admission refuses with no receipt, never null", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-broker-none-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sink = new RemoteLedger({ socketPath: join(dir, "missing.sock"), timeoutMs: 500 });
+  t.after(() => sink.close());
+  assert.equal(sink.ok(), false);
+  const identity = identityFor("s-down");
+  const started = commitLineageStart(sink, { identity, env: {} });
+  assert.equal(started.ok, false);
+  assert.equal(started.code, "store_unavailable");
+  const admitted = admit(sink, identity, 0);
+  assert.notEqual(admitted, null);
+  assert.equal(admitted.receipt, null);
+  assert.equal(admitted.authorityStoreOk, false);
+});
+
+test("a share request is refused through the broker", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-share");
+  commitLineageStart(sink, { identity, env: {} });
+  const out = commitRunAdmit(sink, {
+    identity,
+    seq: 0,
+    env: {},
+    argvRedacted: ["bash", "-c", "true"],
+    shareRequest: { name: "out", audience: ["L2"] },
+  });
+  assert.equal(out.receipt, null);
+  assert.equal(out.admission.run, false);
+  assert.equal(out.admission.block_reason, "cross_lease_state");
+});
+
+/** Writer and publisher children of one root, an admitted export from the writer. */
+function publishSetup(sink, session, egress = GITHUB) {
+  const identity = identityFor(session);
+  commitLineageStart(sink, { identity, env: {} });
+  const root = identity.lineage.lease_id;
+  const writer = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} }).lease;
+  const publisher = commitTurnChild(sink, { identity, envelope: ENVELOPE.WriteCapable, approver: "alice", egress, env: {} }).lease;
+  assert.ok(writer && publisher);
+  const asWriter = identity.forCall();
+  asWriter.bindLease(writer);
+  const wrote = admit(sink, asWriter, 0).receipt;
+  const paths = [{ path: "out.txt", hash: `sha256:${"a".repeat(64)}` }];
+  assert.equal(commitPublishExport(sink, { command_id: wrote.command_id, lease_id: writer.lease_id, campaign_id: root, paths: ["out.txt"] }).ok, true);
+  assert.equal(freezePublishExport(sink, wrote.command_id, paths).ok, true);
+  const asPublisher = identity.forCall();
+  asPublisher.bindLease(publisher);
+  const pub = admit(sink, asPublisher, 1).receipt;
+  return { identity, root, writer, publisher, pub, paths };
+}
+
+test("a fetch ticket needs a frozen export from a live writer; a push ticket a live, unspent grant", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const { root, writer, publisher, pub, paths } = publishSetup(sink, "s-tickets");
+
+  const fetch = await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root });
+  assert.equal(fetch.ok, true, fetch.error);
+  assert.equal(fetch.scope.purpose, "fetch");
+  assert.equal((await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: "C-other" })).error, "wrong_campaign");
+  assert.equal((await b.proxy({ op: "ticket.check", purpose: "push", command_id: pub.command_id })).error, "unknown_grant");
+
+  const sha = "b".repeat(40);
+  const grant = commitPublishGrant(sink, {
+    command_id: pub.command_id,
+    publish_lease_id: publisher.lease_id,
+    writer_lease_id: writer.lease_id,
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+    approval: "approved",
+    manifest: paths,
+    commit_sha: sha,
+    precondition: "0".repeat(40),
+  });
+  assert.equal(grant.ok, true, grant.reason);
+  const push = await b.proxy({ op: "ticket.check", purpose: "push", command_id: pub.command_id });
+  assert.equal(push.ok, true, push.error);
+  assert.deepEqual(push.scope, {
+    purpose: "push",
+    command_id: pub.command_id,
+    repo: "amd/foo",
+    ref: "main",
+    precondition: "0".repeat(40),
+    commit_sha: sha,
+  });
+
+  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "applied" }).ok, true);
+  assert.equal((await b.proxy({ op: "ticket.check", purpose: "push", command_id: pub.command_id })).error, "grant_spent");
+
+  retireLeaseCone(sink, writer.lease_id);
+  assert.equal(
+    (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
+    "writer_lease_not_active",
+  );
+});
+
+test("the file hop's apply needs a matching, live file grant", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const slot = "publish-files";
+  const fileEgress = [{ audience: "file", slot, dest_root: "/var/gas/files", scopes: ["file.write"] }];
+  const { writer, publisher, pub, paths } = publishSetup(sink, "s-file", fileEgress);
+  const from = "0".repeat(40);
+  const to = `sha256:${"c".repeat(64)}`;
+  const minted = commitPublishGrant(sink, {
+    command_id: pub.command_id,
+    publish_lease_id: publisher.lease_id,
+    writer_lease_id: writer.lease_id,
+    effect_type: "file.write",
+    dest: { slot, path: "docs/a.txt" },
+    approval: "approved",
+    manifest: paths,
+    precondition: from,
+    precondition_source: "applier",
+    effect_id: to,
+  });
+  assert.equal(minted.ok, true, minted.reason);
+  const check = (over = {}) =>
+    b.proxy({ op: "file.check", grant_id: minted.grant.grant_id, slot, path: "docs/a.txt", from, to, ...over });
+  assert.equal((await check()).ok, true);
+  assert.equal((await check({ path: "docs/b.txt" })).error, "grant_mismatch");
+  assert.equal((await check({ to: `sha256:${"e".repeat(64)}` })).error, "grant_mismatch");
+  assert.equal((await check({ grant_id: "f".repeat(64) })).error, "unknown_grant");
+  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "applied" }).ok, true);
+  assert.equal((await check()).error, "grant_spent");
+  assert.equal((await check({ resolve: true })).ok, true);
+  retireLeaseCone(sink, writer.lease_id);
+  assert.equal((await check({ resolve: true })).error, "writer_lease_not_active");
+});
+
+test("a grant or an export the broker did not admit a run for is refused", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const { writer, publisher, paths } = publishSetup(sink, "s-forged");
+  assert.equal(
+    commitPublishExport(sink, { command_id: "run:s-forged:x:7", lease_id: writer.lease_id, campaign_id: "C", paths: ["x"] }).reason,
+    "export_not_admitted",
+  );
+  const forged = commitPublishGrant(sink, {
+    command_id: "run:s-forged:x:8",
+    publish_lease_id: publisher.lease_id,
+    writer_lease_id: writer.lease_id,
+    repo: "amd/foo",
+    remote: "origin",
+    ref: "main",
+    approval: "approved",
+    manifest: paths,
+    commit_sha: "c".repeat(40),
+    precondition: "0".repeat(40),
+  });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.reason, "grant_not_admitted");
+  assert.equal(sink.ok(), true);
+});
+
+test("verifyBrokerSocket wants the broker's uid on the socket and its directory", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const me = process.getuid();
+  assert.equal(verifyBrokerSocket(b.env.BROKER_PROXY_SOCKET, me).ok, true);
+  assert.equal(verifyBrokerSocket(b.env.BROKER_PROXY_SOCKET, me + 1).reason, "socket_owner");
+  assert.equal(verifyBrokerSocket(join(b.dir, "nope.sock"), me).reason, "no_socket");
+});

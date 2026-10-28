@@ -22,22 +22,57 @@ export HALO_TOOLS="${HALO_TOOLS:-$HOME/halo-toolchain}"
 export GOPATH="$HALO_TOOLS/gopath"
 export GOCACHE="$HALO_TOOLS/gocache"
 export GOMODCACHE="$HALO_TOOLS/gopath/pkg/mod"
-export RUSTUP_HOME="$HALO_TOOLS/rustup"
-export CARGO_HOME="$HALO_TOOLS/cargo"
+# Keep a Rust toolchain the machine already has: pointing RUSTUP_HOME at an
+# empty dir breaks that rustup. CARGO_HOME then stays unset.
+if [ -n "${RUSTUP_HOME:-}" ] || { [ ! -d "$HALO_TOOLS/rustup" ] && command -v rustup >/dev/null 2>&1; }; then
+  :
+else
+  export RUSTUP_HOME="$HALO_TOOLS/rustup"
+  export CARGO_HOME="$HALO_TOOLS/cargo"
+fi
 
-# node from nvm (already on the box).
+# Node 22 from nvm (install.sh installs both). Never the system Node.
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+  nvm use "$(. "$HALO_DIR/versions.env" && echo "$NODE_VERSION")" >/dev/null 2>&1 || true
+fi
+# Claude Code stays at CLAUDE_CODE_VERSION: newer builds break the mcp__axis__run gating.
+export DISABLE_AUTOUPDATER=1
+
+# Optional components, where install.sh puts them.
+export ROUTER_REPO_DIR="${ROUTER_REPO_DIR:-$HALO_TOOLS/repos/semantic-router}"
+export MICROVM_ARTIFACTS="${MICROVM_ARTIFACTS:-$HALO_TOOLS/microvm}"
+export DEFENSECLAW_HOME="${DEFENSECLAW_HOME:-$HALO_TOOLS/defenseclaw}"
+# The connector's default admission engine; start_defenseclaw.sh writes this token.
+export DEFENSECLAW_TOKEN_FILE="${DEFENSECLAW_TOKEN_FILE:-$DEFENSECLAW_HOME/token}"
 
 # PATH: built axis bin dir first, then Go, then Rust/cargo, then the lemonade
 # venv bin (Lemonade is pip-installed into $HALO_TOOLS/lemon-venv on this box
 # because python3-venv/system packages need sudo; the venv provides
 # lemonade-server -> lemonade-server-dev).
-export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:$CARGO_HOME/bin:$HALO_TOOLS/lemon-venv/bin:$PATH"
+export PATH="$HALO_TOOLS/bin:$HALO_TOOLS/go/bin:${CARGO_HOME:+$CARGO_HOME/bin:}$HALO_TOOLS/lemon-venv/bin:$HALO_TOOLS/hf-venv/bin:$PATH"
 
-# Lemonade needs an exec-capable temp dir; /tmp is mounted noexec on this box.
-export TMPDIR="${TMPDIR:-$HALO_TOOLS/tmp}"
-mkdir -p "$TMPDIR" 2>/dev/null || true
+# A private temp dir, so files with fixed names (the gateway's per-session
+# trace statefile) don't collide with other users of a shared /tmp. Kept
+# short: a deep TMPDIR pushes the microVM's unix sockets past the 108-byte
+# limit. Lemonade needs it exec-capable, so with /tmp noexec it goes under
+# $HALO_TOOLS instead.
+if [ -z "${TMPDIR:-}" ]; then
+  if findmnt -no OPTIONS --target /tmp 2>/dev/null | grep -qw noexec; then
+    export TMPDIR="$HALO_TOOLS/tmp"
+    mkdir -p "$TMPDIR" 2>/dev/null || true
+  else
+    _gas_tmp="/tmp/gas-$(id -u)"
+    mkdir -m 700 "$_gas_tmp" 2>/dev/null || true
+    # Only a real directory of ours that nobody else can write to.
+    if [ -d "$_gas_tmp" ] && [ ! -L "$_gas_tmp" ] && [ -O "$_gas_tmp" ] \
+       && [ "$(stat -c %a "$_gas_tmp" 2>/dev/null)" = 700 ]; then
+      export TMPDIR="$_gas_tmp"
+    fi
+    unset _gas_tmp
+  fi
+fi
 
 # AXIS: the unprivileged native policy that ships with the repo (Halo target).
 export AXIS_BIN="axis"

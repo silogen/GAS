@@ -8,6 +8,9 @@ use serde::Deserialize;
 
 use crate::HelperError;
 
+/// `sun_path` holds 108 bytes including the terminating NUL, on Linux and Windows.
+pub(crate) const SOCKET_PATH_MAX: usize = 107;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperConfig {
@@ -37,7 +40,23 @@ pub struct HelperConfig {
     pub max_export_bytes: u64,
     #[serde(default)]
     pub profile: Profile,
+    /// The broker that redeems each exec's receipt. Unset, execs need none;
+    /// the gateway's production profile runs with a broker.
+    #[serde(default)]
+    pub broker: Option<BrokerConfig>,
     pub backend: BackendConfig,
+}
+
+/// The broker's helper socket and the uid that must be on the other end.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConfig {
+    pub socket: PathBuf,
+    /// Kernel uid of the broker process. A socket answered by any other uid
+    /// is refused, so a principal that can replace the socket cannot answer.
+    pub uid: u32,
+    #[serde(default = "default_broker_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -125,6 +144,21 @@ pub struct FirecrackerConfig {
     /// On unless `"jail": {"enabled": false}`.
     #[serde(default)]
     pub jail: JailConfig,
+    #[serde(default)]
+    pub huge_pages: HugePages,
+}
+
+/// Host pages behind guest memory. Under nested virtualization (WSL2) the
+/// first touch of each 4 KiB guest page is a costly fault; 2 MiB pages take
+/// 512 times fewer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HugePages {
+    #[default]
+    None,
+    /// `madvise(MADV_HUGEPAGE)` on guest memory; needs Firecracker 1.17 or
+    /// later and `mem_mib` a multiple of 2.
+    Transparent,
 }
 
 /// Rootless stand-in for Firecracker's jailer, which needs root.
@@ -176,6 +210,9 @@ const fn default_max_timeout_ms() -> u64 {
 const fn default_max_export_bytes() -> u64 {
     2 * 1024 * 1024 * 1024
 }
+const fn default_broker_timeout_ms() -> u64 {
+    5_000
+}
 const fn default_vcpus() -> u8 {
     2
 }
@@ -209,6 +246,11 @@ impl BackendConfig {
                 if fc.vcpus == 0 || fc.mem_mib < 128 || fc.workspace_size_mib < 16 {
                     return Err(HelperError::Config(
                         "firecracker needs vcpus>=1, mem_mib>=128, workspace_size_mib>=16".into(),
+                    ));
+                }
+                if fc.huge_pages == HugePages::Transparent && fc.mem_mib % 2 != 0 {
+                    return Err(HelperError::Config(
+                        "huge_pages needs mem_mib to be a multiple of 2".into(),
                     ));
                 }
                 for digest in [&fc.kernel_sha256, &fc.rootfs_sha256].into_iter().flatten() {
@@ -297,6 +339,13 @@ impl HelperConfig {
                 return Err(HelperError::Config(format!("{name} must be absolute")));
             }
         }
+        // Otherwise binding fails only at the first create, as an opaque boot error.
+        let control = self.control_socket.as_os_str().len();
+        if control > SOCKET_PATH_MAX {
+            return Err(HelperError::Config(format!(
+                "control_socket is {control} bytes; AF_UNIX paths are limited to {SOCKET_PATH_MAX}"
+            )));
+        }
         if self.workspace_roots.iter().any(|root| !root.is_absolute()) {
             return Err(HelperError::Config(
                 "workspace_roots must be absolute".into(),
@@ -306,6 +355,13 @@ impl HelperConfig {
             return Err(HelperError::Config(
                 "max_sessions, boot_timeout_ms, max_timeout_ms must be non-zero".into(),
             ));
+        }
+        if let Some(broker) = &self.broker {
+            if !broker.socket.is_absolute() || broker.timeout_ms == 0 {
+                return Err(HelperError::Config(
+                    "broker needs an absolute socket and a non-zero timeout_ms".into(),
+                ));
+            }
         }
         self.backend.validate(self.profile)
     }
@@ -350,6 +406,28 @@ mod tests {
     }
 
     #[test]
+    fn control_socket_must_fit_af_unix() {
+        let with = |control: &str| {
+            let text = format!(
+                r#"{{"control_socket": "{control}", "state_dir": "/{}", "export_root": "/e",
+                    "backend": {FIRECRACKER}}}"#,
+                "s".repeat(SOCKET_PATH_MAX)
+            );
+            serde_json::from_str::<HelperConfig>(&text)
+                .unwrap()
+                .validate()
+        };
+        assert!(
+            with("/s").is_ok(),
+            "sandbox sockets are reached through a dir handle"
+        );
+        let err = with(&format!("/{}", "c".repeat(SOCKET_PATH_MAX)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("control_socket"), "{err}");
+    }
+
+    #[test]
     fn firecracker_is_jailed_unless_disabled() {
         let BackendConfig::Firecracker(fc) = config(None, FIRECRACKER).unwrap().backend else {
             panic!("firecracker");
@@ -374,6 +452,27 @@ mod tests {
             panic!("firecracker");
         };
         assert!(!fc.snapshot_template);
+    }
+
+    #[test]
+    fn broker_is_optional_and_validated() {
+        assert!(config(None, FIRECRACKER).unwrap().broker.is_none());
+        let with = |broker: &str| {
+            let text = format!(
+                r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
+                    "broker": {broker}, "backend": {FIRECRACKER}}}"#
+            );
+            let config: HelperConfig = serde_json::from_str(&text).unwrap();
+            config.validate().map(|()| config)
+        };
+        let broker = with(r#"{"socket": "/run/gas-broker/helper.sock", "uid": 991}"#)
+            .unwrap()
+            .broker
+            .unwrap();
+        assert_eq!(broker.uid, 991);
+        assert_eq!(broker.timeout_ms, 5_000);
+        assert!(with(r#"{"socket": "helper.sock", "uid": 991}"#).is_err());
+        assert!(with(r#"{"socket": "/s.sock", "uid": 991, "timeout_ms": 0}"#).is_err());
     }
 
     #[test]

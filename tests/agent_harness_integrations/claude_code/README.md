@@ -160,7 +160,7 @@ and records, and why it is off by default.
 
 - **`FATAL: axis binary not found`** — `axis` isn't on PATH. Run
   `source ../../../stack/platforms/halo/env.sh` first (adds `$HALO_TOOLS/bin` to PATH); if it's
-  still missing, build it with `bash ../../../stack/platforms/halo/setup.sh`.
+  still missing, run `./install.sh` from the repo root.
 - **audit DB empty / checks can't confirm an event** — the connector writes to `AUDIT_DB`
   (default `artifacts/audit.db`); ensure that path is writable and the same `AUDIT_DB` is set in
   the connector env in `.mcp.json` and in the read-back helper.

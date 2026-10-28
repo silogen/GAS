@@ -13,9 +13,8 @@
 import { randomUUID } from "node:crypto";
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
-import { networkModeForEgress } from "../../shared/network_mode.js";
 import {
-  lookup as walletLookup,
+  listCandidates as walletListCandidates,
   remember as walletRemember,
   walletKey,
   walletPathFromAuditDb,
@@ -65,19 +64,38 @@ export class SessionIdentity {
       tenant: this.tenant,
       workspace: this.workspace,
     });
-    const envLease = String(env.AXIS_LEASE_ID || "").trim();
-    const wallet =
-      envLease || !this.walletPath
-        ? null
-        : walletLookup(this.walletPath, this.walletKey);
-    this.walletHit = Boolean(wallet);
-    this.lineage = resolveLineage(env, { user: this.user, wallet });
+    this.lineage = resolveLineage(env, { user: this.user });
+    this.walletHit = this.walletCandidates().length > 0;
     this.lineageBound = false;
     this.leaseCreatedAt = Date.now() / 1000;
     this.started = false;
     this.ended = false;
     this.seq = 0;
     this.catalogAdmit = null;
+    this.harness = null;
+    this.campaignMismatchKeys = new Set();
+    // Untrusted content the model has seen this session (the unified gateway's
+    // ingress screen). null until a tool result taints the session.
+    this.taint = null;
+  }
+
+  /** This session as one tool call sees it. The lineage is the call's own, so
+   *  a catalog bind for the call stays in the call, and a turn that rebinds
+   *  the session while the call waits on admission, the broker or AXIS does
+   *  not change which lease, policy or workspace the call uses. Everything
+   *  else, sequence numbers and session start/end included, is the session's. */
+  forCall() {
+    const session = this;
+    const call = Object.create(session);
+    call.lineage = {
+      ...session.lineage,
+      egress: Array.isArray(session.lineage.egress) ? [...session.lineage.egress] : [],
+    };
+    call.lineageBound = session.lineageBound;
+    call.nextSeq = () => session.nextSeq();
+    call.start = () => session.start();
+    call.end = () => session.end();
+    return call;
   }
 
   /** Bind a broker start/lookup return. Does not mint. */
@@ -85,6 +103,8 @@ export class SessionIdentity {
     if (!lease?.lease_id) {
       throw new Error("bindLease requires lease_id");
     }
+    // The broker rebinds the acting lease on every call's renew.
+    const sameLease = this.lineage.lease_id === lease.lease_id;
     this.lineage.lease_id = lease.lease_id;
     this.lineage.parent_lease_id = lease.parent_lease_id ?? null;
     this.lineage.lease_epoch = lease.lease_epoch;
@@ -96,8 +116,8 @@ export class SessionIdentity {
       this.lineage.campaign_id = lease.parent_lease_id ?? lease.lease_id;
     }
     // Acting policy follows the bound lease's envelope. A row without one (root /
-    // legacy) leaves envelope null → the connector falls back to its default
-    // policy; a classified child carries its capability class here.
+    // legacy) leaves envelope null → the call runs under ReadOnly; a classified
+    // child carries its capability class here.
     if (lease.envelope !== undefined && lease.envelope !== null) {
       this.lineage.envelope = lease.envelope;
     }
@@ -107,8 +127,32 @@ export class SessionIdentity {
     if (lease.egress !== undefined) {
       this.lineage.egress = Array.isArray(lease.egress) ? lease.egress : [];
     }
-    this.lineage.network_mode = networkModeForEgress(this.lineage.egress);
+    // Never carried over from the previously bound lease: a lease without the
+    // field has no capabilities, and why another lease was narrowed is not this one's.
+    this.lineage.axis = Array.isArray(lease.axis) ? [...lease.axis] : [];
+    if (!sameLease) this.lineage.policy_digest_reason = null;
     this.lineageBound = true;
+  }
+
+  /** Process holder snapshot. Catalog bind is for the call, then restore. */
+  snapshotLineage() {
+    return {
+      lineageBound: this.lineageBound,
+      lineage: {
+        ...this.lineage,
+        egress: Array.isArray(this.lineage.egress) ? [...this.lineage.egress] : [],
+        axis: Array.isArray(this.lineage.axis) ? [...this.lineage.axis] : [],
+      },
+    };
+  }
+
+  restoreLineage(snap) {
+    if (!snap) return;
+    this.lineageBound = snap.lineageBound;
+    this.lineage = {
+      ...snap.lineage,
+      egress: Array.isArray(snap.lineage.egress) ? [...snap.lineage.egress] : [],
+    };
   }
 
   /** D1 references stamped on every axis.toolcall. */
@@ -130,6 +174,13 @@ export class SessionIdentity {
       tenant: this.tenant,
       device_id: this.deviceId,
     };
+  }
+
+  /** Wallet last-N roots for this user×tenant×workspace. Not a grant.
+   *  Ledger `listResumableRoots` is the fail-closed set. */
+  walletCandidates() {
+    if (!this.walletPath) return [];
+    return walletListCandidates(this.walletPath, this.walletKey);
   }
 
   /** Persist last-used durable work-ROOT. Not a grant.

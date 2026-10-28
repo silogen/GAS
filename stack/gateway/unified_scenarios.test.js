@@ -17,7 +17,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
 
 const okExec = async () => ({
@@ -29,6 +29,7 @@ async function withGateway(fn) {
   const dir = await mkdtemp(join(tmpdir(), "uni-scn-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-scn",
@@ -77,7 +78,8 @@ test("unified: two prompts -> two child leases with two distinct policies", asyn
     const b = await gw.runTool("pytest -q");
     assert.equal(b.event.envelope, "ExecuteLocal");
     assert.notEqual(b.event.lease_id, leaseA);
-    assert.equal(b.event.policy_digest, verifyEnvelopePolicyDigest("ExecuteLocal", env).actual);
+    // The shipped catalog grants Testing the rocm capability: ExecuteLocal composed with it.
+    assert.equal(b.event.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env).policyDigest);
     assert.notEqual(a.event.policy_digest, b.event.policy_digest);
 
     const db = new Database(env.AUDIT_DB, { readonly: true });
@@ -145,6 +147,32 @@ test("unified: each classified turn is also written as an llm.turn_classified au
 });
 
 // ── legacy / no classification: tool call stays on the root (backward compatible) ──
+test("unified: classify mints catalog children under the turn; Testing capped on a ReadOnly turn", async () => {
+  await withGateway(async ({ gw, env }) => {
+    await gw.classifyRequest(newTurn("investigate the logs"));
+    const turn = gw.identity.turnLeaseId;
+    assert.ok(turn);
+    const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
+    assert.equal(minted.every((a) => a.lease_id), true);
+    assert.ok(minted.some((a) => a.label === "Investigation"));
+    assert.equal(minted.some((a) => a.label === "Testing"), false);
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const kids = db.prepare("SELECT envelope FROM leases WHERE parent_lease_id = ?").all(turn);
+    db.close();
+    assert.ok(kids.every((k) => k.envelope === "ReadOnly"));
+  });
+});
+
+test("unified: omitted authority stays on the turn envelope, not the narrowest child", async () => {
+  await withGateway(async ({ gw }) => {
+    await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+    const turn = gw.identity.turnLeaseId;
+    const out = await gw.runTool("pytest -q");
+    assert.equal(out.event.lease_id, turn);
+    assert.equal(out.event.envelope, "ExecuteLocal");
+  });
+});
+
 test("unified: a tool call with no classified turn stays on the root (no envelope)", async () => {
   await withGateway(async ({ gw }) => {
     const out = await gw.runTool("echo hi");

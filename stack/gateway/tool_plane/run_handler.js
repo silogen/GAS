@@ -16,11 +16,17 @@ import {
   envFlag,
   planAdmission,
   classifyToolCall,
+  citeAdmissionEvidence,
   BLOCK_REASON,
+  ADMISSION_DECISION,
+  buildPolicyAdmission,
+  isPublishLivenessReason,
 } from "./disposition.js";
+import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
   ENVELOPE_CODE,
@@ -65,7 +71,7 @@ const BLOCKED_EXPORT_SYMLINK =
 const BLOCKED_EXPORT_TOO_MANY =
   "[blocked] export too many; command was not run";
 
-function blockedText(blockReason, admissionDecision, engine = null) {
+function blockedText(blockReason, admissionDecision, engine = null, extra = {}) {
   // An enforcing admission engine says which rule stopped the call, so the
   // agent is told why rather than only that.
   if (blockReason === "policy" && engine?.mode === "enforce" && engine.would_block && engine.reason) {
@@ -92,12 +98,27 @@ function blockedText(blockReason, admissionDecision, engine = null) {
   if (blockReason === BLOCK_REASON.export_too_many) {
     return BLOCKED_EXPORT_TOO_MANY;
   }
+  if (blockReason === BLOCK_REASON.resume_unresolved) {
+    const ids = (extra.candidates || [])
+      .map((c) => c.lease_id)
+      .filter(Boolean);
+    const named = ids.length ? ` (${ids.join(", ")})` : "";
+    return `[blocked] resume unresolved${named}; set AXIS_LEASE_ID or AXIS_NEW_WORK=1; command was not run`;
+  }
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
     blockReason === "unknown_lease" ||
     blockReason === "stale_epoch" ||
-    blockReason === "cross_lease_state"
+    blockReason === "cross_lease_state" ||
+    blockReason === BLOCK_REASON.writer_lease_revoked ||
+    blockReason === BLOCK_REASON.writer_ancestor_revoked ||
+    blockReason === BLOCK_REASON.writer_walk_truncated ||
+    blockReason === BLOCK_REASON.writer_lease_stale_epoch ||
+    blockReason === BLOCK_REASON.conflicting_intent ||
+    blockReason === BLOCK_REASON.lease_expired ||
+    blockReason === BLOCK_REASON.lease_completed ||
+    blockReason === BLOCK_REASON.lease_completing
   ) {
     return BLOCKED_POLICY;
   }
@@ -142,10 +163,18 @@ function renewOrDie({ sink, identity, seq, env }) {
   }
   if (!renew.ok) {
     const missing = renew.code === LEASE_CODE.not_found;
+    const expired = renew.code === LEASE_CODE.lease_expired;
+    const completed = renew.code === LEASE_CODE.lease_completed;
+    const completing = renew.code === LEASE_CODE.lease_completing;
+    const stale = renew.code === LEASE_CODE.epoch_mismatch;
     return {
       authorityStoreOk: true,
-      leaseRevoked: !missing && renew.code !== LEASE_CODE.epoch_mismatch,
+      leaseRevoked: !missing && !expired && !completed && !completing && !stale,
       unknownLease: missing,
+      leaseExpired: expired,
+      leaseCompleted: completed,
+      leaseCompleting: completing,
+      staleEpoch: stale,
     };
   }
   identity.lineage.lease_epoch = renew.lease.lease_epoch;
@@ -160,7 +189,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   trace?: object | null,
  *   sink: { ok: () => boolean, emit?: Function },
  *   fallback: object,
- *   exec: (command: string, ctx?: { cwd?: string }) => Promise<object>,
+ *   exec: (command: string, ctx?: { cwd?: string, receipt?: object | null }) => Promise<object>,
  *   env?: NodeJS.ProcessEnv,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
@@ -175,7 +204,9 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   destFetch?: (ticket: string, ctx: object) => Promise<object>,
  *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
+ *   resultBodies?: boolean,
  * }} args
+ *   resultBodies false returns exit and hashes to the agent, not the output.
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
@@ -203,14 +234,27 @@ export async function handleRun({
   destFetch = null,
   issueTicket = null,
   syncLease = null,
+  resultBodies = true,
 }) {
   const argvRedacted = ["bash", "-c", redactCommand(command)];
+  const evidence = citeAdmissionEvidence({
+    policyDigest: policyDigest || identity.lineage?.policy_digest || env.EXPECTED_POLICY_DIGEST || null,
+    envelope: identity.lineage?.envelope || null,
+    chokepoint: resolveChokepoint(env),
+    harness,
+    ingress: identity.taint?.digests ?? [],
+  });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;
   let authorityStoreOk;
   let leaseRevoked;
   let unknownLease = false;
   let staleEpoch = false;
+  let leaseExpired = false;
+  let leaseCompleted = false;
+  let leaseCompleting = false;
+  let resumeUnresolved = false;
+  let conflictingIntent = false;
   let crossLeaseState = false;
   let admission = null;
 
@@ -228,29 +272,106 @@ export async function handleRun({
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
         approver,
+        evidence,
       });
     } else {
-      unknownLease = true;
       authorityStoreOk = true;
-      leaseRevoked = false;
+      leaseRevoked =
+        started.code === LEASE_CODE.not_active ||
+        started.code === LEASE_CODE.parent_not_active;
+      unknownLease =
+        started.code === LEASE_CODE.not_found ||
+        started.code === LEASE_CODE.invalid_op ||
+        started.code === LEASE_CODE.invalid_state;
+      leaseExpired = started.code === LEASE_CODE.lease_expired;
+      leaseCompleted = started.code === LEASE_CODE.lease_completed;
+      leaseCompleting = started.code === LEASE_CODE.lease_completing;
+      resumeUnresolved = started.code === LEASE_CODE.resume_unresolved;
+      conflictingIntent = started.code === LEASE_CODE.conflicting_intent;
+      // A start refusal this list does not name still refuses, including a
+      // write transaction that threw (runInWriteTx returns no code).
+      if (
+        !leaseRevoked &&
+        !unknownLease &&
+        !leaseExpired &&
+        !leaseCompleted &&
+        !leaseCompleting &&
+        !resumeUnresolved &&
+        !conflictingIntent
+      ) {
+        unknownLease = true;
+      }
+      if (leaseExpired && started.lease?.lease_id) {
+        const auth = typeof sink.leases === "function" ? sink.leases() : null;
+        const ids =
+          typeof auth?.cone === "function"
+            ? auth.cone(started.lease.lease_id)
+            : [started.lease.lease_id];
+        killInFlight(ids);
+      }
       admission = planAdmission({
         sinkOk: true,
         auditRequired: auditRequired(env),
-        unknownLease: true,
+        leaseRevoked,
+        unknownLease,
+        leaseExpired,
+        leaseCompleted,
+        leaseCompleting,
+        resumeUnresolved,
+        conflictingIntent,
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
         requireApproval:
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
         approver,
+        evidence,
       });
     }
-  } else if (started?.ok && typeof identity.rememberWallet === "function") {
+  } else if (started?.ok && started.completed) {
+    authorityStoreOk = true;
+    leaseCompleted = true;
+    admission = planAdmission({
+      sinkOk: true,
+      auditRequired: auditRequired(env),
+      leaseCompleted: true,
+      policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      policyDigest,
+      approver,
+    });
+  } else if (started?.ok && started.completing) {
+    authorityStoreOk = true;
+    leaseCompleting = true;
+    admission = planAdmission({
+      sinkOk: true,
+      auditRequired: auditRequired(env),
+      leaseCompleting: true,
+      policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
+      guardUnavailable,
+      requireApproval:
+        requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
+      policyDigest,
+      approver,
+    });
+  } else if (
+    started?.ok &&
+    !started.completed &&
+    !started.completing &&
+    typeof identity.rememberWallet === "function"
+  ) {
     identity.rememberWallet({ lease_id: identity.lineage.lease_id });
   }
 
-  const brokered = sinkOk && !unknownLease && !(started && !started.ok)
-    ? commitRunAdmit(sink, {
+  const brokered =
+    sinkOk &&
+    !unknownLease &&
+    !(started && !started.ok) &&
+    !started?.completed &&
+    !started?.completing
+      ? commitRunAdmit(sink, {
         identity,
         seq,
         env,
@@ -263,6 +384,7 @@ export async function handleRun({
         requireApproval,
         policyDigest,
         approver,
+        evidence,
       })
     : null;
 
@@ -271,11 +393,30 @@ export async function handleRun({
     leaseRevoked = brokered.leaseRevoked;
     unknownLease = brokered.unknownLease === true;
     staleEpoch = brokered.staleEpoch === true;
+    leaseExpired = brokered.leaseExpired === true;
+    leaseCompleted = brokered.leaseCompleted === true;
+    leaseCompleting = brokered.leaseCompleting === true;
+    if (leaseExpired && identity?.lineage?.lease_id) {
+      const auth = typeof sink.leases === "function" ? sink.leases() : null;
+      const ids =
+        typeof auth?.cone === "function"
+          ? auth.cone(identity.lineage.lease_id)
+          : [identity.lineage.lease_id];
+      killInFlight(ids);
+    }
     crossLeaseState = brokered.crossLeaseState;
     receipt = brokered.receipt;
     admission = brokered.admission;
   } else if (!admission) {
-    ({ authorityStoreOk, leaseRevoked, unknownLease = false } = sinkOk
+    ({
+      authorityStoreOk,
+      leaseRevoked,
+      unknownLease = false,
+      leaseExpired = false,
+      leaseCompleted = false,
+      leaseCompleting = false,
+      staleEpoch = false,
+    } = sinkOk
       ? renewOrDie({ sink, identity, seq, env })
       : { authorityStoreOk: false, leaseRevoked: false, unknownLease: false });
 
@@ -315,9 +456,15 @@ export async function handleRun({
       leaseRevoked,
       unknownLease,
       staleEpoch,
+      leaseExpired,
+      leaseCompleted,
+      leaseCompleting,
+      resumeUnresolved,
+      conflictingIntent,
       crossLeaseState,
       policyDigest,
       approver,
+      evidence,
     });
   }
 
@@ -354,6 +501,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
+        { candidates: started?.candidates },
       ),
     };
   };
@@ -506,7 +654,7 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result),
+      mcpText: formatToolResult(result, { bodies: resultBodies }),
     };
   }
 
@@ -549,7 +697,12 @@ export async function handleRun({
     }
     const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
     const testSeam = Boolean(destFetch || egressForward);
-    const fetchIssued = await resolveApplyTicket(handle, env, { issueTicket, testSeam });
+    // Fetch only: the broker checks this run's frozen export and live writer.
+    const fetchIssued = await resolveApplyTicket(handle, env, {
+      issueTicket,
+      testSeam,
+      scope: { purpose: "fetch", command_id: commandId, campaign_id },
+    });
     if (!fetchIssued.ok) {
       return refuseEgress();
     }
@@ -585,7 +738,33 @@ export async function handleRun({
           ? Math.max(0, Math.round(Date.now() - frozen.frozen_at * 1000))
           : 0,
     });
-    const grant = mintedGrant.ok ? mintedGrant.grant || sink.publishGrant(commandId) : null;
+    if (!mintedGrant.ok) {
+      if (isPublishLivenessReason(mintedGrant.reason)) {
+        const reason = mintedGrant.reason;
+        admission = {
+          run: false,
+          decision: "block",
+          outcome: "not_run",
+          block_reason: reason,
+          policyAdmission: buildPolicyAdmission({
+            decision: ADMISSION_DECISION.refuse,
+            reason,
+            policy_digest: admission.policyAdmission?.policy_digest ?? null,
+            approver: admission.policyAdmission?.approver ?? null,
+            evidence: admission.policyAdmission?.evidence ?? [],
+          }),
+        };
+        return emitBlocked(
+          classifyToolCall({
+            admitted: false,
+            blockReason: reason,
+            result: null,
+          }),
+        );
+      }
+      return refuseEgress();
+    }
+    const grant = mintedGrant.grant || sink.publishGrant(commandId);
     const pushed = await pushGrantedSha({
       grant,
       publishLease: lease,
@@ -638,11 +817,33 @@ export async function handleRun({
       result,
       durable,
       receipt,
-      mcpText: formatToolResult(result),
+      mcpText: formatToolResult(result, { bodies: resultBodies }),
     };
   }
 
-  const result = await exec(command, cwd ? { cwd } : {});
+  // The session sandbox's helper redeems the receipt with the broker before it execs.
+  const ac = new AbortController();
+  const tracked = identity?.lineage?.lease_id
+    ? registerInFlight({
+        lease_id: identity.lineage.lease_id,
+        campaign_id: identity.lineage.campaign_id,
+        kill: () => {
+          try {
+            ac.abort();
+          } catch {
+            /* already aborted */
+          }
+        },
+      })
+    : null;
+  let result;
+  try {
+    result = await exec(command, { ...(cwd ? { cwd } : {}), receipt, signal: ac.signal });
+  } finally {
+    unregisterInFlight(tracked);
+  }
+  // Killed on expiry: host AXIS reports a plain non-zero exit for an abort.
+  if (ac.signal.aborted && result && !result.timedOut) result = { ...result, timedOut: true };
   const { decision, outcome, sandbox_hint, block_reason } = classifyToolCall({
     admitted: true,
     result,
@@ -676,6 +877,6 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: formatToolResult(result),
+    mcpText: formatToolResult(result, { bodies: resultBodies }),
   };
 }

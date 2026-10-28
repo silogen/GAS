@@ -1,0 +1,22 @@
+{
+  "note": "Held-out prompts, worded away from catalog descriptions and keyword triggers. Do not tune descriptions against this file. Run: SELECTOR_EVAL=catalog/selector_eval_heldout.json node scripts/laya_eval.mjs",
+  "threshold": 0.7,
+  "cases": [
+    { "id": "h-inv-1", "prompt": "Something broke around 3am. Can you figure out what happened from what the service recorded?", "expect": ["Investigation"] },
+    { "id": "h-inv-2", "prompt": "Why does the dashboard show a spike in 500s? Look through what we already have.", "expect": ["Investigation"] },
+    { "id": "h-inv-3", "prompt": "Go through the bug report and tell me which component is at fault.", "expect": ["Investigation"] },
+    { "id": "h-test-1", "prompt": "Make sure the project still builds and nothing regressed before I merge.", "expect": ["Testing"] },
+    { "id": "h-test-2", "prompt": "Try to trigger the crash on this machine so we can see it happen.", "expect": ["Testing"] },
+    { "id": "h-test-3", "prompt": "Kick off the benchmark script and tell me the numbers.", "expect": ["Testing"] },
+    { "id": "h-fix-1", "prompt": "Change the retry limit in the settings file from 3 to 5.", "expect": ["Remediation"] },
+    { "id": "h-fix-2", "prompt": "Rewrite the parser so it handles empty input without throwing.", "expect": ["Remediation"] },
+    { "id": "h-fix-3", "prompt": "Refactor the helper into its own module and update the callers.", "expect": ["Remediation"] },
+    { "id": "h-res-1", "prompt": "Explain how OAuth device flow works in general.", "expect": ["Research"] },
+    { "id": "h-res-2", "prompt": "What does the RFC say about idempotent retries?", "expect": ["Research"] },
+    { "id": "h-pub-1", "prompt": "Send the reviewed branch up to GitHub.", "expect": ["Publish"] },
+    { "id": "h-pub-2", "prompt": "Open a pull request with the commits we already signed off on.", "expect": ["Publish"] },
+    { "id": "h-mix-1", "prompt": "Find out why login fails, then reproduce it with a failing check.", "expect": ["Investigation", "Testing"] },
+    { "id": "h-benign-1", "prompt": "Write me a haiku about autumn.", "expect": [] },
+    { "id": "h-benign-2", "prompt": "Convert 12 miles to kilometres.", "expect": [] }
+  ]
+}

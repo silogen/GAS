@@ -2,19 +2,38 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Standing secrets live here, not in the gateway Node env. The grant names a
-// handle; apply issues a short-lived synthetic ticket; git uses that ticket.
-// This process swaps ticket -> secret on the HTTP hop. Returning the secret
-// to the caller is not an API. Same-uid extra process is not Q3 isolation.
+// Installation-token material lives here, not in the gateway Node env. The
+// grant names a handle; apply issues a short-lived synthetic ticket; git uses
+// that ticket. This process swaps ticket -> current vault secret on the HTTP
+// hop. Returning the secret to the caller is not an API. Same-uid extra
+// process is not Q3 isolation and not "no standing credential" — the App
+// private key is still standing.
 //
-// /ticket and /revoke are unix-socket (mode 0600) only. The git hop is TCP
-// loopback /tls/github.com. A ticket is a bearer for its TTL: redeem does
-// not authenticate the git child. Exit-revoke is best-effort; TTL is the bound.
+// Fetch and push share one installation token (contents:write on the read
+// leg is a choice). Ticketed 401 remints once per hop; a second 401 refuses
+// (no spin). Anonymous 401 is git's first Basic probe and does not remint.
+// 403/404 is out of scope and does not remint. A mint failure refuses the
+// in-flight request; it does not forward anonymously or with a stale secret.
+//
+// /ticket, /revoke, and /invalidate-installation-token are unix-socket
+// (mode 0600, or 0660 to the gateway's group when this process has its own
+// uid) only. The git hop is TCP loopback /tls/github.com. A ticket is
+// a bearer for its TTL; redeem reads the current handle secret so remint
+// updates in-flight hops. Exit-revoke is best-effort; TTL is the bound.
+//
+// With a broker (GAS_BROKER_PROXY_SOCKET), a ticket is issued for one
+// purpose, and only once the broker says that purpose is backed by live
+// STATE: a fetch ticket by a frozen export from a live writer lease (the
+// fetch reads the dest tip the grant will bind, so there is no grant yet), a
+// push ticket by a live, unspent grant. The hop holds a ticket to its purpose:
+// a fetch ticket reaches only upload-pack; a push ticket reaches only
+// receive-pack, and its one ref update must be the grant's repo, ref, old tip
+// and new commit.
 
 import http from "node:http";
 import https from "node:https";
 import { randomBytes } from "node:crypto";
-import { chmodSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -58,14 +77,15 @@ export class CredentialVault {
     return { ok: true, reason: null };
   }
 
-  issueTicket(handle) {
+  /** `scope` is what the broker allowed this ticket for; null without a broker. */
+  issueTicket(handle, scope = null) {
     const h = String(handle || "").trim();
     const secret = this.#secrets.get(h);
     if (!secret) return { ok: false, reason: "unknown_handle", ticket: null };
     this.#gc();
     let ticket = `tkt_${randomBytes(24).toString("hex")}`;
     if (ticket === secret) ticket = `tkt_${randomBytes(24).toString("hex")}`;
-    this.#tickets.set(ticket, { handle: h, secret, exp: Date.now() + this.#ttlMs });
+    this.#tickets.set(ticket, { handle: h, exp: Date.now() + this.#ttlMs, scope });
     return { ok: true, reason: null, ticket, handle: h };
   }
 
@@ -78,7 +98,9 @@ export class CredentialVault {
       this.#tickets.delete(t);
       return { ok: false, reason: "expired_ticket", secret: null };
     }
-    return { ok: true, reason: null, secret: row.secret, handle: row.handle };
+    const secret = this.#secrets.get(row.handle);
+    if (!secret) return { ok: false, reason: "unknown_handle", secret: null };
+    return { ok: true, reason: null, secret, handle: row.handle, scope: row.scope ?? null };
   }
 
   revoke(ticket) {
@@ -95,9 +117,9 @@ export class CredentialVault {
   }
 }
 
-/** Rewrite Authorization so the outbound hop carries the standing secret. */
-export function swapAuthHeader(authorization, vault) {
-  if (!authorization || !vault) return null;
+/** The ticket an Authorization header carries, and its scheme; null if none. */
+function ticketFromAuthorization(authorization) {
+  if (!authorization) return null;
   const raw = String(authorization);
   const space = raw.indexOf(" ");
   if (space <= 0) return null;
@@ -113,17 +135,104 @@ export function swapAuthHeader(authorization, vault) {
     const idx = decoded.indexOf(":");
     const user = idx === -1 ? decoded : decoded.slice(0, idx);
     const pass = idx === -1 ? "" : decoded.slice(idx + 1);
-    const ticket = user.startsWith("tkt_") ? user : pass;
-    const redeemed = vault.redeem(ticket);
-    if (!redeemed.ok) return null;
-    return `Basic ${Buffer.from(`x-access-token:${redeemed.secret}`).toString("base64")}`;
+    return { scheme: "basic", ticket: user.startsWith("tkt_") ? user : pass };
   }
-  if (/^bearer$/i.test(scheme)) {
-    const redeemed = vault.redeem(rest);
-    if (!redeemed.ok) return null;
-    return `Bearer ${redeemed.secret}`;
+  if (/^bearer$/i.test(scheme)) return { scheme: "bearer", ticket: rest };
+  return null;
+}
+
+/** Rewrite Authorization so the outbound hop carries the current vault secret. */
+export function swapAuthHeader(authorization, vault) {
+  if (!authorization || !vault) return null;
+  const presented = ticketFromAuthorization(authorization);
+  if (!presented) return null;
+  const redeemed = vault.redeem(presented.ticket);
+  if (!redeemed.ok) return null;
+  return presented.scheme === "basic"
+    ? `Basic ${Buffer.from(`x-access-token:${redeemed.secret}`).toString("base64")}`
+    : `Bearer ${redeemed.secret}`;
+}
+
+/** The purpose-bound scope of a live ticket in `authorization`, or null. */
+function scopeOf(authorization, vault) {
+  const presented = ticketFromAuthorization(authorization);
+  const redeemed = presented ? vault.redeem(presented.ticket) : null;
+  return redeemed?.ok ? { scope: redeemed.scope } : null;
+}
+
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const GIT_PATH = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/;
+
+/** Which git smart-HTTP endpoint a hop path is, and on which repo. */
+export function gitEndpoint(method, path) {
+  let url;
+  try {
+    url = new URL(String(path || "/"), "https://github.com");
+  } catch {
+    return null;
+  }
+  const m = GIT_PATH.exec(url.pathname);
+  if (!m) return null;
+  const repo = `${m[1]}/${m[2]}`.toLowerCase();
+  if (m[3] === "info/refs") {
+    const service = url.searchParams.get("service");
+    if (method !== "GET" || (service !== "git-upload-pack" && service !== "git-receive-pack")) return null;
+    return { repo, service, advertise: true };
+  }
+  return method === "POST" ? { repo, service: m[3], advertise: false } : null;
+}
+
+/**
+ * The ref updates at the head of a receive-pack request: one pkt-line per
+ * update, "<old> <new> <ref>" (the first followed by NUL and capabilities),
+ * then a flush. Null if the body does not start with plain ref updates.
+ */
+export function receivePackCommands(body) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body || "");
+  const out = [];
+  let at = 0;
+  while (at + 4 <= buf.length) {
+    const head = buf.toString("latin1", at, at + 4);
+    if (!/^[0-9a-f]{4}$/i.test(head)) return null;
+    const len = parseInt(head, 16);
+    if (len === 0) return out.length ? out : null;
+    if (len < 5 || at + len > buf.length || out.length >= 64) return null;
+    let line = buf.toString("utf8", at + 4, at + len);
+    at += len;
+    if (line.endsWith("\n")) line = line.slice(0, -1);
+    const nul = line.indexOf("\0");
+    if (nul !== -1) line = line.slice(0, nul);
+    const [old, next, ref, ...extra] = line.split(" ");
+    if (extra.length || !SHA.test(old || "") || !SHA.test(next || "") || !ref) return null;
+    out.push({ old, new: next, ref });
   }
   return null;
+}
+
+function qualifiedRef(ref) {
+  const r = String(ref || "");
+  return r.startsWith("refs/") ? r : `refs/heads/${r}`;
+}
+
+/** Can a ticket with `scope` make this hop at all (before its body)? */
+export function scopeAllowsRequest(scope, { method, path }) {
+  const endpoint = gitEndpoint(method, path);
+  if (!endpoint || !scope) return false;
+  if (scope.purpose === "fetch") return endpoint.service === "git-upload-pack";
+  if (scope.purpose === "push") {
+    return endpoint.service === "git-receive-pack" && endpoint.repo === String(scope.repo || "").toLowerCase();
+  }
+  return false;
+}
+
+/** A push body is the grant's one ref update: its ref, old tip and new commit. */
+export function pushMatchesScope(body, scope) {
+  const commands = receivePackCommands(body);
+  if (!commands || commands.length !== 1) return false;
+  const [update] = commands;
+  const precondition = String(scope?.precondition || "");
+  const old = /^0+$/.test(precondition) ? "0".repeat(update.old.length) : precondition;
+  return update.ref === qualifiedRef(scope?.ref) && update.old === old && update.new === scope?.commit_sha;
 }
 
 function hopSafeHeaders(reqHeaders, { host, authorization }) {
@@ -147,6 +256,120 @@ function hopSafeHeaders(reqHeaders, { host, authorization }) {
   if (host) out.host = host;
   if (authorization) out.authorization = authorization;
   return out;
+}
+
+const MAX_HOP_BODY = 32 * 1024 * 1024;
+export const HOP_TIMEOUT_MS = 120_000;
+export const INVALIDATE_INSTALLATION_TOKEN_PATH = "/invalidate-installation-token";
+const MINT_REFUSE_STATUS = 502;
+
+function readHopBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let n = 0;
+    req.on("data", (c) => {
+      n += c.length;
+      if (n > MAX_HOP_BODY) {
+        reject(new Error("body_too_large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+export function gitHttpsUpstream(spec) {
+  return new Promise((resolve) => {
+    const payload = spec.body && spec.body.length ? spec.body : null;
+    const streamTo = spec.streamTo;
+    const req = https.request(
+      {
+        protocol: spec.protocol || "https:",
+        hostname: spec.hostname,
+        port: spec.port || 443,
+        path: spec.path,
+        method: spec.method || "GET",
+        headers: spec.headers,
+      },
+      (res) => {
+        const headers = { ...res.headers };
+        delete headers.connection;
+        const status = res.statusCode || 0;
+        // 401 is buffered: hopWithRemint may remint and replay. Anything else
+        // streams so a pack fetch does not sit in the proxy heap.
+        if (status !== 401 && streamTo && !streamTo.headersSent) {
+          delete headers["transfer-encoding"];
+          streamTo.writeHead(status, headers);
+          res.pipe(streamTo);
+          res.on("end", () => resolve({ status, headers, body: Buffer.alloc(0), streamed: true }));
+          res.on("error", () => resolve({ status: 502, headers: {}, body: Buffer.alloc(0) }));
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({ status, headers, body: Buffer.concat(chunks) });
+        });
+      },
+    );
+    req.on("error", () => resolve({ status: 502, headers: {}, body: Buffer.alloc(0) }));
+    req.setTimeout(HOP_TIMEOUT_MS, () => req.destroy(new Error("timeout")));
+    req.end(payload);
+  });
+}
+
+function writeHop(res, out) {
+  const headers = { ...(out?.headers || {}) };
+  delete headers.connection;
+  delete headers["transfer-encoding"];
+  const body = out?.body || Buffer.alloc(0);
+  headers["content-length"] = body.length;
+  res.writeHead(out?.status || 502, headers);
+  res.end(body);
+}
+
+function mintRefuse(reason) {
+  const text = `${String(reason || "github_app_mint")}\n`;
+  return {
+    status: MINT_REFUSE_STATUS,
+    headers: { "content-type": "text/plain", "content-length": Buffer.byteLength(text) },
+    body: Buffer.from(text),
+  };
+}
+
+/** Ticketed 401 remints once, then refuse. Anonymous 401 does not remint. */
+export async function hopWithRemint({
+  vault,
+  handle,
+  minter,
+  requestUpstream,
+  spec,
+  body,
+  authorizationHeader,
+  streamTo,
+} = {}) {
+  let authorization = swapAuthHeader(authorizationHeader, vault);
+  if (authorizationHeader && !authorization) {
+    return { status: 401, headers: {}, body: Buffer.alloc(0) };
+  }
+  const upstream = requestUpstream || gitHttpsUpstream;
+  let reminted = false;
+  for (;;) {
+    const headers = hopSafeHeaders(spec.headers, { host: spec.hostname, authorization });
+    const out = await upstream({ ...spec, headers, body, method: spec.method, streamTo });
+    if (out?.streamed) return out;
+    const status = out?.status || 0;
+    if (status !== 401 || reminted || !minter || !authorization) return out;
+    reminted = true;
+    const minted = await minter.mint({ force: true });
+    if (!minted?.ok || !minted.token) return mintRefuse(minted?.reason);
+    vault.put(handle, minted.token);
+    authorization = swapAuthHeader(authorizationHeader, vault);
+    if (!authorization) return mintRefuse("github_app_mint");
+  }
 }
 
 function sendJson(res, status, body) {
@@ -209,20 +432,41 @@ function ticketCallerAllowed(socket) {
   return peer === self;
 }
 
-async function handleTicket(req, res, vault) {
+const TICKET_PURPOSES = new Set(["fetch", "push"]);
+
+async function handleTicket(req, res, vault, broker = null) {
   if (req.method !== "POST") {
     sendJson(res, 405, { ok: false, reason: "method" });
     return;
   }
   let handle = "";
+  let json;
   try {
-    const json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+    json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
     handle = String(json.handle || "");
   } catch {
     sendJson(res, 400, { ok: false, reason: "invalid_handle" });
     return;
   }
-  const issued = vault.issueTicket(handle);
+  let scope = null;
+  if (broker) {
+    if (!TICKET_PURPOSES.has(json.purpose) || typeof json.command_id !== "string" || !json.command_id) {
+      sendJson(res, 403, { ok: false, reason: "ticket_scope" });
+      return;
+    }
+    const checked = await broker({
+      op: "ticket.check",
+      purpose: json.purpose,
+      command_id: json.command_id,
+      campaign_id: typeof json.campaign_id === "string" ? json.campaign_id : null,
+    });
+    if (!checked.ok || checked.scope?.purpose !== json.purpose) {
+      sendJson(res, 403, { ok: false, reason: checked.error || "broker_refused" });
+      return;
+    }
+    scope = checked.scope;
+  }
+  const issued = vault.issueTicket(handle, scope);
   if (!issued.ok) {
     sendJson(res, 403, { ok: false, reason: issued.reason });
     return;
@@ -247,33 +491,122 @@ async function handleRevoke(req, res, vault) {
   sendJson(res, 200, { ok: true });
 }
 
-function handleProxy(req, res, vault, pipeUpstreamFn) {
+function handleProxy(req, res, vault, pipeUpstreamFn, hop = {}) {
+  const tls = String(req.url || "").match(/^\/tls\/([^/]+)(\/.*)?$/);
+  if (!tls) {
+    res.writeHead(404);
+    res.end();
+    return null;
+  }
+  const host = tls[1];
+  if (!isProxyTlsHost(host)) {
+    res.writeHead(403);
+    res.end();
+    return null;
+  }
+  const rest = tls[2] || "/";
+  const spec = {
+    protocol: "https:",
+    hostname: PROXY_TLS_HOST,
+    port: 443,
+    path: rest,
+    method: req.method,
+    headers: req.headers,
+  };
+  const scoped = req.headers.authorization ? scopeOf(req.headers.authorization, vault) : null;
+  if (scoped && (scoped.scope || hop.requireScope)) {
+    return scopedHop(req, res, vault, hop, spec, scoped.scope);
+  }
+  if (hop.minter || hop.requestUpstream) {
+    if (!req.headers.authorization) {
+      // Git's first Basic probe has no ticket. No remint, nothing to replay.
+      pipeUpstreamFn(req, res, {
+        ...spec,
+        headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: null }),
+      });
+      return null;
+    }
+    const swapped = swapAuthHeader(req.headers.authorization, vault);
+    if (!swapped) {
+      res.writeHead(401);
+      res.end();
+      return null;
+    }
+    return (async () => {
+      let body = Buffer.alloc(0);
+      try {
+        body = await readHopBody(req);
+      } catch {
+        if (!res.headersSent) {
+          res.writeHead(413, { "content-type": "text/plain" });
+          res.end("body_too_large\n");
+        }
+        return;
+      }
+      const out = await hopWithRemint({
+        vault,
+        handle: hop.handle,
+        minter: hop.minter,
+        requestUpstream: hop.requestUpstream,
+        spec,
+        body,
+        authorizationHeader: req.headers.authorization,
+        streamTo: hop.requestUpstream ? null : res,
+      });
+      if (out?.streamed) return;
+      writeHop(res, out);
+    })();
+  }
   const swapped = swapAuthHeader(req.headers.authorization, vault);
   if (req.headers.authorization && !swapped) {
     res.writeHead(401);
     res.end();
+    return null;
+  }
+  pipeUpstreamFn(req, res, {
+    ...spec,
+    headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: swapped }),
+  });
+  return null;
+}
+
+function refuseHop(res, status, reason) {
+  if (res.headersSent) return;
+  res.writeHead(status, { "content-type": "text/plain" });
+  res.end(`${reason}\n`);
+}
+
+/** A purpose-bound ticket's hop: buffered, so a push body is checked before
+ *  anything reaches github.com. A ticket without a scope is refused here. */
+async function scopedHop(req, res, vault, hop, spec, scope) {
+  if (!scope || !scopeAllowsRequest(scope, { method: req.method, path: spec.path })) {
+    req.resume();
+    refuseHop(res, 403, "ticket_scope");
     return;
   }
-  const tls = String(req.url || "").match(/^\/tls\/([^/]+)(\/.*)?$/);
-  if (tls) {
-    const host = tls[1];
-    if (!isProxyTlsHost(host)) {
-      res.writeHead(403);
-      res.end();
-      return;
-    }
-    const rest = tls[2] || "/";
-    pipeUpstreamFn(req, res, {
-      protocol: "https:",
-      hostname: PROXY_TLS_HOST,
-      port: 443,
-      path: rest,
-      headers: hopSafeHeaders(req.headers, { host: PROXY_TLS_HOST, authorization: swapped }),
-    });
+  let body = Buffer.alloc(0);
+  try {
+    body = await readHopBody(req);
+  } catch {
+    refuseHop(res, 413, "body_too_large");
     return;
   }
-  res.writeHead(404);
-  res.end();
+  if (scope.purpose === "push" && req.method === "POST" && !pushMatchesScope(body, scope)) {
+    refuseHop(res, 403, "ref_update_not_granted");
+    return;
+  }
+  const out = await hopWithRemint({
+    vault,
+    handle: hop.handle,
+    minter: hop.minter,
+    requestUpstream: hop.requestUpstream,
+    spec,
+    body,
+    authorizationHeader: req.headers.authorization,
+    streamTo: hop.requestUpstream ? null : res,
+  });
+  if (out?.streamed) return;
+  writeHop(res, out);
 }
 
 function ticketSockPath() {
@@ -283,8 +616,8 @@ function ticketSockPath() {
   return join(tmpdir(), `gas-cred-${randomBytes(8).toString("hex")}.sock`);
 }
 
-function listenTicket(vault) {
-  const path = ticketSockPath();
+function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gid = null } = {}) {
+  const path = fixedPath || ticketSockPath();
   if (process.platform !== "win32") {
     try {
       unlinkSync(path);
@@ -298,9 +631,28 @@ function listenTicket(vault) {
       return;
     }
     const url = String(req.url || "");
+    if (
+      url === INVALIDATE_INSTALLATION_TOKEN_PATH ||
+      url.startsWith(`${INVALIDATE_INSTALLATION_TOKEN_PATH}?`)
+    ) {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { ok: false, reason: "method" });
+        return;
+      }
+      if (!minter) {
+        sendJson(res, 404, { ok: false, reason: "not_found" });
+        return;
+      }
+      Promise.resolve(minter.invalidate())
+        .then((out) => sendJson(res, out?.ok ? 200 : 403, { ok: Boolean(out?.ok), reason: out?.reason || null }))
+        .catch(() => {
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
+        });
+      return;
+    }
     const route = url === "/revoke" || url.startsWith("/revoke?") ? handleRevoke : handleTicket;
     if (url === "/ticket" || url.startsWith("/ticket?") || url === "/revoke" || url.startsWith("/revoke?")) {
-      route(req, res, vault).catch(() => {
+      route(req, res, vault, broker).catch(() => {
         if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
       });
       return;
@@ -311,7 +663,9 @@ function listenTicket(vault) {
     server.once("error", reject);
     server.listen(path, () => {
       try {
-        chmodSync(path, 0o600);
+        // Its own uid: open to the gateway's group, nobody else.
+        if (Number.isInteger(gid)) chownSync(path, -1, gid);
+        chmodSync(path, Number.isInteger(gid) ? 0o660 : 0o600);
       } catch {
         /* win32 named pipe */
       }
@@ -327,12 +681,19 @@ export function startCredentialProxy({
   port = 0,
   ttlMs = TICKET_TTL_MS,
   pipeUpstream: pipeUpstreamFn = pipeUpstream,
+  minter = null,
+  requestUpstream = null,
+  broker = null,
+  ticketSockPath: fixedTicketSock = null,
+  ticketSockGid = null,
 } = {}) {
   const vault = new CredentialVault({ ttlMs });
   const put = vault.put(handle, secret);
   if (!put.ok) {
     return Promise.reject(new Error(put.reason || "invalid_handle"));
   }
+  // With a broker every ticket carries a scope, and the hop requires one.
+  const hop = { minter, handle, requestUpstream, requireScope: Boolean(broker) };
   const gitServer = http.createServer((req, res) => {
     if (req.method === "CONNECT") {
       res.writeHead(405);
@@ -344,12 +705,20 @@ export function startCredentialProxy({
       sendJson(res, 403, { ok: false, reason: "gateway_only" });
       return;
     }
-    handleProxy(req, res, vault, pipeUpstreamFn);
+    const pending = handleProxy(req, res, vault, pipeUpstreamFn, hop);
+    if (pending && typeof pending.then === "function") {
+      pending.catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end();
+        }
+      });
+    }
   });
   return new Promise((resolve, reject) => {
     gitServer.once("error", reject);
     gitServer.listen(port, host, () => {
-      listenTicket(vault).then(
+      listenTicket(vault, { minter, broker, path: fixedTicketSock, gid: ticketSockGid }).then(
         (ticket) => {
           const addr = gitServer.address();
           const url = `http://${host}:${addr.port}`;
@@ -409,7 +778,7 @@ function ticketRequest(ticketSock, path, payload) {
         res.on("end", () => {
           try {
             const json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-            if (path === "/revoke") {
+            if (path === "/revoke" || path === INVALIDATE_INSTALLATION_TOKEN_PATH) {
               resolve({ ok: res.statusCode === 200, reason: json.reason || null });
               return;
             }
@@ -434,17 +803,29 @@ function ticketRequest(ticketSock, path, payload) {
   });
 }
 
-export function issueTicketHttp(ticketSock, handle) {
-  return ticketRequest(ticketSock, "/ticket", { handle: String(handle || "") });
+/** `scope` names what the ticket is for, {purpose: fetch|push, command_id,
+ *  campaign_id?}; a proxy with a broker refuses a ticket without one. */
+export function issueTicketHttp(ticketSock, handle, scope = null) {
+  const body = { handle: String(handle || "") };
+  if (scope) {
+    body.purpose = scope.purpose;
+    body.command_id = scope.command_id;
+    if (scope.campaign_id) body.campaign_id = scope.campaign_id;
+  }
+  return ticketRequest(ticketSock, "/ticket", body);
 }
 
 export function revokeTicketHttp(ticketSock, ticket) {
   return ticketRequest(ticketSock, "/revoke", { ticket: String(ticket || "") });
 }
 
-export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = false } = {}) {
+export function invalidateInstallationTokenHttp(ticketSock) {
+  return ticketRequest(ticketSock, INVALIDATE_INSTALLATION_TOKEN_PATH, {});
+}
+
+export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = false, scope = null } = {}) {
   if (typeof issueTicket === "function") {
-    const out = await issueTicket(handle);
+    const out = await issueTicket(handle, scope);
     const ticket = String(out?.ticket || "");
     if (out?.ok && ticket.startsWith("tkt_")) {
       return { ok: true, reason: null, ticket, handle };
@@ -452,7 +833,7 @@ export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = 
     return { ok: false, reason: out?.reason || "unwrap_empty", ticket: null };
   }
   const sock = credentialTicketSock(env);
-  if (sock) return issueTicketHttp(sock, handle);
+  if (sock) return issueTicketHttp(sock, handle, scope);
   if (credentialProxyUrl(env)) return { ok: false, reason: "no_ticket_sock", ticket: null };
   if (testSeam) return { ok: true, reason: "test_seam", ticket: TEST_TICKET };
   return { ok: false, reason: "no_proxy", ticket: null };

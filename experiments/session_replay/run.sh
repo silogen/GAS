@@ -36,6 +36,10 @@ OUT_DIR="${OUT_DIR:-$HERE/results/$(date -u +%Y%m%dT%H%M%SZ)}"
 IMAGE="localhost/session-sandbox-guest:replay"
 default_arms="bare_host_axis container_exec session_container session_microvm session_microvm_snapshot"
 read -r -a ARMS <<< "${ARMS:-$default_arms}"
+want_arm() { [[ " ${ARMS[*]} " == *" $1 "* ]]; }
+# podman is needed only by the container arms.
+need_podman=0
+if want_arm container_exec || want_arm session_container; then need_podman=1; fi
 
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvm not accessible" >&2; exit 1; }
 want="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trace_sha256"])' "$HERE/inputs/trace-manifest.json")"
@@ -44,15 +48,17 @@ want="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trace_s
 cargo build --release -q --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper >&2
 BIN="$(cargo metadata --manifest-path "$SBX/Cargo.toml" --format-version 1 --no-deps \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
-podman build -q --file "$SBX/guest/Containerfile" --build-context "axis=$AXIS_DIR" \
-  --target guest -t "$IMAGE" "$SBX" > /dev/null < /dev/null
+if [ "$need_podman" = 1 ]; then
+  podman build -q --file "$SBX/guest/Containerfile" --build-context "axis=$AXIS_DIR" \
+    --target guest -t "$IMAGE" "$SBX" > /dev/null < /dev/null
+fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/session-replay.XXXXXX")"
 helper_pids=()
 cleanup() {
   for pid in "${helper_pids[@]}"; do kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; done
   # Container arms leave files owned by subordinate uids in the state roots.
-  podman unshare rm -rf "$work"
+  if [ "$need_podman" = 1 ]; then podman unshare rm -rf "$work"; else rm -rf "$work"; fi
 }
 trap cleanup EXIT
 mkdir -p "$OUT_DIR" "$work/audit.state"
@@ -72,17 +78,27 @@ start_helper() {
 }
 EOF
   RUST_LOG="${RUST_LOG:-warn}" "$BIN/sandbox-helper" --config "$work/$name.json" 2>"$OUT_DIR/$name.log" &
-  helper_pids+=($!)
-  for _ in $(seq 1 100); do [ -S "$work/$name.sock" ] && return; sleep 0.1; done
-  echo "$name did not start" >&2; exit 1
+  local pid=$!
+  helper_pids+=("$pid")
+  # A snapshot helper builds its template before it listens: a cold boot plus
+  # writing the guest's memory, which takes seconds under nested KVM.
+  for _ in $(seq 1 1200); do
+    [ -S "$work/$name.sock" ] && return
+    kill -0 "$pid" 2>/dev/null || { echo "$name exited; see $OUT_DIR/$name.log" >&2; exit 1; }
+    sleep 0.1
+  done
+  echo "$name did not start within 120 s" >&2; exit 1
 }
 # Each Firecracker is confined with bubblewrap (the helper's default); JAIL=0 turns that off.
 jail="$(printf ', "jail": {"bwrap": "%s"}' "$(command -v bwrap)")"
 if [ "${JAIL:-1}" = 0 ]; then jail=', "jail": {"enabled": false}'; fi
+# HUGE_PAGES=transparent backs guest memory with THP (Firecracker 1.17 or later).
+huge=""
+if [ -n "${HUGE_PAGES:-}" ]; then huge="$(printf ', "huge_pages": "%s"' "$HUGE_PAGES")"; fi
 firecracker() {
   printf '{"kind": "firecracker", "firecracker_bin": "%s", "kernel": "%s", "rootfs": "%s",
-    "vcpus": %s, "mem_mib": %s, "workspace_size_mib": 2048, "snapshot_template": %s%s}' \
-    "$ARTIFACTS/firecracker" "$ARTIFACTS/vmlinux" "$ARTIFACTS/rootfs.ext4" "$VCPUS" "$MEM_MIB" "$1" "$jail"
+    "vcpus": %s, "mem_mib": %s, "workspace_size_mib": 2048, "snapshot_template": %s%s%s}' \
+    "$ARTIFACTS/firecracker" "$ARTIFACTS/vmlinux" "$ARTIFACTS/rootfs.ext4" "$VCPUS" "$MEM_MIB" "$1" "$jail" "$huge"
 }
 oci() {
   printf '{"kind": "oci", "engine": "%s", "image": "%s", "vcpus": %s, "mem_mib": %s}' \
@@ -92,7 +108,6 @@ declare -A SOCKET=(
   [session_microvm]="$work/helper.sock" [session_microvm_snapshot]="$work/helper-snapshot.sock"
   [session_container]="$work/helper-container.sock"
 )
-want_arm() { [[ " ${ARMS[*]} " == *" $1 "* ]]; }
 if want_arm session_microvm; then start_helper helper high_assurance "$(firecracker false)"; fi
 if want_arm session_microvm_snapshot; then start_helper helper-snapshot high_assurance "$(firecracker true)"; fi
 if want_arm session_container; then start_helper helper-container standard "$(oci)"; fi
@@ -103,9 +118,11 @@ if want_arm session_container; then start_helper helper-container standard "$(oc
   echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')"
   echo "memavailable=$(grep MemAvailable /proc/meminfo | awk '{print $2" kB"}')"
   echo "loadavg=$(cat /proc/loadavg)"
-  echo "runs=$RUNS concurrency=$CONCURRENCY vcpus=$VCPUS mem_mib=$MEM_MIB jail=${JAIL:-1} arms=${ARMS[*]}"
+  echo "runs=$RUNS concurrency=$CONCURRENCY vcpus=$VCPUS mem_mib=$MEM_MIB jail=${JAIL:-1} huge_pages=${HUGE_PAGES:-none} arms=${ARMS[*]}"
   echo "node=$(node --version)"
-  echo "podman=$(podman --version) image=$(podman image inspect -f '{{.Id}}' "$IMAGE")"
+  if [ "$need_podman" = 1 ]; then
+    echo "podman=$(podman --version) image=$(podman image inspect -f '{{.Id}}' "$IMAGE")"
+  fi
   echo "axis=$("$AXIS_BIN" --version 2>&1 | head -1) sha256=$(sha256sum "$AXIS_BIN" | cut -d' ' -f1)"
   echo "axis_policy=$(basename "$AXIS_POLICY") sha256=$(sha256sum "$AXIS_POLICY" | cut -d' ' -f1)"
   echo "guest_axis sha256=$(sha256sum "$AXIS_DIR/axis" | cut -d' ' -f1)"

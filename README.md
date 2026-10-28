@@ -18,62 +18,183 @@ that every action it takes is sandboxed and audited:
 - **Inference plane** — completions flow through a transparent **Lemonade
   proxy** that optionally consults a **semantic router** to keep cheap prompts
   on a local model and escalate hard ones to a frontier model, and emits an
-  `llm.request` audit event correlated to the tool plane by a shared session id.
+  `llm.request` audit event that shares a `trace_id` with the tool calls of
+  the same turn.
 
-All audit events land in a local **SQLite database** — no Splunk, no external
-service, no network dependency. The DB is queryable with any SQL tool or the
-bundled Python helper.
+All audit events land in a local, hash-chained **SQLite ledger**; nothing
+external is needed. The ledger can also be copied to Splunk. The event schema
+is [`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
 
-Validated on **AMD Strix Halo** (Ryzen AI Max+ 395), unprivileged.
+**Supported agents:** Claude Code, and any MCP host ([gaia](https://github.com/amd/gaia) is the second example).
 
 > **AXIS *contains* every call at execution time. SQLite records *what
-> happened*.** The deep-dive architecture reference is in
-> [`stack/README.md`](./stack/README.md).
+> happened*.**
 
-## What's here
+## What's in it
 
-| Path | What it is |
-|------|------------|
-| [`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md) | Walk-up proof of selective revocation, influence isolation, and work preservation, with explicit real/scripted/later boundaries. |
-| [`THREAT_MODEL.md`](./THREAT_MODEL.md) | Threat model for session and per-tool-call isolation: assets, adversaries, controls, residual risks, and supporting literature. |
-| [`stack/`](./stack/) | The gateway itself — one unified daemon (`gateway/unified_server.js`) governing both the tool plane (AXIS-sandboxed `run`) and the inference plane (router + Lemonade), plus SQLite wiring and the Strix Halo bring-up. Start here. |
-| [`tests/agent_harness_integrations/`](./tests/agent_harness_integrations/) | End-to-end demos of the gateway driving real agents (Claude Code, gaia) on real tasks. |
-| [`tests/router_test/`](./tests/router_test/), [`tests/lemonade_test/`](./tests/lemonade_test/) | Inference-plane A/B and telemetry verification suites. |
-| [`experiments/`](./experiments/) | Benchmarks: isolation latency and router tokenomics. |
+| Component | What it does |
+|-----------|--------------|
+| [Unified gateway](./stack/README.md) | One daemon serving the MCP `run` tool and the inference proxy. |
+| [AXIS sandbox](./stack/README.md) | Runs every tool call under Landlock, seccomp and a network namespace. |
+| [SQLite ledger](./stack/TELEMETRY_CONTRACT.md) | Hash-chained record of every tool call, model call and decision. |
+| [Leases and revocation](./CAPABILITY_DEMO.md) | Grants an agent scoped authority and withdraws it mid-task. |
+| [Lemonade](./tests/lemonade_test/README.md) | Serves the local model. Installed separately. |
+| [Admission rules](./stack/demos/admission/README.md) | Refuses dangerous commands before they run; off by default. |
+| [Semantic router](./tests/router_test/README.md) | Keeps easy prompts local, sends hard ones to a frontier model. |
+| [DefenseClaw hook](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook) | Records DefenseClaw's verdict beside each Claude Code tool call. |
+| [Session microVM](./stack/isolation_sandbox/README.md) | One Firecracker microVM per agent session, AXIS enforcing inside. |
+| [Threat model](./THREAT_MODEL.md) | Why every tool call is isolated, not only every session: assets, adversaries, controls, residual risks. |
+| [Splunk shipper](./stack/TELEMETRY_CONTRACT.md#14-splunk-a-witness-copy-of-the-ledger) | Copies the ledger to Splunk HEC. |
+| [Agent integrations](./tests/agent_harness_integrations/README.md) | Claude Code and gaia on real tasks, end to end. |
+| Benchmarks | [Isolation latency](./experiments/latency_bench/README.md), [router tokenomics](./experiments/tokenomics_tau_bench/README.md), [GPU telemetry](./experiments/gpu_telemetry/README.md), [session replay](./experiments/session_replay/README.md). |
 
-## Prerequisites
+How the components fit together is in the
+[architecture deep-dive](./stack/README.md).
 
-The gateway builds its external binaries for you (see [`stack/SETUP.md`](./stack/SETUP.md)).
-You need on the box first:
+## Install
 
-- **Node 22 + npm** via [nvm](https://github.com/nvm-sh/nvm) (which bundles npm):
-  `nvm install 22 && nvm use 22` — the unified gateway.
-- **Claude Code CLI** (`claude`), known-good **2.1.121** — for the agent-harness tests
-  (Quick start A/B). Newer builds defer MCP tool loading, which can break the
-  connector's `mcp__axis__run` tool gating.
-- **git, curl, python3** — clone/build.
-- An **AXIS** sandbox binary — built from source by `stack/platforms/halo/setup.sh` (Rust).
-  **Use the patched fork**, not stock upstream: the ReadOnly envelope needs the
-  `workspace_read_only` `FilesystemPolicy` flag, which stock `ROCm/axis` (≤0.3.5)
-  lacks — it always grants the cwd read-write and rejects a read-only `{workspace}`
-  as overlapping the implicit workspace. The fix is **[ROCm/axis PR #40](https://github.com/ROCm/axis/pull/40)**,
-  not yet merged upstream, so `setup.sh` defaults the build to the fork that adds it
-  (`amd-balatoth/axis`, branch `feature/workspace-read-only`, commit `b121cf7`).
-  Override with `AXIS_REPO` / `AXIS_REF` if needed. Without this patch, ReadOnly turns
-  silently run read-write (the containment the gateway relies on is lost). Once PR #40
-  merges, point `AXIS_REPO` back at `ROCm/axis` and bump `AXIS_REF`.
-- A local **Lemonade** server *or* a frontier LLM key (e.g. an Anthropic-compatible
-  gateway) for the inference plane.
-- **SQLite** — ships with Python and is used automatically; no install needed.
+Linux x86_64 (Ubuntu/Debian), no sudo. Tested on AMD Strix Halo (Ryzen AI Max+ 395).
 
-One-time bring-up on a Strix Halo deskside:
+On Windows (no WSL), see [`stack/platforms/windows/`](./stack/platforms/windows/README.md):
+`gas.cmd install`, then `gas.cmd start` and `gas.cmd claude`. Every command
+runs in a Linux microVM there; its limitations are listed in that README.
+
+What the box needs first:
+
+| Need | For | If missing |
+|------|-----|------------|
+| git, curl, python3 with venv, gcc, make, pkg-config | the build | `sudo apt-get install -y git curl python3 python3-venv build-essential pkg-config` |
+| outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
+| [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
+| `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+
+### Install with your coding agent
+
+Paste this into Cursor, Claude Code, Codex or another coding agent that can
+run commands on the machine:
+
+```text
+Install the AMD Deskside Agent Gateway from https://github.com/silogen/GAS on
+this machine. Clone it if it is not here yet, then read the "Install" section of
+its README.md and stack/SETUP.md, and follow them.
+- First run ./install.sh --check and tell me what is installed and what is missing.
+- Ask me one question at a time, e.g. which optional components I want
+  (semantic router, DefenseClaw, session microVM).
+- Run a command only after I approve it. Never run sudo yourself: show me the
+  command and let me run it.
+- Never ask me to paste an API key into the chat. If one is needed, have me
+  type it in my own terminal with `read -rs`.
+- When the install is done, run stack/platforms/halo/smoke.sh in a shell that
+  has sourced stack/platforms/halo/env.sh, and explain the result.
+```
+
+### Install in your terminal
 
 ```bash
-cd stack
-source platforms/halo/env.sh     # toolchain paths, native AXIS policy, ports
-bash   platforms/halo/setup.sh   # build Go, Rust, AXIS; run unit tests
-bash   platforms/halo/run.sh     # functional governance loop
+git clone https://github.com/silogen/GAS.git && cd GAS
+./install.sh                              # everything; about 10 minutes on a Strix Halo
+source stack/platforms/halo/env.sh        # puts what it installed on PATH, in each new shell
+bash stack/platforms/halo/smoke.sh        # checks the gateway end to end
 ```
+
+`install.sh` installs Node 22, Claude Code 2.1.121, Go, Rust, AXIS, the npm
+deps, the semantic router, DefenseClaw, the session microVM and the device
+sampler service, then runs the unit tests. If the box lacks what an optional component needs (for the microVM,
+`/dev/kvm`), that component is skipped and the install says what to add.
+
+| Option | Effect |
+|--------|--------|
+| `--no-router` | skip the semantic router and its embedding models |
+| `--no-defenseclaw` | skip DefenseClaw |
+| `--no-microvm` | skip the session microVM (its kernel and rootfs builds take the longest) |
+| `--no-service` | skip the device sampler user service, which records `device_samples` and runtime health while no agent session runs |
+| `--core` | skip all four |
+| `--check` | show what is installed; install nothing |
+
+Re-running is safe. Node goes to `~/.nvm`, everything else to
+`~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
+shell sources `env.sh`. Versions are pinned in
+[`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
+(Rust is rustup stable).
+
+AXIS is built from `ROCm/axis` main at the pinned commit, which has the
+`workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
+rejects the ReadOnly policy. The gateway refuses to start on an AXIS that does
+not load every envelope policy.
+
+What each step of the install does, and how to set it up by hand, is in
+[`stack/SETUP.md`](./stack/SETUP.md).
+
+## Run it
+
+Every command below assumes a shell that has sourced
+`stack/platforms/halo/env.sh`, from the repo root.
+
+**Check the gateway end to end.** `smoke.sh` starts the unified gateway once
+per setting, sends a governed `run` through AXIS and an inference call, and
+checks the ledger rows they leave. A setting whose dependency is missing is
+skipped, not failed.
+
+```bash
+bash stack/platforms/halo/smoke.sh
+#   local      router off: every call served by Lemonade
+#   router     router on: an easy prompt stays local, a hard one gets a claude-* decision
+#   frontier   LEMON_FORCE_FRONTIER=1: every call to the frontier model
+```
+
+`smoke.sh` starts and stops the router itself. The frontier setting needs a
+key first:
+
+```bash
+export FRONTIER_UPSTREAM=https://api.anthropic.com FRONTIER_AUTH_HEADER=x-api-key
+read -rs FRONTIER_AUTH_KEY && export FRONTIER_AUTH_KEY
+```
+
+For an Anthropic-compatible gateway, set `FRONTIER_UPSTREAM` to its base URL
+and `FRONTIER_AUTH_HEADER` to its header (e.g. `Ocp-Apim-Subscription-Key`).
+`FRONTIER_MODEL` defaults to `claude-opus-4-8`.
+
+**Which tier serves a call** is the gateway's choice, never the client's:
+
+| Setting | Served by |
+|---------|-----------|
+| default (`LEMON_ROUTER` unset) | Lemonade |
+| `LEMON_ROUTER=on SEMANTIC_ROUTER_URL=…` | the router's pick: `claude-*` → frontier, else Lemonade. Router down → Lemonade |
+| `LEMON_FORCE_FRONTIER=1` | the frontier model |
+
+A frontier pick with no frontier key is served by Lemonade and recorded as
+`tier=local`.
+
+**Run the gateway yourself.** `bash stack/gateway/run_unified.sh` with the
+settings above as environment; its header lists every variable. It refuses to
+start if a policy does not match its committed pin. Point Claude Code at it
+as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does.
+For `LEMON_ROUTER=on`, start the router first:
+`bash stack/platforms/halo/start_router.sh` prints `SEMANTIC_ROUTER_URL`
+(`--stop` to stop).
+
+**DefenseClaw.** `bash stack/platforms/halo/start_defenseclaw.sh` prints
+`DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`. With
+`GAS_POLICY_AUTHORITY=defenseclaw` (the default) it judges each `run` call, with the AMD rule
+pack, and the connector enforces its verdict; with `CLAUDE_HOOK=log` the
+Claude Code hook records its verdict next to each tool call (see the
+[Claude Code test's README](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook)).
+DefenseClaw refuses a data directory with a group- or other-writable parent,
+`$HOME` included: `chmod go-w ~`, or set `DEFENSECLAW_HOME` elsewhere.
+`install.sh` checks this, and skips DefenseClaw if it fails.
+
+**Session microVM.** `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/isolation_sandbox/scripts/e2e-firecracker.sh`
+boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS`, `ARTIFACTS=$MICROVM_ARTIFACTS bash stack/scripts/halo_claude_session_microvm_e2e.sh`
+runs Claude Code with every tool call in one Firecracker VM per session
+([`stack/isolation_sandbox/`](./stack/isolation_sandbox/README.md)).
+
+**Functional loop** (the standalone inference proxy and the stdio tool plane):
+`bash stack/platforms/halo/run.sh`.
+
+**Example traces.** [`stack/scripts/example_traces/`](./stack/scripts/example_traces/README.md)
+runs short scenarios (routing, microVM, admission, revoke, DefenseClaw) and
+packages their ledgers for telemetry integration.
 
 ## Quick start A — Claude Code solves a SWE-bench issue, fully governed
 
@@ -82,6 +203,7 @@ end-to-end. Claude Code's own tools are disabled, so every command it runs is
 sandboxed by AXIS and audited in the local SQLite DB.
 
 ```bash
+source stack/platforms/halo/env.sh
 cd tests/agent_harness_integrations/claude_code
 
 # Option 1 — Anthropic API directly
@@ -106,6 +228,8 @@ Green means: Claude Code emitted `mcp__axis__run`, the edit was persisted to
 the repo under the sandbox, the `axis.toolcall` events are in the SQLite audit
 DB, and the graded FAIL_TO_PASS test passes (`SOLVED=yes`). See
 [`claude_code/README.md`](./tests/agent_harness_integrations/claude_code/README.md).
+Claude Code sends its inference straight to the key's endpoint here, so this
+test governs the tool plane only; `smoke.sh` covers the inference plane.
 
 ## Quick start B — a gaia agent through the same connector
 
@@ -114,6 +238,7 @@ Proves the **same** connector governs a *different* MCP host: AMD's
 through AXIS → SQLite, unchanged — one connector, two hosts.
 
 ```bash
+source stack/platforms/halo/env.sh
 cd tests/agent_harness_integrations/gaia
 
 # Option 1 — Anthropic API directly
@@ -189,6 +314,8 @@ This blueprint integrates the following open-source components, each governed by
 | [Lemonade SDK](https://github.com/lemonade-sdk/lemonade) | Local LLM inference server (CPU/APU, GGUF models) | Apache-2.0 |
 | [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) | Per-prompt difficulty-based routing (consult-only) | Apache-2.0 |
 | [gaia](https://github.com/amd/gaia) | AMD agent framework (second MCP host in the gaia demo) | MIT |
+| [DefenseClaw](https://github.com/cisco-ai-defense/defenseclaw) | Optional admission engine, and tool-call verdicts for the Claude Code hook | Apache-2.0 |
+| [Firecracker](https://github.com/firecracker-microvm/firecracker) | Optional session microVM | Apache-2.0 |
 | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | Synchronous SQLite bindings for Node.js — audit event sink | MIT |
 
 ---

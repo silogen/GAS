@@ -7,11 +7,13 @@ import assert from "node:assert/strict";
 
 import {
   buildAxisArgv,
+  inCgroup,
   ulimitPrefix,
   runInSandbox,
   sandboxEnvAllowlist,
   stripAxisLogs,
   formatToolResult,
+  sha256Text,
   redactCommand,
 } from "../axis.js";
 
@@ -19,6 +21,19 @@ test("buildAxisArgv wraps command in axis run + bash -c", () => {
   // env: {} keeps this hermetic — no ambient AXIS_ULIMIT_* prefix.
   const argv = buildAxisArgv({ axisBin: "axis", policy: "/p.yaml", command: "echo hi", env: {} });
   assert.deepEqual(argv, ["axis", "run", "--policy", "/p.yaml", "--", "bash", "-c", "echo hi"]);
+});
+
+test("buildAxisArgv passes a dead --socket so axis run is one-shot, not axisd wait", () => {
+  const argv = buildAxisArgv({
+    axisBin: "axis",
+    policy: "/p.yaml",
+    command: "echo hi",
+    env: { AXIS_SOCKET: "/tmp/no-axisd.sock" },
+  });
+  assert.deepEqual(argv, [
+    "axis", "--socket", "/tmp/no-axisd.sock", "run",
+    "--policy", "/p.yaml", "--", "bash", "-c", "echo hi",
+  ]);
 });
 
 test("ulimitPrefix is empty without env, and caps when AXIS_ULIMIT_* set", () => {
@@ -58,9 +73,22 @@ test("formatToolResult includes stdout, stderr, exit", () => {
   assert.match(txt, /\[exit 3\]/);
 });
 
+test("formatToolResult without bodies is hashes and exit, not output", () => {
+  const txt = formatToolResult({ code: 3, stdout: "out", stderr: "err", timedOut: false, durationMs: 9 }, { bodies: false });
+  assert.equal(txt.includes("[stderr]"), false);
+  assert.doesNotMatch(txt, /(?:^|\n)out(?:\n|$)/);
+  assert.doesNotMatch(txt, /(?:^|\n)err(?:\n|$)/);
+  assert.match(txt, /\[exit 3\]/);
+  assert.match(txt, /\[duration_ms 9\]/);
+  assert.match(txt, new RegExp(`stdout_sha256 ${sha256Text("out")}`));
+  assert.match(txt, new RegExp(`stderr_sha256 ${sha256Text("err")}`));
+});
+
 test("formatToolResult flags timeout", () => {
-  const txt = formatToolResult({ code: 1, stdout: "", stderr: "", timedOut: true });
-  assert.match(txt, /\[command timed out\]/);
+  for (const bodies of [true, false]) {
+    const txt = formatToolResult({ code: 1, stdout: "", stderr: "", timedOut: true }, { bodies });
+    assert.match(txt, /\[command timed out\]/);
+  }
 });
 
 test("redactCommand masks inline secrets, keeps the rest", () => {
@@ -88,6 +116,13 @@ test("redactCommand masks credentials in HTTP headers, -u and URLs", () => {
     redactCommand("echo gho_abcdefghijklmnopqrstuvwxyz12 ghp_abcdefghijklmnopqrstuvwxyz12"),
     /<redacted-github-token>/,
   );
+  // Documented 2024 installation-token shape (not a live mint): ghs_<app id>_<JWT>
+  const minted = "ghs_123456_eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhcHAifQ.sig";
+  const mintedOut = redactCommand(`echo ${minted}`);
+  assert.match(mintedOut, /<redacted-github-token>/);
+  assert.equal(mintedOut.includes("eyJ"), false);
+  assert.equal(mintedOut.includes("123456"), false);
+  assert.equal(redactCommand("echo ghs_short"), "echo ghs_short");
   assert.equal(redactCommand("curl http://localhost:8080/x"), "curl http://localhost:8080/x");
   assert.equal(redactCommand("tar -uf a.tar b"), "tar -uf a.tar b");
 });
@@ -147,6 +182,32 @@ test("runInSandbox passes cwd through to execFile", async () => {
     fakeExec,
   );
   assert.equal(res.code, 0);
+});
+
+test("inCgroup joins the cgroup in a shell that then execs argv, so nothing runs outside it", () => {
+  assert.deepEqual(inCgroup(["axis", "run", "x"], "/cg/lease-L/cgroup.procs"), [
+    "/bin/sh",
+    "-c",
+    'echo $$ > "$0" && exec "$@"',
+    "/cg/lease-L/cgroup.procs",
+    "axis",
+    "run",
+    "x",
+  ]);
+});
+
+test("runInSandbox with cgroupProcs starts AXIS in that cgroup; without, AXIS directly", async () => {
+  const seen = [];
+  const fakeExec = (bin, args, opts, cb) => {
+    seen.push([bin, ...args]);
+    cb(null, "ok", "");
+  };
+  const base = { axisBin: "axis", policy: "/p.yaml", command: "echo x", env: {} };
+  await runInSandbox({ ...base, cgroupProcs: "/cg/lease-L/cgroup.procs" }, fakeExec);
+  await runInSandbox(base, fakeExec);
+  const argv = buildAxisArgv(base);
+  assert.deepEqual(seen[0], inCgroup(argv, "/cg/lease-L/cgroup.procs"));
+  assert.deepEqual(seen[1], argv);
 });
 
 test("runInSandbox never inherits GITHUB_PAT / FRONTIER_AUTH_KEY", async () => {

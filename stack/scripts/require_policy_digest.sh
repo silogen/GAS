@@ -92,7 +92,7 @@ require_envelope_policy_digests() {
   local here dir p yaml pin expected
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   dir="${AXIS_POLICY_DIR:-$here/../platforms/halo}"
-  for p in readonly execlocal writecapable readonly-gateway execlocal-gateway writecapable-gateway; do
+  for p in readonly execlocal writecapable; do
     yaml="$dir/axis-policy-$p.yaml"
     pin="$dir/axis-policy-$p.digest"
     if [ ! -f "$yaml" ] || [ ! -f "$pin" ]; then
@@ -106,10 +106,68 @@ require_envelope_policy_digests() {
     fi
     echo "[policy-digest] OK envelope=$p actual=$expected" >&2
   done
+  # The named AXIS capabilities catalog rows may grant, and the limits each
+  # envelope's leases run under, are pinned the same way.
+  for p in axis-capabilities lease-limits; do
+    [ -f "$dir/$p.yaml" ] || continue
+    expected="$(grep -E '^sha256:[0-9a-f]{64}' "$dir/$p.digest" 2>/dev/null | head -1 | tr -d '\r')"
+    if [ -z "$expected" ] || ! node "$here/hash_policy.mjs" --check "$dir/$p.yaml" "$expected" >/dev/null; then
+      echo "[policy-digest] FATAL: $p pin missing or mismatched — do not start" >&2
+      return 1
+    fi
+    echo "[policy-digest] OK $p actual=$expected" >&2
+  done
+  return 0
+}
+
+# H0 proves each envelope policy is the agreed file; this proves the AXIS that
+# will enforce it loads it and that it contains (probe_envelope_policies.mjs,
+# run where the gateway's calls run). A policy AXIS cannot load would fail
+# every call that uses it.
+require_envelope_policies_load() {
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if node "$here/probe_envelope_policies.mjs"; then
+    return 0
+  fi
+  echo "[policy-probe] FATAL: the installed AXIS does not load or contain every envelope policy — do not start" >&2
+  if [ -n "${AUDIT_DB:-}" ]; then
+    node "$here/emit_policy_digest_session_start.mjs" axis_refused >/dev/null 2>&1 || true
+  fi
+  return 1
+}
+
+# Catalog is the authority alphabet. Pin it the same way as AXIS yaml (H10).
+require_catalog_digest() {
+  local here catalog pin expected required
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  catalog="${AXIS_CATALOG:-$here/../catalog/deskside.catalog.json}"
+  pin="${AXIS_CATALOG_DIGEST:-${catalog%.json}.digest}"
+  required=0
+  if [ "${GAS_PROFILE:-}" = "production" ]; then required=1; fi
+  if [ ! -f "$catalog" ]; then
+    echo "[policy-digest] FATAL: catalog not found ($catalog)" >&2
+    return 1
+  fi
+  if [ ! -f "$pin" ]; then
+    if [ "$required" = "1" ]; then
+      echo "[policy-digest] FATAL: catalog pin missing ($pin)" >&2
+      return 1
+    fi
+    echo "[policy-digest] SKIP: catalog pin unset" >&2
+    return 0
+  fi
+  expected="$(grep -E '^sha256:[0-9a-f]{64}' "$pin" | head -1 | tr -d '\r')"
+  if ! node "$here/hash_policy.mjs" --check "$catalog" "$expected" >/dev/null; then
+    echo "[policy-digest] FATAL: catalog digest mismatch — do not start" >&2
+    return 1
+  fi
+  echo "[policy-digest] OK catalog actual=$expected" >&2
   return 0
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   require_policy_digest_agreed || exit 1
   require_envelope_policy_digests || exit 1
+  require_catalog_digest || exit 1
 fi

@@ -1,0 +1,107 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The gateway's side of the approver: submit a held turn on the approver's
+// gateway socket and wait for its decision; hear stops for this session.
+// The gateway never approves anything itself. If the approver is unreachable,
+// a held turn stays held (decision "unavailable").
+
+import net from "node:net";
+import { statSync } from "node:fs";
+
+import { readLines, send } from "../approver/protocol.js";
+
+export class ApprovalClient {
+  #socketPath;
+  #connect;
+  #log;
+  #socket = null;
+  #waiting = new Map();
+  #stopHandlers = [];
+
+  constructor({ socketPath, connect = (p) => net.createConnection(p), log = () => {} }) {
+    this.#socketPath = socketPath;
+    this.#connect = connect;
+    this.#log = log;
+  }
+
+  /** Open the connection now so stops are heard before the first held turn. */
+  start() {
+    this.#ensure();
+    return this;
+  }
+
+  onStop(fn) {
+    this.#stopHandlers.push(fn);
+  }
+
+  /** Resolves with the approver's decision message, or {decision:"unavailable"}. */
+  request(approval) {
+    return new Promise((resolve) => {
+      this.#waiting.set(approval.approval_id, resolve);
+      const socket = this.#ensure();
+      if (!socket || !send(socket, { op: "request", approval })) {
+        this.#settle(approval.approval_id, { decision: "unavailable", reason: "approver unreachable" });
+      }
+    });
+  }
+
+  close() {
+    this.#socket?.destroy();
+    this.#socket = null;
+  }
+
+  #settle(id, msg) {
+    const resolve = this.#waiting.get(id);
+    if (!resolve) return;
+    this.#waiting.delete(id);
+    resolve(msg);
+  }
+
+  #ensure() {
+    if (this.#socket && !this.#socket.destroyed) return this.#socket;
+    let socket;
+    try {
+      socket = this.#connect(this.#socketPath);
+    } catch (e) {
+      this.#log(`approver connect: ${e.message}`);
+      return null;
+    }
+    this.#socket = socket;
+    socket.on("error", (e) => this.#log(`approver socket: ${e.message}`));
+    socket.on("close", () => {
+      if (this.#socket === socket) this.#socket = null;
+      for (const id of [...this.#waiting.keys()]) {
+        this.#settle(id, { decision: "unavailable", reason: "approver connection closed" });
+      }
+    });
+    readLines(socket, (msg) => {
+      if (msg.type === "decision") this.#settle(msg.approval_id, msg);
+      else if (msg.type === "error" && msg.approval_id) this.#settle(msg.approval_id, { decision: "unavailable", reason: msg.error });
+      else if (msg.type === "stop") for (const fn of this.#stopHandlers) fn(msg);
+    });
+    return socket;
+  }
+}
+
+/**
+ * APPROVER_GATEWAY_SOCKET unset: null (held turns stay held). In production the
+ * socket must be owned by another uid, so the gateway cannot be its own approver.
+ */
+export function approvalClientFromEnv(env, { production = false, log = () => {}, getuid = process.getuid } = {}) {
+  const socketPath = String(env.APPROVER_GATEWAY_SOCKET || "").trim();
+  if (!socketPath) return null;
+  if (production && typeof getuid === "function") {
+    let owner;
+    try {
+      owner = statSync(socketPath).uid;
+    } catch (e) {
+      throw new Error(`APPROVER_GATEWAY_SOCKET ${socketPath}: ${e.message}`);
+    }
+    if (owner === getuid()) {
+      throw new Error(`APPROVER_GATEWAY_SOCKET ${socketPath} is owned by the gateway's uid; run the approver as its own user`);
+    }
+  }
+  return new ApprovalClient({ socketPath, log }).start();
+}

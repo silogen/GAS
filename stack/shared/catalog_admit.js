@@ -5,9 +5,12 @@
 // Catalog + selector scores → mint | fold | require_approval.
 // Jev never authors envelopes. Selector scores are not a grant.
 
-import { catalogByLabel, normalizeEgress } from "./catalog.js";
+import { catalogByLabel, normalizeAxis, normalizeEgress } from "./catalog.js";
+import { exceedsTaintCap } from "./ingress.js";
 
-const VETO_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);
+// "unreachable" is only produced when the consult is configured fail-closed.
+const VETO_CLASSES = new Set(["malicious", "HIGH", "CRITICAL", "unreachable"]);
+const CONFIRM_CLASS = "confirm";
 
 function requireJevSource(jev) {
   if (!jev) throw new Error("jev scores missing");
@@ -23,6 +26,32 @@ function noulOf(question) {
   if (typeof question.noul === "number") return question.noul;
   if (typeof question.score === "number") return question.score;
   return 0;
+}
+
+export const SELECTOR_RULE = { threshold: "threshold", top: "top" };
+export const DEFAULT_TOP_FLOOR = 0.4;
+
+/**
+ * rule=top: the single best catalog label, if it clears the floor and beats
+ * "other". Tie goes to the narrower envelope. Returns the label or null.
+ */
+function topLabel(questions, rows, floor) {
+  let best = null;
+  for (const [label, question] of Object.entries(questions)) {
+    const row = rows.get(label);
+    if (!row || label === "other") continue;
+    const noul = noulOf(question);
+    if (
+      !best ||
+      noul > best.noul ||
+      (noul === best.noul && (ENVELOPE_RANK[row.envelope] ?? 0) < (ENVELOPE_RANK[best.envelope] ?? 0))
+    ) {
+      best = { label, noul, envelope: row.envelope };
+    }
+  }
+  if (!best || best.noul < floor) return null;
+  if (best.noul <= noulOf(questions.other)) return null;
+  return best.label;
 }
 
 /**
@@ -44,23 +73,37 @@ export function decideBroker({ catalog, jev, consult = null }) {
   const threshold = typeof jev.threshold === "number" ? jev.threshold : 0.7;
   const questions = jev.questions || {};
   const decisions = [];
+  const rule = jev.rule === SELECTOR_RULE.top ? SELECTOR_RULE.top : SELECTOR_RULE.threshold;
+  const floor = typeof jev.floor === "number" ? jev.floor : DEFAULT_TOP_FLOOR;
+  const picked = rule === SELECTOR_RULE.top ? topLabel(questions, rows, floor) : null;
 
   for (const [label, question] of Object.entries(questions)) {
     const noul = noulOf(question);
-    if (noul < threshold) {
+    const skipReason =
+      rule === SELECTOR_RULE.top
+        ? label === picked
+          ? null
+          : "not_top"
+        : noul < threshold
+          ? "below_threshold"
+          : label === "other"
+            ? "none_of_these"
+            : null;
+    if (skipReason) {
       decisions.push({
         label,
         noul,
         selected: false,
         action: "skip",
         mint: false,
-        reason: "below_threshold",
+        reason: skipReason,
+        role_id: rows.get(label)?.role_id ?? null,
       });
       continue;
     }
 
     const row = rows.get(label);
-    if (!row || label === "other") {
+    if (!row) {
       decisions.push({
         label,
         noul,
@@ -68,6 +111,7 @@ export function decideBroker({ catalog, jev, consult = null }) {
         action: "require_approval",
         mint: false,
         reason: "unknown_catalog_row",
+        role_id: null,
       });
       continue;
     }
@@ -81,8 +125,10 @@ export function decideBroker({ catalog, jev, consult = null }) {
         mint: false,
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
+        axis: normalizeAxis(row.axis),
         authority_boundary: row.authority_boundary === true,
         reason: "catalog_require_approval",
+        role_id: row.role_id,
       });
       continue;
     }
@@ -96,9 +142,28 @@ export function decideBroker({ catalog, jev, consult = null }) {
         mint: false,
         envelope: row.envelope,
         egress: normalizeEgress(row.egress),
+        axis: normalizeAxis(row.axis),
         authority_boundary: false,
         fold_to: "parent",
         reason: "no_authority_boundary",
+        role_id: row.role_id,
+      });
+      continue;
+    }
+
+    if (consult?.class === CONFIRM_CLASS && (ENVELOPE_RANK[row.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly) {
+      decisions.push({
+        label,
+        noul,
+        selected: true,
+        action: "require_approval",
+        mint: false,
+        envelope: row.envelope,
+        egress: normalizeEgress(row.egress),
+        axis: normalizeAxis(row.axis),
+        authority_boundary: true,
+        reason: "consult_confirm",
+        role_id: row.role_id,
       });
       continue;
     }
@@ -111,8 +176,10 @@ export function decideBroker({ catalog, jev, consult = null }) {
       mint: true,
       envelope: row.envelope,
       egress: normalizeEgress(row.egress),
+      axis: normalizeAxis(row.axis),
       authority_boundary: true,
       reason: "catalog_allow",
+      role_id: row.role_id,
     });
   }
 
@@ -120,11 +187,47 @@ export function decideBroker({ catalog, jev, consult = null }) {
     outcome: "decide",
     reason: null,
     threshold,
+    rule,
     decisions,
   };
 }
 
-const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
+export const ENVELOPE_RANK = { ReadOnly: 0, ExecuteLocal: 1, WriteCapable: 2 };
+
+/** True when `child` is no wider than `parent`. Missing parent = no cap. */
+export function envelopeWithin(parent, child) {
+  if (!parent) return true;
+  return (ENVELOPE_RANK[child] ?? 0) <= (ENVELOPE_RANK[parent] ?? 0);
+}
+
+/**
+ * A turn envelope is a cap: a selected label whose catalog envelope is wider
+ * than the turn is not minted. Session-level AXIS_TASK admits (no cap) still
+ * mint Investigation+Testing as siblings under the work-root.
+ */
+export function capMintToEnvelope(decisions, maxEnvelope) {
+  if (!maxEnvelope || !Array.isArray(decisions)) return decisions || [];
+  return decisions.map((d) => {
+    if (!d?.mint) return d;
+    if (envelopeWithin(maxEnvelope, d.envelope)) return d;
+    return {
+      ...d,
+      mint: false,
+      action: "skip",
+      reason: "exceeds_turn_envelope",
+    };
+  });
+}
+
+/** A session tainted by untrusted content (shared/ingress.js) mints no catalog
+ *  child with egress or wider than ExecuteLocal. The turn is capped the same
+ *  way by the gateway. */
+export function capMintForTaint(decisions) {
+  if (!Array.isArray(decisions)) return decisions || [];
+  return decisions.map((d) =>
+    d?.mint && exceedsTaintCap(d) ? { ...d, mint: false, action: "skip", reason: "tainted" } : d,
+  );
+}
 
 /**
  * Collapse a decideBroker result into ONE envelope for a user turn. A turn gets

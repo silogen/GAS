@@ -15,7 +15,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -33,6 +33,7 @@ async function withGateway(fn) {
   const dir = await mkdtemp(join(tmpdir(), "unified-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw",
@@ -76,7 +77,8 @@ test("inference classify sets memory and mints the turn child; tool call reuses 
     const r2 = await gw.runTool("pytest -q");
     assert.equal(r2.event.envelope, "ExecuteLocal");
     assert.notEqual(r2.event.lease_id, leaseA);
-    assert.equal(r2.event.policy_digest, verifyEnvelopePolicyDigest("ExecuteLocal", env).actual);
+    // The shipped catalog grants Testing the rocm capability: ExecuteLocal composed with it.
+    assert.equal(r2.event.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env).policyDigest);
 
     // Audit DB: one root, two children (the classification is also recorded).
     const db = new Database(env.AUDIT_DB, { readonly: true });
@@ -87,6 +89,26 @@ test("inference classify sets memory and mints the turn child; tool call reuses 
     const cls = db.prepare("SELECT COUNT(*) n FROM events WHERE event='llm.turn_classified'").get();
     assert.equal(cls.n, 2);
     db.close();
+  });
+});
+
+test("ReadOnly turn caps Testing even when the selector scored it", async () => {
+  await withGateway(async ({ gw, env, dir }) => {
+    const both = await writeReplay(dir, "both.json", {
+      Investigation: { noul: 0.98 },
+      Testing: { noul: 0.91 },
+      Remediation: { noul: 0.1 },
+      Research: { noul: 0.1 },
+    });
+    env.AXIS_JEV_REPLAY = both;
+    const c = await gw.classifyRequest(newTurn("investigate and reproduce"));
+    assert.equal(c.envelope, "ReadOnly");
+    const byLabel = Object.fromEntries(
+      (gw.identity.catalogAdmit?.authorities || []).map((a) => [a.label, a]),
+    );
+    assert.equal(byLabel.Investigation?.mint, true);
+    assert.equal(byLabel.Testing?.mint, false);
+    assert.equal(byLabel.Testing?.reason, "exceeds_turn_envelope");
   });
 });
 

@@ -128,6 +128,15 @@ test("log mode needs a spool, and names every problem at once", () => {
   );
 });
 
+test("the hook does not send the DefenseClaw token in the clear to another machine", () => {
+  const env = { CLAUDE_HOOK: "log", CLAUDE_HOOK_SPOOL: "/var/tmp/hook.jsonl", DEFENSECLAW_TOKEN_FILE: "/secrets/dc.token" };
+  assert.throws(
+    () => loadHookConfig({ ...env, DEFENSECLAW_URL: "http://10.0.0.5:18970" }, { access: readable }),
+    (e) => e instanceof ConfigError && e.problems.some((p) => p.includes("token in the clear")),
+  );
+  assert.equal(loadHookConfig({ ...env, DEFENSECLAW_URL: "https://dc.example.net" }, { access: readable }).mode, "log");
+});
+
 test("the hook may not use the canonical index or the canonical token", () => {
   const base = {
     CLAUDE_HOOK: "log",
@@ -221,7 +230,8 @@ test("a DefenseClaw block is logged, and the hook still exits 0 with no decision
   assert.equal(envelope.event.event_id, event.event_id);
   assert.equal(hec.events("axis").length, 0);
   assert.deepEqual([...spool.sentIds()], [event.event_id]);
-  assert.equal(statSync(env.CLAUDE_HOOK_SPOOL).mode & 0o777, 0o600);
+  // Windows has no POSIX mode bits; there the spool relies on the per-user ACL of its directory.
+  if (process.platform !== "win32") assert.equal(statSync(env.CLAUDE_HOOK_SPOOL).mode & 0o777, 0o600);
 });
 
 test("with DefenseClaw hung and Splunk down the hook exits 0 and keeps the event", async (t) => {

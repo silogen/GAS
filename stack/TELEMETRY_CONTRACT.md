@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS handles (
 );
 CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3; own chain
   id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, device_id TEXT,
-  interval_s REAL,
+  interval_s REAL, source TEXT,  -- 'gateway' | 'service'
   gpu_busy_percent INTEGER, gpu_vram_used_bytes INTEGER, gpu_vram_total_bytes INTEGER,
   gpu_gtt_used_bytes INTEGER, gpu_gtt_total_bytes INTEGER, gpu_power_w REAL,
   gpu_temp_c REAL, gpu_sclk_mhz INTEGER, throttle TEXT,
@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3;
   cpu_busy_percent INTEGER, cpu_power_w REAL, cpu_temp_c REAL, cpu_mhz INTEGER,
   mem_used_bytes INTEGER, mem_total_bytes INTEGER,
   disk_used_bytes INTEGER, disk_total_bytes INTEGER, uptime_s INTEGER,
+  gpu_ras_ue INTEGER, gpu_ras_ce INTEGER,  -- totals since driver load
+  gpu_aer_cor INTEGER, gpu_aer_nonfatal INTEGER, gpu_aer_fatal INTEGER,  -- totals since boot
+  lemonade_up INTEGER, lemonade_ms REAL, lemonade_model TEXT,
+  router_up INTEGER, router_ms REAL,
   lease_id TEXT,          -- attribution; in data and an indexed join
   campaign_id TEXT,       -- attribution; derived from the lease graph at write
   user TEXT,              -- attribution; identity.user at the tick
@@ -176,7 +180,23 @@ axis.session_end     (once, on shutdown)
   "actor": "<your-user>",
   "principal": "<your-user>",
   "gating_attested": true,
-  "attestation": { "chokepoint": "verified" }
+  "attestation": { "chokepoint": "verified" },
+  "platform": {
+    "os": { "type": "Linux", "release": "6.8.0", "pretty_name": "Ubuntu 24.04 LTS", "id": "ubuntu", "version_id": "24.04" },
+    "dmi": {
+      "sys_vendor": "AMD",
+      "product_name": "<board>",
+      "product_sku": "<sku-or-null>",
+      "product_serial": "<serial-or-null>",
+      "bios_version": "<bios-or-null>"
+    },
+    "cpu": { "model": "<cpu-or-null>" },
+    "gpu": { "vendor_id": "0x1002", "device_id": "<id-or-null>", "revision": null, "driver": "amdgpu" },
+    "tpm": { "present": true },
+    "secure_boot": true,
+    "disk": { "crypt_mapped": false },
+    "rocm": { "present": true, "version": "6.3.0", "path": "/opt/rocm" }
+  }
 }
 ```
 
@@ -187,8 +207,10 @@ axis.session_end     (once, on shutdown)
 | `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. Production sets `verified` via `attest_tool_gating.sh` — do not export it by hand. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. Whole-job proof that Bash stayed closed is `check_stream_json_gating.py` over the Claude stream-json (fail-closed parse). D0 is this Bash door. |
 | `attestation.policy_digest` | `sha256:<hex>` \| omitted | **H0.1.** SHA-256 of the policy/gateway file actually loaded. Software compare vs `EXPECTED_POLICY_DIGEST` (**Level 1**). Mismatch aborts even if `chokepoint=verified`. Does not set `verified`. Optional **Level 2**: Halo fTPM extends PCR **16** (not 0–7) and `tpm2_quote`s with a TPM-resident `fixedtpm\|restricted\|sign` key (owner hierarchy on this box). Quote blobs stay on disk, not in this event. The chip does not mint `lease_id`. **Level 3** (EK→AK) is not this increment; see `demos/policy_digest/README.md`. |
 | `attestation.expected_policy_digest` | `sha256:<hex>` \| omitted | Pin the operator agreed. Lives in `platforms/halo/axis-policy-native.digest`, **not** a hash of the live yaml at start (that would accept a swap). Production (`RUN_CC=1`) sets `POLICY_DIGEST_REQUIRED=1`. Missing pin is a skipped abort. Health-check `RUN_CC=0` does not require H0 (13/0). |
-| `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable`). |
-| `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable`. |
+| `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable` / `axis_refused`). |
+| `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). |
+| `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
+| `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
 ### 3.2 `axis.toolcall`
 
@@ -282,7 +304,7 @@ treat containment as `admission.decision=refuse`.
 ```
 
 **Example D — refused by the admission engine before the receipt
-(`ADMISSION_ENGINE=amd`, enforce; from a run with real AXIS, trimmed):**
+(`GAS_POLICY_AUTHORITY=amd`; from a run with real AXIS, trimmed):**
 
 ```json
 {
@@ -334,9 +356,12 @@ precedes this row: the broker never committed the call.
   "lease_id": "<acting-lease-id>",
   "lease_epoch": 1,
   "actor": "<your-user>",
-  "principal": "<your-user>"
+  "principal": "<your-user>",
+  "telemetry": { "llm_requests": 4, "llm_with_tokens": 4, "last_event_time": 1782887168.1 }
 }
 ```
+
+`telemetry` is **proxy coverage for this session**, omitted when the inference plane did not run (stdio connector). It is not “telemetry is complete on this node.” `campaign_id` / `lease_id` on this row are the same join as every other event (root work / acting lease).
 
 ### 3.3.1 `axis.lineage.campaign_mismatch`
 
@@ -348,6 +373,23 @@ and still stamps the **derived** id on every subsequent row. The claim is
 never the stored join key. A presented `lease_id` that is not in `leases` is
 `unknown_lease`: there is no derived root, so `campaign_id` is NULL (column
 and JSON). That is not this event.
+
+### 3.3.2 `axis.lineage.resume_offer`
+
+Observation, not a grant. Emitted when omit-`AXIS_LEASE_ID` start sees at
+least one resumable root for this identity in the ledger (or wallet last-N).
+The start then refuses `resume_unresolved` and names those roots. Empty
+wallet on the same ledger still refuses. A different db, or a different
+user/tenant/workspace, mints.
+
+```json
+{
+  "event": "axis.lineage.resume_offer",
+  "candidates": [
+    { "lease_id": "<root>", "campaign_id": "<root>", "updated_at": 1782887169.681 }
+  ]
+}
+```
 
 ```json
 {
@@ -388,6 +430,66 @@ from the helper's handle, not from the guest.
   "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"] }
 }
 ```
+
+### 3.5 `axis.taint` (unified gateway, `GAS_INGRESS=on`)
+
+Emitted when a tool result taints the session (§6.6 and §6.7 say which do),
+and when an approver clears it. The taint lasts the session unless cleared.
+`taint` carries the session's taint so far (`taint_id`, `since_turn`,
+`reasons`, `tools`, `rule_ids`, the newest 16 `digests`, and `evidence`: per
+tainting result, newest 8, its `tool`, `source_class`, `digest`, `reasons` and
+the background classifier's verdict, `flagged` \| `no_flag` \| `no_answer`, or
+`null` when it did not run), the result that caused this row (`turn`, `tool`,
+`source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
+turn lease that was retired and the one minted in its place, or `null` when
+the turn was already within the cap (ExecuteLocal or narrower, no egress). A
+narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+whose `axis.approval.pending` row carries the same taint summary.
+
+An approver who approves a held turn with `clear_taint` (`gas-approve approve
+<id> --clear-taint <reason>`) lifts the taint until the next result that
+taints: that row has `cleared` (`by`, `reason`, `turn`, `approval_id`, `at`).
+The next tainting result's row has `retainted_after`, the clear it ended, and
+`cleared` back to `null`. Carries the §10 lineage fields of the lease acting
+when the row was written. Never the content.
+
+```json
+{
+  "event": "axis.taint",
+  "taint": {
+    "taint_id": "6f0c…", "since_turn": 1, "reasons": ["consult_veto"],
+    "tools": ["mcp__axis__run"], "rule_ids": ["AMD-PROMPT-EXFIL"], "digests": ["sha256:9b1e…"],
+    "turn": 1, "tool": "mcp__axis__run", "source_class": "workspace", "digest": "sha256:9b1e…",
+    "withheld": true,
+    "narrowed": { "from": { "lease_id": "L104", "envelope": "WriteCapable", "egress": [] },
+                  "to": { "lease_id": "L105", "envelope": "ReadOnly", "held": true } }
+  }
+}
+```
+
+### 3.6 `axis.outside_tools` (unified gateway, `GAS_MCP_SERVERS`)
+
+One row per outside MCP server when the gateway starts, and one per tool it
+withdraws later (`gateway/outside_mcp.js`). `outside` carries `server`,
+`trusted`, `offered` (each `tool`, `offered` name on the gateway's `/mcp`,
+`digest` of its definition), `refused` (each `tool`, `digest`, `reason`:
+`rules`, `rules_unreachable`, `classifier_flag` or `name`, and `rule_ids`), or
+`error` when the server could not be reached. A withdrawal row has
+`withdrawn`: `tool`, `offered`, the `digest` offered, the `now` digest (or
+`null` when the server no longer lists it), `why` (`changed` \| `removed`).
+Lineage fields only once the session has a lease. Never a definition.
+
+### 3.7 `axis.outside_call` (unified gateway, `GAS_MCP_SERVERS`)
+
+One row per call to an outside tool. `call` carries `server`, `tool`,
+`offered`, `tainted` (the session was tainted at the call), `args_digest`,
+`args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
+(`tainted` for a server not marked trusted in a tainted session, `data_rule`,
+`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it;
+`rules_unavailable`, `rules_off` are recorded on a call that went out),
+`rule_ids` (DefenseClaw's data rules that matched), and, once sent,
+`result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the arguments
+or the result.
 
 ---
 
@@ -439,9 +541,9 @@ What happened **after** admission.
 
 | Value | Meaning |
 |-------|---------|
-| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the admission engine in enforce mode (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
+| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy authority (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
-| `guard_unavailable` | The admission engine gave no verdict in enforce mode (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. In observe mode the call runs. |
+| `guard_unavailable` | The policy authority gave no verdict (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -460,6 +562,12 @@ the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
 (default `$AUDIT_DB.fallback.jsonl`) and emit a stderr line containing
 `AUDIT_UNAVAILABLE`. That path must not use `better-sqlite3`.
 
+**Gateway log.** The gateway's and the stdio connector's own log lines are
+for operators debugging the gateway, not events: they go to stderr and to
+`$AUDIT_DB.log` (`GATEWAY_LOG`), stamped with the time and session and
+redacted like `argv_redacted`. No lease can read the file. Nothing this
+contract records is found only there.
+
 **Joint invariant** (asserted in tests):
 
 1. `allow` ⇒ `outcome ≠ not_run` ∧ `block_reason = null`
@@ -476,8 +584,8 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. D2 emits `[]`. Kinds: `harness` \| `skill` \| `policy` \| `retrieve` \| `envelope` \| `chokepoint` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind later does not bump schema. Not ground truth. |
-| `admission.engine` | object \| absent | The admission engine's record of the call, present only with `ADMISSION_ENGINE` set (absent by default): `name`, `version`, `mode` (`observe` \| `enforce`), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`. In observe mode a would-refuse is recorded here and `admission.decision` stays `admit`. Additive: no schema bump. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` is additive). Not ground truth. |
+| `admission.engine` | object \| absent | The policy authority's record of the call, absent only with `GAS_POLICY_AUTHORITY=none`: `name` (the authority: `defenseclaw` \| `amd-rules`), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
 `admission.decision = 'refuse'` vs `outcome = 'command_error'`.
@@ -485,12 +593,27 @@ Operator filter (D2.2): `scripts/query_refusals.py` —
 Containment during an already-admitted call stays `decision=allow` +
 `outcome=command_error`.
 
-**Admission engines.** `ADMISSION_ENGINE=amd` asks the AMD rules
-(`platforms/halo/admission-rules.yaml`, `ADMISSION_RULES` to override) about each
-call before the broker commits it; `ADMISSION_MODE=observe` (the default) only
-records the verdict, `enforce` acts on it. `none`, the default, leaves the
-broker and AXIS as the gates. DefenseClaw is not a connector engine: it only
-logs, from the optional Claude Code hook (§15).
+**Policy authority.** `GAS_POLICY_AUTHORITY` names the one authority whose
+verdict is enforced; `admission.engine.name` records it on every call.
+`defenseclaw`, the default, asks a DefenseClaw gateway about each call before
+the broker commits it, on its Claude Code PreToolUse route; its policy digest
+is `sha256:` and the content hash of DefenseClaw's running configuration
+(`/health` `provenance.content_hash`), which pins the rule pack.
+`amd` asks the AMD rules (`platforms/halo/admission-rules.yaml`,
+`ADMISSION_RULES` to override) instead, and its digest is the rules file's.
+`none`, for tests, leaves the broker and AXIS as the gates and records no
+`admission.engine`. Whatever the authority, the lease checks and their
+precedence above are the connector's own.
+The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
+
+### Lease policy and limits
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `envelope` | string \| omitted | The lease's envelope: `ReadOnly` \| `ExecuteLocal` \| `WriteCapable`. Omitted for a lease without one (root, legacy), which runs under ReadOnly. |
+| `policy_digest` | `sha256:<hex>` \| omitted | The AXIS policy the call was given: its envelope's pinned policy, composed with the lease's AXIS capabilities when it has some. Omitted when no policy verified; the call is then refused (`outcome=sandbox_error`). |
+| `policy_digest_reason` | string \| omitted | Set only when the call did not get the policy it was meant to, and says why: its turn's lease was minted ReadOnly because the policy of the envelope the turn was given did not verify (`envelope` is then `ReadOnly`), or its lease's own policy did not verify at the call. `policy_digest` is then ReadOnly's, or absent when even ReadOnly did not verify. `mismatch` (the policy does not match its pin), `skipped` (no pin), `unavailable`, `policy_missing`, `capabilities_invalid` (a capability the platform does not define, or a malformed capabilities file), `capabilities_<reason>` (the capabilities file fails its pin). |
+| `limits` | object \| omitted | The lease limits the call was given, those of its policy's envelope in the pinned `lease-limits.yaml`: `tasks`, `memory_mb` (no swap), `cpus`. Host AXIS applies them to the lease's cgroup; in the session sandbox the runner applies them to the call. A call they cannot be applied to is refused (`outcome=sandbox_error`) and never runs. Omitted where leases run without limits. |
 
 ### `harness`
 
@@ -561,9 +684,10 @@ prompt and completion text are **never** stored — only their character counts.
   },
   "request": { "seq": 0, "model": "Qwen3-8B-GGUF", "endpoint": "/v1/messages", "stream": true, "messages": 2, "prompt_chars": 148 },
   "decision": "allow",
-  "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null },
+  "harness": { "client": null, "client_version": null },
+  "routing": { "enabled": false, "reachable": false, "decision": null, "complexity": null, "selected_model": null, "tier": "local", "upstream": "<lemonade-url>", "classify_ms": null, "fallback_reason": "router_off" },
   "gpu": null,
-  "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "completion_chars": 63, "stop_reason": "end_turn" }
+  "result": { "status": 200, "duration_ms": 8421, "prompt_tokens": 41, "completion_tokens": 12, "total_tokens": 53, "completion_chars": 63, "stop_reason": "end_turn", "tokens_measured": true }
 }
 ```
 
@@ -578,6 +702,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
+| `request.tools_removed` | string[] \| absent | MCP tools the gateway does not serve, taken out of the tool list the model was offered (`GAS_UNGOVERNED_TOOLS=strip`) |
 | `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
@@ -585,6 +710,9 @@ prompt and completion text are **never** stored — only their character counts.
 | `result.completion_tokens` | integer \| null | output tokens |
 | `result.completion_chars` | integer \| null | completion char count |
 | `result.stop_reason` | string \| null | model stop reason |
+| `result.tokens_measured` | boolean | true when the upstream reported `prompt_tokens` and/or `completion_tokens`; false if both are null. This is **not** node coverage. |
+| `result.total_tokens` | integer \| null | `prompt_tokens + completion_tokens` treating a missing side as 0; **null** when neither was reported. |
+| `harness.client` / `harness.client_version` | string \| null | MCP client name/version when the unified daemon has seen initialize / a tool call. Join key, **not** a DefenseClaw agent inventory id. |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
 | `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off |
 | `routing.enabled` | boolean | semantic router configured |
@@ -593,6 +721,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `routing.decision`, `routing.complexity` | string \| null | router labels; `decision` is `forced-frontier` under `LEMON_FORCE_FRONTIER=1` |
 | `routing.upstream` | string | base URL the call was sent to |
 | `routing.classify_ms` | integer \| null | router round trip |
+| `routing.fallback_reason` | string \| null | Why this call did not follow a live classify: `null` (router answered) \| `router_off` \| `router_unreachable` \| `empty_prompt` \| `no_frontier_key` \| `forced_frontier`. Router-off and router-unreachable are distinct. |
 | `attributes."gen_ai.request.model"` | string | model the client asked for |
 | `attributes."gen_ai.response.model"` | string | same as `request.model` |
 | `attributes."gen_ai.provider.name"` | string | `lemonade` \| `frontier` |
@@ -603,8 +732,10 @@ prompt and completion text are **never** stored — only their character counts.
 
 **Routing never retries.** The router fails open: off, unreachable, or erroring
 means `local`. A frontier recommendation without a frontier key also runs
-`local`; `routing.selected_model` still names the frontier model. A failed
-upstream call is not retried on the other tier; it is `decision=unknown`.
+`local`; `routing.selected_model` still names the frontier model. Those cases
+are labelled in `routing.fallback_reason` so router-off and router-unreachable
+are not the same row. A failed upstream call is not retried on the other tier;
+it is `decision=unknown`.
 
 **Tokens are measured, not estimated.** They are the upstream's reported
 usage; `null` when the upstream reports none (`0` on the opt-in local
@@ -643,6 +774,7 @@ FROM events WHERE event='llm.request' GROUP BY 1;
 | `x-lemon-tier` | `local` \| `frontier` |
 | `x-lemon-selected-model` | model name |
 | `x-lemon-complexity` | e.g. `needs_reasoning:hard` |
+| `x-lemon-fallback-reason` | present only when `routing.fallback_reason` is non-null |
 
 ### 6.5 Tokenomics record
 
@@ -656,17 +788,49 @@ One `llm.request` is one measured request record. Where each item lives:
 | User | `identity.user` (trust level in `identity.user_source`) |
 | Start / completion time, latency | `time − result.duration_ms / 1000` / `time` / `result.duration_ms` |
 | Outcome, error | `decision`, `result.status`, `result.stop_reason` |
-| Fallback | `routing.selected_model` is the frontier model while `routing.tier=local` (no frontier key). Router off, no prompt, or router error is `reachable=false` with `tier=local` — not a fallback (§6.2) |
-| Measurement source | `ingest_source`, `identity.device_id`; tokens are upstream-reported |
+| Fallback | `routing.fallback_reason`. `no_frontier_key` keeps `routing.selected_model` as the frontier name while `routing.tier=local`. Router off is `router_off`; dead router is `router_unreachable` — those are not the same. |
+| Measurement source | `ingest_source`, `identity.device_id`; `result.tokens_measured`; tokens are upstream-reported (exact). GPU joules are `gpu.energy_kind=estimated`. No dollar spend. |
 | Sequence | `request.seq` (per session), `event_id` |
 | Schema version | `schema_version` |
 | Session, turn, piece of work | `identity.session`, `trace_id`, `campaign_id` |
+| Workload join | `harness.client` / `harness.client_version` on `llm.request` and `axis.toolcall` |
 
-Not emitted: an agent or workload id, and an explicit fallback reason field.
-One gateway session serves one agent client: join `identity.session` to that
-session's `axis.toolcall` `harness.client` / `harness.client_version` (§4).
-An agent id can be added as a new field once its source is agreed, for
-example the id in the DefenseClaw agent inventory.
+Not emitted: a DefenseClaw agent-inventory id, MCP-server inventory, spend, or node-level coverage.
+One gateway session serves one agent client. `harness.client` is that join, labelled as harness, not as CIS-AGT-01.
+
+### 6.6 `llm.ingress` (`GAS_INGRESS=on`)
+
+One row per tool result, the first time the proxy sees it (the harness
+re-sends its history on every request; a result is keyed by `tool_use_id` and
+digest). Written before the request is routed. Carries `turn`, the §10 join
+fields when a lease is bound, and `ingress`:
+
+| Field | Meaning |
+|-------|---------|
+| `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run` and `mcp__axis__session_info`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
+| `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
+| `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
+| `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
+| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
+| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
+| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned` |
+
+Never the result's text.
+
+### 6.7 `llm.ingress_classified` (`GAS_ROUTER_CHECKS=on`, experimental)
+
+One row per result the router's jailbreak check read in the background: every
+result the rules did not withhold, outside ones included. Written when the
+verdict is in (or the deadline passed), after the request went on. `ingress`
+carries `tool_use_id`, `tool`, `source_class`, `digest` (the join to §6.6 and
+`axis.taint`), `classifier` (`producer` `semantic-router`, `verdict`
+`flagged` \| `no_flag` \| `no_answer`, the highest `confidence` among flagged
+pieces, `pieces` (how many pieces of at most 500 bytes it went to the router
+in; null when the deadline passed first), `latency_ms`, and `reason` when there was
+no answer that counts), and `taint`: `classifier_flag` or
+`classifier_unreachable`, or empty.
+Never the result's text.
 
 ---
 
@@ -719,6 +883,8 @@ amdgpu sysfs → sampleGpu() → llm.request.gpu (per local call, events)
                            → device_samples.gpu_*  (every interval, own chain)
 amdgpu gpu_metrics (APU)   → device_samples.npu_*, cpu_power_w, cpu_mhz, throttle
 k10temp, /proc, statfs     → device_samples.cpu_temp_c, cpu_busy_percent, mem_*, disk_*, uptime_s
+amdgpu ras/, PCIe AER      → device_samples.gpu_ras_*, gpu_aer_*
+Lemonade / router /health  → device_samples.lemonade_*, router_*
 ```
 
 ### 9.1 Source
@@ -745,6 +911,10 @@ sampled.
 | `mem_*_bytes` | `/proc/meminfo` |
 | `disk_*_bytes` | statfs of the ledger's directory |
 | `uptime_s` | `/proc/uptime` |
+| `gpu_ras_ue` / `gpu_ras_ce` | sum of `ras/<block>_err_count` (`ue:` / `ce:`) over IP blocks; only where amdgpu RAS is enabled |
+| `gpu_aer_cor` / `gpu_aer_nonfatal` / `gpu_aer_fatal` | `TOTAL_ERR_*` in the card's `aer_dev_correctable` / `aer_dev_nonfatal` / `aer_dev_fatal` |
+| `lemonade_*` | `GET <LEMON_UPSTREAM>/api/v1/health` (`model_loaded`) |
+| `router_*` | `GET <SEMANTIC_ROUTER_URL>/health`, only with `LEMON_ROUTER=on` |
 
 **On an APU:** `power_w` is APU **package** power (GFX + CPU + SoC);
 `cpu_power_w` is the CPU cores' share of it. Model weights live in **GTT**
@@ -762,6 +932,7 @@ child is minted at classify, so this block is attributed to **this turn's** leas
          "vram_used_bytes": 389914624, "vram_total_bytes": 536870912,
          "gtt_used_bytes": 44854669312, "gtt_total_bytes": 101139496960,
          "power_w": 84.07, "power_avg_w": 84.076, "energy_joules": 526.06,
+         "energy_kind": "estimated",
          "temp_c": 46, "sclk_mhz": 2887 }
 ```
 
@@ -772,13 +943,18 @@ child is minted at classify, so this block is attributed to **this turn's** leas
 | `gtt_used_bytes` / `gtt_total_bytes` | integer \| null | GTT at end, bytes |
 | `power_w` / `power_avg_w` | number \| null | W at end / mean of start and end |
 | `energy_joules` | number \| null | J, `power_avg_w × duration` |
+| `energy_kind` | string \| null | `estimated` when `energy_joules` is present (avg power × duration, not a meter). No price-catalog dollars. |
 | `temp_c` | number \| null | °C at end |
 | `sclk_mhz` | integer \| null | GFX clock at end |
 
 ### 9.3 `device_samples`
 
 One row per `DEVICE_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
-appended by the ledger sink: the whole node at that tick. A ledger table, not
+appended by the ledger sink: the whole node at that tick. The node service
+(`gateway/device_daemon.js`, installed by `platforms/halo/install_service.sh`)
+writes the same rows while no gateway runs, with `source=service` and no lease
+attribution. While both run, the node is sampled twice: a node-level series or
+energy total uses one `source` (`service` when installed). A ledger table, not
 events, and **not** on the authority graph: a sample does not mint, bind, or
 attest a lease. A column whose source is missing on this node is NULL (no
 AMD GPU: `gpu_*`; no APU `gpu_metrics`: `npu_*`, `cpu_power_w`, `cpu_mhz`,
@@ -808,6 +984,7 @@ join keys on the event once bound.
 | `time` | number | epoch s |
 | `device_id` | string \| null | `identity.device_id` |
 | `interval_s` | number | sampling interval in force |
+| `source` | string \| null | `gateway` (unified gateway) or `service` (node service); NULL on rows written before the column existed |
 | `gpu_busy_percent`, `gpu_vram_*`, `gpu_gtt_*`, `gpu_power_w`, `gpu_temp_c`, `gpu_sclk_mhz` | as §9.2 | at sample time |
 | `throttle` | string \| null | reasons throttled since the previous row (on an APU, package-wide: power limits and CPU/GPU/SoC temperature), comma-separated (`prochot`, `spl`, `fppt`, `sppt`, `thm_core`, `thm_gfx`, `thm_soc`); `""` none; `null` on the first row or without `gpu_metrics` |
 | `npu_busy_percent` | integer \| null | NPU busy %, mean over NPU columns |
@@ -819,6 +996,12 @@ join keys on the event once bound.
 | `mem_used_bytes` / `mem_total_bytes` | integer \| null | system memory; used = total − available |
 | `disk_used_bytes` / `disk_total_bytes` | integer \| null | filesystem holding `AUDIT_DB` |
 | `uptime_s` | integer \| null | seconds since boot |
+| `gpu_ras_ue` / `gpu_ras_ce` | integer \| null | uncorrectable / correctable GPU RAS errors, total since the driver loaded; NULL without RAS (most APUs) |
+| `gpu_aer_cor` / `gpu_aer_nonfatal` / `gpu_aer_fatal` | integer \| null | PCIe AER errors reported by the GPU, total since boot; NULL without AER |
+| `lemonade_up` | integer \| null | `1` the local runtime answered its health check this tick, `0` it did not (refused, timeout, non-2xx); NULL with `RUNTIME_HEALTH=off` |
+| `lemonade_ms` | number \| null | health check latency, ms; NULL when down |
+| `lemonade_model` | string \| null | `model_loaded` from the health answer; NULL when none is loaded |
+| `router_up` / `router_ms` | integer / number \| null | the same for the semantic router; NULL when `LEMON_ROUTER` is not `on` (not configured is not down) |
 | `lease_id` | string \| null | attribution (this turn's child once classified; NULL if unbound) |
 | `campaign_id` | string \| null | attribution (root `lease_id`); NULL if unbound or the lease row is missing |
 | `user` | string \| null | attribution (`identity.user` at this tick) |
@@ -832,6 +1015,9 @@ Report and chain check: `AUDIT_DB=… node scripts/device_samples_report.mjs [mi
 | `GPU_TELEMETRY` | `on` | `off` drops `llm.request.gpu` and every amdgpu read in `device_samples` (`gpu_*`, `npu_*`, `cpu_power_w`, `cpu_mhz`, `throttle` are NULL) |
 | `DEVICE_SAMPLE_INTERVAL_MS` | `30000` | `device_samples` interval; `0` disables the sampler |
 | `GPU_SYSFS_PATH` | auto | pin the card `device/` dir |
+| `RUNTIME_HEALTH` | `on` | `off`: no health checks; `lemonade_*` and `router_*` are NULL |
+| `LEMONADE_HEALTH_URL` | `<LEMON_UPSTREAM>/api/v1/health` | Lemonade health URL |
+| `RUNTIME_HEALTH_TIMEOUT_MS` | `2000` | per health check; a check still out at the next tick skips that tick |
 
 ### 9.5 SQL queries
 

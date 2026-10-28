@@ -15,6 +15,11 @@ import {
   BLOCK_REASON,
   ADMISSION_DECISION,
   buildPolicyAdmission,
+  citeAdmissionEvidence,
+  digestOf,
+  EVIDENCE_KIND,
+  reasonIsRetryable,
+  stripStandingIntentFlags,
 } from "../disposition.js";
 
 test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease, stale_epoch, cross_lease_state", () => {
@@ -30,20 +35,57 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.export_escape, "export_escape");
   assert.equal(BLOCK_REASON.export_symlink, "export_symlink");
   assert.equal(BLOCK_REASON.export_too_many, "export_too_many");
+  assert.equal(BLOCK_REASON.conflicting_intent, "conflicting_intent");
+  assert.equal(BLOCK_REASON.lease_expired, "lease_expired");
+  assert.equal(BLOCK_REASON.lease_completed, "lease_completed");
+  assert.equal(BLOCK_REASON.lease_completing, "lease_completing");
+  assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
+    "conflicting_intent",
     "cross_lease_state",
     "egress_refused",
     "export_escape",
     "export_symlink",
     "export_too_many",
     "guard_unavailable",
+    "lease_completed",
+    "lease_completing",
+    "lease_expired",
     "lease_revoked",
     "policy",
     "publish_mismatch",
+    "resume_unresolved",
     "stale_epoch",
     "unknown_lease",
+    "writer_ancestor_revoked",
+    "writer_lease_revoked",
+    "writer_lease_stale_epoch",
+    "writer_walk_truncated",
   ]);
+});
+
+test("reasonIsRetryable: explicit allow-list, unmapped writer_* is terminal", () => {
+  assert.equal(reasonIsRetryable(BLOCK_REASON.stale_epoch), true);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_lease_stale_epoch), true);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_lease_revoked), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_ancestor_revoked), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.writer_walk_truncated), false);
+  assert.equal(reasonIsRetryable(BLOCK_REASON.lease_revoked), false);
+  assert.equal(reasonIsRetryable("writer_mystery"), false);
+  assert.equal(reasonIsRetryable(undefined), false);
+});
+
+test("stripStandingIntentFlags removes AXIS_NEW_WORK and AXIS_COMPLETE", () => {
+  const env = { AXIS_NEW_WORK: "1", AXIS_COMPLETE: "true", AXIS_LEASE_ID: "L1" };
+  assert.deepEqual(stripStandingIntentFlags(env).sort(), [
+    "AXIS_COMPLETE",
+    "AXIS_NEW_WORK",
+  ]);
+  assert.equal(env.AXIS_NEW_WORK, undefined);
+  assert.equal(env.AXIS_COMPLETE, undefined);
+  assert.equal(env.AXIS_LEASE_ID, "L1");
+  assert.deepEqual(stripStandingIntentFlags({}), []);
 });
 
 test("auditRequired is opt-in", () => {
@@ -143,6 +185,59 @@ test("planAdmission: unknown_lease is refuse, not lease_revoked", () => {
   assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
   assert.equal(blocked.policyAdmission.reason, "unknown_lease");
   assert.notEqual(blocked.block_reason, BLOCK_REASON.lease_revoked);
+});
+
+test("planAdmission: conflicting_intent beats lease_revoked; lease_expired is not lease_revoked", () => {
+  const conflict = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    conflictingIntent: true,
+    leaseRevoked: true,
+  });
+  assert.equal(conflict.block_reason, BLOCK_REASON.conflicting_intent);
+  const expired = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseExpired: true,
+    leaseRevoked: true,
+  });
+  assert.equal(expired.block_reason, BLOCK_REASON.lease_revoked);
+  const onlyExpired = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseExpired: true,
+  });
+  assert.equal(onlyExpired.block_reason, BLOCK_REASON.lease_expired);
+  assert.notEqual(onlyExpired.block_reason, BLOCK_REASON.lease_revoked);
+});
+
+test("planAdmission: lease_completed, resume_unresolved; unknown_lease beats resume_unresolved", () => {
+  const done = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseCompleted: true,
+  });
+  assert.equal(done.block_reason, BLOCK_REASON.lease_completed);
+  const unresolved = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    resumeUnresolved: true,
+  });
+  assert.equal(unresolved.block_reason, BLOCK_REASON.resume_unresolved);
+  const unknown = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    unknownLease: true,
+    resumeUnresolved: true,
+  });
+  assert.equal(unknown.block_reason, BLOCK_REASON.unknown_lease);
+  const completing = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseCompleting: true,
+    unknownLease: true,
+  });
+  assert.equal(completing.block_reason, BLOCK_REASON.lease_completing);
 });
 
 test("planAdmission: lease_revoked beats unknown_lease; unknown_lease beats stale_epoch", () => {
@@ -258,6 +353,47 @@ test("buildPolicyAdmission REJECTS unknown evidence.kind", () => {
       }),
     /harness\|skill\|policy/,
   );
+});
+
+test("citeAdmissionEvidence fills policy/envelope/chokepoint/harness and skips skill", () => {
+  assert.deepEqual(citeAdmissionEvidence({}), []);
+  const cited = citeAdmissionEvidence({
+    policyDigest: "sha256:pin",
+    envelope: "ReadOnly",
+    chokepoint: "verified",
+    harness: { client: { name: "claude-code", version: "2.1.121" } },
+  });
+  assert.equal(cited.length, 4);
+  assert.equal(cited[0].kind, EVIDENCE_KIND.policy);
+  assert.equal(cited[0].digest, "sha256:pin");
+  assert.equal(cited[1].kind, EVIDENCE_KIND.envelope);
+  assert.equal(cited[1].digest, digestOf("ReadOnly"));
+  assert.equal(cited[2].kind, EVIDENCE_KIND.chokepoint);
+  assert.equal(cited[3].kind, EVIDENCE_KIND.harness);
+  assert.equal(cited[3].digest, digestOf("claude-code@2.1.121"));
+  assert.ok(!cited.some((c) => c.kind === "skill"));
+});
+
+test("citeAdmissionEvidence cites the newest 16 tainting tool results as ingress, never as retrieve", () => {
+  const digests = Array.from({ length: 17 }, (_, i) => `sha256:${String(i).padStart(64, "0")}`);
+  const cited = citeAdmissionEvidence({ ingress: digests });
+  assert.equal(cited.length, 16);
+  assert.ok(cited.every((c) => c.kind === EVIDENCE_KIND.ingress));
+  assert.deepEqual(cited.map((c) => c.digest), digests.slice(1));
+  assert.deepEqual(buildPolicyAdmission({ decision: "admit", evidence: cited.slice(0, 1) }).evidence, cited.slice(0, 1));
+});
+
+test("planAdmission carries evidence on admit and refuse", () => {
+  const evidence = [{ kind: "envelope", digest: digestOf("WriteCapable") }];
+  const ok = planAdmission({ sinkOk: true, auditRequired: true, evidence });
+  assert.deepEqual(ok.policyAdmission.evidence, evidence);
+  const refused = planAdmission({
+    sinkOk: true,
+    auditRequired: true,
+    leaseRevoked: true,
+    evidence,
+  });
+  assert.deepEqual(refused.policyAdmission.evidence, evidence);
 });
 
 test("planAdmission allows run when sink is ok", () => {
@@ -504,6 +640,26 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.export_too_many,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_lease_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_ancestor_revoked,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_walk_truncated,
+    },
+    {
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.writer_lease_stale_epoch,
     },
   ];
   for (const row of legal) {
