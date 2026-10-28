@@ -1,0 +1,88 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The unified gateway with GAS_BROKER_SOCKET: the turn child, the catalog
+// children and every run are the broker's writes; the gateway never opens a
+// ledger, and each admitted exec carries its receipt.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { startBrokerProcess } from "./test_support.js";
+import { createUnifiedGateway } from "../gateway/unified_server.js";
+import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+
+const ok = { code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 };
+
+test("the unified gateway admits through the broker process and never opens the ledger", async (t) => {
+  const broker = await startBrokerProcess(t);
+  const dir = await mkdtemp(join(tmpdir(), "unified-broker-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const replay = join(dir, "inv.json");
+  await writeFile(
+    replay,
+    JSON.stringify({
+      replay: true,
+      threshold: 0.7,
+      questions: {
+        Investigation: { noul: 0.98 },
+        Testing: { noul: 0.1 },
+        Remediation: { noul: 0.1 },
+        Research: { noul: 0.1 },
+      },
+    }),
+  );
+  const env = {
+    GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: join(dir, "gateway", "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "gw-broker",
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "on",
+    AXIS_JEV_REPLAY: replay,
+  };
+  const contexts = [];
+  const gw = createUnifiedGateway({
+    env,
+    exec: async (_command, ctx) => {
+      contexts.push(ctx);
+      return ok;
+    },
+  });
+  t.after(() => gw.close());
+
+  const turn = await gw.classifyRequest({ messages: [{ role: "user", content: "look at the logs" }] });
+  assert.equal(turn.envelope, "ReadOnly");
+  const child = gw.identity.lineage.lease_id;
+  assert.notEqual(child, gw.identity.lineage.campaign_id);
+  const run = await gw.runTool("grep bug src");
+  assert.equal(run.ran, true);
+  assert.equal(run.event.lease_id, child);
+  assert.equal(run.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+  assert.equal(run.receipt.lease_id, child);
+  assert.equal(contexts.length, 1);
+  assert.equal(contexts[0].receipt.command_id, run.receipt.command_id);
+  assert.equal(gw.sink.ok(), true);
+  assert.equal(existsSync(env.AUDIT_DB), false);
+
+  const db = broker.db();
+  const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL").all();
+  assert.equal(root.length, 1);
+  assert.equal(root[0].lease_id, gw.identity.lineage.campaign_id);
+  const kids = db.prepare("SELECT lease_id, envelope FROM leases WHERE parent_lease_id = ?").all(root[0].lease_id);
+  assert.deepEqual(kids.map((k) => [k.lease_id, k.envelope]), [[child, "ReadOnly"]]);
+  const events = db.prepare("SELECT event FROM events ORDER BY id").all().map((r) => r.event);
+  for (const name of ["axis.session_start", "llm.turn_classified", "axis.toolcall.intent", "axis.toolcall"]) {
+    assert.ok(events.includes(name), `${name} in ${events.join(",")}`);
+  }
+  const handle = db.prepare("SELECT lease_id, session FROM handles WHERE command_id = ?").get(run.receipt.command_id);
+  assert.deepEqual(handle, { lease_id: child, session: "gw-broker" });
+  db.close();
+});

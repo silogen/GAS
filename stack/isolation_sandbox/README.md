@@ -241,6 +241,15 @@ Opt-in with `SANDBOX_SOCKET=<helper control socket>`
 call, issues the receipt and picks the lease's policy; only the place a
 command runs changes.
 
+- **Receipts.** With `"broker": {"socket": "/run/gas-broker/helper.sock",
+  "uid": <broker uid>}` in the helper config, every exec carries the broker's
+  receipt (`receipt`, the run's command_id), and the helper redeems it on the
+  broker's helper socket before it forwards the exec. The socket's peer must
+  be the broker's uid; the broker answers for this sandbox's session, the
+  lease directory the call runs in (`cwd`), and the sha256 of the policy text
+  the call carries, once per receipt. Anything but yes refuses the call
+  (`rejected`; the VM is not torn down). The handle reports `receipts: true`.
+  Without `broker`, execs need no receipt (`platforms/halo/install_broker.sh`).
 - **Per session.** One VM per agent session, booted on its first admitted
   `run` with an empty workspace (`empty_workspace`). Its workspace source is
   the state root (`<AUDIT_DB>.state/`), which the helper's `workspace_roots`

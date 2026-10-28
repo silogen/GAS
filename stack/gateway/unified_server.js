@@ -72,6 +72,7 @@ import {
   deployPath,
 } from "../shared/state_namespace.js";
 import { TurnEnvelopeState } from "../shared/turn_envelope_state.js";
+import { brokerLedgerFromEnv } from "../broker/client.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
@@ -114,7 +115,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
-  const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
+  // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
+  // opens it; AUDIT_DB then only places the state root, wallet and fallback.
+  const sink =
+    brokerLedgerFromEnv(env, { production: isProduction(env) }) ?? new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const turnState = new TurnEnvelopeState();
   const log = (...a) => console.error("[gateway]", ...a);
@@ -677,6 +681,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
             routeExec(sandboxing, {
               command: cmd,
               cwd: ctx.cwd,
+              receipt: ctx.receipt,
               lease: call.lineage,
               policyPath: leasePolicy,
               host: () =>
