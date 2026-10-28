@@ -77,6 +77,14 @@ type Exec struct {
 	DurationMs uint64   `json:"duration_ms"`
 }
 
+// Limits mirrors sandbox-protocol CallLimits: the runner puts the call in a
+// cgroup with them and refuses a call it cannot limit.
+type Limits struct {
+	Tasks     uint32 `json:"tasks"`
+	MemoryMB  uint64 `json:"memory_mb"`
+	CPUMillis uint32 `json:"cpu_millis"`
+}
+
 // RunnerError is an Error response from the runner; Kind is a
 // sandbox-protocol RunnerErrorKind ("timed_out", "invalid_request", ...).
 type RunnerError struct {
@@ -228,13 +236,16 @@ func Boot(img Image, vmDir string) (g *Guest, err error) {
 }
 
 // Exec runs argv in the guest under AXIS with policy (empty: the runner's default).
-func (g *Guest) Exec(argv []string, cwd string, env map[string]string, timeout time.Duration, policy string) (Exec, error) {
+func (g *Guest) Exec(argv []string, cwd string, env map[string]string, timeout time.Duration, policy string, limits *Limits) (Exec, error) {
 	if env == nil {
 		env = map[string]string{}
 	}
 	req := map[string]any{"operation": "exec", "argv": argv, "cwd": cwd, "env": env, "timeout_ms": timeout.Milliseconds()}
 	if policy != "" {
 		req["policy"] = policy
+	}
+	if limits != nil {
+		req["limits"] = limits
 	}
 	var out struct {
 		Exec

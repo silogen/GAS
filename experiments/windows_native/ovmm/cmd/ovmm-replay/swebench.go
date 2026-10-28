@@ -60,7 +60,7 @@ func runSwebench(abs, wsTar, patchPath, policy, want string, reps int) {
 					}
 					res["import_ms"] = ms(time.Since(ti))
 				}
-				out, err := g.Exec([]string{"bash", "-c", s.cmd}, work, nil, 300*time.Second, policy)
+				out, err := g.Exec([]string{"bash", "-c", s.cmd}, work, nil, 300*time.Second, policy, nil)
 				if err != nil {
 					errs = append(errs, s.name+": "+err.Error())
 					return

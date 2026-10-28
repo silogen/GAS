@@ -196,7 +196,7 @@ func runSession(abs string, slot int, s session, policy string) (rows []row, err
 					return
 				}
 			}
-			res, err := g.Exec([]string{"bash", "-c", command}, work, nil, 120*time.Second, policy)
+			res, err := g.Exec([]string{"bash", "-c", command}, work, nil, 120*time.Second, policy, nil)
 			if err != nil {
 				fail("exec: %v", err)
 				return

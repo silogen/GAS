@@ -280,6 +280,10 @@ type execSpec struct {
 	Env       map[string]string `json:"env"`
 	TimeoutMs int64             `json:"timeout_ms"`
 	Policy    string            `json:"policy"`
+	Limits    *guest.Limits     `json:"limits,omitempty"`
+	// This helper redeems no receipts (its handles do not set receipts), so
+	// it accepts one and ignores it, as sandbox-helper does without a broker.
+	Receipt *string `json:"receipt,omitempty"`
 }
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_:-][A-Za-z0-9._:-]{0,127}$`)
@@ -394,7 +398,7 @@ func (h *helper) exec(spec execSpec) (map[string]any, error) {
 		return nil, err
 	}
 	started := time.Now()
-	out, err := s.g.Exec(spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy)
+	out, err := s.g.Exec(spec.Argv, cwd, spec.Env, time.Duration(spec.TimeoutMs)*time.Millisecond, spec.Policy, spec.Limits)
 	result := map[string]any{"exit_code": out.ExitCode, "stdout": out.Stdout, "stderr": out.Stderr, "timed_out": false,
 		"degraded": nonNil(out.Degraded), "duration_ms": time.Since(started).Milliseconds(), "reported_by": "sandbox"}
 	var re *guest.RunnerError
