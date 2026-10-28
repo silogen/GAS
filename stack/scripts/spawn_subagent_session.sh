@@ -23,6 +23,10 @@
 # Optional:
 #   AXIS_CAMPAIGN_ID         the durable root (defaults to the parent)
 #   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)
+#   GAS_BROKER_SOCKET        the broker process: it mints the child in its own
+#                            ledger, the sub-session reaches the ledger through it,
+#                            and AUDIT_DB only places the sub-session's state root,
+#                            wallet and fallback log
 #
 # Usage:
 #   AUDIT_DB=... AXIS_PARENT_LEASE_ID=<turn> AXIS_ENVELOPE=ExecuteLocal \
