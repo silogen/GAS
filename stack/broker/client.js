@@ -30,7 +30,13 @@ import { requestOnce } from "./protocol.js";
 export const DEFAULT_TIMEOUT_MS = 5000;
 
 // The only parts of the gateway's env the broker reads; it narrows with them.
-const GATEWAY_ENV_KEYS = ["AXIS_ADMISSION_REFUSE", "AXIS_ADMISSION_REQUIRE_APPROVAL", "AXIS_HARNESS_ID"];
+const GATEWAY_ENV_KEYS = [
+  "AXIS_ADMISSION_REFUSE",
+  "AXIS_ADMISSION_REQUIRE_APPROVAL",
+  "AXIS_HARNESS_ID",
+  "AXIS_NEW_WORK",
+  "AXIS_COMPLETE",
+];
 
 function gatewayEnv(env) {
   const out = {};
@@ -137,6 +143,17 @@ export class BrokerRemote {
     return r.result;
   }
 
+  commitLineageComplete({ identity, lease_id, command_id } = {}) {
+    const r = this.#write("commitLineageComplete", {
+      identity: identityToWire(identity),
+      lease_id,
+      command_id,
+    });
+    if (!r?.result) return { ok: false, minted: false, lookup: false, lease: null, code: LEASE_CODE.store_unavailable };
+    applyIdentityPatch(identity, r.identity);
+    return r.result;
+  }
+
   commitRunAdmit(args = {}) {
     // An M1 share copies between lease workspaces the broker cannot reach.
     if (args.shareRequest) return refusedAdmit(args, { authorityStoreOk: true, crossLeaseState: true });
@@ -149,7 +166,7 @@ export class BrokerRemote {
     return r.result;
   }
 
-  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], env = {} } = {}) {
+  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {
         identity: identityToWire(identity),
@@ -158,6 +175,8 @@ export class BrokerRemote {
         approver,
         parent_lease_id,
         egress,
+        catalog,
+        category,
         env: gatewayEnv(env),
       },
     });

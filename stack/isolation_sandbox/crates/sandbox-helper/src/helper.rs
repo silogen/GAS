@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -60,6 +60,8 @@ struct Session {
     channel: Mutex<RunnerChannel>,
     process: Mutex<Child>,
     last_used_ms: AtomicU64,
+    /// A command ran, so the workspace may hold work that is nowhere else.
+    ran_exec: AtomicBool,
     /// Held across a whole sync-back or import, which touch the host tree.
     host_tree: Mutex<()>,
 }
@@ -232,6 +234,7 @@ impl Helper {
             }),
             process: Mutex::new(process),
             last_used_ms: AtomicU64::new(self.now_ms()),
+            ran_exec: AtomicBool::new(false),
             host_tree: Mutex::new(()),
         });
         self.sessions.lock().await.insert(sandbox_id, session);
@@ -285,6 +288,7 @@ impl Helper {
         };
         drop(channel);
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        session.ran_exec.store(true, Ordering::Relaxed);
         let duration_ms = millis(started.elapsed());
         match response {
             RunnerResponse::Executed {
@@ -327,11 +331,21 @@ impl Helper {
 
     pub async fn export(&self, caller: u32, sandbox_id: &str) -> Result<ExportResult, HelperError> {
         let session = self.owned(caller, sandbox_id).await?;
-        let archive = self.fetch_archive(&session, None).await?;
+        self.export_session(&session, true).await
+    }
+
+    /// Copies the workspace to a fresh directory under `export_root`. With
+    /// `poison` false a broken runner channel leaves the sandbox as it is.
+    async fn export_session(
+        &self,
+        session: &Arc<Session>,
+        poison: bool,
+    ) -> Result<ExportResult, HelperError> {
+        let archive = self.fetch_archive(session, None, poison).await?;
         let dest = fresh_export_dir(
             &self.config.export_root,
             &session.handle.session_id,
-            sandbox_id,
+            &session.handle.sandbox_id,
         )
         .map_err(|error| HelperError::Internal(format!("export dir: {error}")))?;
         tokio::task::spawn_blocking(move || extract_untrusted(&archive, &dest))
@@ -367,7 +381,11 @@ impl Helper {
         }
         let _host_tree = session.host_tree.lock().await;
         let archive = self
-            .fetch_archive(&session, relative.map(|r| r.to_string_lossy().into_owned()))
+            .fetch_archive(
+                &session,
+                relative.map(|r| r.to_string_lossy().into_owned()),
+                true,
+            )
             .await?;
         tokio::task::spawn_blocking(move || swap_in_archive(&archive, &target, &keep))
             .await
@@ -440,6 +458,7 @@ impl Helper {
         &self,
         session: &Arc<Session>,
         path: Option<String>,
+        poison: bool,
     ) -> Result<Vec<u8>, HelperError> {
         let mut channel = session.channel.lock().await;
         let request_id = next_request_id(&mut channel);
@@ -452,6 +471,7 @@ impl Helper {
         let deadline = Duration::from_secs(300);
         let header = match round_trip(&mut channel, &request, deadline).await {
             Ok(header) => header,
+            Err(error) if !poison => return Err(error),
             Err(error) => return Err(self.channel_failed(session, channel, error).await),
         };
         let bytes = match header {
@@ -472,6 +492,12 @@ impl Helper {
                     _ => HelperError::Unavailable(error.message),
                 });
             }
+            other if !poison => {
+                channel.broken = true;
+                return Err(HelperError::Unavailable(format!(
+                    "bad export header {other:?}"
+                )));
+            }
             other => {
                 drop(channel);
                 return Err(self
@@ -488,6 +514,9 @@ impl Helper {
         if !matches!(read, Ok(Ok(_))) {
             channel.broken = true;
             let error = HelperError::Unavailable("export stream failed".into());
+            if !poison {
+                return Err(error);
+            }
             return Err(self.channel_failed(session, channel, error).await);
         }
         drop(channel);
@@ -514,7 +543,12 @@ impl Helper {
     }
 
     /// Destroys sandboxes idle longer than `idle_timeout_ms`, so a crashed
-    /// connector cannot leave VMs running forever.
+    /// connector cannot leave VMs running forever. Its connector syncs a
+    /// sandbox back and destroys it before then; one it did not, that ran a
+    /// command, is first exported to a fresh directory under `export_root`,
+    /// never into its workspace source, where a stale copy could replace newer
+    /// work. A sandbox that cannot be exported is kept, and that is logged at
+    /// every tick until its owner destroys it.
     pub async fn reap_idle(&self) {
         if self.config.idle_timeout_ms == 0 {
             return;
@@ -537,6 +571,26 @@ impl Helper {
                 .collect()
         };
         for session in idle {
+            if session.ran_exec.load(Ordering::Relaxed) {
+                match self.export_session(&session, false).await {
+                    Ok(export) => tracing::warn!(
+                        sandbox = %session.handle.sandbox_id,
+                        path = %export.path,
+                        files = export.files,
+                        "idle sandbox was not closed by its connector; workspace exported before reaping"
+                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            sandbox = %session.handle.sandbox_id,
+                            %error,
+                            "idle sandbox kept: its workspace could not be exported"
+                        );
+                        let id = session.handle.sandbox_id.clone();
+                        self.sessions.lock().await.insert(id, session);
+                        continue;
+                    }
+                }
+            }
             tracing::info!(sandbox = %session.handle.sandbox_id, "reaping idle sandbox");
             teardown(&self.backend, &session).await;
         }

@@ -57,6 +57,20 @@ test("mintTurnChild with an in-memory source mints the same as the ledger source
   });
 });
 
+test("a session its start did not bind mints no turn child, even with a claimed campaign id", async () => {
+  await withRoot(({ sink, root }) => {
+    const claimed = new SessionIdentity({ AXIS_SESSION: "v", AXIS_USER: "mallory", AXIS_CAMPAIGN_ID: root });
+    assert.equal(claimed.lineage.campaign_id, root);
+    const mem = new TurnEnvelopeState();
+    mem.set("v", 1, { envelope: "ExecuteLocal", approval: "allow" });
+    const r = mintTurnChild({ sink, identity: claimed, turn: 1, envelopeSource: mem.source() });
+    assert.equal(r.acted, false);
+    assert.equal(r.reason, "unbound");
+    assert.equal(claimed.lineageBound, false);
+    assert.deepEqual(sink.leases().cone(root), [root]);
+  });
+});
+
 test("a classified Publish turn keeps the catalog row's egress on its lease; held, it gets none", async () => {
   const github = [{ audience: "github", scopes: ["repo.push"] }];
   for (const approver of ["ops", null]) {

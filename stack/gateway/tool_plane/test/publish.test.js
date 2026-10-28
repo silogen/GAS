@@ -52,6 +52,19 @@ function mintCampaignLeases(sink, writers) {
       true,
     );
   }
+  if (!writers.includes("L-PUB")) {
+    assert.equal(
+      sink.applyLeaseCommand({
+        command_id: "mint:L-PUB",
+        op: LEASE_OP.mint,
+        lease_id: "L-PUB",
+        parent_lease_id: "L-ROOT",
+        envelope: ENVELOPE.WriteCapable,
+        egress: [{ audience: "github", scopes: ["repo.push"], repo: "amd/foo", remote: "origin", ref: "main" }],
+      }).ok,
+      true,
+    );
+  }
 }
 
 test("parseWorkspaceExport is path-shaped, not shell export", () => {

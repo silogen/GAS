@@ -15,6 +15,7 @@ import { handleRun } from "../run_handler.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import {
+  listCandidates,
   lookup,
   remember,
   walletKey,
@@ -62,12 +63,17 @@ test("wallet remember and lookup round-trip by user×tenant×workspace", async (
     });
     const other = walletKey({ user: "bob", tenant: "t", workspace: dir });
     assert.equal(lookup(path, other), null);
+    remember(path, key, { lease_id: "L102", campaign_id: "L102" });
+    const listed = listCandidates(path, key);
+    assert.equal(listed[0].lease_id, "L102");
+    assert.equal(listed[1].lease_id, "L101");
+    assert.equal(lookup(path, key).lease_id, "L102");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
+test("reopen without AXIS_LEASE_ID refuses a live wallet candidate (anti-attach)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "wallet-reopen-"));
   const dbPath = join(dir, "audit.db");
   try {
@@ -103,8 +109,9 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
 
     const secondId = identity("sess-2", envBase);
     assert.equal(secondId.walletHit, true);
-    assert.equal(secondId.lineage.lease_id, root);
+    assert.equal(secondId.lineage.lease_id, null);
 
+    let execCalls = 0;
     const second = await handleRun({
       command: "echo again",
       identity: secondId,
@@ -112,19 +119,28 @@ test("reopen without AXIS_LEASE_ID reuses the stored root", async () => {
       sink,
       fallback,
       env: envBase,
-      exec: okExec,
+      exec: async () => {
+        execCalls += 1;
+        return okExec();
+      },
     });
-    assert.equal(second.ran, true);
-    assert.equal(second.receipt.lease_id, root);
+    assert.equal(execCalls, 0);
+    assert.equal(second.ran, false);
+    assert.equal(second.receipt, null);
+    assert.equal(second.event.admission.reason, "resume_unresolved");
+    assert.match(second.mcpText, new RegExp(root));
+    assert.equal(lookup(walletPath, walletKey({
+      user: "alice",
+      tenant: "t",
+      workspace: dir,
+    })).lease_id, root);
 
     const db = new Database(dbPath, { readonly: true });
-    const rows = db
-      .prepare(
-        "SELECT json_extract(data, '$.lease_id') AS lease_id FROM events WHERE event IN ('axis.toolcall.intent', 'axis.toolcall')",
-      )
-      .all();
-    assert.ok(rows.length >= 4);
-    for (const r of rows) assert.equal(r.lease_id, root);
+    const offers = db
+      .prepare("SELECT data FROM events WHERE event = 'axis.lineage.resume_offer'")
+      .all()
+      .map((r) => JSON.parse(r.data));
+    assert.ok(offers.some((o) => o.candidates?.some((c) => c.lease_id === root)));
     db.close();
     sink.close();
   } finally {
@@ -147,6 +163,7 @@ test("revoked wallet hit still refuses", async () => {
     const id = identity("sess-revoked", {
       AUDIT_DB: dbPath,
       AXIS_WORKSPACE: dir,
+      AXIS_LEASE_ID: "L-A",
     });
     assert.equal(id.lineage.lease_id, "L-A");
     assert.equal(id.walletHit, true);
@@ -210,7 +227,7 @@ test("AXIS_LEASE_ID still wins over a stored wallet root", async () => {
       AXIS_WORKSPACE: dir,
       AXIS_LEASE_ID: "L202",
     });
-    assert.equal(id.walletHit, false);
+    assert.equal(id.walletHit, true);
     assert.equal(id.lineage.lease_id, "L202");
   } finally {
     await rm(dir, { recursive: true, force: true });

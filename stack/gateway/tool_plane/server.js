@@ -33,11 +33,18 @@ import {
   buildSessionStart,
   buildSessionEnd,
   buildSandboxRelease,
+  buildSandboxSyncFailed,
+  buildWorkspaceSeed,
+  buildHarnessConversation,
 } from "./sqlite_events.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
+import { createWorkspaceSeeder } from "./workspace_seed.js";
+import { bindHarnessConversation } from "../../shared/work_conversation.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
+import { stripStandingIntentFlags } from "./disposition.js";
+import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
@@ -57,6 +64,8 @@ import {
 } from "../../shared/state_namespace.js";
 import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
 
+const standingIntent = stripStandingIntentFlags(process.env);
+
 const cfg = {
   axisBin: process.env.AXIS_BIN || "axis",
   auditDb: process.env.AUDIT_DB || "./audit.db",
@@ -73,8 +82,15 @@ const sink =
 const fallback = new JsonlFallbackSink({
   filePath: defaultFallbackPath(cfg.auditDb),
 });
+startExpiryWatcher(() => sink.leases());
 
 const log = createDebugLog({ path: debugLogPath(cfg.auditDb, process.env), prefix: "[axis-mcp]", session: identity.session });
+if (standingIntent.length) {
+  log(
+    "ignored standing intent flags (unsupported in connector config):",
+    standingIntent.join(","),
+  );
+}
 
 function tryLoadCatalog(env) {
   let catalog;
@@ -104,7 +120,35 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
   log,
   onRelease: (released) =>
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
+  onSyncFailed: (failed) =>
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
 });
+// Each turn's lease starts with its work's files (workspace_seed.js).
+const seeder = createWorkspaceSeeder({
+  sink,
+  stateRoot,
+  executor: sandboxing.executor,
+  record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
+  log,
+});
+
+// The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)
+// belongs to the work-root the broker bound for this session, once.
+let conversationBound = false;
+function bindConversation() {
+  if (conversationBound || !identity.lineageBound) return;
+  conversationBound = true;
+  try {
+    const bound = bindHarnessConversation({
+      env: process.env,
+      auditDb: cfg.auditDb,
+      rootLeaseId: identity.lineage.campaign_id || identity.lineage.lease_id,
+    });
+    if (bound) emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildHarnessConversation(identity, bound) });
+  } catch (e) {
+    log("harness conversation binding failed:", e.message || e);
+  }
+}
 
 let admission;
 try {
@@ -151,6 +195,7 @@ async function ensureSessionStarted() {
       } else if (started?.ok && typeof identity.rememberWallet === "function") {
         identity.rememberWallet({ lease_id: identity.lineage.lease_id });
       }
+      if (started?.ok) bindConversation();
       sink.emit(buildSessionStart(identity, extra));
       if (sandboxing.executor && process.env.SANDBOX_PREWARM === "1" && started?.ok) {
         // Boot while the model thinks about its first tool call.
@@ -187,6 +232,7 @@ async function ensureSessionStarted() {
 // Inert when no proxy writes classifications (latestTurnEnvelope → null): the
 // session keeps acting under the root, preserving legacy behaviour.
 let lastTurn = -1;
+let turnLeaseId = null;
 
 function maybeMintTurnChild(trace) {
   const turn = trace?.turn ?? 0;
@@ -201,6 +247,7 @@ function maybeMintTurnChild(trace) {
     catalog: gatewayCatalog,
   });
   if (r.minted) {
+    turnLeaseId = r.lease.lease_id;
     log(
       `turn ${turn}: minted child ${r.lease.lease_id} ` +
         `envelope=${r.envelope} category=${r.category || "?"}`,
@@ -234,9 +281,20 @@ server.tool(
     await ensureSessionStarted();
     const seq = identity.nextSeq();
     const trace = traceReader.current();
+    // A start that did not bind is retried on the session, not only the call:
+    // a call binds only itself, and the next call would see its root as a
+    // resume candidate.
+    if (!identity.lineageBound) {
+      const s = commitLineageStart(sink, { identity, env: process.env });
+      if (s?.ok && typeof identity.rememberWallet === "function") {
+        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+      }
+      if (s?.ok) bindConversation();
+    }
     // New user turn → mint a child under the work-root at the turn's envelope and
     // switch the acting lease to it, before any lease-scoped work is computed.
     maybeMintTurnChild(trace);
+    const turnLease = turnLeaseId;
     const call = identity.forCall();
     return withCatalogBind(
       {
@@ -248,6 +306,7 @@ server.tool(
         seq,
       },
       async ({ resolved, bound }) => {
+    if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Every lease runs under its own envelope policy, verified against its
     // committed pin (H0 per policy; a missing pin is NOT a silent pass). A lease
@@ -297,6 +356,7 @@ server.tool(
           receipt: ctx.receipt,
           lease: call.lineage,
           policyPath: leasePolicy,
+          signal: ctx.signal,
           limits,
           host: () =>
             runInLeaseCgroup({
@@ -311,6 +371,7 @@ server.tool(
                   cwd: ctx.cwd,
                   env: sandboxEnv,
                   cgroupProcs,
+                  signal: ctx.signal,
                 }),
             }),
         }),

@@ -38,6 +38,7 @@ import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
 const NARROWING_FLAGS = ["AXIS_ADMISSION_REFUSE", "AXIS_ADMISSION_REQUIRE_APPROVAL"];
+const INTENT_FLAGS = ["AXIS_NEW_WORK", "AXIS_COMPLETE"];
 // Test seams that pick apply-once command ids; a replayed id replays its result.
 const COMMAND_ID_OVERRIDES = ["AXIS_LEASE_MINT_COMMAND_ID", "AXIS_LEASE_RENEW_COMMAND_ID"];
 
@@ -45,6 +46,9 @@ const COMMAND_ID_OVERRIDES = ["AXIS_LEASE_MINT_COMMAND_ID", "AXIS_LEASE_RENEW_CO
 function callEnv(own, claimed) {
   const out = { ...own };
   for (const key of NARROWING_FLAGS) {
+    if (envFlag(claimed, key)) out[key] = "1";
+  }
+  for (const key of INTENT_FLAGS) {
     if (envFlag(claimed, key)) out[key] = "1";
   }
   const harness = typeof claimed?.AXIS_HARNESS_ID === "string" ? claimed.AXIS_HARNESS_ID.trim().slice(0, 128) : "";
@@ -124,6 +128,15 @@ export async function startBroker({
       const result = writers.commitLineageStart(sink, { identity, env: callEnv(env, claimed) });
       return { ok: true, result, identity: identityPatch(identity) };
     },
+    commitLineageComplete: ({ identity: wire, lease_id, command_id }) => {
+      const identity = identityFromWire(wire);
+      const result = writers.commitLineageComplete(sink, {
+        identity,
+        lease_id: str(lease_id),
+        command_id: str(command_id),
+      });
+      return { ok: true, result, identity: identityPatch(identity) };
+    },
     commitRunAdmit: ({ args = {} }) => {
       if (!Number.isInteger(args.seq) || args.seq < 0) return { ok: false, error: "invalid_seq" };
       const identity = identityFromWire(args.identity);
@@ -151,6 +164,8 @@ export async function startBroker({
         approver: str(args.approver),
         parent_lease_id: str(args.parent_lease_id),
         egress: Array.isArray(args.egress) ? args.egress : [],
+        catalog: args.catalog && typeof args.catalog === "object" ? args.catalog : null,
+        category: str(args.category),
         env: callEnv(env, args.env),
       }),
     }),

@@ -68,8 +68,23 @@ echo '{"apiKeyHelper":""}' > "$_CC_SETTINGS"
 # shellcheck source=../../../stack/scripts/tool_gating.env.sh
 source "$_HERE/../../../stack/scripts/tool_gating.env.sh"
 axis_isolation_flags
+
+# The work's conversation (stack/shared/work_conversation.js): AXIS_LEASE_ID
+# resumes the one bound to that work, anything else starts a new one, in a
+# Claude Code config directory of its own beside the audit DB that outlives
+# the job. GAS_CONVERSATION=off: a new conversation each job, as before.
+_CC_CONVERSATION=()
+if [ "${GAS_CONVERSATION:-on}" != off ]; then
+  _plan="$(node "$_HERE/../../../stack/scripts/work_conversation.mjs" plan --mcp-config "$MCP_JSON")" \
+    || { echo "claude_job: cannot plan the work conversation (GAS_CONVERSATION=off skips it)" >&2; exit 2; }
+  eval "$_plan"
+  MCP_JSON="$GAS_MCP_CONFIG"
+  _CC_CONVERSATION=("$GAS_CONVERSATION_FLAG" "$GAS_HARNESS_CONVERSATION_ID")
+fi
+
 _CC_GATE=(
   "${AXIS_ISOLATION[@]}"
+  ${_CC_CONVERSATION[@]+"${_CC_CONVERSATION[@]}"}
   --settings "$_CC_SETTINGS"
   --mcp-config "$MCP_JSON"
   --allowedTools "$AXIS_ALLOWED_TOOLS"

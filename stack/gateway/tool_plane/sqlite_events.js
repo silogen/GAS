@@ -26,11 +26,24 @@
 //                         limits?{tasks, memory_mb, cpus},
 //                         sandbox?{id, backend, assurance, reported_by} }
 //   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
+//                         synced, sync_error,
 //                         sync_back{files, bytes, skipped[]} | null }
+//   axis.sandbox_sync_failed { lineage, sandbox, reason, sync_error } — the
+//                         sandbox was kept with the lease's work in it
+//   axis.workspace_seed { lineage, source_lease_id, source_synced, files,
+//                         bytes, digest, skipped[], refused } — a turn lease
+//                         started from its work's files (names and hashes)
+//   axis.harness.conversation { lineage, harness, conversation_id, resumed }
+//                         — the harness conversation a work continues (an id)
 //   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound,
 //                         telemetry? { llm_requests, llm_with_tokens, last_event_time } }
 //   axis.lineage.campaign_mismatch { claimed_campaign_id, derived_campaign_id }
+//   axis.lineage.resume_offer { candidates[] } — observation, not a grant
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
+//   axis.publish_grant  { admission{decision, reason}, writer_lease_id,
+//                         walked_depth, reached_root } — grant-mint refuse
+//                         (liveness). Written and committed in the same
+//                         IMMEDIATE as the missing INSERT; never thrown.
 //   handle_id on intent/outcome once the broker allocates a run handle
 //
 // AXIS is the sole syscall enforcement layer (Landlock + seccomp + netns).
@@ -201,9 +214,11 @@ export function buildToolCall({
   });
   const policyAdmission = buildPolicyAdmission(admission);
   const spanId = newSpanId();
-  const lineage = identity.lineageFields
-    ? identity.lineageFields()
-    : lineageEventFields(identity.lineage);
+  const lineage = identity.lineage?.lease_id
+    ? identity.lineageFields
+      ? identity.lineageFields()
+      : lineageEventFields(identity.lineage)
+    : {};
   const ev = {
     event: "axis.toolcall",
     time: nowEpoch(),
@@ -289,12 +304,33 @@ export function buildAuthorityMismatch(identity, {
   };
 }
 
-export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced }) {
+export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced, syncError }) {
+  return {
+    ...sandboxLeaseEvent("axis.sandbox_release", identity, { leaseId, sandboxId, backend, assurance, reason }),
+    synced: Boolean(synced),
+    sync_error: synced ? null : syncError || "sync_failed",
+    sync_back: synced
+      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [] }
+      : null,
+  };
+}
+
+/** sandbox_sync_failed — a lease's directory did not sync back, so the
+ *  sandbox was not destroyed (idle close, session end): its work is still
+ *  there. `sync_error` is the helper's refusal, never file content. */
+export function buildSandboxSyncFailed(identity, { leaseId, sandboxId, backend, assurance, reason, syncError }) {
+  return {
+    ...sandboxLeaseEvent("axis.sandbox_sync_failed", identity, { leaseId, sandboxId, backend, assurance, reason }),
+    sync_error: syncError || "sync_failed",
+  };
+}
+
+function sandboxLeaseEvent(event, identity, { leaseId, sandboxId, backend, assurance, reason }) {
   const lineage = identity.lineageFields
     ? identity.lineageFields()
     : lineageEventFields(identity.lineage);
   return {
-    event: "axis.sandbox_release",
+    event,
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
     ...lineage,
@@ -302,9 +338,48 @@ export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, ass
     identity: identity.identityBlock(),
     sandbox: { id: sandboxId, backend: backend ?? null, assurance: assurance ?? null },
     reason,
-    sync_back: synced
-      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [] }
-      : null,
+  };
+}
+
+/** workspace_seed — a turn lease's directory started as a copy of its work's
+ *  latest one (tool_plane/workspace_seed.js). Names the source lease and
+ *  digests what was copied (relative names, sizes, content hashes), never
+ *  content. `refused` says why nothing was copied when a source was named. */
+export function buildWorkspaceSeed(identity, seed) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.workspace_seed",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    lease_id: seed.lease_id,
+    identity: identity.identityBlock(),
+    source_lease_id: seed.source_lease_id ?? null,
+    source_synced: seed.source_synced ?? null,
+    files: seed.files ?? 0,
+    bytes: seed.bytes ?? 0,
+    digest: seed.digest ?? null,
+    skipped: seed.skipped ?? [],
+    refused: seed.refused ?? null,
+    ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
+  };
+}
+
+/** harness.conversation — the harness conversation this session of the work
+ *  continues (resumed) or starts. Only its id: the conversation stays in the
+ *  harness's own store, never in the ledger. */
+export function buildHarnessConversation(identity, { harness, conversation_id, resumed }) {
+  return {
+    event: "axis.harness.conversation",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...sessionLineageFields(identity),
+    identity: identity.identityBlock(),
+    harness,
+    conversation_id,
+    resumed: resumed === true,
   };
 }
 

@@ -97,7 +97,7 @@ export function inCgroup(argv, procs) {
  *  through stripAxisLogs to leave only the command's real output. With
  *  `cgroupProcs`, AXIS starts in that cgroup (a lease's, lease_cgroups.js). */
 export function runInSandbox(
-  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, cgroupProcs = null },
+  { axisBin, policy, command, cwd, env, ulimitEnv, timeoutMs = 120_000, signal, cgroupProcs = null },
   execFileImpl = execFile,
 ) {
   const argv = buildAxisArgv({
@@ -114,6 +114,7 @@ export function runInSandbox(
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       env: sandboxEnvAllowlist(env || {}),
+      ...(signal ? { signal } : {}),
     };
     execFileImpl(
       bin,

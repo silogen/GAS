@@ -100,21 +100,26 @@ test("unified + sandbox: two turns share one sandbox, each lease in its dir unde
       [callLimits(LIMITS.get("ReadOnly")), callLimits(LIMITS.get("ExecuteLocal"))],
     );
 
+    // Turn 1's lease is synced back and released before turn 2's runs, which
+    // starts from its files; turn 2's at session end.
+    const syncA = helper.calls.findIndex((c) => c.op === "sync_back" && c.path === a.event.lease_id);
+    const execB = helper.calls.findIndex((c) => c.op === "exec" && c.cwd === b.event.lease_id);
+    assert.ok(syncA >= 0 && syncA < execB);
     await gw.close();
     const synced = helper.calls.filter((c) => c.op === "sync_back").map((c) => c.path);
     assert.deepEqual(synced, [a.event.lease_id, b.event.lease_id]);
     assert.equal(helper.calls.at(-1).op, "destroy");
     const db = new Database(env.AUDIT_DB, { readonly: true });
     const rows = db
-      .prepare("SELECT json_extract(data,'$.lease_id') l, json_extract(data,'$.reason') r FROM events WHERE event='axis.sandbox_release' ORDER BY id")
+      .prepare("SELECT json_extract(data,'$.lease_id') l, json_extract(data,'$.reason') r, json_extract(data,'$.synced') s FROM events WHERE event='axis.sandbox_release' ORDER BY id")
       .all();
     const started = db
       .prepare("SELECT json_extract(data,'$.attestation.lease_limits_digest') d FROM events WHERE event='axis.session_start'")
       .get();
     db.close();
     assert.deepEqual(rows, [
-      { l: a.event.lease_id, r: "session_end" },
-      { l: b.event.lease_id, r: "session_end" },
+      { l: a.event.lease_id, r: "turn_end", s: 1 },
+      { l: b.event.lease_id, r: "session_end", s: 1 },
     ]);
     assert.equal(started.d, digestFile(join(HALO, "lease-limits.yaml")));
   });

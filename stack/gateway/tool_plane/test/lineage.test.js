@@ -38,13 +38,13 @@ test("resolveLineage does not mint when env and wallet are empty", () => {
   assert.equal(L.campaign_id, null);
 });
 
-test("resolveLineage re-presents wallet root when AXIS_LEASE_ID is unset", () => {
+test("resolveLineage does not attach a wallet root when AXIS_LEASE_ID is unset", () => {
   const L = resolveLineage(
     { AXIS_NODE_ID: "N1" },
     { user: "alice", wallet: { lease_id: "L101", campaign_id: "L101" } },
   );
-  assert.equal(L.lease_id, "L101");
-  assert.equal(L.campaign_id, "L101");
+  assert.equal(L.lease_id, null);
+  assert.equal(L.campaign_id, null);
 });
 
 test("resolveLineage: AXIS_LEASE_ID wins over wallet", () => {

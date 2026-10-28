@@ -10,16 +10,24 @@
 // Wallet is a gateway disk pointer, not this writer. Catalog + Jev select
 // labels; commitCatalogChildren is the only mint of those child leases.
 // Broker allocates the root (commitLineageStart) and handle_id. Caller does
-// not mint the root. presented id is lookup, not mint. Missing presented id
-// is unknown_lease — never upsert. expected_epoch is last granted, not a GET
-// echo. Gateway-chosen AXIS_HANDLE_ID is ignored. Not in this module: L3 quote.
+// not mint the root. Resume is explicit: presented id is lookup, not mint.
+// Omitted id with a live root this identity can see in the ledger (or wallet
+// last-N) is resume_unresolved.
+// Missing presented id is unknown_lease — never upsert. expected_epoch is
+// last granted, not a GET echo. Gateway-chosen AXIS_HANDLE_ID is ignored.
+// Not in this module: L3 quote.
 //
 // With GAS_BROKER_SOCKET the broker is its own process (stack/broker/) and
 // these functions run there, on the ledger it owns. The gateway's sink is
 // then a RemoteLedger, and each function forwards to its brokerRemote.
 
 import { randomUUID } from "node:crypto";
-import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
+import {
+  isResumable,
+  LEASE_CODE,
+  LEASE_OP,
+  LEASE_STATE,
+} from "../../shared/lease_authority.js";
 import { capMintToEnvelope } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import { ENVELOPE, selectPolicyForLease } from "../../shared/envelope_policy.js";
@@ -76,7 +84,12 @@ function blockedAdmit(env, extra = {}) {
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
+    leaseExpired: extra.leaseExpired === true,
+    leaseCompleted: extra.leaseCompleted === true,
+    leaseCompleting: extra.leaseCompleting === true,
     unknownLease: extra.unknownLease === true,
+    resumeUnresolved: extra.resumeUnresolved === true,
+    conflictingIntent: extra.conflictingIntent === true,
     staleEpoch: extra.staleEpoch === true,
     crossLeaseState: extra.crossLeaseState === true,
     policyDigest: extra.policyDigest ?? null,
@@ -85,10 +98,181 @@ function blockedAdmit(env, extra = {}) {
   });
 }
 
+function startFail(code, extra = {}) {
+  return {
+    ok: false,
+    minted: false,
+    lookup: extra.lookup === true,
+    lease: extra.lease ?? null,
+    code,
+    candidates: extra.candidates ?? null,
+  };
+}
+
+function discoverResumable(identity, sink) {
+  const auth = sink.leases();
+  if (!auth) return [];
+  const out = [];
+  const seen = new Set();
+  const fromLedger =
+    typeof auth.listResumableRoots === "function"
+      ? auth.listResumableRoots({
+          user: identity?.user,
+          tenant: identity?.tenant,
+          workspace: identity?.workspace,
+        })
+      : [];
+  for (const c of fromLedger) {
+    const id = c?.lease_id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      lease_id: c.lease_id,
+      campaign_id: c.campaign_id,
+      updated_at: c.updated_at ?? 0,
+    });
+  }
+  const listed =
+    typeof identity?.walletCandidates === "function"
+      ? identity.walletCandidates()
+      : [];
+  for (const c of listed) {
+    const id = c?.lease_id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const row =
+      typeof auth.evaluateExpiry === "function"
+        ? auth.evaluateExpiry(id)
+        : auth.get(id);
+    if (!isResumable(row)) continue;
+    out.push({
+      lease_id: row.lease_id,
+      campaign_id: row.campaign_id,
+      updated_at: c.updated_at ?? 0,
+    });
+  }
+  return out;
+}
+
+function emitResumeOffer(sink, identity, candidates) {
+  if (typeof sink.insertEvent !== "function" || !candidates?.length) return;
+  sink.insertEvent({
+    event: "axis.lineage.resume_offer",
+    time: Date.now() / 1000,
+    identity: identity.identityBlock?.() ?? null,
+    candidates,
+  });
+}
+
+function mintRoot(sink, identity, env) {
+  const lease_id = randomUUID();
+  const mint = sink.applyLeaseNested({
+    command_id: env.AXIS_LEASE_MINT_COMMAND_ID || `mint:${lease_id}`,
+    op: LEASE_OP.mint,
+    lease_id,
+    parent_lease_id: null,
+    principal_user: identity?.user ?? null,
+    principal_tenant: identity?.tenant ?? null,
+    principal_workspace: identity?.workspace ?? null,
+  });
+  if (storeDown(mint)) {
+    return startFail(LEASE_CODE.store_unavailable);
+  }
+  if (!mint?.ok) {
+    return startFail(mint?.code || LEASE_CODE.invalid_op, { lease: mint?.lease ?? null });
+  }
+  bindDerivedCampaign(identity, mint.lease, sink);
+  return {
+    ok: true,
+    minted: true,
+    lookup: false,
+    lease: mint.lease,
+    code: "ok",
+    candidates: null,
+  };
+}
+
+/** Only writer path for COMPLETED. Harness AXIS_COMPLETE + presented id. Not session_end. */
+export function commitLineageComplete(sink, { identity, lease_id, command_id } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitLineageComplete({ identity, lease_id, command_id });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
+    return null;
+  }
+  const presented = lease_id || identity?.lineage?.lease_id;
+  if (!presented) return startFail(LEASE_CODE.invalid_op);
+  return sink.runInWriteTx(() => completePresented(sink, identity, presented, command_id));
+}
+
+function completePresented(sink, identity, presented, command_id) {
+  const done = sink.applyLeaseNested({
+    command_id: command_id || `complete:${presented}`,
+    op: LEASE_OP.complete,
+    lease_id: presented,
+  });
+  if (storeDown(done)) return startFail(LEASE_CODE.store_unavailable);
+  if (!done?.ok) {
+    return startFail(done.code || LEASE_CODE.invalid_op, { lease: done?.lease ?? null });
+  }
+  if (identity) bindDerivedCampaign(identity, done.lease, sink);
+  const completing = done.lease?.state === LEASE_STATE.COMPLETING;
+  return {
+    ok: true,
+    minted: false,
+    lookup: true,
+    lease: done.lease,
+    code: "ok",
+    candidates: null,
+    completed: !completing,
+    completing,
+  };
+}
+
+function lookupPresented(sink, identity, presented, { complete = false } = {}) {
+  const auth = sink.leases();
+  let row =
+    typeof auth?.evaluateExpiry === "function"
+      ? auth.evaluateExpiry(presented)
+      : auth?.get(presented) ?? null;
+  if (!row) {
+    identity.lineage.campaign_id = null;
+    return startFail(LEASE_CODE.not_found);
+  }
+  if (complete) {
+    return completePresented(sink, identity, presented);
+  }
+  if (row.state === LEASE_STATE.EXPIRED) {
+    return startFail(LEASE_CODE.lease_expired, { lease: row, lookup: true });
+  }
+  if (row.state === LEASE_STATE.COMPLETED) {
+    return startFail(LEASE_CODE.lease_completed, { lease: row, lookup: true });
+  }
+  if (row.state === LEASE_STATE.COMPLETING) {
+    return startFail(LEASE_CODE.lease_completing, { lease: row, lookup: true });
+  }
+  if (row.state !== LEASE_STATE.ACTIVE) {
+    return startFail(LEASE_CODE.not_active, { lease: row, lookup: true });
+  }
+  if (typeof auth.touchRootExpiry === "function") {
+    auth.touchRootExpiry(presented);
+    row = auth.get(presented) || row;
+  }
+  bindDerivedCampaign(identity, row, sink);
+  return {
+    ok: true,
+    minted: false,
+    lookup: true,
+    lease: row,
+    code: "ok",
+    candidates: null,
+  };
+}
+
 /**
- * Session start: omit lease_id → broker-allocated UUID v4 root (parent=null,
- * epoch=1, campaign_id = that id). Presented id → lookup. Missing presented
- * id → refuse, not mint. Already bound → no GET-echo of epoch.
+ * Session start: resume is explicit. Omit lease_id mints only when there is
+ * no resumable root for this identity in the ledger (or wallet last-N), or
+ * AXIS_NEW_WORK is set on this invocation. Presented id → lookup. Missing
+ * presented id → refuse, not mint.
+ * Already bound → no GET-echo of epoch.
  * Returns null when the sink is not a ledger (unit-test memSink).
  */
 export function commitLineageStart(sink, { identity, env = {} } = {}) {
@@ -97,13 +281,7 @@ export function commitLineageStart(sink, { identity, env = {} } = {}) {
     return null;
   }
   if (!identity) {
-    return {
-      ok: false,
-      minted: false,
-      lookup: false,
-      lease: null,
-      code: LEASE_CODE.invalid_op,
-    };
+    return startFail(LEASE_CODE.invalid_op);
   }
   if (identity.lineageBound) {
     return {
@@ -117,72 +295,36 @@ export function commitLineageStart(sink, { identity, env = {} } = {}) {
         state: null,
       },
       code: "ok",
+      candidates: null,
     };
   }
   const presented = identity.lineage.lease_id;
   const parent_lease_id = identity.lineage.parent_lease_id ?? null;
+  const newWork = envFlag(env, "AXIS_NEW_WORK");
+  const complete = envFlag(env, "AXIS_COMPLETE");
 
   return sink.runInWriteTx(() => {
+    if ((presented && newWork) || (complete && newWork)) {
+      return startFail(LEASE_CODE.conflicting_intent);
+    }
+    if (complete && !presented) {
+      return startFail(LEASE_CODE.invalid_op);
+    }
     if (presented) {
-      const row = sink.leases()?.get(presented) ?? null;
-      if (!row) {
-        // Presented id is not in STATE: unknown_lease, not mint. There is no
-        // derived root, so the env/wallet claim must not become the join key.
-        // lease_id stays the presented id; claimed_campaign_id stays a claim.
-        identity.lineage.campaign_id = null;
-        return {
-          ok: false,
-          minted: false,
-          lookup: false,
-          lease: null,
-          code: LEASE_CODE.not_found,
-        };
-      }
-      bindDerivedCampaign(identity, row, sink);
-      return { ok: true, minted: false, lookup: true, lease: row, code: "ok" };
+      return lookupPresented(sink, identity, presented, { complete });
     }
     if (parent_lease_id) {
-      return {
-        ok: false,
-        minted: false,
-        lookup: false,
-        lease: null,
-        code: LEASE_CODE.invalid_op,
-      };
+      return startFail(LEASE_CODE.invalid_op);
     }
-    const lease_id = randomUUID();
-    const mint = sink.applyLeaseNested({
-      command_id: env.AXIS_LEASE_MINT_COMMAND_ID || `mint:${lease_id}`,
-      op: LEASE_OP.mint,
-      lease_id,
-      parent_lease_id: null,
-    });
-    if (storeDown(mint)) {
-      return {
-        ok: false,
-        minted: false,
-        lookup: false,
-        lease: null,
-        code: LEASE_CODE.store_unavailable,
-      };
+    if (newWork) {
+      return mintRoot(sink, identity, env);
     }
-    if (!mint?.ok) {
-      return {
-        ok: false,
-        minted: false,
-        lookup: false,
-        lease: mint?.lease ?? null,
-        code: mint?.code || LEASE_CODE.invalid_op,
-      };
+    const candidates = discoverResumable(identity, sink);
+    if (candidates.length) {
+      emitResumeOffer(sink, identity, candidates);
+      return startFail(LEASE_CODE.resume_unresolved, { candidates });
     }
-    bindDerivedCampaign(identity, mint.lease, sink);
-    return {
-      ok: true,
-      minted: true,
-      lookup: false,
-      lease: mint.lease,
-      code: "ok",
-    };
+    return mintRoot(sink, identity, env);
   });
 }
 
@@ -266,18 +408,27 @@ export function commitRunAdmit(sink, args) {
     if (!renew.ok) {
       const stale = renew.code === LEASE_CODE.epoch_mismatch;
       const missing = renew.code === LEASE_CODE.not_found;
+      const expired = renew.code === LEASE_CODE.lease_expired;
+      const completed = renew.code === LEASE_CODE.lease_completed;
+      const completing = renew.code === LEASE_CODE.lease_completing;
       return {
         authorityStoreOk: true,
-        leaseRevoked: !stale && !missing,
+        leaseRevoked: !stale && !missing && !expired && !completed && !completing,
         unknownLease: missing,
         staleEpoch: stale,
+        leaseExpired: expired,
+        leaseCompleted: completed,
+        leaseCompleting: completing,
         crossLeaseState: false,
         receipt: null,
         admission: blockedAdmit(env, {
           ...flags,
-          leaseRevoked: !stale && !missing,
+          leaseRevoked: !stale && !missing && !expired && !completed && !completing,
           unknownLease: missing,
           staleEpoch: stale,
+          leaseExpired: expired,
+          leaseCompleted: completed,
+          leaseCompleting: completing,
         }),
       };
     }
@@ -415,7 +566,17 @@ export function commitTurnChild(sink, {
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
-    return sink.brokerRemote.commitTurnChild({ identity, envelope, approval, approver, parent_lease_id, egress, env });
+    return sink.brokerRemote.commitTurnChild({
+      identity,
+      envelope,
+      approval,
+      approver,
+      parent_lease_id,
+      egress,
+      catalog,
+      category,
+      env,
+    });
   }
   // Derive the hold from the envelope, not the proposal plane. WriteCapable (and
   // any require_approval proposal) needs an explicit approver; else downgrade.

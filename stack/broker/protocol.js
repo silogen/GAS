@@ -20,6 +20,7 @@ export const GATEWAY_OPS = new Set([
   "grant.get",
   "turn_envelope",
   "commitLineageStart",
+  "commitLineageComplete",
   "commitRunAdmit",
   "commitTurnChild",
   "commitCatalogChildren",
