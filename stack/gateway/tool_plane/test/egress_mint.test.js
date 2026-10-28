@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 
 import { LEASE_STATE } from "../../../shared/lease_authority.js";
 import { EgressDerivation } from "../../../shared/egress_mint.js";
-import { networkModeForEgress, NETWORK_MODE } from "../../../shared/network_mode.js";
 
 function lease(over = {}) {
   return {
@@ -18,11 +17,6 @@ function lease(over = {}) {
     ...over,
   };
 }
-
-test("networkModeForEgress is block unless the lease has an audience", () => {
-  assert.equal(networkModeForEgress([]), NETWORK_MODE.block);
-  assert.equal(networkModeForEgress([{ audience: "github", scopes: [] }]), NETWORK_MODE.gatewayOnly);
-});
 
 test("derive is bound to this request_id; revoke drops the cache; unwrap stays out of authorize-fail", () => {
   const box = new EgressDerivation();

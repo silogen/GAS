@@ -6,9 +6,12 @@
 //!
 //! The helper executes and never decides: it creates a sandbox, forwards
 //! commands to that sandbox's runner, exports the workspace on request, and
-//! destroys it. Lease checks, admission, and audit belong to the connector.
+//! destroys it. Lease checks, admission, and audit belong to the connector
+//! and the broker. With a broker configured, each exec's receipt is redeemed
+//! with the broker first, and an exec it does not redeem is refused.
 
 pub mod backend;
+pub mod broker;
 pub mod config;
 pub mod export;
 mod helper;

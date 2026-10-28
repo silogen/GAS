@@ -15,7 +15,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
+import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -77,7 +77,8 @@ test("inference classify sets memory and mints the turn child; tool call reuses 
     const r2 = await gw.runTool("pytest -q");
     assert.equal(r2.event.envelope, "ExecuteLocal");
     assert.notEqual(r2.event.lease_id, leaseA);
-    assert.equal(r2.event.policy_digest, verifyEnvelopePolicyDigest("ExecuteLocal", env).actual);
+    // The shipped catalog grants Testing the rocm capability: ExecuteLocal composed with it.
+    assert.equal(r2.event.policy_digest, selectPolicyForLease({ envelope: "ExecuteLocal", axis: ["rocm"] }, env).policyDigest);
 
     // Audit DB: one root, two children (the classification is also recorded).
     const db = new Database(env.AUDIT_DB, { readonly: true });

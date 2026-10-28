@@ -243,6 +243,34 @@ test("buildSessionStart H0 policy digest does not set chokepoint verified", () =
   assert.ok(!("gating_attested" in e));
 });
 
+test("buildSessionStart carries the digest of the lease limits the session runs under", () => {
+  const digest = "sha256:" + "c".repeat(64);
+  assert.equal(buildSessionStart(id(), { lease_limits_digest: digest, platform: null }).attestation.lease_limits_digest, digest);
+  const both = buildSessionStart(id(), { chokepoint: "verified", lease_limits_digest: digest, platform: null });
+  assert.deepEqual(both.attestation, { chokepoint: "verified", lease_limits_digest: digest });
+  assert.ok(!("attestation" in buildSessionStart(id(), { lease_limits_digest: null, platform: null })));
+});
+
+test("buildToolCall records the lease's envelope, policy digest, why it fell back, and its limits", () => {
+  const identity = id();
+  Object.assign(identity.lineage, {
+    envelope: "ExecuteLocal",
+    policy_digest: "sha256:" + "d".repeat(64),
+    policy_digest_reason: "mismatch",
+    limits: { tasks: 256, memory_mb: 8192, cpus: 4 },
+  });
+  const e = toolCall({ identity });
+  assert.equal(e.envelope, "ExecuteLocal");
+  assert.equal(e.policy_digest, "sha256:" + "d".repeat(64));
+  assert.equal(e.policy_digest_reason, "mismatch");
+  assert.deepEqual(e.limits, { tasks: 256, memory_mb: 8192, cpus: 4 });
+
+  const plain = toolCall();
+  for (const field of ["envelope", "policy_digest", "policy_digest_reason", "limits"]) {
+    assert.ok(!(field in plain), field);
+  }
+});
+
 test("buildSessionStart can be D0 verified and H0 mismatch", () => {
   const e = buildSessionStart(id(), {
     chokepoint: "verified",

@@ -22,10 +22,9 @@ import { LEASE_STATE } from "../../../shared/lease_authority.js";
 import {
   ENVELOPE,
   policyPathForEnvelope,
-  selectPolicyForEnvelope,
+  selectPolicyForLease,
   verifyEnvelopePolicyDigest,
 } from "../../../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../../../shared/network_mode.js";
 import { sandboxEnvAllowlist } from "../axis.js";
 
 const githubEgress = [{ audience: "github", scopes: ["repo.push"] }];
@@ -109,25 +108,12 @@ test("injectEgress never returns the token; result has no PAT", async () => {
   assert.equal(out.result.stdout.includes("tkt_abc"), false);
 });
 
-test("selectPolicy: empty egress stays block; github claim uses *-gateway.yaml", () => {
-  const block = policyPathForEnvelope(ENVELOPE.WriteCapable);
-  const gw = policyPathForEnvelope(ENVELOPE.WriteCapable, {}, NETWORK_MODE.gatewayOnly);
-  assert.match(block.replaceAll("\\", "/"), /axis-policy-writecapable\.yaml$/);
-  assert.match(gw.replaceAll("\\", "/"), /axis-policy-writecapable-gateway\.yaml$/);
-  assert.notEqual(block, gw);
-  const v = verifyEnvelopePolicyDigest(ENVELOPE.WriteCapable, {}, {
-    networkMode: NETWORK_MODE.gatewayOnly,
-  });
-  assert.equal(v.ok, true, v.reason);
-  const sel = selectPolicyForEnvelope(ENVELOPE.WriteCapable, {}, {
-    networkMode: NETWORK_MODE.gatewayOnly,
-  });
+test("a github egress claim does not change the lease's policy: the push runs on the gateway", () => {
+  const sel = selectPolicyForLease({ envelope: ENVELOPE.WriteCapable, egress: githubEgress });
   assert.equal(sel.verified, true);
-  assert.match(sel.policy.replaceAll("\\", "/"), /writecapable-gateway\.yaml$/);
-  const ro = selectPolicyForEnvelope(ENVELOPE.ReadOnly, {}, {
-    networkMode: NETWORK_MODE.block,
-  });
-  assert.match(ro.policy.replaceAll("\\", "/"), /axis-policy-readonly\.yaml$/);
+  assert.equal(sel.policy, policyPathForEnvelope(ENVELOPE.WriteCapable));
+  assert.equal(sel.policyDigest, verifyEnvelopePolicyDigest(ENVELOPE.WriteCapable).actual);
+  assert.equal(selectPolicyForLease({ envelope: ENVELOPE.WriteCapable, egress: [] }).policy, sel.policy);
 });
 
 test("sandbox allowlist drops GITHUB_PAT and FRONTIER_AUTH_KEY", () => {

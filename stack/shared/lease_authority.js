@@ -95,6 +95,8 @@ function payloadOf(cmd) {
     principal_user: cmd.principal_user ?? null,
     principal_tenant: cmd.principal_tenant ?? null,
     principal_workspace: cmd.principal_workspace ?? null,
+    // Only when present, so a mint without capabilities replays as before.
+    ...(axisPayload(cmd.axis) ? { axis: axisPayload(cmd.axis) } : {}),
   };
 }
 
@@ -120,6 +122,25 @@ function parseExpiry(raw) {
   return Number.isFinite(n) ? n : null;
 }
 
+/** A lease's AXIS capability names (catalog `axis`), sorted and unique. */
+function parseAxis(raw) {
+  let list = raw;
+  if (typeof raw === "string") {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((n) => typeof n === "string" && n))].sort();
+}
+
+function axisPayload(raw) {
+  const list = parseAxis(raw);
+  return list.length === 0 ? null : JSON.stringify(list);
+}
+
 function snapshot(row) {
   if (!row) return null;
   return {
@@ -132,6 +153,7 @@ function snapshot(row) {
     envelope: row.envelope ?? null,
     policy_digest: row.policy_digest ?? null,
     egress: parseEgress(row.egress),
+    axis: parseAxis(row.axis),
     cred_ref: row.cred_ref ?? null,
     principal_user: row.principal_user ?? null,
     principal_tenant: row.principal_tenant ?? null,
@@ -265,6 +287,7 @@ export function migrateLeaseAuthority(db) {
       envelope         TEXT,
       policy_digest    TEXT,
       egress           TEXT,
+      axis             TEXT,
       cred_ref         TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
@@ -301,6 +324,10 @@ export function migrateLeaseAuthority(db) {
   }
   if (!cols.includes("egress")) {
     db.exec("ALTER TABLE leases ADD COLUMN egress TEXT");
+  }
+  // The AXIS capability names the lease was granted (catalog `axis`).
+  if (!cols.includes("axis")) {
+    db.exec("ALTER TABLE leases ADD COLUMN axis TEXT");
   }
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
@@ -472,18 +499,18 @@ export class LeaseAuthority {
       Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : DEFAULT_LEASE_TTL_SEC;
     this.#getLease = db.prepare(
       `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry,
-              envelope, policy_digest, egress, cred_ref,
+              envelope, policy_digest, egress, axis, cred_ref,
               principal_user, principal_tenant, principal_workspace
        FROM leases WHERE lease_id = ?`,
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
-        envelope, policy_digest, egress, cred_ref,
+        envelope, policy_digest, egress, axis, cred_ref,
         principal_user, principal_tenant, principal_workspace
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
-        @envelope, @policy_digest, @egress, @cred_ref,
+        @envelope, @policy_digest, @egress, @axis, @cred_ref,
         @principal_user, @principal_tenant, @principal_workspace
       )
     `);
@@ -890,6 +917,7 @@ export class LeaseAuthority {
       envelope: cmd.envelope ?? null,
       policy_digest: cmd.policy_digest ?? null,
       egress: egressPayload(cmd.egress),
+      axis: axisPayload(cmd.axis),
       cred_ref: cmd.cred_ref ?? null,
       principal_user: cmd.principal_user ?? parent?.principal_user ?? null,
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,

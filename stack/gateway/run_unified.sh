@@ -16,11 +16,17 @@
 #
 # Config (env; sensible defaults shown):
 #   GATEWAY_PORT          13400            listen port (inference + /mcp)
-#   AXIS_BIN              axis             AXIS sandbox binary (needs the
-#                                          workspace_read_only patch for ReadOnly)
+#   AXIS_BIN              axis             AXIS sandbox binary (ROCm/axis at the commit
+#                                          platforms/halo/versions.env pins); the start
+#                                          gate refuses one that cannot load or contain
+#                                          every envelope policy
 #   AXIS_POLICY_DIR       platforms/halo   dir holding the 3 envelope policies + pins
-#   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   root/fallback (narrowest)
+#   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   pinned at start; tool
+#                                          calls run under their lease's envelope policy
 #   AUDIT_DB              ./audit.db       shared SQLite ledger
+#   GATEWAY_LOG           <AUDIT_DB>.log   the gateway's own log lines, for debugging it;
+#                                          also on stderr (redacted, capped at 10 MB + .1;
+#                                          no lease reads it); off: stderr only
 #   AXIS_STATE_ROOT       <beside AUDIT_DB>  per-lease workspaces
 #   AXIS_CATALOG          catalog/deskside.catalog.json
 #   LEMON_UPSTREAM        http://127.0.0.1:13305   inference upstream (local Lemonade
@@ -30,8 +36,13 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
-#                                          GAS_POLICY_AUTHORITY=none and GAS_INGRESS=off; require
-#                                          catalog pin + SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#                                          GAS_POLICY_AUTHORITY=none, GAS_INGRESS=off and
+#                                          GAS_LEASE_LIMITS=off; require catalog pin +
+#                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
+#   GAS_LEASE_LIMITS      on               each lease runs in its own cgroup with its
+#                                          envelope's limits (platforms/halo/lease-limits.yaml);
+#                                          the gateway refuses to start where it cannot make
+#                                          them. off: no limits (dev only)
 #   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
@@ -82,12 +93,14 @@ fi
 
 # H0: verify every envelope policy matches its committed pin before serving.
 # H10: pin the catalog the same way.
+# shellcheck source=/dev/null
+source "$stack/scripts/require_policy_digest.sh"
 if ! bash "$stack/scripts/require_policy_digest.sh" >/dev/null 2>&1; then
-  # shellcheck source=/dev/null
-  source "$stack/scripts/require_policy_digest.sh"
   require_envelope_policy_digests || { echo "[gateway] envelope policy digests do not match pins — refusing to start" >&2; exit 1; }
   require_catalog_digest || { echo "[gateway] catalog digest does not match pin — refusing to start" >&2; exit 1; }
 fi
+# The AXIS that enforces them must load every envelope policy, and each must contain.
+require_envelope_policies_load || { echo "[gateway] the installed AXIS does not load or contain every envelope policy — refusing to start" >&2; exit 1; }
 
 echo "[gateway] unified daemon on :$GATEWAY_PORT (inference + /mcp), policies=$AXIS_POLICY_DIR"
 exec node "$here/unified_server.js"

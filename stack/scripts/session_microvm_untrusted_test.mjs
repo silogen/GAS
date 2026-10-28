@@ -158,7 +158,7 @@ async function main() {
   const host = await runPath("host-axis", dir, () => ({
     exec: (cmd, ctx = {}) =>
       runInSandbox({ axisBin: process.env.AXIS_BIN, policy: process.env.AXIS_POLICY, command: cmd, cwd: ctx.cwd,
-        env: { ...process.env, TMPDIR: join(ctx.cwd, "tmp") } }),
+        env: { ...process.env, TMPDIR: join(ctx.cwd, ".axis-tmp") } }),
     finish: async () => {},
   }));
   const vm = await runPath("microvm", dir, ({ sink, identity, stateRoot }) => {

@@ -109,6 +109,7 @@ export function productionGuard(env = process.env) {
   if (String(env.GATEWAY_APPROVER || "").trim()) reasons.push("GATEWAY_APPROVER self-approval");
   if (String(env.GAS_POLICY_AUTHORITY || "").trim() === "none") reasons.push("GAS_POLICY_AUTHORITY=none");
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
+  if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
 
   const live = liveJev(env);
   if (mode === "laya") {
@@ -121,6 +122,11 @@ export function productionGuard(env = process.env) {
 
   if (!String(env.SANDBOX_SOCKET || "").trim()) {
     reasons.push("SANDBOX_SOCKET unset");
+  }
+  // The ledger belongs to the broker process; a gateway that opens it itself
+  // can write its own authority.
+  if (!String(env.GAS_BROKER_SOCKET || "").trim()) {
+    reasons.push("GAS_BROKER_SOCKET unset");
   }
   reasons.push(...consultReasons(env));
 

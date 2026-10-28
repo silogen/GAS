@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# install_broker.sh — run the broker as its own principal (needs sudo).
+#
+#   sudo bash stack/platforms/halo/install_broker.sh <gateway-user> [<helper-user> [<proxy-user>]]
+#
+# Creates:
+#   user  gas-broker (no login) runs brokerd, the only writer of the ledger
+#   /var/lib/gas-broker/audit.db  the ledger, owned by gas-broker (dir 0700)
+#   /run/gas-broker/gateway.sock  group = the gateway user's group,        mode 0660
+#   /run/gas-broker/helper.sock   group = the sandbox helper user's group, mode 0660
+#   /run/gas-broker/proxy.sock    group = the credential proxy's group,    mode 0660
+#   systemd unit gas-broker.service
+#
+# The helper and the proxy default to the gateway user. Give each its own user
+# for the checks to hold against a compromised gateway: a helper whose config,
+# or a proxy whose App key, the gateway's uid can change does not stop it.
+# The broker reads the envelope policies and pins from AXIS_POLICY_DIR (default
+# the stack's platforms/halo) and the default policy from AXIS_POLICY: the
+# same files the gateway uses, or its receipts' policies will not match.
+set -euo pipefail
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: $0 <gateway-user> [<helper-user> [<proxy-user>]]" >&2; exit 64; }
+GW_USER="$1"
+HELPER_USER="${2:-$GW_USER}"
+PROXY_USER="${3:-$GW_USER}"
+STACK="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+NODE="$(command -v node)"
+POLICY_DIR="${AXIS_POLICY_DIR:-$STACK/platforms/halo}"
+DEFAULT_POLICY="${AXIS_POLICY:-/etc/axis/coding-agent.yaml}"
+
+for u in "$GW_USER" "$HELPER_USER" "$PROXY_USER"; do
+  id "$u" >/dev/null || { echo "no user $u" >&2; exit 2; }
+done
+gid_of() { getent group "$1" | cut -d: -f3; }
+GW_GROUP="$(id -gn "$GW_USER")"
+HELPER_GROUP="$(id -gn "$HELPER_USER")"
+PROXY_GROUP="$(id -gn "$PROXY_USER")"
+
+id gas-broker >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin gas-broker
+# Giving each socket its caller's group needs membership of that group.
+for g in "$GW_GROUP" "$HELPER_GROUP" "$PROXY_GROUP"; do usermod -aG "$g" gas-broker; done
+if id -nG "$GW_USER" | tr ' ' '\n' | grep -qx gas-broker; then
+  echo "$GW_USER is in the gas-broker group; remove it (gpasswd -d $GW_USER gas-broker)" >&2; exit 2
+fi
+
+install -d -o gas-broker -g gas-broker -m 0700 /var/lib/gas-broker
+cat > /etc/systemd/system/gas-broker.service <<EOF
+[Unit]
+Description=GAS broker (the ledger's only writer; run receipts, ticket and apply checks)
+After=network.target
+
+[Service]
+User=gas-broker
+Group=gas-broker
+RuntimeDirectory=gas-broker
+RuntimeDirectoryMode=0755
+UMask=0077
+Environment=BROKER_AUDIT_DB=/var/lib/gas-broker/audit.db
+Environment=BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock
+Environment=BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock
+Environment=BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock
+Environment=BROKER_GATEWAY_GID=$(gid_of "$GW_GROUP")
+Environment=BROKER_HELPER_GID=$(gid_of "$HELPER_GROUP")
+Environment=BROKER_PROXY_GID=$(gid_of "$PROXY_GROUP")
+Environment=BROKER_RECEIPT_TTL_S=${BROKER_RECEIPT_TTL_S:-900}
+Environment=GATEWAY_UID=$(id -u "$GW_USER")
+Environment=GAS_PROFILE=production
+Environment=AXIS_POLICY_DIR=$POLICY_DIR
+Environment=AXIS_POLICY=$DEFAULT_POLICY
+ExecStart=$NODE $STACK/broker/brokerd.mjs
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/gas-broker
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now gas-broker.service
+sleep 1
+ls -l /run/gas-broker/
+BROKER_UID="$(id -u gas-broker)"
+echo "gateway:          GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock  (AXIS_STATE_ROOT stays the gateway's own)"
+echo "sandbox helper:   \"broker\": {\"socket\": \"/run/gas-broker/helper.sock\", \"uid\": $BROKER_UID}"
+echo "proxy, file hop:  GAS_BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock GAS_BROKER_UID=$BROKER_UID"
+echo "existing ledger:  stop the gateway and gas-broker, then"
+echo "  sqlite3 <its AUDIT_DB> \".backup '/var/lib/gas-broker/audit.db'\" && chown gas-broker: /var/lib/gas-broker/audit.db"
+echo "  systemctl start gas-broker"

@@ -13,7 +13,9 @@ import {
   SessionSandboxExecutor,
   SANDBOX_REFUSED_CODE,
   idleCloseMsFromEnv,
+  callLimits,
   packBlockReason,
+  refusedResult,
   routeExec,
   sandboxProfile,
 } from "../session_sandbox.js";
@@ -25,21 +27,23 @@ function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
 }
 
-function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true } = {}) {
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts } = {}) {
   const calls = [];
   let n = 0;
   let running = 0;
   calls.maxRunning = 0;
+  calls.execLimits = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
     const id = `sbx-${++n}`;
     return {
       handle: { sandbox_id: id },
-      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing }),
+      bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
-      exec: async ({ command, cwd, policy }) => {
+      exec: async ({ command, cwd, policy, limits }) => {
         calls.push(["exec", id, command, cwd, policy]);
+        calls.execLimits.push(limits);
         calls.maxRunning = Math.max(calls.maxRunning, ++running);
         try {
           if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
@@ -211,6 +215,29 @@ test("a lease policy that cannot be read runs under the ReadOnly floor, never th
   const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, policyPath: "/missing", env: {} });
   assert.equal(r.code, 0);
   assert.deepEqual(only(calls, "exec").map((c) => c[4]), ["policy of floor.yaml"]);
+});
+
+test("the call's receipt goes to the helper with its exec", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  const receipts = [];
+  const create = async (opts) => {
+    const sandbox = await fake.create(opts);
+    const exec = sandbox.exec;
+    sandbox.exec = (args) => {
+      receipts.push(args.receipt);
+      return exec(args);
+    };
+    return sandbox;
+  };
+  const { ex } = executor(root, { create });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await routeExec(
+    { profile: sandboxProfile({}), executor: ex },
+    { command: "true", cwd: w2, lease: L2, policyPath: "/p/readonly.yaml", receipt: { command_id: "run:s:n:0" } },
+  );
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.deepEqual(receipts, ["run:s:n:0", undefined]);
 });
 
 test("without a readable lease policy or floor the call is refused", async () => {
@@ -459,15 +486,81 @@ test("high_assurance refuses a weaker sandbox and one that is not enforcing", as
   }
 });
 
+test("production refuses a helper that does not redeem receipts with the broker", async () => {
+  const root = stateRoot();
+  const refused = executor(root, { requireReceipts: true });
+  const r = await refused.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(r.code, SANDBOX_REFUSED_CODE);
+  assert.match(r.stderr, /does not redeem receipts/);
+  assert.equal(only(refused.calls, "exec").length, 0);
+  const { ex, calls } = executor(root, { requireReceipts: true, receipts: true });
+  const ran = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(ran.code, 0);
+  assert.equal(only(calls, "exec").length, 1);
+});
+
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
   assert.deepEqual(sandboxProfile({}), { name: "standard", requireAssurance: null, hostFallback: true });
   assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }).name, "high_assurance");
   const host = async () => ({ code: 0, ran: "host" });
-  assert.equal((await routeExec({ profile: sandboxProfile({}), executor: null }, { host })).ran, "host");
+  const policyPath = "/p/readonly.yaml";
+  assert.equal((await routeExec({ profile: sandboxProfile({}), executor: null }, { host, policyPath })).ran, "host");
   const refused = await routeExec(
     { profile: sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }), executor: null },
-    { host },
+    { host, policyPath },
   );
   assert.equal(refused.code, SANDBOX_REFUSED_CODE);
   assert.match(refused.stderr, /no_sandbox/);
+});
+
+test("a call without a verified policy is refused before the sandbox or host AXIS", async () => {
+  let hostRuns = 0;
+  const host = async () => {
+    hostRuns += 1;
+    return { code: 0 };
+  };
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  for (const executorOrNull of [null, ex]) {
+    for (const policyPath of [null, undefined, ""]) {
+      const r = await routeExec(
+        { profile: sandboxProfile({}), executor: executorOrNull },
+        { command: "true", cwd: workspace, lease: L2, policyPath, host },
+      );
+      assert.equal(r.code, SANDBOX_REFUSED_CODE);
+      assert.match(r.stderr, /policy_unavailable/);
+      const d = classifyToolCall({ admitted: true, result: r, stderrRaw: r.stderrRaw, stdoutRaw: r.stdoutRaw });
+      assert.equal(d.outcome, "sandbox_error");
+    }
+  }
+  assert.equal(hostRuns, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("a call's lease limits go to the session sandbox with it; limits that cannot be read stop the call", async () => {
+  let hostRuns = 0;
+  const host = async () => {
+    hostRuns += 1;
+    return { code: 0 };
+  };
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const workspace = ensureLeaseWorkspace(root, "L2");
+  const call = { command: "true", cwd: workspace, lease: L2, policyPath: "/p/readonly.yaml", host };
+  const standard = sandboxProfile({});
+  await routeExec({ profile: standard, executor: ex }, { ...call, limits: { values: { tasks: 256, memory_mb: 8192, cpus: 1.5 }, refused: null } });
+  await routeExec({ profile: standard, executor: ex }, call);
+  assert.deepEqual(calls.execLimits, [{ tasks: 256, memory_mb: 8192, cpu_millis: 1500 }, null]);
+
+  const refused = refusedResult("limits_unavailable", "lease limits lease_limits_mismatch");
+  for (const executorOrNull of [null, ex]) {
+    const r = await routeExec({ profile: standard, executor: executorOrNull }, { ...call, limits: { values: null, refused } });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, /limits_unavailable/);
+  }
+  assert.equal(hostRuns, 0);
+  assert.equal(calls.execLimits.length, 2);
+  assert.equal(callLimits(null), null);
+  assert.deepEqual(callLimits({ tasks: 64, memory_mb: 256, cpus: 0.5 }), { tasks: 64, memory_mb: 256, cpu_millis: 500 });
 });

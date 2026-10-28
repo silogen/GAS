@@ -533,9 +533,11 @@ export async function pushGrantedSha({
   if (grantExpired(grant)) {
     return { ok: false, reason: "grant_expired", result: null };
   }
+  // Push only, held by the proxy to this grant's ref update.
   const issued = await resolveApplyTicket(grant.credential_handle, env, {
     issueTicket,
     testSeam: testSeam || Boolean(egressForward),
+    scope: { purpose: "push", command_id: grant.command_id },
   });
   if (!issued.ok) {
     return { ok: false, reason: issued.reason || "no_proxy", result: null };

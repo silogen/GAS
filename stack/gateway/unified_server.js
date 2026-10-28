@@ -45,7 +45,7 @@ import {
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { axisPolicyArg, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
@@ -56,6 +56,8 @@ import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plan
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
+import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
@@ -69,16 +71,13 @@ import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
-import {
-  ENVELOPE,
-  selectPolicyForEnvelope,
-} from "../shared/envelope_policy.js";
+import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "../shared/envelope_policy.js";
 import {
   stateRootFromAuditDb,
   tmpPath,
-  deployPath,
 } from "../shared/state_namespace.js";
 import { TurnEnvelopeState } from "../shared/turn_envelope_state.js";
+import { brokerLedgerFromEnv } from "../broker/client.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
@@ -102,12 +101,17 @@ function approvedDecisions(decisions) {
  * testing. `exec` is injectable so tests can prove the flow without real AXIS;
  * `createSandbox` replaces the session-sandbox helper client the same way.
  */
-export function createUnifiedGateway({ env = process.env, exec = null, createSandbox = null, approvals = undefined } = {}) {
+export function createUnifiedGateway({
+  env = process.env,
+  exec = null,
+  createSandbox = null,
+  approvals = undefined,
+  leaseCgroups = null,
+} = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   assertProductionReady(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
-    axisPolicy: axisPolicyArg(env.AXIS_POLICY || "/etc/axis/coding-agent.yaml"),
     auditDb: env.AUDIT_DB || "./audit.db",
     port: Number(env.GATEWAY_PORT || 13400),
     // Hardening for the MCP-over-HTTP tool endpoint (it is a local network
@@ -122,11 +126,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
-  const sink = new SqliteEventSink({ dbPath: cfg.auditDb });
+  // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
+  // opens it; AUDIT_DB then only places the state root, wallet and fallback.
+  const sink =
+    brokerLedgerFromEnv(env, { production: isProduction(env) }) ?? new SqliteEventSink({ dbPath: cfg.auditDb });
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
-  const log = (...a) => console.error("[gateway]", ...a);
+  const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
   if (standingIntent.length) {
     log(
       "ignored standing intent flags (unsupported in connector config):",
@@ -146,6 +153,14 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
   } catch (e) {
     if (isProduction(env)) throw e;
     log("catalog load failed:", e.message || e);
+  }
+  // A row naming a capability this platform does not define: production refuses
+  // to start; otherwise such a lease runs under ReadOnly, call by call.
+  try {
+    if (gatewayCatalog) assertCatalogCapabilitiesFromEnv(gatewayCatalog, env);
+  } catch (e) {
+    if (isProduction(env)) throw e;
+    log("catalog AXIS capabilities:", e.message || e);
   }
   const roleHelp = catalogRoleHelp(gatewayCatalog);
   // SANDBOX_SOCKET: run admitted commands in this session's sandbox, each
@@ -191,6 +206,8 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         const extra = {};
         if (gating_attested !== undefined) extra.gating_attested = gating_attested;
         if (chokepoint !== undefined) extra.chokepoint = chokepoint;
+        const limitsDigest = leaseLimitsDigest(env);
+        if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         // Bind first, then emit: session_start is the campaign bookend.
         const s = commitLineageStart(sink, { identity, env });
         if (s && !s.ok) {
@@ -246,13 +263,20 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     }
   }
 
+  // Revoking a lease also ends whatever its commands still run (lease_cgroups.js).
+  function retire(leaseId) {
+    const revoked = retireLeaseCone(sink, leaseId);
+    for (const id of revoked) void leaseCgroups?.release(id);
+    return revoked;
+  }
+
   // Mint once per turn after the envelope is in memory. Classify path does this
   // before inference; runTool is the fallback when classify did not run.
   // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
     if (identity.turnLeaseId) {
-      retireLeaseCone(sink, identity.turnLeaseId);
+      retire(identity.turnLeaseId);
       seeder.retired(identity.turnLeaseId);
       identity.turnLeaseId = null;
     }
@@ -263,6 +287,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       env,
       envelopeSource: turnSource(),
       approver: isTainted() ? null : env.GATEWAY_APPROVER || null,
+      catalog: gatewayCatalog,
     });
     if (r.minted) {
       lastMintedTurn = turn;
@@ -340,7 +365,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         outcome = "stale";
       } else {
         clearTaint(approval, d);
-        retireLeaseCone(sink, identity.turnLeaseId);
+        retire(identity.turnLeaseId);
         seeder.retired(identity.turnLeaseId);
         identity.turnLeaseId = null;
         const r = mintTurnChild({
@@ -350,6 +375,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
           env,
           envelopeSource: turnState.source(),
           approver: d.approver,
+          catalog: gatewayCatalog,
         });
         if (r.minted && !r.held) {
           identity.turnLeaseId = r.lease.lease_id;
@@ -426,7 +452,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     if (msg.session !== identity.session) return;
     // Unbound, campaign_id is only the claimed id: not this session's root.
     const root = identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
-    const revoked = root ? retireLeaseCone(sink, root) : [];
+    const revoked = root ? retire(root) : [];
     killInFlight(revoked);
     identity.turnLeaseId = null;
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
@@ -523,10 +549,10 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
       egress: identity.lineage.egress ?? [],
     };
     if (!cls || !exceedsTaintCap(from)) return null;
-    retireLeaseCone(sink, identity.turnLeaseId);
+    retire(identity.turnLeaseId);
     seeder.retired(identity.turnLeaseId);
     identity.turnLeaseId = null;
-    const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null });
+    const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null, catalog: gatewayCatalog });
     if (!r.minted) return { from, to: null };
     identity.turnLeaseId = r.lease.lease_id;
     if (cls.decisions) admitTurnCatalog(cls, cls.decisions, r);
@@ -708,50 +734,51 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
               envelope: call.lineage.envelope,
               policy_digest: call.lineage.policy_digest,
               egress: call.lineage.egress,
+              axis: call.lineage.axis,
             }
           : null,
       },
       async ({ resolved, bound }) => {
         if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
-        const actingEnvelope = call.lineage.envelope || null;
-        let leasePolicy = cfg.axisPolicy;
-        let deployDir = null;
-        if (actingEnvelope) {
-          // Fail-closed: H0-verify the envelope policy; any failure → ReadOnly, never
-          // the broad default. {deploy} only when the effective envelope is WriteCapable.
-          const sel = selectPolicyForEnvelope(actingEnvelope, env, {
-            defaultPolicy: cfg.axisPolicy,
-            networkMode: call.lineage.network_mode,
-          });
-          leasePolicy = sel.policy || cfg.axisPolicy;
-          call.lineage.policy_digest = sel.policyDigest;
-          if (!sel.verified) log(`envelope policy unavailable (${actingEnvelope}: ${sel.reason}); using ${sel.envelope}`);
-          if (sel.envelope === ENVELOPE.WriteCapable) {
-            deployDir = deployPath(stateRoot, call.lineage.lease_id);
-          }
+        // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
+        // any failure get ReadOnly; a null policy refuses the call.
+        const sel = selectPolicyForLease(call.lineage, env);
+        const leasePolicy = sel.policy;
+        call.lineage.policy_digest = sel.policyDigest;
+        // Why it fell back now, else why its lease was minted narrower (turn_lease.js).
+        call.lineage.policy_digest_reason = sel.verified ? (call.lineage.policy_digest_reason ?? null) : sel.reason;
+        if (!sel.verified) {
+          log(
+            `lease policy unavailable (${call.lineage.envelope ?? "no envelope"}: ${sel.reason}); ` +
+              (leasePolicy ? `using ${sel.envelope}` : "refusing"),
+          );
         }
-        const sandboxEnv = sandboxEnvAllowlist(env, {
-          ...(leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {}),
-          ...(deployDir ? { AXIS_DEPLOY: deployDir } : {}),
-        });
+        const sandboxEnv = sandboxEnvAllowlist(
+          env,
+          leaseTmp ? { TMPDIR: leaseTmp, TMP: leaseTmp, TEMP: leaseTmp } : {},
+        );
+        // The limits follow the policy actually selected: a ReadOnly fallback gets ReadOnly's.
+        const limits = leaseLimitsFor(env, sel.envelope);
+        call.lineage.limits = limits.values;
         const runExec =
           execImpl ||
           ((cmd, ctx = {}) =>
             routeExec(sandboxing, {
               command: cmd,
               cwd: ctx.cwd,
+              receipt: ctx.receipt,
               lease: call.lineage,
               policyPath: leasePolicy,
               signal: ctx.signal,
+              limits,
               host: () =>
-                runInSandbox({
-                  axisBin: cfg.axisBin,
-                  policy: leasePolicy,
-                  command: cmd,
-                  cwd: ctx.cwd,
-                  env: sandboxEnv,
-                  signal: ctx.signal,
+                runInLeaseCgroup({
+                  leaseCgroups,
+                  leaseId: call.lineage.lease_id,
+                  values: limits.values,
+                  run: (cgroupProcs) =>
+                    runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
                 }),
             }));
         const judged = await admission.judge({
@@ -783,8 +810,9 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
         if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
           out = await approveHeldCommand(out, runArgs);
         }
-        if (sandboxing.executor && RELEASE_ON.has(out.event.block_reason)) {
-          await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+        if (RELEASE_ON.has(out.event.block_reason)) {
+          if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+          await leaseCgroups?.release(out.event.lease_id);
         }
         return out;
       },
@@ -904,6 +932,7 @@ export function createUnifiedGateway({ env = process.env, exec = null, createSan
     if (sandboxing.executor) {
       await sandboxing.executor.close().catch((e) => log("sandbox shutdown:", e.message || e));
     }
+    await leaseCgroups?.close();
     try {
       if (sessionStart && identity.end?.()) {
         sink.emit(buildSessionEnd(identity, infProxy.telemetry?.() ?? null));
@@ -925,9 +954,18 @@ function invokedAsMain() {
 }
 
 if (invokedAsMain()) {
-  const gw = createUnifiedGateway({ env: process.env });
+  const limits = leaseCgroupsForProcess(process.env);
+  if (limits.required && !limits.cgroups) {
+    console.error(
+      `[gateway] refusing to start: ${limits.reason}. Each lease's limits need the gateway in a delegated cgroup v2 ` +
+        "(a Delegate=yes unit, or a login with a systemd user manager; GAS_LEASE_LIMITS=off skips them, outside production).",
+    );
+    process.exit(1);
+  }
+  const gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups });
   gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
     console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission}`);
+    if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
     // Only print a MINTED token (an operator-pinned GATEWAY_MCP_TOKEN is a secret).
     if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
     else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");

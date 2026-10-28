@@ -33,6 +33,7 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
+    broker::{policy_digest, Redeem},
     config::HelperConfig,
     export::{
         extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
@@ -220,6 +221,7 @@ impl Helper {
             enforcement: hello.enforcement,
             lease: spec.lease,
             workspace_source: workspace_source.map(|path| path.to_string_lossy().into_owned()),
+            receipts: self.config.broker.is_some(),
         };
         let session = Arc::new(Session {
             handle: handle.clone(),
@@ -249,6 +251,22 @@ impl Helper {
             )));
         }
         let cwd = guest_cwd(&session.workspace_path, spec.cwd.as_deref())?;
+        if let Some(broker) = &self.config.broker {
+            let receipt = spec
+                .receipt
+                .as_deref()
+                .ok_or_else(|| HelperError::Rejected("exec without a broker receipt".into()))?;
+            let policy = spec.policy.as_deref().ok_or_else(|| {
+                HelperError::Rejected("a receipted exec carries the policy it runs under".into())
+            })?;
+            let redeem = Redeem {
+                command_id: receipt,
+                session: &session.handle.session_id,
+                lease_id: receipt_lease(spec.cwd.as_deref())?,
+                policy_sha256: &policy_digest(policy),
+            };
+            crate::broker::redeem(broker, &redeem).await?;
+        }
         let started = Instant::now();
         let mut channel = session.channel.lock().await;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
@@ -261,6 +279,7 @@ impl Helper {
             env: spec.env,
             timeout_ms: spec.timeout_ms,
             policy: spec.policy,
+            limits: spec.limits,
         };
         let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
         let response = match round_trip(&mut channel, &request, deadline).await {
@@ -302,15 +321,7 @@ impl Helper {
                     duration_ms,
                     reported_by: "sandbox".into(),
                 }),
-                sandbox_protocol::RunnerErrorKind::InvalidRequest => {
-                    Err(HelperError::InvalidRequest(error.message))
-                }
-                // The call's own doing, not a lost sandbox.
-                sandbox_protocol::RunnerErrorKind::OutputTooLarge
-                | sandbox_protocol::RunnerErrorKind::SpawnFailed => {
-                    Err(HelperError::Rejected(error.message))
-                }
-                _ => Err(HelperError::Unavailable(error.message)),
+                kind => Err(exec_refusal(kind, error.message)),
             },
             other => Err(self
                 .poison(&session, format!("unexpected runner response {other:?}"))
@@ -821,6 +832,17 @@ fn guest_cwd(workspace: &str, cwd: Option<&str>) -> Result<String, HelperError> 
     }
 }
 
+/// A receipted exec runs in one lease's directory, named by the lease id the
+/// broker checks the receipt against.
+fn receipt_lease(cwd: Option<&str>) -> Result<&str, HelperError> {
+    let cwd = cwd.ok_or_else(|| {
+        HelperError::Rejected("a receipted exec runs in its lease directory".into())
+    })?;
+    validate_id("cwd", cwd)
+        .map_err(|_| HelperError::Rejected(format!("cwd {cwd:?} is not a lease directory")))?;
+    Ok(cwd)
+}
+
 /// `base/relative`, which must be a directory not reached through a symlink.
 fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> {
     let target = base.join(relative);
@@ -897,6 +919,21 @@ fn unix_ms() -> u64 {
         .map_or(0, millis)
 }
 
+/// A runner's error for an exec that did not time out. Only an error that
+/// says the runner itself failed counts as a lost sandbox.
+fn exec_refusal(kind: sandbox_protocol::RunnerErrorKind, message: String) -> HelperError {
+    use sandbox_protocol::RunnerErrorKind;
+    match kind {
+        RunnerErrorKind::InvalidRequest => HelperError::InvalidRequest(message),
+        // The call's own doing: its output, its spawn, or a call the runner
+        // will not run as asked (limits it cannot apply).
+        RunnerErrorKind::OutputTooLarge | RunnerErrorKind::SpawnFailed | RunnerErrorKind::Rejected => {
+            HelperError::Rejected(message)
+        }
+        _ => HelperError::Unavailable(message),
+    }
+}
+
 impl HelperError {
     #[must_use]
     pub const fn kind(&self) -> ControlErrorKind {
@@ -914,6 +951,18 @@ impl HelperError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exec_the_runner_refuses_does_not_lose_the_sandbox() {
+        use sandbox_protocol::RunnerErrorKind as Kind;
+        for kind in [Kind::OutputTooLarge, Kind::SpawnFailed, Kind::Rejected] {
+            assert_eq!(exec_refusal(kind, "x".into()).kind(), ControlErrorKind::Rejected, "{kind:?}");
+        }
+        assert_eq!(exec_refusal(Kind::InvalidRequest, "x".into()).kind(), ControlErrorKind::InvalidRequest);
+        for kind in [Kind::Io, Kind::Internal, Kind::UnsupportedVersion] {
+            assert_eq!(exec_refusal(kind, "x".into()).kind(), ControlErrorKind::Unavailable, "{kind:?}");
+        }
+    }
 
     #[test]
     fn ids_are_restricted() {
@@ -947,6 +996,17 @@ mod tests {
         assert_eq!(guest_cwd(ws, Some("/work/session/L1")).unwrap(), "/work/session/L1");
         for bad in ["", ".", "../x", "L1/../../x"] {
             assert!(guest_cwd(ws, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_receipted_exec_names_one_lease_directory() {
+        assert_eq!(receipt_lease(Some("L1")).unwrap(), "L1");
+        for bad in [None, Some(""), Some("L1/sub"), Some("/work/session/L1"), Some("..")] {
+            assert!(
+                matches!(receipt_lease(bad), Err(HelperError::Rejected(_))),
+                "{bad:?}"
+            );
         }
     }
 
