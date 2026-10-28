@@ -1,0 +1,201 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Threat model: why GAS isolates every tool call, not only every session
+
+GAS puts two isolation boundaries around an agent:
+
+- **Session isolation.** One sandbox per agent session, booted on the first
+  admitted `run` and kept warm. The default backend is a Firecracker microVM
+  with no network interface and no host mount
+  ([`stack/isolation_sandbox/`](./stack/isolation_sandbox/README.md)).
+- **Tool-call isolation.** Every `mcp__axis__run` call runs in a fresh AXIS
+  sandbox (Landlock, seccomp, network namespace) under the policy of the lease
+  making the call, and its processes end when the call ends
+  ([`stack/gateway/tool_plane/axis.js`](./stack/gateway/tool_plane/axis.js),
+  [`session_sandbox.js`](./stack/gateway/tool_plane/session_sandbox.js)).
+
+A common objection is that the second boundary adds nothing: all calls in a
+session belong to the same agent, so if the agent is compromised every call is
+compromised. This document states the threat model that answers that
+objection, what tool-call isolation protects, and what it does not.
+
+## The core argument
+
+The objection treats the session as one principal with one level of trust.
+An agent is not that. What it does next depends on its context window, and the
+context window changes with every tool output. Call 3 can read an
+attacker-written issue, a web page, a test file or an MCP response. Calls 1 and
+2 ran before that content arrived; call 4 runs after. One session therefore
+passes through several trust states, and the attacker enters partway through,
+not at session start.
+
+The two boundaries protect different things:
+
+- Session isolation protects the host and other sessions from this session.
+- Tool-call isolation protects this session's own credentials, data, later
+  privileged steps and audit trail from a compromise that started in an
+  earlier call.
+
+## Assets
+
+- Credentials the session can use, such as the git push credential and
+  provider keys. They are held host-side: a push presents a sealed credential
+  handle that only the credential proxy unseals
+  ([`stack/shared/credential_proxy.js`](./stack/shared/credential_proxy.js)).
+- Private data the agent read earlier in the session.
+- The lease workspaces and the source code in them.
+- Later privileged steps, such as an approved `WriteCapable` push.
+- The integrity of the ledger: one receipt and one recorded outcome per call.
+- The host, and other sessions on the same machine.
+
+## Adversaries
+
+In scope:
+
+- **Data attacker.** Controls content the agent reads: an issue, a document, a
+  web page, a test's output, an MCP response. This is indirect prompt
+  injection. The attacker cannot run code directly but can steer which
+  commands the agent issues.
+- **Code attacker.** Controls code that a tool call executes: an `npm` or
+  `pip` install script, the repository's own tests, a poisoned dependency, or
+  a malicious MCP server.
+- **Non-malicious failure.** A confused or misaligned model issues a
+  destructive command with no attacker involved.
+
+Out of scope:
+
+- A compromised host kernel, Firecracker VMM or hypervisor.
+- A compromised gateway, broker or policy signing material.
+- A malicious operator or a malicious session owner.
+- Microarchitectural side channels.
+
+Assumptions:
+
+- Model-level defenses can be bypassed. Prompt-injection detectors and
+  guards, including the optional admission engine and DefenseClaw, reduce risk
+  but cannot be the only line of defense (Nasr et al., below). Any call may be
+  the first compromised one, and the design must bound what that call can do.
+- AXIS enforces the policy it is given or refuses to start. The session
+  sandbox probes this with a canary file before accepting work and reports
+  `not_enforcing` otherwise.
+
+## Threats and controls
+
+Each row is an attack that a session-only boundary does not stop, and the
+per-call control that does.
+
+| Threat | With session isolation only | Per-call control in GAS |
+|---|---|---|
+| Persistence across calls | A call that runs untrusted code (for example `pytest` on repository code) leaves a background process, an `LD_PRELOAD`, or a shadowed `git` on `PATH`, and it waits for a later call that has more authority. | `axis run` destroys its sandbox when the command exits. The runner kills every tool-uid process after each call, including `cmd &` and `setsid`. `LD_*`, `GCONV_PATH` and `BASH_ENV` never reach a tool. |
+| Privilege accumulation | The session boundary must allow the union of what every call needs, so an untrusted test run gets the same network and credentials as the push. | Each call runs under its lease's envelope (`ReadOnly`, `ExecuteLocal`, `WriteCapable`), each mapped to its own digest-pinned AXIS policy. Unknown envelopes resolve to `ReadOnly`. `WriteCapable` without an approver is downgraded. |
+| Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Empty egress selects a block-mode policy. Any egress selects a `*-gateway` policy pinned to the gateway's loopback, never direct internet. The push is a governed egress hop that checks audience, envelope, destination and approver. |
+| Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | Admission, receipt and enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
+| Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
+| Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
+| Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc` or agent configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json` and similar files at any depth. |
+
+## What tool-call isolation does not cover
+
+- **Steering the next call.** An injected instruction in call N's output can
+  still influence which command the agent asks for in call N+1. Per-call
+  isolation bounds what that command can do; it does not stop the request.
+  Information-flow control and plan-then-execute designs (CaMeL, FIDES, the
+  design-patterns paper below) address this layer.
+- **State inside a lease.** Files a call writes to its lease directory are
+  visible to the next call of the same lease by design. Separation between
+  leases comes from per-lease directories, inbox delivery that a lease cannot
+  forge, and selective revocation, not from per-call isolation.
+- **Shared tool uid.** Leases in one session sandbox share the sandbox's tool
+  uid, so calls run one at a time and the per-call process kill is what keeps
+  them apart.
+- **Weaker backends.** The `container` backend shares the host kernel
+  (`assurance: low`). `SANDBOX_PROFILE=high_assurance` refuses it.
+- **Unpatched AXIS.** The `ReadOnly` envelope needs the `workspace_read_only`
+  flag from [ROCm/axis PR #40](https://github.com/ROCm/axis/pull/40). Stock
+  AXIS up to 0.3.5 grants the workspace read-write, so `ReadOnly` calls would
+  silently run read-write. `setup.sh` builds the patched fork by default.
+- **The Claude Code hook.** It only logs and runs in the agent's own process
+  tree, so it is not a control. The `mcp__axis__run` connector is the only way
+  commands run.
+
+Tool-call isolation complements session isolation; it does not replace it.
+
+## Cost
+
+Per-call AXIS costs about 19.8 ms p50, against 244.7 ms for Docker and
+460.6 ms for a cold Firecracker boot per call
+([`experiments/latency_bench/`](./experiments/latency_bench/RESULTS.md)).
+Keeping one warm microVM per session and running a fresh AXIS sandbox per call
+inside it gives both boundaries without paying a VM boot per call.
+
+## References
+
+Isolation and privilege at the tool or tool-call level:
+
+- Wu et al. [IsolateGPT: An Execution Isolation Architecture for LLM-Based
+  Agentic Systems](https://arxiv.org/abs/2403.04960). NDSS 2025. Runs each app
+  in its own isolated environment and mediates every interaction.
+- [ACE: A Security Architecture for LLM-Integrated App
+  Systems](https://arxiv.org/abs/2504.20984). NDSS 2026. Breaks IsolateGPT and
+  adds data and capability barriers between apps during execution.
+- Shi et al. [Progent: Programmable Privilege Control for LLM
+  Agents](https://arxiv.org/abs/2504.11703). Identifies over-privileged tool
+  access as the root cause and checks every tool call against a
+  least-privilege policy.
+- Bühler et al. [Securing AI Agent Execution
+  (AgentBound)](https://arxiv.org/abs/2510.21236). OS-enforced, Android-style
+  permissions for MCP servers.
+- Tsai and Bagdasarian. [Contextual Agent Security: A Policy for Every
+  Purpose (Conseca)](https://arxiv.org/abs/2501.17070). HotOS 2025.
+  Just-in-time policies per task, enforced deterministically on each tool
+  call.
+- Debenedetti et al. [Defeating Prompt Injections by Design
+  (CaMeL)](https://arxiv.org/abs/2503.18813). Capabilities enforced when tools
+  are called.
+- Costa et al. [Securing AI Agents with Information-Flow Control
+  (FIDES)](https://arxiv.org/abs/2505.23643). Labels propagate through tool
+  calls; policy is checked before each invocation.
+- Beurer-Kellner et al. [Design Patterns for Securing LLM Agents against
+  Prompt Injections](https://arxiv.org/abs/2506.08837). Lists sandboxed
+  execution as a baseline for every agent.
+
+Evidence that the session is the wrong unit of trust:
+
+- Greshake et al. [Not what you've signed up for: Compromising Real-World
+  LLM-Integrated Applications with Indirect Prompt
+  Injection](https://arxiv.org/abs/2302.12173).
+- Debenedetti et al. [AgentDojo](https://arxiv.org/abs/2406.13352).
+- Wang et al. [MCPTox](https://arxiv.org/abs/2508.14925). 72.8% attack
+  success from poisoned tool metadata; more capable models are more
+  susceptible.
+- Zhao et al. [When MCP Servers Attack](https://arxiv.org/abs/2509.24272).
+  Treats MCP servers as active threat actors; existing scanners miss them.
+- Song et al. [Beyond the Protocol](https://arxiv.org/abs/2506.02040).
+  Malicious MCP servers pass marketplace audits and users install them.
+- Nasr et al. [The Attacker Moves Second](https://arxiv.org/abs/2510.09023).
+  USENIX Security 2026. Adaptive attacks bypass 12 prompt-injection and
+  jailbreak defenses at over 90% success.
+- Marchand et al. [Quantifying Frontier LLM Capabilities for Container
+  Sandbox Escape](https://arxiv.org/abs/2603.02277). UK AISI. Frontier models
+  reliably exploit common container misconfigurations.
+- Christodorescu et al. [Systems Security Foundations for Agentic
+  Computing](https://arxiv.org/abs/2512.01295). Classic systems-security
+  principles applied to agents, with 11 real-world attack case studies.
+
+Industry and classic:
+
+- Meta. [Agents Rule of Two](https://ai.meta.com/blog/practical-ai-agent-security/).
+  Per-call envelopes enforce it for every call rather than once per session.
+- Anthropic. [Making Claude Code more secure and autonomous with
+  sandboxing](https://www.anthropic.com/engineering/claude-code-sandboxing).
+  Sandboxes each Bash command and its child processes.
+- Chang et al. [Cisco Integrated AI Security and Safety Framework
+  Report](https://arxiv.org/abs/2512.12921). Lists tool mediation and agent
+  sandboxing under agentic security.
+- Saltzer and Schroeder, *The Protection of Information in Computer Systems*
+  (1975); Provos et al., *Preventing Privilege Escalation* (USENIX Security
+  2003); Reis et al., *Site Isolation* (USENIX Security 2019).
