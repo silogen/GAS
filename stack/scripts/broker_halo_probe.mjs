@@ -29,7 +29,6 @@ import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { commitRunAdmit, retireLeaseCone } from "../gateway/tool_plane/broker.js";
 import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../shared/network_mode.js";
 import { digestFile } from "../shared/policy_digest.js";
 
 const BROKERD = fileURLToPath(new URL("../broker/brokerd.mjs", import.meta.url));
@@ -300,7 +299,7 @@ async function main() {
     check(second?.receipt?.lease_id === lease, "the broker admits a second run on the same lease", JSON.stringify(second?.admission));
     const wide = await direct(
       second?.receipt?.command_id,
-      policyText(policyPathForEnvelope(ENVELOPE.WriteCapable, {}, NETWORK_MODE.gatewayOnly)),
+      policyText(policyPathForEnvelope(ENVELOPE.WriteCapable, {})),
     );
     check(refused(wide, "policy_not_entitled"), "a policy the lease is not entitled to is refused", JSON.stringify(wide));
 

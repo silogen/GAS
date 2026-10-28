@@ -25,11 +25,10 @@ import {
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
-import { NETWORK_MODE } from "../shared/network_mode.js";
 import { digestFile } from "../shared/policy_digest.js";
 
 const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
-const WRITE_GATEWAY = digestFile(policyPathForEnvelope(ENVELOPE.WriteCapable, {}, NETWORK_MODE.gatewayOnly));
+const WRITE_CAPABLE = digestFile(policyPathForEnvelope(ENVELOPE.WriteCapable, {}));
 const EXEC_LOCAL = digestFile(policyPathForEnvelope(ENVELOPE.ExecuteLocal, {}));
 const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
 
@@ -97,7 +96,7 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   const r0 = admit(sink, identity, 0).receipt;
   assert.equal((await ask(r0, { session: "s-other" })).error, "wrong_session");
   assert.equal((await ask(r0, { lease_id: "L-other" })).error, "wrong_lease");
-  assert.equal((await ask(r0, { policy_sha256: WRITE_GATEWAY })).error, "policy_not_entitled");
+  assert.equal((await ask(r0, { policy_sha256: WRITE_CAPABLE })).error, "policy_not_entitled");
   assert.equal((await ask(r0, { policy_sha256: "sha256:nope" })).error, "policy_unpinned");
   assert.equal((await ask({ command_id: "run:s-refuse:x:9", lease_id: root })).error, "unknown_receipt");
   // None of the refusals spent it.
@@ -109,7 +108,7 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   identity.bindLease(child.lease);
   const r1 = admit(sink, identity, 1).receipt;
   assert.equal(r1.lease_id, child.lease.lease_id);
-  assert.equal((await ask(r1, { policy_sha256: WRITE_GATEWAY })).error, "policy_not_entitled");
+  assert.equal((await ask(r1, { policy_sha256: WRITE_CAPABLE })).error, "policy_not_entitled");
   assert.equal((await ask(r1, { policy_sha256: EXEC_LOCAL })).ok, true);
 
   // Admitted, then the root is revoked before the exec: the helper is refused.
