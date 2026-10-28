@@ -221,8 +221,23 @@ function Install-Vmm {
       if ($got -ne $p.Value) { Fail "$($p.Name) sha256 $got, artifacts.json pins $($p.Value)" }
     }
   }
-  @{ tag = $Artifacts.tag } | ConvertTo-Json | Set-Content -Path (Join-Path $Vmm "installed.json") -Encoding ascii
+  @{ tag = $Artifacts.tag; archives = (Get-PinnedArchives $Artifacts) } | ConvertTo-Json | Set-Content -Path (Join-Path $Vmm "installed.json") -Encoding ascii
   Say "host tools and guest image $($Artifacts.tag): verified"
+}
+
+function Get-PinnedArchives($doc) {
+  (@($doc.archives) | ForEach-Object { "$($_.name)=$($_.sha256)" } | Sort-Object) -join ";"
+}
+
+# The helper and guest speak the protocol of the commit that pinned them, so
+# a clone that pins another release must not start on the installed one.
+function Assert-InstalledMatchesClone {
+  $f = Join-Path $Vmm "installed.json"
+  if (-not (Test-Path $f)) { Fail "not installed: run gas.ps1 install" }
+  $inst = Get-Content $f -Raw | ConvertFrom-Json
+  if ($inst.archives -ne (Get-PinnedArchives $Artifacts)) {
+    Fail "installed $($inst.tag) is not the release this clone pins ($($Artifacts.tag)): run gas.ps1 install"
+  }
 }
 
 function Install-DefenseClaw {
@@ -501,7 +516,7 @@ function Set-GatewayEnv([string]$data, [string]$session) {
 
 function Start-Gas([string]$data, [string]$session) {
   $ErrorActionPreference = "Continue"
-  if (-not (Test-Path (Join-Path $Vmm "installed.json"))) { Fail "not installed: run gas.ps1 install" }
+  Assert-InstalledMatchesClone
   if (-not (Get-Whp)) { Fail "the Windows Hypervisor Platform is off; see gas.ps1 check" }
   $n = Get-NodeExe; if (-not $n) { Fail "Node 22.15 or later is not on PATH" }
   if (PidOf "gateway") { Say "already running (gas.ps1 stop first)"; return }

@@ -280,9 +280,10 @@ Still open:
 4. **File effects.** The catalog's file slots (writes outside the lease
    workspace) use the `openat2` applier, which is Linux-only; they are off.
 5. **Release.** `stack/platforms/windows/pack_release.sh` builds the host
-   tools and guest image and pins them in `artifacts.json`. `windows-v0.1.0`
+   tools and guest image and pins them in `artifacts.json`. `windows-v0.2.0`
    is a GitHub prerelease: CI builds the host tools, the guest image is
-   attached by hand.
+   attached by hand. `.github/scripts/windows-release-pin.sh` fails a PR
+   that changes what they are built from without a new pin.
    `openvmm.exe` comes from OpenVMM's CI build (OpenVMM publishes no Windows
    binary).
 6. **One machine.** All of this ran on one laptop. Not yet tried: another

@@ -144,12 +144,24 @@ jobs:
             echo '```'; cat shellcheck-advisory.txt; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # A change to what the native Windows release is built from must pin a new
+  # release in the same PR (.github/scripts/windows-release-pin.sh).
+  windows-release-pin:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: bash .github/scripts/windows-release-pin.sh "origin/${{ github.base_ref }}"
+
   # The single required status check. Add THIS to the branch ruleset, not the
   # individual jobs above: a job that is skipped reports success to the
   # aggregate, so the gate stays accurate as jobs come and go.
   ci-gate:
     if: always()
-    needs: [node, rust, python, lint]
+    needs: [node, rust, python, lint, windows-release-pin]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
