@@ -141,6 +141,10 @@ pub struct FirecrackerConfig {
     pub harness_source: Option<PathBuf>,
     #[serde(default = "default_harness_mib")]
     pub harness_size_mib: u64,
+    /// The harness drive built from `harness_source` at startup and shared
+    /// read-only by every VM. Set by `Backend::new`, never by the config file.
+    #[serde(skip)]
+    pub harness_image: PathBuf,
     #[serde(default = "default_mkfs")]
     pub mkfs_ext4: PathBuf,
     #[serde(default)]

@@ -41,6 +41,8 @@ const GUEST_CID: u32 = 3;
 const TOKEN_DRIVE_BYTES: usize = 4096;
 /// Swept like a sandbox, so a template left by a crashed helper is rebuilt.
 const TEMPLATE_DIR: &str = "sbx-template";
+/// Swept like a sandbox, so each helper start packs the harness tree afresh.
+const HARNESS_DIR: &str = "sbx-harness";
 /// 519 is X86_FEATURE_SHSTK (CPUID 7.0 ECX bit 7). KVM exposes CET to guests
 /// since Linux 6.18, but Firecracker 1.13 snapshots do not carry its state: a
 /// clone whose kernel enabled shadow stacks faults on its first XRSTORS.
@@ -50,7 +52,8 @@ const TEMPLATE_BOOT_ARGS: &str = "sandbox.snapshot=template clearcpuid=519";
 // snapshot at its own drives and vsock socket.
 const WORKSPACE_DRIVE: &str = "workspace.ext4";
 const TOKEN_DRIVE: &str = "token.img";
-/// Read-only harness tree. Firecracker `is_read_only: true`; guest mounts `ro`.
+/// Read-only harness tree, one image for every VM like the rootfs.
+/// Firecracker `is_read_only: true`; guest mounts `ro`.
 const HARNESS_DRIVE: &str = "harness.ext4";
 const VSOCK_SOCKET: &str = "vsock.sock";
 const API_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,6 +61,7 @@ const API_TIMEOUT: Duration = Duration::from_secs(60);
 const JAIL_FIRECRACKER: &str = "/firecracker";
 const JAIL_KERNEL: &str = "/vmlinux";
 const JAIL_ROOTFS: &str = "/rootfs.ext4";
+const JAIL_HARNESS: &str = "/harness.ext4";
 const JAIL_SANDBOX: &str = "/sandbox";
 const JAIL_TEMPLATE: &str = "/template";
 
@@ -190,6 +194,7 @@ impl Backend {
                         )));
                     }
                 }
+                fc.harness_image = build_shared_harness(&fc, &state_dir.join(HARNESS_DIR)).await?;
                 let template = if fc.snapshot_template {
                     Some(build_template(&fc, &state_dir.join(TEMPLATE_DIR), boot_timeout).await?)
                 } else {
@@ -476,7 +481,6 @@ async fn build_template(
     for name in [
         WORKSPACE_DRIVE,
         TOKEN_DRIVE,
-        HARNESS_DRIVE,
         "pid",
         "api.sock",
         VSOCK_SOCKET,
@@ -514,13 +518,31 @@ async fn prepare_drives(
     write_private(
         &request.dir.join(TOKEN_DRIVE),
         &token_drive(request.token, now),
-    )?;
-    build_harness_image(
-        config,
-        &request.dir.join(HARNESS_DRIVE),
-        config.harness_source.as_deref(),
     )
-    .await
+}
+
+/// Packs the harness tree once per helper start. Every VM reads the same
+/// image, so packing it per sandbox cost a full `mkfs.ext4 -d` (about 1 s for
+/// a Claude tree) on each create.
+async fn build_shared_harness(
+    config: &FirecrackerConfig,
+    dir: &Path,
+) -> Result<PathBuf, HelperError> {
+    let started = Instant::now();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(|error| HelperError::Config(format!("harness dir: {error}")))?;
+    let image = dir.join(HARNESS_DRIVE);
+    build_harness_image(config, &image, config.harness_source.as_deref())
+        .await
+        .map_err(|error| HelperError::Config(format!("harness image: {error}")))?;
+    tracing::info!(
+        image = %image.display(),
+        build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "harness image ready"
+    );
+    Ok(image)
 }
 
 /// Guest connects to host CID 2 port P; Firecracker forwards it to `<uds>_<P>`.
@@ -599,6 +621,7 @@ fn jail_args(
     bind("--ro-bind", &config.firecracker_bin, JAIL_FIRECRACKER);
     bind("--ro-bind", &config.kernel, JAIL_KERNEL);
     bind("--ro-bind", &config.rootfs, JAIL_ROOTFS);
+    bind("--ro-bind", &config.harness_image, JAIL_HARNESS);
     bind("--bind", dir, JAIL_SANDBOX);
     if let Some(template) = template_dir {
         bind("--ro-bind", template, JAIL_TEMPLATE);
@@ -693,10 +716,18 @@ async fn api_call(
 /// paths are relative to the sandbox dir (see [`WORKSPACE_DRIVE`]).
 fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
     let template_arg = if template { TEMPLATE_BOOT_ARGS } else { "" };
-    let (kernel, rootfs) = if config.jail.enabled {
-        (PathBuf::from(JAIL_KERNEL), PathBuf::from(JAIL_ROOTFS))
+    let (kernel, rootfs, harness) = if config.jail.enabled {
+        (
+            PathBuf::from(JAIL_KERNEL),
+            PathBuf::from(JAIL_ROOTFS),
+            PathBuf::from(JAIL_HARNESS),
+        )
     } else {
-        (config.kernel.clone(), config.rootfs.clone())
+        (
+            config.kernel.clone(),
+            config.rootfs.clone(),
+            config.harness_image.clone(),
+        )
     };
     json!({
         "boot-source": {
@@ -717,7 +748,7 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
             {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true},
             {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
             {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
-            {"drive_id": "harness", "path_on_host": HARNESS_DRIVE, "is_root_device": false, "is_read_only": true},
+            {"drive_id": "harness", "path_on_host": harness, "is_root_device": false, "is_read_only": true},
         ],
         "machine-config": machine_config(config),
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
@@ -1035,6 +1066,7 @@ mod tests {
             workspace_size_mib: 64,
             harness_source: None,
             harness_size_mib: 64,
+            harness_image: "/state/sbx-harness/harness.ext4".into(),
             mkfs_ext4: "/usr/sbin/mkfs.ext4".into(),
             boot_args_extra: String::new(),
             snapshot_template: false,
@@ -1064,15 +1096,17 @@ mod tests {
         assert_eq!(drives[1]["is_read_only"], false);
         assert_eq!(drives[2]["is_read_only"], true);
         assert_eq!(drives[3]["is_read_only"], true);
-        assert_eq!(drives[3]["path_on_host"], HARNESS_DRIVE);
+        assert_eq!(
+            drives[3]["path_on_host"], "/state/sbx-harness/harness.ext4",
+            "one harness image shared by every VM, like the rootfs"
+        );
         assert_eq!(
             [
                 &drives[1]["path_on_host"],
                 &drives[2]["path_on_host"],
-                &drives[3]["path_on_host"],
                 &vm["vsock"]["uds_path"]
             ],
-            ["workspace.ext4", "token.img", "harness.ext4", "vsock.sock"],
+            ["workspace.ext4", "token.img", "vsock.sock"],
             "relative to the sandbox dir, so snapshot clones open their own"
         );
         let boot_args = vm["boot-source"]["boot_args"].as_str().unwrap();
@@ -1153,6 +1187,7 @@ mod tests {
                 "--ro-bind /opt/fc/firecracker /firecracker",
                 "--ro-bind /opt/fc/vmlinux /vmlinux",
                 "--ro-bind /opt/fc/rootfs.ext4 /rootfs.ext4",
+                "--ro-bind /state/sbx-harness/harness.ext4 /harness.ext4",
                 "--bind /state/sbx-1 /sandbox",
                 "--ro-bind /state/sbx-template /template",
             ]
@@ -1161,6 +1196,34 @@ mod tests {
         let vm = vm_config(&config, false);
         assert_eq!(vm["boot-source"]["kernel_image_path"], "/vmlinux");
         assert_eq!(vm["drives"][0]["path_on_host"], "/rootfs.ext4");
+        assert_eq!(vm["drives"][3]["path_on_host"], "/harness.ext4");
+    }
+
+    #[tokio::test]
+    async fn shared_harness_image_is_packed_once_with_the_tree() {
+        let mkfs = Path::new("/usr/sbin/mkfs.ext4");
+        let debugfs = Path::new("/usr/sbin/debugfs");
+        if !mkfs.exists() || !debugfs.exists() {
+            eprintln!("skipping: e2fsprogs not installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sbx-harnessimg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("tree/bin")).unwrap();
+        fs::write(root.join("tree/bin/claude"), "#!/bin/sh\n").unwrap();
+        let mut config = fc_config();
+        config.harness_source = Some(root.join("tree"));
+        let image = build_shared_harness(&config, &root.join(HARNESS_DIR))
+            .await
+            .unwrap();
+        assert_eq!(image, root.join(HARNESS_DIR).join(HARNESS_DRIVE));
+        let listing = std::process::Command::new(debugfs)
+            .args(["-R", "cat /bin/claude"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listing.stdout), "#!/bin/sh\n");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
