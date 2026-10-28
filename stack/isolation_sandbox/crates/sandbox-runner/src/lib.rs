@@ -518,22 +518,24 @@ where
             version,
         } = request
         {
-            // The payload is on the wire whatever we answer; drain it first so
-            // the stream stays framed.
-            let archive = read_payload(&mut stream, bytes, config.max_export_bytes).await?;
-            Reply::Frame(match archive {
-                Err(error) => error_response(request_id, &error),
-                Ok(_) if version != RUNNER_PROTOCOL_VERSION => {
-                    error_response(request_id, &RunnerError::UnsupportedVersion(version))
-                }
-                Ok(archive) => match import_archive(config, &dest, archive).await {
-                    Ok(files) => RunnerResponse::Imported {
-                        version: RUNNER_PROTOCOL_VERSION,
-                        request_id,
-                        files,
-                    },
-                    Err(error) => error_response(request_id, &error),
+            // The payload is on the wire whatever we answer; it is always read
+            // to its end so the stream stays framed.
+            let imported = if bytes > config.max_export_bytes {
+                drain_payload(&mut stream, bytes).await?;
+                Err(RunnerError::OutputTooLarge(config.max_export_bytes))
+            } else if version != RUNNER_PROTOCOL_VERSION {
+                drain_payload(&mut stream, bytes).await?;
+                Err(RunnerError::UnsupportedVersion(version))
+            } else {
+                import_stream(config, &dest, &mut stream, bytes).await?
+            };
+            Reply::Frame(match imported {
+                Ok(files) => RunnerResponse::Imported {
+                    version: RUNNER_PROTOCOL_VERSION,
+                    request_id,
+                    files,
                 },
+                Err(error) => error_response(request_id, &error),
             })
         } else {
             dispatch(config, request).await
@@ -654,33 +656,90 @@ async fn dispatch(config: &RunnerConfig, request: RunnerRequest) -> Reply {
     }
 }
 
-/// Reads exactly `bytes` of payload. Over `limit` the bytes are still drained
-/// so the next frame parses, and the request fails.
-async fn read_payload<R>(
-    stream: &mut R,
-    bytes: u64,
-    limit: u64,
-) -> Result<Result<Vec<u8>, RunnerError>, RunnerError>
+async fn drain_payload<R>(stream: &mut R, bytes: u64) -> Result<(), RunnerError>
 where
     R: AsyncRead + Unpin,
 {
-    let io_error = |error: io::Error| RunnerError::Io(format!("import payload: {error}"));
-    if bytes > limit {
-        tokio::io::copy(&mut (&mut *stream).take(bytes), &mut tokio::io::sink())
-            .await
-            .map_err(io_error)?;
-        return Ok(Err(RunnerError::OutputTooLarge(limit)));
-    }
-    let mut archive = Vec::with_capacity(usize::try_from(bytes).unwrap_or(0));
-    (&mut *stream)
-        .take(bytes)
-        .read_to_end(&mut archive)
+    let copied = tokio::io::copy(&mut (&mut *stream).take(bytes), &mut tokio::io::sink())
         .await
-        .map_err(io_error)?;
-    if archive.len() as u64 != bytes {
+        .map_err(|error| RunnerError::Io(format!("import payload: {error}")))?;
+    if copied != bytes {
         return Err(RunnerError::Io("import payload truncated".into()));
     }
-    Ok(Ok(archive))
+    Ok(())
+}
+
+const IMPORT_CHUNK: u64 = 64 * 1024;
+const IMPORT_QUEUE_CHUNKS: usize = 16;
+
+/// Unpacks the payload while it arrives: the archive is never held whole in
+/// guest memory, where every fresh page is a costly fault under nested
+/// virtualization, and unpacking overlaps the transfer. The payload is read to
+/// its end even when unpacking stops early. The outer error means the stream
+/// itself failed.
+async fn import_stream<R>(
+    config: &RunnerConfig,
+    dest: &str,
+    stream: &mut R,
+    bytes: u64,
+) -> Result<Result<u64, RunnerError>, RunnerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let (chunks, receiver) = tokio::sync::mpsc::channel(IMPORT_QUEUE_CHUNKS);
+    let feed = async {
+        let chunks = chunks;
+        let mut remaining = bytes;
+        let mut unpacking = true;
+        while remaining > 0 {
+            let mut chunk = vec![0_u8; usize::try_from(remaining.min(IMPORT_CHUNK)).unwrap_or(0)];
+            stream.read_exact(&mut chunk).await?;
+            remaining -= chunk.len() as u64;
+            if unpacking && chunks.send(chunk).await.is_err() {
+                unpacking = false;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let (payload, imported) = tokio::join!(
+        feed,
+        import_archive(
+            config,
+            dest,
+            ChunkReader {
+                receiver,
+                chunk: Vec::new(),
+                at: 0
+            }
+        )
+    );
+    payload.map_err(|error| RunnerError::Io(format!("import payload: {error}")))?;
+    Ok(imported)
+}
+
+/// The unpacker's end of `import_stream`'s queue.
+struct ChunkReader {
+    receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    at: usize,
+}
+
+impl io::Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.chunk.len() {
+            match self.receiver.blocking_recv() {
+                Some(chunk) => {
+                    self.chunk = chunk;
+                    self.at = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.chunk.len() - self.at);
+        buf[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 fn relative_normal(path: &Path) -> Option<PathBuf> {
@@ -726,7 +785,7 @@ fn chown_tool(path: &Path, owner: Option<ToolUser>) -> io::Result<()> {
 async fn import_archive(
     config: &RunnerConfig,
     dest: &str,
-    archive: Vec<u8>,
+    archive: impl io::Read + Send + 'static,
 ) -> Result<u64, RunnerError> {
     let dest = relative_normal(Path::new(dest))
         .filter(|path| !path.as_os_str().is_empty())
@@ -737,7 +796,7 @@ async fn import_archive(
         let io_error = |error: io::Error| RunnerError::Io(format!("import: {error}"));
         let root = ensure_real_dir(&workspace, &dest, owner).map_err(io_error)?;
         let mut files = 0;
-        let mut tar = tar::Archive::new(archive.as_slice());
+        let mut tar = tar::Archive::new(archive);
         for entry in tar.entries().map_err(io_error)? {
             let mut entry = entry.map_err(io_error)?;
             let raw = entry.path().map_err(io_error)?.into_owned();
@@ -2012,11 +2071,13 @@ mod tests {
             ..RunnerConfig::default()
         };
 
-        let files = import_archive(&config, "inbox", archive).await.unwrap();
+        let files = import_archive(&config, "inbox", io::Cursor::new(archive))
+            .await
+            .unwrap();
         let inbox = std::fs::symlink_metadata(workspace.join("inbox")).unwrap();
         let written = std::fs::read_to_string(workspace.join("inbox/note")).unwrap();
         let leaked = outside.join("note").exists();
-        let refused = import_archive(&config, "../x", Vec::new()).await.is_err();
+        let refused = import_archive(&config, "../x", io::empty()).await.is_err();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(files, 1);
         assert!(inbox.is_dir() && !inbox.file_type().is_symlink());
@@ -2045,6 +2106,68 @@ mod tests {
         assert!(validate_token("").is_err());
         assert!(validate_token("line\nbreak").is_err());
         assert!(validate_token("one-time-secret").is_ok());
+    }
+
+    #[tokio::test]
+    async fn import_stays_framed_when_unpacking_stops_early() {
+        let workspace =
+            std::env::temp_dir().join(format!("sbx-runner-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = RunnerConfig {
+            workspace_path: workspace.clone(),
+            ..RunnerConfig::default()
+        };
+        // Larger than the unpacker's queue, so the rest must be drained.
+        let big = vec![7_u8; 3 * 1024 * 1024];
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(big.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "big.bin", big.as_slice())
+            .unwrap();
+        let archive = builder.into_inner().unwrap();
+        let (runner_stream, host_stream) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            serve_stream(
+                runner_stream,
+                &config,
+                "secret".into(),
+                EnforcementReport::default(),
+            )
+            .await
+        });
+        let mut host = BufReader::new(host_stream);
+        let mut line = String::new();
+        host.read_line(&mut line).await.unwrap();
+        let mut replies = Vec::new();
+        for (id, dest) in [("bad", "../x"), ("good", "inbox")] {
+            let request = format!(
+                "{{\"operation\":\"import\",\"version\":1,\"request_id\":\"{id}\",\"dest\":\"{dest}\",\"bytes\":{}}}\n",
+                archive.len()
+            );
+            host.get_mut().write_all(request.as_bytes()).await.unwrap();
+            host.get_mut().write_all(&archive).await.unwrap();
+            line.clear();
+            host.read_line(&mut line).await.unwrap();
+            replies.push(serde_json::from_str::<RunnerResponse>(line.trim_end()).unwrap());
+        }
+        drop(host);
+        task.await.unwrap().unwrap();
+        let written = std::fs::read(workspace.join("inbox/big.bin")).unwrap();
+        let _ = std::fs::remove_dir_all(&workspace);
+        assert!(
+            matches!(replies[0], RunnerResponse::Error { .. }),
+            "{:?}",
+            replies[0]
+        );
+        assert!(
+            matches!(replies[1], RunnerResponse::Imported { files: 1, .. }),
+            "{:?}",
+            replies[1]
+        );
+        assert_eq!(written, big);
     }
 
     #[tokio::test]

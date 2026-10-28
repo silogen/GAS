@@ -22,6 +22,11 @@ import {
 
 export const FILE_EMPTY = "0".repeat(40);
 
+/** The applier needs openat2, so elsewhere file effects are refused by name. */
+function noApplierReason(platform = process.platform) {
+  return platform === "linux" ? "no_file_applier" : "file_effects_linux_only";
+}
+
 function sha256(buf) {
   return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
 }
@@ -51,7 +56,7 @@ export async function filePrecondition({ ticketSock, ticket, dest, env } = {}) {
   const canon = canonicalDest({ dest, effect_type: EFFECT_TYPE.fileWrite }, FILE_WRITE_DESCRIPTOR);
   if (!canon) return { ok: false, reason: "bad_dest", precondition: null, source: null };
   const sock = ticketSock || fileApplierSock(env);
-  if (!sock) return { ok: false, reason: "no_file_applier", precondition: null, source: null };
+  if (!sock) return { ok: false, reason: noApplierReason(), precondition: null, source: null };
   let tkt = ticket;
   let minted = false;
   if (!tkt) {
@@ -83,7 +88,7 @@ export async function applyFile(args = {}) {
     return { ok: false, reason: "dest_root_not_allowed", status: null };
   }
   const sock = args.ticketSock || fileApplierSock(args.env);
-  if (!sock) return { ok: false, reason: "no_file_applier", status: null };
+  if (!sock) return { ok: false, reason: noApplierReason(), status: null };
   const dest = canonicalDest({ dest: args.dest, effect_type: EFFECT_TYPE.fileWrite }, FILE_WRITE_DESCRIPTOR);
   if (!dest) return { ok: false, reason: "bad_dest", status: null };
   const frozen = freezeFile(args.bytes);

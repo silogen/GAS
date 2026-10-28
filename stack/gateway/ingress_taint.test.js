@@ -22,7 +22,8 @@ import { requestOnce } from "../approver/protocol.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { startFakeRouter } from "../shared/testing/fake_router.js";
 
-const noSockets = process.platform === "win32" ? "unix sockets" : false;
+const ipc = (dir, name) =>
+  process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
 });
@@ -102,7 +103,7 @@ async function withGateway(fn, { approver: withApprover = false, env: extra = {}
   let approver = null;
   let admin = null;
   if (withApprover) {
-    const sockets = { gateway: join(dir, "gw.sock"), admin: join(dir, "admin.sock") };
+    const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
     approver = await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30 });
     env.APPROVER_GATEWAY_SOCKET = sockets.gateway;
     admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
@@ -242,7 +243,7 @@ test("a workspace result DefenseClaw flags only for a path rule reaches the mode
   );
 });
 
-test("the approver gets the narrowed turn again with the taint, and can still grant what it asked for", { skip: noSockets }, async () => {
+test("the approver gets the narrowed turn again with the taint, and can still grant what it asked for", async () => {
   await withGateway(
     async ({ gw, post, approver, admin }) => {
       await post(conversation(FIX));
@@ -355,7 +356,7 @@ test("classifier: once the session is tainted, commands no longer wait for verdi
   );
 });
 
-test("the approver can clear the taint with a written reason; the next result that taints takes it back", { skip: noSockets }, async () => {
+test("the approver can clear the taint with a written reason; the next result that taints takes it back", async () => {
   await withGateway(
     async ({ gw, post, approver, admin, rows }) => {
       await post(conversation(FIX));

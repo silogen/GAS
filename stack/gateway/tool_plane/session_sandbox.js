@@ -113,10 +113,12 @@ export function treeFingerprint(dir) {
 /**
  * Deployment profile from SANDBOX_PROFILE. Unset or "standard": sandboxes of
  * any backend, host AXIS without SANDBOX_SOCKET. "high_assurance", or any
- * value not understood: microVM sandboxes only, nothing else runs.
+ * value not understood: microVM sandboxes only, nothing else runs. Windows
+ * has no host AXIS, so it is always high_assurance.
  */
-export function sandboxProfile(env) {
+export function sandboxProfile(env, platform = process.platform) {
   const value = env.SANDBOX_PROFILE || "standard";
+  if (platform === "win32") return { name: "high_assurance", requireAssurance: "high", hostFallback: false };
   if (value === "standard") return { name: value, requireAssurance: null, hostFallback: true };
   return { name: "high_assurance", requireAssurance: "high", hostFallback: false, requested: value };
 }

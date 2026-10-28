@@ -44,7 +44,9 @@ else say "Go ${GO_VERSION} present"; fi
 go version
 
 # --- Rust ------------------------------------------------------------------
-if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+# env.sh leaves CARGO_HOME unset when it keeps the machine's own rustup.
+if { [ -n "${CARGO_HOME:-}" ] && [ ! -x "$CARGO_HOME/bin/cargo" ]; } \
+  || { [ -z "${CARGO_HOME:-}" ] && ! command -v cargo >/dev/null 2>&1; }; then
   say "installing Rust (rustup, minimal) -> $HALO_TOOLS/{rustup,cargo}"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
 else say "Rust present"; fi

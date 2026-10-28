@@ -9,7 +9,10 @@
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -28,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{BackendConfig, FirecrackerConfig, LocalDevConfig, OciConfig, Profile},
+    config::{BackendConfig, FirecrackerConfig, HugePages, LocalDevConfig, OciConfig, Profile},
     oci, sha256_file, HelperError,
 };
 
@@ -322,7 +325,8 @@ async fn boot_firecracker(
         &dir.join("vm.json"),
         &serde_json::to_vec_pretty(vm_config).map_err(internal)?,
     )?;
-    let (listener, listener_path) = runner_listener(dir)?;
+    let sockets = SocketDir::open(dir)?;
+    let (listener, listener_path) = runner_listener(&sockets, dir)?;
     let mut command = firecracker_command(config, dir, id, None)?;
     command.arg("--config-file").arg("vm.json");
     let process = command
@@ -342,7 +346,8 @@ async fn restore_firecracker(
     let started = Instant::now();
     let dir = request.dir;
     prepare_drives(config, request).await?;
-    let (listener, listener_path) = runner_listener(dir)?;
+    let sockets = SocketDir::open(dir)?;
+    let (listener, listener_path) = runner_listener(&sockets, dir)?;
     let template_dir = template.snapshot.parent().unwrap_or(Path::new("/"));
     let mut process = firecracker_command(config, dir, request.sandbox_id, Some(template_dir))?
         .spawn()
@@ -354,12 +359,18 @@ async fn restore_firecracker(
     } else {
         (template.snapshot.clone(), template.memory.clone())
     };
-    let load = json!({
+    let mut load = json!({
         "snapshot_path": snapshot,
         "mem_backend": {"backend_type": "File", "backend_path": memory},
         "resume_vm": true,
     });
-    let api = dir.join("api.sock");
+    // A clone's memory is a private mapping of the template's memory file,
+    // which transparent huge pages cannot back; advising it only slowed the
+    // clone's first touches (WSL2, Firecracker 1.17).
+    if config.huge_pages == HugePages::Transparent {
+        load["huge_pages"] = "None".into();
+    }
+    let api = sockets.path("api.sock");
     let loaded = async {
         wait_for_api(&api, &mut process, request.boot_timeout).await?;
         api_call(&api, "PUT", "/snapshot/load", &load).await
@@ -414,13 +425,15 @@ async fn build_template(
     )
     .await
     .map_err(failed)?;
+    let booted = started.elapsed();
     if let Some(pid) = process.id() {
         let _ = write_private(&dir.join("pid"), format!("{pid}\n").as_bytes());
     }
     let mut stream = BufReader::new(stream);
     let snapshot = dir.join("vm.snap");
     let memory = dir.join("vm.mem");
-    let api = dir.join("api.sock");
+    let sockets = SocketDir::open(dir)?;
+    let api = sockets.path("api.sock");
     let taken = async {
         let line = timeout(boot_timeout, read_json_line(&mut stream, 4096))
             .await
@@ -433,6 +446,7 @@ async fn build_template(
                 "template runner: {ready:?}"
             )));
         }
+        let ready = started.elapsed();
         api_call(&api, "PATCH", "/vm", &json!({"state": "Paused"})).await?;
         api_call(
             &api,
@@ -442,11 +456,12 @@ async fn build_template(
             &json!({"snapshot_type": "Full", "snapshot_path": "vm.snap", "mem_file_path": "vm.mem"}),
         )
         .await
+        .map(|()| ready)
     }
     .await;
     let _ = process.kill().await;
     drop(stream);
-    taken.map_err(failed)?;
+    let ready = taken.map_err(failed)?;
     for name in [
         WORKSPACE_DRIVE,
         TOKEN_DRIVE,
@@ -458,7 +473,10 @@ async fn build_template(
     }
     tracing::info!(
         template = %dir.display(),
-        build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        boot_ms = booted.as_millis(),
+        probe_ms = ready.saturating_sub(booted).as_millis(),
+        snapshot_ms = started.elapsed().saturating_sub(ready).as_millis(),
+        build_ms = started.elapsed().as_millis(),
         "snapshot template ready"
     );
     Ok(Template { snapshot, memory })
@@ -488,9 +506,12 @@ async fn prepare_drives(
 }
 
 /// Guest connects to host CID 2 port P; Firecracker forwards it to `<uds>_<P>`.
-fn runner_listener(dir: &Path) -> Result<(UnixListener, PathBuf), HelperError> {
-    let path = dir.join(format!("{VSOCK_SOCKET}_{RUNNER_VSOCK_PORT}"));
-    Ok((bind_private(&path)?, path))
+fn runner_listener(
+    sockets: &SocketDir,
+    dir: &Path,
+) -> Result<(UnixListener, PathBuf), HelperError> {
+    let name = format!("{VSOCK_SOCKET}_{RUNNER_VSOCK_PORT}");
+    Ok((bind_private(&sockets.path(&name))?, dir.join(name)))
 }
 
 /// Runs Firecracker in the sandbox dir. Jailed (the default), bubblewrap first gives
@@ -679,9 +700,19 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
             {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
             {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
         ],
-        "machine-config": {"vcpu_count": config.vcpus, "mem_size_mib": config.mem_mib, "smt": false},
+        "machine-config": machine_config(config),
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
     })
+}
+
+fn machine_config(config: &FirecrackerConfig) -> serde_json::Value {
+    let mut machine =
+        json!({"vcpu_count": config.vcpus, "mem_size_mib": config.mem_mib, "smt": false});
+    // Left out by default: Firecracker before 1.17 rejects the field.
+    if config.huge_pages == HugePages::Transparent {
+        machine["huge_pages"] = "Transparent".into();
+    }
+    machine
 }
 
 async fn build_workspace_image(
@@ -833,6 +864,21 @@ pub(crate) async fn accept_runner(
     }
 }
 
+/// An open handle on a sandbox dir, for reaching the sockets in it. A dir
+/// below a long `state_dir` can exceed the 107 bytes of `sun_path`;
+/// `/proc/self/fd/<n>/<name>` stays short wherever the dir lives.
+pub(crate) struct SocketDir(fs::File);
+
+impl SocketDir {
+    pub(crate) fn open(dir: &Path) -> Result<Self, HelperError> {
+        fs::File::open(dir).map(Self).map_err(internal)
+    }
+
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}/{name}", self.0.as_raw_fd()))
+    }
+}
+
 pub(crate) fn bind_private(path: &PathBuf) -> Result<UnixListener, HelperError> {
     let _ = fs::remove_file(path);
     UnixListener::bind(path).map_err(internal)
@@ -882,6 +928,7 @@ mod tests {
                 enabled: false,
                 ..Default::default()
             },
+            huge_pages: HugePages::None,
         }
     }
 
@@ -920,6 +967,35 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(TEMPLATE_BOOT_ARGS));
+    }
+
+    #[test]
+    fn huge_pages_reach_firecracker_only_when_asked_for() {
+        let mut config = fc_config();
+        assert!(vm_config(&config, false)["machine-config"]
+            .get("huge_pages")
+            .is_none());
+        config.huge_pages = HugePages::Transparent;
+        assert_eq!(
+            vm_config(&config, false)["machine-config"]["huge_pages"],
+            "Transparent"
+        );
+    }
+
+    #[tokio::test]
+    async fn sockets_bind_below_a_dir_longer_than_sun_path() {
+        let dir = std::env::temp_dir()
+            .join(format!("sbx-long-{}", std::process::id()))
+            .join("d".repeat(120))
+            .join("sbx-0123456789abcdef");
+        fs::create_dir_all(&dir).unwrap();
+        let sockets = SocketDir::open(&dir).unwrap();
+        let (listener, path) = runner_listener(&sockets, &dir).unwrap();
+        assert!(path.as_os_str().len() > 108 && path.exists());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let _client = UnixStream::connect(sockets.path(name)).await.unwrap();
+        listener.accept().await.unwrap();
+        let _ = fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
     #[test]

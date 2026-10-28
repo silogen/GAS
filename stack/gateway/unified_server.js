@@ -64,7 +64,7 @@ import {
   runCatalogAdmit,
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
-import { assertProductionReady, verifyCatalogPin, isProduction } from "../shared/gas_profile.js";
+import { assertPlatformReady, assertProductionReady, verifyCatalogPin, isProduction } from "../shared/gas_profile.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
@@ -956,6 +956,12 @@ function invokedAsMain() {
 }
 
 if (invokedAsMain()) {
+  try {
+    assertPlatformReady(process.env);
+  } catch (e) {
+    console.error("[gateway]", e.message);
+    process.exit(2);
+  }
   const limits = leaseCgroupsForProcess(process.env);
   if (limits.required && !limits.cgroups) {
     console.error(

@@ -342,7 +342,7 @@ test("file apply refuses dest_root; sql refuses caller SQL and dest_root; mail m
       ticket: "tkt_file",
     });
     assert.equal(fileOut.ok, false);
-    assert.equal(fileOut.reason, "no_file_applier");
+    assert.equal(fileOut.reason, process.platform === "linux" ? "no_file_applier" : "file_effects_linux_only");
     assert.notEqual(fileOut.reason, "not_wired");
     assert.notEqual(fileOut.reason, "no_ticket");
     const rooted = await applyFile({

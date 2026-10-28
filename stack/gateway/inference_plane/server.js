@@ -46,10 +46,13 @@ import {
 import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
+import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, stripUngovernedTools } from "../../shared/ingress.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
+
+await applyUpstreamTimeout();
 
 function parseJsonEnv(v) {
   if (!v) return {};

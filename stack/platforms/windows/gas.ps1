@@ -1,0 +1,704 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+<#
+.SYNOPSIS
+  GAS on native Windows: every agent command runs in a Linux microVM
+  (OpenVMM on the Windows Hypervisor Platform) with AXIS enforcing inside it.
+
+.DESCRIPTION
+  gas.ps1 install   check the machine, install the npm deps, download and
+                    verify the host tools, the guest image and DefenseClaw
+  gas.ps1 start     start DefenseClaw, the sandbox helper and the gateway
+  gas.ps1 claude    run Claude Code against the gateway (-Prompt for one task,
+                    none for an interactive session)
+  gas.ps1 approve   decide held turns and commands, from a second terminal:
+                    approve [list] | approve approve <id> | approve deny <id> |
+                    approve stop <session>
+  gas.ps1 status    what is running, and where the results are
+  gas.ps1 stop      stop the gateway (syncs leases back), the helper, DefenseClaw
+  gas.ps1 e2e       two Claude Code turns in a fresh session, then check the ledger
+  gas.ps1 check     what install would do; installs nothing
+  gas.ps1 uninstall stop everything and delete GAS home (the repo stays)
+
+  Everything goes to $env:GAS_HOME (default $env:USERPROFILE\.gas). No step
+  needs administrator rights once the Windows Hypervisor Platform is on.
+#>
+param(
+  [Parameter(Position = 0)][ValidateSet("install", "check", "start", "stop", "status", "claude", "approve", "e2e", "uninstall")][string]$Command = "status",
+  [string]$Prompt = "",
+  [string]$From = "",
+  [string]$Model = "",
+  [string]$Upstream = "",
+  [switch]$NoDefenseClaw,
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
+)
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+$Here = $PSScriptRoot
+$Stack = (Resolve-Path (Join-Path $Here "..\..")).Path
+$Versions = Get-Content (Join-Path $Here "versions.json") -Raw | ConvertFrom-Json
+$Artifacts = Get-Content (Join-Path $Here "artifacts.json") -Raw | ConvertFrom-Json
+
+$GasHome = if ($env:GAS_HOME) { $env:GAS_HOME } else { Join-Path $env:USERPROFILE ".gas" }
+$Vmm = Join-Path $GasHome "vmm"
+$Dl = Join-Path $GasHome "downloads"
+$Dc = Join-Path $GasHome "defenseclaw"
+$Run = Join-Path $GasHome "run"
+$Logs = Join-Path $GasHome "logs"
+$Data = if ($env:GAS_DATA) { $env:GAS_DATA } else { Join-Path $GasHome "data" }
+$Port = if ($env:GATEWAY_PORT) { [int]$env:GATEWAY_PORT } else { 13400 }
+$DcPort = if ($env:DEFENSECLAW_PORT) { [int]$env:DEFENSECLAW_PORT } else { 18970 }
+$Pipe = "\\.\pipe\gas-sandbox-$env:USERNAME"
+$ApproverPipe = "\\.\pipe\gas-approver-gateway-$env:USERNAME"
+$AdminPipe = "\\.\pipe\gas-approver-admin-$env:USERNAME"
+$Lemonade = if ($Upstream) { $Upstream } elseif ($env:LEMON_UPSTREAM) { $env:LEMON_UPSTREAM } else { "http://127.0.0.1:13305" }
+
+function Say($m) { Write-Host "[gas] $m" }
+function Fail($m) { Write-Host "[gas] $m" -ForegroundColor Red; exit 2 }
+
+# --- checks ------------------------------------------------------------------
+
+# Asks the API OpenVMM uses rather than the feature list: on Windows 11 the
+# Virtual Machine Platform feature alone can provide it.
+function Get-Whp {
+  if (-not (Test-Path "$env:SystemRoot\System32\WinHvPlatform.dll")) { return $false }
+  if (-not ("GasWhp" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public static class GasWhp {
+  [DllImport("WinHvPlatform.dll")]
+  static extern int WHvGetCapability(int code, out int buffer, int size, out int written);
+  public static bool Present() {
+    int present, written;
+    return WHvGetCapability(0, out present, 4, out written) == 0 && present != 0;
+  }
+}
+"@
+  }
+  try { return [GasWhp]::Present() } catch { return $false }
+}
+
+function Get-NodeExe {
+  $n = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $n) { return $null }
+  $v = (& $n.Source --version).TrimStart("v").Split(".")
+  if ([int]$v[0] -lt 22 -or ([int]$v[0] -eq 22 -and [int]$v[1] -lt 15)) { return $null }
+  return $n.Source
+}
+
+function Get-GitBash {
+  $g = Get-Command git -ErrorAction SilentlyContinue
+  if (-not $g) { return $null }
+  $b = Join-Path (Split-Path (Split-Path $g.Source)) "bin\bash.exe"
+  if (Test-Path $b) { return $b }
+  return $null
+}
+
+function Get-Claude {
+  $c = Get-Command claude -ErrorAction SilentlyContinue
+  if ($c) { return $c.Source }
+  $w = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_*\claude.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($w) { return $w.FullName }
+  return $null
+}
+
+function Get-VmRoot {
+  if ($env:GAS_VM_DIR) { return $env:GAS_VM_DIR }
+  $d = Join-Path $GasHome "vm"
+  # OpenVMM's vsock path is <vm dir>\<sandbox>\vsock plus a 45-byte suffix; AF_UNIX allows 107.
+  if (($d.Length + 31 + 45) -le 107) { return $d }
+  return Join-Path $env:SystemDrive ("gasvm-" + ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($env:USERNAME))) -replace "-", "").Substring(0, 8).ToLower())
+}
+
+function Get-Model {
+  if ($Model) { return $Model }
+  if ($env:GAS_MODEL) { return $env:GAS_MODEL }
+  try { $h = Invoke-RestMethod -TimeoutSec 3 "$Lemonade/api/v1/health"; if ($h.model_loaded) { return $h.model_loaded } } catch { return "" }
+  try {
+    $d = @((Invoke-RestMethod -TimeoutSec 3 "$Lemonade/api/v1/models").data | Where-Object { $_.downloaded -ne $false })
+    if ($d.Count -eq 1) { return $d[0].id }
+  } catch {}
+  return ""
+}
+
+function Show-Check {
+  $ok = $true
+  $os = [Environment]::OSVersion.Version
+  $ubr = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").UBR
+  Say "Windows $($os.Major).$($os.Minor).$($os.Build).$ubr (tested: 10.0.26100, Windows 11 24H2)"
+  if (Get-Whp) { Say "Windows Hypervisor Platform: on" } else {
+    $ok = $false
+    Say "Windows Hypervisor Platform: not available. An administrator runs this once, then reboots:"
+    Say "  Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform"
+    Say "  (virtualization must also be on in the firmware; a managed device may forbid it)"
+  }
+  $n = Get-NodeExe
+  if ($n) { Say "Node: $(& $n --version) ($n)" } else { $ok = $false; Say "Node 22.15 or later: missing. winget install OpenJS.NodeJS.LTS" }
+  $b = Get-GitBash
+  if ($b) { Say "Git Bash: $b" } else { $ok = $false; Say "Git for Windows: missing (Claude Code needs its bash). winget install Git.Git" }
+  $c = Get-Claude
+  if ($c) { Say "Claude Code: $(& $c --version) ($c)" } else { $ok = $false; Say "Claude Code: missing. winget install Anthropic.ClaudeCode" }
+  $m = Get-Model
+  if ($m) { Say "Model: $m at $Lemonade" } else { Say "Model: none answering at $Lemonade (start Lemonade with a model, or pass -Upstream and -Model)" }
+  $vr = Get-VmRoot
+  Say "GAS home: $GasHome; VM dir: $vr"
+  if (Test-Path (Join-Path $Vmm "installed.json")) { Say "installed: $((Get-Content (Join-Path $Vmm 'installed.json') -Raw | ConvertFrom-Json).tag)" } else { Say "installed: no" }
+  return $ok
+}
+
+# --- install -----------------------------------------------------------------
+
+# A GitHub token for a private repo's release: GITHUB_TOKEN, else gh's, else
+# the one Git for Windows stores. Never prompts.
+function Get-GitHubToken {
+  $ErrorActionPreference = "Continue"
+  if ($env:GITHUB_TOKEN) { return $env:GITHUB_TOKEN }
+  if (Get-Command gh -ErrorAction SilentlyContinue) {
+    $t = (& gh auth token 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $t) { return $t }
+  }
+  if (Get-Command git -ErrorAction SilentlyContinue) {
+    $env:GCM_INTERACTIVE = "never"; $env:GIT_TERMINAL_PROMPT = "0"
+    $out = "protocol=https`nhost=github.com`n`n" | & git -c credential.interactive=false credential fill 2>$null
+    $t = ($out | Where-Object { $_ -like "password=*" } | Select-Object -First 1)
+    if ($t) { return $t.Substring(9) }
+  }
+  return $null
+}
+
+function Save-Release($base, $name, $dst) {
+  Say "downloading $base/$name"
+  if ($base -notmatch '^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)$') {
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $dst; return
+  }
+  $repo, $tag = $Matches[1], $Matches[2]
+  $token = Get-GitHubToken
+  if (-not $token) {
+    try { Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $dst; return }
+    catch { Fail "cannot download $name from $repo; for a private repo, sign in with gh (gh auth login) or set GITHUB_TOKEN" }
+  }
+  $h = @{ Authorization = "Bearer $token"; "User-Agent" = "gas.ps1" }
+  try { $rel = Invoke-RestMethod -UseBasicParsing -Headers $h -Uri "https://api.github.com/repos/$repo/releases/tags/$tag" }
+  catch { Fail "release $tag not found in $repo with your GitHub credentials ($($_.Exception.Message))" }
+  $asset = $rel.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
+  if (-not $asset) { Fail "release $tag in $repo has no $name" }
+  $h.Accept = "application/octet-stream"
+  Invoke-WebRequest -UseBasicParsing -Headers $h -Uri $asset.url -OutFile $dst
+}
+
+function Get-Artifact($name, $sha) {
+  New-Item -ItemType Directory -Force -Path $Dl | Out-Null
+  $dst = Join-Path $Dl $name
+  if ((Test-Path $dst) -and ((Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower() -eq $sha)) { return $dst }
+  $base = if ($From) { $From } elseif ($env:GAS_RELEASE_URL) { $env:GAS_RELEASE_URL } else { $Artifacts.base_url }
+  if (Test-Path $base -PathType Container) { Copy-Item (Join-Path $base $name) $dst -Force }
+  else { Save-Release $base $name $dst }
+  $got = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
+  if ($got -ne $sha) { Remove-Item $dst -Force; Fail "$name sha256 $got, artifacts.json pins $sha" }
+  return $dst
+}
+
+function Install-Vmm {
+  $ErrorActionPreference = "Continue"  # native stderr is not an error in Windows PowerShell 5.1
+  New-Item -ItemType Directory -Force -Path $Vmm | Out-Null
+  foreach ($a in $Artifacts.archives) {
+    $f = Get-Artifact $a.name $a.sha256
+    $need = $false
+    foreach ($p in $a.files.PSObject.Properties) {
+      $t = Join-Path $Vmm $p.Name
+      if (-not (Test-Path $t) -or (Get-FileHash -Algorithm SHA256 $t).Hash.ToLower() -ne $p.Value) { $need = $true }
+    }
+    if ($need) {
+      Say "unpacking $($a.name)"
+      & tar.exe -xzf $f -C $Vmm
+      if ($LASTEXITCODE -ne 0) { Fail "tar could not unpack $($a.name)" }
+    }
+    foreach ($p in $a.files.PSObject.Properties) {
+      $got = (Get-FileHash -Algorithm SHA256 (Join-Path $Vmm $p.Name)).Hash.ToLower()
+      if ($got -ne $p.Value) { Fail "$($p.Name) sha256 $got, artifacts.json pins $($p.Value)" }
+    }
+  }
+  @{ tag = $Artifacts.tag; archives = (Get-PinnedArchives $Artifacts) } | ConvertTo-Json | Set-Content -Path (Join-Path $Vmm "installed.json") -Encoding ascii
+  Say "host tools and guest image $($Artifacts.tag): verified"
+}
+
+function Get-PinnedArchives($doc) {
+  (@($doc.archives) | ForEach-Object { "$($_.name)=$($_.sha256)" } | Sort-Object) -join ";"
+}
+
+# The helper and guest speak the protocol of the commit that pinned them, so
+# a clone that pins another release must not start on the installed one.
+function Assert-InstalledMatchesClone {
+  $f = Join-Path $Vmm "installed.json"
+  if (-not (Test-Path $f)) { Fail "not installed: run gas.ps1 install" }
+  $inst = Get-Content $f -Raw | ConvertFrom-Json
+  if ($inst.archives -ne (Get-PinnedArchives $Artifacts)) {
+    Fail "installed $($inst.tag) is not the release this clone pins ($($Artifacts.tag)): run gas.ps1 install"
+  }
+}
+
+function Install-DefenseClaw {
+  $ErrorActionPreference = "Continue"
+  $v = $Versions.defenseclaw
+  $bin = Join-Path $Dc "bin\defenseclaw-gateway.exe"
+  $zip = Join-Path $Dl "defenseclaw-$($v.version)-windows-amd64.zip"
+  New-Item -ItemType Directory -Force -Path $Dl, $Dc | Out-Null
+  if (-not ((Test-Path $zip) -and (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -eq $v.sha256)) {
+    Say "downloading DefenseClaw $($v.version)"
+    Invoke-WebRequest -UseBasicParsing -Uri "$($v.releases)/download/$($v.version)/defenseclaw-$($v.version)-windows-amd64.zip" -OutFile $zip
+    $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+    if ($got -ne $v.sha256) { Remove-Item $zip -Force; Fail "DefenseClaw zip sha256 $got, versions.json pins $($v.sha256)" }
+  }
+  if (-not (Test-Path $bin)) {
+    Remove-Item -Recurse -Force (Join-Path $Dc "bin") -ErrorAction SilentlyContinue
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $Dc "bin")
+    $inner = Get-ChildItem -Recurse -Filter defenseclaw-gateway.exe (Join-Path $Dc "bin") | Select-Object -First 1
+    if (-not $inner) { Fail "no defenseclaw-gateway.exe in the DefenseClaw zip" }
+    if ($inner.DirectoryName -ne (Join-Path $Dc "bin")) { Get-ChildItem $inner.DirectoryName | Move-Item -Destination (Join-Path $Dc "bin") }
+  }
+  # The release carries no rule packs; they come from the same tag of the source repo.
+  $src = Join-Path $Dc "src"
+  if (-not (Test-Path (Join-Path $src "policies\guardrail\default"))) {
+    Remove-Item -Recurse -Force $src -ErrorAction SilentlyContinue
+    # schannel: the Windows certificate store, which knows a corporate TLS proxy's root.
+    & git -c http.sslBackend=schannel clone -q --filter=blob:none --no-checkout $v.git $src
+    if ($LASTEXITCODE -ne 0) { Fail "could not clone $($v.git)" }
+    & git -C $src sparse-checkout set policies
+    & git -c http.sslBackend=schannel -C $src checkout -q $v.commit
+    if ($LASTEXITCODE -ne 0) { Fail "could not check out DefenseClaw $($v.commit)" }
+  }
+  $head = (& git -C $src rev-parse HEAD).Trim()
+  if ($head -ne $v.commit) { Fail "DefenseClaw policies at $head, versions.json pins $($v.commit)" }
+  Say "DefenseClaw $($v.version): verified"
+}
+
+function Install-Npm {
+  $ErrorActionPreference = "Continue"
+  $n = Get-NodeExe
+  $npm = Join-Path (Split-Path $n) "npm.cmd"
+  Push-Location $Stack
+  try {
+    $env:NODE_OPTIONS = "--use-system-ca"
+    & $npm ci --no-audit --no-fund *> (Join-Path $Logs "npm-ci.log")
+    if ($LASTEXITCODE -ne 0) { Fail "npm ci failed; see $(Join-Path $Logs 'npm-ci.log')" }
+    & $n -e "const D = require('better-sqlite3'); new D(':memory:').prepare('select 1').get()"
+    if ($LASTEXITCODE -ne 0) { Fail "better-sqlite3 does not load under $(& $n --version)" }
+  } finally { Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue; Pop-Location }
+  Say "npm deps: installed"
+}
+
+# --- start / stop ------------------------------------------------------------
+
+function PidOf($name) {
+  $f = Join-Path $Run "$name.pid"
+  if (-not (Test-Path $f)) { return $null }
+  $p = Get-Process -Id ([int](Get-Content $f)) -ErrorAction SilentlyContinue
+  if ($p) { return $p.Id }
+  Remove-Item $f -Force
+  return $null
+}
+
+function Wait-Until([scriptblock]$ok, [int]$seconds, [int]$watchPid, [string]$what, [string]$log) {
+  $end = (Get-Date).AddSeconds($seconds)
+  while ((Get-Date) -lt $end) {
+    if (& $ok) { return }
+    if ($watchPid -and -not (Get-Process -Id $watchPid -ErrorAction SilentlyContinue)) {
+      if ($log -and (Test-Path $log)) { Get-Content $log -Tail 20 | Write-Host }
+      Fail "$what exited"
+    }
+    Start-Sleep -Milliseconds 200
+  }
+  if ($log -and (Test-Path $log)) { Get-Content $log -Tail 20 | Write-Host }
+  Fail "$what not ready after $seconds s"
+}
+
+# Start-Process hands the child every inheritable handle we hold, the
+# caller's stdout pipe included, so a daemon started that way keeps the
+# caller of gas.ps1 start waiting until it exits. This passes only NUL and
+# the two log files.
+function Start-Daemon([string]$exe, [string[]]$argv, [string]$out, [string]$err, [string]$cwd) {
+  if (-not ("GasSpawn" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class GasSpawn {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct STARTUPINFO {
+    public int cb; public string lpReserved, lpDesktop, lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct STARTUPINFOEX { public STARTUPINFO si; public IntPtr attrs; }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int pid, tid; }
+  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr sd; public bool inherit; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr attr, IntPtr val, IntPtr size, IntPtr prev, IntPtr ret);
+  [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateFileW(string name, uint access, uint share, ref SECURITY_ATTRIBUTES sa, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  static IntPtr Open(string path, uint access, uint disposition) {
+    var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), inherit = true };
+    IntPtr h = CreateFileW(path, access, 3, ref sa, disposition, 0x80, IntPtr.Zero);
+    if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
+    return h;
+  }
+  public static int Start(string exe, string cmdline, string cwd, string outPath, string errPath) {
+    IntPtr[] hs = { Open("NUL", 0x80000000, 3), Open(outPath, 0x40000000, 2), Open(errPath, 0x40000000, 2) };
+    IntPtr size = IntPtr.Zero, list = IntPtr.Zero, arr = Marshal.AllocHGlobal(IntPtr.Size * 3);
+    try {
+      for (int i = 0; i < 3; i++) Marshal.WriteIntPtr(arr, i * IntPtr.Size, hs[i]);
+      InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+      list = Marshal.AllocHGlobal(size);
+      if (!InitializeProcThreadAttributeList(list, 1, 0, ref size)) throw new Win32Exception();
+      if (!UpdateProcThreadAttribute(list, 0, new IntPtr(0x20002), arr, new IntPtr(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+      var si = new STARTUPINFOEX();
+      si.si.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+      si.si.dwFlags = 0x101;
+      si.si.hStdInput = hs[0]; si.si.hStdOutput = hs[1]; si.si.hStdError = hs[2];
+      si.attrs = list;
+      PROCESS_INFORMATION pi;
+      // EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE (hidden): console-interrupt needs a console to send Ctrl+C to.
+      if (!CreateProcessW(exe, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x80010, IntPtr.Zero, cwd, ref si, out pi)) throw new Win32Exception(Marshal.GetLastWin32Error(), exe);
+      CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+      return pi.pid;
+    } finally {
+      if (list != IntPtr.Zero) { DeleteProcThreadAttributeList(list); Marshal.FreeHGlobal(list); }
+      Marshal.FreeHGlobal(arr);
+      foreach (var h in hs) CloseHandle(h);
+    }
+  }
+}
+"@
+  }
+  $q = { param($a) if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a } }
+  $line = (@($exe) + @($argv) | ForEach-Object { & $q $_ }) -join " "
+  if (-not $cwd) { $cwd = (Get-Location).Path }
+  $id = [GasSpawn]::Start($exe, $line, $cwd, $out, $err)
+  return [pscustomobject]@{ Id = $id }
+}
+
+function Test-Port($p) {
+  $c = New-Object System.Net.Sockets.TcpClient
+  try { $c.Connect("127.0.0.1", $p); return $true } catch { return $false } finally { $c.Close() }
+}
+
+function Start-DefenseClaw {
+  $ErrorActionPreference = "Continue"
+  if (PidOf "defenseclaw") { return }
+  $bin = Join-Path $Dc "bin\defenseclaw-gateway.exe"
+  $h = Join-Path $Dc "home"; $tok = Join-Path $h "token"
+  New-Item -ItemType Directory -Force -Path (Join-Path $h "home") | Out-Null
+  if (-not (Test-Path $tok)) {
+    $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+    Set-Content -Path $tok -Value (($b | ForEach-Object { $_.ToString("x2") }) -join "") -NoNewline -Encoding ascii
+  }
+  $pol = Join-Path $h "policies"; $pack = Join-Path $pol "guardrail\amd"
+  Remove-Item -Recurse -Force $pol -ErrorAction SilentlyContinue
+  Copy-Item -Recurse (Join-Path $Dc "src\policies") $pol
+  Copy-Item -Recurse (Join-Path $pol "guardrail\default") $pack
+  Copy-Item (Join-Path $Stack "platforms\halo\defenseclaw\rules\amd.yaml") (Join-Path $pack "rules\amd.yaml") -Force
+  $v = & $bin rulepack validate --dir $pack --json 2>&1 | Out-String
+  $digest = (($v | ConvertFrom-Json).summary.files_digest) -replace '^sha256:', ''
+  if (-not $digest) { Write-Host $v; Fail "the AMD rule pack does not validate" }
+  $packY = $pack -replace '\\', '/'
+@"
+config_version: 8
+claw:
+  mode: claudecode
+guardrail:
+  enabled: true
+  connector: claudecode
+  scanner_mode: local
+  mode: action
+  rule_pack: amd
+  custom_packs:
+    amd:
+      path: $packY
+      digest: sha256:$digest
+  detection_strategy: regex_only
+  port: $($DcPort + 1)
+  hilt:
+    enabled: true
+    min_severity: HIGH
+gateway:
+  host: 127.0.0.1
+  api_bind: 127.0.0.1
+  api_port: $DcPort
+"@ | Set-Content -Path (Join-Path $h "config.yaml") -Encoding ascii
+  $saved = @{ DEFENSECLAW_HOME = $env:DEFENSECLAW_HOME; HOME = $env:HOME; USERPROFILE = $env:USERPROFILE }
+  $env:DEFENSECLAW_HOME = $h; $env:DEFENSECLAW_GATEWAY_TOKEN = (Get-Content $tok -Raw).Trim()
+  $env:HOME = Join-Path $h "home"; $env:USERPROFILE = Join-Path $h "home"
+  try {
+    $p = Start-Daemon $bin @() (Join-Path $Logs "defenseclaw.out") (Join-Path $Logs "defenseclaw.log") ""
+  } finally {
+    Remove-Item Env:DEFENSECLAW_GATEWAY_TOKEN -ErrorAction SilentlyContinue
+    foreach ($k in $saved.Keys) {
+      if ($null -eq $saved[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $saved[$k] }
+    }
+  }
+  Set-Content -Path (Join-Path $Run "defenseclaw.pid") -Value $p.Id
+  Wait-Until { try { Invoke-RestMethod -TimeoutSec 2 "http://127.0.0.1:$DcPort/health" | Out-Null; $true } catch { $false } } 30 $p.Id "DefenseClaw" (Join-Path $Logs "defenseclaw.log")
+  Say "DefenseClaw on 127.0.0.1:$DcPort (pid $($p.Id))"
+}
+
+function Start-Helper([string]$state) {
+  if (PidOf "helper") { return }
+  $vr = Get-VmRoot
+  if (-not (Test-Path $vr)) {
+    New-Item -ItemType Directory -Force -Path $vr | Out-Null
+    if ($vr -notlike "$GasHome*") { & icacls.exe $vr /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" | Out-Null }
+  }
+  $log = Join-Path $Logs "helper.log"
+  $hargs = @("-pipe", $Pipe, "-dir", $Vmm, "-vms", $vr, "-roots", $state, "-exports", (Join-Path $GasHome "exports"), "-sync", "inplace")
+  $p = Start-Daemon (Join-Path $Vmm "ovmm-helper.exe") $hargs (Join-Path $Logs "helper.out") $log ""
+  Set-Content -Path (Join-Path $Run "helper.pid") -Value $p.Id
+  Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "listening on" } 30 $p.Id "sandbox helper" $log
+  Say "sandbox helper on $Pipe (pid $($p.Id))"
+}
+
+# Linux runs the approver as its own user so the gateway cannot approve its
+# own turns; creating that user needs an administrator, so here it runs as
+# the desk user. Commands in the VM cannot reach its pipes.
+function Start-Approver {
+  if (PidOf "approver") { return }
+  $n = Get-NodeExe
+  $dir = Join-Path $GasHome "approver"
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
+  $env:APPROVER_ADMIN_SOCKET = $AdminPipe
+  $env:APPROVER_LOG = Join-Path $dir "decisions.jsonl"
+  if (-not $env:APPROVER_TIMEOUT_S) { $env:APPROVER_TIMEOUT_S = "600" }
+  $log = Join-Path $Logs "approver.log"
+  $p = Start-Daemon $n @("approver\approverd.mjs") (Join-Path $Logs "approver.out") $log $Stack
+  Set-Content -Path (Join-Path $Run "approver.pid") -Value $p.Id
+  Wait-Until { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "approver listening" } 30 $p.Id "approver" $log
+  Remove-Item Env:APPROVER_ADMIN_SOCKET, Env:APPROVER_LOG -ErrorAction SilentlyContinue
+  Say "approver on $AdminPipe (pid $($p.Id)); held turns: gas.ps1 approve list"
+}
+
+function Set-GatewayEnv([string]$data, [string]$session) {
+  Get-ChildItem Env: | Where-Object { $_.Name -like "ANTHROPIC_*" } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+  $env:GATEWAY_PORT = "$Port"
+  $env:GATEWAY_BIND = "127.0.0.1"
+  $env:AXIS_POLICY_DIR = Join-Path $Stack "platforms\halo"
+  $env:AXIS_POLICY = Join-Path $Stack "platforms\halo\axis-policy-readonly.yaml"
+  $env:AXIS_CATALOG = Join-Path $Stack "catalog\deskside.catalog.json"
+  $env:AUDIT_DB = Join-Path $data "audit.db"
+  $env:AXIS_STATE_ROOT = Join-Path $data "state"
+  $env:AXIS_SESSION = $session
+  $env:AXIS_USER = $env:USERNAME
+  $env:AXIS_TENANT = "client-deskside"
+  $env:LEMON_UPSTREAM = $Lemonade
+  $env:LEMON_CLASSIFY = "on"
+  if (-not $env:LEMON_CLASSIFY_MODE) { $env:LEMON_CLASSIFY_MODE = "keyword" }
+  $env:SANDBOX_SOCKET = $Pipe
+  $env:SANDBOX_PROFILE = "high_assurance"
+  $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
+  if ($NoDefenseClaw) {
+    $env:GAS_POLICY_AUTHORITY = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
+  } else {
+    $env:GAS_POLICY_AUTHORITY = "defenseclaw"
+    $env:DEFENSECLAW_URL = "http://127.0.0.1:$DcPort"
+    $env:DEFENSECLAW_TOKEN_FILE = Join-Path $Dc "home\token"
+    $env:DEFENSECLAW_CONSULT = "enforce"; $env:DEFENSECLAW_CONSULT_FAIL = "closed"; $env:GAS_INGRESS = "on"
+  }
+  $b = New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+  $env:GATEWAY_MCP_TOKEN = ($b | ForEach-Object { $_.ToString("x2") }) -join ""
+}
+
+function Start-Gas([string]$data, [string]$session) {
+  $ErrorActionPreference = "Continue"
+  Assert-InstalledMatchesClone
+  if (-not (Get-Whp)) { Fail "the Windows Hypervisor Platform is off; see gas.ps1 check" }
+  $n = Get-NodeExe; if (-not $n) { Fail "Node 22.15 or later is not on PATH" }
+  if (PidOf "gateway") { Say "already running (gas.ps1 stop first)"; return }
+  if (Test-Port $Port) { Fail "port $Port is in use by another program; set GATEWAY_PORT" }
+  New-Item -ItemType Directory -Force -Path $Run, $Logs, (Join-Path $data "state") | Out-Null
+  Set-GatewayEnv $data $session
+  Push-Location $Stack
+  try {
+    & $n scripts\start_gate.mjs
+    if ($LASTEXITCODE -ne 0) { Fail "policies or catalog do not match their pins; not starting" }
+  } finally { Pop-Location }
+  if (-not $NoDefenseClaw) { Start-DefenseClaw }
+  Start-Approver
+  Start-Helper (Join-Path $data "state")
+  $log = Join-Path $Logs "gateway.log"
+  $p = Start-Daemon $n @("gateway\unified_server.js") (Join-Path $Logs "gateway.out") $log $Stack
+  Set-Content -Path (Join-Path $Run "gateway.pid") -Value $p.Id
+  Wait-Until { Test-Port $Port } 60 $p.Id "gateway" $log
+  $mcp = @{ mcpServers = @{ axis = @{ type = "http"; url = "http://127.0.0.1:$Port/mcp"; headers = @{ Authorization = "Bearer $env:GATEWAY_MCP_TOKEN" } } } } | ConvertTo-Json -Depth 5
+  Set-Content -Path (Join-Path $Run "mcp.json") -Value $mcp -Encoding ascii
+  @{ data = $data; session = $session; model = (Get-Model); upstream = $Lemonade } | ConvertTo-Json | Set-Content -Path (Join-Path $Run "session.json") -Encoding ascii
+  Say "gateway on 127.0.0.1:$Port (pid $($p.Id)), session $session, ledger $env:AUDIT_DB"
+}
+
+function Stop-Gas {
+  $ErrorActionPreference = "Continue"
+  $g = PidOf "gateway"
+  if ($g) {
+    # A console Ctrl+C lets the gateway sync every lease back and destroy its VM.
+    & (Join-Path $Vmm "console-interrupt.exe") $g | Out-Null
+    for ($i = 0; $i -lt 300 -and (Get-Process -Id $g -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    if (Get-Process -Id $g -ErrorAction SilentlyContinue) { Stop-Process -Id $g -Force; Say "gateway did not stop in 30 s; killed" } else { Say "gateway stopped" }
+    Remove-Item (Join-Path $Run "gateway.pid") -Force -ErrorAction SilentlyContinue
+  }
+  foreach ($name in "helper", "approver", "defenseclaw") {
+    $p = PidOf $name
+    if ($p) { Stop-Process -Id $p -Force; Remove-Item (Join-Path $Run "$name.pid") -Force; Say "$name stopped" }
+  }
+}
+
+# --- Claude Code -------------------------------------------------------------
+
+function Set-ClaudeEnv {
+  if (-not (PidOf "gateway")) { Fail "the gateway is not running: gas.ps1 start" }
+  $c = Get-Claude; if (-not $c) { Fail "Claude Code is not installed" }
+  $s = Get-Content (Join-Path $Run "session.json") -Raw | ConvertFrom-Json
+  $m = if ($Model) { $Model } else { $s.model }
+  if (-not $m) { Fail "no model: start Lemonade with a model, or pass -Model" }
+  Get-ChildItem Env: | Where-Object { $_.Name -like "ANTHROPIC_*" } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+  $env:CLAUDE_CONFIG_DIR = Join-Path $GasHome "claude"
+  $env:CLAUDE_CODE_GIT_BASH_PATH = Get-GitBash
+  $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:$Port"
+  $env:ANTHROPIC_AUTH_TOKEN = "gas-local"
+  foreach ($k in "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL") { Set-Item "Env:$k" $m }
+  $env:API_TIMEOUT_MS = "1200000"
+  $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+  $env:CLAUDE_CODE_ATTRIBUTION_HEADER = "0"
+  $env:DISABLE_AUTOUPDATER = "1"
+  # In -p mode Claude Code otherwise starts before the gateway's tools are listed.
+  $env:MCP_CONNECTION_NONBLOCKING = "false"
+  $cwd = Join-Path $GasHome "cwd"
+  New-Item -ItemType Directory -Force -Path $env:CLAUDE_CONFIG_DIR, $cwd | Out-Null
+  $gate = Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw
+  $allowed = [regex]::Match($gate, 'AXIS_ALLOWED_TOOLS="\$\{AXIS_ALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
+  $denied = [regex]::Match($gate, 'AXIS_DISALLOWED_TOOLS="\$\{AXIS_DISALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
+  if (-not $allowed -or -not $denied) { Fail "could not read the tool lists from scripts\tool_gating.env.sh" }
+  $script:ClaudeExe = $c
+  $script:ClaudeCwd = $cwd
+  $script:ClaudeArgs = @("--model", $m, "--mcp-config", (Join-Path $Run "mcp.json"), "--strict-mcp-config", "--allowedTools", $allowed, "--disallowedTools", $denied)
+}
+
+function Invoke-Claude([string]$text, [string]$out) {
+  $ErrorActionPreference = "Continue"
+  Set-ClaudeEnv
+  Push-Location $script:ClaudeCwd
+  try {
+    & $script:ClaudeExe -p $text @script:ClaudeArgs --output-format stream-json --verbose > $out 2> "$out.err"
+    return $LASTEXITCODE
+  } finally { Pop-Location }
+}
+
+function Show-Result([string]$jsonl) {
+  $last = Get-Content $jsonl | Where-Object { $_ -match '"type":"result"' } | Select-Object -Last 1
+  if ($last) { ($last | ConvertFrom-Json).result } else { "(no result; see $jsonl.err)" }
+}
+
+function Show-Status {
+  foreach ($name in "defenseclaw", "approver", "helper", "gateway") {
+    $p = PidOf $name
+    Say ("{0,-12} {1}" -f $name, $(if ($p) { "running (pid $p)" } else { "stopped" }))
+  }
+  $sf = Join-Path $Run "session.json"
+  if ((PidOf "gateway") -and (Test-Path $sf)) {
+    $s = Get-Content $sf -Raw | ConvertFrom-Json
+    Say "session $($s.session), model $($s.model) at $($s.upstream)"
+    Say "ledger $(Join-Path $s.data 'audit.db'); lease directories (synced back at session end) under $(Join-Path $s.data 'state')"
+  }
+}
+
+# DefenseClaw leaves files whose DACL denies the owner WRITE_DAC, which
+# Remove-Item -Force cannot delete; File.Delete only needs the parent's rights.
+function Remove-Tree([string]$dir) {
+  if (-not (Test-Path $dir)) { return }
+  Get-ChildItem -LiteralPath $dir -Recurse -Force -File | ForEach-Object {
+    if ($_.IsReadOnly) { $_.IsReadOnly = $false }
+    [IO.File]::Delete($_.FullName)
+  }
+  Remove-Item -LiteralPath $dir -Recurse -Force
+}
+
+# --- main --------------------------------------------------------------------
+
+New-Item -ItemType Directory -Force -Path $GasHome, $Run, $Logs | Out-Null
+switch ($Command) {
+  "check" { if (Show-Check) { exit 0 } else { exit 1 } }
+  "install" {
+    if (-not (Show-Check)) { Fail "fix the items above, then run gas.ps1 install again" }
+    Install-Npm
+    Install-Vmm
+    if (-not $NoDefenseClaw) { Install-DefenseClaw }
+    Say "installed. Next: gas.ps1 start, then gas.ps1 claude -Prompt '...'"
+  }
+  "start" {
+    $session = "win-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+    Start-Gas $Data $session
+  }
+  "stop" { Stop-Gas }
+  "uninstall" {
+    Stop-Gas
+    $vr = Get-VmRoot
+    if ($vr -notlike "$GasHome*") { Remove-Tree $vr }
+    Remove-Tree $GasHome
+    Say "removed $GasHome"
+  }
+  "approve" {
+    $ErrorActionPreference = "Continue"
+    if (-not (PidOf "approver")) { Fail "the approver is not running: gas.ps1 start" }
+    $env:APPROVER_ADMIN_SOCKET = $AdminPipe
+    $a = @($Rest | Where-Object { $_ })
+    if ($a.Count -eq 0) { $a = @("list") }
+    & (Get-NodeExe) (Join-Path $Stack "approver\gas-approve.mjs") @a
+    exit $LASTEXITCODE
+  }
+  "status" { Show-Status }
+  "claude" {
+    $ErrorActionPreference = "Continue"
+    if ($Prompt) {
+      $out = Join-Path $Logs ("claude-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".jsonl")
+      $rc = Invoke-Claude $Prompt $out
+      Show-Result $out
+      Say "transcript $out"
+      exit $rc
+    }
+    Set-ClaudeEnv
+    Set-Location $script:ClaudeCwd
+    & $script:ClaudeExe @script:ClaudeArgs
+    exit $LASTEXITCODE
+  }
+  "e2e" {
+    $ErrorActionPreference = "Continue"
+    if (PidOf "gateway") { Fail "a gateway is running; gas.ps1 stop first" }
+    $tag = Get-Date -Format "yyyyMMdd-HHmmss"
+    $d = Join-Path $GasHome "e2e\$tag"
+    Start-Gas $d "e2e-$tag"
+    $t1 = "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked."
+    $t2 = "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt."
+    Say "turn 1 (an investigation: ReadOnly)"; $r1 = Invoke-Claude $t1 (Join-Path $d "turn1.jsonl"); Say "  claude exit $r1"
+    Say "turn 2 (a local build step: ExecuteLocal)"; $r2 = Invoke-Claude $t2 (Join-Path $d "turn2.jsonl"); Say "  claude exit $r2"
+    $before = Get-ChildItem -Recurse -Filter results.txt (Join-Path $d "state") -ErrorAction SilentlyContinue | Select-Object -First 1
+    $g = PidOf "gateway"
+    & (Join-Path $Vmm "console-interrupt.exe") $g | Out-Null
+    for ($i = 0; $i -lt 300 -and (Get-Process -Id $g -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    Remove-Item (Join-Path $Run "gateway.pid") -Force -ErrorAction SilentlyContinue
+    $n = Get-NodeExe
+    $client = "file:///" + ((Join-Path $Stack "isolation_sandbox\client\isolation_sandbox.js") -replace '\\', '/')
+    $live = & $n -e "import(process.argv[1]).then(async m => { const b = await m.controlRequest(process.argv[2], {operation:'list'}); process.stdout.write(String(b.handles.length)); })" $client $Pipe
+    Stop-Gas
+    $env:PLANE = "unified"; $env:E2E_BACKENDS = "openvmm"
+    $env:E2E_RESULTS_BEFORE_END = $(if ($before) { "present" } else { "" }); $env:E2E_LIVE_SANDBOXES = "$live"
+    & $n (Join-Path $Stack "scripts\verify_claude_session_microvm.mjs")
+    $rc = $LASTEXITCODE
+    Say "e2e $(if ($rc -eq 0) { 'PASSED' } else { 'FAILED' }); logs in $d"
+    exit $rc
+  }
+}

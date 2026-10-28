@@ -8,6 +8,9 @@ use serde::Deserialize;
 
 use crate::HelperError;
 
+/// `sun_path` holds 108 bytes including the terminating NUL, on Linux and Windows.
+pub(crate) const SOCKET_PATH_MAX: usize = 107;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperConfig {
@@ -141,6 +144,21 @@ pub struct FirecrackerConfig {
     /// On unless `"jail": {"enabled": false}`.
     #[serde(default)]
     pub jail: JailConfig,
+    #[serde(default)]
+    pub huge_pages: HugePages,
+}
+
+/// Host pages behind guest memory. Under nested virtualization (WSL2) the
+/// first touch of each 4 KiB guest page is a costly fault; 2 MiB pages take
+/// 512 times fewer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HugePages {
+    #[default]
+    None,
+    /// `madvise(MADV_HUGEPAGE)` on guest memory; needs Firecracker 1.17 or
+    /// later and `mem_mib` a multiple of 2.
+    Transparent,
 }
 
 /// Rootless stand-in for Firecracker's jailer, which needs root.
@@ -230,6 +248,11 @@ impl BackendConfig {
                         "firecracker needs vcpus>=1, mem_mib>=128, workspace_size_mib>=16".into(),
                     ));
                 }
+                if fc.huge_pages == HugePages::Transparent && fc.mem_mib % 2 != 0 {
+                    return Err(HelperError::Config(
+                        "huge_pages needs mem_mib to be a multiple of 2".into(),
+                    ));
+                }
                 for digest in [&fc.kernel_sha256, &fc.rootfs_sha256].into_iter().flatten() {
                     if !is_sha256(digest) {
                         return Err(HelperError::Config(format!("invalid sha256 {digest:?}")));
@@ -316,6 +339,13 @@ impl HelperConfig {
                 return Err(HelperError::Config(format!("{name} must be absolute")));
             }
         }
+        // Otherwise binding fails only at the first create, as an opaque boot error.
+        let control = self.control_socket.as_os_str().len();
+        if control > SOCKET_PATH_MAX {
+            return Err(HelperError::Config(format!(
+                "control_socket is {control} bytes; AF_UNIX paths are limited to {SOCKET_PATH_MAX}"
+            )));
+        }
         if self.workspace_roots.iter().any(|root| !root.is_absolute()) {
             return Err(HelperError::Config(
                 "workspace_roots must be absolute".into(),
@@ -373,6 +403,28 @@ mod tests {
         );
         assert!(config(None, CONTAINER).is_err());
         assert!(config(Some("standard"), CONTAINER).is_ok());
+    }
+
+    #[test]
+    fn control_socket_must_fit_af_unix() {
+        let with = |control: &str| {
+            let text = format!(
+                r#"{{"control_socket": "{control}", "state_dir": "/{}", "export_root": "/e",
+                    "backend": {FIRECRACKER}}}"#,
+                "s".repeat(SOCKET_PATH_MAX)
+            );
+            serde_json::from_str::<HelperConfig>(&text)
+                .unwrap()
+                .validate()
+        };
+        assert!(
+            with("/s").is_ok(),
+            "sandbox sockets are reached through a dir handle"
+        );
+        let err = with(&format!("/{}", "c".repeat(SOCKET_PATH_MAX)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("control_socket"), "{err}");
     }
 
     #[test]

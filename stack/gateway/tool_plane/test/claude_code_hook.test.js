@@ -230,7 +230,8 @@ test("a DefenseClaw block is logged, and the hook still exits 0 with no decision
   assert.equal(envelope.event.event_id, event.event_id);
   assert.equal(hec.events("axis").length, 0);
   assert.deepEqual([...spool.sentIds()], [event.event_id]);
-  assert.equal(statSync(env.CLAUDE_HOOK_SPOOL).mode & 0o777, 0o600);
+  // Windows has no POSIX mode bits; there the spool relies on the per-user ACL of its directory.
+  if (process.platform !== "win32") assert.equal(statSync(env.CLAUDE_HOOK_SPOOL).mode & 0o777, 0o600);
 });
 
 test("with DefenseClaw hung and Splunk down the hook exits 0 and keeps the event", async (t) => {

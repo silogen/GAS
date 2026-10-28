@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Native Windows runs a prebuilt helper and guest image, pinned per commit by
+# stack/platforms/windows/artifacts.json. A change to what they are built
+# from (the sandbox protocol, the runner, the guest, the Go helper) leaves the
+# pinned release speaking the old protocol, so it must come with a new pin.
+#
+#   windows-release-pin.sh <base-ref>     # e.g. origin/main
+#
+# Exit 1 when such a change does not update artifacts.json.
+
+set -euo pipefail
+
+base="${1:?base ref, e.g. origin/main}"
+pin=stack/platforms/windows/artifacts.json
+changed="$(git diff --name-only "$(git merge-base "$base" HEAD)" HEAD)"
+
+built_from="$(printf '%s\n' "$changed" | grep -E \
+  -e '^stack/isolation_sandbox/crates/sandbox-(protocol|runner)/' \
+  -e '^stack/isolation_sandbox/guest/' \
+  -e '^experiments/windows_native/ovmm/.*\.(go|mod|sum)$' \
+  | grep -vE '_test\.go$' || true)"
+
+if [ -z "$built_from" ]; then
+  echo "no change to what the Windows release is built from"
+  exit 0
+fi
+if printf '%s\n' "$changed" | grep -qx "$pin"; then
+  echo "Windows release inputs changed and $pin is updated"
+  exit 0
+fi
+echo "::error file=$pin::these change what the Windows release is built from, but $pin still pins $(sed -n 's/.*"tag": *"\([^"]*\)".*/\1/p' "$pin" | head -1):"
+printf '%s\n' "$built_from" | sed 's/^/  /'
+echo "Pack a new release (stack/platforms/windows/pack_release.sh) and commit its artifacts.json in this PR."
+exit 1

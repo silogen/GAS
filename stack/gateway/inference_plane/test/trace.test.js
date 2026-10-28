@@ -22,7 +22,7 @@ test("traceStatePath honors AXIS_TRACE_STATE override", () => {
 
 test("traceStatePath derives a session-safe default path", () => {
   const p = traceStatePath("cc-a/b c", { TMPDIR: "/tmp" });
-  assert.equal(p, "/tmp/axis-trace-cc-a_b_c.json");
+  assert.equal(p, join("/tmp", "axis-trace-cc-a_b_c.json"));
 });
 
 test("startTurn mints a new trace + root span and bumps the turn", async () => {
