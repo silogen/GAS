@@ -9,7 +9,7 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
@@ -21,12 +21,15 @@ const BROKERD = fileURLToPath(new URL("./brokerd.mjs", import.meta.url));
 
 export async function startBrokerProcess(t, extraEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-broker-"));
+  // Windows has no socket files: a named pipe per socket instead.
+  const sock = (name) =>
+    process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`);
   const env = {
     PATH: process.env.PATH,
     BROKER_AUDIT_DB: join(dir, "audit.db"),
-    BROKER_GATEWAY_SOCKET: join(dir, "gateway.sock"),
-    BROKER_HELPER_SOCKET: join(dir, "helper.sock"),
-    BROKER_PROXY_SOCKET: join(dir, "proxy.sock"),
+    BROKER_GATEWAY_SOCKET: sock("gateway"),
+    BROKER_HELPER_SOCKET: sock("helper"),
+    BROKER_PROXY_SOCKET: sock("proxy"),
     AXIS_POLICY: policyPathForEnvelope(ENVELOPE.ReadOnly, {}),
     ...extraEnv,
   };

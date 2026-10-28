@@ -20,7 +20,9 @@
 # or a proxy whose App key, the gateway's uid can change does not stop it.
 # The broker reads the envelope policies and pins from AXIS_POLICY_DIR (default
 # the stack's platforms/halo) and the default policy from AXIS_POLICY: the
-# same files the gateway uses, or its receipts' policies will not match.
+# same files the gateway uses, or its receipts' policies will not match. It
+# mints turn and catalog leases from the catalog at AXIS_CATALOG (default the
+# stack's), whose pin it checks at start: the gateway's should be the same.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -32,6 +34,7 @@ STACK="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NODE="$(command -v node)"
 POLICY_DIR="${AXIS_POLICY_DIR:-$STACK/platforms/halo}"
 DEFAULT_POLICY="${AXIS_POLICY:-/etc/axis/coding-agent.yaml}"
+CATALOG="${AXIS_CATALOG:-$STACK/catalog/deskside.catalog.json}"
 
 for u in "$GW_USER" "$HELPER_USER" "$PROXY_USER"; do
   id "$u" >/dev/null || { echo "no user $u" >&2; exit 2; }
@@ -72,6 +75,7 @@ Environment=GATEWAY_UID=$(id -u "$GW_USER")
 Environment=GAS_PROFILE=production
 Environment=AXIS_POLICY_DIR=$POLICY_DIR
 Environment=AXIS_POLICY=$DEFAULT_POLICY
+Environment=AXIS_CATALOG=$CATALOG
 ExecStart=$NODE $STACK/broker/brokerd.mjs
 Restart=on-failure
 NoNewPrivileges=yes

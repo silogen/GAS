@@ -68,7 +68,7 @@ import {
   runCatalogAdmit,
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
-import { assertPlatformReady, assertProductionReady, isProduction, loadGatewayCatalog } from "../shared/gas_profile.js";
+import { assertPlatformReady, assertProductionReady, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { catalogRoleHelp } from "../shared/catalog.js";
@@ -146,7 +146,7 @@ export function createUnifiedGateway({
     );
   }
   // Every turn, session admit, and run in this process uses this one copy.
-  const gatewayCatalog = loadGatewayCatalog(env, { log });
+  const gatewayCatalog = loadPinnedCatalog(env, { log });
   // A row naming a capability this platform does not define: production refuses
   // to start; otherwise such a lease runs under ReadOnly, call by call.
   try {

@@ -19,8 +19,10 @@
 // platforms/halo/install_broker.sh), not anything a client says. What the
 // gateway sends is a claim: the identity it presents is checked against
 // STATE, the env it sends can only narrow admission, and it cannot write an
-// event the broker owns. Policy files, pins and the default policy come from
-// this process's own env.
+// event the broker owns. Policy files, pins, the default policy and the
+// catalog come from this process's own env: a turn or catalog lease is
+// minted from the broker's own catalog row, and the gateway's proposal can
+// only narrow it.
 //
 // Requests are answered one at a time on one thread, so a redeem and the
 // admit or revoke it depends on never interleave.
@@ -29,8 +31,8 @@ import net from "node:net";
 import { chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 import { isMainThread } from "node:worker_threads";
 
-import { capMintToEnvelope } from "../shared/catalog_admit.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { capMintToEnvelope, childGrantsFromCatalog, turnGrantFromCatalog } from "../shared/catalog_admit.js";
+import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
 import { envFlag } from "../gateway/tool_plane/disposition.js";
@@ -102,6 +104,7 @@ export async function startBroker({
   if (!gatewaySocket) throw new Error("broker: no gateway socket");
   const sink = new SqliteSink({ dbPath });
   if (!sink.ok()) throw new Error(`broker: ledger ${dbPath}: ${sink.health().lastError}`);
+  const catalog = loadPinnedCatalog(env, { log });
   // AXIS_CATALOG_LEASE_MAP lets a test name catalog children; production mints its own ids.
   const gatewayLeaseIds = !isProduction(env);
 
@@ -163,25 +166,36 @@ export async function startBroker({
         harness_sha256: str(harness_sha256),
       }),
     }),
-    commitTurnChild: ({ args = {} }) => ({
-      ok: true,
-      result: writers.commitTurnChild(sink, {
-        identity: identityFromWire(args.identity),
+    commitTurnChild: ({ args = {} }) => {
+      const category = str(args.category);
+      const grant = turnGrantFromCatalog(catalog, {
         envelope: str(args.envelope),
+        egress: args.egress,
+        category,
         approval: str(args.approval),
-        approver: str(args.approver),
-        parent_lease_id: str(args.parent_lease_id),
-        egress: Array.isArray(args.egress) ? args.egress : [],
-        catalog: args.catalog && typeof args.catalog === "object" ? args.catalog : null,
-        category: str(args.category),
-        env: callEnv(env, args.env),
-      }),
-    }),
+      });
+      return {
+        ok: true,
+        result: writers.commitTurnChild(sink, {
+          identity: identityFromWire(args.identity),
+          envelope: grant.envelope,
+          approval: grant.approval,
+          approver: str(args.approver),
+          parent_lease_id: str(args.parent_lease_id),
+          egress: grant.egress,
+          catalog,
+          category,
+          env: callEnv(env, args.env),
+        }),
+      };
+    },
     commitCatalogChildren: ({ args = {} }) => {
       const parent = str(args.parent_lease_id);
       // A catalog child is never wider than the lease it is minted under.
       const parentEnvelope = parent ? sink.leases()?.get(parent)?.envelope ?? null : null;
-      const decisions = Array.isArray(args.decisions) ? capMintToEnvelope(args.decisions, parentEnvelope) : null;
+      const decisions = Array.isArray(args.decisions)
+        ? capMintToEnvelope(childGrantsFromCatalog(catalog, args.decisions), parentEnvelope)
+        : null;
       const ids = gatewayLeaseIds && args.leaseIds && typeof args.leaseIds === "object" ? args.leaseIds : null;
       return {
         ok: true,

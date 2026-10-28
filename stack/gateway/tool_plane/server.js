@@ -48,7 +48,7 @@ import { startExpiryWatcher } from "../../shared/in_flight.js";
 import { runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
-import { assertPlatformReady, isProduction, loadGatewayCatalog } from "../../shared/gas_profile.js";
+import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
 import { commitLineageStart } from "./broker.js";
@@ -94,7 +94,7 @@ if (standingIntent.length) {
 
 let gatewayCatalog;
 try {
-  gatewayCatalog = loadGatewayCatalog(process.env, { log });
+  gatewayCatalog = loadPinnedCatalog(process.env, { log });
 } catch (e) {
   log(e.message || e);
   process.exit(2);

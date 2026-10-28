@@ -16,13 +16,16 @@ import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
-import { proposerView, questionsFromCatalog, assertCatalog } from "../../../shared/catalog.js";
+import { assertCatalog, loadCatalogFile, proposerView, questionsFromCatalog } from "../../../shared/catalog.js";
 import {
   capMintToEnvelope,
+  childGrantsFromCatalog,
+  classifyTurnEnvelope,
   decideBroker,
   foldedLabels,
   heldLabels,
   mintedLabels,
+  turnGrantFromCatalog,
 } from "../../../shared/catalog_admit.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -105,6 +108,70 @@ test("replay: mint Investigation+Testing; hold Remediation; fold Research", asyn
     false,
   );
   assert.equal(broker.decisions.find((d) => d.label === "other").action, "skip");
+});
+
+const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
+
+test("broker turn grant: capped at the category's row, that row's egress only, ReadOnly without a row", () => {
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const grant = (proposal) => turnGrantFromCatalog(catalog, proposal);
+  assert.equal(grant({ envelope: "WriteCapable", category: "Testing" }).envelope, "ExecuteLocal");
+  assert.deepEqual(grant({ envelope: "ExecuteLocal", category: null, egress: GITHUB }), {
+    envelope: "ReadOnly",
+    approval: null,
+    egress: [],
+  });
+  assert.equal(grant({ envelope: "ExecuteLocal", category: "Admin" }).envelope, "ReadOnly");
+  assert.equal(grant({ envelope: "toString", category: "Testing" }).envelope, "ReadOnly");
+  assert.deepEqual(grant({ envelope: "WriteCapable", category: "Publish", egress: GITHUB, approval: "allow" }), {
+    envelope: "WriteCapable",
+    approval: "require_approval",
+    egress: GITHUB,
+  });
+  assert.deepEqual(grant({ envelope: "WriteCapable", category: "Publish", egress: [] }).egress, []);
+  assert.deepEqual(grant({ envelope: "ExecuteLocal", category: "Testing", egress: GITHUB }).egress, []);
+  assert.deepEqual(grant({ envelope: "ReadOnly", category: "Publish", egress: GITHUB }), {
+    envelope: "ReadOnly",
+    approval: "require_approval",
+    egress: [],
+  });
+  assert.equal(turnGrantFromCatalog(null, { envelope: "ExecuteLocal", category: "Testing" }).envelope, "ReadOnly");
+});
+
+test("broker child grants: the row's envelope, egress and capabilities, or no lease", () => {
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const [testing, unknown, research, held, approved, skipped] = childGrantsFromCatalog(catalog, [
+    { label: "Testing", mint: true, envelope: "WriteCapable", egress: GITHUB, axis: ["gpu", "rocm"], role_id: 9 },
+    { label: "Admin", mint: true, envelope: "ReadOnly" },
+    { label: "Research", mint: true, envelope: "ReadOnly" },
+    { label: "Remediation", mint: true, envelope: "WriteCapable" },
+    { label: "Remediation", mint: true, envelope: "WriteCapable", reason: "approved" },
+    { label: "Investigation", mint: false, action: "skip", reason: "below_threshold" },
+  ]);
+  assert.deepEqual(
+    [testing.mint, testing.envelope, testing.egress, testing.axis, testing.role_id],
+    [true, "ExecuteLocal", [], ["rocm"], 1],
+  );
+  assert.deepEqual([unknown.mint, unknown.reason], [false, "unknown_catalog_row"]);
+  assert.deepEqual([research.mint, research.reason], [false, "no_authority_boundary"]);
+  assert.deepEqual([held.mint, held.reason], [false, "catalog_require_approval"]);
+  assert.deepEqual([approved.mint, approved.envelope], [true, "WriteCapable"]);
+  assert.deepEqual(skipped, { label: "Investigation", mint: false, action: "skip", reason: "below_threshold" });
+  assert.deepEqual(childGrantsFromCatalog(catalog, [{ label: "Testing", mint: true, axis: [] }])[0].axis, []);
+  assert.equal(childGrantsFromCatalog(null, [{ label: "Testing", mint: true }])[0].mint, false);
+});
+
+test("broker grants leave a proposal made from the same catalog as it is", async () => {
+  const { jev } = await loadFixtures();
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const decided = decideBroker({ catalog, jev });
+  assert.deepEqual(childGrantsFromCatalog(catalog, decided.decisions), decided.decisions);
+  const turn = classifyTurnEnvelope(decided);
+  assert.deepEqual(turnGrantFromCatalog(catalog, turn), {
+    envelope: turn.envelope,
+    approval: turn.approval,
+    egress: turn.egress,
+  });
 });
 
 test("turn envelope caps Testing when the turn is ReadOnly", async () => {

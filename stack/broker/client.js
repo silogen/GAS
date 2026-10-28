@@ -171,7 +171,7 @@ export class BrokerRemote {
     return r?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable, command_id: null };
   }
 
-  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, env = {} } = {}) {
+  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], category = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {
         identity: identityToWire(identity),
@@ -180,7 +180,6 @@ export class BrokerRemote {
         approver,
         parent_lease_id,
         egress,
-        catalog,
         category,
         env: gatewayEnv(env),
       },

@@ -5,16 +5,18 @@
 // The broker as its own process: the gateway reaches the ledger only through
 // it, the helper redeems receipts, the proxy checks tickets.
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { RemoteLedger, verifyBrokerSocket } from "./client.js";
-import { startBrokerProcess as startBroker } from "./test_support.js";
+import { identityToWire } from "./identity_wire.js";
+import { startBrokerProcess } from "./test_support.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
+  commitCatalogChildren,
   commitHarnessStart,
   commitLineageStart,
   commitPublishExport,
@@ -33,6 +35,26 @@ const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
 const WRITE_CAPABLE = digestFile(policyPathForEnvelope(ENVELOPE.WriteCapable, {}));
 const EXEC_LOCAL = digestFile(policyPathForEnvelope(ENVELOPE.ExecuteLocal, {}));
 const GITHUB = [{ audience: "github", scopes: ["repo.push"] }];
+const FILES = [{ audience: "file", slot: "publish-files", dest_root: "/var/gas/files", scopes: ["file.write"] }];
+
+// The broker mints from its own catalog. These roles name no AXIS capability,
+// so each lease runs its envelope's own policy.
+const CATALOG_DIR = mkdtempSync(join(tmpdir(), "gas-broker-catalog-"));
+after(() => rmSync(CATALOG_DIR, { recursive: true, force: true }));
+const CATALOG = join(CATALOG_DIR, "catalog.json");
+const role = (role_id, label, envelope, approval, egress) =>
+  ({ role_id, label, description: label, envelope, authority_boundary: true, approval, egress });
+writeFileSync(
+  CATALOG,
+  JSON.stringify({
+    rows: [
+      role(0, "Build", ENVELOPE.ExecuteLocal, "allow", []),
+      role(1, "Ship", ENVELOPE.WriteCapable, "require_approval", GITHUB),
+      role(2, "ShipFiles", ENVELOPE.WriteCapable, "require_approval", FILES),
+    ],
+  }),
+);
+const startBroker = (t) => startBrokerProcess(t, { AXIS_CATALOG: CATALOG });
 
 function identityFor(session) {
   return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1" });
@@ -105,7 +127,7 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   assert.equal((await ask(r0)).ok, true);
 
   // A turn child may run its envelope's policy, not a wider one.
-  const child = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} });
+  const child = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} });
   assert.equal(child.minted, true);
   identity.bindLease(child.lease);
   const r1 = admit(sink, identity, 1).receipt;
@@ -221,12 +243,12 @@ test("a share request is refused through the broker", async (t) => {
 });
 
 /** Writer and publisher children of one root, an admitted export from the writer. */
-function publishSetup(sink, session, egress = GITHUB) {
+function publishSetup(sink, session, egress = GITHUB, category = "Ship") {
   const identity = identityFor(session);
   commitLineageStart(sink, { identity, env: {} });
   const root = identity.lineage.lease_id;
-  const writer = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} }).lease;
-  const publisher = commitTurnChild(sink, { identity, envelope: ENVELOPE.WriteCapable, approver: "alice", egress, env: {} }).lease;
+  const writer = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: [], env: {} }).lease;
+  const publisher = commitTurnChild(sink, { identity, envelope: ENVELOPE.WriteCapable, category, approver: "alice", egress, env: {} }).lease;
   assert.ok(writer && publisher);
   const asWriter = identity.forCall();
   asWriter.bindLease(writer);
@@ -290,8 +312,7 @@ test("the file hop's apply needs a matching, live file grant", async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();
   const slot = "publish-files";
-  const fileEgress = [{ audience: "file", slot, dest_root: "/var/gas/files", scopes: ["file.write"] }];
-  const { writer, publisher, pub, paths } = publishSetup(sink, "s-file", fileEgress);
+  const { writer, publisher, pub, paths } = publishSetup(sink, "s-file", FILES, "ShipFiles");
   const from = "0".repeat(40);
   const to = `sha256:${"c".repeat(64)}`;
   const minted = commitPublishGrant(sink, {
@@ -343,6 +364,46 @@ test("a grant or an export the broker did not admit a run for is refused", async
   assert.equal(forged.ok, false);
   assert.equal(forged.reason, "grant_not_admitted");
   assert.equal(sink.ok(), true);
+});
+
+test("the broker mints from its own catalog; the gateway's proposal can only narrow it", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-catalog");
+  commitLineageStart(sink, { identity, env: {} });
+  const turn = (over) => commitTurnChild(sink, { identity, egress: [], env: {}, ...over });
+
+  assert.equal(turn({ envelope: ENVELOPE.ExecuteLocal, category: "Build" }).envelope, ENVELOPE.ExecuteLocal);
+  assert.equal(turn({ envelope: ENVELOPE.WriteCapable, approver: "alice", category: "Build" }).envelope, ENVELOPE.ExecuteLocal);
+  assert.equal(turn({ envelope: ENVELOPE.ExecuteLocal }).envelope, ENVELOPE.ReadOnly);
+  assert.deepEqual(turn({ envelope: ENVELOPE.ExecuteLocal, category: "Build", egress: GITHUB }).lease.egress, []);
+
+  const forged = await b.gateway({
+    op: "commitTurnChild",
+    args: {
+      identity: identityToWire(identity),
+      envelope: ENVELOPE.ExecuteLocal,
+      category: "Build",
+      egress: GITHUB,
+      catalog: { rows: [{ label: "Build", envelope: ENVELOPE.ExecuteLocal, egress: GITHUB, axis: ["rocm"] }] },
+    },
+  });
+  assert.equal(forged.result.minted, true, "a catalog the gateway sends is not the broker's");
+  assert.deepEqual([forged.result.lease.egress, forged.result.lease.axis], [[], []]);
+
+  const parent = turn({ envelope: ENVELOPE.ExecuteLocal, category: "Build" }).lease.lease_id;
+  const [build, admin, ship] = commitCatalogChildren(sink, {
+    parent_lease_id: parent,
+    decisions: [
+      { label: "Build", mint: true, envelope: ENVELOPE.WriteCapable, egress: GITHUB, axis: ["rocm"] },
+      { label: "Admin", mint: true, envelope: ENVELOPE.ReadOnly },
+      { label: "Ship", mint: true, envelope: ENVELOPE.WriteCapable, egress: GITHUB },
+    ],
+  });
+  const child = sink.leases().get(build.lease_id);
+  assert.deepEqual([child.envelope, child.egress, child.axis], [ENVELOPE.ExecuteLocal, [], []]);
+  assert.deepEqual([admin.mint, admin.reason], [false, "unknown_catalog_row"]);
+  assert.deepEqual([ship.mint, ship.reason], [false, "catalog_require_approval"]);
 });
 
 test("verifyBrokerSocket wants the broker's uid on the socket and its directory", { skip: process.platform === "win32" }, async (t) => {

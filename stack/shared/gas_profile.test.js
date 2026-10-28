@@ -14,7 +14,7 @@ import {
   assertProductionReady,
   isProduction,
   layaResolvable,
-  loadGatewayCatalog,
+  loadPinnedCatalog,
   platformGuard,
   productionGuard,
   verifyCatalogPin,
@@ -121,7 +121,7 @@ test("catalog pin matches the authored file; mismatch aborts", async () => {
   }
 });
 
-test("loadGatewayCatalog: production refuses a bad pin or file; dev logs and keeps what loaded", async () => {
+test("loadPinnedCatalog: production refuses a bad pin or file; dev logs and keeps what loaded", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cat-load-"));
   try {
     const cat = join(dir, "c.json");
@@ -131,21 +131,21 @@ test("loadGatewayCatalog: production refuses a bad pin or file; dev logs and kee
     const logs = [];
     const log = (...a) => logs.push(a.join(" "));
 
-    assert.throws(() => loadGatewayCatalog(prod), /catalog pin skipped/);
-    assert.equal(loadGatewayCatalog(env, { log }).rows[0].label, "Investigation");
+    assert.throws(() => loadPinnedCatalog(prod), /catalog pin skipped/);
+    assert.equal(loadPinnedCatalog(env, { log }).rows[0].label, "Investigation");
     assert.deepEqual(logs, []);
 
     await writeFile(join(dir, "c.digest"), `${digestFile(cat)}\n`);
-    assert.equal(loadGatewayCatalog(prod).rows[0].label, "Investigation");
+    assert.equal(loadPinnedCatalog(prod).rows[0].label, "Investigation");
 
     await writeFile(join(dir, "c.digest"), "sha256:" + "0".repeat(64) + "\n");
-    assert.throws(() => loadGatewayCatalog(prod), /catalog pin mismatch/);
-    assert.equal(loadGatewayCatalog(env, { log }).rows[0].label, "Investigation");
+    assert.throws(() => loadPinnedCatalog(prod), /catalog pin mismatch/);
+    assert.equal(loadPinnedCatalog(env, { log }).rows[0].label, "Investigation");
     assert.match(logs.join("\n"), /catalog pin mismatch/);
 
     await writeFile(cat, "not json");
-    assert.throws(() => loadGatewayCatalog(prod));
-    assert.equal(loadGatewayCatalog(env, { log }), null);
+    assert.throws(() => loadPinnedCatalog(prod));
+    assert.equal(loadPinnedCatalog(env, { log }), null);
     assert.match(logs.at(-1), /catalog load failed/);
   } finally {
     await rm(dir, { recursive: true, force: true });

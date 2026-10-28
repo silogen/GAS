@@ -14,6 +14,8 @@
 //   GATEWAY_UID            refuse to start under this uid
 //   AXIS_POLICY_DIR, AXIS_POLICY   the envelope policies with their pins, and
 //                          the default policy: the same files the gateway uses
+//   AXIS_CATALOG           the catalog, pin-checked at start; turn and catalog
+//                          leases are minted from its rows, never the gateway's
 
 import { startBroker } from "./server.js";
 import { DEFAULT_RECEIPT_TTL_S } from "./checks.js";

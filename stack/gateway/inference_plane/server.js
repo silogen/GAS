@@ -49,7 +49,7 @@ import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
-import { isProduction, loadGatewayCatalog } from "../../shared/gas_profile.js";
+import { isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 
 await applyUpstreamTimeout();
@@ -547,7 +547,7 @@ function invokedAsMain() {
 }
 if (invokedAsMain()) {
   const _default = createInferenceProxy({
-    catalog: loadGatewayCatalog(process.env, { log: (...a) => console.error("[lemon-proxy]", ...a) }),
+    catalog: loadPinnedCatalog(process.env, { log: (...a) => console.error("[lemon-proxy]", ...a) }),
   });
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {

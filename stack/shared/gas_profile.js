@@ -57,10 +57,11 @@ export function verifyCatalogPin(catalogPath, { required = false } = {}) {
   });
 }
 
-/** The one catalog a gateway process mints from, read and pin-checked once at
- *  start. Production refuses a load or pin failure. Dev logs it and keeps what
- *  loaded (null when nothing did). */
-export function loadGatewayCatalog(env = process.env, { log = () => {} } = {}) {
+/** This process's one copy of the catalog, read and pin-checked once at start:
+ *  the broker mints from it, the gateway proposes from it. Production refuses
+ *  a load or pin failure. Dev logs it and keeps what loaded (null when nothing
+ *  did). */
+export function loadPinnedCatalog(env = process.env, { log = () => {} } = {}) {
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   try {
     const catalog = loadCatalogFile(catalogPath);
