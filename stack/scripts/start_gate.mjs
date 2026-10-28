@@ -15,14 +15,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { digestFile, digestsMatch } from "../shared/policy_digest.js";
 
-const ENVELOPES = [
-  "readonly",
-  "execlocal",
-  "writecapable",
-  "readonly-gateway",
-  "execlocal-gateway",
-  "writecapable-gateway",
-];
+const ENVELOPES = ["readonly", "execlocal", "writecapable"];
+const LEASE_PINS = ["axis-capabilities", "lease-limits"];
 
 function readPin(path) {
   const line = readFileSync(path, "utf8")
@@ -48,6 +42,17 @@ export function startGate(env = process.env, stack = resolve(dirname(fileURLToPa
       continue;
     }
     ok.push(`envelope=${p} ${expected}`);
+  }
+  for (const p of LEASE_PINS) {
+    const yaml = join(dir, `${p}.yaml`);
+    if (!existsSync(yaml)) continue;
+    const pin = join(dir, `${p}.digest`);
+    const expected = existsSync(pin) ? readPin(pin) : "";
+    if (!expected || !digestsMatch(digestFile(yaml), expected)) {
+      problems.push(`${p} pin missing or mismatched`);
+      continue;
+    }
+    ok.push(`${p} ${expected}`);
   }
   const catalog = env.AXIS_CATALOG || join(stack, "catalog", "deskside.catalog.json");
   const pin = env.AXIS_CATALOG_DIGEST || catalog.replace(/\.json$/, ".digest");
