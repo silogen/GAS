@@ -318,7 +318,13 @@ SELECT * FROM events WHERE json_extract(body, '$.identity.session') = 'cc-9f31�
 process) makes the inference plane stamp a *different* id and **breaks**
 correlation — `LLM_SESSION` exists only as a deliberate per-plane override. With
 nothing injected at all, each plane mints its own prefixed id (`cc-…` vs `lp-…`)
-so unrelated runs never collide by accident.
+so unrelated runs never collide by accident. Under `GAS_PROFILE=production` the
+standalone inference proxy refuses both; the unified gateway sets the two ids
+itself.
+
+The session only joins rows. Within it, a turn, a tool call and its result,
+and a subagent's place under its parent link by keys of their own
+([`TELEMETRY_CONTRACT.md`](./TELEMETRY_CONTRACT.md) §8.1 and §10).
 
 This two-process seam is locked at the code level by
 [`gateway/inference_plane/test/cross_plane_session.test.js`](./gateway/inference_plane/test/cross_plane_session.test.js)
