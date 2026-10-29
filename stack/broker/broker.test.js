@@ -20,6 +20,7 @@ import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
   commitHarnessStart,
   commitLineageStart,
+  commitPolicyProbe,
   commitPublishExport,
   commitPublishGrant,
   commitRunAdmit,
@@ -346,6 +347,18 @@ test("a grant or an export the broker did not admit a run for is refused", async
   assert.equal(forged.ok, false);
   assert.equal(forged.reason, "grant_not_admitted");
   assert.equal(sink.ok(), true);
+});
+
+test("the start gate's probe calls redeem through the broker process, once each", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const probe = commitPolicyProbe(sink, { session: "policy-probe-s", targets: [{ envelope: ENVELOPE.ReadOnly, axis: [] }] });
+  assert.equal(probe.ok, true, probe.reason);
+  const [lease] = probe.leases;
+  const redeem = { op: "receipt.redeem", command_id: lease.command_id, session: "policy-probe-s", lease_id: lease.lease_id, policy_sha256: READONLY };
+  assert.equal((await b.helper(redeem)).ok, true);
+  assert.equal((await b.helper(redeem)).ok, false);
+  assert.deepEqual(retireLeaseCone(sink, probe.root_lease_id).sort(), [probe.root_lease_id, lease.lease_id].sort());
 });
 
 test("in production the broker refuses to start without TPM-signed checkpoints and a witness", async (t) => {

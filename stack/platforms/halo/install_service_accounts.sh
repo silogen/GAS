@@ -384,6 +384,8 @@ chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
 } > "$ETC/gateway.env.new"
 chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 
+# "broker": every exec carries the broker's run receipt, the start gate's
+# probe calls too (scripts/probe_envelope_policies.mjs).
 cat > "$ETC/sandbox-helper.json" <<EOF
 {
   "control_socket": "/run/gas-sandbox/helper.sock",

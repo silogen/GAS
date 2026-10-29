@@ -222,6 +222,15 @@ export async function startBroker({
       };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
+    // The start gate's probe receipts; the policies are this process's own.
+    commitPolicyProbe: ({ args = {} }) => ({
+      ok: true,
+      result: writers.commitPolicyProbe(sink, {
+        session: str(args.session),
+        targets: Array.isArray(args.targets) ? args.targets : [],
+        env,
+      }),
+    }),
     commitPublishExport: ({ row }) => {
       // The export is the output of an admitted run of the writer lease.
       const handle = sink.receiptHandle(str(row?.command_id));

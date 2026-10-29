@@ -216,8 +216,8 @@ caller's uid, so the group is the whole check, and the broker refuses to start
 on a socket group with more in it. The sandbox helper and its Firecracker VMMs
 run as `gas-sandbox`, which cannot open the ledger or the gateway's state
 tree: the gateway packs and applies lease directories itself
-(`SANDBOX_TREE_BIN`), and the helper redeems each exec's receipt with the
-broker. With a GitHub App, the credential proxy runs as `gas-cred`. Its key
+(`SANDBOX_TREE_BIN`), and the helper redeems each exec's run receipt with the
+broker, the start gate's policy probe calls included. With a GitHub App, the credential proxy runs as `gas-cred`. Its key
 moves to `/etc/gas/github-app.pem`, which neither the desk user nor the
 gateway's account can read, only the gateway can open its ticket socket, and
 the broker checks each ticket's purpose. The proxy refuses to start as the
