@@ -162,13 +162,18 @@ async function witnessAgrees(manifest, url, pem) {
 
 /**
  * Promote `source` to `target` with its wallet, state tree and fallback log.
- * `owner` is { uid, gid } for the new writer (null keeps root). Returns the
- * manifest; throws PromoteRefused with the reason otherwise.
+ * `owner` is { uid, gid } for the new writer (null keeps root). Those three
+ * go where a gateway on `sideTarget` (default `target`) finds them, owned by
+ * `sideOwner` (default `owner`): with a broker, the ledger is its and they are
+ * the gateway's. One already in place stays. Returns the manifest; throws
+ * PromoteRefused with the reason otherwise.
  */
 export async function promoteLedger({
   source,
   target,
   owner = null,
+  sideTarget = target,
+  sideOwner = owner,
   witnessUrl = "",
   witnessPublicKeyPem = null,
   openers = openersOf,
@@ -176,17 +181,20 @@ export async function promoteLedger({
 } = {}) {
   const src = resolve(source);
   const dst = resolve(target);
+  const sideDst = resolve(sideTarget);
   if (src === dst) refuse("source and target are the same path");
   const moved = readTombstone(src);
   if (moved) refuse(movedMessage(src, moved));
   if (!existsSync(src)) refuse(`no ledger at ${src}`);
-  if (!existsSync(dirname(dst))) refuse(`${dirname(dst)} does not exist; the installer creates it`);
+  for (const dir of new Set([dirname(dst), dirname(sideDst)])) {
+    if (!existsSync(dir)) refuse(`${dir} does not exist; the installer creates it`);
+  }
 
   const side = [
-    [walletPathFromAuditDb(src), walletPathFromAuditDb(dst)],
-    [stateRootFromAuditDb(src, {}), stateRootFromAuditDb(dst, {})],
-    [`${src}.fallback.jsonl`, `${dst}.fallback.jsonl`],
-  ].filter(([from]) => existsSync(from));
+    [walletPathFromAuditDb(src), walletPathFromAuditDb(sideDst)],
+    [stateRootFromAuditDb(src, {}), stateRootFromAuditDb(sideDst, {})],
+    [`${src}.fallback.jsonl`, `${sideDst}.fallback.jsonl`],
+  ].filter(([from, to]) => existsSync(from) && from !== to);
   for (const to of [dst, ...side.map(([, t]) => t)]) {
     if (existsSync(to)) refuse(`${to} already exists; promote never overwrites`);
   }
@@ -227,8 +235,8 @@ export async function promoteLedger({
     try {
       if (JSON.stringify(ledgerManifest(check)) !== JSON.stringify(manifest)) refuse("the copy does not match the source's manifest");
       if (!stateMatchesLog(check).ok) refuse("the copy's STATE does not match its authority log");
-      const roots = side.find(([from]) => from === walletPathFromAuditDb(src));
-      for (const entry of Object.values(roots ? loadStore(roots[0]).entries : {})) {
+      const wallet = walletPathFromAuditDb(src);
+      for (const entry of Object.values(existsSync(wallet) ? loadStore(wallet).entries : {})) {
         if (!check.prepare("SELECT 1 FROM leases WHERE lease_id = ?").get(entry.lease_id)) {
           refuse(`wallet root ${entry.lease_id} is not in the ledger`);
         }
@@ -240,13 +248,14 @@ export async function promoteLedger({
     renameSync(join(work, "target.db"), dst);
     created.push(dst);
     chmodSync(dst, 0o600);
+    if (owner) chownTree(dst, owner.uid, owner.gid);
     for (const [from, to] of side) {
       cpSync(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
       created.push(to);
+      if (sideOwner) chownTree(to, sideOwner.uid, sideOwner.gid);
     }
-    const state = stateRootFromAuditDb(dst, {});
+    const state = stateRootFromAuditDb(sideDst, {});
     if (existsSync(state)) chmodSync(state, 0o700);
-    if (owner) for (const p of created) chownTree(p, owner.uid, owner.gid);
 
     const aside = `${src}.moved-${Math.floor(now())}`;
     renameSync(src, aside);

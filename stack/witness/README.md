@@ -37,7 +37,7 @@ Not caught: rows written since the last checkpoint that reached the witness
 (`GAS_LAYOUT=user`) the desk user can use the TPM key, so a signature says
 which TPM signed, not that the content is honest. The installed services
 (SETUP.md, "Protected services") move the key's auth file and the ledger to
-the gateway's own account; then only root on the desk can.
+the broker's own account (`gas-broker`); then only root on the desk can.
 
 ## Roles
 
@@ -112,7 +112,8 @@ checkpoint; it exits 1 on any difference. With the installed services, point
 
 `install_service_accounts.sh --ledger-key <dir>` keeps this key (same key id,
 so the enrollment holds) and moves its auth file into `/etc/gas`, owned by the
-gateway's account; `--promote` moves the ledger itself without changing its id.
+broker's account; `--promote` moves the ledger itself to the broker without
+changing its id, and so does an install over one whose gateway still held it.
 
 ## Alarms
 

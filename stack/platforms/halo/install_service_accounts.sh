@@ -33,51 +33,64 @@
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
 #                       node_modules, Node, sandbox-helper, the microVM artifacts,
 #                       DefenseClaw and its rule packs
-#   /etc/gas            root: gateway.env (0600, systemd reads it), sandbox-helper.json,
-#                       ledger-key.auth (gas, 0600; the copy in --ledger-key is removed),
-#                       mcp-token (root:gas-users, 0640), defenseclaw.token (gas, 0600),
-#                       github-app.pem (gas-cred, 0600; the --github-app-key file is
-#                       removed), credential-proxy.env, catalog.json and its pin
-#   /var/lib/gas        gas, 0700: the ledger, wallet, state tree
+#   /etc/gas            root: gateway.env and broker.env (0600, systemd reads them),
+#                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
+#                       in --ledger-key is removed), mcp-token (root:gas-users, 0640),
+#                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
+#                       the --github-app-key file is removed), credential-proxy.env,
+#                       catalog.json and its pin
+#   /var/lib/gas-broker gas-broker, 0700: the ledger; only the broker writes it
+#   /var/lib/gas        gas, 0700: the gateway's wallet and state tree
 #   /var/lib/gas-sandbox gas-sandbox, 0700: the microVMs' disks and the snapshot template
-#   /var/lib/gas-audit  gas:gas-audit, 2750: read-only ledger snapshots
+#   /var/lib/gas-audit  gas-broker:gas-audit, 2750: read-only ledger snapshots
 #   /var/lib/gas-policy gas-policy, 0700: DefenseClaw's home
-#   accounts            gas (gateway; joins the TPM group), gas-sandbox (sandbox helper
-#                       and its Firecracker VMMs; joins the kvm group, and gas's group
-#                       to hand it the helper socket), gas-policy (DefenseClaw), gas-cred
-#                       (the credential proxy; joins gas's group to hand it the ticket
-#                       socket); groups gas-users (may read the /mcp token) and gas-audit
-#                       (may read snapshots), both given to --desk-user
-#   units               gas-sandbox, gas-policy, gas-gateway, gas-cred with an App, and
-#                       gas-approver (install_approver.sh) when --approver is given
+#   accounts            gas (gateway), gas-broker (the broker: the ledger's only writer;
+#                       joins the TPM group), gas-sandbox (sandbox helper and its
+#                       Firecracker VMMs; joins the kvm group), gas-policy (DefenseClaw),
+#                       gas-cred (the credential proxy); groups gas-users (may read the
+#                       /mcp token) and gas-audit (may read snapshots), both given to
+#                       --desk-user
+#   socket groups       one per socket, holding its server and its one client:
+#                       gas-helper-socket (helper; gas), gas-broker-gateway (broker; gas),
+#                       gas-broker-helper (broker; gas-sandbox), gas-broker-proxy (broker;
+#                       gas-cred), gas-ticket-socket (credential proxy; gas). Node cannot
+#                       see a unix-socket caller's uid, so the group is the whole check.
+#   units               gas-broker, gas-sandbox, gas-policy, gas-gateway, gas-cred with an
+#                       App, and gas-approver (install_approver.sh) when --approver is given
 #
 # The sandbox helper cannot open the gateway's state tree: the gateway packs a
 # lease directory itself and sends the tar, and applies the sandbox's tar at
 # sync-back itself (SANDBOX_TREE_BIN, the helper binary run as gas). Every VMM
 # still runs as gas-sandbox; a uid per VM comes with Firecracker's jailer.
 #
+# The broker (broker/brokerd.mjs) is the ledger's only writer: it checks STATE
+# against the authority log, signs the checkpoints with the TPM key and sends
+# them to the witness. The gateway reaches the ledger only through it.
+#
 # The ledger key is the one install_ledger_key.sh made, so its key id and the
 # witness enrollment stay. --promote moves an existing single-user ledger in
-# (promote_ledger.sh, freeze §8.6); stop its gateway with Ctrl-C first.
+# (promote_ledger.sh, freeze §8.6); stop its gateway with Ctrl-C first. A
+# ledger an earlier install gave the gateway moves to the broker the same way.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO_DIR/../.." && pwd)"
 OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas AUDIT=/var/lib/gas-audit POLICY=/var/lib/gas-policy SANDBOX=/var/lib/gas-sandbox
+BROKER=/var/lib/gas-broker
 UNITS=/etc/systemd/system
 say(){ printf '\n\033[1;36m[gas-install]\033[0m %s\n' "$*"; }
 die(){ echo "install_service_accounts: $*" >&2; exit 2; }
 
 uninstall(){
-  for u in gas-gateway gas-cred gas-policy gas-sandbox; do
+  for u in gas-gateway gas-cred gas-policy gas-sandbox gas-broker; do
     systemctl disable --now "$u.service" 2>/dev/null || true
     rm -f "$UNITS/$u.service"
   done
   systemctl daemon-reload
   rm -rf "$OPT"
-  echo "removed the gas-gateway, gas-cred, gas-policy and gas-sandbox units and $OPT"
-  echo "kept: $ETC (with the App key), $VAR (the ledger), $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
+  echo "removed the gas-gateway, gas-cred, gas-policy, gas-sandbox and gas-broker units and $OPT"
+  echo "kept: $ETC (with the App key), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
@@ -175,48 +188,82 @@ if [ "$CRED" = 1 ]; then
     if (!d.ok) { console.error(d.reason); process.exit(1); }
     console.log(d.repo + ' (repository_id ' + d.repository_id + ')');" "$dest_catalog")" \
     || die "$dest_catalog has no single github dest with a repository_id"
-  if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx gas; then
-    die "$DESK_USER is in group gas, so it could ask the credential proxy for tickets (gpasswd -d $DESK_USER gas)"
-  fi
 fi
+SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket"
+for g in gas gas-broker gas-sandbox gas-cred $SOCKET_GROUPS; do
+  if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx "$g"; then
+    die "$DESK_USER is in group $g, so it could reach a GAS service's socket or files (gpasswd -d $DESK_USER $g)"
+  fi
+done
 for p in "$GW_PORT" "$DC_API_PORT" "$CRED_PORT"; do
   [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1024 ] && [ "$p" -lt 65535 ] || die "port $p: want 1025-65534"
+done
+ports=("$GW_PORT")
+[ "$NO_DC" = 1 ] || ports+=("$DC_API_PORT" "$((DC_API_PORT + 1))")
+[ "$CRED" = 0 ] || ports+=("$CRED_PORT")
+# Refused here, before anything changes, unless these services hold the port
+# (they are stopped below).
+for p in "${ports[@]}"; do
+  held="$(ss -ltnpH "sport = :$p" 2>/dev/null)" || true
+  for pid in $(printf '%s\n' "$held" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+    owner="$(stat -c %U "/proc/$pid" 2>/dev/null)"
+    case "$owner" in
+      gas|gas-*) ;;
+      *) die "port $p is in use by ${owner:-another account} (pid $pid): pick another with --port / --defenseclaw-port / --cred-port, or --no-defenseclaw" ;;
+    esac
+  done
 done
 
 say "accounts"
 getent group gas-users >/dev/null || groupadd --system gas-users
 getent group gas-audit >/dev/null || groupadd --system gas-audit
 id gas >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --no-create-home --shell /usr/sbin/nologin gas
+id gas-broker >/dev/null 2>&1 || useradd --system --home-dir "$BROKER" --no-create-home --shell /usr/sbin/nologin gas-broker
 id gas-sandbox >/dev/null 2>&1 || useradd --system --home-dir "$SANDBOX" --no-create-home --shell /usr/sbin/nologin gas-sandbox
 id gas-policy >/dev/null 2>&1 || useradd --system --home-dir "$POLICY" --no-create-home --shell /usr/sbin/nologin gas-policy
-# Handing the helper socket to gas's group needs membership of that group.
-usermod -aG gas gas-sandbox
-if id -nG gas | tr ' ' '\n' | grep -qx gas-sandbox; then die "gas is in the gas-sandbox group (gpasswd -d gas gas-sandbox)"; fi
+[ "$CRED" = 0 ] || id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
+# Earlier installs handed every socket to gas's own group, so each service
+# that joined it could reach the others' sockets.
+for u in gas-sandbox gas-cred gas-broker; do
+  id "$u" >/dev/null 2>&1 && gpasswd -d "$u" gas >/dev/null 2>&1 || true
+done
+# A socket's group holds its server, which must be in it to give the socket
+# that group, and its one client.
+socket_group(){
+  local g="$1" u; shift
+  getent group "$g" >/dev/null || groupadd --system "$g"
+  for u in "$@"; do usermod -aG "$g" "$u"; done
+  for u in $(getent group "$g" | cut -d: -f4 | tr ',' ' '); do
+    case " $* " in *" $u "*) ;; *) gpasswd -d "$u" "$g" >/dev/null ;; esac
+  done
+}
+socket_group gas-helper-socket gas-sandbox gas
+socket_group gas-broker-gateway gas-broker gas
+socket_group gas-broker-helper gas-broker gas-sandbox
 if [ "$CRED" = 1 ]; then
-  id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
-  # Handing the ticket socket to gas's group needs membership of that group.
-  usermod -aG gas gas-cred
-  if id -nG gas | tr ' ' '\n' | grep -qx gas-cred; then die "gas is in the gas-cred group (gpasswd -d gas gas-cred)"; fi
+  socket_group gas-broker-proxy gas-broker gas-cred
+  socket_group gas-ticket-socket gas-cred gas
+else
+  socket_group gas-broker-proxy gas-broker
 fi
-for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas; do
+gid_of(){ getent group "$1" | cut -d: -f3; }
+for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   dev="${pair%%:*}" who="${pair#*:}"
   [ -e "$dev" ] || continue
   g="$(stat -c %G "$dev")"
   if [ "$g" = root ]; then echo "warning: $dev belongs to group root; $who cannot open it" >&2; continue; fi
   usermod -aG "$g" "$who"
-  # Earlier installs gave the gateway's account the VMMs' group.
-  if [ "$who" != gas ] && id -nG gas | tr ' ' '\n' | grep -qx "$g"; then gpasswd -d gas "$g" >/dev/null; fi
+  # Earlier installs gave the gateway's account the VMMs' group and the TPM's.
+  if id -nG gas | tr ' ' '\n' | grep -qx "$g"; then gpasswd -d gas "$g" >/dev/null; fi
 done
 usermod -aG gas-users,gas-audit "$DESK_USER"
 
 say "stopping the services while their files change"
 systemctl stop gas-gateway.service gas-cred.service gas-sandbox.service gas-policy.service 2>/dev/null || true
-ports=("$GW_PORT")
-[ "$NO_DC" = 1 ] || ports+=("$DC_API_PORT" "$((DC_API_PORT + 1))")
-[ "$CRED" = 0 ] || ports+=("$CRED_PORT")
+systemctl stop gas-broker.service 2>/dev/null || true
 for p in "${ports[@]}"; do
   if held="$(ss -ltnpH "sport = :$p" 2>/dev/null)" && [ -n "$held" ]; then
-    die "port $p is in use: $held (pick another with --port / --defenseclaw-port / --cred-port)"
+    die "port $p is still in use with the services stopped: $held"
   fi
 done
 
@@ -246,16 +293,16 @@ rm -rf "$OPT.old"
 say "config in $ETC"
 install -d -m 0755 "$ETC"
 if [ "$(realpath "$LEDGER_KEY")" = "$ETC" ]; then
-  chown gas:gas "$ETC/ledger-key.auth"; chmod 0600 "$ETC/ledger-key.auth"; chmod 0644 "$ETC/ledger-key.pub.pem"
+  chown gas-broker:gas-broker "$ETC/ledger-key.auth"; chmod 0600 "$ETC/ledger-key.auth"; chmod 0644 "$ETC/ledger-key.pub.pem"
 else
-  install -o gas -g gas -m 0600 "$LEDGER_KEY/ledger-key.auth" "$ETC/ledger-key.auth"
+  install -o gas-broker -g gas-broker -m 0600 "$LEDGER_KEY/ledger-key.auth" "$ETC/ledger-key.auth"
   install -m 0644 "$LEDGER_KEY/ledger-key.pub.pem" "$ETC/ledger-key.pub.pem"
   if cmp -s "$LEDGER_KEY/ledger-key.auth" "$ETC/ledger-key.auth"; then
     rm -f "$LEDGER_KEY/ledger-key.auth"
     echo "moved ledger-key.auth into $ETC: with it, $DESK_USER could sign checkpoints with the ledger key"
   fi
 fi
-install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
+[ "$(realpath "$WITNESS_PUB")" = "$ETC/witness-key.pub.pem" ] || install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
 token(){ [ -s "$1" ] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$1"); }
 token "$ETC/mcp-token"; chown root:gas-users "$ETC/mcp-token"; chmod 0640 "$ETC/mcp-token"
 if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/defenseclaw.token"; chmod 0600 "$ETC/defenseclaw.token"; fi
@@ -285,22 +332,42 @@ if [ "$CRED" = 1 ]; then
 fi
 
 {
-  echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
+  echo "# Written by install_service_accounts.sh; re-run it to change this."
   echo "GAS_LAYOUT=system"
-  echo "AXIS_USER=$DESK_USER"
-  echo "AUDIT_DB=$VAR/audit.db"
-  echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
-  echo "GATEWAY_BIND=127.0.0.1"
-  echo "GATEWAY_PORT=$GW_PORT"
-  echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
-  echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
-  echo "SANDBOX_PROFILE=high_assurance"
+  echo "GAS_PROFILE=production"
+  echo "BROKER_AUDIT_DB=$BROKER/audit.db"
+  echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
+  echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
+  echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
+  echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
+  echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
+  echo "GATEWAY_UID=$(id -u gas)"
+  # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
+  echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
+  echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
   echo "LEDGER_TPM_PUBKEY_FILE=$ETC/ledger-key.pub.pem"
   echo "LEDGER_WITNESS_URL=$WITNESS_URL"
   echo "LEDGER_WITNESS_PUBKEY_FILE=$ETC/witness-key.pub.pem"
+  echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
+} > "$ETC/broker.env.new"
+chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
+
+{
+  echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
+  echo "GAS_LAYOUT=system"
+  echo "AXIS_USER=$DESK_USER"
+  # Only places the wallet and state tree: the ledger is the broker's.
+  echo "AUDIT_DB=$VAR/audit.db"
+  echo "GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock"
+  echo "GATEWAY_BIND=127.0.0.1"
+  echo "GATEWAY_PORT=$GW_PORT"
+  echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
+  echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
+  echo "SANDBOX_PROFILE=high_assurance"
   if [ "$NO_DC" = 0 ]; then
     echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$ETC/defenseclaw.token"
@@ -320,8 +387,9 @@ chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 cat > "$ETC/sandbox-helper.json" <<EOF
 {
   "control_socket": "/run/gas-sandbox/helper.sock",
-  "control_socket_group": $(id -g gas),
+  "control_socket_group": $(gid_of gas-helper-socket),
   "allowed_uids": [$(id -u gas)],
+  "broker": { "socket": "/run/gas-broker/helper.sock", "uid": $(id -u gas-broker) },
   "state_dir": "$SANDBOX/vms",
   "export_root": "$SANDBOX/exports",
   "require_enforcement": true,
@@ -339,12 +407,14 @@ cat > "$ETC/sandbox-helper.json" <<EOF
 EOF
 chmod 0644 "$ETC/sandbox-helper.json"
 
-say "state in $VAR, the microVMs in $SANDBOX, snapshots in $AUDIT"
+say "the ledger in $BROKER, state in $VAR, the microVMs in $SANDBOX, snapshots in $AUDIT"
+install -d -o gas-broker -g gas-broker -m 0700 "$BROKER"
 install -d -o gas -g gas -m 0700 "$VAR"
 install -d -o gas-sandbox -g gas-sandbox -m 0700 "$SANDBOX"
 # The helper kept its VMs here while it ran as gas; it recreates them at start.
 rm -rf "$VAR/sandbox"
-install -d -o gas -g gas-audit -m 2750 "$AUDIT"
+install -d -o gas-broker -g gas-audit -m 2750 "$AUDIT"
+chown -R gas-broker:gas-audit "$AUDIT"
 
 if [ "$NO_DC" = 0 ]; then
   say "DefenseClaw for gas-policy in $POLICY"
@@ -356,9 +426,15 @@ if [ "$NO_DC" = 0 ]; then
   chmod -R u+rwX,g+rX,g-w,o-rwx "$POLICY/policies"; chmod 0640 "$POLICY/config.yaml"
 fi
 
+is_ledger(){ [ -f "$1" ] && head -c 15 "$1" | grep -q "SQLite format"; }
 if [ -n "$PROMOTE" ]; then
   say "moving the ledger at $PROMOTE in"
   bash "$OPT/stack/platforms/halo/promote_ledger.sh" "$PROMOTE"
+elif is_ledger "$VAR/audit.db"; then
+  # An earlier install's gateway wrote it; past this, its path is a tombstone.
+  is_ledger "$BROKER/audit.db" && die "both $VAR/audit.db and $BROKER/audit.db are ledgers; keep one (promote_ledger.sh)"
+  say "moving the gateway's ledger to the broker"
+  bash "$OPT/stack/platforms/halo/promote_ledger.sh" "$VAR/audit.db"
 fi
 
 say "systemd units"
@@ -372,10 +448,37 @@ CapabilityBoundingSet=
 LockPersonality=yes
 ProtectKernelModules=yes"
 
+cat > "$UNITS/gas-broker.service" <<EOF
+[Unit]
+Description=GAS broker (the ledger's only writer: run receipts, ticket and apply checks, checkpoints)
+After=network.target
+
+[Service]
+User=gas-broker
+Group=gas-broker
+RuntimeDirectory=gas-broker
+RuntimeDirectoryMode=0755
+WorkingDirectory=$BROKER
+EnvironmentFile=$ETC/broker.env
+Environment=PATH=$OPT/bin:/usr/bin:/bin
+ExecStart=$OPT/bin/node $OPT/stack/broker/brokerd.mjs
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+ReadWritePaths=$BROKER $AUDIT
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+$HARDEN
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat > "$UNITS/gas-sandbox.service" <<EOF
 [Unit]
 Description=GAS session sandbox helper (Firecracker microVMs)
-After=network.target
+Wants=gas-broker.service
+After=network.target gas-broker.service
 
 [Service]
 User=gas-sandbox
@@ -422,8 +525,8 @@ if [ "$CRED" = 1 ]; then
 cat > "$UNITS/gas-cred.service" <<EOF
 [Unit]
 Description=GAS credential proxy (holds the GitHub App key)
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target gas-broker.service
+After=network-online.target gas-broker.service
 
 [Service]
 User=gas-cred
@@ -434,7 +537,9 @@ EnvironmentFile=$CRED_ENV
 Environment=GAS_LAYOUT=system
 Environment=GATEWAY_UID=$(id -u gas)
 Environment=CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock
-Environment=CREDENTIAL_TICKET_GID=$(id -g gas)
+Environment=CREDENTIAL_TICKET_GID=$(gid_of gas-ticket-socket)
+Environment=GAS_BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock
+Environment=GAS_BROKER_UID=$(id -u gas-broker)
 Environment=GITHUB_APP_PRIVATE_KEY_FILE=$ETC/github-app.pem
 Environment=CATALOG_PATH=$ETC/catalog.json
 ExecStart=$OPT/bin/node $OPT/stack/scripts/credential_proxy_server.mjs
@@ -454,11 +559,11 @@ fi
 
 cat > "$UNITS/gas-gateway.service" <<EOF
 [Unit]
-Description=GAS gateway (inference, /mcp and the ledger)
-Requires=gas-sandbox.service
+Description=GAS gateway (inference and /mcp; the ledger through the broker)
+Requires=gas-broker.service gas-sandbox.service
 $([ "$NO_DC" = 1 ] || echo "Wants=gas-policy.service")
 $([ "$CRED" = 0 ] || echo "Wants=gas-cred.service")
-After=network.target gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "$CRED" = 0 ] || echo " gas-cred.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
+After=network.target gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "$CRED" = 0 ] || echo " gas-cred.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
 
 [Service]
 User=gas
@@ -471,7 +576,7 @@ ExecStart=/bin/bash $OPT/stack/gateway/run_unified.sh
 KillSignal=SIGTERM
 TimeoutStopSec=60
 Restart=on-failure
-ReadWritePaths=$VAR $AUDIT
+ReadWritePaths=$VAR
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 $HARDEN
@@ -488,6 +593,14 @@ if [ "${#APPROVERS[@]}" -gt 0 ]; then
 fi
 
 say "starting"
+systemctl enable --now gas-broker.service
+# The broker serves once the ledger is checked against its log and the witness.
+for _ in $(seq 1 150); do
+  [ -S /run/gas-broker/gateway.sock ] && break
+  systemctl is-active --quiet gas-broker.service || break
+  sleep 0.2
+done
+[ -S /run/gas-broker/gateway.sock ] || systemctl --no-pager --lines=12 status gas-broker.service || true
 systemctl enable --now gas-sandbox.service
 # The helper binds its socket after it has built the snapshot template.
 for _ in $(seq 1 100); do
@@ -518,6 +631,7 @@ cat <<EOF
 
 GAS runs as protected services (GAS_LAYOUT=system).
   gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
+  ledger      $BROKER/audit.db, written by gas-broker alone    logs: journalctl -u gas-broker -f
 $(if [ "$CRED" = 1 ]; then
   echo "  publish     gas-cred holds the App key for $dest; git hop 127.0.0.1:$CRED_PORT, logs: journalctl -u gas-cred -f"
 else

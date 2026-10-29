@@ -1432,9 +1432,11 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 | `axis.gateway.layout` | A gateway started as a program: `layout` (`system` or `user`), `uid`, `code_root`. `user` is a run the desk user could change (`shared/gas_layout.js`) |
 
 **Who can write it.** Under `GAS_LAYOUT=system` (the default; the installed
-services) the ledger belongs to the gateway's own account (`gas`, mode 0600
+services) the ledger belongs to the broker's account (`gas-broker`, mode 0600
 in a 0700 directory) and the code, Node and policies to root, so a process
-running as the desk user cannot open or change any of it. Readers get
+running as the desk user cannot open or change any of it, and the gateway's
+account (`gas`) reaches it only through the broker's gateway socket, whose
+group holds `gas` and the broker alone. Readers get
 `LEDGER_SNAPSHOT_DIR/audit.db`, a consistent copy in rollback-journal mode
 written after a checkpoint at most once per `LEDGER_SNAPSHOT_INTERVAL_MS` and
 after every stop. A ledger moved to a new writer (`promote_ledger.sh`, freeze

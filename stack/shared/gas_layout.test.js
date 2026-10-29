@@ -9,12 +9,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { LAYOUT_FIX, credentialProxyLayoutProblems, enforceLayout, layoutMode, systemLayoutProblems } from "./gas_layout.js";
+import {
+  LAYOUT_FIX,
+  brokerLayoutProblems,
+  credentialProxyLayoutProblems,
+  enforceLayout,
+  layoutMode,
+  systemLayoutProblems,
+} from "./gas_layout.js";
 import { productionGuard } from "./gas_profile.js";
 
 const GAS = 990;
 const CRED = 985;
 const SANDBOX = 975;
+const BROKER = 970;
 const DESK = 1000;
 
 const dir = (uid = 0, mode = 0o755) => ({ type: "dir", uid, mode });
@@ -50,7 +58,13 @@ function installed() {
     "/var/lib/gas/audit.db": file(GAS, 0o600),
     "/var/lib/gas/audit.db-wal": file(GAS, 0o600),
     "/var/lib/gas/audit.state": dir(GAS, 0o700),
+    "/var/lib/gas-broker": dir(BROKER, 0o700),
+    "/var/lib/gas-broker/audit.db": file(BROKER, 0o600),
     "/run": dir(),
+    "/run/gas-broker": dir(BROKER, 0o755),
+    "/run/gas-broker/gateway.sock": file(BROKER, 0o660),
+    "/run/gas-broker/helper.sock": file(BROKER, 0o660),
+    "/run/gas-broker/proxy.sock": file(BROKER, 0o660),
     "/run/gas-sandbox": dir(SANDBOX, 0o711),
     "/run/gas-approver": dir(980, 0o755),
     "/run/gas-cred": dir(CRED, 0o711),
@@ -73,6 +87,7 @@ const ENV = {
 
 const PASSWD = [
   "root:x:0:0:root:/root:/bin/bash",
+  "gas-broker:x:970:970::/var/lib/gas-broker:/usr/sbin/nologin",
   "gas-sandbox:x:975:975::/var/lib/gas-sandbox:/usr/sbin/nologin",
   "gas-approver:x:980:980::/nonexistent:/usr/sbin/nologin",
   "gas-cred:x:985:985::/nonexistent:/usr/sbin/nologin",
@@ -80,12 +95,26 @@ const PASSWD = [
   "test:x:1000:1000::/home/test:/bin/bash",
 ].join("\n");
 
-const GROUP = ["root:x:0:", "gas-approver:x:980:", "gas-cred:x:985:", "gas:x:990:gas-cred", "test:x:1000:"].join("\n");
+// One group per socket: its server and its one client (install_service_accounts.sh).
+const GROUP = [
+  "root:x:0:",
+  "gas-ticket-socket:x:960:gas-cred,gas",
+  "gas-broker-gateway:x:961:gas-broker,gas",
+  "gas-broker-helper:x:962:gas-broker,gas-sandbox",
+  "gas-broker-proxy:x:963:gas-broker,gas-cred",
+  "gas-helper-socket:x:964:gas-sandbox,gas",
+  "gas-broker:x:970:",
+  "gas-sandbox:x:975:",
+  "gas-approver:x:980:",
+  "gas-cred:x:985:",
+  "gas:x:990:",
+  "test:x:1000:",
+].join("\n");
 
 const PROXY_ENV = {
   GATEWAY_UID: String(GAS),
   CREDENTIAL_TICKET_SOCK: "/run/gas-cred/ticket.sock",
-  CREDENTIAL_TICKET_GID: String(GAS),
+  CREDENTIAL_TICKET_GID: "960",
   GITHUB_APP_PRIVATE_KEY_FILE: "/etc/gas/github-app.pem",
   CATALOG_PATH: "/etc/gas/catalog.json",
 };
@@ -238,7 +267,12 @@ test("the credential proxy refuses a socket directory others could change, and a
   some(proxyProblems((f) => { f["/run/gas-cred"] = dir(DESK, 0o755); }), /CREDENTIAL_TICKET_SOCK: \/run\/gas-cred is owned by uid 1000/);
   some(proxyProblems((f) => { f["/run/gas-cred"] = dir(CRED, 0o733); }), /CREDENTIAL_TICKET_SOCK: .* writable by group or others/);
   some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_SOCK: "" } }), /CREDENTIAL_TICKET_SOCK unset/);
-  some(proxyProblems(() => {}, { group: GROUP.replace("gas:x:990:gas-cred", "gas:x:990:gas-cred,test") }), /test is in group gas, so it could ask for tickets/);
+  const ticketGroup = "gas-ticket-socket:x:960:gas-cred,gas";
+  some(proxyProblems(() => {}, { group: GROUP.replace(ticketGroup, `${ticketGroup},test`) }), /test is in group gas-ticket-socket, so it could ask for tickets/);
+  some(
+    proxyProblems(() => {}, { group: GROUP.replace(ticketGroup, `${ticketGroup},gas-sandbox`) }),
+    /gas-sandbox is in group gas-ticket-socket, so it could ask for tickets/,
+  );
   some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_GID: "1000" } }), /test is in group test/);
   some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_GID: "" } }), /CREDENTIAL_TICKET_GID unset/);
 });
@@ -250,6 +284,74 @@ test("the credential proxy under GAS_LAYOUT=user warns about the App key; under 
   assert.match(lines.join("\n"), /\[credential-proxy\] GAS_LAYOUT=user: unprotected\. Anything running as test can change GAS code and read the GitHub App key/);
   assert.equal(enforceLayout({ ...proxy, env: PROXY_ENV, io: host({ uid: CRED }), log: () => {} }).layout, "system");
   assert.throws(() => enforceLayout({ ...proxy, env: PROXY_ENV, io: host({ uid: GAS }) }), (e) => /running as the gateway's account/.test(e.message) && e.message.includes(LAYOUT_FIX));
+});
+
+const BROKERED_ENV = (({ LEDGER_TPM_AUTH_FILE, LEDGER_TPM_PUBKEY_FILE, ...rest }) => ({
+  ...rest,
+  GAS_BROKER_SOCKET: "/run/gas-broker/gateway.sock",
+}))(ENV);
+
+/** The gateway once its ledger moved to the broker: the old path holds the tombstone. */
+function brokeredGateway(change = () => {}) {
+  const files = installed();
+  files["/var/lib/gas/audit.db"] = file(0, 0o444);
+  delete files["/var/lib/gas/audit.db-wal"];
+  change(files);
+  return systemLayoutProblems(BROKERED_ENV, host({ files }));
+}
+
+const BROKER_ENV = {
+  GATEWAY_UID: String(GAS),
+  BROKER_AUDIT_DB: "/var/lib/gas-broker/audit.db",
+  BROKER_GATEWAY_SOCKET: "/run/gas-broker/gateway.sock",
+  BROKER_HELPER_SOCKET: "/run/gas-broker/helper.sock",
+  BROKER_PROXY_SOCKET: "/run/gas-broker/proxy.sock",
+  BROKER_GATEWAY_GID: "961",
+  BROKER_HELPER_GID: "962",
+  BROKER_PROXY_GID: "963",
+  AXIS_POLICY_DIR: "/opt/gas/stack/platforms/halo",
+  LEDGER_TPM_AUTH_FILE: "/etc/gas/ledger-key.auth",
+  LEDGER_TPM_PUBKEY_FILE: "/etc/gas/ledger-key.pub.pem",
+};
+
+function brokerProblems(change = () => {}, { env = BROKER_ENV, uid = BROKER, ...opts } = {}) {
+  const files = installed();
+  files["/etc/gas/ledger-key.auth"] = file(BROKER, 0o600);
+  change(files);
+  return brokerLayoutProblems(env, host({ files, uid, ...opts }));
+}
+
+test("a gateway with the broker has no ledger of its own, and a broker socket only the broker could plant", () => {
+  assert.deepEqual(brokeredGateway(), []);
+  some(brokeredGateway((f) => { f["/run/gas-broker"] = dir(GAS, 0o755); }), /GAS_BROKER_SOCKET: \/run\/gas-broker is this gateway's own/);
+  some(brokeredGateway((f) => { delete f["/run/gas-broker"]; }), /GAS_BROKER_SOCKET: \/run\/gas-broker is missing/);
+  some(brokeredGateway((f) => { f["/var/lib/gas"] = dir(GAS, 0o750); }), /state: \/var\/lib\/gas is open to group or others/);
+});
+
+test("the installed broker: its own ledger, key and sockets", () => {
+  assert.deepEqual(brokerProblems(), []);
+});
+
+test("the broker refuses the gateway's account, and a ledger or key another account could open", () => {
+  some(brokerProblems(() => {}, { uid: GAS }), /running as the gateway's account \(uid 990\)/);
+  some(brokerProblems(() => {}, { env: { ...BROKER_ENV, GATEWAY_UID: "" } }), /GATEWAY_UID unset/);
+  some(brokerProblems((f) => { f["/var/lib/gas-broker"] = dir(GAS, 0o700); }), /ledger: \/var\/lib\/gas-broker is owned by uid 990/);
+  some(brokerProblems((f) => { f["/var/lib/gas-broker/audit.db"] = file(BROKER, 0o640); }), /audit\.db is open to group or others/);
+  some(brokerProblems((f) => { f["/etc/gas/ledger-key.auth"] = file(GAS, 0o600); }), /LEDGER_TPM_AUTH_FILE: .* owned by uid 990/);
+});
+
+test("each broker socket is open to its one client; a group two services share is refused", () => {
+  const widen = (line, who) => GROUP.replace(line, `${line},${who}`);
+  some(
+    brokerProblems(() => {}, { group: widen("gas-broker-gateway:x:961:gas-broker,gas", "gas-sandbox") }),
+    /gas-sandbox is in group gas-broker-gateway, so it could use that socket/,
+  );
+  some(
+    brokerProblems(() => {}, { group: widen("gas-broker-helper:x:962:gas-broker,gas-sandbox", "gas") }),
+    /group gas-broker-helper holds gas-sandbox, gas; it is for one client/,
+  );
+  some(brokerProblems(() => {}, { env: { ...BROKER_ENV, BROKER_PROXY_GID: "" } }), /BROKER_PROXY_GID unset/);
+  some(brokerProblems((f) => { f["/run/gas-broker"] = dir(DESK, 0o755); }), /BROKER_GATEWAY_SOCKET: \/run\/gas-broker is owned by uid 1000/);
 });
 
 test("the system layout is Linux only", () => {

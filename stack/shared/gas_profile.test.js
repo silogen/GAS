@@ -83,6 +83,8 @@ test("the broker needs TPM-signed checkpoints and a witness in production; the g
   const off = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_CHECKPOINTS: "off" });
   assert.ok(off.reasons.includes("LEDGER_CHECKPOINTS=off"));
   assert.equal(brokerProductionGuard({ ...base, ...LEDGER }).ok, true);
+  const user = brokerProductionGuard({ ...base, ...LEDGER, GAS_LAYOUT: "user" });
+  assert.ok(user.reasons.includes("GAS_LAYOUT=user (production runs the installed services)"));
   const gateway = productionGuard({ ...base, SANDBOX_SOCKET: "/run/s.sock", AXIS_SELECTOR_MODEL: "m", ...CONSULT });
   assert.equal(gateway.reasons.some((r) => r.startsWith("LEDGER")), false);
 });

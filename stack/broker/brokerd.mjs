@@ -12,6 +12,10 @@
 //   BROKER_GATEWAY_GID, BROKER_HELPER_GID, BROKER_PROXY_GID   group of each socket
 //   BROKER_RECEIPT_TTL_S   900   a receipt not redeemed by then is refused
 //   GATEWAY_UID            refuse to start under this uid
+//   GAS_LAYOUT             system (default): refuse to start where another account
+//                          could change GAS code, the ledger or its key, or reach a
+//                          socket it is not for (shared/gas_layout.js); user: a run
+//                          from a checkout, with a warning
 //   AXIS_POLICY_DIR, AXIS_POLICY   the envelope policies with their pins, and
 //                          the default policy: the same files the gateway uses
 //   LEDGER_SIGNER, LEDGER_TPM_*, LEDGER_WITNESS_URL, LEDGER_WITNESS_PUBKEY_FILE,
@@ -24,12 +28,25 @@
 
 import { startBroker } from "./server.js";
 import { DEFAULT_RECEIPT_TTL_S } from "./checks.js";
+import { brokerLayoutProblems, enforceLayout } from "../shared/gas_layout.js";
 
-const env = process.env;
+const env = {
+  ...process.env,
+  BROKER_AUDIT_DB: process.env.BROKER_AUDIT_DB || "/var/lib/gas-broker/audit.db",
+  BROKER_GATEWAY_SOCKET: process.env.BROKER_GATEWAY_SOCKET || "/run/gas-broker/gateway.sock",
+  BROKER_HELPER_SOCKET: process.env.BROKER_HELPER_SOCKET || "/run/gas-broker/helper.sock",
+  BROKER_PROXY_SOCKET: process.env.BROKER_PROXY_SOCKET || "/run/gas-broker/proxy.sock",
+};
 const gid = (v) => (String(v ?? "").trim() === "" ? null : Number(v));
 const gatewayUid = String(env.GATEWAY_UID || "").trim();
 if (gatewayUid && typeof process.getuid === "function" && process.getuid() === Number(gatewayUid)) {
   console.error("[broker] refusing to run as the gateway's uid");
+  process.exit(2);
+}
+try {
+  enforceLayout({ env, component: "broker", checks: brokerLayoutProblems, exposes: "change GAS code and write the ledger" });
+} catch (e) {
+  console.error(e.message || e);
   process.exit(2);
 }
 
@@ -38,10 +55,10 @@ const log = (...a) => console.error("[broker]", ...a);
 let broker;
 try {
   broker = await startBroker({
-    dbPath: env.BROKER_AUDIT_DB || "/var/lib/gas-broker/audit.db",
-    gatewaySocket: env.BROKER_GATEWAY_SOCKET || "/run/gas-broker/gateway.sock",
-    helperSocket: env.BROKER_HELPER_SOCKET || "/run/gas-broker/helper.sock",
-    proxySocket: env.BROKER_PROXY_SOCKET || "/run/gas-broker/proxy.sock",
+    dbPath: env.BROKER_AUDIT_DB,
+    gatewaySocket: env.BROKER_GATEWAY_SOCKET,
+    helperSocket: env.BROKER_HELPER_SOCKET,
+    proxySocket: env.BROKER_PROXY_SOCKET,
     gatewayGid: gid(env.BROKER_GATEWAY_GID),
     helperGid: gid(env.BROKER_HELPER_GID),
     proxyGid: gid(env.BROKER_PROXY_GID),

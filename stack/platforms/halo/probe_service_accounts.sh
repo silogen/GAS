@@ -27,11 +27,11 @@ else
 fi
 
 echo "== files =="
-for f in /var/lib/gas/audit.db /var/lib/gas/audit.db-wal /var/lib/gas/audit.wallet.json \
-         /etc/gas/gateway.env /etc/gas/ledger-key.auth /etc/gas/defenseclaw.token /etc/gas/github-app.pem; do
+for f in /var/lib/gas-broker/audit.db /var/lib/gas-broker/audit.db-wal /var/lib/gas/audit.wallet.json \
+         /etc/gas/gateway.env /etc/gas/broker.env /etc/gas/ledger-key.auth /etc/gas/defenseclaw.token /etc/gas/github-app.pem; do
   denied "cannot read $f" head -c1 "$f"
 done
-for d in /var/lib/gas /var/lib/gas/audit.state /var/lib/gas-sandbox /var/lib/gas-policy; do
+for d in /var/lib/gas-broker /var/lib/gas /var/lib/gas/audit.state /var/lib/gas-sandbox /var/lib/gas-policy; do
   denied "cannot list $d" ls "$d"
 done
 for d in /opt/gas/bin /opt/gas/stack/gateway /opt/gas/stack/shared /opt/gas/stack/platforms/halo /etc/gas /var/lib/gas-audit; do
@@ -47,13 +47,16 @@ if ! command -v python3 >/dev/null && ! command -v node >/dev/null; then
   bad "no python3 or node here to try the sockets with"
 else
   denied "cannot connect to the sandbox helper" connect /run/gas-sandbox/helper.sock
+  for s in gateway helper proxy; do
+    denied "cannot connect to the broker's $s socket" connect "/run/gas-broker/$s.sock"
+  done
   [ ! -S /run/gas-approver/gateway.sock ] || denied "cannot connect to the approver's gateway socket" connect /run/gas-approver/gateway.sock
   [ ! -S /run/gas-cred/ticket.sock ] || denied "cannot connect to the credential proxy's ticket socket" connect /run/gas-cred/ticket.sock
 fi
 
 echo "== processes =="
 running=0
-for user in gas gas-sandbox gas-policy gas-approver gas-cred; do
+for user in gas gas-broker gas-sandbox gas-policy gas-approver gas-cred; do
   for pid in $(pgrep -u "$user" 2>/dev/null); do
     running=1
     name="$user/$(cat "/proc/$pid/comm" 2>/dev/null || echo "?") ($pid)"
@@ -76,6 +79,45 @@ fi
 if pgrep -u "$(id -un)" -f firecracker >/dev/null 2>&1; then bad "a Firecracker VMM runs as $(id -un)"
 else ok "no Firecracker VMM runs as $(id -un)"; fi
 
+echo "== broker =="
+broker_pid="$(pgrep -f '/opt/gas/stack/broker/brokerd.mjs' | head -1)"
+if [ -n "$broker_pid" ]; then
+  [ "$(ps -o user= -p "$broker_pid" | tr -d ' ')" = gas-broker ] && ok "the broker runs as gas-broker from /opt/gas" \
+    || bad "the broker runs as $(ps -o user= -p "$broker_pid")"
+elif systemctl is-active --quiet gas-broker.service; then ok "gas-broker.service runs (its process is hidden from $(id -un))"
+else bad "gas-broker.service is not running"; fi
+ledger_dir="$(stat -c '%U %a' /var/lib/gas-broker 2>/dev/null)"
+[ "$ledger_dir" = "gas-broker 700" ] && ok "the ledger's directory is gas-broker's alone (0700)" || bad "the ledger's directory is ${ledger_dir:-missing}"
+key="$(stat -c '%U %a' /etc/gas/ledger-key.auth 2>/dev/null)"
+[ "$key" = "gas-broker 600" ] && ok "the ledger key's auth file is gas-broker's alone (0600)" || bad "the ledger key's auth file is ${key:-missing}"
+for pair in gateway:gas-broker-gateway helper:gas-broker-helper proxy:gas-broker-proxy; do
+  s="${pair%%:*}" g="${pair#*:}"
+  got="$(stat -c '%U %G %a' "/run/gas-broker/$s.sock" 2>/dev/null)"
+  [ "$got" = "gas-broker $g 660" ] && ok "the broker's $s socket is gas-broker's, open to group $g only" || bad "the broker's $s socket is ${got:-missing}"
+done
+tpm_group="$(stat -c %G /dev/tpmrm0 2>/dev/null)"
+if [ -n "$tpm_group" ] && id -nG gas | tr ' ' '\n' | grep -qx "$tpm_group"; then bad "gas is in $tpm_group and can use the TPM key"
+else ok "gas, the gateway's account, cannot open the TPM"; fi
+
+echo "== socket groups =="
+members(){ getent group "$1" | cut -d: -f4 | tr ',' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'; }
+expect_group(){ local g="$1" want; want="$(printf '%s\n' "${@:2}" | sort | tr '\n' ' ' | sed 's/ $//')"
+  [ "$(members "$g")" = "$want" ] && ok "group $g holds only $want" || bad "group $g holds $(members "$g"), want $want"; }
+expect_group gas-helper-socket gas gas-sandbox
+expect_group gas-broker-gateway gas gas-broker
+expect_group gas-broker-helper gas-broker gas-sandbox
+if [ -e /etc/systemd/system/gas-cred.service ]; then
+  expect_group gas-broker-proxy gas-broker gas-cred
+  expect_group gas-ticket-socket gas gas-cred
+else
+  expect_group gas-broker-proxy gas-broker
+fi
+in_group=0
+for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket; do
+  if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi
+done
+[ "$in_group" = 1 ] || ok "$(id -un) is in no GAS service or socket group"
+
 echo "== sandbox helper =="
 helper_pid="$(pgrep -f '/opt/gas/bin/sandbox-helper --config' | head -1)"
 if [ -n "$helper_pid" ]; then
@@ -84,7 +126,7 @@ if [ -n "$helper_pid" ]; then
 elif systemctl is-active --quiet gas-sandbox.service; then ok "gas-sandbox.service runs (its process is hidden from $(id -un))"
 else bad "gas-sandbox.service is not running"; fi
 helper_sock="$(stat -c '%U %G %a' /run/gas-sandbox/helper.sock 2>/dev/null)"
-[ "$helper_sock" = "gas-sandbox gas 660" ] && ok "the helper socket is gas-sandbox's, open to group gas only" \
+[ "$helper_sock" = "gas-sandbox gas-helper-socket 660" ] && ok "the helper socket is gas-sandbox's, open to group gas-helper-socket only" \
   || bad "the helper socket is ${helper_sock:-missing}"
 if pgrep -u gas -f firecracker >/dev/null 2>&1; then bad "a Firecracker VMM runs as gas, the gateway's account"
 else ok "no Firecracker VMM runs as gas, the gateway's account"; fi
@@ -98,10 +140,9 @@ if [ -e /etc/systemd/system/gas-cred.service ]; then
   [ "$key" = "gas-cred 600" ] && ok "the App key is gas-cred's alone (0600)" || bad "the App key is ${key:-missing}"
   if id -nG gas 2>/dev/null | tr ' ' '\n' | grep -qx gas-cred; then bad "gas is in group gas-cred"
   else ok "gas, the gateway's account, is not in group gas-cred"; fi
-  if id -nG | tr ' ' '\n' | grep -qx gas; then bad "$(id -un) is in group gas, so it could ask for tickets"
-  else ok "$(id -un) is not in group gas"; fi
   sock="$(stat -c '%U %G %a' /run/gas-cred/ticket.sock 2>/dev/null)"
-  [ "$sock" = "gas-cred gas 660" ] && ok "the ticket socket is gas-cred's, open to group gas only" || bad "the ticket socket is ${sock:-missing}"
+  [ "$sock" = "gas-cred gas-ticket-socket 660" ] && ok "the ticket socket is gas-cred's, open to group gas-ticket-socket only" \
+    || bad "the ticket socket is ${sock:-missing}"
   proxy_pid="$(pgrep -f '/opt/gas/stack/scripts/credential_proxy_server.mjs' | head -1)"
   if [ -n "$proxy_pid" ]; then
     [ "$(ps -o user= -p "$proxy_pid" | tr -d ' ')" = gas-cred ] && ok "the credential proxy runs as gas-cred from /opt/gas" \
@@ -119,7 +160,7 @@ allowed "can read the /mcp token (gas-users; log in again after the install)" he
 if [ -e /var/lib/gas-audit/audit.db ]; then
   allowed "can read the ledger snapshot (gas-audit)" sh -c 'head -c 15 /var/lib/gas-audit/audit.db | grep -q "SQLite format"'
 else
-  bad "no ledger snapshot yet in /var/lib/gas-audit (it appears after the gateway's first checkpoint)"
+  bad "no ledger snapshot yet in /var/lib/gas-audit (it appears after the broker's first checkpoint)"
 fi
 code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/mcp")"
 [ "$code" = 401 ] && ok "the gateway answers on 127.0.0.1:$PORT and wants its token" || bad "the gateway on 127.0.0.1:$PORT answered ${code:-nothing}"

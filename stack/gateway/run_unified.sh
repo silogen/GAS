@@ -23,7 +23,10 @@
 #   AXIS_POLICY_DIR       platforms/halo   dir holding the 3 envelope policies + pins
 #   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   pinned at start; tool
 #                                          calls run under their lease's envelope policy
-#   AUDIT_DB              ./audit.db       shared SQLite ledger
+#   AUDIT_DB              ./audit.db       shared SQLite ledger; with GAS_BROKER_SOCKET the
+#                                          broker writes the ledger and this only places the
+#                                          wallet, state tree and logs beside it
+#   GAS_BROKER_SOCKET     (unset)          the broker's gateway socket (broker/brokerd.mjs)
 #   GATEWAY_LOG           <AUDIT_DB>.log   the gateway's own log lines, for debugging it;
 #                                          also on stderr (redacted, capped at 10 MB + .1;
 #                                          no lease reads it); off: stderr only

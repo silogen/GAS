@@ -4,11 +4,12 @@
 
 // GAS_LAYOUT: who can change what the gateway runs.
 //   system (default)  the installed services (platforms/halo/install_service_accounts.sh):
-//                     code, Node and policies owned by root, the ledger owned by the
-//                     gateway's own account, the GitHub App key by the credential
-//                     proxy's, tool commands in the session microVM, which the
-//                     sandbox helper runs under its own account. Nothing running
-//                     as the desk user can change or read any of it.
+//                     code, Node and policies owned by root, the ledger and its key
+//                     owned by the broker's account (or the gateway's own, without a
+//                     broker), the GitHub App key by the credential proxy's, tool
+//                     commands in the session microVM, which the sandbox helper runs
+//                     under its own account. Nothing running as the desk user can
+//                     change or read any of it.
 //   user              the single-user layout of a checkout (development, laptops,
 //                     test scripts). The desk user can change GAS code, policies and
 //                     the ledger; the gateway says so at start and records it.
@@ -181,14 +182,28 @@ function secretFile(io, path, uid, what, out) {
   if (st.mode & 0o027) out.add(`${what}: ${real} is open to others or group-writable (${octal(st.mode)})`);
 }
 
-/** The ledger, its wallet and state tree belong to this account alone. */
-function ledgerFiles(io, env, uid, out) {
-  const db = resolve(String(env.AUDIT_DB || "./audit.db"));
+/** The ledger at `db`, its WAL and its directory belong to this account alone. */
+function ledgerOwned(io, db, uid, out) {
   const dir = dirname(db);
   ancestorsRootOnly(io, dir, "ledger", out);
   ownedPrivate(io, dir, uid, "ledger", out, { dir: true });
   for (const f of [db, `${db}-wal`, `${db}-shm`]) {
     if (io.lstat(f)) ownedPrivate(io, f, uid, "ledger", out);
+  }
+}
+
+/**
+ * The gateway's wallet and state tree, and its ledger unless the broker
+ * writes it, belong to this account alone. With a broker AUDIT_DB only places
+ * them (and holds the tombstone of a ledger that moved to the broker).
+ */
+function gatewayFiles(io, env, uid, out, { ledger = true } = {}) {
+  const db = resolve(String(env.AUDIT_DB || "./audit.db"));
+  const dir = dirname(db);
+  if (ledger) ledgerOwned(io, db, uid, out);
+  else {
+    ancestorsRootOnly(io, dir, "state", out);
+    ownedPrivate(io, dir, uid, "state", out, { dir: true });
   }
   const state = io.stateRoot(db, env);
   if (!inside(state, dir)) {
@@ -247,21 +262,40 @@ function ownSocketDir(io, socketPath, uid, what, out) {
   if (st.mode & 0o022) out.add(`${what}: ${dir} is writable by group or others (${octal(st.mode)})`);
 }
 
-/** Group `gid` has no account outside `allowed`, as a member or as its primary group. */
-function groupOnly(io, gid, allowed, what, out) {
+/** Group `gid`'s name and its accounts, as members or by primary group; null when there is none. */
+function groupAccounts(io, gid) {
   const users = passwdEntries(io);
   const entry = io
     .group()
     .split("\n")
     .map((line) => line.split(":"))
     .find((f) => f.length >= 4 && Number(f[2]) === gid);
-  if (!entry) return out.add(`${what}: no group has gid ${gid}`);
+  if (!entry) return null;
   const names = new Set(entry[3].split(",").map((n) => n.trim()).filter(Boolean));
   for (const u of users) if (u.gid === gid) names.add(u.name);
-  for (const name of names) {
-    const u = users.find((e) => e.name === name);
-    if (!u || !allowed.has(u.uid)) out.add(`${what}: ${name} is in group ${entry[0]}, so it could ask for tickets`);
+  return { name: entry[0], accounts: [...names].map((name) => ({ name, uid: users.find((e) => e.name === name)?.uid ?? null })) };
+}
+
+/** Group `gid` has no account outside `allowed`. */
+function groupOnly(io, gid, allowed, what, out, could = "ask for tickets") {
+  const group = groupAccounts(io, gid);
+  if (!group) return out.add(`${what}: no group has gid ${gid}`);
+  for (const a of group.accounts) {
+    if (a.uid === null || !allowed.has(a.uid)) out.add(`${what}: ${a.name} is in group ${group.name}, so it could ${could}`);
   }
+}
+
+/**
+ * A socket's group holds this account and its one client (`client` when it is
+ * known). Node cannot see a unix-socket caller's uid, so that group is the
+ * whole check, and a group several sockets share lets each client reach all.
+ */
+function oneClient(io, gid, self, client, what, out) {
+  const group = groupAccounts(io, gid);
+  if (!group) return out.add(`${what}: no group has gid ${gid}`);
+  const others = group.accounts.filter((a) => a.uid !== self);
+  if (client !== null) groupOnly(io, gid, new Set([self, client]), what, out, "use that socket");
+  else if (others.length > 1) out.add(`${what}: group ${group.name} holds ${others.map((a) => a.name).join(", ")}; it is for one client`);
 }
 
 function catalogPin(path) {
@@ -304,7 +338,9 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
     const p = String(env[key] || "").trim();
     if (p) secretFile(io, p, uid, key, out);
   }
-  ledgerFiles(io, env, uid, out);
+  const broker = String(env.GAS_BROKER_SOCKET || "").trim();
+  if (broker) otherServiceSocketDir(io, broker, uid, "GAS_BROKER_SOCKET", out, { required: true });
+  gatewayFiles(io, env, uid, out, { ledger: !broker });
   const sandbox = String(env.SANDBOX_SOCKET || "").trim();
   if (!sandbox) out.add("SANDBOX_SOCKET unset: tool commands would run on the host as the gateway's account");
   else {
@@ -351,6 +387,47 @@ export function credentialProxyLayoutProblems(env = process.env, io = hostIo()) 
   const gid = idSetting(env.CREDENTIAL_TICKET_GID);
   if (gid === null) out.add("CREDENTIAL_TICKET_GID unset: the gateway's account could not open the ticket socket");
   else groupOnly(io, gid, new Set([uid, gateway]), "CREDENTIAL_TICKET_GID", out);
+  return out.list;
+}
+
+const BROKER_SOCKETS = [
+  ["BROKER_GATEWAY_SOCKET", "BROKER_GATEWAY_GID", "gateway"],
+  ["BROKER_HELPER_SOCKET", "BROKER_HELPER_GID", "helper"],
+  ["BROKER_PROXY_SOCKET", "BROKER_PROXY_GID", "proxy"],
+];
+
+/**
+ * The broker as install_service_accounts.sh runs it (gas-broker), with the
+ * settings brokerd resolved: only its account and root can open the ledger
+ * and the ledger key, and each socket is open to its one client alone, the
+ * gateway's account for the gateway socket.
+ */
+export function brokerLayoutProblems(env = process.env, io = hostIo()) {
+  if (io.platform !== "linux") return [`the system layout is Linux only (this is ${io.platform})`];
+  const out = new Problems();
+  const uid = io.uid;
+  serviceAccount(io, uid, "broker", out);
+  const gateway = idSetting(env.GATEWAY_UID);
+  if (gateway === null) out.add("GATEWAY_UID unset: the broker could not refuse the gateway's account");
+  else if (gateway === uid) out.add(`running as the gateway's account (uid ${uid}), which could then write its own authority`);
+  const code = codeAndNode(io, out);
+  for (const [what, p] of configPaths(env)) {
+    const real = io.realpath(p) ?? resolve(p);
+    if (!inside(real, code)) rootOnlyPath(io, real, what, out);
+  }
+  const auth = String(env.LEDGER_TPM_AUTH_FILE || "").trim();
+  if (auth) secretFile(io, auth, uid, "LEDGER_TPM_AUTH_FILE", out);
+  const db = String(env.BROKER_AUDIT_DB || "").trim();
+  if (!db) out.add("BROKER_AUDIT_DB unset");
+  else ledgerOwned(io, resolve(db), uid, out);
+  for (const [sock, gidKey, client] of BROKER_SOCKETS) {
+    const path = String(env[sock] || "").trim();
+    if (!path) continue;
+    ownSocketDir(io, path, uid, sock, out);
+    const gid = idSetting(env[gidKey]);
+    if (gid === null) out.add(`${gidKey} unset: the ${client} socket would have the broker's own group`);
+    else oneClient(io, gid, uid, client === "gateway" ? gateway : null, gidKey, out);
+  }
   return out.list;
 }
 

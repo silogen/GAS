@@ -9,8 +9,9 @@
 # gas-cred.service, a throwaway key, a made-up token and a pretend GitHub
 # (scripts/credential_proxy_check_server.mjs), then checks what gas (the
 # gateway's account) and the desk user can reach. Not checked: GitHub minting a
-# token for a real App. Leaves the gas-cred account, as the installer makes it,
-# and nothing else; never contacts GitHub. Exit 1 on any FAIL.
+# token for a real App. Leaves the gas-cred account and the ticket socket's
+# group (gas-ticket-socket: gas-cred and gas), as the installer makes them with
+# an App, and nothing else; never contacts GitHub. Exit 1 on any FAIL.
 #
 #   sudo [CHECK_PORT=13411] bash /opt/gas/stack/platforms/halo/probe_credential_proxy.sh
 set -uo pipefail
@@ -37,8 +38,12 @@ CONNECT='const s = require("net").connect(process.argv[1]); s.on("connect", () =
 
 echo "== setting up =="
 id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
-usermod -aG gas gas-cred
-GW_UID="$(id -u gas)" GW_GID="$(id -g gas)"
+getent group gas-ticket-socket >/dev/null || groupadd --system gas-ticket-socket
+usermod -aG gas-ticket-socket gas-cred
+usermod -aG gas-ticket-socket gas
+# Earlier installs handed the ticket socket to gas's own group.
+gpasswd -d gas-cred gas >/dev/null 2>&1 || true
+GW_UID="$(id -u gas)" TICKET_GID="$(getent group gas-ticket-socket | cut -d: -f3)"
 systemctl stop "$UNIT" 2>/dev/null; systemctl reset-failed "$UNIT" 2>/dev/null
 KEYDIR="$(mktemp -d /run/gas-cred-check-key.XXXXXX)"
 cleanup(){ systemctl stop "$UNIT" 2>/dev/null; systemctl reset-failed "$UNIT" 2>/dev/null; rm -rf "$KEYDIR"; }
@@ -53,7 +58,7 @@ systemd-run --quiet --unit="$UNIT" \
   -p LimitCORE=0 -p CapabilityBoundingSet= -p LockPersonality=yes -p ProtectKernelModules=yes \
   -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes \
   --setenv=GAS_LAYOUT=system --setenv=GATEWAY_UID="$GW_UID" \
-  --setenv=CREDENTIAL_TICKET_SOCK="$SOCK" --setenv=CREDENTIAL_TICKET_GID="$GW_GID" \
+  --setenv=CREDENTIAL_TICKET_SOCK="$SOCK" --setenv=CREDENTIAL_TICKET_GID="$TICKET_GID" \
   --setenv=CREDENTIAL_PROXY_PORT="$PORT" --setenv=GITHUB_APP_PRIVATE_KEY_FILE="$KEYDIR/app.pem" \
   "$NODE" "$CHECK" || { echo "systemd-run failed" >&2; exit 1; }
 for _ in $(seq 1 50); do
@@ -71,12 +76,13 @@ echo "proxy pid $pid, ticket socket $SOCK, git hop 127.0.0.1:$PORT"
 
 echo "== the proxy =="
 [ "$(ps -o user= -p "$pid" | tr -d ' ')" = gas-cred ] && ok "it runs as gas-cred" || bad "it runs as $(ps -o user= -p "$pid")"
-if id -nG gas-cred | tr ' ' '\n' | grep -qx gas; then ok "gas-cred is in group gas, to hand it the socket"
-else bad "gas-cred is not in group gas"; fi
+members="$(getent group gas-ticket-socket | cut -d: -f4 | tr ',' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//')"
+[ "$members" = "gas gas-cred" ] && ok "the ticket socket's group holds gas-cred and gas only" || bad "gas-ticket-socket holds $members"
 if id -nG gas | tr ' ' '\n' | grep -qx gas-cred; then bad "gas is in group gas-cred"
 else ok "gas is not in group gas-cred"; fi
 sock="$(stat -c '%U %G %a' "$SOCK")"
-[ "$sock" = "gas-cred gas 660" ] && ok "its ticket socket is gas-cred's, open to group gas only" || bad "its ticket socket is $sock"
+[ "$sock" = "gas-cred gas-ticket-socket 660" ] && ok "its ticket socket is gas-cred's, open to group gas-ticket-socket only" \
+  || bad "its ticket socket is $sock"
 key="$(stat -c '%U %a' "$KEYDIR/app.pem")"
 [ "$key" = "gas-cred 600" ] && ok "its key is gas-cred's alone (0600)" || bad "its key is $key"
 
@@ -110,11 +116,16 @@ refusal(){ # <account> <ticket group> <socket>: run credential_proxy_server.mjs,
   rc=$?
   printf '%s %s' "$rc" "$out"
 }
-out="$(refusal gas "$GW_GID" "$DIR/as-gas.sock")"
+out="$(refusal gas "$TICKET_GID" "$DIR/as-gas.sock")"
 [[ "$out" == "2 "*"refusing to run as the gateway's uid"* ]] && ok "it will not run as gas" || bad "as gas: $out"
 out="$(refusal gas-cred "$(id -g "$DESK")" "$DIR/wide.sock")"
 [[ "$out" == "2 "*"could ask for tickets"* ]] && ok "it refuses a ticket group $DESK is in" || bad "with $DESK's group: $out"
-out="$(refusal gas-cred "$GW_GID" "$DIR/real.sock")"
+if shared="$(getent group gas-helper-socket | cut -d: -f3)" && [ -n "$shared" ]; then
+  out="$(refusal gas-cred "$shared" "$DIR/shared.sock")"
+  [[ "$out" == "2 "*"gas-sandbox is in group gas-helper-socket, so it could ask for tickets"* ]] \
+    && ok "it refuses a ticket group another service is in (the helper socket's)" || bad "with the helper socket's group: $out"
+fi
+out="$(refusal gas-cred "$TICKET_GID" "$DIR/real.sock")"
 [[ "$out" == "1 "*"github_app_config"* ]] && ok "as gas-cred it passes its layout checks, then stops before listening: no App" \
   || bad "as gas-cred without an App: $out"
 

@@ -97,6 +97,34 @@ test("a cleanly stopped ledger moves with its wallet and state tree, and its old
   });
 });
 
+test("with a broker the ledger goes to its writer, and the wallet and state tree to the gateway", async () => {
+  await desk(async (w) => {
+    await w.session();
+    mkdirSync(join(w.dir, "gateway"));
+    const gateway = join(w.dir, "gateway", "audit.db");
+    const m = await w.promote({ sideTarget: gateway });
+    assert.equal(m.leases.rows, 2);
+    assert.ok(existsSync(w.next));
+    assert.ok(!existsSync(walletPathFromAuditDb(w.next)), "the wallet is not the broker's");
+    assert.ok(existsSync(walletPathFromAuditDb(gateway)));
+    assert.equal(readFileSync(join(stateRootFromAuditDb(gateway, {}), "C", "notes.txt"), "utf8"), "kept");
+    assert.equal(readTombstone(w.old).moved_to, w.next);
+  });
+});
+
+test("a ledger the gateway wrote moves to the broker; its wallet and state tree stay where they are", async () => {
+  await desk(async (w) => {
+    await w.session();
+    const m = await w.promote({ sideTarget: w.old });
+    assert.ok(existsSync(w.next));
+    assert.ok(existsSync(walletPathFromAuditDb(w.old)));
+    assert.equal(readFileSync(join(stateRootFromAuditDb(w.old, {}), "C", "notes.txt"), "utf8"), "kept");
+    assert.ok(!existsSync(walletPathFromAuditDb(w.next)));
+    assert.equal(readTombstone(w.old).moved_to, w.next);
+    assert.ok(existsSync(m.source_kept_at));
+  });
+});
+
 test("a ledger whose gateway did not stop cleanly stays where it is", async () => {
   await desk(async (w) => {
     await w.session({ stop: false });

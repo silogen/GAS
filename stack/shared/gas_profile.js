@@ -187,5 +187,6 @@ export function assertProductionReady(env = process.env) {
 export function brokerProductionGuard(env = process.env) {
   if (!isProduction(env)) return { ok: true, reasons: [] };
   const reasons = ledgerReasons(env);
+  if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
   return { ok: reasons.length === 0, reasons };
 }

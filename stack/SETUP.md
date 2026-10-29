@@ -172,25 +172,31 @@ runs the proxy as the desk user, so everything running as that user can read
 the key. The installed services run it as its own account (below).
 
 **Ledger checkpoints and the witness.** Required by `GAS_PROFILE=production`,
-off otherwise. The ledger signs checkpoints of its authority log, events and
-device samples with a TPM key and sends them to a witness that runs on a host
-IT controls, never the desk. Steps, alarms and the Halo test are in
+off otherwise. The ledger's writer (the broker; a gateway on its own ledger in
+a checkout) signs checkpoints of its authority log, events and device samples
+with a TPM key and sends them to a witness that runs on a host IT controls,
+never the desk. Steps, alarms and the Halo test are in
 [`witness/README.md`](./witness/README.md). In short:
 `sudo bash platforms/halo/install_ledger_key.sh $USER` makes the key;
 `node scripts/ledger_checkpoint.mjs id` prints the ledger id; IT enrolls both
-with `witness/witness-admin.mjs enroll`; then start the gateway with
+with `witness/witness-admin.mjs enroll`; then start the writer with
 `LEDGER_SIGNER=tpm`, `LEDGER_TPM_HANDLE`, `LEDGER_TPM_AUTH_FILE`,
 `LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and, to check the witness's
-cosignatures, `LEDGER_WITNESS_PUBKEY_FILE`.
+cosignatures, `LEDGER_WITNESS_PUBKEY_FILE`. The installed services put these
+in `/etc/gas/broker.env`.
 
 **Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
 unless it runs as the installed services: its own system account, code and
-Node owned by root in `/opt/gas`, keys in `/etc/gas`, the ledger in
-`/var/lib/gas` that only that account can open, and tool commands in the
-session microVM. Then nothing running as the desk user (Claude Code, the
-agent's commands, a bad package) can change GAS code, policies, keys or the
-ledger. Root still can; the witness catches that. Running from a checkout is
-the opt-out, `GAS_LAYOUT=user`: the gateway warns at every start and records
+Node owned by root in `/opt/gas`, keys in `/etc/gas`, its wallet and state
+tree in `/var/lib/gas` that only that account can open, and tool commands in
+the session microVM. The ledger is the broker's (`broker/brokerd.mjs`, account
+`gas-broker`), in `/var/lib/gas-broker`: it alone writes it, checks it against
+its authority log, and signs the checkpoints with the TPM key. Then nothing
+running as the desk user (Claude Code, the agent's commands, a bad package)
+can change GAS code, policies, keys or the ledger, and the gateway's account
+cannot write the ledger except through the broker. Root still can; the
+witness catches that. Running from a checkout is the opt-out,
+`GAS_LAYOUT=user`: the gateway warns at every start and records
 `axis.gateway.layout` in the ledger. The repo's scripts set it; production
 refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 
@@ -203,20 +209,28 @@ bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can 
 ```
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
-The sandbox helper and its Firecracker VMMs run as `gas-sandbox`, which cannot
-open the gateway's ledger or state tree: the gateway packs and applies lease
-directories itself (`SANDBOX_TREE_BIN`). With a GitHub App, the credential
-proxy runs as `gas-cred`. Its key moves to
-`/etc/gas/github-app.pem`, which neither the desk user nor the gateway's
-account can read, and only the gateway's group can open its ticket socket. The
-proxy refuses to start as the gateway's account, with a key or socket
-directory another account could change, or with anyone but the gateway in that
-group. Without an App, `sudo bash /opt/gas/stack/platforms/halo/probe_credential_proxy.sh`
+Each socket a service serves has a group of its own, holding that service and
+its one client (`gas-helper-socket`, `gas-broker-gateway`, `gas-broker-helper`,
+`gas-broker-proxy`, `gas-ticket-socket`): Node cannot see a unix-socket
+caller's uid, so the group is the whole check, and the broker refuses to start
+on a socket group with more in it. The sandbox helper and its Firecracker VMMs
+run as `gas-sandbox`, which cannot open the ledger or the gateway's state
+tree: the gateway packs and applies lease directories itself
+(`SANDBOX_TREE_BIN`), and the helper redeems each exec's receipt with the
+broker. With a GitHub App, the credential proxy runs as `gas-cred`. Its key
+moves to `/etc/gas/github-app.pem`, which neither the desk user nor the
+gateway's account can read, only the gateway can open its ticket socket, and
+the broker checks each ticket's purpose. The proxy refuses to start as the
+gateway's account, with a key or socket directory another account could
+change, or with anyone but the gateway in the ticket socket's group. Without
+an App, `sudo bash /opt/gas/stack/platforms/halo/probe_credential_proxy.sh`
 checks the same separation with a made-up token and a pretend GitHub.
-`--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6): the old path
-is left with a tombstone that a gateway refuses to open. Auditors in the
-`gas-audit` group read `/var/lib/gas-audit/audit.db`, a snapshot the gateway
-refreshes after checkpoints, never the live ledger.
+`--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6), and so does
+an install over one whose gateway still had the ledger: the ledger goes to
+the broker, the wallet and state tree to the gateway, and the old path is left
+with a tombstone that nothing reopens. Auditors in the `gas-audit` group read
+`/var/lib/gas-audit/audit.db`, a snapshot the broker refreshes after
+checkpoints, never the live ledger.
 
 ## Notes
 
