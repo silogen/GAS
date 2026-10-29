@@ -11,8 +11,7 @@ import { createHash } from "node:crypto";
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | guard_unavailable |
-//                           conflicting_intent | authority_feed_withdrawn |
-//                           lease_revoked | lease_expired |
+//                           conflicting_intent | lease_revoked | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
 //                           resume_unresolved |
 //                           stale_epoch | cross_lease_state | writer_lease_revoked |
@@ -28,7 +27,7 @@ import { createHash } from "node:crypto";
 //
 // Precedence when more than one block cause is true:
 //   audit_unavailable > guard_unavailable > conflicting_intent >
-//   authority_feed_withdrawn > lease_revoked > lease_expired > lease_completed > lease_completing >
+//   lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
@@ -38,9 +37,6 @@ import { createHash } from "node:crypto";
 // Never emit decision=deny. Never emit decision=error (1.1 mixed field).
 // Skill load/promote (E8, not emitted) reuses admission.decision and
 // admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
-// authority_feed_withdrawn: citing lease after AXIS_AUTHORITY_FEED showed
-// withdrawn != null (or the file was missing/invalid). Store still revokes
-// (DRAINING); this name is why, not a second drain mechanism.
 // lease_revoked is D3: next renew refused. Server passes it when the lease
 // graph says so. Store down is never lease_revoked.
 // unknown_lease is start/lookup miss: presented id is not in STATE. Not a mint.
@@ -73,7 +69,6 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   guard_unavailable: "guard_unavailable",
   conflicting_intent: "conflicting_intent",
-  authority_feed_withdrawn: "authority_feed_withdrawn",
   lease_revoked: "lease_revoked",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
@@ -287,7 +282,6 @@ function infraAdmission(reason, evidence = []) {
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
  *   requireApproval?: boolean,
- *   authorityFeedWithdrawn?: boolean,
  *   leaseRevoked?: boolean,
  *   leaseExpired?: boolean,
  *   leaseCompleted?: boolean,
@@ -308,7 +302,6 @@ export function planAdmission({
   policyWouldDeny = false,
   guardUnavailable = false,
   requireApproval = false,
-  authorityFeedWithdrawn = false,
   leaseRevoked = false,
   leaseExpired = false,
   leaseCompleted = false,
@@ -353,22 +346,6 @@ export function planAdmission({
         reason: "conflicting_intent",
         policy_digest: policyDigest,
         approver: null,
-        evidence,
-      }),
-    };
-  }
-  if (authorityFeedWithdrawn) {
-    return {
-      run: false,
-      decision: "block",
-      outcome: "not_run",
-      block_reason: BLOCK_REASON.authority_feed_withdrawn,
-      policyAdmission: buildPolicyAdmission({
-        decision: ADMISSION_DECISION.refuse,
-        reason: "authority_feed_withdrawn",
-        policy_digest: policyDigest,
-        approver: null,
-        evidence,
       }),
     };
   }

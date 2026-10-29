@@ -26,7 +26,6 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.policy, "policy");
   assert.equal(BLOCK_REASON.audit_unavailable, "audit_unavailable");
   assert.equal(BLOCK_REASON.guard_unavailable, "guard_unavailable");
-  assert.equal(BLOCK_REASON.authority_feed_withdrawn, "authority_feed_withdrawn");
   assert.equal(BLOCK_REASON.lease_revoked, "lease_revoked");
   assert.equal(BLOCK_REASON.unknown_lease, "unknown_lease");
   assert.equal(BLOCK_REASON.stale_epoch, "stale_epoch");
@@ -43,7 +42,6 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
-    "authority_feed_withdrawn",
     "conflicting_intent",
     "cross_lease_state",
     "egress_refused",
@@ -161,32 +159,6 @@ test("planAdmission: require_approval is a legal admission.decision (no UI requi
   assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.require_approval);
   assert.equal(blocked.block_reason, BLOCK_REASON.policy);
   assert.equal(blocked.policyAdmission.approver, "alice");
-});
-
-test("planAdmission: authority_feed_withdrawn is refuse, and beats lease_revoked", () => {
-  const blocked = planAdmission({
-    sinkOk: true,
-    auditRequired: true,
-    authorityFeedWithdrawn: true,
-    leaseRevoked: true,
-    policyDigest: "sha256:ghsa",
-  });
-  assert.equal(blocked.run, false);
-  assert.equal(blocked.block_reason, BLOCK_REASON.authority_feed_withdrawn);
-  assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.refuse);
-  assert.equal(blocked.policyAdmission.reason, "authority_feed_withdrawn");
-  assert.equal(blocked.policyAdmission.policy_digest, "sha256:ghsa");
-});
-
-test("planAdmission: audit_unavailable beats authority_feed_withdrawn", () => {
-  const blocked = planAdmission({
-    sinkOk: false,
-    auditRequired: true,
-    authorityFeedWithdrawn: true,
-    leaseRevoked: true,
-  });
-  assert.equal(blocked.block_reason, BLOCK_REASON.audit_unavailable);
-  assert.equal(blocked.policyAdmission.decision, ADMISSION_DECISION.admit);
 });
 
 test("planAdmission: lease_revoked is refuse, not audit_unavailable", () => {
@@ -623,11 +595,6 @@ test("positive control: every legal pairing passes", () => {
       decision: "block",
       outcome: "not_run",
       block_reason: BLOCK_REASON.guard_unavailable,
-    },
-    {
-      decision: "block",
-      outcome: "not_run",
-      block_reason: BLOCK_REASON.authority_feed_withdrawn,
     },
     {
       decision: "block",

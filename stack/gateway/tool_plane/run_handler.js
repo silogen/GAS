@@ -27,7 +27,6 @@ import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
-import { inspectAuthorityFeed } from "../../shared/authority_feed.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
 import {
   ENVELOPE_CODE,
@@ -57,8 +56,6 @@ import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "..
 const BLOCKED_AUDIT =
   "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
 const BLOCKED_POLICY = "[blocked] admission refused; command was not run";
-const BLOCKED_FEED =
-  "[blocked] authority feed withdrawn; command was not run";
 const BLOCKED_APPROVAL =
   "[blocked] admission requires approval; command was not run";
 const BLOCKED_GUARD =
@@ -84,9 +81,6 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   }
   if (blockReason === "policy" && admissionDecision === "require_approval") {
     return BLOCKED_APPROVAL;
-  }
-  if (blockReason === "authority_feed_withdrawn") {
-    return BLOCKED_FEED;
   }
   if (blockReason === "guard_unavailable") return BLOCKED_GUARD;
   if (blockReason === BLOCK_REASON.egress_refused) {
@@ -263,7 +257,6 @@ export async function handleRun({
   let conflictingIntent = false;
   let crossLeaseState = false;
   let admission = null;
-  let authorityFeedWithdrawn = false;
 
   const started = sinkOk ? commitLineageStart(sink, { identity, env }) : null;
   if (started && !started.ok) {
@@ -372,21 +365,6 @@ export async function handleRun({
     identity.rememberWallet({ lease_id: identity.lineage.lease_id });
   }
 
-  const feed = inspectAuthorityFeed(env);
-  if (feed.checked && feed.shouldRevoke) {
-    authorityFeedWithdrawn = true;
-    const lease_id = identity?.lineage?.lease_id;
-    if (lease_id && !unknownLease) {
-      applyLease(sink, {
-        command_id:
-          env.AXIS_AUTHORITY_FEED_REVOKE_COMMAND_ID ||
-          `revoke:feed:${identity.session}:${identity.runNonce || ""}:${seq}`,
-        op: LEASE_OP.revoke,
-        lease_id,
-      });
-    }
-  }
-
   const brokered =
     sinkOk &&
     !unknownLease &&
@@ -406,7 +384,6 @@ export async function handleRun({
         requireApproval,
         policyDigest,
         approver,
-        authorityFeedWithdrawn,
         evidence,
       })
     : null;
@@ -476,7 +453,6 @@ export async function handleRun({
       guardUnavailable,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
-      authorityFeedWithdrawn,
       leaseRevoked,
       unknownLease,
       staleEpoch,
