@@ -645,6 +645,7 @@ export function createUnifiedGateway({
   // so both planes write one ledger, and we FORCE the proxy's session to the
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
+  let harnessClient = null;
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -657,7 +658,7 @@ export function createUnifiedGateway({
       identity.lineageBound
         ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
         : null,
-    harnessOf: () => identity.harness || null,
+    harnessOf: () => identity.harness || (harnessClient ? { client: harnessClient } : null),
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
 
@@ -855,6 +856,16 @@ export function createUnifiedGateway({
     );
   }
 
+  // A fresh McpServer answers each /mcp request, so the one running a tool
+  // call never saw the harness's initialize; its clientInfo is kept here. One
+  // gateway session serves one harness.
+  function rememberClient(body) {
+    const init = (Array.isArray(body) ? body : [body]).find((m) => m?.method === "initialize");
+    const info = init?.params?.clientInfo;
+    if (info && typeof info === "object") harnessClient = { name: info.name, version: info.version };
+  }
+  const clientOf = (mcp) => mcp.server.getClientVersion?.() ?? harnessClient;
+
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
@@ -877,7 +888,7 @@ export function createUnifiedGateway({
           command,
           exec,
           {
-            client: mcp.server.getClientVersion?.() ?? null,
+            client: clientOf(mcp),
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
           },
           authority,
@@ -948,6 +959,7 @@ export function createUnifiedGateway({
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         let body;
         try { body = JSON.parse(bodyBuf.toString("utf8") || "{}"); } catch { body = undefined; }
+        rememberClient(body);
         res.on("close", () => { transport.close(); mcp.close?.(); });
         await mcp.connect(transport);
         await transport.handleRequest(req, res, body);
