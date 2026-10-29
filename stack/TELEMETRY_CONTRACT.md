@@ -553,23 +553,28 @@ requires) as `Authorization: Bearer` or `x-api-key`; the gateway takes both
 headers off before the request goes upstream. A call without it gets 401 and
 this row, written before the inference plane reads the call, so no turn
 starts, ends or changes and no session start or lease is created for it.
+The one exception is a bare `HEAD /`, which Claude Code sends without
+credentials to check that its endpoint is reachable: the gateway answers it
+itself, without forwarding it upstream and without a row.
 
-`model_auth` carries `reason` (`missing`: no credential; `mismatch`: one
-that is not this session's), `method`, `path`, `credential_digest` (the first
-16 hex of the SHA-256 of the credential sent, so another session's token is
-recognisable by its digest; never the credential), `client` (the user agent,
-clipped), `turn` and `turn_lease_id` (the turn that stayed current), and
-`suppressed`. Any process on the machine can send such calls, so the first is
-written at once and then at most one row per 10 s per session; `suppressed`
-counts the refusals before a row that were not written, and session end writes
-the last one pending. Rows plus their `suppressed` add up to every refusal.
-Lineage fields only once the session has a lease.
+`model_auth` carries `at` (when the call was refused), `reason` (`missing`:
+no credential; `mismatch`: one that is not this session's), `method`, `path`,
+`credential_digest` (the first 16 hex of the SHA-256 of the credential sent,
+so another session's token is recognisable by its digest; never the
+credential), `client` (the user agent, clipped), `turn` and `turn_lease_id`
+(the turn that stayed current), and `suppressed`. Any process on the machine
+can send such calls, so the first is written at once and then at most one row
+per 10 s per session; `suppressed` counts the refusals before a row that were
+not written, and session end writes the last one pending. Rows plus their
+`suppressed` add up to every refusal. The §10 lineage fields are the
+session's at the refusal, also on a row written later; none until the session
+has a lease.
 
 ```json
 {
   "event": "axis.model_auth_denied",
   "lease_id": "L104",
-  "model_auth": { "reason": "mismatch", "method": "POST", "path": "/v1/messages",
+  "model_auth": { "at": 1793271868.214, "reason": "mismatch", "method": "POST", "path": "/v1/messages",
                   "credential_digest": "sha256:5d41402abc4b2a76", "client": "claude-cli/2.1.283",
                   "turn": 0, "turn_lease_id": "L104", "suppressed": 0 }
 }

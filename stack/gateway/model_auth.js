@@ -32,6 +32,13 @@ export function modelAuthMode(env = {}, { production = false } = {}) {
   return set || "off";
 }
 
+/** Claude Code checks that its endpoint is reachable with a bare HEAD /, sent
+ *  without credentials even when it holds a token. The gateway answers it
+ *  itself: it reaches no upstream and is not a refusal. */
+export function isReachabilityProbe(method, path) {
+  return method === "HEAD" && path === "/";
+}
+
 /** The credentials a client sent: Authorization: Bearer, then x-api-key. */
 export function presentedCredentials(headers = {}) {
   const out = [];

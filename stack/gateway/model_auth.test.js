@@ -21,6 +21,7 @@ import {
   createRefusalLog,
   credentialDigest,
   credentialOk,
+  isReachabilityProbe,
   modelAuthMode,
   presentedCredentials,
 } from "./model_auth.js";
@@ -138,6 +139,9 @@ test("either header can carry the token, and a digest names a credential without
   assert.match(d, /^sha256:[0-9a-f]{16}$/);
   assert.equal(credentialDigest("secret-token"), d);
   assert.equal(credentialDigest(null), null);
+  assert.equal(isReachabilityProbe("HEAD", "/"), true);
+  assert.equal(isReachabilityProbe("GET", "/"), false);
+  assert.equal(isReachabilityProbe("HEAD", "/v1/models"), false);
 });
 
 test("refusals are written at once, then at most one per interval; rows and their suppressed count add up to every refusal", () => {
@@ -191,12 +195,13 @@ test("a model call without the session's token is refused before classification:
     assert.equal(first.length, 1, "the second refusal waits for the interval");
     assert.equal(first[0].session, "parent");
     assert.equal(first[0].lease_id, turn);
-    assert.deepEqual(first[0].data.model_auth, {
+    const { at, client: _client, ...auth } = first[0].data.model_auth;
+    assert.equal(typeof at, "number");
+    assert.deepEqual(auth, {
       reason: "missing",
       method: "POST",
       path: "/v1/messages",
       credential_digest: null,
-      client: first[0].data.model_auth.client,
       turn: turnNo,
       turn_lease_id: turn,
       suppressed: 0,
@@ -211,6 +216,8 @@ test("a model call without the session's token is refused before classification:
     const all = rows(d, "axis.model_auth_denied");
     d.close();
     assert.equal(all.length, 2, "close writes the refusal still pending");
+    assert.equal(all[1].lease_id, turn, "a held-back refusal keeps the turn it was refused in");
+    assert.equal(all[1].data.model_auth.turn_lease_id, turn);
     assert.equal(all[1].data.model_auth.reason, "mismatch");
     assert.equal(all[1].data.model_auth.credential_digest, credentialDigest("not-the-token"));
     assert.equal(all[1].data.model_auth.suppressed, 0);
@@ -251,6 +258,21 @@ test("a subagent's token drives only its own session: refused on the parent, and
     assert.deepEqual(denied.map((r) => [r.session, r.data.model_auth.reason]), [["parent", "mismatch"], ["subagent", "missing"]]);
     assert.equal(denied[0].data.model_auth.credential_digest, credentialDigest("subagent-token"));
     assert.deepEqual(classified.map((r) => r.session), ["parent", "subagent"]);
+  });
+});
+
+test("Claude Code's bare HEAD / is answered by the gateway without a token; GET / still needs it", async () => {
+  await withSetup(async ({ open, upstream, db }) => {
+    const gw = await open({ AXIS_SESSION: "probe", GATEWAY_MODEL_AUTH: "token", GATEWAY_MCP_TOKEN: "tok" });
+    const head = await fetch(`http://127.0.0.1:${gw.port}/`, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${gw.port}/`)).status, 401);
+    assert.equal(upstream.seen.length, 0, "neither reached the upstream");
+    await gw.close();
+    const d = db();
+    const denied = rows(d, "axis.model_auth_denied");
+    d.close();
+    assert.deepEqual(denied.map((r) => [r.data.model_auth.method, r.data.model_auth.path]), [["GET", "/"]]);
   });
 });
 

@@ -52,6 +52,7 @@ import {
   createRefusalLog,
   credentialDigest,
   credentialOk,
+  isReachabilityProbe,
   modelAuthMode,
   presentedCredentials,
   stripCredentials,
@@ -962,15 +963,18 @@ export function createUnifiedGateway({
 
   // A model call without this session's token is recorded and refused before
   // the inference plane reads it, so no turn starts, ends or changes, and no
-  // session start or lease is created for it.
+  // session start or lease is created for it. A row the rate limit holds back
+  // keeps the lineage and time of its own refusal.
   const modelAuthRefusals = createRefusalLog({
-    write: (record) =>
-      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildModelAuthDenied(identity, record) }),
+    write: ({ lineage, ...record }) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildModelAuthDenied(identity, record, lineage) }),
   });
   function refuseModelCall(req, res, url, presented) {
     const clip = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
     const reason = presented.length ? "mismatch" : "missing";
     modelAuthRefusals.refused({
+      lineage: identity.lineageBound ? identity.lineageFields() : {},
+      at: Date.now() / 1000,
       reason,
       method: req.method ?? null,
       path: clip(url),
@@ -1022,6 +1026,11 @@ export function createUnifiedGateway({
         return;
       }
       if (cfg.modelAuth === "token") {
+        if (isReachabilityProbe(req.method, url)) {
+          res.writeHead(200);
+          res.end();
+          return;
+        }
         const presented = presentedCredentials(req.headers);
         if (!credentialOk(presented, cfg.mcpToken)) {
           refuseModelCall(req, res, url, presented);

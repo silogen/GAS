@@ -8,9 +8,12 @@
 // subagent's lease under the parent's turn, the subagent's own unified gateway
 // on that lease, and a stand-in upstream that records what reaches it. Each
 // tool call runs under host AXIS with its lease's policy. Checks:
+//   - a bare HEAD /, Claude Code's reachability check, needs no token and
+//     reaches no upstream;
 //   - a model call to the parent without its token, or with the subagent's, is
 //     refused before classification: the parent's turn, its lease and the
-//     subagent's lease stay, and axis.model_auth_denied is in the ledger;
+//     subagent's lease stay, and axis.model_auth_denied is in the ledger, at
+//     the turn it was refused in even when written later;
 //   - the parent's next tool call still runs under its own turn;
 //   - the subagent's session needs its own token, and with it its turn starts;
 //   - the parent's own token moves its turn, and axis.turn_end names the
@@ -219,10 +222,12 @@ async function main() {
 
     console.log("\n== 3. Model calls to the parent without the parent's token");
     const reached = upstream.seen.length;
+    const head = await fetch(`http://127.0.0.1:${parent.port}/`, { method: "HEAD" });
+    check(head.status === 200, "a bare HEAD / (Claude Code's reachability check) is answered without a token", `status ${head.status}`);
     const none = await modelCall(parent.port, TEST);
     const wrong = await modelCall(parent.port, TEST, SUB_TOKEN);
     check(none === 401 && wrong === 401, "no token and the subagent's token are both refused (401)", `none=${none} subagent=${wrong}`);
-    check(upstream.seen.length === reached, "neither reached the upstream", `${upstream.seen.length - reached} did`);
+    check(upstream.seen.length === reached, "none of the three reached the upstream", `${upstream.seen.length - reached} did`);
     check(parent.gw.identity.turnLeaseId === turn, "the parent's turn did not move", parent.gw.identity.turnLeaseId);
     check(lease(turn)?.state === "ACTIVE" && lease(subLease)?.state === "ACTIVE", "the parent's turn and the subagent's lease stay ACTIVE",
       `${lease(turn)?.state}/${lease(subLease)?.state}`);
@@ -259,6 +264,8 @@ async function main() {
     const all = events("axis.model_auth_denied", "probe-parent");
     check(all.length === 2 && all[1].model_auth?.reason === "mismatch" && all[1].model_auth?.credential_digest === credentialDigest(SUB_TOKEN),
       "the second refusal is written at close, naming the subagent's token by its digest", JSON.stringify(all.map((e) => e.model_auth)));
+    check(all[1]?.lease_id === turn && all[1]?.model_auth?.turn_lease_id === turn,
+      "written after the parent's next turn, it still names the turn it was refused in", `${all[1]?.lease_id} / ${all[1]?.model_auth?.turn_lease_id}`);
     const own = ["parent", "subagent"].filter((n) => existsSync(join(run, n, "audit.db")));
     check(own.length === 0, "no gateway opened a ledger of its own", own.join(","));
     const d = db();

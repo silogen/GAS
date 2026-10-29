@@ -42,9 +42,10 @@
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
 //   axis.turn_end       { lineage of the ended turn, turn_end{turn, lease_id,
 //                         reason, next_turn, revoked[]} } — on the ended turn's trace
-//   axis.model_auth_denied { lineage once bound, model_auth{reason, method,
-//                         path, credential_digest, client, turn, turn_lease_id,
-//                         suppressed} } — a model call without the session's token
+//   axis.model_auth_denied { lineage at the refusal, once bound, model_auth{at,
+//                         reason, method, path, credential_digest, client, turn,
+//                         turn_lease_id, suppressed} } — a model call without the
+//                         session's token
 //   axis.publish_grant  { admission{decision, reason}, writer_lease_id,
 //                         walked_depth, reached_root } — grant-mint refuse
 //                         (liveness). Written and committed in the same
@@ -473,18 +474,21 @@ export function buildTurnEnd(identity, trace, turnEnd) {
 
 /** axis.model_auth_denied: a model call refused for want of the session's
  *  token, before the inference plane read it (gateway/model_auth.js).
- *  `model_auth` says why, the path, a digest of the credential sent (never the
- *  credential), the client's user agent, the turn that stayed current and its
- *  lease, and how many refusals since the last row were not written. Lineage
- *  only once the session has a lease: a refused call never starts one. */
-export function buildModelAuthDenied(identity, modelAuth) {
+ *  `model_auth` says when and why, the path, a digest of the credential sent
+ *  (never the credential), the client's user agent, the turn that stayed
+ *  current and its lease, and how many refusals since the last row were not
+ *  written. `lineage` is the session's at the refusal, which a row the rate
+ *  limit held back is written after; none until the session has a lease, as a
+ *  refused call never starts one. */
+export function buildModelAuthDenied(identity, modelAuth, lineage = null) {
   const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
-  const lineage = !bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  const fields =
+    lineage ?? (!bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage));
   return {
     event: "axis.model_auth_denied",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
-    ...lineage,
+    ...fields,
     identity: identity.identityBlock(),
     model_auth: modelAuth,
   };

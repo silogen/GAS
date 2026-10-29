@@ -114,7 +114,7 @@ A_TURN="$(q "SELECT lease_id FROM events WHERE event = 'llm.request' ORDER BY id
 [ "$A_REQ" -ge 1 ] && pass "its model calls were served ($A_REQ llm.request)" || fail "no llm.request recorded"
 [ "$A_RAN" -ge 1 ] && pass "its tool call ran ($A_RAN axis.toolcall allowed)" || fail "no tool call ran"
 [ "$(count axis.model_auth_denied)" = 0 ] && pass "every request it made carried the token (no refusal)" \
-  || fail "refused calls from the harness that holds the token: $(q "SELECT group_concat(json_extract(data, '$.model_auth.path')) FROM events WHERE event = 'axis.model_auth_denied'")"
+  || fail "refused calls from the harness that holds the token: $(q "SELECT group_concat(json_extract(data, '$.model_auth.method') || ' ' || json_extract(data, '$.model_auth.path'), ', ') FROM events WHERE event = 'axis.model_auth_denied'")"
 
 echo "=== B: another harness on the same URL with another token ==="
 harness "$OTHER" "$D/other.mcp.json" "Use the run tool to run 'echo hijack'."
