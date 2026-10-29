@@ -12,7 +12,7 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { SqliteEventSink, buildSessionStart } from "../sqlite_events.js";
+import { SqliteEventSink, buildSessionEnd, buildSessionStart } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { commitLineageStart } from "../broker.js";
 
@@ -313,6 +313,29 @@ test("session_start after bind materializes derived campaign_id on the event row
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session on a delegated lease names on its bookends the lease it was minted under, from the lease row", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-session-parent-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-TURN", op: LEASE_OP.mint, lease_id: "L-TURN", parent_lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-SUB", op: LEASE_OP.mint, lease_id: "L-SUB", parent_lease_id: "L-TURN" });
+    // A subagent session presents its lease; the parent it names is a claim.
+    const sub = identity("sess-sub", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir, AXIS_LEASE_ID: "L-SUB", AXIS_PARENT_LEASE_ID: "L-OTHER" });
+    assert.equal(commitLineageStart(sink, { identity: sub }).ok, true);
+    const start = buildSessionStart(sub, { platform: null });
+    assert.deepEqual([start.lease_id, start.parent_lease_id, start.campaign_id], ["L-SUB", "L-TURN", "L-ROOT"]);
+    assert.equal(buildSessionEnd(sub).parent_lease_id, "L-TURN");
+    const root = identity("sess-root", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir, AXIS_LEASE_ID: "L-ROOT" });
+    assert.equal(commitLineageStart(sink, { identity: root }).ok, true);
+    assert.equal(buildSessionStart(root, { platform: null }).parent_lease_id, null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 

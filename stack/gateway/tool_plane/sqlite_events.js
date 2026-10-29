@@ -79,9 +79,12 @@ function policyBlock(identity) {
 /** Lineage on session bookends. Omitted until the broker has bound a lease_id.
  *  Callers must emit session_start AFTER commitLineageStart so a successful
  *  campaign has a start row on the graph. Probe scripts may omit the bind. */
+// Session rows also name the lease the session's lease was minted under, from
+// the lease row (bindLease): a subagent's sessions hang off its parent's turn in
+// the events alone, which is all a witness copy of the ledger holds.
 function sessionLineageFields(identity) {
   if (!identity?.lineage?.lease_id) return {};
-  return lineageEventFields(identity.lineage);
+  return { ...lineageEventFields(identity.lineage), parent_lease_id: identity.lineage.parent_lease_id ?? null };
 }
 
 const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
