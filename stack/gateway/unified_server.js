@@ -205,7 +205,8 @@ export function createUnifiedGateway({
   const delegation = delegationConfig(env);
   if (delegation.enabled) {
     try {
-      accessSync(delegation.harness, fsConstants.X_OK);
+      // A JavaScript harness runs under this Node (gateway/subagent.js).
+      accessSync(delegation.harness, /\.m?js$/.test(delegation.harness) ? fsConstants.R_OK : fsConstants.X_OK);
     } catch (e) {
       if (isProduction(env)) throw new Error(`GAS_DELEGATE=on: the subagent harness ${delegation.harness} cannot be run (${e.code || e.message})`);
       log(`GAS_DELEGATE=on: the subagent harness ${delegation.harness} cannot be run (${e.code || e.message}); delegate will fail`);

@@ -40,7 +40,8 @@ source "$HERE/tool_gating.env.sh"
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 MCP_TOKEN="tok-$(date +%s)-$$"
-PORT="${GATEWAY_PORT:-13400}"
+# A port of its own, so a gateway already running on this box (13400) is left alone.
+PORT="${GATEWAY_PORT:-$(node -e 'const s = require("net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')}"
 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
 LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" \
 LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" \
@@ -56,8 +57,9 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 if ! grep -q "unified daemon on" "$D/gw.log"; then
-  echo "FAIL: the gateway did not start (with lease limits it needs a delegated cgroup; GAS_LEASE_LIMITS=off skips them):"
+  echo "FAIL: the gateway did not start on 127.0.0.1:$PORT:"
   tail -20 "$D/gw.log"
+  if grep -q "delegated cgroup" "$D/gw.log"; then echo "(GAS_LEASE_LIMITS=off runs without lease limits, outside production)"; fi
   kill "$GW_PID" 2>/dev/null
   exit 1
 fi
