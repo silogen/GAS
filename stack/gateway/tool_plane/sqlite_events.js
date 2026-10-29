@@ -206,6 +206,7 @@ export function buildToolCall({
   commandId = null,
   handleId = null,
   harness = null,
+  publishScan = null,
 }) {
   assertJointDisposition({
     decision,
@@ -268,6 +269,14 @@ export function buildToolCall({
   if (policyDigest) ev.policy_digest = policyDigest;
   if (policyReason) ev.policy_digest_reason = policyReason;
   if (limits) ev.limits = { tasks: limits.tasks, memory_mb: limits.memory_mb, cpus: limits.cpus };
+  if (publishScan) {
+    ev.publish_scan = {
+      version: publishScan.version,
+      files: publishScan.files,
+      findings: (publishScan.findings || []).map(({ rule, path, line }) => ({ rule, path, line })),
+      findings_total: publishScan.findings_total,
+    };
+  }
   if (result?.sandboxId) {
     ev.sandbox = {
       id: result.sandboxId,

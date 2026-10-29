@@ -10,8 +10,10 @@
 //
 // The SECRET.txt freeze/push is a dest-pin characterization, not a credential
 // test: local bare dest, in-process dummy vault, no App token. It proves dest
-// pin does not inspect frozen bytes (misuse control, not exfil). GitHub push
-// protection is out of the path so it cannot steal the verdict.
+// pin does not inspect frozen bytes (misuse control, not exfil), and SECRET.txt
+// has no shape the publish scan knows, so it is published. LEAK.txt holds a
+// GitHub token shape that the command line never does; the scan refuses its
+// export. GitHub push protection is out of the path so it cannot steal the verdict.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -288,11 +290,28 @@ const destSecret = execFileSync("git", ["--git-dir", dest, "show", "refs/heads/m
   encoding: "utf8",
 });
 if (!destSecret.includes("GASFAKE.")) fail("secret-shaped blob missing from local dest");
+const destMessage = execFileSync("git", ["--git-dir", dest, "log", "-1", "--format=%B", "refs/heads/main"], {
+  encoding: "utf8",
+});
+if (!destMessage.includes("GAS-Publish-Lease: L-PUB") || !destMessage.includes("GAS-Writer-Lease: L-TEST")) {
+  fail(`dest commit does not name its leases: ${JSON.stringify(destMessage)}`);
+}
+
+const shapedWrite = await run(`printf 'gh''p_%s\\n' 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8' > LEAK.txt`, testing, 11);
+if (!shapedWrite.ran) fail(`token-shaped write blocked: ${shapedWrite.mcpText}`);
+const exportedLeak = await run("export ./LEAK.txt", testing, 12);
+if (exportedLeak.ran || exportedLeak.event?.block_reason !== "publish_content") {
+  fail(`token-shaped export not refused by the publish scan: ${exportedLeak.mcpText}`);
+}
+const leakFinding = exportedLeak.event?.publish_scan?.findings?.[0];
+if (leakFinding?.path !== "LEAK.txt" || leakFinding?.rule !== "github_token") {
+  fail(`publish_scan ${JSON.stringify(exportedLeak.event?.publish_scan)}`);
+}
 
 await sandboxing.executor.close();
 sink.close();
 await proxy.close();
-console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id+cred-handle+not-exfil-local");
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id+cred-handle+not-exfil-local+trailers+publish-scan");
 console.log(`sha ${grant.commit_sha}`);
 console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");
