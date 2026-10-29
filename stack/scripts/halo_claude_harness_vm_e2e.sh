@@ -69,6 +69,7 @@ export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
 export AXIS_TASK="Investigate a production regression and propose a fix. Reproduce locally if you can."
 export AXIS_JEV_REPLAY=$ROOTDIR/demos/jev_broker_poster/jev.replay.json
 export AXIS_CATALOG_LEASE_MAP='{"Investigation":"L102","Testing":"L103"}'
+export GAS_POLICY_AUTHORITY="${GAS_POLICY_AUTHORITY:-none}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 mkdir -p "$AXIS_STATE_ROOT" "$D/helper" "$D/channel"
 chmod 0700 "$D/channel"
@@ -118,7 +119,10 @@ _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
 FRONTIER_HDR="${_hdr%%:*}"
 FRONTIER_KEY="${_hdr#*: }"
 FRONTIER_UPSTREAM="${ANTHROPIC_BASE_URL:-}"
-FRONT_ENV=(LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE="${CLASSIFY_MODE:-keyword}" LEMON_FORCE_FRONTIER=1
+# Classification off: with it on, chat classification owns admit and the
+# session admit that mints L102/L103 from AXIS_TASK never runs
+# (catalog_session.js sessionAdmitSkippedForClassify).
+FRONT_ENV=(LEMON_CLASSIFY=off LEMON_FORCE_FRONTIER=1
   FRONTIER_UPSTREAM="$FRONTIER_UPSTREAM" FRONTIER_MODEL="${CLAUDE_MODEL:-claude-sonnet-4.6}"
   FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY"
   FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
