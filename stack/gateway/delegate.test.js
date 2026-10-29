@@ -10,9 +10,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -25,9 +26,31 @@ import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 
 const HARNESS = fileURLToPath(new URL("../shared/testing/fake_subagent.mjs", import.meta.url));
 const FIX = "apply the fix and patch the production file";
-const echoExec = async (command) => ({
-  code: 0, stdout: `ran ${command}`, stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
-});
+const done = (stdout) => ({ code: 0, stdout, stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+const echoExec = async (command) => done(`ran ${command}`);
+/** Works on the lease's directory: write <path> <text>, rm <path>, cat <path>,
+ *  and cp -a <dir>/. . as a delegate result says to take a subagent's files. */
+const fileExec = async (command, { cwd }) => {
+  const [verb, path, ...rest] = command.split(" ");
+  const at = join(cwd, path ?? "");
+  if (verb === "write") {
+    await mkdir(dirname(at), { recursive: true });
+    await writeFile(at, rest.join(" "));
+  } else if (verb === "rm") {
+    await rm(at, { force: true });
+  } else if (verb === "cat") {
+    return done(await readFile(at, "utf8").catch(() => "missing"));
+  } else if (verb === "cp" && path === "-a" && rest[1] === ".") {
+    await cp(join(cwd, rest[0]), cwd, { recursive: true });
+  }
+  return done(`ran ${command}`);
+};
+/** A delegate result's answer: what follows its first paragraph. */
+const answerOf = (text) => JSON.parse(text.slice(text.indexOf("\n\n") + 2));
+const until = async (check, ms = 10_000) => {
+  const end = Date.now() + ms;
+  while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+};
 
 function startUpstream() {
   const server = createServer((req, res) => {
@@ -52,7 +75,7 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withDelegation(fn, { env: extra = {} } = {}) {
+async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "delegate-"));
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
   const tokenFile = join(dir, "dc.token");
@@ -81,7 +104,7 @@ async function withDelegation(fn, { env: extra = {} } = {}) {
     GATEWAY_MCP_TOKEN: "parent-token",
     ...extra,
   };
-  const gw = createUnifiedGateway({ env, exec: echoExec });
+  const gw = createUnifiedGateway({ env, exec });
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const port = gw.httpServer.address().port;
   const post = async (body) => {
@@ -106,11 +129,16 @@ async function withDelegation(fn, { env: extra = {} } = {}) {
     db.close();
     return out;
   };
+  let closed = null;
+  const shut = () =>
+    (closed ??= (async () => {
+      await new Promise((r) => gw.httpServer.close(r));
+      await gw.close();
+    })());
   try {
-    await fn({ gw, env, port, post, rows, lease, childrenOf, dir });
+    await fn({ gw, env, port, post, rows, lease, childrenOf, dir, shut });
   } finally {
-    await new Promise((r) => gw.httpServer.close(r));
-    await gw.close();
+    await shut();
     await dc.close();
     up.server.close();
     await rm(dir, { recursive: true, force: true });
@@ -128,10 +156,11 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     const out = await gw.delegate("run the tests and report the failures RUN<<pytest -x>>", { toolUseId: "toolu_d1" });
     assert.equal(out.outcome, "answered", out.text);
     assert.equal(out.envelope, "ExecuteLocal");
-    assert.match(out.text, /^Sub-agent parent\.sub-\w+ answered \(lease [\w-]+, ExecuteLocal; 1 tool call\(s\)\)/);
+    assert.match(out.text, /^Sub-agent parent\.sub-\w+ answered \(level 1, lease [\w-]+, ExecuteLocal; 1 tool call\(s\)\)\. It changed no files\./);
     const answer = JSON.parse(out.answer);
     assert.equal(answer.lease, out.lease);
-    assert.deepEqual(answer.tools, ["run", "session_info"], "a subagent is not offered delegate");
+    assert.equal(answer.depth, 1);
+    assert.deepEqual(answer.tools, ["delegate", "run", "session_info"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
     assert.equal(answer.runs.length, 1);
     assert.equal(answer.runs[0].isError, false);
     assert.match(answer.runs[0].text, /ran pytest -x/);
@@ -155,10 +184,13 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
       [start.subagent.session, start.subagent.lease_id, start.subagent.parent_lease_id, start.subagent.envelope, start.subagent.tool_use_id],
       [out.session, out.lease, turn, "ExecuteLocal", "toolu_d1"],
     );
+    assert.deepEqual([start.subagent.depth, start.subagent.root_session], [1, "parent"]);
+    assert.equal(lease(out.lease).subagent_depth, 1);
+    assert.ok(lease(out.lease).expiry <= Date.now() / 1000 + 660, "its lease expires a minute after its deadline");
     assert.equal(start.subagent.proposed.category, "Testing");
     assert.match(start.subagent.task_digest, /^sha256:/);
     const [end] = rows("axis.subagent.end");
-    assert.deepEqual([end.subagent.outcome, end.subagent.tool_calls, end.subagent.exit_code], ["answered", 1, 0]);
+    assert.deepEqual([end.subagent.outcome, end.subagent.tool_calls, end.subagent.exit_code, end.subagent.changes], ["answered", 1, 0, null]);
     assert.ok(end.subagent.revoked >= 2);
     assert.equal(JSON.stringify([start, end]).includes("pytest -x"), false, "never the task or the answer");
 
@@ -316,4 +348,177 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     },
     { env: { GAS_DELEGATE: "off" } },
   );
+});
+
+test("a subagent delegates in turn: each level's lease hangs off the turn above it, and the last level does not delegate", async () => {
+  await withDelegation(async ({ gw, post, rows, lease }) => {
+    await post(conversation("run the tests"));
+    await gw.runTool("pytest -q");
+    const turn = gw.identity.turnLeaseId;
+
+    const out = await gw.delegate(
+      "run the tests RUN<<pytest -x>> DELEGATE[[run the tests RUN<<pytest -k one>> DELEGATE[[run the tests RUN<<pytest -k two>>]]]]",
+    );
+    assert.equal(out.outcome, "answered", out.text);
+    const one = JSON.parse(out.answer);
+    assert.match(one.delegated[0].text, /^Sub-agent parent\.sub-\w+\.sub-\w+ answered \(level 2, /);
+    const two = answerOf(one.delegated[0].text);
+    assert.deepEqual([two.depth, two.tools.includes("delegate")], [2, true]);
+    assert.match(two.delegated[0].text, /answered \(level 3, /);
+    const three = answerOf(two.delegated[0].text);
+    assert.deepEqual(three.tools, ["run", "session_info"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
+    assert.match(three.runs[0].text, /ran pytest -k two/);
+
+    const starts = Object.fromEntries(rows("axis.subagent.start").map((e) => [e.subagent.depth, e.subagent]));
+    assert.deepEqual(Object.keys(starts), ["1", "2", "3"]);
+    assert.equal(starts[1].parent_lease_id, turn);
+    assert.equal(lease(starts[2].parent_lease_id).parent_lease_id, starts[1].lease_id, "level 2 is under level 1's own turn");
+    assert.equal(lease(starts[3].parent_lease_id).parent_lease_id, starts[2].lease_id);
+    for (const s of Object.values(starts)) {
+      assert.equal(s.root_session, "parent");
+      assert.equal(lease(s.lease_id).subagent_depth, s.depth);
+      assert.equal(lease(s.lease_id).state, "DRAINING");
+    }
+    assert.ok(starts[2].deadline_ms < starts[1].deadline_ms && starts[3].deadline_ms < starts[2].deadline_ms, "deadlines nest");
+    assert.deepEqual(rows("axis.subagent.end").map((e) => e.subagent.outcome), ["answered", "answered", "answered"]);
+  });
+});
+
+test("with GAS_DELEGATE_DEPTH=1 a subagent is not offered delegate", async () => {
+  await withDelegation(
+    async ({ gw, post }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("pytest -q");
+      const out = await gw.delegate("run the tests DELEGATE[[run the tests]]");
+      assert.equal(out.outcome, "answered", out.text);
+      const one = JSON.parse(out.answer);
+      assert.deepEqual(one.tools, ["run", "session_info"]);
+      assert.deepEqual(one.delegated, [{ text: "delegate is not offered", isError: true }]);
+    },
+    { env: { GAS_DELEGATE_DEPTH: "1" } },
+  );
+});
+
+test("a turn's subagents past GAS_DELEGATE_MAX_CHILDREN are refused while the others run", async () => {
+  await withDelegation(
+    async ({ gw, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("pytest -q");
+      const first = gw.delegate("run the tests WAIT");
+      await until(() => rows("axis.subagent.start").length === 1);
+      const second = await gw.delegate("run the tests RUN<<pytest -q>>");
+      assert.deepEqual([second.outcome, second.reason], ["refused", "subagent_fanout"]);
+      assert.match(second.text, /this turn already has 1 sub-agent\(s\) running\. Wait for one to answer\./);
+      assert.equal(rows("axis.subagent.refused")[0].subagent.limits.children, 1);
+      retireLeaseCone(gw.sink, rows("axis.subagent.start")[0].subagent.lease_id);
+      assert.equal((await first).outcome, "revoked");
+      assert.equal((await gw.delegate("run the tests RUN<<pytest -q>>")).outcome, "answered", "its place is free again");
+    },
+    { env: { GAS_DELEGATE_MAX_CHILDREN: "1" } },
+  );
+});
+
+test("a subagent's own subagent gets what is left of its deadline, so the subagent can still answer", async () => {
+  await withDelegation(
+    async ({ gw, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("pytest -q");
+      const out = await gw.delegate("run the tests DELEGATE[[run the tests WAIT]]");
+      assert.equal(out.outcome, "answered", out.text);
+      assert.match(JSON.parse(out.answer).delegated[0].text, /did not answer within \d+ s \(level 2, /);
+      const starts = Object.fromEntries(rows("axis.subagent.start").map((e) => [e.subagent.depth, e.subagent]));
+      assert.ok(starts[2].timeout_ms <= 0.9 * starts[1].timeout_ms - 1000);
+      const ends = Object.fromEntries(rows("axis.subagent.end").map((e) => [e.subagent.depth, e.subagent.outcome]));
+      assert.deepEqual(ends, { 1: "answered", 2: "timed_out" });
+    },
+    { env: { GAS_DELEGATE_TIMEOUT_MS: "10000" } },
+  );
+});
+
+test("a subagent starts from the delegating turn's files, and the files it changes come back to that turn's inbox/", async () => {
+  await withDelegation(
+    async ({ gw, env, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      await gw.runTool("write old.txt old");
+      const turn = gw.identity.turnLeaseId;
+      const here = (rel) => readFileSync(join(env.AXIS_STATE_ROOT, turn, rel), "utf8");
+
+      const out = await gw.delegate(
+        "run the tests RUN<<cat app.py>> RUN<<write app.py v2>> RUN<<write tests/test_app.py ok>> RUN<<rm old.txt>>",
+      );
+      assert.equal(out.outcome, "answered", out.text);
+      assert.match(JSON.parse(out.answer).runs[0].text, /^v1\n/, "it starts from this turn's files");
+      assert.deepEqual(
+        [out.changes.added, out.changes.modified, out.changes.deleted],
+        [["tests/test_app.py"], ["app.py"], ["old.txt"]],
+      );
+      const box = out.changes.delivered;
+      assert.match(box, /^inbox\/subagent-\w+$/);
+      assert.ok(
+        out.text.includes("It changed 3 file(s) in its own workspace: tests/test_app.py (added), app.py (modified), old.txt (deleted)."),
+        out.text,
+      );
+      assert.ok(out.text.includes(`To take them: cp -a ${box}/files/. .`), out.text);
+      assert.ok(out.text.includes("To delete what it deleted: rm -f -- 'old.txt'"), out.text);
+      assert.equal(here("app.py"), "v1", "nothing changes here until this turn takes it");
+      assert.equal(here(`${box}/files/app.py`), "v2");
+      assert.equal(JSON.parse(here(`${box}/CHANGES.json`)).session, out.session);
+      assert.deepEqual(rows("axis.subagent.end")[0].subagent.changes, {
+        added: 1, modified: 1, deleted: 1, delivered: box, files_included: true, bytes: 4, changed_here_too: 0,
+      });
+
+      await gw.runTool(`cp -a ${box}/files/. .`);
+      assert.deepEqual([here("app.py"), here("tests/test_app.py")], ["v2", "ok"]);
+    },
+    { exec: fileExec },
+  );
+});
+
+test("changes come back level by level: what a subagent takes from its own subagent reaches the turn above it", async () => {
+  await withDelegation(
+    async ({ gw, env, post }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      const turn = gw.identity.turnLeaseId;
+      const out = await gw.delegate("run the tests DELEGATE[[run the tests RUN<<write deep.txt from-level-2>>]] TAKE");
+      assert.equal(out.outcome, "answered", out.text);
+      assert.deepEqual(out.changes.added, ["deep.txt"], "level 1 took it, so it is level 1's change");
+      assert.equal(readFileSync(join(env.AXIS_STATE_ROOT, turn, out.changes.delivered, "files", "deep.txt"), "utf8"), "from-level-2");
+    },
+    { exec: fileExec },
+  );
+});
+
+test("a cancelled delegate call stops its subagent and revokes its work", async () => {
+  await withDelegation(async ({ gw, post, rows, lease }) => {
+    await post(conversation("run the tests"));
+    await gw.runTool("pytest -q");
+    const call = new AbortController();
+    const pending = gw.delegate("run the tests WAIT", { signal: call.signal });
+    await until(() => rows("axis.subagent.start").length === 1);
+    call.abort();
+    const out = await pending;
+    assert.equal(out.outcome, "cancelled");
+    assert.equal(lease(out.lease).state, "DRAINING");
+  });
+});
+
+test("closing the session stops its subagents at every level, waits for them and revokes their work", async () => {
+  await withDelegation(async ({ gw, env, post, rows, shut }) => {
+    await post(conversation("run the tests"));
+    await gw.runTool("pytest -q");
+    const pending = gw.delegate("run the tests DELEGATE[[run the tests WAIT]]");
+    await until(() => rows("axis.subagent.start").length === 2);
+    await shut();
+    const out = await pending;
+    assert.equal(out.outcome, "stopped");
+    const ends = Object.fromEntries(rows("axis.subagent.end").map((e) => [e.subagent.depth, e.subagent.outcome]));
+    assert.equal(ends[1], "stopped");
+    assert.ok(["stopped", "cancelled"].includes(ends[2]), ends[2]);
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const states = rows("axis.subagent.start").map((e) => db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(e.subagent.lease_id).state);
+    db.close();
+    assert.deepEqual(states, ["DRAINING", "DRAINING"]);
+  });
 });

@@ -7,14 +7,20 @@
 // brokerd, a unified gateway with GAS_BROKER_SOCKET and GAS_DELEGATE=on, and a
 // scripted subagent harness (shared/testing/fake_subagent.mjs) that runs a
 // command through its own gateway. Each call runs under host AXIS with its
-// lease's policy, without lease limits (GAS_LEASE_LIMITS=off). Checks:
+// lease's policy, without lease limits (GAS_LEASE_LIMITS=off). The broker
+// allows two levels of subagents (GAS_DELEGATE_DEPTH=2); the gateways' own
+// env says three. Checks:
 //   - under a ReadOnly turn a test task gets a ReadOnly subagent, and AXIS
 //     refuses its write in its workspace;
 //   - under an ExecuteLocal turn its write goes through, in its own workspace
-//     and not in the parent's;
+//     and not in the parent's; it comes back in the turn's inbox/, and the
+//     turn takes it with its own run;
+//   - a subagent delegates in turn: level 2's file is taken by level 1, and
+//     reaches the turn as level 1's change;
+//   - the broker refuses a third level;
 //   - revoking the delegating turn stops a subagent that is still working;
-//   - the subagent's lease and own turn hang off the turn, end revoked, and
-//     no gateway opens a ledger.
+//   - every subagent's lease and own turn hang off the turn above, end
+//     revoked, and no gateway opens a ledger.
 //
 //   source platforms/halo/env.sh          (AXIS with workspace_read_only)
 //   node scripts/delegate_halo_probe.mjs      (KEEP=1 keeps the run dir)
@@ -118,6 +124,7 @@ async function main() {
         BROKER_HELPER_SOCKET: broker.helper,
         BROKER_PROXY_SOCKET: broker.proxy,
         AXIS_POLICY: policyPathForEnvelope(ENVELOPE.ReadOnly, {}),
+        GAS_DELEGATE_DEPTH: "2",
       },
       [broker.gateway, broker.helper, broker.proxy],
       join(run, "broker.log"),
@@ -144,6 +151,7 @@ async function main() {
       GAS_DELEGATE: "on",
       GAS_DELEGATE_HARNESS: HARNESS,
       GAS_DELEGATE_TIMEOUT_MS: "60000",
+      GAS_DELEGATE_DEPTH: "3",
       ...(process.env.AXIS_BIN ? { AXIS_BIN: process.env.AXIS_BIN } : {}),
       ...(process.env.AXIS_POLICY_DIR ? { AXIS_POLICY_DIR: process.env.AXIS_POLICY_DIR } : {}),
     };
@@ -154,9 +162,17 @@ async function main() {
     const lease = (id) => {
       const d = db();
       try {
-        return d.prepare("SELECT lease_id, parent_lease_id, envelope, state FROM leases WHERE lease_id = ?").get(id) ?? null;
+        return d.prepare("SELECT lease_id, parent_lease_id, envelope, state, subagent_depth FROM leases WHERE lease_id = ?").get(id) ?? null;
       } finally {
         d.close();
+      }
+    };
+    const inTurn = (turn, rel) => join(workspacePath(env.AXIS_STATE_ROOT, turn), rel);
+    const answerOf = (text) => {
+      try {
+        return JSON.parse(text.slice(text.indexOf("\n\n") + 2));
+      } catch {
+        return null;
       }
     };
     const turnOf = async (prompt) => {
@@ -192,6 +208,7 @@ async function main() {
       JSON.stringify(roRun?.text ?? roOut.answer).slice(0, 400) +
         (/\[exit 0\]/.test(roRun?.text ?? "") ? " (this AXIS lets ReadOnly write its workspace: it needs workspace_read_only)" : ""),
     );
+    check(roOut.changes === null && /It changed no files\./.test(roOut.text), "nothing comes back to the turn", roOut.text.split("\n")[0]);
 
     console.log("\n== 2. The same task delegated from an ExecuteLocal turn");
     const ex = await turnOf("run the tests and check the build");
@@ -220,18 +237,82 @@ async function main() {
       lease(exOut.lease)?.state === "DRAINING" && lease(exOwn)?.state === "DRAINING" && lease(ex.turn)?.state === "ACTIVE",
       "the subagent's leases are revoked when it ends; the parent's turn is not",
     );
+    const box = exOut.changes?.delivered ?? null;
+    check(
+      Boolean(box) && exOut.changes.added.includes("probe_written.txt") && existsSync(inTurn(ex.turn, `${box}/files/probe_written.txt`)),
+      "the file comes back in the turn's inbox/",
+      JSON.stringify(exOut.changes),
+    );
+    const take = box ? await gw.runTool(`cp -a ${box}/files/. . && cat probe_written.txt`) : null;
+    check(
+      /^written$/m.test(take?.mcpText ?? "") && existsSync(inTurn(ex.turn, "probe_written.txt")),
+      "the turn takes it with its own run, under AXIS",
+      String(take?.mcpText ?? "").slice(0, 300),
+    );
+
+    console.log("\n== 2b. A subagent that delegates in turn");
+    const nested = await gw.delegate(
+      "run the tests DELEGATE[[run the tests RUN<<echo deep > deep.txt && cat deep.txt>>]] TAKE",
+    );
+    check(nested.outcome === "answered" && nested.depth === 1, "level 1 answers", nested.text.split("\n")[0]);
+    const level1 = (() => {
+      try {
+        return JSON.parse(nested.answer);
+      } catch {
+        return null;
+      }
+    })();
+    const level2 = level1 ? answerOf(level1.delegated?.[0]?.text ?? "") : null;
+    check(
+      level2?.depth === 2 && /^deep$/m.test(level2.runs?.[0]?.text ?? "") && /\[exit 0\]/.test(level2.runs?.[0]?.text ?? ""),
+      "level 2 writes its file under AXIS",
+      JSON.stringify(level1?.delegated?.[0]?.text ?? nested.answer).slice(0, 400),
+    );
+    check(
+      /\[exit 0\]/.test(level1?.runs?.[0]?.text ?? ""),
+      "level 1 takes it with its own run",
+      JSON.stringify(level1?.runs ?? null).slice(0, 300),
+    );
+    check(
+      nested.changes?.added?.includes("deep.txt") && existsSync(inTurn(ex.turn, `${nested.changes.delivered}/files/deep.txt`)),
+      "it reaches the turn's inbox/ as level 1's change",
+      JSON.stringify(nested.changes),
+    );
+
+    console.log("\n== 2c. The broker's depth");
+    const deep = await gw.delegate("run the tests DELEGATE[[run the tests DELEGATE[[run the tests RUN<<echo three>>]]]]");
+    const deepTwo = (() => {
+      try {
+        return answerOf(JSON.parse(deep.answer).delegated[0].text);
+      } catch {
+        return null;
+      }
+    })();
+    const third = deepTwo?.delegated?.[0] ?? null;
+    check(
+      deepTwo?.tools?.includes("delegate") === true,
+      "level 2's gateway offers delegate (its env says three levels)",
+      JSON.stringify(deepTwo?.tools ?? deep.answer).slice(0, 300),
+    );
+    check(
+      third?.isError === true && /^delegate refused: subagent_depth: sub-agents may be 2 level\(s\) deep, and this one would be level 3/.test(third.text),
+      "the broker refuses level 3",
+      JSON.stringify(third),
+    );
 
     console.log("\n== 3. Revoking the delegating turn while the subagent works");
+    const starts = () => {
+      const dd = db();
+      try {
+        return dd.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.subagent.start'").get().n;
+      } finally {
+        dd.close();
+      }
+    };
+    const before = starts();
     const pending = gw.delegate("run the tests WAIT");
     const deadline = Date.now() + 20_000;
-    let started = null;
-    while (!started && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 100));
-      const dd = db();
-      started = dd.prepare("SELECT data FROM events WHERE event = 'axis.subagent.start' ORDER BY id DESC LIMIT 1").get();
-      dd.close();
-      if (started && JSON.parse(started.data).subagent.parent_lease_id !== ex.turn) started = null;
-    }
+    while (starts() === before && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
     retireLeaseCone(gw.sink, ex.turn);
     const revokedOut = await pending;
     check(revokedOut.outcome === "revoked", "the subagent is stopped when its turn is revoked", revokedOut.text);
@@ -240,23 +321,38 @@ async function main() {
     check(!existsSync(env.AUDIT_DB), "the gateways never opened a ledger of their own");
     const dl = db();
     const events = dl.prepare("SELECT event, COUNT(*) AS n FROM events WHERE event LIKE 'axis.subagent.%' GROUP BY event").all();
-    const tree = dl.prepare("SELECT lease_id, parent_lease_id, envelope, state FROM leases ORDER BY rowid").all();
+    const tree = dl.prepare("SELECT lease_id, parent_lease_id, envelope, state, subagent_depth FROM leases ORDER BY rowid").all();
     dl.close();
     const count = Object.fromEntries(events.map((e) => [e.event, e.n]));
-    check(count["axis.subagent.start"] === 3 && count["axis.subagent.end"] === 3, "three subagents started and ended", JSON.stringify(count));
+    check(
+      count["axis.subagent.start"] === 7 && count["axis.subagent.end"] === 7 && count["axis.subagent.refused"] === 1,
+      "seven subagents started and ended, one was refused",
+      JSON.stringify(count),
+    );
+    const byId = new Map(tree.map((r) => [r.lease_id, r]));
+    const subagentRows = tree.filter((r) => r.subagent_depth);
+    // A subagent's lease hangs off a turn, and that turn off the level above's lease (none at level 1).
+    const levelAbove = (r) => byId.get(byId.get(r.parent_lease_id)?.parent_lease_id)?.subagent_depth ?? 0;
+    check(subagentRows.length === 7 && subagentRows.every((r) => r.state === "DRAINING"), "every subagent's lease is revoked");
+    check(
+      subagentRows.every((r) => levelAbove(r) === r.subagent_depth - 1),
+      "each level is under the own turn of the level above",
+      JSON.stringify(subagentRows.map((r) => [r.subagent_depth, levelAbove(r)])),
+    );
     const names = new Map([
       [ro.turn, "parent turn 1"],
-      [roOut.lease, "readonly subagent"],
       [ex.turn, "parent turn 2"],
-      [exOut.lease, "execlocal subagent"],
-      [revokedOut.lease, "revoked subagent"],
     ]);
-    const subagents = new Set([roOut.lease, exOut.lease, revokedOut.lease]);
     console.log("\n  lease tree (broker ledger):");
     const print = (row, depth) => {
-      const kind = subagents.has(row.parent_lease_id) ? "its own turn" : "catalog child";
+      const above = byId.get(row.parent_lease_id);
+      const kind = row.subagent_depth
+        ? `subagent, level ${row.subagent_depth}`
+        : above?.subagent_depth
+          ? "its own turn"
+          : "catalog child";
       const label = `${"  ".repeat(depth)}${row.parent_lease_id ? names.get(row.lease_id) ?? kind : "work-root"}`;
-      console.log(`    ${label.padEnd(26)} ${row.lease_id}  ${String(row.envelope ?? "-").padEnd(12)} ${row.state}`);
+      console.log(`    ${label.padEnd(30)} ${row.lease_id}  ${String(row.envelope ?? "-").padEnd(12)} ${row.state}`);
       for (const child of tree.filter((r) => r.parent_lease_id === row.lease_id)) print(child, depth + 1);
     };
     for (const root of tree.filter((r) => !r.parent_lease_id)) print(root, 0);

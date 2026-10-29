@@ -693,24 +693,36 @@ lease (`gateway/subagent.js`), on the delegating session at its turn's lease;
 one `refused` row per call that did not. `subagent` carries:
 
 - **start:** the subagent's `session` and `lease_id`, its `parent_lease_id`
-  (the turn), `proposed` (the `envelope`, `category` and `approval` its task
-  was classified as), the granted `envelope`, `held` (WriteCapable without an
-  approver), `capped` (narrowed to the turn's envelope), `egress`, `axis`,
-  `task_digest`, `task_chars`, the call's `tool_use_id`, `inherited_taint`
-  (the delegating session's `taint_id`, or `null`), and the `harness`'s name.
-- **end:** `session`, `lease_id`, `outcome` (`answered` \| `failed` \|
-  `timed_out` \| `revoked` \| `harness_failed`), `exit_code`, `signal`,
-  `duration_ms`, `tool_calls` (the subagent's `run` calls), `answer_digest`,
-  `answer_chars`, `truncated`, `tainted` (the reasons its own reads tainted it,
-  which taint the delegating session too), `revoked` (how many of its leases
-  were revoked when it ended), `error`.
-- **refused:** `reason` (`empty_task`, `no_turn`, `parent_not_synced`,
-  `consult_veto`, or the mint's code), `task_digest`, `tool_use_id`.
+  (the turn), `depth` (its level: 1 under a top-level turn), `root_session`
+  (the top-level session of its tree), `proposed` (the `envelope`, `category`
+  and `approval` its task was classified as), the granted `envelope`, `held`
+  (WriteCapable without an approver), `capped` (narrowed to the turn's
+  envelope), `egress`, `axis`, `task_digest`, `task_chars`, the call's
+  `tool_use_id`, `inherited_taint` (the delegating session's `taint_id`, or
+  `null`), the `harness`'s name, `timeout_ms` and `deadline_ms` (epoch ms).
+- **end:** `session`, `lease_id`, `depth`, `outcome` (`answered` \| `failed` \|
+  `timed_out` \| `revoked` \| `cancelled` \| `stopped` (the delegating session
+  ended) \| `harness_failed`), `exit_code`, `signal`, `duration_ms`,
+  `tool_calls` (the subagent's `run` calls), `answer_digest`, `answer_chars`,
+  `truncated`, `tainted` (the reasons its own reads tainted it, which taint the
+  delegating session too), `revoked` (how many of its leases were revoked when
+  it ended), `changes` (`null`, or the counts `added`, `modified`, `deleted`,
+  `delivered` (the turn's `inbox/subagent-<id>`), `files_included`, `bytes`
+  and `changed_here_too`: the changed paths the turn changed too meanwhile),
+  `error`.
+- **refused:** `reason` (`empty_task`, `no_turn`, `session_ending`,
+  `no_time_left`, `parent_not_synced`, `consult_veto`, `subagent_depth`,
+  `subagent_fanout`, `subagent_limit`, or the mint's code), `task_digest`,
+  `tool_use_id`, and for the limits `depth` and `limits` (`depth`,
+  `children`, `live`).
 
 The subagent's own rows (`axis.session_start`, its turns' `llm.request` and
 `axis.toolcall`) are under its own `session` and its own leases, which hang
-off the delegating turn's (CAMPAIGN_JOIN.md). A subagent whose delegating
-session was tainted starts tainted: its first `axis.taint` row has `reasons`
+off the delegating turn's (CAMPAIGN_JOIN.md). A subagent's lease has
+`subagent_depth` in `leases`; no other lease does. A subagent's own
+subagents' rows are its gateway's: `session` is the subagent's, and
+`root_session` the top-level one. A subagent whose delegating session was
+tainted starts tainted: its first `axis.taint` row has `reasons`
 `["inherited"]` and `inherited_from`, the delegating session. Never the task
 or the answer.
 

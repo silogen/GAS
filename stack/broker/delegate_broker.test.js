@@ -93,3 +93,53 @@ test("through the broker process, delegate mints the subagent's lease under the 
   assert.deepEqual(subagent, ["axis.subagent.start", "axis.subagent.end"]);
   assert.equal(existsSync(env.AUDIT_DB), false, "neither gateway opened a ledger of its own");
 });
+
+test("through the broker process, the broker's own subagent limits hold whatever a gateway's env says", async (t) => {
+  const broker = await startBrokerProcess(t, { GAS_DELEGATE_DEPTH: "1" });
+  const dir = await mkdtemp(join(tmpdir(), "delegate-broker-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const up = await startUpstream();
+  t.after(() => up.server.close());
+  const gw = createUnifiedGateway({
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME ?? dir,
+      GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+      AUDIT_DB: join(dir, "gateway", "audit.db"),
+      GAS_POLICY_AUTHORITY: "none",
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: "gw-parent",
+      AXIS_USER: "alice",
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "keyword",
+      LEMON_UPSTREAM: up.url,
+      LEMON_TRANSLATE_LOCAL: "0",
+      DEVICE_SAMPLE_INTERVAL_MS: "0",
+      GAS_DELEGATE: "on",
+      GAS_DELEGATE_HARNESS: HARNESS,
+      GAS_DELEGATE_DEPTH: "3",
+    },
+    exec: echoExec,
+  });
+  t.after(() => gw.close());
+  await gw.classifyRequest({ messages: [{ role: "user", content: "run the tests" }] });
+  await gw.runTool("pytest -q");
+
+  const out = await gw.delegate("run the tests DELEGATE[[run the tests RUN<<pytest -q>>]]");
+  assert.equal(out.outcome, "answered", out.text);
+  const one = JSON.parse(out.answer);
+  assert.ok(one.tools.includes("delegate"), "the gateway's env offers it");
+  assert.equal(one.delegated[0].isError, true);
+  assert.match(one.delegated[0].text, /^delegate refused: subagent_depth: sub-agents may be 1 level\(s\) deep, and this one would be level 2\./);
+
+  const db = broker.db();
+  const depth = db.prepare("SELECT subagent_depth FROM leases WHERE lease_id = ?").get(out.lease).subagent_depth;
+  const refused = db
+    .prepare("SELECT data FROM events WHERE event = 'axis.subagent.refused'")
+    .all()
+    .map((r) => JSON.parse(r.data).subagent);
+  db.close();
+  assert.equal(depth, 1);
+  assert.deepEqual(refused.map((r) => [r.reason, r.depth, r.limits.depth]), [["subagent_depth", 2, 1]]);
+});

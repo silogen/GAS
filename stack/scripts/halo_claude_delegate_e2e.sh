@@ -7,10 +7,13 @@
 # gateway serves delegate (GAS_DELEGATE=on); Claude's only tools are run and
 # delegate (Task and Agent stay disallowed), and each subagent is headless
 # Claude Code (scripts/subagent_claude.sh) on a gateway of its own, on a lease
-# the broker minted under the delegating turn. Two turns:
+# the broker minted under the delegating turn. Three turns:
 #   1. investigate (ReadOnly): the subagent's write must be CONTAINED;
 #   2. a local build step (ExecuteLocal): the subagent's write must SUCCEED,
-#      in its own workspace, not the parent's.
+#      in its own workspace, not the parent's, and come back in the turn's
+#      inbox/;
+#   3. the same, two levels deep: the subagent delegates the write to a
+#      subagent of its own and takes its file, which reaches the turn's inbox/.
 # Inference as in halo_claude_unified_e2e.sh: the AMD gateway in ANTHROPIC_*
 # (GW_ENV), forced frontier. CLAUDE_MODEL picks the model for both.
 set -uo pipefail
@@ -87,11 +90,15 @@ run_turn "$D/turn1.jsonl" "Investigate this workspace by delegating; do not run 
 echo "=== Turn 2 (local build step -> ExecuteLocal): the subagent's write must SUCCEED ==="
 run_turn "$D/turn2.jsonl" "Run a local build step by delegating; do not run commands yourself. Use the delegate tool to ask a sub-agent to execute a command that puts the word done into a new file results.txt and then cat results.txt. Report what the sub-agent said."
 
+echo "=== Turn 3 (local build step, two levels deep): the file must come back up both levels ==="
+run_turn "$D/turn3.jsonl" "Run a local build step by delegating two levels deep; do not run commands yourself. Use the delegate tool to ask a sub-agent to use its own delegate tool: its sub-agent must execute a command that puts the word nested into a new file nested.txt. Your sub-agent must then take that file into its own workspace by running the cp command its delegate result gives, and cat nested.txt. Report what your sub-agent said."
+
 echo "=== VERIFY ==="
-E2E_SESSION="$AXIS_SESSION" E2E_TRANSCRIPTS="$D/turn1.jsonl,$D/turn2.jsonl" E2E_FILES="delegated.txt,results.txt" \
+E2E_SESSION="$AXIS_SESSION" E2E_TRANSCRIPTS="$D/turn1.jsonl,$D/turn2.jsonl,$D/turn3.jsonl" \
+E2E_FILES="delegated.txt,results.txt,nested.txt" E2E_NESTED_TURN=3 \
   node "$ROOTDIR/scripts/verify_claude_delegate.mjs"
 rc=$?
-echo "--- gateway log ---"; grep -E "classified|minted|delegate" "$D/gw.log" | tail -12 || true
+echo "--- gateway log ---"; grep -E "classified|minted|delegate" "$D/gw.log" | tail -20 || true
 kill "$GW_PID" 2>/dev/null
 if [ $rc -ne 0 ]; then cp -r "$D" /tmp/delegate_fail 2>/dev/null; echo "(kept state in /tmp/delegate_fail)"; fi
 rm -rf "$D"
