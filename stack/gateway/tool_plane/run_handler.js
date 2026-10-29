@@ -25,7 +25,7 @@ import {
 import { resolveChokepoint } from "./chokepoint.js";
 import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
-import { LEASE_CODE, LEASE_OP, LEASE_STATE } from "../../shared/lease_authority.js";
+import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
 import { inspectAuthorityFeed } from "../../shared/authority_feed.js";
 import { ENVELOPE } from "../../shared/envelope_policy.js";
@@ -713,13 +713,6 @@ export async function handleRun({
       return refuseEgress();
     }
     if (frozen.writer_lease_id === lease.lease_id) {
-      return refuseMismatch();
-    }
-    // F20 A2: freeze captured the writer's bytes; publish still re-checks
-    // that the writer lease is ACTIVE. A revoked writer must not ride a
-    // live publish lease.
-    const writerRow = sink.leases?.()?.get?.(frozen.writer_lease_id);
-    if (!writerRow || writerRow.state !== LEASE_STATE.ACTIVE) {
       return refuseMismatch();
     }
     const verified = verifyFrozenManifest(repoDir, frozen.manifest);

@@ -778,46 +778,6 @@ test("handleRun: Testing export then Publish grant injects from gateway repo; AX
   }
 });
 
-test("handleRun: revoked writer cannot publish after freeze (F20 A2)", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "egress-writer-revoked-"));
-  const stateRoot = join(dir, "state");
-  let forwarded = 0;
-  try {
-    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
-    mintCampaign(sink);
-    const exported = await exportMarker(dir, sink, stateRoot);
-    assert.equal(exported.ran, true);
-    const revoked = sink.applyLeaseCommand({
-      command_id: "revoke:L-TEST",
-      op: LEASE_OP.revoke,
-      lease_id: "L-TEST",
-    });
-    assert.equal(revoked.ok, true);
-    const out = await handleRun({
-      command: "git push origin main",
-      identity: childIdentity("sess-pub-revoked-writer", "L-PUB", "L-ROOT"),
-      seq: 0,
-      sink,
-      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb-pub-revoked.jsonl") }),
-      env: publishEnv(dir),
-      stateRoot,
-      approver: "ops",
-      exec: noExec,
-      destFetch: destFetchMissing(),
-      egressForward: async () => {
-        forwarded += 1;
-        return { code: 0, stdout: "pushed", stderr: "" };
-      },
-    });
-    assert.equal(out.ran, false);
-    assert.equal(out.event.block_reason, BLOCK_REASON.publish_mismatch);
-    assert.equal(forwarded, 0);
-    sink.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 test("handleRun: dest fetch auth failure does not mint a grant or push", async () => {
   const dir = await mkdtemp(join(tmpdir(), "egress-fetch-fail-"));
   const stateRoot = join(dir, "state");

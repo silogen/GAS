@@ -86,13 +86,23 @@ test("a tampered policy file fails the digest gate (H0 per policy)", async () =>
   }
 });
 
+// Not a sandbox policy: the outer wrap of a host harness (HARNESS_IN_VM=0).
+const HOST_WRAP = "axis-policy-agent-host.yaml";
+
 test("no Halo policy opens the sandbox's network", async () => {
-  const files = (await readdir(HALO)).filter((f) => /^axis-policy-.*\.ya?ml$/.test(f));
+  const files = (await readdir(HALO)).filter((f) => /^axis-policy-.*\.ya?ml$/.test(f) && f !== HOST_WRAP);
   assert.ok(files.length >= 3);
   for (const f of files) {
     const doc = parseYaml(await readFile(join(HALO, f), "utf8"));
     assert.equal(doc?.network?.mode, "block", `${f} network.mode`);
   }
+});
+
+test("the host harness wrap reaches the gateway on loopback and nothing else", async () => {
+  const doc = parseYaml(await readFile(join(HALO, HOST_WRAP), "utf8"));
+  assert.equal(doc?.network?.mode, "proxy");
+  const endpoints = (doc.network.policies ?? []).flatMap((p) => p.endpoints ?? []);
+  assert.deepEqual(endpoints, [{ host: "127.0.0.1", port: 13400 }]);
 });
 
 test("a lease with an egress claim runs under its envelope's policy, network blocked", () => {
