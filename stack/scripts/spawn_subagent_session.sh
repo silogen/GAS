@@ -7,7 +7,8 @@
 #
 # A subagent is a delegated unit of work, so it gets its OWN lease — a child
 # under the parent turn/root lease — and runs under its OWN envelope policy,
-# never wider than the lease it is minted under.
+# never wider than the lease it is minted under. Its turns are minted under its
+# lease, so they are never wider either, and revoking the parent ends them too.
 # Because the governed agent's Task/Agent tool is disabled, subagents are spawned
 # by the harness, not by the model: this helper mints the child lease (broker-
 # mediated) and exports the child lease triple so a fresh connector process acts

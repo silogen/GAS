@@ -588,7 +588,8 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
 }
 
 /**
- * Mint the per-turn child lease under the durable work-root. The proxy PROPOSES
+ * Mint the per-turn child lease under `parent_lease_id` (the lease the session
+ * presented, a subagent's own) or else the durable work-root. The proxy PROPOSES
  * the envelope (an EVENTS-plane row); this is the only place it becomes STATE —
  * the broker GRANTS, and it derives the approval requirement from the ENVELOPE
  * itself (it does NOT trust the proposal plane's `approval` field): WriteCapable
@@ -599,8 +600,8 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
  * never trusted. A
  * revoked/draining root makes the mint fail parent_not_active (the cascade),
  * which holds the turn. A child of a lease that has an envelope (a subagent
- * under its turn) gets at most that envelope, and no egress or AXIS
- * capabilities when it is narrowed (`capped`).
+ * under its turn, a subagent's turn under the subagent) gets at most that
+ * envelope, and no egress or AXIS capabilities when it is narrowed (`capped`).
  *
  * @returns {{minted:boolean, held:boolean, capped?:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
  *   null when the sink is not a ledger (unit-test memSink).

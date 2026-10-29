@@ -4,7 +4,8 @@
 
 // Per-turn child lease over the ledger seam: the proxy proposes an envelope for
 // a turn (an llm.turn_classified row), the connector's broker mints a child
-// under the work-root at that envelope, and the acting lease switches to it.
+// under the work-root (a subagent's under its own lease) at that envelope, and
+// the acting lease switches to it.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -17,7 +18,7 @@ import { SessionIdentity } from "../identity.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { commitCatalogChildren, commitLineageStart, commitTurnChild } from "../broker.js";
+import { commitCatalogChildren, commitLineageStart, commitTurnChild, retireLeaseCone } from "../broker.js";
 import { mintTurnChild } from "../turn_lease.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { selectPolicyForLease, verifyEnvelopePolicyDigest } from "../../../shared/envelope_policy.js";
@@ -164,6 +165,46 @@ test("a child is never wider than the lease it is minted under; under the work-r
     const narrower = commitTurnChild(sink, { identity, envelope: "ReadOnly", parent_lease_id });
     assert.equal(narrower.capped, false);
     assert.equal(narrower.lease.envelope, "ReadOnly");
+  });
+});
+
+test("a subagent's turns are minted under its own lease: never wider than it, and revoked with its parent turn", async () => {
+  await withRoot(async ({ sink, fallback, identity, root }) => {
+    classify(sink, { session: "turn-sess", turn: 1, envelope: "ExecuteLocal", category: "Testing" });
+    const parentTurn = mintTurnChild({ sink, identity, turn: 1, env: {} }).lease;
+    assert.equal(parentTurn.parent_lease_id, root, "a top-level session's turn is under its work-root");
+    const subagent = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", parent_lease_id: parentTurn.lease_id }).lease;
+    const sub = new SessionIdentity({
+      AXIS_SESSION: "sub-sess",
+      AXIS_USER: "alice",
+      AXIS_LEASE_ID: subagent.lease_id,
+      AXIS_PARENT_LEASE_ID: parentTurn.lease_id,
+      AXIS_CAMPAIGN_ID: root,
+    });
+    assert.equal(commitLineageStart(sink, { identity: sub, env: {} }).ok, true);
+
+    classify(sink, { session: "sub-sess", turn: 1, envelope: "ReadOnly", category: "Investigation" });
+    const narrower = mintTurnChild({ sink, identity: sub, turn: 1, env: {} });
+    assert.equal(narrower.lease.parent_lease_id, subagent.lease_id);
+    assert.equal(narrower.envelope, "ReadOnly");
+
+    const github = [{ audience: "github", scopes: ["repo.push"] }];
+    classify(sink, {
+      session: "sub-sess", turn: 2, envelope: "WriteCapable", category: "Remediation", approval: "require_approval", egress: github,
+    });
+    const wider = mintTurnChild({ sink, identity: sub, turn: 2, env: {}, approver: "ops" });
+    assert.equal(wider.lease.parent_lease_id, subagent.lease_id, "under the subagent's lease, not its previous turn");
+    assert.equal(wider.envelope, "ExecuteLocal");
+    assert.deepEqual(wider.lease.egress, []);
+    assert.equal(sub.lineage.envelope, "ExecuteLocal");
+    assert.equal(sub.lineage.campaign_id, root);
+
+    assert.ok(retireLeaseCone(sink, parentTurn.lease_id).includes(wider.lease.lease_id));
+    const out = await handleRun({
+      command: "echo hi", identity: sub.forCall(), seq: 0, sink, fallback, env: { AUDIT_REQUIRED: "1" }, exec: okExec,
+    });
+    assert.equal(out.ran, false);
+    assert.equal(out.event.admission.reason, "lease_revoked");
   });
 });
 
