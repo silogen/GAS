@@ -146,7 +146,6 @@ export function productionGuard(env = process.env) {
     reasons.push("GAS_BROKER_SOCKET unset");
   }
   reasons.push(...consultReasons(env));
-  reasons.push(...ledgerReasons(env));
 
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   const pin = verifyCatalogPin(catalogPath, { required: true });
@@ -178,4 +177,15 @@ export function assertProductionReady(env = process.env) {
   const g = productionGuard(env);
   if (g.ok) return g;
   throw new Error(`GAS_PROFILE=production refused: ${g.reasons.join("; ")}`);
+}
+
+/**
+ * The broker is the ledger's only writer, so the ledger's checkpoints and
+ * witness are its production requirements, not the gateway's.
+ * @returns {{ ok: boolean, reasons: string[] }}
+ */
+export function brokerProductionGuard(env = process.env) {
+  if (!isProduction(env)) return { ok: true, reasons: [] };
+  const reasons = ledgerReasons(env);
+  return { ok: reasons.length === 0, reasons };
 }

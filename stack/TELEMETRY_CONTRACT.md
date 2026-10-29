@@ -1438,8 +1438,11 @@ running as the desk user cannot open or change any of it. Readers get
 `LEDGER_SNAPSHOT_DIR/audit.db`, a consistent copy in rollback-journal mode
 written after a checkpoint at most once per `LEDGER_SNAPSHOT_INTERVAL_MS` and
 after every stop. A ledger moved to a new writer (`promote_ledger.sh`, freeze
-§8.6) leaves a tombstone at its old path; a sink refuses to open it and a
-gateway refuses to start on it.
+§8.6) leaves a tombstone at its old path; a sink refuses to open it and its
+writer (the broker, or a gateway on its own ledger) refuses to start on it.
+That writer runs the STATE check at open and the checkpoints; a gateway with
+`GAS_BROKER_SOCKET` runs neither, and the broker cannot be asked by a client
+to write an `axis.ledger.*` event.
 
 What this does not cover yet: rows written since the last checkpoint that left
 the desk, a live writer recording false history going forward (writer ≠ signer,

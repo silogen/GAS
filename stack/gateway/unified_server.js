@@ -70,7 +70,7 @@ import {
 } from "./tool_plane/catalog_session.js";
 import { assertPlatformReady, assertProductionReady, verifyCatalogPin, isProduction } from "../shared/gas_profile.js";
 import { enforceLayout } from "../shared/gas_layout.js";
-import { ledgerCheckpointsFromEnv } from "../shared/ledger_checkpoint.js";
+import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
@@ -167,22 +167,21 @@ export function createUnifiedGateway({
       standingIntent.join(","),
     );
   }
-  // The ledger's STATE must agree with its authority log before anything is
-  // admitted on it. Production refuses to start; dev logs and refuses per lease.
-  const integrity = sink.integrity?.() ?? { ok: true };
-  if (!integrity.ok) {
-    const msg = `ledger integrity: ${integrity.broken || integrity.mismatches.map((m) => `${m.lease_id || m.command_id} ${m.field}`).join(", ")}`;
-    if (isProduction(env)) throw new Error(msg);
-    log(msg);
+  // A brokered gateway never opens the ledger; the broker, its only writer,
+  // runs these checks and its checkpoints.
+  let ledger = { checkpointer: null, ready: Promise.resolve(null) };
+  if (!sink.brokerRemote) {
+    ledger = startLedgerChecks({
+      sink,
+      env,
+      log: (m) => log(`ledger: ${m}`),
+      emit: (event, fields) =>
+        sink.emit({ event, time: Date.now() / 1000, identity: identity.identityBlock?.() ?? null, ...fields }),
+      production: isProduction(env),
+    });
+  } else if (String(env.LEDGER_SIGNER || "").trim()) {
+    log("ledger: LEDGER_SIGNER is set but the broker checkpoints this ledger; ignored here");
   }
-  const ledger = ledgerCheckpointsFromEnv({
-    sink,
-    env,
-    log: (m) => log(`ledger: ${m}`),
-    emit: (event, fields) =>
-      sink.emit({ event, time: Date.now() / 1000, identity: identity.identityBlock?.() ?? null, ...fields }),
-    enforce: isProduction(env),
-  });
   let gatewayCatalog = null;
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   try {

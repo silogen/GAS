@@ -81,6 +81,9 @@
 #   LEDGER_ROLLBACK_OVERRIDE  -            start despite a rollback/fork (reason is recorded)
 #   LEDGER_SNAPSHOT_DIR   (unset)          read-only ledger copies for auditors, refreshed
 #                                          after checkpoints (LEDGER_SNAPSHOT_INTERVAL_MS 900000)
+#                                          LEDGER_* apply to whoever writes the ledger: this
+#                                          gateway on its own AUDIT_DB, or with GAS_BROKER_SOCKET
+#                                          the broker (broker/brokerd.mjs), and then not here
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
 #                                          :13400. Set 0 to keep TCP (older Halo e2e).

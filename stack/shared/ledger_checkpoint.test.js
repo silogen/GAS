@@ -19,7 +19,8 @@ import Database from "better-sqlite3";
 import { SqliteSink } from "./sqlite_sink.js";
 import { LEASE_OP } from "./lease_authority.js";
 import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
-import { WitnessClient, auditLedger, checkpointBytes } from "./ledger_checkpoint.js";
+import { WitnessClient, auditLedger, checkpointBytes, startLedgerChecks } from "./ledger_checkpoint.js";
+import { writeTombstone } from "./ledger_tombstone.js";
 import { WitnessStore } from "../witness/store.js";
 import { checkSilence, enroll } from "../witness/core.js";
 import { createWitness } from "../witness/witnessd.mjs";
@@ -85,6 +86,38 @@ async function withWorld(fn) {
 function work(sink, n = 3, tag = "w") {
   for (let i = 0; i < n; i += 1) sink.emit({ event: "axis.toolcall", time: Date.now() / 1000, note: `${tag}-${i}` });
 }
+
+test("the writer's start checks: a moved ledger and, in production, an edited one are refused", async () => {
+  await withWorld(async (world) => {
+    const movedPath = join(world.dir, "moved.db");
+    writeTombstone(movedPath, { moved_to: "/var/lib/gas-broker/audit.db", at: 1, by: "test" });
+    const moved = new SqliteSink({ dbPath: movedPath });
+    try {
+      assert.throws(() => startLedgerChecks({ sink: moved }), /moved to \/var\/lib\/gas-broker\/audit\.db/);
+    } finally {
+      moved.close();
+    }
+
+    const first = new SqliteSink({ dbPath: world.dbPath });
+    first.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    first.close();
+    const db = new Database(world.dbPath);
+    db.prepare("UPDATE leases SET envelope = 'WriteCapable' WHERE lease_id = 'R'").run();
+    db.close();
+    const env = { LEDGER_SIGNER: "software", LEDGER_SIGNING_KEY_FILE: join(world.dir, "desk.key") };
+    const edited = new SqliteSink({ dbPath: world.dbPath });
+    try {
+      assert.throws(() => startLedgerChecks({ sink: edited, env, production: true }), /ledger integrity: R envelope/);
+      const logged = [];
+      const dev = startLedgerChecks({ sink: edited, env, log: (m) => logged.push(m) });
+      assert.ok(logged.includes("integrity: R envelope"));
+      await dev.ready;
+      assert.equal((await dev.checkpointer.stop("stop")).reason, "stop");
+    } finally {
+      edited.close();
+    }
+  });
+});
 
 test("checkpoints are witnessed, cosigned, and pending ones drain after IT enrolls", async () => {
   await withWorld(async (w) => {

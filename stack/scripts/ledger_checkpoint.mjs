@@ -12,7 +12,7 @@
 //   ledger_checkpoint.mjs verify      recompute every log from its rows and compare with the last
 //                                     local checkpoint and the witness's latest; exit 1 on any difference
 //
-// AUDIT_DB (or --db) is the ledger; LEDGER_WITNESS_URL (or --witness) the witness.
+// --db, BROKER_AUDIT_DB or AUDIT_DB is the ledger; LEDGER_WITNESS_URL (or --witness) the witness.
 //
 // A snapshot (LEDGER_SNAPSHOT_DIR: marked snapshot_at, or any copy in rollback-
 // journal mode, which a live ledger never is) lags the witness by design. For
@@ -32,7 +32,7 @@ const { values: opts, positionals } = parseArgs({
   allowPositionals: true,
   options: { db: { type: "string" }, witness: { type: "string" } },
 });
-const dbPath = opts.db || process.env.AUDIT_DB || "./audit.db";
+const dbPath = opts.db || process.env.BROKER_AUDIT_DB || process.env.AUDIT_DB || "./audit.db";
 const witnessUrl = opts.witness || process.env.LEDGER_WITNESS_URL || "";
 const say = (o) => process.stdout.write(`${typeof o === "string" ? o : JSON.stringify(o, null, 2)}\n`);
 

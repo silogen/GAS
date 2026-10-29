@@ -701,4 +701,22 @@ export function ledgerCheckpointsFromEnv({ sink, env = process.env, log = () => 
   return { checkpointer, ready };
 }
 
+/**
+ * What the ledger's writer (the broker, or a gateway on its own ledger) runs
+ * before it serves: refuse a ledger that moved to another writer, check STATE
+ * against the authority log (production refuses on a mismatch; otherwise each
+ * mismatching row refuses on its own), then start checkpoints. Returns
+ * ledgerCheckpointsFromEnv's { checkpointer, ready }.
+ */
+export function startLedgerChecks({ sink, env = process.env, log = () => {}, emit = () => {}, production = false }) {
+  if (sink.moved?.()) throw new Error(sink.health().lastError);
+  const integrity = sink.integrity?.() ?? { ok: true };
+  if (!integrity.ok) {
+    const what = integrity.broken || integrity.mismatches.map((m) => `${m.lease_id || m.command_id} ${m.field}`).join(", ");
+    if (production) throw new Error(`ledger integrity: ${what}`);
+    log(`integrity: ${what}`);
+  }
+  return ledgerCheckpointsFromEnv({ sink, env, log, emit, enforce: production });
+}
+
 export { verifySignature };

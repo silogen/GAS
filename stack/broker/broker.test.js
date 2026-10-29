@@ -7,12 +7,15 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 
 import { RemoteLedger, verifyBrokerSocket } from "./client.js";
+import { startBroker as startBrokerHere } from "./server.js";
 import { startBrokerProcess as startBroker } from "./test_support.js";
+import { writeSoftwareKey } from "../shared/ledger_signer.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
   commitHarnessStart,
@@ -343,6 +346,37 @@ test("a grant or an export the broker did not admit a run for is refused", async
   assert.equal(forged.ok, false);
   assert.equal(forged.reason, "grant_not_admitted");
   assert.equal(sink.ok(), true);
+});
+
+test("in production the broker refuses to start without TPM-signed checkpoints and a witness", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-prod-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await assert.rejects(
+    startBrokerHere({ dbPath: join(dir, "audit.db"), gatewaySocket: join(dir, "gateway.sock"), env: { GAS_PROFILE: "production" } }),
+    /production refused: .*LEDGER_SIGNER must be tpm/,
+  );
+  assert.equal(existsSync(join(dir, "audit.db")), false, "refused before the ledger is opened");
+});
+
+test("the broker checkpoints the ledger it writes, from start to stop", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-cp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "desk.key");
+  writeSoftwareKey(keyFile);
+  const broker = await startBrokerHere({
+    dbPath: join(dir, "audit.db"),
+    gatewaySocket: join(dir, "gateway.sock"),
+    env: { LEDGER_SIGNER: "software", LEDGER_SIGNING_KEY_FILE: keyFile },
+  });
+  assert.ok(broker.checkpointer);
+  await broker.close();
+  const db = new Database(join(dir, "audit.db"), { readonly: true });
+  const reasons = db
+    .prepare("SELECT body FROM ledger_checkpoints ORDER BY seq")
+    .all()
+    .map((r) => JSON.parse(r.body).reason);
+  db.close();
+  assert.deepEqual([reasons[0], reasons.at(-1)], ["start", "stop"]);
 });
 
 test("verifyBrokerSocket wants the broker's uid on the socket and its directory", { skip: process.platform === "win32" }, async (t) => {

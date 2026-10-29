@@ -41,8 +41,9 @@ the gateway's own account; then only root on the desk can.
 
 ## Roles
 
-- **The desk** runs the gateway. It owns the TPM key and signs checkpoints. It
-  cannot enroll its own key.
+- **The desk** runs the ledger's writer: the broker (`broker/brokerd.mjs`) in
+  the installed services, or a gateway on its own ledger. The writer owns the
+  TPM key and signs checkpoints. It cannot enroll its own key.
 - **IT** runs the witness on another host and decides which key may sign for
   which ledger. Anyone IT trusts can run it; it holds no content.
 
@@ -85,7 +86,8 @@ sudo bash platforms/halo/install_ledger_key.sh $USER      # TPM key, /etc/gas/le
 AUDIT_DB=<the ledger> node scripts/ledger_checkpoint.mjs id   # the ledger id IT enrolls
 ```
 
-Send `ledger-key.pub.pem` and the ledger id to IT. Then start the gateway with:
+Send `ledger-key.pub.pem` and the ledger id to IT. Then start the ledger's
+writer with:
 
 ```bash
 export LEDGER_SIGNER=tpm LEDGER_TPM_HANDLE=0x81010021 \
@@ -96,9 +98,11 @@ export LEDGER_SIGNER=tpm LEDGER_TPM_HANDLE=0x81010021 \
 `GAS_PROFILE=production` refuses to start without the TPM signer and a witness
 URL, refuses a ledger whose STATE disagrees with its authority log, and
 refuses a ledger older than what the witness holds (`LEDGER_ROLLBACK_OVERRIDE=<reason>`
-starts it anyway and records the reason). Before a laptop sleeps,
-`kill -USR2 <gateway pid>` writes a suspend checkpoint so the silence that
-follows is expected; a systemd sleep hook can send it.
+starts it anyway and records the reason). A gateway that reaches the ledger
+through the broker (`GAS_BROKER_SOCKET`) checkpoints nothing and ignores
+`LEDGER_*`. Before a laptop sleeps, `kill -USR2 <writer pid>` writes a
+suspend checkpoint so the silence that follows is expected; a systemd sleep
+hook can send it.
 
 `node scripts/ledger_checkpoint.mjs status` shows the last checkpoint, what the
 witness acknowledged, and STATE vs the authority log. `verify` recomputes every
@@ -122,7 +126,7 @@ gateway's account; `--promote` moves the ledger itself without changing its id.
 | `unknown_key` / `revoked_key` | Signed with a key not enrolled, or revoked | Confirm with the desk owner before enrolling anything |
 | `bad_signature` / `malformed` | Not a valid checkpoint | Someone other than the desk is talking to the witness |
 | `not_enrolled` | A ledger IT has not enrolled | Enroll it, or ignore a test ledger |
-| `silence` | No checkpoint for `WITNESS_MAX_SILENCE_S`, last one not stop/suspend | Gateway killed, box off the network, or checkpointing stopped |
+| `silence` | No checkpoint for `WITNESS_MAX_SILENCE_S`, last one not stop/suspend | The ledger's writer killed, box off the network, or checkpointing stopped |
 
 ## Protocol
 
