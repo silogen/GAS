@@ -49,7 +49,7 @@ import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 
 await applyUpstreamTimeout();
@@ -93,6 +93,7 @@ export function createInferenceProxy({
   harnessOf = null,
   harnessInVm = false,
 } = {}) {
+  assertSessionSeam(env);
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),

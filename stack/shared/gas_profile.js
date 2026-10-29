@@ -150,6 +150,27 @@ export function platformGuard(env = process.env, platform = process.platform) {
   return { ok: reasons.length === 0, reasons };
 }
 
+/**
+ * The inference plane files its rows under LLM_SESSION, else AXIS_SESSION,
+ * else an id of its own; only an id the tool plane shares correlates the two
+ * planes' rows and turns. Production requires AXIS_SESSION, and an
+ * LLM_SESSION, when set, equal to it. The unified gateway sets both itself.
+ * @returns {string[]}
+ */
+export function sessionSeamReasons(env = process.env) {
+  if (!isProduction(env)) return [];
+  const axis = String(env.AXIS_SESSION || "").trim();
+  const llm = String(env.LLM_SESSION || "").trim();
+  if (!axis) return ["AXIS_SESSION unset: the inference plane would file its rows under a session of its own"];
+  if (llm && llm !== axis) return ["LLM_SESSION differs from AXIS_SESSION: the two planes' rows would not correlate"];
+  return [];
+}
+
+export function assertSessionSeam(env = process.env) {
+  const reasons = sessionSeamReasons(env);
+  if (reasons.length) throw new Error(`GAS_PROFILE=production refused: ${reasons.join("; ")}`);
+}
+
 export function assertPlatformReady(env = process.env, platform = process.platform) {
   const g = platformGuard(env, platform);
   if (g.ok) return g;
