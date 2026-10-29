@@ -17,6 +17,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
+import { COMPACTION_INSTRUCTION } from "./inference_plane/anthropic.js";
 import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 import { lineageReport } from "../shared/lineage_report.js";
 
@@ -102,4 +103,58 @@ test("one turn links by key from the prompt to the next call", async () => {
       db.close();
     }
   }, { commands: ["echo one", "echo two"] });
+});
+
+// The requests Claude Code 2.1.121 sent on Halo around a compaction: three
+// calls, an automatic compaction, the summary it continued from, a /compact,
+// and the user's next prompt.
+const REMINDER = { type: "text", text: "<system-reminder>As you answer the user's questions, you can use the following context.</system-reminder>" };
+const ASK = { type: "text", text: `${COMPACTION_INSTRUCTION} tools. Your task is to create a detailed summary of the conversation so far.` };
+const prompt = (text) => ({ role: "user", content: [REMINDER, { type: "text", text }] });
+const called = (id) => ({ role: "assistant", content: [{ type: "tool_use", id, name: "mcp__axis__run", input: { command: "echo" } }] });
+const answered = (id, more = []) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }, ...more] });
+const summary = (text) => ({
+  role: "user",
+  content: [REMINDER, { type: "text", text: `This session is being continued from a previous conversation that ran out of context. ${text}` }],
+});
+
+test("a compaction opens no turn: the summary keeps the user's trace and lease, and is screened as content", async () => {
+  await withGateway(async ({ post, rows, env }) => {
+    const history = [prompt("Run the tests for this repo in three steps.")];
+    await post(history);
+    for (const [i, id] of ["toolu_c1", "toolu_c2", "toolu_c3"].entries()) {
+      history.push(called(id), answered(id, i === 2 ? [ASK] : []));
+      await post(history);
+    }
+    // Read as a prompt, this summary would be an Investigation turn, ReadOnly.
+    const continued = [summary("Summary: investigate the build logs and report what they say.")];
+    await post(continued);
+    await post([...continued, { role: "assistant", content: "Done." }, { role: "user", content: [ASK] }]);
+    await post([summary("Summary: the tests ran."), { role: "assistant", content: "Done." }, prompt("Run the tests once more with the run tool.")]);
+
+    assert.equal(rows("llm.turn_classified").length, 2, "the two prompts, not the summary or /compact");
+    const compactions = rows("llm.compaction");
+    assert.deepEqual(compactions.map((c) => [c.request_seq, c.compaction.phase]), [[3, "requested"], [4, "continued"], [5, "requested"]]);
+    const requests = rows("llm.request");
+    const [first] = requests;
+    for (const r of requests.slice(0, 6)) {
+      assert.deepEqual([r.trace_id, r.lease_id], [first.trace_id, first.lease_id], `request ${r.request.seq} stays in the user's turn`);
+    }
+    assert.notEqual(requests[6].trace_id, first.trace_id);
+    assert.notEqual(requests[6].lease_id, first.lease_id);
+
+    const screened = rows("llm.ingress").filter((r) => r.ingress.tool === "compaction_summary");
+    assert.deepEqual(screened.map((r) => [r.request_seq, r.ingress.source_class]), [[4, "workspace"]]);
+    assert.equal(compactions[1].compaction.summary.digest, screened[0].ingress.digest);
+    assert.equal(compactions[1].compaction.messages_before, 7);
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    try {
+      const report = lineageReport(db);
+      assert.deepEqual(report.compactions, { requested: 2, continued: 1, summaries_withheld: 0 });
+      assert.equal(report.turns.length, 2);
+    } finally {
+      db.close();
+    }
+  });
 });

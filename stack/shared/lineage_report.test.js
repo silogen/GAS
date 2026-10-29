@@ -55,7 +55,7 @@ const ONE_TURN = [
 
 test("a turn whose ids line up: every call has its id and its result row", async () => {
   const r = await report(ONE_TURN);
-  assert.deepEqual(r.counts, { sessions: 1, requests: 2, tool_calls: 1, results: 1, outside_calls: 0, turns: 1 });
+  assert.deepEqual(r.counts, { sessions: 1, requests: 2, tool_calls: 1, results: 1, outside_calls: 0, turns: 1, compactions: 0 });
   assert.equal(r.tool_use_ids.with_id, 1);
   assert.equal(r.tool_use_ids.from_claude_code, 1);
   assert.deepEqual(r.results, { with_id: 1, matched: 1, unmatched: [] });

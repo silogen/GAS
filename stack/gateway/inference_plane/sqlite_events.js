@@ -181,6 +181,28 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null, reques
   };
 }
 
+/** Claude Code compacted the conversation (inference_plane/server.js):
+ *  `requested` when a request asks the model for a summary, `continued` when
+ *  the next one carries only the summary. Neither opened a turn. Counts and the
+ *  summary's digest (its llm.ingress row when it was screened); never text. */
+export function buildLlmCompaction(identity, trace, compaction, lineage = null, requestSeq = null) {
+  return {
+    event: "llm.compaction",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    request_seq: requestSeq,
+    compaction,
+  };
+}
+
 /** The background classifier's verdict on one result the rules let through
  *  (inference_plane/ingress_screen.js). Joins llm.ingress by digest; never
  *  carries the text. */

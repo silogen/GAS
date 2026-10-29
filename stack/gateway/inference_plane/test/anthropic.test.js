@@ -5,7 +5,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { extractRequest, extractResponseJson, parseAnthropicSSE } from "../anthropic.js";
+import {
+  COMPACTION_INSTRUCTION,
+  extractRequest,
+  extractResponseJson,
+  historyOf,
+  isCompactionRequest,
+  parseAnthropicSSE,
+} from "../anthropic.js";
 
 test("extractRequest reads model/stream/messages and flattens prompt text", () => {
   const info = extractRequest({
@@ -109,6 +116,35 @@ test("parseAnthropicSSE also parses an OpenAI-style delta stream", () => {
   assert.equal(r.promptTokens, 4);
   assert.equal(r.completionTokens, 2);
   assert.equal(r.stopReason, "stop");
+});
+
+// --- compaction, in the shapes Claude Code 2.1.121 sent on Halo ------------
+const ASK = `${COMPACTION_INSTRUCTION} tools. Your task is to create a detailed summary of the conversation so far.`;
+
+test("isCompactionRequest: Claude Code's summary instruction, beside pending results or alone", () => {
+  const history = [
+    { role: "user", content: [{ type: "text", text: "<system-reminder>...</system-reminder>" }, { type: "text", text: "run the tests" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_3", name: "mcp__axis__run", input: {} }] },
+  ];
+  const auto = { messages: [...history, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_3", content: "ok" }, { type: "text", text: ASK }] }] };
+  const manual = { messages: [{ role: "user", content: "summary" }, { role: "assistant", content: "Done." }, { role: "user", content: [{ type: "text", text: ASK }] }] };
+  assert.equal(isCompactionRequest(auto), true);
+  assert.equal(isCompactionRequest(manual), true);
+  assert.equal(isCompactionRequest({ messages: [{ role: "user", content: "run the tests" }] }), false);
+  // A tool result that quotes the instruction is not the harness asking.
+  const quoted = { messages: [...history, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_3", content: ASK }] }] };
+  assert.equal(isCompactionRequest(quoted), false);
+});
+
+test("historyOf: length, a digest of the first message, and where the last user message is", () => {
+  const a = historyOf({ messages: [{ role: "user", content: "x" }, { role: "assistant", content: "y" }, { role: "user", content: "z" }] });
+  assert.equal(a.messages, 3);
+  assert.equal(a.lastUser, 2);
+  assert.match(a.head, /^[0-9a-f]{64}$/);
+  const b = historyOf({ messages: [{ role: "user", content: "a summary" }] });
+  assert.notEqual(b.head, a.head);
+  assert.equal(b.lastUser, 0);
+  assert.deepEqual(historyOf({}), { messages: 0, head: null, lastUser: -1 });
 });
 
 // --- the tool calls a response asks for (llm.request.result.tool_use_ids) ---

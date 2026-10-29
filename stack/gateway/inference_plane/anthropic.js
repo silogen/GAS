@@ -9,6 +9,8 @@
 // the original request body and streams the original response bytes back
 // verbatim — parsing is best-effort telemetry, never on the data path.
 
+import { createHash } from "node:crypto";
+
 /** Flatten Anthropic content (string | array of blocks) to plain text. */
 function contentToText(content) {
   if (typeof content === "string") return content;
@@ -81,6 +83,45 @@ export function isNewUserTurn(body) {
     return !hasToolResult;
   }
   return true;
+}
+
+/** The start of Claude Code's instruction when it asks the model to summarize
+ *  the conversation for a compaction (2.1.121): a text block of the last user
+ *  message, beside the pending tool results when Claude Code compacts on its
+ *  own, alone after /compact. */
+export const COMPACTION_INSTRUCTION = "CRITICAL: Respond with TEXT ONLY. Do NOT call any";
+
+/** Is this request the harness asking for a compaction summary? Reads only
+ *  the text blocks the harness wrote, never a tool result. */
+export function isCompactionRequest(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  const last = msgs[msgs.length - 1];
+  if (!last || last.role !== "user") return false;
+  const blocks = typeof last.content === "string" ? [{ type: "text", text: last.content }] : Array.isArray(last.content) ? last.content : [];
+  return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(COMPACTION_INSTRUCTION));
+}
+
+/** What a request's history looks like, to tell when the harness replaced it:
+ *  its length, a digest of its first message, and where its last user message is. */
+export function historyOf(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  let lastUser = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user") { lastUser = i; break; }
+  }
+  return {
+    messages: msgs.length,
+    head: msgs.length ? createHash("sha256").update(JSON.stringify(msgs[0])).digest("hex") : null,
+    lastUser,
+  };
+}
+
+/** The text blocks of a request's first message: after a compaction, the summary. */
+export function firstMessageText(body) {
+  const content = Array.isArray(body?.messages) ? body.messages[0]?.content : null;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
 }
 
 /** Pull completion text + token usage out of a non-streaming response body.

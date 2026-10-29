@@ -111,6 +111,7 @@ export function lineageReport(db, { requests = null } = {}) {
   const results = rows(db, "llm.ingress");
   const llm = rows(db, "llm.request");
   const outside = rows(db, "axis.outside_call");
+  const compactions = rows(db, "llm.compaction");
   const turns = turnsOf(llm, rows(db, "llm.turn_classified"));
 
   const idOf = (c) => c.e.harness?.tool_use_id || null;
@@ -143,6 +144,12 @@ export function lineageReport(db, { requests = null } = {}) {
       results: results.length,
       outside_calls: outside.length,
       turns: turns.length,
+      compactions: compactions.length,
+    },
+    compactions: {
+      requested: compactions.filter((c) => c.e.compaction?.phase === "requested").length,
+      continued: compactions.filter((c) => c.e.compaction?.phase === "continued").length,
+      summaries_withheld: compactions.filter((c) => c.e.compaction?.summary?.withheld === true).length,
     },
     tool_use_ids: {
       calls: calls.length,
@@ -176,7 +183,7 @@ export function formatLineageReport(label, r) {
   const out = [
     `ledger ${label}`,
     `  sessions ${c.sessions}, llm.request ${c.requests}, axis.toolcall ${c.tool_calls}, ` +
-      `llm.ingress ${c.results}, axis.outside_call ${c.outside_calls}, turns ${c.turns}`,
+      `llm.ingress ${c.results}, axis.outside_call ${c.outside_calls}, turns ${c.turns}, llm.compaction ${c.compactions}`,
     `  tool calls with the harness's tool_use_id: ${r.tool_use_ids.with_id} of ${r.tool_use_ids.calls}` +
       ` (${r.tool_use_ids.from_claude_code} from claude-code)`,
   ];
@@ -208,6 +215,10 @@ export function formatLineageReport(label, r) {
   out.push(
     `  message count dropped: ${r.drops.length ? list(r.drops.map((d) => `${d.session} seq ${d.seq}: ${d.from} to ${d.to}`)) : "never"}`,
   );
+  if (c.compactions) {
+    const k = r.compactions;
+    out.push(`  compactions: ${k.requested} requested, ${k.continued} continued, ${k.summaries_withheld} summary withheld`);
+  }
   if (r.api) {
     const a = r.api;
     out.push(

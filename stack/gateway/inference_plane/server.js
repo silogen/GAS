@@ -39,16 +39,25 @@ import {
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  buildLlmCompaction,
   buildLlmIngress,
   buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
-import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
+import {
+  extractRequest,
+  extractResponseJson,
+  firstMessageText,
+  historyOf,
+  isCompactionRequest,
+  isNewUserTurn,
+  parseAnthropicSSE,
+} from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
-import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
+import { ingressConfig, ingressDigest, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
 import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 
@@ -213,6 +222,28 @@ export function createInferenceProxy({
     }
   }
 
+  // Claude Code compacts a long conversation in two requests: one asks the
+  // model for a summary (isCompactionRequest); the next starts a new history
+  // whose only user message is that summary. Neither is a user prompt, so
+  // neither opens a turn: classifying the summary would let text the model
+  // wrote from what it read choose the next envelope. Any other new history
+  // (a /clear, then a prompt) opens one as before.
+  let compactionAsked = false;
+  let lastHistory = null;
+  function compactionStep(body) {
+    const history = historyOf(body);
+    const before = lastHistory;
+    const asked = compactionAsked;
+    lastHistory = history;
+    compactionAsked = isCompactionRequest(body);
+    if (compactionAsked) return { phase: "requested", messages: history.messages };
+    const replaced = Boolean(before) && (history.messages < before.messages || history.head !== before.head);
+    if (asked && replaced && history.lastUser === 0) {
+      return { phase: "continued", messages: history.messages, messages_before: before.messages };
+    }
+    return null;
+  }
+
   async function handle(req, res) {
     const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
     const url = req.url || "/";
@@ -249,7 +280,8 @@ export function createInferenceProxy({
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
-    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody));
+    const compaction = reqBody ? compactionStep(reqBody) : null;
+    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
 
     // MCP tools the gateway does not serve are taken out of what the model is
@@ -274,6 +306,28 @@ export function createInferenceProxy({
         res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "ingress screen failed; request not forwarded" } }));
         return;
       }
+    }
+
+    // The summary is screened as the content it is, where classifying it as
+    // a prompt used to read it.
+    if (compaction) {
+      if (compaction.phase === "continued") {
+        const text = firstMessageText(reqBody);
+        compaction.summary = { digest: ingressDigest(text), chars: text.length };
+        if (ingress) {
+          try {
+            const screened = await ingress.screenSummary(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
+            if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+            compaction.summary = { digest: screened.ingress.digest, chars: screened.ingress.chars, withheld: screened.changed };
+          } catch (e) {
+            console.error("[lemon-proxy] compaction summary screen failed:", e.message || e);
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "ingress screen failed; request not forwarded" } }));
+            return;
+          }
+        }
+      }
+      theSink.emit(buildLlmCompaction(identity, trace, compaction, requestLineage(), seq));
     }
 
     // On a new turn, classify the prompt into ONE envelope. Write the proposal to
