@@ -2,27 +2,33 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The scripts that write the ledger, with GAS_BROKER_SOCKET: a subagent's
-// lease, an operator's revoke and the session_start evidence of an aborted
-// start are the broker's writes, and the gateway's AUDIT_DB is never opened.
+// The programs beside the gateway that use the ledger, with GAS_BROKER_SOCKET:
+// a subagent's lease, an operator's revoke, the session_start evidence of an
+// aborted start and the sampler service's rows are the broker's writes, the
+// conversation planner reads leases from it, and the gateway's AUDIT_DB is
+// never opened.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { startBrokerProcess as startBroker } from "./test_support.js";
+import { startDeviceDaemon } from "../gateway/device_daemon.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
-import { commitLineageStart, commitRunAdmit, commitTurnChild } from "../gateway/tool_plane/broker.js";
+import { commitLineageStart, commitRunAdmit, commitTurnChild, retireLeaseCone } from "../gateway/tool_plane/broker.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
 import { ENVELOPE } from "../shared/envelope_policy.js";
+import { bindHarnessConversation, conversationsDir, harnessConfigDir } from "../shared/work_conversation.js";
 
 const SCRIPTS = fileURLToPath(new URL("../scripts/", import.meta.url));
 const PATH = `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`;
+const HOST = { cpu_times: { idle: 1, total: 2 }, mem_used_bytes: 10, mem_total_bytes: 100, uptime_s: 5 };
+const CONVERSATION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
 function identityFor(session, env = {}) {
   return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1", ...env });
@@ -169,7 +175,68 @@ test("the session_start evidence of an aborted start goes to the broker's ledger
   assert.equal(gate.gating_attested, false);
 });
 
-test("with GAS_BROKER_SOCKET set and the broker down, each script fails and AUDIT_DB is never opened", async (t) => {
+test("the sampler service with GAS_BROKER_SOCKET records its rows in the broker's ledger", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const auditDb = join(dir, "audit.db");
+  const d = startDeviceDaemon({
+    env: { GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET, AUDIT_DB: auditDb, AXIS_DEVICE_ID: "node-7", RUNTIME_HEALTH: "off" },
+    sample: () => null,
+    host: () => HOST,
+    log: () => {},
+  });
+  try {
+    assert.equal(d.sampler.running, true);
+    assert.equal(d.sink.ok(), true);
+    await d.sampler.settled();
+  } finally {
+    await d.close();
+  }
+  assert.equal(existsSync(auditDb), false);
+  const db = b.db();
+  const rows = db.prepare("SELECT source, device_id, lease_id, mem_used_bytes FROM device_samples").all();
+  db.close();
+  assert.deepEqual(rows, [{ source: "service", device_id: "node-7", lease_id: null, mem_used_bytes: 10 }]);
+});
+
+test("work_conversation.mjs with GAS_BROKER_SOCKET resumes only work the broker holds ACTIVE, whatever an old ledger at AUDIT_DB says", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const live = identityFor("s-live");
+  commitLineageStart(sink, { identity: live, env: {} });
+  const revoked = identityFor("s-revoked");
+  commitLineageStart(sink, { identity: revoked, env: { AXIS_NEW_WORK: "1" } });
+  const [liveWork, revokedWork] = [live.lineage.lease_id, revoked.lineage.lease_id];
+  const auditDb = join(dir, "audit.db");
+  const ledger = b.db();
+  await ledger.backup(auditDb);
+  ledger.close();
+  assert.deepEqual(retireLeaseCone(sink, revokedWork), [revokedWork]);
+
+  for (const root of [liveWork, revokedWork]) {
+    bindHarnessConversation({ env: { GAS_HARNESS_CONVERSATION_ID: CONVERSATION }, auditDb, rootLeaseId: root });
+  }
+  const projects = join(harnessConfigDir(conversationsDir(auditDb, {}), CONVERSATION), "projects", "-work");
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${CONVERSATION}.jsonl`), "{}\n");
+
+  const plan = async (env) => {
+    const out = await script("work_conversation.mjs", ["plan"], { AUDIT_DB: auditDb, ...env });
+    assert.equal(out.code, 0, out.stderr);
+    const lines = out.stdout.trim().split("\n");
+    return Object.fromEntries(lines.map((line) => line.replace(/^export /, "").match(/^(\w+)='(.*)'$/).slice(1)));
+  };
+  const broker = { GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET };
+  const resumed = await plan({ ...broker, AXIS_LEASE_ID: liveWork });
+  assert.deepEqual([resumed.GAS_CONVERSATION_MODE, resumed.GAS_HARNESS_CONVERSATION_ID], ["resume", CONVERSATION]);
+  const fresh = await plan({ ...broker, AXIS_LEASE_ID: revokedWork });
+  assert.deepEqual([fresh.GAS_CONVERSATION_MODE, fresh.GAS_CONVERSATION_REASON], ["fresh", "work_not_active"]);
+  // The copy at AUDIT_DB still holds it ACTIVE.
+  assert.equal((await plan({ AXIS_LEASE_ID: revokedWork })).GAS_CONVERSATION_MODE, "resume");
+});
+
+test("with GAS_BROKER_SOCKET set and the broker down, nothing opens AUDIT_DB: the writers fail and the planner plans as with no ledger", async (t) => {
   const dir = tempDir(t);
   const env = {
     GAS_BROKER_SOCKET: join(dir, "gateway.sock"),
@@ -188,5 +255,13 @@ test("with GAS_BROKER_SOCKET set and the broker down, each script fails and AUDI
     assert.notEqual(out.code, 0, out.stdout);
     assert.match(out.stderr, /broker not reachable/);
   }
+  const planned = await script("work_conversation.mjs", ["plan"], { ...env, AXIS_LEASE_ID: "L-parent" });
+  assert.equal(planned.code, 0, planned.stderr);
+  assert.match(planned.stderr, /broker not reachable/);
+  assert.match(planned.stdout, /GAS_CONVERSATION_REASON='no_conversation'/);
+
+  const d = startDeviceDaemon({ env: { ...env, RUNTIME_HEALTH: "off" }, sample: () => null, host: () => HOST, log: () => {} });
+  assert.equal(d.sink.ok(), false);
+  await d.close();
   assert.equal(existsSync(env.AUDIT_DB), false);
 });
