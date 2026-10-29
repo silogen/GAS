@@ -558,11 +558,15 @@ test("no receipt, no harness: a broker refusal, or a receipting helper with no b
   }
 });
 
-test("default HARNESS_IN_VM argv is the uid-10000 messages-probe", () => {
-  const launch = harnessLaunchFromEnv({});
-  assert.deepEqual(launch.argv, ["/usr/local/bin/axis-channel", "messages-probe"]);
-  assert.equal(launch.wait, false);
-  assert.equal(launch.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:13400");
+test("HARNESS_IN_VM names its harness: no HARNESS_ARGV is refused, not replaced by a probe", () => {
+  assert.throws(() => harnessLaunchFromEnv({}), /needs HARNESS_ARGV/);
+  for (const bad of ["[]", "not json", '{"argv":["x"]}', '["/bin/x", 1]']) {
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: bad }), /JSON array of strings/, bad);
+  }
+  const probe = harnessLaunchFromEnv({ HARNESS_ARGV: JSON.stringify(PROBE.argv) });
+  assert.deepEqual(probe.argv, PROBE.argv);
+  assert.equal(probe.wait, false);
+  assert.equal(probe.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:13400");
 });
 
 test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP child", () => {

@@ -21,6 +21,7 @@
     "vcpus": 2,
     "mem_mib": 1024,
     "workspace_size_mib": 2048,
+    "harness_source": "<claude-harness from platforms/halo/install_microvm.sh>",
     "harness_size_mib": 512,
     "snapshot_template": true,
     "jail": { "bwrap": "/usr/bin/bwrap" }

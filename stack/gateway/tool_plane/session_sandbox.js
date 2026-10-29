@@ -166,19 +166,22 @@ export function envFlagOn(value) {
   return /^(1|true|on|yes)$/i.test(String(value || "").trim());
 }
 
-/** Guest harness launch for `HARNESS_IN_VM=1`. Default argv is the uid-10000
- *  `messages-probe` (Phase A). Product sets `HARNESS_ARGV` to the RO-drive
- *  `claude` binary. MCP is HTTP to the same origin; no stdio child. */
+/** Guest harness launch for `HARNESS_IN_VM=1`. `HARNESS_ARGV` is what the VM
+ *  starts as uid 10000: the RO-drive `claude` (scripts/tool_gating.env.sh
+ *  axis_guest_claude_argv), or a probe the caller names. There is no default;
+ *  an unnamed harness is refused, not replaced by a probe. MCP is HTTP to the
+ *  same origin; no stdio child. */
 export function harnessLaunchFromEnv(env = process.env) {
   const raw = String(env.HARNESS_ARGV || "").trim();
+  if (!raw) throw new Error("HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts");
   let argv;
-  if (raw) {
+  try {
     argv = JSON.parse(raw);
-    if (!Array.isArray(argv) || argv.length === 0) {
-      throw new Error("HARNESS_ARGV must be a JSON array");
-    }
-  } else {
-    argv = ["/usr/local/bin/axis-channel", "messages-probe"];
+  } catch {
+    argv = null;
+  }
+  if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === "string")) {
+    throw new Error("HARNESS_ARGV must be a JSON array of strings");
   }
   const wait = envFlagOn(env.HARNESS_WAIT);
   const token = String(env.GATEWAY_MCP_TOKEN || "").trim();

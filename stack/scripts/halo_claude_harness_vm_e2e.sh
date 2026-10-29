@@ -129,15 +129,8 @@ export GATEWAY_CHANNEL=1
 unset HARNESS_WAIT
 export HARNESS_ARGV='["/usr/local/bin/axis-channel","messages-probe"]'
 if [ -n "${CLAUDE_HARNESS_TREE:-}" ]; then
-  export HARNESS_PROMPT="${HARNESS_PROMPT:-Use the run tool (your only tool) to echo PONG and then stop.}"
-  export HARNESS_ARGV="$(python3 -c 'import json,os
-print(json.dumps([
-  "/harness/bin/claude","-p",os.environ["HARNESS_PROMPT"],
-  "--bare","--mcp-config","/home/harness/.mcp.json",
-  "--allowedTools",os.environ.get("AXIS_ALLOWED_TOOLS","mcp__axis__run"),
-  "--disallowedTools",os.environ.get("AXIS_DISALLOWED_TOOLS",""),
-  "--permission-mode","acceptEdits",
-]))')"
+  axis_guest_claude_argv "${HARNESS_PROMPT:-Use the run tool (your only tool) to echo PONG and then stop.}" \
+    || die "axis_guest_claude_argv"
   echo "HARNESS_ARGV=/harness/bin/claude (not messages-probe)"
 else
   echo "CLAUDE_HARNESS_TREE unset: HARNESS_ARGV=messages-probe (not Claude)"

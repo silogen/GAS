@@ -87,3 +87,22 @@ axis_product_launch_prep() {
   axis_isolation_flags
   axis_wrap_required_gate
 }
+
+# HARNESS_ARGV for HARNESS_IN_VM=1: the claude on the read-only harness drive
+# (pack_claude_harness_tree.sh), one prompt, the same tool lists as a host
+# launch, MCP over HTTP to the gateway. The gateway refuses to start without
+# a HARNESS_ARGV.
+#   axis_guest_claude_argv "<prompt>"
+axis_guest_claude_argv() {
+  if [ -z "${1:-}" ]; then
+    echo "[gating] FAIL: axis_guest_claude_argv needs the prompt the guest claude runs (-p)" >&2
+    return 2
+  fi
+  HARNESS_ARGV="$(python3 -c 'import json, sys
+prompt, allowed, disallowed = sys.argv[1:4]
+print(json.dumps(["/harness/bin/claude", "-p", prompt,
+  "--bare", "--mcp-config", "/home/harness/.mcp.json",
+  "--allowedTools", allowed, "--disallowedTools", disallowed,
+  "--permission-mode", "acceptEdits"]))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+  export HARNESS_ARGV
+}

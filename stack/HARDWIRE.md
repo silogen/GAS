@@ -19,9 +19,14 @@ nothing unless `SANDBOX_SOCKET` is unset (the fallback path). Do not present
 
 **Product default is Stage 3.** `HARNESS_IN_VM=1` is the product default
 (`high_assurance` + unix `GATEWAY_CHANNEL`). `run_unified.sh` and
-`axis_product_launch_prep` export it unless `HARNESS_IN_VM=0`. Older Halo
-e2e (`halo_claude_e2e.sh`, unified, session_microvm, revoke, sibling) pin
-`HARNESS_IN_VM=0` so they stay on the host-harness path.
+`axis_product_launch_prep` export it unless `HARNESS_IN_VM=0`. The gateway
+then refuses to start without `SANDBOX_SOCKET` and `HARNESS_ARGV`
+(`axis_guest_claude_argv`, from the tree `install_microvm.sh` packs); it never
+falls back to a probe or to the host. Older Halo e2e (`halo_claude_e2e.sh`,
+unified, session_microvm, revoke, sibling, ingress, live-B) and the launchers
+with no harness (`smoke.sh`, example traces) pin `HARNESS_IN_VM=0` so they
+stay on the host-harness path. Native Windows keeps the harness on the host
+([#58](https://github.com/silogen/GAS/pull/58)).
 
 **Invariant.** Lease/grant authorizes. Receipt is the admit ack before exec.
 Ledger records after. A hostile harness may compute inside its box. It cannot
@@ -212,7 +217,9 @@ on the harness channel.
   Hello cannot raise oci/container to high (`guest cannot raise assurance`).
   Guest `canary_blocked=false` still fail-closed (honest non-enforcing).
 - **Writer-lease on publish** (F20 A2). Freeze captured the writer's bytes;
-  publish still re-checks that the writer lease is ACTIVE.
+  publish still re-checks that the writer lease is ACTIVE. Since #54 that is
+  the lease authority's check (`writer_lease_revoked`), not a second one in
+  `run_handler.js`.
 - **`harness_forward` fuzz** shipped as standing splice tests (owner:
   `isolation_sandbox`).
 - **Windows** stays research.

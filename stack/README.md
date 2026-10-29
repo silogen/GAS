@@ -337,7 +337,8 @@ This two-process seam is locked at the code level by
 | `AXIS_WRAP_REQUIRED` | unset (off) | `1` → wrap-absent **fails the launch**. Do not default this on Halo e2e (would fail demos). Test: [`scripts/wrap_required.test.sh`](./scripts/wrap_required.test.sh). |
 | `AXIS_HOST_POLICY` | `axis-policy-agent-host.yaml` beside the child policy | parent wrap policy: gateway-only `127.0.0.1:13400`, no `~/.claude`, no docker.sock |
 | `GATEWAY_CHANNEL` | `1` with product `HARNESS_IN_VM` | unix HTTP only + `axis-channel` mint (`SCM_RIGHTS`). No loopback TCP. `0` keeps TCP `:13400` (older Halo e2e). |
-| `HARNESS_IN_VM` | `1` (product) | startHarness in the session VM (needs `GATEWAY_CHANNEL=1` and `SANDBOX_SOCKET`). `0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`). |
+| `HARNESS_IN_VM` | `1` (product) | startHarness in the session VM (needs `GATEWAY_CHANNEL=1`, `SANDBOX_SOCKET` and `HARNESS_ARGV`; without one of them the gateway refuses to start). `0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`) and is what launchers without a harness set (`platforms/halo/smoke.sh`, `scripts/example_traces/run.sh`). |
+| `HARNESS_ARGV` | _(unset)_ | JSON array: what the session VM starts as uid 10000. `axis_guest_claude_argv "<prompt>"` (`scripts/tool_gating.env.sh`) gives the claude on the read-only harness drive, packed by `platforms/halo/install_microvm.sh` into the helper's `harness_source`. No default: a probe has to be named. |
 | `AXIS_CHANNEL_SOCK` | `$STATE_ROOT/channel/mint.sock` | mint socket; wrap fails without it |
 | `AXIS_CHANNEL_COOKIE_FILE` | `$STATE_ROOT/channel/cookie` | 32-byte cookie (hex). Not the channel; it binds mint to this launch |
 | `AXIS_CHANNEL_PRELOAD` | `libaxis_channel.so` beside `axis-channel` | `connect()` to the gateway address becomes the minted fd |

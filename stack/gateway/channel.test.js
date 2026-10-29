@@ -97,6 +97,27 @@ test("product default HARNESS_IN_VM fails closed without SANDBOX_SOCKET", async 
   }
 });
 
+test("HARNESS_IN_VM=1 fails closed without HARNESS_ARGV, rather than start a probe", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gw-hvm-argv-"));
+  try {
+    const env = {
+      ...process.env,
+      HARNESS_IN_VM: "1",
+      GATEWAY_CHANNEL: "1",
+      SANDBOX_SOCKET: join(dir, "helper.sock"),
+      AUDIT_DB: join(dir, "audit.db"),
+      AXIS_STATE_ROOT: join(dir, "state"),
+    };
+    delete env.HARNESS_ARGV;
+    const r = spawnSync(process.execPath, [unified], { env, encoding: "utf8", timeout: 15_000 });
+    assert.equal(r.status, 2);
+    assert.match(String(r.stderr || ""), /needs HARNESS_ARGV/);
+    assert.match(String(r.stderr || ""), /HARNESS_IN_VM=0 keeps the harness on the host/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("leaseChannelSock is per minted lease, not the session http.sock", () => {
   const dir = "/tmp/axis-channel/demo";
   assert.equal(leaseChannelSock(dir, "L103"), join(dir, "lease.L103.sock"));
