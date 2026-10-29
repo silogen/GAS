@@ -170,6 +170,10 @@ rootless podman.
   time and end with their processes, so one cgroup serves every call, each
   under its own limits. Where the runner cannot make the cgroup (no cgroup v2,
   a controller missing), it refuses the call rather than run it unlimited.
+  `memory.max` never exceeds the machine's `MemTotal` less a reserve (a
+  quarter, at least 256 MiB) for the harness, the runner and guest-proxy: a
+  lease's 8 GiB in a 2 GiB VM would otherwise be no limit, and one tool would
+  run the guest, and the harness with it, out of memory.
 - **Scratch space.** A tool's `TMPDIR` (and `TMP`, `TEMP`) is
   `<cwd>/.axis-tmp`, AXIS's `{tmpdir}`, which every lease policy grants.
 - **Env allowlist.** A request may set only allowlisted variables (`TERM`,

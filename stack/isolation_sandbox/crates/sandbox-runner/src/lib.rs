@@ -194,6 +194,10 @@ pub struct RunnerConfig {
     /// The cgroup a call with limits runs in; its parent must offer cpu,
     /// memory and pids. A call with limits is refused where it cannot be made.
     pub call_cgroup: PathBuf,
+    /// `MemTotal` of the machine the runner is on, in MiB. A call's
+    /// `memory.max` stays below it by a reserve for the harness, the runner
+    /// and guest-proxy, whatever the lease allows. `None`: no cap (tests).
+    pub memory_total_mb: Option<u64>,
     pub workspace_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
@@ -224,6 +228,7 @@ impl Default for RunnerConfig {
             policy_path: DEFAULT_POLICY_PATH.into(),
             call_policy_dir: DEFAULT_CALL_POLICY_DIR.into(),
             call_cgroup: DEFAULT_CALL_CGROUP.into(),
+            memory_total_mb: None,
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
@@ -258,6 +263,7 @@ impl RunnerConfig {
             policy_path: path_env("SANDBOX_RUNNER_POLICY", defaults.policy_path)?,
             call_policy_dir: path_env("SANDBOX_RUNNER_CALL_POLICY_DIR", defaults.call_policy_dir)?,
             call_cgroup: path_env("SANDBOX_RUNNER_CALL_CGROUP", defaults.call_cgroup)?,
+            memory_total_mb: Some(memory_total_mb()?),
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
@@ -959,16 +965,51 @@ pub fn build_tool_command(
     };
     let command = tool_command(config, argv, cwd, env, &policy_path);
     let command = match limits {
-        Some(limits) => in_cgroup(command, &limit_call(&config.call_cgroup, limits)?),
+        Some(limits) => in_cgroup(
+            command,
+            &limit_call(&config.call_cgroup, limits, config.memory_total_mb)?,
+        ),
         None => command,
     };
     Ok((command, timeout_ms))
 }
 
+/// Least memory kept back from a call for the rest of the machine.
+const MIN_MEMORY_RESERVE_MB: u64 = 256;
+/// Least memory a call is given, however small the machine.
+const MIN_CALL_MEMORY_MB: u64 = 64;
+
+/// The most a call may hold on a machine of `total_mb`: all but a quarter,
+/// at least `MIN_MEMORY_RESERVE_MB`, kept for the harness, the runner and
+/// guest-proxy. A lease's 8 GiB in a 2 GiB VM would otherwise be no limit,
+/// and one tool would take the guest, and the harness with it, out of memory.
+fn call_memory_cap_mb(total_mb: u64) -> u64 {
+    let reserve = (total_mb / 4).max(MIN_MEMORY_RESERVE_MB);
+    total_mb.saturating_sub(reserve).max(MIN_CALL_MEMORY_MB)
+}
+
+/// `MemTotal` from /proc/meminfo, in MiB.
+fn memory_total_mb() -> Result<u64, RunnerError> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|error| RunnerError::Internal(format!("/proc/meminfo: {error}")))?;
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kb| kb.trim().parse::<u64>().ok())
+        .map(|kb| kb / 1024)
+        .ok_or_else(|| RunnerError::Internal("/proc/meminfo has no MemTotal".into()))
+}
+
 /// Writes `limits` to the call cgroup, making it on first use, and returns
 /// its `cgroup.procs`. Where it cannot, the call is refused
 /// (`limits_unavailable`): a call that must be limited never runs unlimited.
-fn limit_call(cgroup: &Path, limits: &CallLimits) -> Result<PathBuf, RunnerError> {
+/// Memory is the lease's, capped by `call_memory_cap_mb` of `memory_total_mb`.
+fn limit_call(
+    cgroup: &Path,
+    limits: &CallLimits,
+    memory_total_mb: Option<u64>,
+) -> Result<PathBuf, RunnerError> {
     if limits.tasks == 0 || limits.memory_mb == 0 || limits.cpu_millis < 10 {
         return Err(RunnerError::InvalidRequest(
             "limits need tasks and memory_mb above 0 and cpu_millis of at least 10".into(),
@@ -994,7 +1035,10 @@ fn limit_call(cgroup: &Path, limits: &CallLimits) -> Result<PathBuf, RunnerError
         _ => {}
     }
     write(cgroup.join("pids.max"), limits.tasks.to_string())?;
-    write(cgroup.join("memory.max"), limits.memory_mb.saturating_mul(1024 * 1024).to_string())?;
+    let memory_mb = memory_total_mb.map_or(limits.memory_mb, |total| {
+        limits.memory_mb.min(call_memory_cap_mb(total))
+    });
+    write(cgroup.join("memory.max"), memory_mb.saturating_mul(1024 * 1024).to_string())?;
     // Without swap accounting there is no file, and no swap to limit.
     let swap = cgroup.join("memory.swap.max");
     if swap.exists() {
@@ -2079,6 +2123,27 @@ mod tests {
         for dir in [no_memory, ok, missing.parent().unwrap().to_path_buf()] {
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[test]
+    fn a_call_never_gets_the_memory_the_rest_of_the_machine_needs() {
+        let root = fake_cgroup_parent("call-cgroup-cap", "cpu memory pids");
+        let cgroup = root.join("gas-call");
+        let config = RunnerConfig {
+            call_cgroup: cgroup.clone(),
+            memory_total_mb: Some(2048),
+            ..config()
+        };
+        let read = || std::fs::read_to_string(cgroup.join("memory.max")).unwrap();
+        build_limited(&config, &LIMITS).unwrap();
+        assert_eq!(read(), (1536_u64 * 1024 * 1024).to_string(), "8 GiB lease in a 2 GiB VM");
+        build_limited(&config, &CallLimits { memory_mb: 256, ..LIMITS }).unwrap();
+        assert_eq!(read(), (256_u64 * 1024 * 1024).to_string(), "a smaller lease keeps its own");
+        assert_eq!(call_memory_cap_mb(1024), 768);
+        assert_eq!(call_memory_cap_mb(256), MIN_CALL_MEMORY_MB);
+        assert_eq!(call_memory_cap_mb(131_072), 98_304);
+        assert!(memory_total_mb().unwrap() > 0);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[tokio::test]
