@@ -173,12 +173,14 @@ export function buildSessionEnd(identity, telemetry = null) {
  *  value its PreToolUse hook sees). Clipped so a client cannot bloat the
  *  record through it. */
 export function harnessBlock(harness) {
-  const { client = null, toolUseId = null } = harness ?? {};
+  const { client = null, toolUseId = null, agentId = null, conversationId = null } = harness ?? {};
   const clip = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
   return {
     client: clip(client?.name),
     client_version: clip(client?.version),
     tool_use_id: clip(toolUseId),
+    agent_id: clip(agentId),
+    conversation_id: clip(conversationId),
   };
 }
 

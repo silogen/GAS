@@ -41,13 +41,16 @@ test("unified gateway: axis.toolcall carries the harness's tool_use_id, nulls wh
       client: { name: "claude-code", version: "2.1.121" },
       toolUseId: "toolu_unified0001",
     });
-    assert.deepEqual(joined.event.harness, {
+    const { agent_id: agentId, ...said } = joined.event.harness;
+    assert.deepEqual(said, {
       client: "claude-code",
       client_version: "2.1.121",
       tool_use_id: "toolu_unified0001",
+      conversation_id: null,
     });
+    assert.match(agentId, /^agt-[0-9a-f-]{36}$/, "the session's agent id, minted beside the ledger");
     const bare = await gw.runTool("ls");
-    assert.deepEqual(bare.event.harness, { client: null, client_version: null, tool_use_id: null });
+    assert.deepEqual(bare.event.harness, { client: null, client_version: null, tool_use_id: null, agent_id: agentId, conversation_id: null });
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });
@@ -79,9 +82,46 @@ test("a harness that introduced itself in one /mcp request is named on the calls
     const db = new Database(env.AUDIT_DB, { readonly: true });
     const [call] = db.prepare("SELECT data FROM events WHERE event = 'axis.toolcall'").all().map((r) => JSON.parse(r.data));
     db.close();
-    assert.deepEqual(call.harness, { client: "claude-code", client_version: "2.1.121", tool_use_id: "toolu_mcp0001" });
+    assert.deepEqual([call.harness.client, call.harness.client_version, call.harness.tool_use_id], ["claude-code", "2.1.121", "toolu_mcp0001"]);
   } finally {
     await client.close();
+    await new Promise((r) => gw.httpServer.close(r));
+    await gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("each call and model request names the session's agent and the conversation the launcher bound", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-harness-"));
+  const agent = "agt-0f8fad5b-d9cb-469f-a165-70867728950e";
+  const conversation = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    GAS_POLICY_AUTHORITY: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "gw-harness-ids",
+    AXIS_USER: "alice",
+    GAS_AGENT_ID: agent,
+    GAS_HARNESS_CONVERSATION_ID: conversation,
+    LEMON_UPSTREAM: "http://127.0.0.1:9",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+  try {
+    const out = await gw.runTool("ls", undefined, { client: { name: "claude-code", version: "2.1.121" }, toolUseId: "toolu_ids" });
+    assert.deepEqual([out.event.harness.agent_id, out.event.harness.conversation_id], [agent, conversation]);
+    await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }),
+    }).then((r) => r.text());
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const [request] = db.prepare("SELECT data FROM events WHERE event = 'llm.request'").all().map((r) => JSON.parse(r.data));
+    db.close();
+    assert.deepEqual(request.harness, { client: "claude-code", client_version: "2.1.121", agent_id: agent, conversation_id: conversation });
+  } finally {
     await new Promise((r) => gw.httpServer.close(r));
     await gw.close();
     await rm(dir, { recursive: true, force: true });

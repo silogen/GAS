@@ -60,6 +60,7 @@ import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plan
 import { RELEASE_ON, harnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { sessionHarness } from "../shared/agent_id.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
@@ -131,6 +132,8 @@ export function createUnifiedGateway({
   cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
+  // The agent and conversation every row of this session names (shared/agent_id.js).
+  const sessionIds = sessionHarness({ env, auditDb: env.AUDIT_DB, user: identity.user });
   // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
   // opens it; AUDIT_DB then only places the state root, wallet and fallback.
   const sink =
@@ -658,7 +661,7 @@ export function createUnifiedGateway({
       identity.lineageBound
         ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
         : null,
-    harnessOf: () => identity.harness || (harnessClient ? { client: harnessClient } : null),
+    harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
 
@@ -726,7 +729,8 @@ export function createUnifiedGateway({
   }
 
   async function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
-    if (harness) identity.harness = harness;
+    harness = { ...(harness ?? {}), ...sessionIds };
+    identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
     // Stamp the current turn's OTEL trace on the tool call so it correlates with

@@ -46,8 +46,8 @@ function toolUseIdList(ids) {
   return ids.map(clipHarness).filter(Boolean).slice(0, MAX_TOOL_USE_IDS);
 }
 
-/** Harness join on llm.request. Same client/version as axis.toolcall.harness;
- *  not a DefenseClaw agent inventory id. tool_use_id is a tool-call join only. */
+/** Harness join on llm.request. Same client/version, agent and conversation
+ *  as axis.toolcall.harness; tool_use_id is a tool-call join only. */
 function llmHarnessBlock(harness) {
   const client = harness?.client;
   return {
@@ -55,6 +55,8 @@ function llmHarnessBlock(harness) {
     client_version:
       clipHarness(typeof client === "object" && client ? client.version : null) ||
       clipHarness(harness?.client_version),
+    agent_id: clipHarness(harness?.agentId),
+    conversation_id: clipHarness(harness?.conversationId),
   };
 }
 

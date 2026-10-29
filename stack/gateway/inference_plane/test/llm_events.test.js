@@ -108,9 +108,18 @@ test("llm.request stamps harness join and fallback_reason", () => {
       tier: "local",
       fallbackReason: "router_off",
     },
-    harness: { client: { name: "claude-code", version: "2.1.121" } },
+    harness: {
+      client: { name: "claude-code", version: "2.1.121" },
+      agentId: "agt-0f8fad5b-d9cb-469f-a165-70867728950e",
+      conversationId: "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+    },
   });
-  assert.deepEqual(e.harness, { client: "claude-code", client_version: "2.1.121" });
+  assert.deepEqual(e.harness, {
+    client: "claude-code",
+    client_version: "2.1.121",
+    agent_id: "agt-0f8fad5b-d9cb-469f-a165-70867728950e",
+    conversation_id: "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+  });
   assert.equal(e.routing.fallback_reason, "router_off");
   assert.equal(e.result.tokens_measured, true);
   assert.equal(e.result.total_tokens, 3);
@@ -162,7 +171,7 @@ test("llm.request carries request/result/decision (no DC fields)", () => {
   assert.equal(e.result.completion_tokens, 7);
   assert.equal(e.result.total_tokens, 18);
   assert.equal(e.result.tokens_measured, true);
-  assert.deepEqual(e.harness, { client: null, client_version: null });
+  assert.deepEqual(e.harness, { client: null, client_version: null, agent_id: null, conversation_id: null });
   // No DC fields in the event shape
   assert.ok(!("defenseclaw_request" in e), "no defenseclaw_request field");
   assert.ok(!("defenseclaw_response" in e), "no defenseclaw_response field");
