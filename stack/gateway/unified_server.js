@@ -74,7 +74,18 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint } from "../shared/catalog_admit.js";
-import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
+import {
+  SOURCE_CLASS,
+  WITHHOLD_CLASSES,
+  contentConsult,
+  exceedsTaintCap,
+  ingressConfig,
+  ingressDigest,
+  taintReasons,
+  withheldNotice,
+} from "../shared/ingress.js";
+import { consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
+import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "../shared/envelope_policy.js";
 import {
@@ -86,7 +97,7 @@ import { brokerLedgerFromEnv } from "../broker/client.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
-import { buildTurnClassified } from "./inference_plane/sqlite_events.js";
+import { buildLlmIngress, buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
@@ -142,6 +153,17 @@ export function createUnifiedGateway({
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
+  // DEFENSECLAW_SESSION=on: DefenseClaw is told how this session unfolds, not
+  // only asked about each command and text (shared/admission/session.js).
+  const dcSession = createDefenseClawSession(env, {
+    sessionId: identity.session,
+    pairing: admission.name === "defenseclaw",
+  });
+  if (dcSession) cfg.defenseclaw_session = "on";
+  const consultCfg = consultConfig(env);
+  // The consults this process runs name the session from AXIS_SESSION, which
+  // the gateway may have minted. Off, they get env unchanged.
+  const sessionEnv = dcSession ? { ...env, AXIS_SESSION: identity.session } : env;
   if (standingIntent.length) {
     log(
       "ignored standing intent flags (unsupported in connector config):",
@@ -228,11 +250,13 @@ export function createUnifiedGateway({
         if (s?.ok) bindConversation();
         // close() writes axis.session_end only for a started identity.
         identity.start();
+        if (dcSession) extra.defenseclaw_session = "on";
         try {
           sink.emit(buildSessionStart(identity, extra));
         } catch (e) {
           log("session_start failed:", e.message || e);
         }
+        if (dcSession) await dcSession.start();
         if (
           sandboxing.executor &&
           s?.ok &&
@@ -631,6 +655,70 @@ export function createUnifiedGateway({
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
   }
 
+  const runToolName = () => `mcp__${mcpServerName}__run`;
+
+  // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
+  // calls taints the session before the call that completes it runs: in a
+  // turn wider than a tainted session may hold, the turn's lease is retired,
+  // so that call is refused (lease_revoked) and the next runs narrowed.
+  function taintForChain(engine, command) {
+    const chains = chainRuleIds(engine?.rule_ids);
+    if (!chains.length) return;
+    taintSession(identity.session, currentTurn, {
+      tool: runToolName(),
+      source_class: SOURCE_CLASS.workspace,
+      digest: ingressDigest(redactCommand(command)),
+      withheld: false,
+      consult: { rule_ids: chains },
+      taint: ["defenseclaw_chain"],
+    });
+  }
+
+  // DEFENSECLAW_SESSION=on: how a run call ended, which DefenseClaw needs to
+  // keep state. Its verdict on the result acts as the ingress screen's does: a
+  // finding withholds the result from the model and taints the session; a
+  // chain the call completed taints it. One llm.ingress row (screen post_run).
+  async function reportRun(out, { callId, command, cwd, prerun, trace, lineage }) {
+    const report = await dcSession.ran({
+      command,
+      toolUseId: callId,
+      cwd,
+      ran: out.ran === true,
+      event: out.event,
+      result: out.result ?? null,
+      prerun,
+    });
+    if (!report) return out;
+    const text = String(out.mcpText ?? "");
+    const consult = contentConsult(consultSummary(consultFromVerdict(report.verdict, consultCfg)));
+    const chains = chainRuleIds(report.verdict.engine?.ruleIds);
+    const withheld = out.ran === true && WITHHOLD_CLASSES.has(consult.class);
+    const taint =
+      out.ran === true
+        ? [
+            ...taintReasons({ source_class: SOURCE_CLASS.workspace, consultClass: consult.class, truncated: report.truncated }),
+            ...(chains.length ? ["defenseclaw_chain"] : []),
+          ]
+        : [];
+    const record = {
+      screen: "post_run",
+      hook_event: report.event,
+      tool_use_id: callId,
+      tool: runToolName(),
+      source_class: SOURCE_CLASS.workspace,
+      digest: ingressDigest(text),
+      chars: text.length,
+      scanned_chars: report.scanned,
+      truncated: report.truncated,
+      consult,
+      withheld,
+      taint,
+    };
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
+    if (taint.length) taintSession(identity.session, currentTurn, record);
+    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest }) } : out;
+  }
+
   // Single place the turn envelope is recorded in memory for the tool plane.
   // Keyed on the GATEWAY identity.session (not the proxy's session arg) so the
   // write key always matches the read key in runTool, even if the two planes'
@@ -659,6 +747,7 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
+    onNewTurn: dcSession ? () => dcSession.turn() : null,
     lineageOf: () =>
       identity.lineageBound
         ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
@@ -683,7 +772,7 @@ export function createUnifiedGateway({
   const outsideServers = outsideServersFromEnv(env);
   const outside = createOutsideMcp({
     servers: outsideServers,
-    env,
+    env: sessionEnv,
     routerChecks: ingressCfg.routerChecks ? createRouterChecks(routerChecksConfig(env)) : null,
     checkDeadlineMs: ingressCfg.routerCheckDeadlineMs,
     isTainted,
@@ -709,9 +798,10 @@ export function createUnifiedGateway({
       return { classified: false, turn: currentTurn };
     }
     await ensureSession();
+    if (dcSession) await dcSession.turn();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(info.lastUserText || info.promptText, env);
+    const cls = await classifyTurn(info.lastUserText || info.promptText, sessionEnv);
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
     await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };
@@ -736,6 +826,9 @@ export function createUnifiedGateway({
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
     await ensureSession();
+    // A reported call keeps one id from its check to its report, so DefenseClaw
+    // can pair them: the harness's, else one minted here.
+    const callId = dcSession?.pairing ? harness?.toolUseId || `axis-${randomUUID()}` : (harness?.toolUseId ?? null);
     const seq = identity.nextSeq();
     // Stamp the current turn's OTEL trace on the tool call so it correlates with
     // the turn's llm.request (the proxy's traceState is in-process here).
@@ -826,13 +919,15 @@ export function createUnifiedGateway({
                     runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
                 }),
             }));
+        const callCwd = admissionCwd(stateRoot, call);
         const judged = await admission.judge({
           command,
           identity: call,
           trace,
-          cwd: admissionCwd(stateRoot, call),
-          toolUseId: harness?.toolUseId ?? null,
+          cwd: callCwd,
+          toolUseId: callId,
         });
+        if (dcSession) taintForChain(judged.admissionEngine, command);
         const runArgs = {
           command,
           identity: call,
@@ -858,6 +953,9 @@ export function createUnifiedGateway({
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
           await leaseCgroups?.release(out.event.lease_id);
+        }
+        if (dcSession?.pairing) {
+          out = await reportRun(out, { callId, command, cwd: callCwd, prerun: judged.admissionEngine, trace, lineage: call.lineage });
         }
         return out;
       },
@@ -1027,6 +1125,10 @@ export function createUnifiedGateway({
         sink.emit(buildSessionEnd(identity, infProxy.telemetry?.() ?? null));
       }
     } catch { /* best-effort */ }
+    if (dcSession) {
+      if (sessionStart) await dcSession.end();
+      await dcSession.close();
+    }
     sink.close();
   }
 

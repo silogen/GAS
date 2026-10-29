@@ -59,6 +59,7 @@ import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
 import { ingressConfig, ingressDigest, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
 import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
+import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 
 await applyUpstreamTimeout();
@@ -85,6 +86,7 @@ function parseJsonEnv(v) {
  *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
  *   onIngressClassified?: ((record: object) => void)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
+ *   onNewTurn?: ((session: string, turn: number) => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
@@ -98,6 +100,7 @@ export function createInferenceProxy({
   onIngressCheck = null,
   onIngressClassified = null,
   onAuditedRequest = null,
+  onNewTurn = null,
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
@@ -283,6 +286,13 @@ export function createInferenceProxy({
     const compaction = reqBody ? compactionStep(reqBody) : null;
     const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
+    if (newTurn && typeof onNewTurn === "function") {
+      try {
+        await onNewTurn(identity.session, trace.turn ?? 0);
+      } catch (e) {
+        console.error("[lemon-proxy] new turn hook failed:", e.message || e);
+      }
+    }
 
     // MCP tools the gateway does not serve are taken out of what the model is
     // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
@@ -602,6 +612,12 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
+  if (sessionEnabled(process.env)) {
+    process.stderr.write(
+      "[lemonade-proxy] DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes\n",
+    );
+    process.exit(2);
+  }
   const _default = createInferenceProxy();
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {

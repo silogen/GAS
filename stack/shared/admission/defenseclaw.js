@@ -36,6 +36,13 @@
 // hash of its own, so /health is read again after each verdict and the digest
 // is recorded only when that read and the one before the verdict agree: a
 // restart with another configuration in between is attributed to neither.
+//
+// A stateful session (DEFENSECLAW_SESSION=on, shared/admission/session.js)
+// also sends the session's lifecycle through hook(): SessionStart, each user
+// turn, how each run ended, each turn's end and SessionEnd. DefenseClaw keeps
+// its attack chains, correlation and turn context on these; with only the
+// PreToolUse that evaluate() sends, they stay idle. evaluate() is unchanged, so
+// with DEFENSECLAW_SESSION off GAS sends exactly what it did before.
 
 import { randomUUID } from "node:crypto";
 
@@ -48,6 +55,21 @@ const ROUTE_PATH = {
   "claudecode-hook": "/api/v1/claude-code/hook",
   inspect: "/api/v1/inspect/tool",
 };
+
+/** Claude Code hook events a stateful session sends. DefenseClaw takes a run's
+ *  outcome from the event's name: PostToolUse is success, PostToolUseFailure
+ *  failure, PermissionDenied a refusal. */
+export const LIFECYCLE_EVENTS = Object.freeze([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "PermissionDenied",
+  "Stop",
+  "SessionEnd",
+]);
+const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied"]);
 
 /** True when a request to `url` would carry the gateway token unencrypted to
  *  another machine: plain http to anything but loopback. */
@@ -79,6 +101,8 @@ export class DefenseClawAdmission {
   #client;
   #connector;
   #route;
+  #sessionId;
+  #sessionHeader;
   #provenance = null;
   #ok = true;
   #lastError = null;
@@ -92,7 +116,10 @@ export class DefenseClawAdmission {
    *   use; DefenseClaw accepts such a token on the inspect route only over
    *   loopback and only with that name in X-DefenseClaw-Connector.
    *   `version` is recorded as given; without it the gateway's own
-   *   binary_version is.
+   *   binary_version is. `sessionId` is sent as X-DefenseClaw-Session-Id on
+   *   every request: the inspect route reads the session only from that
+   *   header, never from the body. Without one, `sessionHeader` sends each
+   *   request's own session_id there.
    */
   constructor({
     url = "http://127.0.0.1:18970",
@@ -104,6 +131,8 @@ export class DefenseClawAdmission {
     clientName = "deskside-admission",
     connector = null,
     route = "claudecode-hook",
+    sessionId = null,
+    sessionHeader = false,
   } = {}) {
     if (!ADMISSION_MODES.includes(mode)) throw new Error(`admission mode must be observe|enforce, got ${mode}`);
     if (!ROUTES.includes(route)) throw new Error(`DefenseClaw route must be ${ROUTES.join("|")}, got ${route}`);
@@ -116,6 +145,8 @@ export class DefenseClawAdmission {
     this.#client = clientName;
     this.#connector = connector;
     this.#route = route;
+    this.#sessionId = sessionId;
+    this.#sessionHeader = sessionHeader;
   }
 
   health() {
@@ -133,6 +164,15 @@ export class DefenseClawAdmission {
     const body = { tool: "message", content: String(text || ""), direction: "prompt" };
     if (identity?.session) body.session_id = identity.session;
     return this.#judge("inspect", body);
+  }
+
+  /** One lifecycle event of a stateful session (LIFECYCLE_EVENTS), always on
+   *  the Claude Code hook route: the generic inspect route keeps no session.
+   *  Returns the admission contract's verdict, so a caller can act on a
+   *  finding about a run's result as it acts on one about its command. */
+  async hook(event, fields = {}) {
+    if (!LIFECYCLE_EVENTS.includes(event)) throw new Error(`not a DefenseClaw lifecycle event: ${event}`);
+    return this.#judge("claudecode-hook", this.#hookBody(event, fields));
   }
 
   async #judge(route, body) {
@@ -156,6 +196,8 @@ export class DefenseClawAdmission {
       "x-defenseclaw-client": this.#client,
     };
     if (this.#connector) headers["x-defenseclaw-connector"] = this.#connector;
+    const session = this.#sessionId || (this.#sessionHeader && typeof body.session_id === "string" ? body.session_id : null);
+    if (session) headers["x-defenseclaw-session-id"] = session;
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.#timeoutMs);
@@ -239,6 +281,23 @@ export class DefenseClawAdmission {
     };
     if (session) body.session_id = session;
     if (call?.cwd) body.cwd = call.cwd;
+    return body;
+  }
+
+  /** A lifecycle event's body. A run is presented as Claude Code's Bash tool,
+   *  as evaluate() presents it, so DefenseClaw pairs the two by tool_use_id. */
+  #hookBody(event, { session = null, toolUseId = null, command = "", cwd = null, prompt = "", toolResponse, error } = {}) {
+    const body = { hook_event_name: event };
+    if (session) body.session_id = session;
+    if (cwd) body.cwd = cwd;
+    if (event === "UserPromptSubmit") body.prompt = String(prompt ?? "");
+    if (TOOL_EVENTS.has(event)) {
+      body.tool_name = "Bash";
+      body.tool_input = { command: String(command ?? "") };
+      body.tool_use_id = toolUseId || `axis-${randomUUID()}`;
+      if (toolResponse !== undefined) body.tool_response = toolResponse;
+      if (error) body.error = String(error);
+    }
     return body;
   }
 

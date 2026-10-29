@@ -46,6 +46,9 @@
 #   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
+#   DEFENSECLAW_SESSION   off              on: also report the session to DefenseClaw (start,
+#                                          turns, each run's outcome, end), so its chains and
+#                                          correlation can fire; needs DEFENSECLAW_CONSULT=enforce
 #   GAS_INGRESS           off (production on)  on: screen each tool result before the
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session

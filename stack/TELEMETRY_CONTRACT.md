@@ -477,7 +477,10 @@ from the helper's handle, not from the guest.
 ### 3.5 `axis.taint` (unified gateway, `GAS_INGRESS=on`)
 
 Emitted when a tool result taints the session (§6.6 and §6.7 say which do),
-and when an approver clears it. The taint lasts the session unless cleared.
+and when an approver clears it. With `DEFENSECLAW_SESSION=on` it is also
+emitted, reason `defenseclaw_chain`, when DefenseClaw raises one of its
+tool-call chains (`chain.*`) on a run's check or report: the command's
+redacted `digest` stands in for a result. The taint lasts the session unless cleared.
 `taint` carries the session's taint so far (`taint_id`, `since_turn`,
 `reasons`, `tools`, `rule_ids`, the newest 16 `digests`, and `evidence`: per
 tainting result, newest 8, its `tool`, `source_class`, `digest`, `reasons` and
@@ -939,7 +942,8 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
-| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned` |
+| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below) |
+| `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 
 The summary a compacted conversation starts with (§6.9) is screened the same
 way, as a row with `tool` `compaction_summary`, `tool_use_id` null and

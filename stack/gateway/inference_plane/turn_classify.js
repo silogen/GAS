@@ -124,7 +124,7 @@ export async function classifyTurn(promptText, env = process.env, { consult = un
       String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
     const catalog = loadCatalogFile(catalogPath);
     const mode = classifyMode(env);
-    const askConsult = consult === undefined ? createPromptConsult(env) : consult;
+    const askConsult = consult === undefined ? createPromptConsult(env, { role: "prompt" }) : consult;
     const consulted = askConsult ? askConsult({ text: prompt, identity }) : Promise.resolve(null);
     let jev;
     if (mode === "keyword") {
