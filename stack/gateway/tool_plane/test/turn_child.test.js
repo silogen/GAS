@@ -144,6 +144,29 @@ test("WriteCapable WITH an explicit approver mints the WriteCapable child", asyn
   });
 });
 
+test("a child is never wider than the lease it is minted under; under the work-root a turn keeps its envelope", async () => {
+  await withRoot(({ sink, identity }) => {
+    const turn = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", approval: "allow" });
+    assert.equal(turn.capped, false);
+    assert.equal(turn.lease.envelope, "ExecuteLocal");
+    const parent_lease_id = turn.lease.lease_id;
+
+    const github = [{ audience: "github", scopes: ["repo.push"] }];
+    const wider = commitTurnChild(sink, { identity, envelope: "WriteCapable", approver: "ops", parent_lease_id, egress: github });
+    assert.equal(wider.minted, true);
+    assert.equal(wider.capped, true);
+    assert.equal(wider.envelope, "ExecuteLocal");
+    assert.equal(wider.lease.parent_lease_id, parent_lease_id);
+    assert.equal(wider.lease.envelope, "ExecuteLocal");
+    assert.equal(wider.lease.policy_digest, digestOf("ExecuteLocal"));
+    assert.deepEqual(wider.lease.egress, [], "egress asked for a wider lease is not granted");
+
+    const narrower = commitTurnChild(sink, { identity, envelope: "ReadOnly", parent_lease_id });
+    assert.equal(narrower.capped, false);
+    assert.equal(narrower.lease.envelope, "ReadOnly");
+  });
+});
+
 test("a revoked root holds the turn (parent_not_active cascade)", async () => {
   await withRoot(({ sink, identity, root }) => {
     const revoked = sink.applyLeaseCommand({ command_id: "rev", op: LEASE_OP.revoke, lease_id: root });

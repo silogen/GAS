@@ -55,31 +55,41 @@ function run(cmd, args, env) {
 
 const script = (name, args, env) => run(process.execPath, [join(SCRIPTS, name), ...args], env);
 
+/** spawn_subagent_session.sh; the sub-session prints the lease, campaign and envelope it was handed. */
+function spawnSubagent(env) {
+  const handed =
+    "const e = process.env; process.stdout.write(JSON.stringify({ lease: e.AXIS_LEASE_ID, campaign: e.AXIS_CAMPAIGN_ID, envelope: e.AXIS_ENVELOPE }))";
+  return run("bash", [join(SCRIPTS, "spawn_subagent_session.sh"), "--", process.execPath, "-e", handed], env);
+}
+
+/** A work-root and a turn under it at `envelope`, through the broker. */
+function workWithTurn(sink, envelope) {
+  const identity = identityFor("s-parent");
+  commitLineageStart(sink, { identity, env: {} });
+  const turn = commitTurnChild(sink, { identity, envelope, approval: "allow", egress: [], env: {} });
+  assert.equal(turn.lease.envelope, envelope);
+  return { root: identity.lineage.lease_id, turn: turn.lease.lease_id };
+}
+
 test("a subagent spawned with GAS_BROKER_SOCKET gets its lease from the broker, and its run is admitted", async (t) => {
   const b = await startBroker(t);
   const dir = tempDir(t);
   const sink = b.ledger();
-  const parent = identityFor("s-parent");
-  commitLineageStart(sink, { identity: parent, env: {} });
-  const turn = commitTurnChild(sink, { identity: parent, envelope: ENVELOPE.ReadOnly, egress: [], env: {} }).lease.lease_id;
+  const { turn } = workWithTurn(sink, ENVELOPE.ExecuteLocal);
 
   const auditDb = join(dir, "audit.db");
-  const spawned = await run(
-    "bash",
-    [
-      join(SCRIPTS, "spawn_subagent_session.sh"),
-      "--",
-      process.execPath,
-      "-e",
-      "process.stdout.write(JSON.stringify({ lease: process.env.AXIS_LEASE_ID, campaign: process.env.AXIS_CAMPAIGN_ID }))",
-    ],
-    { GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET, AUDIT_DB: auditDb, AXIS_PARENT_LEASE_ID: turn, AXIS_ENVELOPE: "ExecuteLocal" },
-  );
+  const spawned = await spawnSubagent({
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: auditDb,
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+  });
   assert.equal(spawned.code, 0, spawned.stderr);
-  const { lease, campaign } = JSON.parse(spawned.stdout);
+  const { lease, campaign, envelope } = JSON.parse(spawned.stdout);
   const child = sink.leases().get(lease);
   assert.equal(child.parent_lease_id, turn);
   assert.equal(child.envelope, ENVELOPE.ExecuteLocal);
+  assert.equal(envelope, ENVELOPE.ExecuteLocal);
   assert.equal(existsSync(auditDb), false);
 
   // The sub-session presents the child: the broker finds it and admits the run.
@@ -90,6 +100,29 @@ test("a subagent spawned with GAS_BROKER_SOCKET gets its lease from the broker, 
   const admitted = admit(sink, sub, 0);
   assert.equal(admitted.admission.run, true);
   assert.equal(admitted.receipt.lease_id, lease);
+});
+
+test("a subagent that asks for more than its turn has gets the turn's envelope, and is told so", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const { turn } = workWithTurn(sink, ENVELOPE.ReadOnly);
+
+  const spawned = await spawnSubagent({
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+  });
+  assert.equal(spawned.code, 0, spawned.stderr);
+  const { lease, envelope } = JSON.parse(spawned.stdout);
+  assert.equal(sink.leases().get(lease).envelope, ENVELOPE.ReadOnly);
+  assert.equal(envelope, ENVELOPE.ReadOnly);
+  assert.ok(
+    spawned.stderr.includes(`${lease} is ReadOnly, not ExecuteLocal (no wider than its parent ${turn})`),
+    spawned.stderr,
+  );
+  assert.match(spawned.stderr, /\[subagent\] .* envelope=ReadOnly/);
 });
 
 test("revoke_lease.mjs with GAS_BROKER_SOCKET revokes in the broker, not in an old ledger left at AUDIT_DB", async (t) => {

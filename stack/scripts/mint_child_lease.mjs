@@ -12,7 +12,10 @@
 //      AXIS_CAMPAIGN_ID (defaults to parent), AXIS_ENVELOPE (defaults ReadOnly),
 //      GAS_BROKER_SOCKET (set: the broker process mints in its own ledger and
 //      AUDIT_DB is not opened, as for the gateway).
-// Prints the new child lease_id on stdout. Exit non-zero on failure.
+// The child gets no wider an envelope than its parent has; stderr says when it
+// got less than AXIS_ENVELOPE, and why.
+// Prints the new child lease_id on stdout (--with-envelope: "<lease_id>
+// <envelope>", the envelope it got). Exit non-zero on failure.
 
 import { brokerLedgerFromEnv } from "../broker/client.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
@@ -56,4 +59,13 @@ if (!res?.minted) {
   console.error(`mint_child_lease: mint failed (${res?.reason || "unknown"})`);
   process.exit(1);
 }
-process.stdout.write(res.lease.lease_id + "\n");
+if (res.envelope !== envelope) {
+  const why = res.capped
+    ? `no wider than its parent ${parent}`
+    : res.held
+      ? "WriteCapable needs an approver"
+      : `its policy did not verify: ${res.policyReason || "unknown"}`;
+  console.error(`mint_child_lease: ${res.lease.lease_id} is ${res.envelope}, not ${envelope} (${why})`);
+}
+const withEnvelope = process.argv.includes("--with-envelope");
+process.stdout.write(withEnvelope ? `${res.lease.lease_id} ${res.envelope}\n` : `${res.lease.lease_id}\n`);
