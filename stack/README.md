@@ -62,6 +62,16 @@ The `/mcp` tool endpoint is **hardened** (it is a network listener, unlike a
 stdio pipe): loopback bind + bearer token + Origin validation (DNS-rebinding
 guard). See [`gateway/run_unified.sh`](./gateway/run_unified.sh) for the config.
 
+A model call is what moves a turn: on a new user prompt the gateway classifies
+it, revokes the previous turn's leases and mints the next. With
+`GATEWAY_MODEL_AUTH=token` (production, and every subagent's session) a model
+call needs the same token: give the harness `ANTHROPIC_AUTH_TOKEN` (or
+`ANTHROPIC_API_KEY`) set to it. A call without it is refused and recorded
+(`axis.model_auth_denied`) before anything reads it, so a subagent's harness or
+any other process that reaches the port cannot start, revoke or re-classify the
+session's turns. The gateway takes the token off before the request goes
+upstream ([`gateway/model_auth.js`](./gateway/model_auth.js)).
+
 ### Reusing a single plane standalone (two-process)
 
 The plane modules are plain libraries, so each plane also ships a standalone
@@ -331,7 +341,8 @@ This two-process seam is locked at the code level by
 |-----|---------|---------|
 | `GATEWAY_PORT` | `13400` | unified daemon listen port (inference + `/mcp`) |
 | `GATEWAY_BIND` | `127.0.0.1` | bind host (loopback-only by default) |
-| `GATEWAY_MCP_TOKEN` | _(minted)_ | bearer token required on `/mcp`; printed at startup if unset |
+| `GATEWAY_MCP_TOKEN` | _(minted)_ | bearer token required on `/mcp`, and on model calls with `GATEWAY_MODEL_AUTH=token`; printed at startup if unset |
+| `GATEWAY_MODEL_AUTH` | `off` (`token` under `GAS_PROFILE=production`, which refuses `off`, and for a subagent's session) | `token`: a model call must carry `GATEWAY_MCP_TOKEN` as `Authorization: Bearer` (`ANTHROPIC_AUTH_TOKEN`) or `x-api-key` (`ANTHROPIC_API_KEY`), taken off before the request goes upstream. Without it: 401 and `axis.model_auth_denied` (the first at once, then at most one per 10 s with a count), before any turn is started, ended or classified |
 | `CLAUDE_CONFIG_DIR` | sealed temp (product launch) | never `~/.claude`. `axis_seal_config` in [`scripts/tool_gating.env.sh`](./scripts/tool_gating.env.sh). Interactive `claude` without this is out of product. Probe: [`scripts/probe_launcher_settings.sh`](./scripts/probe_launcher_settings.sh). |
 | `AXIS_WRAP_AGENT` | unset (off) | `1` wraps the Claude process tree in host AXIS ([`scripts/wrap_agent_axis.sh`](./scripts/wrap_agent_axis.sh)) |
 | `AXIS_WRAP_REQUIRED` | unset (off) | `1` → wrap-absent **fails the launch**. Do not default this on Halo e2e (would fail demos). Test: [`scripts/wrap_required.test.sh`](./scripts/wrap_required.test.sh). |
@@ -398,7 +409,7 @@ This two-process seam is locked at the code level by
 | `AXIS_SELECTOR_FLOOR` | `0.4` | Minimum LAYA score for `top` |
 | `AXIS_SELECTOR_CROSSCHECK` | _(on)_ | With `llm`, a pick that would auto-mint more than ReadOnly (Testing) stands only if LAYA's top label agrees; otherwise ReadOnly. `off` skips it in dev; production refuses `off` |
 | `AXIS_SELECTOR_MODEL` / `AXIS_SELECTOR_URL` | `LEMON_MODEL` / `http://127.0.0.1:$LEMONADE_PORT` | Model and endpoint for `LEMON_CLASSIFY_MODE=llm`. Use the Lemonade model id exactly as `/api/v1/models` lists it |
-| `GAS_PROFILE` | _(unset)_ | `production` refuses replay/keyword/self-approval, `GAS_INGRESS=off` and `GAS_LEASE_LIMITS=off`, and requires catalog pin + `SANDBOX_SOCKET` + `GAS_BROKER_SOCKET` + `DEFENSECLAW_CONSULT=enforce` |
+| `GAS_PROFILE` | _(unset)_ | `production` refuses replay/keyword/self-approval, `GAS_INGRESS=off`, `GAS_LEASE_LIMITS=off` and `GATEWAY_MODEL_AUTH=off`, and requires catalog pin + `SANDBOX_SOCKET` + `GAS_BROKER_SOCKET` + `DEFENSECLAW_CONSULT=enforce` |
 | `GAS_LEASE_LIMITS` | on | Each lease's calls run with its envelope's limits from the pinned `platforms/halo/lease-limits.yaml` (tasks, memory with no swap, CPUs). Host AXIS: in that lease's own cgroup v2, killed and removed with the lease; the gateway takes its cgroup over when that is delegated to it alone (a `Delegate=yes` unit), else asks the user's systemd manager for a delegated scope, and refuses to start when neither works. Session sandbox (`SANDBOX_SOCKET`): each call carries the limits and the runner applies them inside the VM, or refuses the call. `off` (dev only) runs calls without limits |
 | `DEFENSECLAW_CONSULT` | `off` | `enforce`: DefenseClaw inspects each turn's prompt before admit (`shared/admit_consult.js`). block or HIGH/CRITICAL → nothing minted, turn ReadOnly; confirm → every label wider than ReadOnly held for approval. Uses `DEFENSECLAW_URL` (loopback in production) and `DEFENSECLAW_TOKEN_FILE`. The ledger keeps class, severity, rule ids, latency; never the prompt |
 | `DEFENSECLAW_CONSULT_FAIL` | `open` | `closed`: no answer vetoes the turn. Production is always closed |

@@ -45,7 +45,17 @@ import {
   buildTaintEvent,
   buildOutsideToolsEvent,
   buildOutsideCallEvent,
+  buildTurnEnd,
+  buildModelAuthDenied,
 } from "./tool_plane/sqlite_events.js";
+import {
+  createRefusalLog,
+  credentialDigest,
+  credentialOk,
+  modelAuthMode,
+  presentedCredentials,
+  stripCredentials,
+} from "./model_auth.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
@@ -126,6 +136,8 @@ export function createUnifiedGateway({
     bindHost: String(env.GATEWAY_BIND || "127.0.0.1").trim(),
     mcpToken: String(env.GATEWAY_MCP_TOKEN || "").trim() || randomUUID(),
     mcpTokenMinted: !String(env.GATEWAY_MCP_TOKEN || "").trim(),
+    // The same token is the right to drive this session's model calls (model_auth.js).
+    modelAuth: modelAuthMode(env, { production: isProduction(env) }),
   };
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
@@ -144,6 +156,9 @@ export function createUnifiedGateway({
       "ignored standing intent flags (unsupported in connector config):",
       standingIntent.join(","),
     );
+  }
+  if (cfg.modelAuth === "token" && String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") {
+    log("GATEWAY_MODEL_AUTH=off ignored: a subagent's session always needs its token on model calls");
   }
   let gatewayCatalog = null;
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
@@ -198,6 +213,7 @@ export function createUnifiedGateway({
   let currentTurn = 0;
   let classifyCounter = 0;
   let lastMintedTurn = -1;
+  let turnTrace = null; // the trace of the turn identity.turnLeaseId belongs to
   let sessionStart = null; // memoized once-only session start promise
 
   // Session start, parity with the stdio connector's ensureSessionStarted:
@@ -283,16 +299,34 @@ export function createUnifiedGateway({
     return revoked;
   }
 
+  // The next turn revokes this turn's lease and everything under it, which
+  // ends the turn: axis.turn_end, on the ended turn's trace and lineage, names
+  // every lease the revoke reached.
+  function endTurn(nextTurn) {
+    const leaseId = identity.turnLeaseId;
+    const revoked = retire(leaseId);
+    seeder.retired(leaseId);
+    emitDurable({
+      sqliteSink: sink,
+      fallbackSink: fallback,
+      event: buildTurnEnd(identity, turnTrace, {
+        turn: lastMintedTurn,
+        lease_id: leaseId,
+        reason: "next_turn",
+        next_turn: nextTurn,
+        revoked,
+      }),
+    });
+    identity.turnLeaseId = null;
+    turnTrace = null;
+  }
+
   // Mint once per turn after the envelope is in memory. Classify path does this
   // before inference; runTool is the fallback when classify did not run.
   // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
-    if (identity.turnLeaseId) {
-      retire(identity.turnLeaseId);
-      seeder.retired(identity.turnLeaseId);
-      identity.turnLeaseId = null;
-    }
+    if (identity.turnLeaseId) endTurn(turn);
     const r = mintTurnChild({
       sink,
       identity,
@@ -305,6 +339,7 @@ export function createUnifiedGateway({
     if (r.minted) {
       lastMintedTurn = turn;
       identity.turnLeaseId = r.lease.lease_id;
+      turnTrace = infProxy.traceState.ensure();
       const cls = turnState.get(identity.session, turn);
       if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r);
       log(
@@ -925,6 +960,34 @@ export function createUnifiedGateway({
     return got.length === want.length && timingSafeEqual(got, want);
   }
 
+  // A model call without this session's token is recorded and refused before
+  // the inference plane reads it, so no turn starts, ends or changes, and no
+  // session start or lease is created for it.
+  const modelAuthRefusals = createRefusalLog({
+    write: (record) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildModelAuthDenied(identity, record) }),
+  });
+  function refuseModelCall(req, res, url, presented) {
+    const clip = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
+    const reason = presented.length ? "mismatch" : "missing";
+    modelAuthRefusals.refused({
+      reason,
+      method: req.method ?? null,
+      path: clip(url),
+      credential_digest: credentialDigest(presented[0]),
+      client: clip(req.headers["user-agent"]),
+      turn: currentTurn,
+      turn_lease_id: identity.turnLeaseId ?? null,
+    });
+    log(`model call ${req.method} ${url} refused: ${reason} session token`);
+    req.resume();
+    res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
+    res.end(JSON.stringify({
+      type: "error",
+      error: { type: "authentication_error", message: "this gateway session's token is required (ANTHROPIC_AUTH_TOKEN)" },
+    }));
+  }
+
   function createHttpHandler(channelLeaseId = null) {
     return async (req, res) => {
      try {
@@ -958,6 +1021,14 @@ export function createUnifiedGateway({
         res.end(JSON.stringify({ error: "lease_channel_is_mcp_only" }));
         return;
       }
+      if (cfg.modelAuth === "token") {
+        const presented = presentedCredentials(req.headers);
+        if (!credentialOk(presented, cfg.mcpToken)) {
+          refuseModelCall(req, res, url, presented);
+          return;
+        }
+        stripCredentials(req.headers);
+      }
       await infProxy.handle(req, res);
      } catch (err) {
        // Safety net: never leave a socket hung on an unhandled rejection.
@@ -989,6 +1060,7 @@ export function createUnifiedGateway({
   }
 
   async function close() {
+    modelAuthRefusals.close();
     stopExpiryWatcher();
     for (const srv of leaseServers) {
       try { srv.close(); } catch { /* best-effort */ }
@@ -1173,6 +1245,9 @@ if (invokedAsMain()) {
       if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
       if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
       else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
+      if (gw.cfg.modelAuth === "token") {
+        console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
+      }
       if (harnessInVmEnabled(process.env)) {
         gw.ensureSession().then(async () => {
           await gw.bindLeaseChannels(dir);
@@ -1190,6 +1265,9 @@ if (invokedAsMain()) {
       // Only print a MINTED token (an operator-pinned GATEWAY_MCP_TOKEN is a secret).
       if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
       else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
+      if (gw.cfg.modelAuth === "token") {
+        console.error("[gateway] model calls need the same token (GATEWAY_MODEL_AUTH=token): the harness sends it as ANTHROPIC_AUTH_TOKEN");
+      }
     });
   }
 }

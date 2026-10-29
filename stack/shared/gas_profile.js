@@ -110,6 +110,7 @@ export function productionGuard(env = process.env) {
   if (String(env.GAS_POLICY_AUTHORITY || "").trim() === "none") reasons.push("GAS_POLICY_AUTHORITY=none");
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
+  if (String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") reasons.push("GATEWAY_MODEL_AUTH=off");
 
   const live = liveJev(env);
   if (mode === "laya") {

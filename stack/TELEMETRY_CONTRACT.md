@@ -124,6 +124,7 @@ Lifecycle per session:
 ```
 axis.session_start   (once; unified daemon: first inference request or tool call, standalone: first tool call)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
+axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.8)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
 ```
@@ -520,6 +521,60 @@ One row per call to an outside tool. `call` carries `server`, `tool`,
 `result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the arguments
 or the result.
 
+### 3.8 `axis.turn_end` (unified gateway)
+
+Emitted when the next turn revokes the previous turn's lease and everything
+under it: its catalog children, any subagent's lease minted under it, and
+that subagent's own turns. It is the turn's end, so it carries the ended
+turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
+lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
+ended turn), `lease_id` (its lease), `reason` (`next_turn`), `next_turn`, and
+`revoked`: every lease id the revoke reached. A turn re-minted within itself
+(narrowed for taint, released by an approver) is not an end; `axis.taint` and
+`axis.approval.decided` record those. An approver's stop revokes the whole
+work and is recorded by `axis.approval.stop`.
+
+```json
+{
+  "event": "axis.turn_end",
+  "lease_id": "L104",
+  "turn_end": { "turn": 0, "lease_id": "L104", "reason": "next_turn", "next_turn": 1,
+                "revoked": ["L104", "L105", "L106"] }
+}
+```
+
+### 3.9 `axis.model_auth_denied` (unified gateway, `GATEWAY_MODEL_AUTH=token`)
+
+A model call is what moves a turn: on a new user prompt the gateway classifies
+it, revokes the previous turn's leases and mints the next. With
+`GATEWAY_MODEL_AUTH=token` (production, and every subagent's session) a model
+call must carry the session's token (`GATEWAY_MCP_TOKEN`, the one `/mcp`
+requires) as `Authorization: Bearer` or `x-api-key`; the gateway takes both
+headers off before the request goes upstream. A call without it gets 401 and
+this row, written before the inference plane reads the call, so no turn
+starts, ends or changes and no session start or lease is created for it.
+
+`model_auth` carries `reason` (`missing`: no credential; `mismatch`: one
+that is not this session's), `method`, `path`, `credential_digest` (the first
+16 hex of the SHA-256 of the credential sent, so another session's token is
+recognisable by its digest; never the credential), `client` (the user agent,
+clipped), `turn` and `turn_lease_id` (the turn that stayed current), and
+`suppressed`. Any process on the machine can send such calls, so the first is
+written at once and then at most one row per 10 s per session; `suppressed`
+counts the refusals before a row that were not written, and session end writes
+the last one pending. Rows plus their `suppressed` add up to every refusal.
+Lineage fields only once the session has a lease.
+
+```json
+{
+  "event": "axis.model_auth_denied",
+  "lease_id": "L104",
+  "model_auth": { "reason": "mismatch", "method": "POST", "path": "/v1/messages",
+                  "credential_digest": "sha256:5d41402abc4b2a76", "client": "claude-cli/2.1.283",
+                  "turn": 0, "turn_lease_id": "L104", "suppressed": 0 }
+}
+```
+
 ---
 
 ## 4. Field reference — `axis.toolcall`
@@ -890,7 +945,9 @@ Every event carries an OTEL-shaped envelope (additive — SQLite is the source o
 
 **Trace model:** one user prompt + all LLM/tool calls it triggers = one `trace_id`.
 The inference proxy is the trace authority; it writes to `AXIS_TRACE_STATE`, which
-the tool connector reads.
+the tool connector reads. On the unified gateway a turn opens with
+`llm.turn_classified` and ends with `axis.turn_end` (§3.8) when the next turn
+revokes its leases; both carry the turn's `trace_id`.
 
 **Session lifecycle events** (`session_start` / `session_end`) bracket the whole
 session rather than a single turn, so they carry a **session-scoped** trace: both

@@ -12,6 +12,7 @@
 #
 # Point Claude Code at it:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:${GATEWAY_PORT:-13400}
+#   export ANTHROPIC_AUTH_TOKEN="$GATEWAY_MCP_TOKEN"   # with GATEWAY_MODEL_AUTH=token
 #   claude -p "..." --mcp-config gateway/mcp.json --allowedTools mcp__axis__run ...
 #
 # Config (env; sensible defaults shown):
@@ -36,8 +37,9 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
-#                                          GAS_POLICY_AUTHORITY=none, GAS_INGRESS=off and
-#                                          GAS_LEASE_LIMITS=off; require catalog pin +
+#                                          GAS_POLICY_AUTHORITY=none, GAS_INGRESS=off,
+#                                          GAS_LEASE_LIMITS=off and GATEWAY_MODEL_AUTH=off;
+#                                          require catalog pin +
 #                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
 #   GAS_LEASE_LIMITS      on               each lease runs in its own cgroup with its
 #                                          envelope's limits (platforms/halo/lease-limits.yaml);
@@ -81,6 +83,9 @@
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
 #                                          mcp.json Authorization header
+#   GATEWAY_MODEL_AUTH    off (production token)  token: model calls need GATEWAY_MCP_TOKEN
+#                                          too (ANTHROPIC_AUTH_TOKEN); without it 401 and
+#                                          axis.model_auth_denied, and no turn moves
 #
 # The /mcp tool endpoint is HARDENED (it is a network listener, unlike a stdio
 # pipe): loopback bind + bearer token + Origin validation (DNS-rebinding guard).
