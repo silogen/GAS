@@ -21,7 +21,10 @@ import { startBrokerProcess as startBroker } from "./test_support.js";
 import { startDeviceDaemon } from "../gateway/device_daemon.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import { commitLineageStart, commitRunAdmit, commitTurnChild, retireLeaseCone } from "../gateway/tool_plane/broker.js";
+import { commitTurnCatalogAdmit } from "../gateway/tool_plane/catalog_session.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
+import { mintTurnChild } from "../gateway/tool_plane/turn_lease.js";
+import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
 import { ENVELOPE } from "../shared/envelope_policy.js";
 import { bindHarnessConversation, conversationsDir, harnessConfigDir } from "../shared/work_conversation.js";
 
@@ -29,6 +32,7 @@ const SCRIPTS = fileURLToPath(new URL("../scripts/", import.meta.url));
 const PATH = `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`;
 const HOST = { cpu_times: { idle: 1, total: 2 }, mem_used_bytes: 10, mem_total_bytes: 100, uptime_s: 5 };
 const CONVERSATION = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const CATALOG = loadCatalogFile(defaultCatalogPath());
 
 function identityFor(session, env = {}) {
   return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1", ...env });
@@ -123,6 +127,84 @@ test("a subagent that asks for more than its turn has gets the turn's envelope, 
     spawned.stderr,
   );
   assert.match(spawned.stderr, /\[subagent\] .* envelope=ReadOnly/);
+});
+
+test("a subagent handed its task's catalog row gets the row's AXIS capabilities only where its parent holds them, and is told when it does not", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-parent");
+  commitLineageStart(sink, { identity, env: {} });
+  const testing = { identity, envelope: ENVELOPE.ExecuteLocal, approval: "allow", egress: [], env: {}, catalog: CATALOG, category: "Testing" };
+  const withRocm = commitTurnChild(sink, testing).lease;
+  const without = commitTurnChild(sink, { ...testing, category: null }).lease;
+  assert.deepEqual([withRocm.axis, without.axis], [["rocm"], []]);
+
+  const spawnAs = (parent) =>
+    spawnSubagent({
+      GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+      AUDIT_DB: join(dir, "audit.db"),
+      AXIS_PARENT_LEASE_ID: parent,
+      AXIS_ENVELOPE: "ExecuteLocal",
+      AXIS_CATEGORY: "Testing",
+    });
+  const granted = await spawnAs(withRocm.lease_id);
+  assert.equal(granted.code, 0, granted.stderr);
+  assert.deepEqual(sink.leases().get(JSON.parse(granted.stdout).lease).axis, ["rocm"]);
+  assert.doesNotMatch(granted.stderr, /has no/);
+
+  const refused = await spawnAs(without.lease_id);
+  assert.equal(refused.code, 0, refused.stderr);
+  const { lease } = JSON.parse(refused.stdout);
+  assert.deepEqual(sink.leases().get(lease).axis, []);
+  assert.ok(
+    refused.stderr.includes(`${lease} has no AXIS capability rocm (its parent ${without.lease_id} does not hold it)`),
+    refused.stderr,
+  );
+});
+
+test("through the broker, a subagent's catalog children hold no more than its lease, its spawn claims no campaign, and revoking its parent's turn reaches all of its work", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const { turn } = workWithTurn(sink, ENVELOPE.ExecuteLocal);
+
+  const spawned = await spawnSubagent({
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+  });
+  assert.equal(spawned.code, 0, spawned.stderr);
+  const { lease, campaign } = JSON.parse(spawned.stdout);
+  assert.equal(campaign, undefined, "the spawn claims no campaign: the broker derives it from the lease");
+
+  const sub = identityFor("s-subagent", { AXIS_LEASE_ID: lease });
+  assert.equal(commitLineageStart(sink, { identity: sub, env: {} }).ok, true);
+  const own = mintTurnChild({
+    sink, identity: sub, turn: 1, env: {}, approver: "ops", catalog: CATALOG,
+    envelopeSource: () => ({ envelope: "WriteCapable", category: "Remediation", approval: "allow", egress: [] }),
+  });
+  assert.equal(own.lease.parent_lease_id, lease);
+  assert.equal(own.envelope, ENVELOPE.ExecuteLocal);
+
+  const [testing] = commitTurnCatalogAdmit({
+    sink, identity: sub, parent_lease_id: own.lease.lease_id, maxEnvelope: own.envelope, env: {},
+    decisions: [{ label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [], axis: ["rocm"] }],
+  }).authorities;
+  assert.deepEqual(sink.leases().get(testing.lease_id).axis, [], "no rocm: the subagent's lease does not hold it");
+
+  assert.equal(admit(sink, sub, 0).admission.run, true);
+  const revoked = retireLeaseCone(sink, turn);
+  assert.ok(revoked.includes(own.lease.lease_id) && revoked.includes(testing.lease_id), JSON.stringify(revoked));
+  const next = admit(sink, sub, 1);
+  assert.equal(next.admission.run, false);
+  assert.equal(next.leaseRevoked, true);
+
+  const db = b.db();
+  const mismatches = db.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.lineage.campaign_mismatch'").get().n;
+  db.close();
+  assert.equal(mismatches, 0);
 });
 
 test("revoke_lease.mjs with GAS_BROKER_SOCKET revokes in the broker, not in an old ledger left at AUDIT_DB", async (t) => {

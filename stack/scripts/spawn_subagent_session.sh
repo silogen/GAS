@@ -7,8 +7,9 @@
 #
 # A subagent is a delegated unit of work, so it gets its OWN lease — a child
 # under the parent turn/root lease — and runs under its OWN envelope policy,
-# never wider than the lease it is minted under. Its turns are minted under its
-# lease, so they are never wider either, and revoking the parent ends them too.
+# never wider than the lease it is minted under. Its turns and catalog children
+# are minted under its lease and within it, so they are never wider either, and
+# revoking the parent ends them too.
 # Because the governed agent's Task/Agent tool is disabled, subagents are spawned
 # by the harness, not by the model: this helper mints the child lease (broker-
 # mediated) and exports the child lease triple so a fresh connector process acts
@@ -25,7 +26,11 @@
 #                            turn the child gets at most the turn's, and the
 #                            sub-session's AXIS_ENVELOPE is the one it got
 # Optional:
-#   AXIS_CAMPAIGN_ID         the durable root (defaults to the parent)
+#   AXIS_CATEGORY            the catalog label of the subagent's task: the child gets
+#                            that row's AXIS capabilities and egress, as far as the
+#                            parent holds them; without it, none
+#   AXIS_CAMPAIGN_ID         a claim of the durable root; the broker derives the
+#                            campaign from the lease and records a claim that differs
 #   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)
 #   GAS_BROKER_SOCKET        the broker process: it mints the child in its own
 #                            ledger, the sub-session reaches the ledger through it,
@@ -43,7 +48,6 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${AUDIT_DB:?set AUDIT_DB (shared ledger)}"
 : "${AXIS_PARENT_LEASE_ID:?set AXIS_PARENT_LEASE_ID (parent turn/root lease)}"
 : "${AXIS_ENVELOPE:?set AXIS_ENVELOPE (ReadOnly|ExecuteLocal|WriteCapable)}"
-export AXIS_CAMPAIGN_ID="${AXIS_CAMPAIGN_ID:-$AXIS_PARENT_LEASE_ID}"
 
 minted="$(node "$here/mint_child_lease.mjs" --with-envelope)"
 child="${minted%% *}"
@@ -57,7 +61,7 @@ if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
   export AXIS_TASK="$AXIS_SUBAGENT_TASK"
 fi
 
-echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID campaign=$AXIS_CAMPAIGN_ID envelope=$AXIS_ENVELOPE" >&2
+echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID envelope=$AXIS_ENVELOPE" >&2
 
 # If a command was passed after `--`, exec it under this sub-session env.
 if [ "$#" -gt 0 ]; then
