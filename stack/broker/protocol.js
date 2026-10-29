@@ -22,6 +22,7 @@ export const GATEWAY_OPS = new Set([
   "commitLineageStart",
   "commitLineageComplete",
   "commitRunAdmit",
+  "commitHarnessStart",
   "commitTurnChild",
   "commitCatalogChildren",
   "retireLeaseCone",
@@ -32,7 +33,7 @@ export const GATEWAY_OPS = new Set([
   "campaignPublishExport",
 ]);
 
-export const HELPER_OPS = new Set(["health", "receipt.redeem"]);
+export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem"]);
 
 export const PROXY_OPS = new Set(["health", "ticket.check", "file.check"]);
 
@@ -41,6 +42,8 @@ export const BROKER_EVENTS = new Set([
   "axis.toolcall.intent",
   "axis.lineage.campaign_mismatch",
   "axis.receipt.redeemed",
+  "axis.harness.intent",
+  "axis.harness.redeemed",
   "axis.ticket.checked",
 ]);
 

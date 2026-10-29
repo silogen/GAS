@@ -12,10 +12,33 @@
 // The helper identifies this process by its kernel uid; nothing here is an
 // identity claim. Lease and admission decisions stay in the gateway.
 
+import { createHash } from "node:crypto";
 import net from "node:net";
 
 export const CONTROL_PROTOCOL_VERSION = 1;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+/** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
+ *  as `startHarness` sends them. Each field is length-prefixed, so no two
+ *  specs share a digest. The helper computes the same (broker.rs
+ *  `harness_digest`) and the broker matches the two. */
+export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
+  const fields = ["harness-v1", String(argv.length), ...argv];
+  const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  fields.push(String(keys.length));
+  for (const key of keys) fields.push(key, String(env[key]));
+  for (const part of [cwd, mcpJson]) {
+    if (part) fields.push("1", String(part));
+    else fields.push("0");
+  }
+  const hash = createHash("sha256");
+  for (const field of fields) {
+    const bytes = Buffer.from(field, "utf8");
+    hash.update(`${bytes.length}:`);
+    hash.update(bytes);
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
 
 export class SandboxError extends Error {
   constructor(kind, message) {
@@ -156,8 +179,11 @@ export class SessionSandbox {
   }
 
   /** Spawn uid 10000 in the guest without AXIS. Completions go through guest-proxy.
-   *  `wait: true` runs a probe to completion; default detaches the long-lived harness. */
-  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson } = {}) {
+   *  `wait: true` runs a probe to completion; default detaches the long-lived harness.
+   *  `receipt` is the broker's command_id for this start (harnessDigest of the
+   *  same argv, env, cwd and mcpJson); a helper configured with a broker
+   *  redeems it, and refuses the start without one. */
+  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, receipt } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new SandboxError("invalid_request", "startHarness needs argv");
@@ -174,6 +200,7 @@ export class SessionSandbox {
           timeout_ms: timeoutMs,
           ...(cwd ? { cwd } : {}),
           ...(mcpJson ? { mcp_json: mcpJson } : {}),
+          ...(receipt ? { receipt } : {}),
         },
       },
       { timeoutMs: (wait ? timeoutMs : 15_000) + 15_000 },

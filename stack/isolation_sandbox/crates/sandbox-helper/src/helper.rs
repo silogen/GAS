@@ -34,7 +34,7 @@ use tokio::{
 
 use crate::{
     backend::{write_private, Backend, LaunchRequest},
-    broker::{policy_digest, Redeem},
+    broker::{harness_digest, policy_digest, Redeem, RedeemHarness},
     config::HelperConfig,
     export::{
         extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
@@ -361,6 +361,23 @@ impl Helper {
             return Err(HelperError::InvalidRequest("harness argv is empty".into()));
         }
         let cwd = guest_harness_cwd(spec.cwd.as_deref())?;
+        if let Some(broker) = &self.config.broker {
+            let receipt = spec.receipt.as_deref().ok_or_else(|| {
+                HelperError::Rejected("start_harness without a broker receipt".into())
+            })?;
+            let digest = harness_digest(
+                &spec.argv,
+                &spec.env,
+                spec.cwd.as_deref(),
+                spec.mcp_json.as_deref(),
+            );
+            let redeem = RedeemHarness {
+                command_id: receipt,
+                session: &session.handle.session_id,
+                harness_sha256: &digest,
+            };
+            crate::broker::redeem_harness(broker, &redeem).await?;
+        }
         let mut channel = session.channel.lock().await;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
         let request_id = next_request_id(&mut channel);

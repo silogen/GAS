@@ -23,6 +23,9 @@ import { safeLeaseId } from "../shared/state_namespace.js";
 // directory between admission and exec.
 export const DEFAULT_RECEIPT_TTL_S = 900;
 
+/** Command ids of harness receipts (commitHarnessStart). A run receipt never has this prefix. */
+export const HARNESS_RECEIPT_PREFIX = "harness:";
+
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const MAX_LINEAGE_DEPTH = 32;
 
@@ -86,7 +89,7 @@ export function redeemReceipt(
   const sid = typeof session === "string" ? session : "";
   const lid = safeLeaseId(lease_id);
   const digest = String(policy_sha256 || "").toLowerCase();
-  if (!cid || !sid || !lid) return refuse("invalid_receipt");
+  if (!cid || !sid || !lid || cid.startsWith(HARNESS_RECEIPT_PREFIX)) return refuse("invalid_receipt");
   if (!DIGEST.test(digest)) return refuse("policy_unpinned");
   const out = sink.runInWriteTx(() => {
     const handle = sink.receiptHandle(cid);
@@ -113,6 +116,50 @@ export function redeemReceipt(
       policy_digest: digest,
     });
     return { ok: true, reason: null, lease_id: lid, envelope: live.row.envelope ?? null, policy_digest: digest };
+  });
+  return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
+}
+
+/**
+ * The helper's redeem, right before start_harness. A harness receipt
+ * (commitHarnessStart) must exist, be unspent and fresh, belong to the
+ * sandbox's session, carry the digest of what the helper is about to start,
+ * and its lease chain must still be ACTIVE at the epoch it was issued at.
+ * Spending it and the axis.harness.redeemed event are one write.
+ */
+export function redeemHarness(
+  sink,
+  { command_id, session, harness_sha256 } = {},
+  { ttlS = DEFAULT_RECEIPT_TTL_S, now = Date.now() / 1000 } = {},
+) {
+  const cid = typeof command_id === "string" ? command_id : "";
+  const sid = typeof session === "string" ? session : "";
+  const digest = String(harness_sha256 || "").toLowerCase();
+  if (!cid.startsWith(HARNESS_RECEIPT_PREFIX) || !sid || !DIGEST.test(digest)) return refuse("invalid_receipt");
+  const out = sink.runInWriteTx(() => {
+    const handle = sink.receiptHandle(cid);
+    if (!handle) return refuse("unknown_receipt");
+    if (handle.session !== sid) return refuse("wrong_session");
+    if (handle.redeemed_at != null) return refuse("receipt_spent");
+    if (!(now - Number(handle.created_at) <= ttlS)) return refuse("receipt_expired");
+    if (handle.fingerprint !== digest) return refuse("harness_mismatch");
+    const live = liveLease(sink, handle.lease_id);
+    if (!live.ok) return refuse(live.reason);
+    if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
+    if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
+      return refuse("receipt_spent");
+    }
+    sink.insertEvent({
+      event: "axis.harness.redeemed",
+      time: now,
+      identity: { session: sid },
+      command_id: cid,
+      handle_id: handle.handle_id,
+      lease_id: handle.lease_id,
+      lease_epoch: handle.lease_epoch,
+      harness_sha256: digest,
+    });
+    return { ok: true, reason: null, lease_id: handle.lease_id };
   });
   return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
 }

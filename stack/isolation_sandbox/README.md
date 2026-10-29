@@ -276,7 +276,12 @@ command runs changes.
   lease directory the call runs in (`cwd`), and the sha256 of the policy text
   the call carries, once per receipt. Anything but yes refuses the call
   (`rejected`; the VM is not torn down). The handle reports `receipts: true`.
-  Without `broker`, execs need no receipt (`platforms/halo/install_broker.sh`).
+  `startHarness` is held to the same: the gateway asks the broker for a
+  harness receipt (`commitHarnessStart`, under the session's live lease) and
+  the helper redeems it (`harness.redeem`) against the sha256 of the argv,
+  env, cwd and MCP config it is about to start (`harness_digest`). Without
+  `broker`, execs and harness starts need no receipt
+  (`platforms/halo/install_broker.sh`).
 - **Per session.** One VM per agent session, booted on its first admitted
   `run` with an empty workspace (`empty_workspace`). Its workspace source is
   the state root (`<AUDIT_DB>.state/`), which the helper's `workspace_roots`

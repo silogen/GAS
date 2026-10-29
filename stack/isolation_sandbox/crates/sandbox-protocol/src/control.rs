@@ -87,6 +87,10 @@ pub struct HarnessSpec {
     /// Written to `<cwd>/.mcp.json` as the harness user (HTTP MCP, no stdio child).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_json: Option<String>,
+    /// The broker's harness receipt. A helper configured with a broker
+    /// redeems it before it starts anything, and refuses without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

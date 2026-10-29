@@ -507,7 +507,7 @@ export class SqliteSink {
       return (
         this.#db
           .prepare(
-            `SELECT handle_id, lease_id, lease_epoch, command_id, session, created_at, redeemed_at, redeemed_policy
+            `SELECT handle_id, lease_id, lease_epoch, command_id, fingerprint, session, created_at, redeemed_at, redeemed_policy
                FROM handles WHERE command_id = ?`,
           )
           .get(String(command_id)) ?? null

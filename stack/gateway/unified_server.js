@@ -52,7 +52,7 @@ import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
-import { commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
+import { commitHarnessStart, commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
@@ -178,6 +178,7 @@ export function createUnifiedGateway({
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
+    authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
   // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).

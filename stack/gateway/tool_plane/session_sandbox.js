@@ -51,6 +51,7 @@ import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
   createSessionSandbox,
+  harnessDigest,
   SandboxError,
 } from "../../isolation_sandbox/client/isolation_sandbox.js";
 
@@ -214,7 +215,7 @@ export function harnessLaunchFromEnv(env = process.env) {
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -238,6 +239,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         onSyncFailed,
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env) : null,
+        authorizeHarness,
       })
     : null;
   return { profile, executor };
@@ -278,7 +280,8 @@ export class SessionSandboxExecutor {
    *     reason: string, syncError: string }) => void }} opts
    *   synced is the helper's sync-back result, null when the directory did not
    *   reach the host; syncError then says why. requireReceipts refuses a helper
-   *   that does not redeem receipts with the broker.
+   *   that does not redeem receipts with the broker. authorizeHarness(digest)
+   *   asks the broker for the harness receipt ({ ok, reason, command_id }).
    */
   constructor({
     socketPath,
@@ -296,6 +299,7 @@ export class SessionSandboxExecutor {
     onSyncFailed = () => {},
     harnessInVm = false,
     harnessLaunch = null,
+    authorizeHarness = null,
   }) {
     this.socketPath = socketPath;
     this.sessionId = sessionId;
@@ -312,6 +316,7 @@ export class SessionSandboxExecutor {
     this.onSyncFailed = onSyncFailed;
     this.harnessInVm = harnessInVm;
     this.harnessLaunch = harnessLaunch;
+    this.authorizeHarness = authorizeHarness;
     /** @type {Promise<any> | null} */
     this.ready = null;
     /** @type {Map<string, { dir: string, inboxSeen: string }>} leases imported into the sandbox */
@@ -745,9 +750,10 @@ export class SessionSandboxExecutor {
         const checked = await this.#checkAssurance(sandbox);
         if (this.harnessInVm) {
           this.log("starting guest harness (uid 10000, no AXIS wrap)");
-          const launch = this.harnessLaunch || harnessLaunchFromEnv();
           // Detach: a wait=true probe inside ensureSession deadlocks on /v1/messages.
-          await checked.startHarness({ ...launch, wait: false, timeoutMs: 0 });
+          const launch = { ...(this.harnessLaunch || harnessLaunchFromEnv()), wait: false, timeoutMs: 0 };
+          const receipt = await this.#harnessReceipt(checked, launch);
+          await checked.startHarness({ ...launch, receipt });
         }
         return checked;
       });
@@ -763,6 +769,18 @@ export class SessionSandboxExecutor {
       );
     }
     return this.ready;
+  }
+
+  /** The broker's receipt for this harness start. A broker refusal stops the
+   *  start; so does a helper that redeems receipts when there is none. Only a
+   *  helper without a broker, with no ledger to ask, starts without one. */
+  async #harnessReceipt(sandbox, launch) {
+    const redeems = sandbox.bindInfo().receipts === true;
+    const answer = this.authorizeHarness ? await this.authorizeHarness(harnessDigest(launch)) : null;
+    if (answer?.ok && answer.command_id) return answer.command_id;
+    if (!redeems && (!answer || answer.reason === "store_unavailable")) return null;
+    await sandbox.close().catch(() => {});
+    throw new SandboxError("rejected", `no broker receipt for the harness: ${answer?.reason ?? "no broker to ask"}`);
   }
 
   async #checkAssurance(sandbox) {

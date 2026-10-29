@@ -28,6 +28,7 @@ import {
   LEASE_OP,
   LEASE_STATE,
 } from "../../shared/lease_authority.js";
+import { HARNESS_RECEIPT_PREFIX, liveLease } from "../../broker/checks.js";
 import { capMintToEnvelope } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import { ENVELOPE, selectPolicyForLease } from "../../shared/envelope_policy.js";
@@ -535,6 +536,54 @@ export function commitRunAdmit(sink, args) {
       },
       admission,
     };
+  });
+}
+
+const HARNESS_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * A receipt to start the session's harness in its sandbox. The lease the
+ * session is bound to must be ACTIVE with its whole chain, at the epoch the
+ * gateway holds. The receipt names that lease and the digest of exactly what
+ * will start (client harnessDigest); the helper redeems it, once, right before
+ * start_harness.
+ *
+ * @returns {{ok:boolean, reason:string|null, command_id:string|null}}
+ */
+export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitHarnessStart({ identity, harness_sha256 });
+  const refused = (reason) => ({ ok: false, reason, command_id: null });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return refused(LEASE_CODE.store_unavailable);
+  const lease_id = identity?.lineage?.lease_id;
+  const digest = String(harness_sha256 || "").toLowerCase();
+  if (!identity?.session || !lease_id || !HARNESS_DIGEST.test(digest)) return refused(LEASE_CODE.invalid_op);
+  return sink.runInWriteTx(() => {
+    const live = liveLease(sink, lease_id);
+    if (!live.ok) return refused(live.reason);
+    const lease_epoch = Number(live.row.lease_epoch);
+    if (Number(identity.lineage.lease_epoch) !== lease_epoch) return refused("stale_epoch");
+    const command_id = `${HARNESS_RECEIPT_PREFIX}${identity.session}:${randomUUID()}`;
+    const handle_id = sink.insertHandleNested({
+      handle_id: randomUUID(),
+      lease_id,
+      tenant: identity.tenant,
+      fingerprint: digest,
+      command_id,
+      lease_epoch,
+      session: identity.session,
+    });
+    sink.insertEvent({
+      event: "axis.harness.intent",
+      time: Date.now() / 1000,
+      command_id,
+      handle_id,
+      lease_id,
+      campaign_id: identity.lineage.campaign_id,
+      lease_epoch,
+      identity: identity.identityBlock(),
+      harness_sha256: digest,
+    });
+    return { ok: true, reason: null, command_id };
   });
 }
 

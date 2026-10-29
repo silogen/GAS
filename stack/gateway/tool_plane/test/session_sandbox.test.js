@@ -22,7 +22,7 @@ import {
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
 import { ensureLeaseWorkspace } from "../../../shared/state_namespace.js";
-import { SandboxError } from "../../../isolation_sandbox/client/isolation_sandbox.js";
+import { harnessDigest, SandboxError } from "../../../isolation_sandbox/client/isolation_sandbox.js";
 
 function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
@@ -34,6 +34,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
   let running = 0;
   calls.maxRunning = 0;
   calls.execLimits = [];
+  calls.harnessSpecs = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
@@ -44,6 +45,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
       importPath: async (p) => calls.push(["import", id, p]),
       startHarness: async (spec) => {
         calls.push(["start_harness", spec?.argv?.[0], spec?.wait]);
+        calls.harnessSpecs.push(spec);
         return { pid: 9, uid: 10000, waited: Boolean(spec?.wait), exit_code: spec?.wait ? 0 : null, stdout: "", stderr: "" };
       },
       exec: async ({ command, cwd, policy, limits }) => {
@@ -519,6 +521,41 @@ test("HARNESS_IN_VM starts the guest harness on warm, not wrap_agent_axis", asyn
   assert.deepEqual(only(calls, "create"), [["create", path.resolve(root), true]]);
   assert.deepEqual(only(calls, "start_harness"), [["start_harness", "/usr/local/bin/axis-channel", false]]);
   assert.equal(only(calls, "exec").length, 0);
+});
+
+const PROBE = {
+  argv: ["/usr/local/bin/axis-channel", "messages-probe"],
+  cwd: "/home/harness",
+  env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
+};
+
+test("the harness starts on the broker's receipt for exactly what starts", async () => {
+  const asked = [];
+  const authorizeHarness = async (digest) => {
+    asked.push(digest);
+    return { ok: true, reason: null, command_id: "harness:s:1" };
+  };
+  const { ex, calls } = executor(stateRoot(), { receipts: true, harnessInVm: true, harnessLaunch: PROBE, authorizeHarness });
+  await ex.warm();
+  assert.deepEqual(asked, [harnessDigest(PROBE)]);
+  assert.equal(calls.harnessSpecs.length, 1);
+  assert.equal(calls.harnessSpecs[0].receipt, "harness:s:1");
+  assert.equal(harnessDigest(calls.harnessSpecs[0]), asked[0]);
+});
+
+test("no receipt, no harness: a broker refusal, or a receipting helper with no broker to ask", async () => {
+  const refusing = async () => ({ ok: false, reason: "lease_not_active", command_id: null });
+  for (const opts of [
+    { receipts: false, authorizeHarness: refusing },
+    { receipts: true, authorizeHarness: refusing },
+    { receipts: true, authorizeHarness: null },
+    { receipts: true, authorizeHarness: async () => ({ ok: false, reason: "store_unavailable", command_id: null }) },
+  ]) {
+    const { ex, calls } = executor(stateRoot(), { ...opts, harnessInVm: true, harnessLaunch: PROBE });
+    await assert.rejects(ex.warm(), /no broker receipt for the harness/);
+    assert.equal(only(calls, "start_harness").length, 0, JSON.stringify(opts.receipts));
+    assert.equal(only(calls, "destroy").length, 1);
+  }
 });
 
 test("default HARNESS_IN_VM argv is the uid-10000 messages-probe", () => {
