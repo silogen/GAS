@@ -299,6 +299,7 @@ export function buildAuthorityMismatch(identity, {
   return {
     event: "axis.lineage.authority_mismatch",
     time: nowEpoch(),
+    ...(identity ? otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }) : {}),
     identity: identity?.identityBlock?.() ?? null,
     ...sessionLineageFields(identity),
     seq,

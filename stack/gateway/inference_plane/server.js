@@ -578,6 +578,7 @@ export function createInferenceProxy({
     cfg,
     identity,
     traceState,
+    sessionTrace,
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),

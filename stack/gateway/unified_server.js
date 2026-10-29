@@ -664,6 +664,8 @@ export function createUnifiedGateway({
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
+  // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
+  identity.sessionTrace = infProxy.sessionTrace;
 
   const deviceSampler = startDeviceSampler({
     sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),

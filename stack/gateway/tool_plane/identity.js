@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
+import { newTraceId } from "./trace.js";
 import {
   listCandidates as walletListCandidates,
   remember as walletRemember,
@@ -71,6 +72,9 @@ export class SessionIdentity {
     this.started = false;
     this.ended = false;
     this.seq = 0;
+    // Rows that are not about one turn's call are root spans of this trace
+    // (otel.js); the unified gateway replaces it with its inference plane's.
+    this.sessionTrace = { trace_id: newTraceId() };
     this.catalogAdmit = null;
     this.harness = null;
     this.campaignMismatchKeys = new Set();

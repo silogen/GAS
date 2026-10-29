@@ -105,6 +105,24 @@ test("one turn links by key from the prompt to the next call", async () => {
   }, { commands: ["echo one", "echo two"] });
 });
 
+test("both planes' session rows share one session trace, and no row is without a trace", async () => {
+  await withGateway(async ({ gw, post, rows, env }) => {
+    await post([{ role: "user", content: "run the tests" }]);
+    await gw.runTool("echo hi", undefined, { toolUseId: "toolu_t1" });
+    const [axisStart] = rows("axis.session_start");
+    const [llmStart] = rows("llm.session_start");
+    assert.match(axisStart.trace_id, /^[0-9a-f]{32}$/);
+    assert.equal(axisStart.trace_id, llmStart.trace_id);
+    assert.equal(axisStart.parent_span_id, null);
+    assert.match(axisStart.span_id, /^[0-9a-f]{16}$/);
+    assert.notEqual(axisStart.span_id, llmStart.span_id);
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const traceless = db.prepare("SELECT event FROM events WHERE json_extract(data, '$.trace_id') IS NULL").all().map((r) => r.event);
+    db.close();
+    assert.deepEqual(traceless, []);
+  });
+});
+
 // The requests Claude Code 2.1.121 sent on Halo around a compaction: three
 // calls, an automatic compaction, the summary it continued from, a /compact,
 // and the user's next prompt.
