@@ -18,7 +18,7 @@ One piece of work on the desk is one **campaign**. Its id is the **root lease id
 
 Every later lease (turn child, sub-agent, catalog child) hangs off that root via `parent_lease_id`. The stored join key `campaign_id` is that root, copied onto rows so you do not have to walk the tree on every query.
 
-A sub-agent's session presents its own lease, and its turn and catalog children hang off that lease, not off the root, with no wider envelope and no egress or AXIS capability the sub-agent's lease lacks. A revoke of the sub-agent's lease, or of the turn it was minted under, reaches all of its work.
+A sub-agent's session presents its own lease, and its turn and catalog children hang off that lease, not off the root, with no wider envelope and no egress or AXIS capability the sub-agent's lease lacks. A revoke of the sub-agent's lease, or of the turn it was minted under, reaches all of its work. A sub-agent the model starts with `delegate` (`GAS_DELEGATE=on`) hangs off the turn that called it; its start and end are `axis.subagent.*` rows on that turn's lease, naming its session and lease.
 
 ```
 leases (tree)                    events / STATE / GPU (rows)

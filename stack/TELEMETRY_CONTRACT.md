@@ -686,6 +686,34 @@ Written by the broker process itself, in the transaction they record:
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
 
+### 3.8 `axis.subagent.{start,end,refused}` (unified gateway, `GAS_DELEGATE=on`)
+
+One `start` and one `end` row per `delegate` call that minted a subagent's
+lease (`gateway/subagent.js`), on the delegating session at its turn's lease;
+one `refused` row per call that did not. `subagent` carries:
+
+- **start:** the subagent's `session` and `lease_id`, its `parent_lease_id`
+  (the turn), `proposed` (the `envelope`, `category` and `approval` its task
+  was classified as), the granted `envelope`, `held` (WriteCapable without an
+  approver), `capped` (narrowed to the turn's envelope), `egress`, `axis`,
+  `task_digest`, `task_chars`, the call's `tool_use_id`, `inherited_taint`
+  (the delegating session's `taint_id`, or `null`), and the `harness`'s name.
+- **end:** `session`, `lease_id`, `outcome` (`answered` \| `failed` \|
+  `timed_out` \| `revoked` \| `harness_failed`), `exit_code`, `signal`,
+  `duration_ms`, `tool_calls` (the subagent's `run` calls), `answer_digest`,
+  `answer_chars`, `truncated`, `tainted` (the reasons its own reads tainted it,
+  which taint the delegating session too), `revoked` (how many of its leases
+  were revoked when it ended), `error`.
+- **refused:** `reason` (`empty_task`, `no_turn`, `parent_not_synced`,
+  `consult_veto`, or the mint's code), `task_digest`, `tool_use_id`.
+
+The subagent's own rows (`axis.session_start`, its turns' `llm.request` and
+`axis.toolcall`) are under its own `session` and its own leases, which hang
+off the delegating turn's (CAMPAIGN_JOIN.md). A subagent whose delegating
+session was tainted starts tainted: its first `axis.taint` row has `reasons`
+`["inherited"]` and `inherited_from`, the delegating session. Never the task
+or the answer.
+
 ---
 
 ## 4. Field reference — `axis.toolcall`
