@@ -171,9 +171,10 @@ export function createInferenceProxy({
         env,
         onIngress,
         onCheck: onIngressCheck,
-        emit: (record, { identity: who, trace, lineage }) => theSink.emit(buildLlmIngress(who, trace, record, lineage)),
-        emitClassified: (record, { identity: who, trace, lineage }) => {
-          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage));
+        emit: (record, { identity: who, trace, lineage, requestSeq }) =>
+          theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
+        emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq));
           onIngressClassified?.(record);
         },
       })
@@ -264,7 +265,7 @@ export function createInferenceProxy({
     // request here.
     if (ingress && reqBody) {
       try {
-        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage() });
+        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
         if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
       } catch (e) {
         console.error("[lemon-proxy] ingress screen failed:", e.message || e);
@@ -386,7 +387,7 @@ export function createInferenceProxy({
 
     const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
     let raw;
-    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null };
+    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
 
     if (translate && upstream.ok) {
       const oaiRaw = await upstream.text().catch(() => "");
@@ -437,6 +438,7 @@ export function createInferenceProxy({
         status: upstream.status, durationMs,
         promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
         completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
+        toolUseIds: parsed.toolUseIds,
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),

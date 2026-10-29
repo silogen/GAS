@@ -37,6 +37,15 @@ function clipHarness(v) {
   return typeof v === "string" && v !== "" ? v.slice(0, 256) : null;
 }
 
+// A response asks for a handful of calls; the cap keeps a client from bloating
+// the record through them.
+const MAX_TOOL_USE_IDS = 64;
+
+function toolUseIdList(ids) {
+  if (!Array.isArray(ids)) return [];
+  return ids.map(clipHarness).filter(Boolean).slice(0, MAX_TOOL_USE_IDS);
+}
+
 /** Harness join on llm.request. Same client/version as axis.toolcall.harness;
  *  not a DefenseClaw agent inventory id. tool_use_id is a tool-call join only. */
 function llmHarnessBlock(harness) {
@@ -152,8 +161,9 @@ export function buildTurnClassified(identity, trace, classification = {}) {
 
 /** One tool result the proxy screened before the model saw it
  *  (inference_plane/ingress_screen.js). Names the result by digest and the tool
- *  that returned it; never carries its text. */
-export function buildLlmIngress(identity, trace, ingress, lineage = null) {
+ *  that returned it; never carries its text. `request_seq` is the request it
+ *  first arrived in: the llm.request with that request.seq is the call it fed. */
+export function buildLlmIngress(identity, trace, ingress, lineage = null, requestSeq = null) {
   return {
     event: "llm.ingress",
     time: nowEpoch(),
@@ -166,6 +176,7 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null) {
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
     turn: trace?.turn ?? 0,
+    request_seq: requestSeq,
     ingress,
   };
 }
@@ -173,7 +184,7 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null) {
 /** The background classifier's verdict on one result the rules let through
  *  (inference_plane/ingress_screen.js). Joins llm.ingress by digest; never
  *  carries the text. */
-export function buildLlmIngressClassified(identity, trace, record, lineage = null) {
+export function buildLlmIngressClassified(identity, trace, record, lineage = null, requestSeq = null) {
   return {
     event: "llm.ingress_classified",
     time: nowEpoch(),
@@ -186,6 +197,7 @@ export function buildLlmIngressClassified(identity, trace, record, lineage = nul
     ...lineageJoin(identity, lineage),
     identity: identity.identityBlock(),
     turn: trace?.turn ?? 0,
+    request_seq: requestSeq,
     ingress: record,
   };
 }
@@ -282,6 +294,7 @@ export function buildLlmRequest({
           completion_chars: result.completionChars ?? null,
           stop_reason: result.stopReason ?? null,
           tokens_measured: tokensMeasured,
+          tool_use_ids: toolUseIdList(result.toolUseIds),
         }
       : {
           status: null,
@@ -292,6 +305,7 @@ export function buildLlmRequest({
           completion_chars: null,
           stop_reason: null,
           tokens_measured: false,
+          tool_use_ids: [],
         },
   };
 }

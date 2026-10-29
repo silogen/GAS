@@ -88,7 +88,8 @@ export function isNewUserTurn(body) {
  *  `stop_reason`) AND the OpenAI Chat Completions shape (`choices[].message`,
  *  `usage.prompt_tokens`, `choices[].finish_reason`). The client-side Lemonade
  *  server speaks OpenAI; a frontier Anthropic gateway speaks Anthropic — the
- *  proxy forwards either verbatim, so telemetry parsing must read both. */
+ *  proxy forwards either verbatim, so telemetry parsing must read both.
+ *  `toolUseIds` are the ids of the tool calls the response asks for. */
 export function extractResponseJson(body) {
   // OpenAI chat/completions shape.
   if (Array.isArray(body?.choices)) {
@@ -103,6 +104,7 @@ export function extractResponseJson(body) {
       promptTokens: numOrNull(body?.usage?.prompt_tokens),
       completionTokens: numOrNull(body?.usage?.completion_tokens),
       stopReason: typeof choice.finish_reason === "string" ? choice.finish_reason : null,
+      toolUseIds: idsOf(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
     };
   }
   // Anthropic Messages shape.
@@ -111,6 +113,7 @@ export function extractResponseJson(body) {
     promptTokens: numOrNull(body?.usage?.input_tokens),
     completionTokens: numOrNull(body?.usage?.output_tokens),
     stopReason: typeof body?.stop_reason === "string" ? body.stop_reason : null,
+    toolUseIds: idsOf(Array.isArray(body?.content) ? body.content.filter((b) => b?.type === "tool_use") : []),
   };
 }
 
@@ -122,6 +125,10 @@ export function parseAnthropicSSE(raw) {
     promptTokens: null,
     completionTokens: null,
     stopReason: null,
+    toolUseIds: [],
+  };
+  const addId = (id) => {
+    if (typeof id === "string" && id && !out.toolUseIds.includes(id)) out.toolUseIds.push(id);
   };
   const texts = [];
   for (const line of String(raw).split("\n")) {
@@ -141,6 +148,8 @@ export function parseAnthropicSSE(raw) {
       const d = ch.delta || {};
       if (typeof d.content === "string") texts.push(d.content);
       else if (typeof d.reasoning_content === "string") texts.push(d.reasoning_content);
+      // A tool call's id comes with its first delta only.
+      for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) addId(tc?.id);
       if (ch.finish_reason) out.stopReason = ch.finish_reason;
       if (evt.usage) {
         out.promptTokens = numOrNull(evt.usage.prompt_tokens) ?? out.promptTokens;
@@ -156,6 +165,10 @@ export function parseAnthropicSSE(raw) {
           out.promptTokens = numOrNull(u.input_tokens) ?? out.promptTokens;
           out.completionTokens = numOrNull(u.output_tokens) ?? out.completionTokens;
         }
+        break;
+      }
+      case "content_block_start": {
+        if (evt.content_block?.type === "tool_use") addId(evt.content_block.id);
         break;
       }
       case "content_block_delta": {
@@ -180,4 +193,8 @@ export function parseAnthropicSSE(raw) {
 
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function idsOf(calls) {
+  return [...new Set(calls.map((c) => c?.id).filter((id) => typeof id === "string" && id))];
 }

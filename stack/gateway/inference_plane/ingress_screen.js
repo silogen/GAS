@@ -222,10 +222,10 @@ export function createIngressScreen({
    * this call. Throws when a tainting result could not be handed to onIngress;
    * the caller must not forward the request then.
    */
-  async function screen(body, { identity, trace = null, lineage = null } = {}) {
+  async function screen(body, { identity, trace = null, lineage = null, requestSeq = null } = {}) {
     const results = toolResults(body);
     if (results.length === 0) return { changed: false, screened: [] };
-    const ctx = { identity, trace, lineage };
+    const ctx = { identity, trace, lineage, requestSeq };
     const keyOf = (r) => `${r.tool_use_id ?? ""}|${r.digest}`;
     const fresh = [];
     for (const r of results) {

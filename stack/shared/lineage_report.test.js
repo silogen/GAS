@@ -82,6 +82,24 @@ test("finds requests that overlap and a history that got shorter", async () => {
   assert.deepEqual(r.drops, [{ session: S, seq: 3, from: 5, to: 2 }]);
 });
 
+test("follows each call a request asked for to the request its result fed", async () => {
+  const asked = (seq, time, messages, ids) => ({ ...request(seq, time, messages), result: { duration_ms: 1000, tool_use_ids: ids } });
+  const r = await report([
+    asked(0, 101, 1, ["toolu_a", "toolu_b", "toolu_c"]),
+    toolcall(0, 101.5, "toolu_a"),
+    toolcall(1, 101.6, "toolu_b"),
+    { ...ingress(101.7, "toolu_a"), request_seq: 1 },
+    // A row written before llm.ingress named its request.
+    ingress(101.8, "toolu_b"),
+    asked(1, 103, 3, []),
+  ]);
+  assert.deepEqual(r.chain, {
+    asked: 3, ran: 2, results: 2, fed: 1,
+    broken: [{ id: "toolu_b", missing: "request_seq" }, { id: "toolu_c", missing: "call" }],
+  });
+  assert.match(formatLineageReport("audit.db", r).join("\n"), /calls a request asked for: 3; ran 2, result recorded 2, result names the request it fed 1/);
+});
+
 test("without llm.turn_classified rows, turns come from the requests' traces", async () => {
   const r = await report([request(0, 1, 1, { trace: "x" }), request(1, 3, 3, { trace: "x" }), request(2, 5, 1, { trace: "y" })]);
   assert.deepEqual(r.turns.map((t) => [t.trace_id, t.requests]), [["x", 2], ["y", 1]]);

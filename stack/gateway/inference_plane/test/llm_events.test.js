@@ -16,6 +16,8 @@ import {
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  buildLlmIngress,
+  buildLlmIngressClassified,
 } from "../sqlite_events.js";
 
 function id() {
@@ -264,6 +266,28 @@ test("llm.request with no result has null fields", () => {
   assert.equal(e.result.status, null);
   assert.equal(e.result.tokens_measured, false);
   assert.equal(e.result.total_tokens, null);
+  assert.deepEqual(e.result.tool_use_ids, []);
+});
+
+test("llm.request names the tool calls its response asked for, clipped and capped", () => {
+  const base = {
+    identity: id(), seq: 2, model: "m", endpoint: "/v1/messages", stream: true, messages: 3, promptChars: 9, decision: "allow",
+  };
+  const e = buildLlmRequest({ ...base, result: { status: 200, durationMs: 5, toolUseIds: ["toolu_a", "", null, "toolu_b"] } });
+  assert.deepEqual(e.result.tool_use_ids, ["toolu_a", "toolu_b"]);
+  const many = Array.from({ length: 70 }, (_, i) => `toolu_${i}`);
+  const capped = buildLlmRequest({ ...base, result: { status: 200, durationMs: 5, toolUseIds: [...many, "x".repeat(300)] } });
+  assert.equal(capped.result.tool_use_ids.length, 64);
+  const long = buildLlmRequest({ ...base, result: { status: 200, durationMs: 5, toolUseIds: ["x".repeat(300)] } });
+  assert.equal(long.result.tool_use_ids[0].length, 256);
+});
+
+test("llm.ingress and llm.ingress_classified name the request the result arrived in", () => {
+  const trace = { trace_id: "a".repeat(32), root_span_id: "b".repeat(16), turn: 1 };
+  const result = { tool_use_id: "toolu_a", tool: "mcp__axis__run", digest: "sha256:x" };
+  assert.equal(buildLlmIngress(id(), trace, result, null, 3).request_seq, 3);
+  assert.equal(buildLlmIngressClassified(id(), trace, result, null, 3).request_seq, 3);
+  assert.equal(buildLlmIngress(id(), trace, result).request_seq, null);
 });
 
 test("llm.request never carries raw prompt/completion text (metadata only)", () => {

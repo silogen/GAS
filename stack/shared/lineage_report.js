@@ -60,6 +60,27 @@ function turnsOf(llm, classified) {
   });
 }
 
+// From each call a request asked for (llm.request.result.tool_use_ids): did it
+// run (axis.toolcall or axis.outside_call under that id), was its result
+// recorded (llm.ingress under that id), and does that row name a request of
+// the session (request_seq)? `broken` names the first link missing.
+function chainOf(llm, ran, results) {
+  const resultOf = new Map(results.map((r) => [r.e.ingress?.tool_use_id, r]).filter(([id]) => id));
+  const requestKeys = new Set(llm.map((r) => `${r.session}|${seqOf(r)}`));
+  const asked = llm.flatMap((r) => (Array.isArray(r.e.result?.tool_use_ids) ? r.e.result.tool_use_ids : []));
+  const chain = { asked: asked.length, ran: 0, results: 0, fed: 0, broken: [] };
+  for (const id of asked) {
+    const result = resultOf.get(id);
+    const fed = result && result.e.request_seq != null && requestKeys.has(`${result.session}|${result.e.request_seq}`);
+    if (ran.has(id)) chain.ran += 1;
+    if (result) chain.results += 1;
+    if (fed) chain.fed += 1;
+    const missing = !ran.has(id) ? "call" : !result ? "result" : !fed ? "request_seq" : null;
+    if (missing) chain.broken.push({ id, missing });
+  }
+  return chain;
+}
+
 function apiReport(requests, callIds, resultIds) {
   const handedOut = requests.filter((q) => q.answer?.type === "tool_use").map((q) => q.answer.id);
   return {
@@ -96,6 +117,7 @@ export function lineageReport(db, { requests = null } = {}) {
   const withId = calls.filter(idOf);
   const callIds = new Set(withId.map(idOf));
   const resultIds = new Set(results.map((r) => r.e.ingress?.tool_use_id).filter(Boolean));
+  const ranIds = new Set([...callIds, ...outside.map((o) => o.e.call?.tool_use_id).filter(Boolean)]);
 
   const overlaps = [];
   const drops = [];
@@ -137,6 +159,7 @@ export function lineageReport(db, { requests = null } = {}) {
       calls: outside.length,
       with_id: outside.filter((o) => o.e.call?.tool_use_id || o.e.harness?.tool_use_id).length,
     },
+    chain: chainOf(llm, ranIds, results),
     turns,
     overlaps,
     drops,
@@ -163,6 +186,14 @@ export function formatLineageReport(label, r) {
   out.push(`  of those, with an llm.ingress row for the same id: ${r.results.matched} of ${r.results.with_id}`);
   if (r.results.unmatched.length) out.push(`    no result row: ${list(r.results.unmatched)}`);
   out.push(`  outside calls with a tool_use_id: ${r.outside_calls.with_id} of ${r.outside_calls.calls}`);
+  const ch = r.chain;
+  out.push(
+    ch.asked
+      ? `  calls a request asked for: ${ch.asked}; ran ${ch.ran}, result recorded ${ch.results}, ` +
+          `result names the request it fed ${ch.fed}`
+      : "  calls a request asked for: none named (llm.request.result.tool_use_ids is empty or absent)",
+  );
+  if (ch.broken.length) out.push(`    broken: ${list(ch.broken.map((b) => `${b.id} (no ${b.missing})`))}`);
   out.push("  turns opened:");
   for (const t of r.turns) {
     out.push(

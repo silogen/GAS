@@ -89,6 +89,19 @@ test("a clean workspace result passes untouched, is recorded once, and is not co
   assert.equal(s.events.length, 1);
 });
 
+test("a result is emitted with the request it arrived in, and not again when a later request re-sends it", async () => {
+  const seqs = [];
+  const screen = createIngressScreen({
+    cfg: ingressConfig({ GAS_INGRESS: "on" }),
+    consult: fakeConsult(),
+    emit: (ingress, ctx) => seqs.push([ingress.tool_use_id, ctx.requestSeq]),
+  });
+  const results = [{ id: "toolu_1", tool: "mcp__axis__run", text: "ok" }];
+  await screen.screen(request(results), { identity, trace, requestSeq: 4 });
+  await screen.screen(request([...results, { id: "toolu_2", tool: "mcp__axis__run", text: "ok too" }]), { identity, trace, requestSeq: 5 });
+  assert.deepEqual(seqs, [["toolu_1", 4], ["toolu_2", 5]]);
+});
+
 test("a vetoed result is withheld every time the harness sends it, and taints the session once", async () => {
   const s = setup({ consult: fakeConsult(vetoesSecrets) });
   const results = [

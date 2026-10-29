@@ -901,9 +901,9 @@ export function createUnifiedGateway({
     });
     for (const t of outside.offered()) {
       const description = t.withdrawn ? "[withdrawn by GAS: its definition changed after it was offered; calls are refused]" : t.description;
-      mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args) => {
+      mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args, extra) => {
         await ensureSession();
-        return outside.call(t.offered, args);
+        return outside.call(t.offered, args, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
       });
     }
     return mcp;

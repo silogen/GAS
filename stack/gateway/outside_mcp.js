@@ -215,7 +215,9 @@ export function createOutsideMcp({
     return { isError: true, content: [{ type: "text", text: `[GAS blocked this call to ${record.offered}: ${REFUSALS[why]}. Nothing was sent.]` }] };
   }
 
-  async function call(offered, args = {}) {
+  /** `toolUseId` is the harness's id for the call, the key its result is
+   *  recorded under on the inference path (llm.ingress). */
+  async function call(offered, args = {}, { toolUseId = null } = {}) {
     const entry = tools.get(offered);
     const argsText = JSON.stringify(args ?? {});
     const tainted = isTainted();
@@ -223,6 +225,7 @@ export function createOutsideMcp({
       server: entry?.server ?? null,
       tool: entry?.name ?? null,
       offered,
+      tool_use_id: typeof toolUseId === "string" && toolUseId ? toolUseId.slice(0, 256) : null,
       tainted,
       args_digest: ingressDigest(argsText),
       args_chars: argsText.length,

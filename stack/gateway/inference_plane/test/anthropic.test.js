@@ -110,3 +110,39 @@ test("parseAnthropicSSE also parses an OpenAI-style delta stream", () => {
   assert.equal(r.completionTokens, 2);
   assert.equal(r.stopReason, "stop");
 });
+
+// --- the tool calls a response asks for (llm.request.result.tool_use_ids) ---
+test("extractResponseJson names the tool calls an Anthropic or OpenAI response asks for", () => {
+  const anthropic = extractResponseJson({
+    content: [
+      { type: "text", text: "running two" },
+      { type: "tool_use", id: "toolu_a", name: "mcp__axis__run", input: {} },
+      { type: "tool_use", id: "toolu_b", name: "mcp__axis__run", input: {} },
+    ],
+    stop_reason: "tool_use",
+  });
+  assert.deepEqual(anthropic.toolUseIds, ["toolu_a", "toolu_b"]);
+  const openai = extractResponseJson({
+    choices: [{ message: { content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "run" } }] } }],
+  });
+  assert.deepEqual(openai.toolUseIds, ["call_1"]);
+  assert.deepEqual(extractResponseJson({ content: [{ type: "text", text: "done" }] }).toolUseIds, []);
+});
+
+test("parseAnthropicSSE names the tool calls a stream asks for, each once", () => {
+  const anthropic = parseAnthropicSSE([
+    'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+    'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_s1","name":"mcp__axis__run","input":{}}}',
+    'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}',
+    'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_s2","name":"mcp__axis__run","input":{}}}',
+    "",
+  ].join("\n"));
+  assert.deepEqual(anthropic.toolUseIds, ["toolu_s1", "toolu_s2"]);
+  const openai = parseAnthropicSSE([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"run","arguments":""}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}',
+    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+    "",
+  ].join("\n"));
+  assert.deepEqual(openai.toolUseIds, ["call_x"]);
+});
