@@ -37,9 +37,8 @@ explicitly out of scope — unless the gateway can show (1) a live lease/grant,
 Host vs guest seats: [`ARCHITECTURE_SEATS.md`](../ARCHITECTURE_SEATS.md).
 This file is the staged engineering plan.
 
-SPACE (verified): the boundary held in **all 54** runs with egress fully
-blocked; once a narrow set of package repositories was allowed, **4 of 9 models** reached a blocked destination. Do not give the guest a limited
-allowlist. One vsock destination also moots QUIC and ECH.
+Do not give the guest a limited allowlist. With one vsock destination there
+is nothing to allow, and QUIC and ECH are moot.
 
 **Method.** Assume-compromise: inject the hostile call programmatically; do
 not prompt Claude into misbehaving. Every deny has a paired invalid-negative.
