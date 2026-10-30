@@ -153,11 +153,27 @@ export function createUnifiedGateway({
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
+  /** The work's lineage once the broker has bound it, else null.
+   *  session_parent_lease_id is the lease the session's own lease was minted
+   *  under (a subagent's parent turn), null on a work-root: the bound
+   *  session's (identity.sessionLineage), since each turn rebinds the lineage. */
+  function boundLineage() {
+    return identity.lineageBound
+      ? {
+          campaign_id: identity.lineage.campaign_id,
+          lease_id: identity.lineage.lease_id,
+          session_parent_lease_id: identity.sessionLineage?.parent_lease_id ?? null,
+        }
+      : null;
+  }
   // DEFENSECLAW_SESSION=on: DefenseClaw is told how this session unfolds, not
   // only asked about each command and text (shared/admission/session.js).
   const dcSession = createDefenseClawSession(env, {
     sessionId: identity.session,
     pairing: admission.name === "defenseclaw",
+    rootOf: () => boundLineage()?.campaign_id ?? null,
+    parentOf: () => boundLineage()?.session_parent_lease_id ?? null,
+    sessionTraceOf: () => identity.sessionTrace ?? null,
   });
   if (dcSession) cfg.defenseclaw_session = "on";
   const consultCfg = consultConfig(env);
@@ -687,6 +703,7 @@ export function createUnifiedGateway({
       event: out.event,
       result: out.result ?? null,
       prerun,
+      trace,
     });
     if (!report) return out;
     const text = String(out.mcpText ?? "");
@@ -747,11 +764,8 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
-    onNewTurn: dcSession ? () => dcSession.turn() : null,
-    lineageOf: () =>
-      identity.lineageBound
-        ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
-        : null,
+    onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
+    lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
@@ -801,7 +815,7 @@ export function createUnifiedGateway({
     if (dcSession) await dcSession.turn();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(info.lastUserText || info.promptText, sessionEnv);
+    const cls = await classifyTurn(info.lastUserText || info.promptText, sessionEnv, { lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
     await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };
@@ -1020,7 +1034,10 @@ export function createUnifiedGateway({
       const description = t.withdrawn ? "[withdrawn by GAS: its definition changed after it was offered; calls are refused]" : t.description;
       mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args, extra) => {
         await ensureSession();
-        return outside.call(t.offered, args, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
+        return outside.call(t.offered, args, {
+          toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+          trace: infProxy.traceState.ensure(),
+        });
       });
     }
     return mcp;

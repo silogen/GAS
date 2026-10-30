@@ -94,8 +94,11 @@ export function consultFromVerdict(verdict, { failClosed }) {
  * @param {{ engine?: object|null, role?: "content"|"prompt" }} [opts]
  *   role "prompt" is the turn's own prompt (inference_plane/turn_classify.js):
  *   with DEFENSECLAW_SESSION=on it is sent as UserPromptSubmit.
- * @returns {null | (args: { text: string, identity?: object }) => Promise<object>}
- *   null when DEFENSECLAW_CONSULT=off.
+ * @returns {null | (args: { text: string, identity?: object, trace?: object|null,
+ *                          lineage?: { campaign_id?: string, session_parent_lease_id?: string|null }|null }) => Promise<object>}
+ *   null when DEFENSECLAW_CONSULT=off. trace is the turn's, named to
+ *   DefenseClaw as a traceparent; lineage.campaign_id the work's root lease,
+ *   lineage.session_parent_lease_id a subagent session's parent lease.
  */
 export function createPromptConsult(env = {}, { engine = null, role = "content" } = {}) {
   const cfg = consultConfig(env);
@@ -117,10 +120,18 @@ export function createPromptConsult(env = {}, { engine = null, role = "content" 
     });
   const toConsult = (verdict) => consultFromVerdict(verdict, cfg);
   if (stateful && role === "prompt") {
-    return async ({ text, identity = null }) =>
-      toConsult(await dc.hook("UserPromptSubmit", { prompt: text, session: identity?.session || sessionId }));
+    return async ({ text, identity = null, trace = null, lineage = null }) =>
+      toConsult(
+        await dc.hook("UserPromptSubmit", {
+          prompt: text,
+          session: identity?.session || sessionId,
+          root: lineage?.campaign_id ?? null,
+          parent: lineage?.session_parent_lease_id ?? null,
+          trace,
+        }),
+      );
   }
-  return async ({ text, identity = null }) => toConsult(await dc.evaluatePrompt({ text, identity }));
+  return async ({ text, identity = null, trace = null }) => toConsult(await dc.evaluatePrompt({ text, identity, trace }));
 }
 
 /** What the ledger keeps about a consult: which policy judged, and why, when

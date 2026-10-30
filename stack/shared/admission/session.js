@@ -21,6 +21,12 @@
 //   refused by DefenseClaw                       nothing: it holds no proposal
 // DefenseClaw takes the outcome from the event's name.
 //
+// Each event names the work's root lease, a subagent's session also its
+// parent lease, and the trace of the turn it belongs to; SessionStart and
+// SessionEnd the session's trace (defenseclaw.js). A turn's Stop is sent once
+// the next prompt has opened a new trace, so the open turn's trace is kept
+// for it.
+//
 // It uses the consult's DefenseClaw gateway and token (DEFENSECLAW_CONSULT=
 // enforce). Every event returns DefenseClaw's verdict and never throws.
 
@@ -87,14 +93,21 @@ function refusedByDefenseClaw(prerun) {
 
 /**
  * @param {object} env
- * @param {{ sessionId: string, pairing?: boolean, engine?: object|null }} opts
+ * @param {{ sessionId: string, pairing?: boolean, engine?: object|null, rootOf?: () => string|null,
+ *           parentOf?: () => string|null, sessionTraceOf?: () => object|null }} opts
  *   sessionId is the gateway's session (identity.session); pairing is whether
- *   DefenseClaw judges each run (GAS_POLICY_AUTHORITY=defenseclaw).
+ *   DefenseClaw judges each run (GAS_POLICY_AUTHORITY=defenseclaw). rootOf is
+ *   the work's root lease once the broker has bound one, parentOf the lease
+ *   the session's lease was minted under (null on a work-root),
+ *   sessionTraceOf the session's trace.
  * @returns {null | { sessionId, pairing, start, turn, ran, end, close }}
  *   null when DEFENSECLAW_SESSION=off.
  * @throws {Error} on a setting that cannot be used, so the gateway does not start.
  */
-export function createDefenseClawSession(env = process.env, { sessionId, pairing = false, engine = null } = {}) {
+export function createDefenseClawSession(
+  env = process.env,
+  { sessionId, pairing = false, engine = null, rootOf = () => null, parentOf = () => null, sessionTraceOf = () => null } = {},
+) {
   if (!sessionEnabled(env)) return null;
   const cfg = consultConfig(env);
   if (cfg.mode !== "enforce") {
@@ -118,48 +131,54 @@ export function createDefenseClawSession(env = process.env, { sessionId, pairing
   const scanChars = positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS);
   let starting = null;
   let ended = false;
-  let turnOpen = false;
+  let openTurn = null;
+  const withIds = (fields = {}) => ({ session: sessionId, root: rootOf(), parent: parentOf(), ...fields });
 
   /** SessionStart, once. One DefenseClaw did not answer is not sent again:
    *  it also opens the session's turn and agent ids on UserPromptSubmit, and
    *  a retry on every call would add its timeout to each while it is down. */
   function start() {
     if (ended) return Promise.resolve(null);
-    starting ??= dc.hook("SessionStart", { session: sessionId });
+    starting ??= dc.hook("SessionStart", withIds({ trace: sessionTraceOf() }));
     return starting;
   }
 
-  /** A new user turn begins: the open turn's Stop. DefenseClaw then drops
-   *  that turn's proposals that never got a result. */
-  async function turn() {
+  /** A new user turn begins under `trace`: the open turn's Stop, under that
+   *  turn's trace. DefenseClaw then drops that turn's proposals that never got
+   *  a result. */
+  async function turn(trace = null) {
     if (ended) return null;
-    const was = turnOpen;
-    turnOpen = true;
-    return was ? dc.hook("Stop", { session: sessionId }) : null;
+    const open = openTurn;
+    openTurn = { trace };
+    return open ? dc.hook("Stop", withIds({ trace: open.trace })) : null;
   }
 
   /**
    * How a run call ended. Returns { event, verdict, truncated, scanned } with
    * DefenseClaw's verdict on the call's result, or null when nothing was
    * reported.
-   * @param {{ command: string, toolUseId: string, cwd?: string|null,
-   *           ran: boolean, event: object, result?: object|null, prerun?: object|null }} run
-   *   event is the axis.toolcall record; prerun its admission.engine block.
+   * @param {{ command: string, toolUseId: string, cwd?: string|null, ran: boolean,
+   *           event: object, result?: object|null, prerun?: object|null, trace?: object|null }} run
+   *   event is the axis.toolcall record; prerun its admission.engine block;
+   *   trace its turn's.
    */
-  async function ran({ command, toolUseId, cwd = null, ran: didRun, event, result = null, prerun = null }) {
+  async function ran({ command, toolUseId, cwd = null, ran: didRun, event, result = null, prerun = null, trace = null }) {
     if (!pairing || ended || !toolUseId) return null;
     if (!didRun && refusedByDefenseClaw(prerun)) return null;
     await start();
     const name = didRun ? reportEvent(event) : "PermissionDenied";
     const r = didRun ? toolResponse(result, scanChars) : { response: undefined, truncated: false, scanned: 0 };
-    const verdict = await dc.hook(name, {
-      session: sessionId,
-      toolUseId,
-      command,
-      cwd,
-      toolResponse: r.response,
-      error: name === "PostToolUse" ? null : failureReason(event, result),
-    });
+    const verdict = await dc.hook(
+      name,
+      withIds({
+        trace,
+        toolUseId,
+        command,
+        cwd,
+        toolResponse: r.response,
+        error: name === "PostToolUse" ? null : failureReason(event, result),
+      }),
+    );
     return { event: name, verdict, truncated: r.truncated, scanned: r.scanned };
   }
 
@@ -167,11 +186,12 @@ export function createDefenseClawSession(env = process.env, { sessionId, pairing
   async function end() {
     if (ended) return null;
     ended = true;
-    if (turnOpen) {
-      turnOpen = false;
-      await dc.hook("Stop", { session: sessionId });
+    if (openTurn) {
+      const open = openTurn;
+      openTurn = null;
+      await dc.hook("Stop", withIds({ trace: open.trace }));
     }
-    return dc.hook("SessionEnd", { session: sessionId });
+    return dc.hook("SessionEnd", withIds({ trace: sessionTraceOf() }));
   }
 
   return { sessionId, pairing, start, turn, ran, end, close: () => dc.close() };

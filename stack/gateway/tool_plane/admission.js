@@ -49,6 +49,13 @@ export function connectorAdmission(env = process.env) {
           identity: identity.identityBlock(),
           trace,
           toolUseId,
+          lineage: identity.lineage?.lease_id
+            ? {
+                campaign_id: identity.lineage.campaign_id ?? null,
+                lease_id: identity.lineage.lease_id,
+                session_parent_lease_id: identity.sessionLineage?.parent_lease_id ?? null,
+              }
+            : null,
         }),
       );
     },

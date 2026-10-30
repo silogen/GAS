@@ -41,10 +41,20 @@
 // also sends the session's lifecycle through hook(): SessionStart, each user
 // turn, how each run ended, each turn's end and SessionEnd. DefenseClaw keeps
 // its attack chains, correlation and turn context on these; with only the
-// PreToolUse that evaluate() sends, they stay idle. evaluate() is unchanged, so
-// with DEFENSECLAW_SESSION off GAS sends exactly what it did before.
+// PreToolUse that evaluate() sends, they stay idle. With DEFENSECLAW_SESSION off
+// GAS sends only the requests it sent before.
+//
+// Which of GAS's ids DefenseClaw's record carries. A request made in a turn
+// names that turn's trace as a W3C traceparent, and SessionStart and
+// SessionEnd the session's: DefenseClaw puts the trace id of a loopback caller
+// on its audit record, so its rows and GAS's share trace_id. A request on the
+// hook route also names the work as root_session_id, its root lease
+// (campaign_id), and a subagent's session its parent as parent_session_id, the
+// lease the session's lease was minted under: DefenseClaw reads both into its
+// record's lineage, so a subagent sits under its parent. Its rules read none of
+// these.
 
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import { ADMISSION_MODES, SEVERITIES, unreachableVerdict } from "./contract.js";
 
@@ -70,6 +80,20 @@ export const LIFECYCLE_EVENTS = Object.freeze([
   "SessionEnd",
 ]);
 const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied"]);
+
+const TRACE_ID_RE = /^(?!0{32}$)[0-9a-f]{32}$/;
+const SPAN_ID_RE = /^(?!0{16}$)[0-9a-f]{16}$/;
+
+/** The traceparent naming GAS's `trace` ({ trace_id, root_span_id? }), or null
+ *  when it has no valid trace id. DefenseClaw's spans hang under the turn's
+ *  root span; a trace without one (the session's) gets a span of its own. */
+export function traceparent(trace) {
+  const traceId = typeof trace?.trace_id === "string" ? trace.trace_id : "";
+  if (!TRACE_ID_RE.test(traceId)) return null;
+  const root = typeof trace.root_span_id === "string" ? trace.root_span_id : "";
+  const span = SPAN_ID_RE.test(root) ? root : randomBytes(8).toString("hex");
+  return `00-${traceId}-${span}-01`;
+}
 
 /** True when a request to `url` would carry the gateway token unencrypted to
  *  another machine: plain http to anything but loopback. */
@@ -154,16 +178,16 @@ export class DefenseClawAdmission {
   }
 
   async evaluate(call) {
-    return this.#judge(this.#route, this.#requestBody(call));
+    return this.#judge(this.#route, this.#requestBody(call), call?.trace);
   }
 
   /** A user turn's prompt, before the catalog admit (shared/admit_consult.js).
    *  Always on the generic route, as a message: the PreToolUse route judges
    *  tool calls only. */
-  async evaluatePrompt({ text, identity = null } = {}) {
+  async evaluatePrompt({ text, identity = null, trace = null } = {}) {
     const body = { tool: "message", content: String(text || ""), direction: "prompt" };
     if (identity?.session) body.session_id = identity.session;
-    return this.#judge("inspect", body);
+    return this.#judge("inspect", body, trace);
   }
 
   /** One lifecycle event of a stateful session (LIFECYCLE_EVENTS), always on
@@ -172,10 +196,10 @@ export class DefenseClawAdmission {
    *  finding about a run's result as it acts on one about its command. */
   async hook(event, fields = {}) {
     if (!LIFECYCLE_EVENTS.includes(event)) throw new Error(`not a DefenseClaw lifecycle event: ${event}`);
-    return this.#judge("claudecode-hook", this.#hookBody(event, fields));
+    return this.#judge("claudecode-hook", this.#hookBody(event, fields), fields.trace);
   }
 
-  async #judge(route, body) {
+  async #judge(route, body, trace = null) {
     const started = performance.now();
     const unreachable = (reason) => {
       this.#ok = false;
@@ -198,6 +222,8 @@ export class DefenseClawAdmission {
     if (this.#connector) headers["x-defenseclaw-connector"] = this.#connector;
     const session = this.#sessionId || (this.#sessionHeader && typeof body.session_id === "string" ? body.session_id : null);
     if (session) headers["x-defenseclaw-session-id"] = session;
+    const parent = traceparent(trace);
+    if (parent) headers.traceparent = parent;
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.#timeoutMs);
@@ -280,15 +306,23 @@ export class DefenseClawAdmission {
       tool_use_id: call?.toolUseId || `axis-${randomUUID()}`,
     };
     if (session) body.session_id = session;
+    const root = call?.lineage?.campaign_id;
+    if (typeof root === "string" && root) body.root_session_id = root;
+    const parent = call?.lineage?.session_parent_lease_id;
+    if (typeof parent === "string" && parent) body.parent_session_id = parent;
     if (call?.cwd) body.cwd = call.cwd;
     return body;
   }
 
   /** A lifecycle event's body. A run is presented as Claude Code's Bash tool,
-   *  as evaluate() presents it, so DefenseClaw pairs the two by tool_use_id. */
-  #hookBody(event, { session = null, toolUseId = null, command = "", cwd = null, prompt = "", toolResponse, error } = {}) {
+   *  as evaluate() presents it, so DefenseClaw pairs the two by tool_use_id.
+   *  `root` is the work's root lease, `parent` the lease a subagent's session
+   *  was minted under; `trace` goes in the traceparent header. */
+  #hookBody(event, { session = null, root = null, parent = null, toolUseId = null, command = "", cwd = null, prompt = "", toolResponse, error } = {}) {
     const body = { hook_event_name: event };
     if (session) body.session_id = session;
+    if (root) body.root_session_id = String(root);
+    if (parent) body.parent_session_id = String(parent);
     if (cwd) body.cwd = cwd;
     if (event === "UserPromptSubmit") body.prompt = String(prompt ?? "");
     if (TOOL_EVENTS.has(event)) {

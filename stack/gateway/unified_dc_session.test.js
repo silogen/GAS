@@ -19,7 +19,9 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
+import { SqliteEventSink } from "./tool_plane/sqlite_events.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
+import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 import { FAKE_CHAIN, startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 
 const AXIS_POLICY = fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url));
@@ -211,6 +213,126 @@ test("flag on: each turn's prompt is its UserPromptSubmit, the previous turn end
     },
     ({ dc }) => assert.deepEqual(dc.hookEvents().slice(-2), ["Stop", "SessionEnd"], "closing ends the open turn, then the session"),
   );
+});
+
+test("flag on: each request names the trace and root lease the ledger has for its turn and work", async () => {
+  const api = await startFakeAnthropic({ commands: ["ls"] });
+  const env = {
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    LEMON_UPSTREAM: api.url,
+    LEMON_TRANSLATE_LOCAL: "0",
+    DEVICE_SAMPLE_INTERVAL_MS: "0",
+    GAS_INGRESS: "on",
+  };
+  const tools = [{ name: "mcp__axis__run", description: "run", input_schema: { type: "object" } }];
+  try {
+    await withGateway(
+      { session: "on", env },
+      async ({ gw }) => {
+        await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+        const url = `http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`;
+        const post = async (messages) => {
+          const body = JSON.stringify({ model: "m", max_tokens: 16, tools, messages });
+          const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
+          await res.text();
+          return res.status;
+        };
+        const history = [{ role: "user", content: "run the tests" }];
+        assert.equal(await post(history), 200);
+        const [id] = api.toolUseIds;
+        await gw.runTool("ls", undefined, { client: null, toolUseId: id });
+        history.push(
+          { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__axis__run", input: { command: "ls" } }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
+        );
+        assert.equal(await post(history), 200);
+        assert.equal(await post([...history, { role: "assistant", content: "done" }, { role: "user", content: "now build it" }]), 200);
+        await new Promise((r) => gw.httpServer.close(r));
+      },
+      ({ dc, env: gwEnv }) => {
+        const [start] = ledger(gwEnv, "axis.session_start");
+        const [t1, t2] = ledger(gwEnv, "llm.turn_classified").map((e) => e.trace_id);
+        const [call] = ledger(gwEnv, "axis.toolcall");
+        assert.equal(call.trace_id, t1);
+        const root = start.campaign_id;
+        assert.ok(root, "the session has a root lease");
+        const sent = dc.requests.map((r) => [
+          r.body.hook_event_name ?? r.url,
+          r.headers.traceparent?.split("-")[1] ?? null,
+          r.body.root_session_id ?? null,
+        ]);
+        assert.deepEqual(sent, [
+          ["SessionStart", start.trace_id, root],
+          ["UserPromptSubmit", t1, root],
+          ["PreToolUse", t1, root],
+          ["PostToolUse", t1, root],
+          ["/api/v1/inspect/tool", t1, null],
+          ["Stop", t1, root],
+          ["UserPromptSubmit", t2, root],
+          ["Stop", t2, root],
+          ["SessionEnd", start.trace_id, root],
+        ]);
+        const [result] = ledger(gwEnv, "llm.ingress").filter((e) => e.ingress.screen !== "post_run");
+        assert.equal(result.trace_id, t1, "the result's check is in its turn's trace, as its row is");
+        assert.ok(dc.requests.every((r) => r.body.parent_session_id === undefined), "a work-root's session names no parent");
+      },
+    );
+  } finally {
+    await api.close();
+  }
+});
+
+test("flag on: a subagent's session names its parent lease and the root on every event, after its turns too", async () => {
+  const dc = await startFakeDefenseClaw({ mode: "action" });
+  const dir = await mkdtemp(join(tmpdir(), "unified-dc-subagent-"));
+  const tokenFile = join(dir, "token");
+  await writeFile(tokenFile, `${dc.token}\n`, { mode: 0o600 });
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "gw-dc-subagent",
+    AXIS_USER: "alice",
+    AXIS_POLICY,
+    AXIS_LEASE_ID: "L-SUB",
+    GAS_POLICY_AUTHORITY: "defenseclaw",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: tokenFile,
+    DEFENSECLAW_TIMEOUT_MS: "500",
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_SESSION: "on",
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+  };
+  try {
+    const sink = new SqliteEventSink({ dbPath: env.AUDIT_DB });
+    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-TURN", op: LEASE_OP.mint, lease_id: "L-TURN", parent_lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-SUB", op: LEASE_OP.mint, lease_id: "L-SUB", parent_lease_id: "L-TURN" });
+    sink.close();
+    const gw = createUnifiedGateway({ env, exec: execWith() });
+    try {
+      await gw.classifyRequest(newTurn("run the pytest suite and build the project"));
+      await gw.runTool("ls", undefined, { client: null, toolUseId: "toolu_sub" });
+      assert.notEqual(gw.identity.lineage.lease_id, "L-SUB", "the call ran on a turn's lease, not the session's");
+      await gw.classifyRequest(newTurn("now fix the failing test"));
+    } finally {
+      await gw.close();
+    }
+    const events = dc.requests.filter((r) => r.url === "/api/v1/claude-code/hook");
+    assert.deepEqual(
+      [...new Set(events.map((r) => r.body.hook_event_name))],
+      ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"],
+    );
+    for (const r of events) {
+      assert.equal(r.body.root_session_id, "L-ROOT", r.body.hook_event_name);
+      assert.equal(r.body.parent_session_id, "L-TURN", r.body.hook_event_name);
+    }
+  } finally {
+    await dc.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 test("flag on: the standalone planes refuse to start, the session needs both", async () => {

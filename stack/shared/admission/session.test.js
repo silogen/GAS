@@ -12,7 +12,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { DefenseClawAdmission, LIFECYCLE_EVENTS } from "./defenseclaw.js";
+import { DefenseClawAdmission, LIFECYCLE_EVENTS, traceparent } from "./defenseclaw.js";
 import { chainRuleIds, createDefenseClawSession, reportEvent, toolResponse } from "./session.js";
 import { createPromptConsult, sessionEnabled } from "../admit_consult.js";
 import { startFakeDefenseClaw } from "../testing/fake_defenseclaw.js";
@@ -172,6 +172,67 @@ test("each way a run ends is reported under its call id; a call DefenseClaw refu
     assert.deepEqual(bodies[0].tool_response, { stdout: "PASS", stderr: "", interrupted: false });
     assert.equal(bodies[2].tool_response, undefined, "a call that did not run has no result");
     assert.equal(dc.hookEvents()[0], "SessionStart", "a report starts the session first");
+  });
+});
+
+test("a trace is named as a W3C traceparent only when its trace id is one", () => {
+  const id = "1".repeat(32);
+  assert.equal(traceparent(null), null);
+  assert.equal(traceparent({ trace_id: "xyz" }), null);
+  assert.equal(traceparent({ trace_id: "0".repeat(32) }), null, "the all-zero trace id is invalid");
+  assert.equal(traceparent({ trace_id: "A".repeat(32) }), null, "W3C ids are lower-case hex");
+  assert.equal(traceparent({ trace_id: id, root_span_id: "2".repeat(16) }), `00-${id}-${"2".repeat(16)}-01`);
+  assert.match(traceparent({ trace_id: id }), /^00-1{32}-[0-9a-f]{16}-01$/, "a trace without a root span gets a span");
+  assert.match(traceparent({ trace_id: id, root_span_id: "0".repeat(16) }), /^00-1{32}-[0-9a-f]{16}-01$/);
+});
+
+test("each event names the work's root lease, the session's parent lease and its turn's trace", async () => {
+  await withFake(async (dc, env) => {
+    const session = { trace_id: "a".repeat(32) };
+    const t1 = { trace_id: "1".repeat(32), root_span_id: "b".repeat(16), turn: 1 };
+    const t2 = { trace_id: "2".repeat(32), root_span_id: "c".repeat(16), turn: 2 };
+    let root = null;
+    const s = createDefenseClawSession(env, {
+      sessionId: "gas-6",
+      pairing: true,
+      rootOf: () => root,
+      parentOf: () => "parent-turn-lease",
+      sessionTraceOf: () => session,
+    });
+    root = "root-lease";
+    await s.start();
+    await s.turn(t1);
+    await s.ran({ command: "ls", toolUseId: "t-1", ran: true, event: ranOk, result: { code: 0, stdout: "", stderr: "" }, trace: t1 });
+    await s.turn(t2);
+    await s.end();
+    assert.deepEqual(
+      hooks(dc).map((r) => [r.body.hook_event_name, r.headers.traceparent.split("-")[1], r.body.root_session_id, r.body.parent_session_id]),
+      [
+        ["SessionStart", session.trace_id, "root-lease", "parent-turn-lease"],
+        ["PostToolUse", t1.trace_id, "root-lease", "parent-turn-lease"],
+        ["Stop", t1.trace_id, "root-lease", "parent-turn-lease"],
+        ["Stop", t2.trace_id, "root-lease", "parent-turn-lease"],
+        ["SessionEnd", session.trace_id, "root-lease", "parent-turn-lease"],
+      ],
+      "a turn's Stop is sent under that turn's trace, after the next one began",
+    );
+    const post = hooks(dc).find((r) => r.body.hook_event_name === "PostToolUse");
+    assert.equal(post.headers.traceparent, `00-${t1.trace_id}-${t1.root_span_id}-01`, "a turn's events hang under its root span");
+  });
+});
+
+test("the prompt check names its turn and work, and a content check its turn", async () => {
+  await withFake(async (dc, env) => {
+    const sessionEnv = { ...env, AXIS_SESSION: "gas-7" };
+    const trace = { trace_id: "5".repeat(32), root_span_id: "6".repeat(16), turn: 1 };
+    await createPromptConsult(sessionEnv, { role: "prompt" })({ text: "run the tests", trace, lineage: { campaign_id: "root-7" } });
+    await createPromptConsult(sessionEnv)({ text: "a tool result", trace });
+    const [p, c] = dc.requests;
+    assert.equal(p.body.hook_event_name, "UserPromptSubmit");
+    assert.equal(p.body.root_session_id, "root-7");
+    assert.equal(p.body.parent_session_id, undefined, "a work-root's session names no parent");
+    assert.equal(c.url, "/api/v1/inspect/tool");
+    for (const r of [p, c]) assert.equal(r.headers.traceparent, `00-${trace.trace_id}-${trace.root_span_id}-01`);
   });
 });
 

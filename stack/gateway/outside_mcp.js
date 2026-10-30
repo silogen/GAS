@@ -152,11 +152,11 @@ export function createOutsideMcp({
   }
 
   // The rules on a text: null when no consult is configured.
-  async function rulesVerdict(text, filter) {
+  async function rulesVerdict(text, filter, trace = null) {
     if (!ask) return null;
     const { chunks } = scanChunks(text, { limit: MAX_ARGS_CHARS });
     try {
-      return filter(consultSummary(combineConsults(await Promise.all(chunks.map((c) => ask({ text: c }))))));
+      return filter(consultSummary(combineConsults(await Promise.all(chunks.map((c) => ask({ text: c, trace }))))));
     } catch (e) {
       return { class: "unreachable", reachable: false, rule_ids: [], reason: `the consult failed: ${e?.message || e}` };
     }
@@ -216,8 +216,8 @@ export function createOutsideMcp({
   }
 
   /** `toolUseId` is the harness's id for the call, the key its result is
-   *  recorded under on the inference path (llm.ingress). */
-  async function call(offered, args = {}, { toolUseId = null } = {}) {
+   *  recorded under on the inference path (llm.ingress); `trace` its turn's. */
+  async function call(offered, args = {}, { toolUseId = null, trace = null } = {}) {
     const entry = tools.get(offered);
     const argsText = JSON.stringify(args ?? {});
     const tainted = isTainted();
@@ -236,7 +236,7 @@ export function createOutsideMcp({
     if (entry.withdrawn) return refuse(record, "withdrawn");
     if (tainted && !entry.trusted) return refuse(record, "tainted");
     if (argsText.length > MAX_ARGS_CHARS) return refuse(record, "too_large");
-    const rules = await rulesVerdict(argsText, outboundConsult);
+    const rules = await rulesVerdict(argsText, outboundConsult, trace);
     if (rules) {
       record.rule_ids = rules.rule_ids ?? [];
       if (WITHHOLD_CLASSES.has(rules.class) || rules.class === "confirm") return refuse(record, "data_rule");

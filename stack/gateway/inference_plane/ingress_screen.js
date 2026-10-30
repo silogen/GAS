@@ -125,14 +125,14 @@ export function createIngressScreen({
   const classified = new Set();
   let currentPolicy = null;
 
-  async function consultPiece(text, identity, again = true) {
-    const v = await slot(() => ask({ text, identity }));
+  async function consultPiece(text, identity, trace, again = true) {
+    const v = await slot(() => ask({ text, identity, trace }));
     if (!again || text.length <= SMALL_PIECE_CHARS || v.reachable !== false || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
     const { chunks } = scanChunks(text, { size: SMALL_PIECE_CHARS, limit: text.length });
-    return (await Promise.all(chunks.map((c) => consultPiece(c, identity, false)))).flat();
+    return (await Promise.all(chunks.map((c) => consultPiece(c, identity, trace, false)))).flat();
   }
 
-  async function judge(r, identity) {
+  async function judge(r, identity, trace = null) {
     const { smuggled, text } = screenedText(r.text);
     const ingress = {
       tool_use_id: r.tool_use_id,
@@ -153,7 +153,7 @@ export function createIngressScreen({
       ingress.scanned_chars = Math.min(text.length, cfg.scanChars);
       ingress.truncated = truncated;
       try {
-        const verdicts = (await Promise.all(chunks.map((c) => consultPiece(c, identity)))).flat();
+        const verdicts = (await Promise.all(chunks.map((c) => consultPiece(c, identity, trace)))).flat();
         ingress.consult = contentConsult(consultSummary(combineConsults(verdicts)));
       } catch (e) {
         ingress.consult = { ...NO_ANSWER, reason: `the consult failed: ${e?.message || e}` };
@@ -234,7 +234,7 @@ export function createIngressScreen({
       const key = keyOf(r);
       if (seen.has(key) && !stale(settled.get(key))) continue;
       settled.delete(key);
-      const pending = judge(r, identity)
+      const pending = judge(r, identity, trace)
         .then(async (ingress) => {
           emit(ingress, ctx);
           if (ingress.taint.length && typeof onIngress === "function") {
@@ -273,7 +273,7 @@ export function createIngressScreen({
     const text = textOfContent(first?.content);
     const r = { tool_use_id: null, tool: SUMMARY_TOOL, text, digest: ingressDigest(text), source_class: SOURCE_CLASS.workspace };
     const ctx = { identity, trace, lineage, requestSeq };
-    const ingress = await judge(r, identity);
+    const ingress = await judge(r, identity, trace);
     emit(ingress, ctx);
     if (ingress.taint.length && typeof onIngress === "function") {
       await onIngress(identity.session, trace?.turn ?? 0, ingress);

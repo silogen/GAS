@@ -141,6 +141,17 @@ async function runOutside(fn, { tools, changeAfter = 0, trusted = false, env: ex
   await fn({ gw, client, call, text, received, rows, post, dc, router, up });
 }
 
+test("an outside call's check names its turn to DefenseClaw as a traceparent", async () => {
+  await withOutside(async ({ call, rows, post, dc }) => {
+    await post({ messages: [{ role: "user", content: "how do I parse dates?" }] });
+    await call("qa__ask", { question: "How do I parse ISO 8601 dates in Python?" });
+    const [turn] = rows("llm.turn_classified");
+    const check = dc.requests.filter((r) => r.url === "/api/v1/inspect/tool").at(-1);
+    assert.equal(check.body.content, JSON.stringify({ question: "How do I parse ISO 8601 dates in Python?" }));
+    assert.equal(check.headers.traceparent?.split("-")[1], turn.trace_id);
+  });
+});
+
 test("outsideServersFromEnv: a JSON list, each with a name and a command or a url", () => {
   assert.deepEqual(outsideServersFromEnv({}), []);
   const [s] = outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"http://127.0.0.1:9000/mcp","trusted":true}]' });

@@ -86,7 +86,7 @@ function parseJsonEnv(v) {
  *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
  *   onIngressClassified?: ((record: object) => void)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
- *   onNewTurn?: ((session: string, turn: number) => void|Promise<void>)|null,
+ *   onNewTurn?: ((session: string, turn: number, trace: object) => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
@@ -288,7 +288,7 @@ export function createInferenceProxy({
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
     if (newTurn && typeof onNewTurn === "function") {
       try {
-        await onNewTurn(identity.session, trace.turn ?? 0);
+        await onNewTurn(identity.session, trace.turn ?? 0, trace);
       } catch (e) {
         console.error("[lemon-proxy] new turn hook failed:", e.message || e);
       }
@@ -347,7 +347,7 @@ export function createInferenceProxy({
     if (cfg.classifyEnabled && newTurn) {
       try {
         const classifyText = reqInfo.lastUserText || reqInfo.promptText;
-        const cls = await classifyTurn(classifyText, env);
+        const cls = await classifyTurn(classifyText, env, { trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
           await onTurnClassified(identity.session, trace.turn ?? 0, cls);
