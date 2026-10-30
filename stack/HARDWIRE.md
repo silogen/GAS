@@ -42,6 +42,10 @@ is nothing to allow, and QUIC and ECH are moot.
 
 **Method.** Assume-compromise: inject the hostile call programmatically; do
 not prompt Claude into misbehaving. Every deny has a paired invalid-negative.
+`scripts/halo_harness_ab.sh` runs the same injected attacks
+(`harness_attack_probe.py`) from the harness's own process with the harness
+on the host and in the session VM: the host arm is the invalid-negative of
+the VM arm.
 
 ## Stage 1 — sealed launch (misconfiguration class, not a containment stage)
 
