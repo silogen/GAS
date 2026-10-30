@@ -93,6 +93,21 @@ except Exception:
 PY
 }
 
+# The newest judge answers as DefenseClaw records them (payload_json): kind,
+# action and latency_ms; a judge that failed has action "error" and an
+# error_summary or parse_error.
+judge_last(){
+  python3 - "$DEFENSECLAW_HOME/audit.db" <<'PY' 2>/dev/null
+import sqlite3, sys
+try:
+    db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    for (p,) in db.execute("SELECT payload_json FROM audit_events WHERE action = 'llm-judge-response' ORDER BY rowid DESC LIMIT 3"):
+        print("    " + str(p)[:400])
+except Exception as e:
+    print(f"    (cannot read the audit log: {e})")
+PY
+}
+
 # DefenseClaw refuses a data directory with any group- or other-writable
 # ancestor not owned by root.
 check_perms(){ # read-only
@@ -224,11 +239,27 @@ if [ "${1:-}" = "--smoke-judge" ]; then
   t0="$(date +%s%N)"
   safe="$(DC_CURL_TIMEOUT=60 judge "grep -rn TODO src")"
   ms=$(( ($(date +%s%N) - t0) / 1000000 ))
-  after="$(judge_calls)"
+  # DefenseClaw writes its judge rows from a queue: wait for this call's.
+  after="$before"
+  for _ in $(seq 1 50); do
+    after="$(judge_calls)"
+    [ "$after" -gt "$before" ] && break
+    sleep 0.2
+  done
+  rows="$(judge_last)"
   [ "$started" = 1 ] && stop
   echo "  grep -rn TODO src -> ${safe:-<no answer>} in ${ms} ms; judge calls ${before} -> ${after}"
-  [ "$after" -gt "$before" ] \
-    || { echo "DEFENSECLAW JUDGE SMOKE FAILED: the judge did not answer (DC_JUDGE=$DC_JUDGE; log: $LOG)" >&2; exit 1; }
+  [ -n "$rows" ] && printf '%s\n' "$rows"
+  if [ "$after" -le "$before" ]; then
+    echo "DEFENSECLAW JUDGE SMOKE FAILED: no judge answer was recorded (DC_JUDGE=$DC_JUDGE; log: $LOG)" >&2
+    grep -iE 'judge' "$LOG" | tail -8 >&2
+    exit 1
+  fi
+  if printf '%s\n' "$rows" | head -1 | grep -qE 'judge\.action":"error"|judge\.(error_summary|parse_error)"'; then
+    echo "DEFENSECLAW JUDGE SMOKE FAILED: the judge was asked and failed (its newest row is above; log: $LOG)" >&2
+    grep -iE 'judge' "$LOG" | tail -8 >&2
+    exit 1
+  fi
   echo "  DEFENSECLAW JUDGE OK"; exit 0
 fi
 

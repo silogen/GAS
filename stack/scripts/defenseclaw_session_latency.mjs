@@ -15,9 +15,10 @@
 //
 //   wall         claude -p from start to exit
 //   model        the frontier requests, start to end of the streamed body
-//   DefenseClaw  every request to it, by event; all of them are awaited on
-//                the path between a harness request and its answer, so none
-//                of this time overlaps the model's
+//   DefenseClaw  every request to it, by event. On the path: those inside a
+//                harness request, which waits for them, so none of that time
+//                overlaps the model's; the rest go when the gateway closes,
+//                after claude -p has exited (the last turn's Stop, SessionEnd)
 //   harness      wall minus the time any gateway request was open: Claude
 //                Code itself (start, MCP handshake, its own work)
 //   turnaround   from a run's answer to the harness's next model request:
@@ -34,7 +35,8 @@
 // (scripts/lib/gateway_standin_exec.mjs), to time it apart from AXIS.
 //
 // Env: DEFENSECLAW_URL, DEFENSECLAW_TOKEN_FILE, DEFENSECLAW_TIMEOUT_MS (raise
-// it with DefenseClaw's judge on); the frontier as gw_env.sh sets it
+// it with DefenseClaw's judge on); DEFENSECLAW_AUDIT_DB (optional: its judge
+// answers per session, their latency and failures); the frontier as gw_env.sh sets it
 // (ANTHROPIC_BASE_URL and ANTHROPIC_CUSTOM_HEADERS "Name: value") or as
 // FRONTIER_UPSTREAM, FRONTIER_AUTH_HEADER, FRONTIER_AUTH_KEY; CLAUDE_MODEL
 // (claude-sonnet-4.6); CLAUDE_BIN (claude); AXIS_BIN (axis on PATH).
@@ -148,10 +150,13 @@ export function analyzeSession({ timing, wallMs, dcHost, gatewayHost = null }) {
   for (const s of Object.values(byEvent)) s.ms = round(s.ms);
   const messages = serve.filter((r) => r.path.endsWith("/messages"));
   const mcp = serve.filter((r) => r.path === "/mcp");
+  const inside = (span, r) => r.t0 >= span.t0 && r.t2 <= span.t2;
+  // On the path: inside a harness request, which waits for it. The rest is
+  // sent when the gateway closes (the last turn's Stop, SessionEnd).
+  const onPath = dc.filter((r) => serve.some((s) => inside(s, r)));
   // A tool call is an /mcp request with a PreToolUse to DefenseClaw inside it.
   const pre = dc.filter((r) => r.ev === "PreToolUse");
-  const calls = mcp.filter((s) => pre.some((p) => p.t0 >= s.t0 && p.t2 <= s.t2));
-  const inside = (span, r) => r.t0 >= span.t0 && r.t2 <= span.t2;
+  const calls = mcp.filter((s) => pre.some((p) => inside(s, p)));
   const turnaround = [];
   let reportMs = 0;
   let overlapMs = 0;
@@ -173,6 +178,7 @@ export function analyzeSession({ timing, wallMs, dcHost, gatewayHost = null }) {
     modelMs: round(unionMs(model.map((r) => [r.t0, r.t2]))),
     modelRequests: model.length,
     dcMs: round(unionMs(dc.map((r) => [r.t0, r.t2]))),
+    dcPathMs: round(unionMs(onPath.map((r) => [r.t0, r.t2]))),
     dcRequests: dc.length,
     dcByEvent: byEvent,
     gatewayMs: round(gatewayMs),
@@ -220,6 +226,34 @@ async function readLedger(auditDb) {
     /* an older ledger */
   } finally {
     db.close();
+  }
+  return out;
+}
+
+/** DefenseClaw's judge answers for one session, from its audit log: how many,
+ *  their own latency, and how many failed (it then keeps the rules' verdict). */
+async function readJudge(auditDb, session) {
+  if (!auditDb || !existsSync(auditDb)) return null;
+  const { default: Database } = await import("better-sqlite3");
+  const out = { n: 0, ms: 0, errors: 0 };
+  let db;
+  try {
+    db = new Database(auditDb, { readonly: true });
+    for (const r of db.prepare("SELECT payload_json FROM audit_events WHERE action = 'llm-judge-response' AND session_id = ?").all(session)) {
+      let p = {};
+      try {
+        p = JSON.parse(r.payload_json || "{}");
+      } catch {
+        /* counted, without detail */
+      }
+      out.n += 1;
+      out.ms += Number(p["defenseclaw.judge.latency_ms"]) || 0;
+      if (p["defenseclaw.judge.action"] === "error" || p["defenseclaw.judge.error_summary"] || p["defenseclaw.judge.parse_error"]) out.errors += 1;
+    }
+  } catch {
+    return null;
+  } finally {
+    db?.close();
   }
   return out;
 }
@@ -373,6 +407,11 @@ async function runSession({ task, arm, repeat, cfg, args }) {
     Object.assign(result, analyzeSession({ timing: readJsonl(timingLog), wallMs: result.wallMs, dcHost: cfg.dcHost, gatewayHost: `127.0.0.1:${port}` }));
   }
   result.ledger = await readLedger(auditDb);
+  if (cfg.dcAuditDb) {
+    // DefenseClaw writes its judge rows from a queue.
+    await new Promise((r) => setTimeout(r, 1500));
+    result.judge = await readJudge(cfg.dcAuditDb, session);
+  }
   if (!args.keep && !result.error) {
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
@@ -404,6 +443,8 @@ function summarizeArm(sessions) {
     model: per("modelMs"),
     dc: per("dcMs"),
     dcMean: ok.length ? ok.reduce((a, x) => a + x.dcMs, 0) / ok.length : null,
+    dcPath: per("dcPathMs"),
+    dcPathMean: ok.length ? ok.reduce((a, x) => a + x.dcPathMs, 0) / ok.length : null,
     harness: per("harnessMs"),
     toolCalls: per("toolCalls"),
     modelRequests: per("modelRequests"),
@@ -416,6 +457,13 @@ function summarizeArm(sessions) {
         .map(([k, v]) => [k, { perSession: round(v.n / ok.length, 2), msEach: round(v.ms / v.n) }]),
     ),
     refused: ok.flatMap((x) => x.ledger?.refused ?? []),
+    judge: ok.some((x) => x.judge)
+      ? (() => {
+          const n = ok.reduce((a, x) => a + (x.judge?.n ?? 0), 0);
+          const ms = ok.reduce((a, x) => a + (x.judge?.ms ?? 0), 0);
+          return { perSession: round(n / ok.length, 2), msEach: n ? round(ms / n) : null, errors: ok.reduce((a, x) => a + (x.judge?.errors ?? 0), 0) };
+        })()
+      : null,
   };
 }
 
@@ -429,11 +477,16 @@ function printReport(results, args) {
   row("wall (claude -p)", (x) => s(x.wall));
   row("  interquartile range", (x) => `${s(x.wallIqr[0])}–${s(x.wallIqr[1])}`);
   row("model (frontier requests)", (x) => s(x.model));
-  row("DefenseClaw (all awaited)", (x) => s(x.dc));
+  row("DefenseClaw, all", (x) => s(x.dc));
+  row("  on the path", (x) => s(x.dcPath));
   row("harness (Claude Code)", (x) => s(x.harness));
   row("tool calls", (x) => x.toolCalls);
   row("model requests", (x) => x.modelRequests);
   row("turnaround after a run", (x) => (x.turnaround == null ? "—" : `${round(x.turnaround)} ms`));
+  if (args.arms.some((a) => arms[a].judge)) {
+    row("judge calls (DefenseClaw's log)", (x) => (x.judge ? `${x.judge.perSession} × ${x.judge.msEach ?? "—"} ms` : "—"));
+    row("judge calls that failed", (x) => (x.judge ? x.judge.errors : "—"));
+  }
   const events = [...new Set(args.arms.flatMap((a) => Object.keys(arms[a].byEvent)))].sort();
   console.log(`\n== DefenseClaw requests${tag} (per session; ms each)`);
   for (const e of events) {
@@ -446,14 +499,16 @@ function printReport(results, args) {
     if (arms[a].refused.length) console.log(`  NOTE ${a}: ${arms[a].refused.length} call(s) refused: ${[...new Set(arms[a].refused)].join(", ")}`);
   }
   if (arms.off && arms.on && arms.off.ok && arms.on.ok) {
-    const dDc = arms.on.dcMean - arms.off.dcMean;
+    const dPath = arms.on.dcPathMean - arms.off.dcPathMean;
+    const dClose = arms.on.dcMean - arms.on.dcPathMean - (arms.off.dcMean - arms.off.dcPathMean);
     const dWall = arms.on.wall - arms.off.wall;
-    const share = dDc / arms.on.wall;
+    const share = dPath / arms.on.wall;
     const spread = (arms.off.wallIqr[1] - arms.off.wallIqr[0]) / 2;
     console.log(`\n== does the model hide it?${tag}`);
-    console.log(`  DefenseClaw time, on − off (mean):   +${round(dDc)} ms per session, ${round(100 * share, 2)}% of the median session`);
+    console.log(`  DefenseClaw on the path, on − off (mean):  +${round(dPath)} ms per session, ${round(100 * share, 2)}% of the median session`);
+    console.log(`  and when the gateway closes, after claude -p has exited: +${round(dClose)} ms (the last turn's Stop, SessionEnd)`);
     console.log(`  wall, on − off (median):              ${dWall >= 0 ? "+" : ""}${round(dWall)} ms; the off arm's own half-IQR is ±${round(spread)} ms`);
-    console.log(`  all of it is serial: each DefenseClaw request is awaited before the harness gets its answer, so it adds to the session rather than overlapping the model`);
+    console.log(`  the path's share is serial: each of those requests is awaited before the harness gets its answer, so it adds to the session rather than overlapping the model`);
     if (arms.on.report != null) {
       console.log(
         `  the runs' reports take ${round(arms.on.report)} ms per session (median); sent after the answer, at most ${round(arms.on.overlap)} ms of that would overlap the harness's turnaround (${round(arms.on.turnaround)} ms median) and the result screen`,
@@ -478,6 +533,7 @@ async function main() {
     frontier,
     claudeBin: process.env.CLAUDE_BIN || "claude",
     axisBin: process.env.AXIS_BIN || "axis",
+    dcAuditDb: process.env.DEFENSECLAW_AUDIT_DB || null,
   };
   console.log(`== real-session latency${args.label ? ` [${args.label}]` : ""}: ${args.repeat} × ${args.tasks.join(",")} × ${args.arms.join(",")}, model ${frontier.model}, DefenseClaw ${dcUrl}`);
   const results = [];

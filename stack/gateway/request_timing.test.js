@@ -39,12 +39,15 @@ test("a session's timeline: model, DefenseClaw by event, harness, tool calls and
     // A handshake on /mcp is not a tool call; a GET stream is not on the path.
     { k: "serve", path: "/mcp", m: "POST", t0: -50, t2: -40 },
     { k: "serve", path: "/mcp", m: "GET", t0: -40, t2: 2100 },
+    // Sent as the gateway closes, inside no harness request.
+    { k: "fetch", host: dc, path: "/api/v1/claude-code/hook", ev: "SessionEnd", t0: 2150, t1: 2170, t2: 2170 },
   ];
   const s = analyzeSession({ timing, wallMs: 2200, dcHost: dc, gatewayHost: "127.0.0.1:13400" });
   assert.equal(s.modelMs, 800 + 840);
   assert.equal(s.modelRequests, 2);
-  assert.equal(s.dcRequests, 5);
-  assert.equal(s.dcMs, 50 + 2 + 18 + 15 + 10);
+  assert.equal(s.dcRequests, 6);
+  assert.equal(s.dcMs, 50 + 2 + 18 + 15 + 10 + 20);
+  assert.equal(s.dcPathMs, 50 + 2 + 18 + 15 + 10, "SessionEnd at close is not on the path");
   assert.deepEqual(s.dcByEvent.PreToolUse, { n: 1, ms: 18 });
   assert.deepEqual(s.dcByEvent["/health"], { n: 1, ms: 2 });
   assert.equal(s.toolCalls, 1);

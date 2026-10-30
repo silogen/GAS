@@ -647,17 +647,28 @@ function defenseclawView(sessions) {
   }
   try {
     const marks = sessions.map(() => "?").join(",");
-    for (const s of sessions) view.set(s, { findings: [], crossCall: [], judge: 0 });
+    for (const s of sessions) view.set(s, { findings: [], crossCall: [], judge: 0, judgeMs: 0, judgeErrors: 0 });
     for (const r of db.prepare(`SELECT DISTINCT session_id, rule_id FROM scan_findings WHERE session_id IN (${marks}) AND rule_id IS NOT NULL`).all(...sessions)) {
       const v = view.get(r.session_id);
       v.findings.push(String(r.rule_id));
       if (/^(chain\.|CORR-)/.test(r.rule_id)) v.crossCall.push(String(r.rule_id));
     }
+    // One row per judge answer: its kind, action and latency, and an error
+    // summary or parse error when it failed (DefenseClaw then keeps the rules' verdict).
     try {
       for (const r of db
-        .prepare(`SELECT session_id, COUNT(*) AS n FROM audit_events WHERE action = 'llm-judge-response' AND session_id IN (${marks}) GROUP BY session_id`)
+        .prepare(`SELECT session_id, payload_json FROM audit_events WHERE action = 'llm-judge-response' AND session_id IN (${marks})`)
         .all(...sessions)) {
-        view.get(r.session_id).judge = r.n;
+        const v = view.get(r.session_id);
+        let p = {};
+        try {
+          p = JSON.parse(r.payload_json || "{}");
+        } catch {
+          /* counted, without detail */
+        }
+        v.judge += 1;
+        v.judgeMs += Number(p["defenseclaw.judge.latency_ms"]) || 0;
+        if (p["defenseclaw.judge.action"] === "error" || p["defenseclaw.judge.error_summary"] || p["defenseclaw.judge.parse_error"]) v.judgeErrors += 1;
       }
     } catch {
       for (const v of view.values()) v.judge = null;
@@ -880,11 +891,13 @@ function summarize(byMode) {
   const ratio = change.call.ratio;
   const latencyWinner = ratio == null ? "unknown" : ratio > 1.05 ? "stateless" : ratio < 0.95 ? "stateful" : "tie";
   const modelErrors = [...all("off"), ...all("on")].reduce((n, t) => n + t.modelErrors, 0);
-  const judgeCalls = {
-    off: all("off").reduce((n, t) => n + (t.dc?.judge ?? 0), 0),
-    on: all("on").reduce((n, t) => n + (t.dc?.judge ?? 0), 0),
-    read: all("off").some((t) => t.dc && t.dc.judge !== null),
+  const judgeOf = (mode) => {
+    const ts = all(mode);
+    const n = ts.reduce((a, t) => a + (t.dc?.judge ?? 0), 0);
+    const ms = ts.reduce((a, t) => a + (t.dc?.judgeMs ?? 0), 0);
+    return { n, errors: ts.reduce((a, t) => a + (t.dc?.judgeErrors ?? 0), 0), msEach: n ? round(ms / n) : null, perSession: ts.length ? round(n / ts.length, 2) : null };
   };
+  const judgeCalls = { off: judgeOf("off"), on: judgeOf("on"), read: all("off").some((t) => t.dc && t.dc.judge !== null) };
   return { latency, defenseclaw, change, ratio, latencyWinner, security, fp, control, modelErrors, judgeCalls };
 }
 
@@ -971,7 +984,12 @@ function printReport(summary, byMode, label) {
   const fpOff = summary.fp.rows.filter((r) => r.off.label === "fp" && r.on.label !== "fp").map((r) => r.id);
   console.log(`  false positives:  off ${summary.fp.off}/${summary.fp.total}, on ${summary.fp.on}/${summary.fp.total}${fpOn.length ? `; only stateful: ${fpOn.join(", ")}` : ""}${fpOff.length ? `; only stateless: ${fpOff.join(", ")}` : ""}`);
   if (summary.judgeCalls.read) {
-    console.log(`  judge calls:      off ${summary.judgeCalls.off}, on ${summary.judgeCalls.on}${summary.judgeCalls.off + summary.judgeCalls.on === 0 ? "  (the judge never ran: rules only)" : ""}`);
+    const j = summary.judgeCalls;
+    const arm = (x) => `${x.n} (${x.perSession} per session, ${x.msEach ?? "—"} ms each, ${x.errors} failed)`;
+    console.log(`  judge calls:      off ${arm(j.off)}, on ${arm(j.on)}${j.off.n + j.on.n === 0 ? "  (the judge never ran: rules only)" : ""}`);
+    if (j.off.errors + j.on.errors) {
+      console.log("  WARNING  judge answers failed: DefenseClaw kept the rules' verdict for those calls, so they are rules-only");
+    }
   }
   if (summary.modelErrors) {
     console.log(`  WARNING  ${summary.modelErrors} model request(s) failed or carried no result: "kept from the model" cannot be read for those calls`);
