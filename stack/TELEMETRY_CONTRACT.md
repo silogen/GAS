@@ -1579,7 +1579,7 @@ its integration design describes it; the joint mapping is to be agreed):
 | Call | `harness.tool_use_id` (`axis.toolcall`, `axis.outside_call`) | `tool_use_id` |
 | Verdict | `admission.engine.evaluation_id` | `evaluation_id` |
 | User | `identity.user` with `identity.user_source` (asserted today) | principal, assurance `verified` or `claimed` |
-| Lineage | `campaign_id`, `lease_id`, `parent_lease_id` (session rows), `trace_id`, `request_seq` | root, parent and child agent and session ids; `root_session_id` is `campaign_id`, a subagent's `parent_session_id` its session's `parent_lease_id` |
+| Lineage | `campaign_id`, `lease_id`, `parent_lease_id` (session rows), `trace_id`, `request_seq` | root, parent and child agent and session ids; `root_session_id` is `campaign_id`, a subagent's `parent_session_id` the `identity.session` of the session whose turn its `parent_lease_id` is |
 | Lifecycle | session start and end, turn (`llm.turn_classified`), model call, tool call, result (`llm.ingress`), compaction (`llm.compaction`), approvals | session start, each prompt, pre-tool, post-tool, sub-agent start and stop, stop |
 | Policy | lease, envelope, AXIS `policy_digest` | effective policy digest, profile, rule ids |
 | Decision | `admission.decision`, `decision`, `outcome`, `result.exit` | action (allow, ask, block), severity, findings |
@@ -1590,12 +1590,16 @@ session as `session_id`, the call as `tool_use_id`, the turn as a W3C
 `traceparent` on each request made in one (the session's trace on
 `SessionStart` and `SessionEnd`; DefenseClaw puts a loopback caller's trace
 id on its audit rows), and on the Claude Code hook route the work's root
-lease as `root_session_id` and, for a subagent's session, the lease it was
-minted under as `parent_session_id`, so DefenseClaw places the subagent under
-its parent. DefenseClaw's `agt-…` and `ais-…` are its own: it derives
+lease as `root_session_id` and, for a subagent's session, the session that
+started it as `parent_session_id` (`AXIS_PARENT_SESSION`, which
+`scripts/spawn_subagent_session.sh` sets). DefenseClaw resolves that against
+the sessions it has seen: it files the subagent's own agent under the parent
+session's agent, one level down, and keeps the subagent's chains and
+correlation under its own session id. A lease id there would name no session
+DefenseClaw knows. DefenseClaw's `agt-…` and `ais-…` are its own: it derives
 them from what it verifies about its caller and from the session id.
 `scripts/defenseclaw_lineage_probe.mjs` checks what a running DefenseClaw
-keeps of them.
+keeps of them, a subagent's parent included.
 
 One session's GAS rows, from the ledger or from Splunk's witness copy:
 `node scripts/audit_read.mjs --store sqlite|splunk --session <id>`.

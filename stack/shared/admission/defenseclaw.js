@@ -49,10 +49,11 @@
 // SessionEnd the session's: DefenseClaw puts the trace id of a loopback caller
 // on its audit record, so its rows and GAS's share trace_id. A request on the
 // hook route also names the work as root_session_id, its root lease
-// (campaign_id), and a subagent's session its parent as parent_session_id, the
-// lease the session's lease was minted under: DefenseClaw reads both into its
-// record's lineage, so a subagent sits under its parent. Its rules read none of
-// these.
+// (campaign_id), and a subagent's session the session that started it as
+// parent_session_id. DefenseClaw resolves that against the sessions it has
+// seen: it files the subagent's own agent under the parent session's agent,
+// one level down, and keeps the subagent's chains under its own session id.
+// Its rules read none of these.
 
 import { randomBytes, randomUUID } from "node:crypto";
 
@@ -308,21 +309,21 @@ export class DefenseClawAdmission {
     if (session) body.session_id = session;
     const root = call?.lineage?.campaign_id;
     if (typeof root === "string" && root) body.root_session_id = root;
-    const parent = call?.lineage?.session_parent_lease_id;
-    if (typeof parent === "string" && parent) body.parent_session_id = parent;
+    const parent = call?.lineage?.parent_session;
+    if (typeof parent === "string" && parent && parent !== session) body.parent_session_id = parent;
     if (call?.cwd) body.cwd = call.cwd;
     return body;
   }
 
   /** A lifecycle event's body. A run is presented as Claude Code's Bash tool,
    *  as evaluate() presents it, so DefenseClaw pairs the two by tool_use_id.
-   *  `root` is the work's root lease, `parent` the lease a subagent's session
-   *  was minted under; `trace` goes in the traceparent header. */
+   *  `root` is the work's root lease, `parent` the session that started a
+   *  subagent's session; `trace` goes in the traceparent header. */
   #hookBody(event, { session = null, root = null, parent = null, toolUseId = null, command = "", cwd = null, prompt = "", toolResponse, error } = {}) {
     const body = { hook_event_name: event };
     if (session) body.session_id = session;
     if (root) body.root_session_id = String(root);
-    if (parent) body.parent_session_id = String(parent);
+    if (parent && parent !== session) body.parent_session_id = String(parent);
     if (cwd) body.cwd = cwd;
     if (event === "UserPromptSubmit") body.prompt = String(prompt ?? "");
     if (TOOL_EVENTS.has(event)) {

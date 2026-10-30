@@ -21,11 +21,11 @@
 //   refused by DefenseClaw                       nothing: it holds no proposal
 // DefenseClaw takes the outcome from the event's name.
 //
-// Each event names the work's root lease, a subagent's session also its
-// parent lease, and the trace of the turn it belongs to; SessionStart and
-// SessionEnd the session's trace (defenseclaw.js). A turn's Stop is sent once
-// the next prompt has opened a new trace, so the open turn's trace is kept
-// for it.
+// Each event names the work's root lease, a subagent's session also the
+// session that started it, and the trace of the turn it belongs to;
+// SessionStart and SessionEnd the session's trace (defenseclaw.js). A turn's
+// Stop is sent once the next prompt has opened a new trace, so the open turn's
+// trace is kept for it.
 //
 // It uses the consult's DefenseClaw gateway and token (DEFENSECLAW_CONSULT=
 // enforce). Every event returns DefenseClaw's verdict and never throws.
@@ -97,8 +97,8 @@ function refusedByDefenseClaw(prerun) {
  *           parentOf?: () => string|null, sessionTraceOf?: () => object|null }} opts
  *   sessionId is the gateway's session (identity.session); pairing is whether
  *   DefenseClaw judges each run (GAS_POLICY_AUTHORITY=defenseclaw). rootOf is
- *   the work's root lease once the broker has bound one, parentOf the lease
- *   the session's lease was minted under (null on a work-root),
+ *   the work's root lease once the broker has bound one, parentOf the session
+ *   that started a subagent's session (null on a top-level session),
  *   sessionTraceOf the session's trace.
  * @returns {null | { sessionId, pairing, start, turn, ran, end, close }}
  *   null when DEFENSECLAW_SESSION=off.

@@ -95,10 +95,10 @@ export function consultFromVerdict(verdict, { failClosed }) {
  *   role "prompt" is the turn's own prompt (inference_plane/turn_classify.js):
  *   with DEFENSECLAW_SESSION=on it is sent as UserPromptSubmit.
  * @returns {null | (args: { text: string, identity?: object, trace?: object|null,
- *                          lineage?: { campaign_id?: string, session_parent_lease_id?: string|null }|null }) => Promise<object>}
+ *                          lineage?: { campaign_id?: string, parent_session?: string|null }|null }) => Promise<object>}
  *   null when DEFENSECLAW_CONSULT=off. trace is the turn's, named to
  *   DefenseClaw as a traceparent; lineage.campaign_id the work's root lease,
- *   lineage.session_parent_lease_id a subagent session's parent lease.
+ *   lineage.parent_session the session that started a subagent's session.
  */
 export function createPromptConsult(env = {}, { engine = null, role = "content" } = {}) {
   const cfg = consultConfig(env);
@@ -126,7 +126,7 @@ export function createPromptConsult(env = {}, { engine = null, role = "content" 
           prompt: text,
           session: identity?.session || sessionId,
           root: lineage?.campaign_id ?? null,
-          parent: lineage?.session_parent_lease_id ?? null,
+          parent: lineage?.parent_session ?? null,
           trace,
         }),
       );

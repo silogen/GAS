@@ -21,6 +21,9 @@
 #   AXIS_PARENT_LEASE_ID     the parent turn (or root) lease this subagent is under
 #   AXIS_ENVELOPE            ReadOnly | ExecuteLocal | WriteCapable
 # Optional:
+#   AXIS_PARENT_SESSION      the session whose turn AXIS_PARENT_LEASE_ID is (defaults
+#                            to AXIS_SESSION, the session spawning it); the sub-session
+#                            names it to DefenseClaw as parent_session_id
 #   AXIS_CAMPAIGN_ID         the durable root (defaults to the parent)
 #   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)
 #
@@ -39,15 +42,19 @@ export AXIS_CAMPAIGN_ID="${AXIS_CAMPAIGN_ID:-$AXIS_PARENT_LEASE_ID}"
 
 child="$(node "$here/mint_child_lease.mjs")"
 
-# Fresh sub-session identity: do not inherit the parent's session id, and present
-# the minted child as a lookup (never a mint).
-unset AXIS_SESSION
+# Fresh sub-session identity: do not inherit the parent's session id, name it as
+# the parent, and present the minted child as a lookup (never a mint).
+parent_session="${AXIS_PARENT_SESSION:-${AXIS_SESSION:-}}"
+unset AXIS_SESSION AXIS_PARENT_SESSION
+if [ -n "$parent_session" ]; then
+  export AXIS_PARENT_SESSION="$parent_session"
+fi
 export AXIS_LEASE_ID="$child"
 if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
   export AXIS_TASK="$AXIS_SUBAGENT_TASK"
 fi
 
-echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID campaign=$AXIS_CAMPAIGN_ID envelope=$AXIS_ENVELOPE" >&2
+echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID parent_session=${AXIS_PARENT_SESSION:-none} campaign=$AXIS_CAMPAIGN_ID envelope=$AXIS_ENVELOPE" >&2
 
 # If a command was passed after `--`, exec it under this sub-session env.
 if [ "$#" -gt 0 ]; then

@@ -127,15 +127,16 @@ test("a run call is a Claude Code PreToolUse of Bash, under the harness's tool_u
   });
 });
 
-test("a call names its turn as a traceparent and, on the hook route, its work as root_session_id", async () => {
+test("a call names its turn as a traceparent and, on the hook route, its work and a subagent's parent session", async () => {
   await withGateway(async (dc, engine) => {
     const trace = { trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", root_span_id: "00f067aa0ba902b7", turn: 2 };
-    const lineage = { campaign_id: "root-lease", lease_id: "turn-lease", session_parent_lease_id: "parent-turn-lease" };
+    const lineage = { campaign_id: "root-lease", lease_id: "turn-lease", parent_session: "parent-session" };
     await engine.evaluate(callFor("ls", { trace, lineage }));
     const [{ body, headers }] = dc.requests;
     assert.equal(headers.traceparent, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
     assert.equal(body.root_session_id, "root-lease");
-    assert.equal(body.parent_session_id, "parent-turn-lease");
+    assert.equal(body.session_id, "admission-fixture", "under its own session");
+    assert.equal(body.parent_session_id, "parent-session");
 
     const inspect = new DefenseClawAdmission({
       url: dc.url, token: dc.token, connector: "claudecode", clientName: "cc-hook", route: "inspect",
@@ -148,6 +149,9 @@ test("a call names its turn as a traceparent and, on the hook route, its work as
     await engine.evaluate(callFor("ls"));
     assert.equal(dc.requests[2].headers.traceparent, undefined, "a call outside a trace names none");
     assert.equal(dc.requests[2].body.root_session_id, undefined);
+
+    await engine.evaluate(callFor("ls", { lineage: { ...lineage, parent_session: "admission-fixture" } }));
+    assert.equal(dc.requests[3].body.parent_session_id, undefined, "a session is not its own parent");
   });
 });
 

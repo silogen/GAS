@@ -186,7 +186,7 @@ test("a trace is named as a W3C traceparent only when its trace id is one", () =
   assert.match(traceparent({ trace_id: id, root_span_id: "0".repeat(16) }), /^00-1{32}-[0-9a-f]{16}-01$/);
 });
 
-test("each event names the work's root lease, the session's parent lease and its turn's trace", async () => {
+test("each event names the work's root lease, a subagent's parent session and its turn's trace", async () => {
   await withFake(async (dc, env) => {
     const session = { trace_id: "a".repeat(32) };
     const t1 = { trace_id: "1".repeat(32), root_span_id: "b".repeat(16), turn: 1 };
@@ -196,7 +196,7 @@ test("each event names the work's root lease, the session's parent lease and its
       sessionId: "gas-6",
       pairing: true,
       rootOf: () => root,
-      parentOf: () => "parent-turn-lease",
+      parentOf: () => "gas-parent",
       sessionTraceOf: () => session,
     });
     root = "root-lease";
@@ -208,16 +208,22 @@ test("each event names the work's root lease, the session's parent lease and its
     assert.deepEqual(
       hooks(dc).map((r) => [r.body.hook_event_name, r.headers.traceparent.split("-")[1], r.body.root_session_id, r.body.parent_session_id]),
       [
-        ["SessionStart", session.trace_id, "root-lease", "parent-turn-lease"],
-        ["PostToolUse", t1.trace_id, "root-lease", "parent-turn-lease"],
-        ["Stop", t1.trace_id, "root-lease", "parent-turn-lease"],
-        ["Stop", t2.trace_id, "root-lease", "parent-turn-lease"],
-        ["SessionEnd", session.trace_id, "root-lease", "parent-turn-lease"],
+        ["SessionStart", session.trace_id, "root-lease", "gas-parent"],
+        ["PostToolUse", t1.trace_id, "root-lease", "gas-parent"],
+        ["Stop", t1.trace_id, "root-lease", "gas-parent"],
+        ["Stop", t2.trace_id, "root-lease", "gas-parent"],
+        ["SessionEnd", session.trace_id, "root-lease", "gas-parent"],
       ],
       "a turn's Stop is sent under that turn's trace, after the next one began",
     );
     const post = hooks(dc).find((r) => r.body.hook_event_name === "PostToolUse");
     assert.equal(post.headers.traceparent, `00-${t1.trace_id}-${t1.root_span_id}-01`, "a turn's events hang under its root span");
+
+    dc.requests.length = 0;
+    const self = createDefenseClawSession(env, { sessionId: "gas-8", pairing: true, parentOf: () => "gas-8" });
+    await self.start();
+    await self.end();
+    assert.deepEqual(hooks(dc).map((r) => r.body.parent_session_id), [undefined, undefined], "a session is not its own parent");
   });
 });
 
@@ -233,6 +239,13 @@ test("the prompt check names its turn and work, and a content check its turn", a
     assert.equal(p.body.parent_session_id, undefined, "a work-root's session names no parent");
     assert.equal(c.url, "/api/v1/inspect/tool");
     for (const r of [p, c]) assert.equal(r.headers.traceparent, `00-${trace.trace_id}-${trace.root_span_id}-01`);
+
+    const subEnv = { ...env, AXIS_SESSION: "gas-sub" };
+    await createPromptConsult(subEnv, { role: "prompt" })({ text: "run the unit tests", trace, lineage: { campaign_id: "root-7", parent_session: "gas-7" } });
+    await createPromptConsult(subEnv)({ text: "a tool result", trace, lineage: { campaign_id: "root-7", parent_session: "gas-7" } });
+    const [sp, sc] = dc.requests.slice(2);
+    assert.deepEqual([sp.body.session_id, sp.body.parent_session_id], ["gas-sub", "gas-7"], "a subagent's prompt names its parent session");
+    assert.equal(sc.body.parent_session_id, undefined, "the inspect route takes no lineage");
   });
 });
 

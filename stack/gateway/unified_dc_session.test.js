@@ -283,7 +283,7 @@ test("flag on: each request names the trace and root lease the ledger has for it
   }
 });
 
-test("flag on: a subagent's session names its parent lease and the root on every event, after its turns too", async () => {
+test("flag on: a subagent's session names its parent session and the root on every event, after its turns too", async () => {
   const dc = await startFakeDefenseClaw({ mode: "action" });
   const dir = await mkdtemp(join(tmpdir(), "unified-dc-subagent-"));
   const tokenFile = join(dir, "token");
@@ -293,6 +293,7 @@ test("flag on: a subagent's session names its parent lease and the root on every
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-dc-subagent",
+    AXIS_PARENT_SESSION: "gw-dc-parent",
     AXIS_USER: "alice",
     AXIS_POLICY,
     AXIS_LEASE_ID: "L-SUB",
@@ -310,6 +311,7 @@ test("flag on: a subagent's session names its parent lease and the root on every
     sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
     sink.applyLeaseCommand({ command_id: "mint:L-TURN", op: LEASE_OP.mint, lease_id: "L-TURN", parent_lease_id: "L-ROOT" });
     sink.applyLeaseCommand({ command_id: "mint:L-SUB", op: LEASE_OP.mint, lease_id: "L-SUB", parent_lease_id: "L-TURN" });
+    sink.applyLeaseCommand({ command_id: "mint:L-SUB2", op: LEASE_OP.mint, lease_id: "L-SUB2", parent_lease_id: "L-TURN" });
     sink.close();
     const gw = createUnifiedGateway({ env, exec: execWith() });
     try {
@@ -326,13 +328,54 @@ test("flag on: a subagent's session names its parent lease and the root on every
       ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"],
     );
     for (const r of events) {
+      assert.equal(r.body.session_id, "gw-dc-subagent", r.body.hook_event_name);
       assert.equal(r.body.root_session_id, "L-ROOT", r.body.hook_event_name);
-      assert.equal(r.body.parent_session_id, "L-TURN", r.body.hook_event_name);
+      assert.equal(r.body.parent_session_id, "gw-dc-parent", r.body.hook_event_name);
+    }
+    // Never the parent lease, which names no session DefenseClaw knows.
+    for (const [lease, parent, why] of [
+      ["L-SUB2", undefined, "a subagent's session no spawner named a parent for"],
+      ["L-ROOT", "gw-dc-parent", "a top-level session, whatever AXIS_PARENT_SESSION says"],
+    ]) {
+      dc.requests.length = 0;
+      const other = createUnifiedGateway({
+        env: { ...env, AXIS_SESSION: `gw-${lease}`, AXIS_LEASE_ID: lease, AXIS_PARENT_SESSION: parent },
+        exec: execWith(),
+      });
+      try {
+        await other.runTool("ls");
+      } finally {
+        await other.close();
+      }
+      const hooks = dc.requests.filter((r) => r.url === "/api/v1/claude-code/hook");
+      assert.ok(hooks.length > 0 && hooks.every((r) => r.body.root_session_id === "L-ROOT"), `${why}: bound to the work`);
+      assert.ok(hooks.every((r) => r.body.parent_session_id === undefined), `${why}: names no parent`);
     }
   } finally {
     await dc.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   }
+});
+
+test("flag off: a subagent's run check still names its parent session", async () => {
+  await withGateway({ session: "off" }, async ({ gw, dc, env }) => {
+    await gw.runTool("ls");
+    const root = gw.identity.lineage.campaign_id;
+    gw.sink.applyLeaseCommand({ command_id: "mint:L-OFF-SUB", op: LEASE_OP.mint, lease_id: "L-OFF-SUB", parent_lease_id: root });
+    const sub = createUnifiedGateway({
+      env: { ...env, AXIS_SESSION: "gw-off-sub", AXIS_PARENT_SESSION: env.AXIS_SESSION, AXIS_LEASE_ID: "L-OFF-SUB" },
+      exec: execWith(),
+    });
+    try {
+      await sub.runTool("pwd");
+    } finally {
+      await sub.close();
+    }
+    assert.deepEqual(dc.hookEvents(), ["PreToolUse", "PreToolUse"]);
+    const [top, child] = dc.requests.map((r) => r.body);
+    assert.equal(top.parent_session_id, undefined, "the top-level session names none");
+    assert.deepEqual([child.session_id, child.parent_session_id, child.root_session_id], ["gw-off-sub", "gw-dc-session", root]);
+  });
 });
 
 test("flag on: the standalone planes refuse to start, the session needs both", async () => {

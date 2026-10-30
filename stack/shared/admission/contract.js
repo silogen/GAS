@@ -25,9 +25,9 @@
 //             `command` is the raw command: an engine has to see what it
 //             judges. It must not echo it back. `toolUseId` is the harness's
 //             id for the call, or null. `lineage` is { campaign_id, lease_id,
-//             session_parent_lease_id } of the lease the call runs under and
-//             of the lease its session's lease was minted under (null on a
-//             work-root), or null: attribution, as the trace is.
+//             parent_session } of the lease the call runs under, with the
+//             session that started a subagent's session (null on a top-level
+//             session), or null: attribution, as the trace is.
 //   Verdict = { decision: admit | refuse | require_approval,
 //               reachable: boolean,
 //               reason: string | null,

@@ -53,7 +53,7 @@ export function connectorAdmission(env = process.env) {
             ? {
                 campaign_id: identity.lineage.campaign_id ?? null,
                 lease_id: identity.lineage.lease_id,
-                session_parent_lease_id: identity.sessionLineage?.parent_lease_id ?? null,
+                parent_session: identity.parentSessionId?.() ?? null,
               }
             : null,
         }),

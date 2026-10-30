@@ -154,15 +154,14 @@ export function createUnifiedGateway({
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
   /** The work's lineage once the broker has bound it, else null.
-   *  session_parent_lease_id is the lease the session's own lease was minted
-   *  under (a subagent's parent turn), null on a work-root: the bound
-   *  session's (identity.sessionLineage), since each turn rebinds the lineage. */
+   *  parent_session is the session that started this one when it is a
+   *  subagent's (identity.parentSessionId()), null on a top-level session. */
   function boundLineage() {
     return identity.lineageBound
       ? {
           campaign_id: identity.lineage.campaign_id,
           lease_id: identity.lineage.lease_id,
-          session_parent_lease_id: identity.sessionLineage?.parent_lease_id ?? null,
+          parent_session: identity.parentSessionId(),
         }
       : null;
   }
@@ -172,7 +171,7 @@ export function createUnifiedGateway({
     sessionId: identity.session,
     pairing: admission.name === "defenseclaw",
     rootOf: () => boundLineage()?.campaign_id ?? null,
-    parentOf: () => boundLineage()?.session_parent_lease_id ?? null,
+    parentOf: () => boundLineage()?.parent_session ?? null,
     sessionTraceOf: () => identity.sessionTrace ?? null,
   });
   if (dcSession) cfg.defenseclaw_session = "on";
