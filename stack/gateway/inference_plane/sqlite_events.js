@@ -203,7 +203,9 @@ function lineageJoin(identity, lineage) {
 /** One event per LLM call through the proxy.
  *  `decision` is the proxy's final disposition:
  *    allow   — forwarded and completed (upstream status < 400)
- *    unknown — upstream error / no status observed */
+ *    unknown — upstream error / no status observed
+ *    refused — not forwarded: the session called a tool it was not offered
+ *              (GAS_UNGOVERNED_TOOLS=refuse) */
 export function buildLlmRequest({
   identity,
   seq,
@@ -222,6 +224,9 @@ export function buildLlmRequest({
   harness = null,
   toolsRemoved = [],
   serverSideRemoved = [],
+  fieldsRemoved = [],
+  betasRemoved = [],
+  ungovernedToolUses = [],
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -267,6 +272,9 @@ export function buildLlmRequest({
       prompt_chars: promptChars ?? null,
       ...(toolsRemoved.length ? { tools_removed: toolsRemoved } : {}),
       ...(serverSideRemoved.length ? { server_side_removed: serverSideRemoved } : {}),
+      ...(fieldsRemoved.length ? { fields_removed: fieldsRemoved } : {}),
+      ...(betasRemoved.length ? { betas_removed: betasRemoved } : {}),
+      ...(ungovernedToolUses.length ? { ungoverned_tool_uses: ungovernedToolUses } : {}),
     },
     decision,
     routing: routingBlock(routing),
