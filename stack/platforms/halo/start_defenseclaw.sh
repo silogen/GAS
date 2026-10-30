@@ -52,10 +52,24 @@ PIDFILE="$DEFENSECLAW_HOME/gateway.pid"; LOG="$DEFENSECLAW_HOME/gateway.log"
 TOKEN_FILE="$DEFENSECLAW_HOME/token"
 URL="http://127.0.0.1:$DC_PORT"
 
+# The pid in PIDFILE while it is still this gateway: a stale file's pid can
+# belong to another process by now, which must not be taken for it or killed.
+running_pid(){
+  [ -f "$PIDFILE" ] || return 1
+  local pid; pid="$(cat "$PIDFILE" 2>/dev/null)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
+    defenseclaw-gat*) echo "$pid" ;;
+    *) return 1 ;;
+  esac
+}
+
 stop(){
-  [ -f "$PIDFILE" ] || return 0
-  local pid; pid="$(cat "$PIDFILE")"
-  kill "$pid" 2>/dev/null && for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  local pid
+  if pid="$(running_pid)"; then
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  fi
   rm -f "$PIDFILE"
 }
 
@@ -156,8 +170,13 @@ preflight || exit 2
 chmod 600 "$TOKEN_FILE"
 
 started=0
-if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-  echo "defenseclaw already running (pid $(cat "$PIDFILE"))"
+if pid="$(running_pid)"; then
+  echo "defenseclaw already running (pid $pid)"
+  running_port="$(awk '/^  api_port:/{print $2}' "$DEFENSECLAW_HOME/config.yaml" 2>/dev/null)"
+  if [ -n "$running_port" ] && [ "$running_port" != "$DC_PORT" ]; then
+    echo "it listens on $running_port, not DC_PORT=$DC_PORT: stop it first (--stop) or set DC_PORT=$running_port" >&2
+    exit 2
+  fi
 else
   for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
     ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
