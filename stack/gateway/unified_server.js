@@ -226,6 +226,8 @@ export function createUnifiedGateway({
           identity.rememberWallet({ lease_id: identity.lineage.lease_id });
         }
         if (s?.ok) bindConversation();
+        // close() writes axis.session_end only for a started identity.
+        identity.start();
         try {
           sink.emit(buildSessionStart(identity, extra));
         } catch (e) {

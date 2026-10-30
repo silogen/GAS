@@ -15,6 +15,7 @@ import { handleRun } from "../run_handler.js";
 import { SqliteEventSink, buildSessionEnd, buildSessionStart } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { commitLineageStart } from "../broker.js";
+import { mintTurnChild } from "../turn_lease.js";
 
 function identity(session, extra = {}) {
   return new SessionIdentity({
@@ -333,6 +334,33 @@ test("a session on a delegated lease names on its bookends the lease it was mint
     const root = identity("sess-root", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir, AXIS_LEASE_ID: "L-ROOT" });
     assert.equal(commitLineageStart(sink, { identity: root }).ok, true);
     assert.equal(buildSessionStart(root, { platform: null }).parent_lease_id, null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
+});
+
+test("a session's end row names the lease its start did, after a turn's lease rebinds the session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-session-end-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-TURN", op: LEASE_OP.mint, lease_id: "L-TURN", parent_lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-SUB", op: LEASE_OP.mint, lease_id: "L-SUB", parent_lease_id: "L-TURN" });
+    const env = { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir };
+    const classified = () => ({ envelope: "ReadOnly", approval: "allow", egress: [], category: "Investigation" });
+    for (const [session, lease, parent] of [["sess-root-turns", "L-ROOT", null], ["sess-sub-turns", "L-SUB", "L-TURN"]]) {
+      const id = identity(session, { ...env, AXIS_LEASE_ID: lease });
+      assert.equal(commitLineageStart(sink, { identity: id }).ok, true);
+      const start = buildSessionStart(id, { platform: null });
+      assert.equal(mintTurnChild({ sink, identity: id, turn: 1, env, envelopeSource: classified }).minted, true);
+      assert.notEqual(id.lineage.lease_id, lease, "the session acts on its turn's lease");
+      assert.equal(commitLineageStart(sink, { identity: id }).ok, true, "a later start returns the acting lease");
+      const end = buildSessionEnd(id);
+      assert.deepEqual([end.lease_id, end.parent_lease_id, end.campaign_id], [lease, parent, "L-ROOT"], session);
+      assert.deepEqual([start.lease_id, start.parent_lease_id], [end.lease_id, end.parent_lease_id], session);
+    }
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });

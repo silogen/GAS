@@ -214,7 +214,7 @@ conversation and files, catalog admission) are in §3.5 to §3.13.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `campaign_id`, `lease_id`, `lease_epoch`, `actor`, `principal`, `node_id`, `parent_node_id` | as §10 | Lineage after the broker binds a lease. **Omitted** when `lease_id` is not yet bound. |
+| `campaign_id`, `lease_id`, `lease_epoch`, `actor`, `principal`, `node_id`, `parent_node_id` | as §10 | Lineage after the broker binds a lease. **Omitted** when `lease_id` is not yet bound. The session's own rows (`axis.session_start`, `axis.session_end`, `axis.harness.conversation`) name the lease the session was bound to for as long as it lasts, not a turn's. |
 | `parent_lease_id` | string \| null | The lease this session's lease was minted under, from the lease row the broker bound (`AXIS_PARENT_LEASE_ID` is a claim); `null` on a work-root. A subagent's session names its parent's turn here, so the events alone place it in the delegation tree. Also on `axis.session_end` and `axis.harness.conversation`; not on `axis.toolcall`. |
 | `gating_attested` | boolean \| omitted | Door check only (t=0). `true` after `attest_tool_gating.sh` passed; `false` when that probe aborted the real task. **Omitted** when no probe ran (e.g. integration `mcp_probe`). |
 | `attestation.chokepoint` | `verified` \| `failed` \| `skipped` \| omitted | Production jobs **never omit** this field. `failed` or `skipped` **aborts the real task** (`stack/scripts/require_chokepoint.sh`) and stamps this `session_start` so an empty DB cannot look like a governed run. Omitting it is `skipped`. Probe-only tools may still omit. Production sets `verified` via `attest_tool_gating.sh` — do not export it by hand. `verified` maps to `gating_attested=true`; `failed` maps to `false`; `skipped` does not set the boolean. Whole-job proof that Bash stayed closed is `check_stream_json_gating.py` over the Claude stream-json (fail-closed parse). D0 is this Bash door. |
@@ -366,7 +366,8 @@ precedes this row: the broker never committed the call.
   "time": 1782887169.681,
   "identity": { "session": "cc-3f2a…", "user": "<your-user>", "user_source": "<your-user-source>", "tenant": "<your-tenant>", "device_id": "<device-hostname>" },
   "campaign_id": "<root-lease-id>",
-  "lease_id": "<acting-lease-id>",
+  "lease_id": "<root-lease-id>",
+  "parent_lease_id": null,
   "lease_epoch": 1,
   "actor": "<your-user>",
   "principal": "<your-user>",
@@ -374,7 +375,7 @@ precedes this row: the broker never committed the call.
 }
 ```
 
-`telemetry` is **proxy coverage for this session**, omitted when the inference plane did not run (stdio connector). It is not “telemetry is complete on this node.” `campaign_id` / `lease_id` on this row are the same join as every other event (root work / acting lease).
+`telemetry` is **proxy coverage for this session**, omitted when the inference plane did not run (stdio connector). It is not “telemetry is complete on this node.” The lineage is `axis.session_start`'s: the lease the broker bound the session to (its work-root, or a subagent's own lease) and the lease that one was minted under, not the turn lease acting at shutdown, which the turn's own rows name. Written once, when the gateway closes (the unified daemon on `SIGINT` or `SIGTERM`).
 
 ### 3.3.1 `axis.lineage.campaign_mismatch`
 

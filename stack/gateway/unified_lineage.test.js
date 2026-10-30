@@ -123,6 +123,25 @@ test("both planes' session rows share one session trace, and no row is without a
   });
 });
 
+test("a session's end row is written once, on the session trace, and names the lease its start did", async () => {
+  await withGateway(async ({ gw, post, rows }) => {
+    await post([{ role: "user", content: "run the tests" }]);
+    await gw.runTool("echo hi", undefined, { toolUseId: "toolu_t1" });
+    await gw.close();
+    await gw.close();
+    const [start] = rows("axis.session_start");
+    const [call] = rows("axis.toolcall");
+    const ends = rows("axis.session_end");
+    assert.equal(ends.length, 1, "closing twice ends the session once");
+    const [end] = ends;
+    assert.notEqual(call.lease_id, start.lease_id, "the call ran on its turn's lease");
+    assert.deepEqual([end.lease_id, end.parent_lease_id, end.campaign_id], [start.lease_id, null, start.campaign_id]);
+    assert.equal(end.trace_id, start.trace_id, "both bookends are on the session trace");
+    const [llmEnd] = rows("llm.session_end");
+    assert.equal(llmEnd.trace_id, end.trace_id, "as is the inference plane's end");
+  });
+});
+
 // The requests Claude Code 2.1.121 sent on Halo around a compaction: three
 // calls, an automatic compaction, the summary it continued from, a /compact,
 // and the user's next prompt.
