@@ -84,7 +84,7 @@ const delegated = own.includes("PARALLEL")
   : await tasks.reduce(async (acc, sub) => [...(await acc), await delegateOne(sub)], Promise.resolve([]));
 if (own.includes("TAKE")) {
   for (const d of delegated) {
-    const take = /To take them: (cp -a \S+ \.)/.exec(d.text);
+    const take = /To take them: (cp -R \S+ \.)/.exec(d.text);
     if (take) runs.push(await run(take[1]));
   }
 }

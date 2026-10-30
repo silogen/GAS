@@ -159,7 +159,7 @@ export function describeChanges(changes, delivered, changedHere = []) {
   if (!delivered.included) {
     parts.push(`They are too many or too large to hand over (${delivered.files} file(s), ${delivered.bytes} bytes).`);
   } else if (delivered.files) {
-    parts.push(`The added and modified files are in ${delivered.dir}/files/. To take them: cp -a ${delivered.dir}/files/. .`);
+    parts.push(`The added and modified files are in ${delivered.dir}/files/. To take them: cp -R ${delivered.dir}/files/. .`);
   }
   if (changes.deleted.length && changes.deleted.length <= LISTED) {
     parts.push(`To delete what it deleted: rm -f -- ${changes.deleted.map(shellQuote).join(" ")}`);

@@ -29,7 +29,7 @@ const FIX = "apply the fix and patch the production file";
 const done = (stdout) => ({ code: 0, stdout, stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
 const echoExec = async (command) => done(`ran ${command}`);
 /** Works on the lease's directory: write <path> <text>, rm <path>, cat <path>,
- *  and cp -a <dir>/. . as a delegate result says to take a subagent's files. */
+ *  and cp -R <dir>/. . as a delegate result says to take a subagent's files. */
 const fileExec = async (command, { cwd }) => {
   const [verb, path, ...rest] = command.split(" ");
   const at = join(cwd, path ?? "");
@@ -40,7 +40,7 @@ const fileExec = async (command, { cwd }) => {
     await rm(at, { force: true });
   } else if (verb === "cat") {
     return done(await readFile(at, "utf8").catch(() => "missing"));
-  } else if (verb === "cp" && path === "-a" && rest[1] === ".") {
+  } else if (verb === "cp" && path === "-R" && rest[1] === ".") {
     await cp(join(cwd, rest[0]), cwd, { recursive: true });
   }
   return done(`ran ${command}`);
@@ -459,7 +459,7 @@ test("a subagent starts from the delegating turn's files, and the files it chang
         out.text.includes("It changed 3 file(s) in its own workspace: tests/test_app.py (added), app.py (modified), old.txt (deleted)."),
         out.text,
       );
-      assert.ok(out.text.includes(`To take them: cp -a ${box}/files/. .`), out.text);
+      assert.ok(out.text.includes(`To take them: cp -R ${box}/files/. .`), out.text);
       assert.ok(out.text.includes("To delete what it deleted: rm -f -- 'old.txt'"), out.text);
       assert.equal(here("app.py"), "v1", "nothing changes here until this turn takes it");
       assert.equal(here(`${box}/files/app.py`), "v2");
@@ -468,7 +468,7 @@ test("a subagent starts from the delegating turn's files, and the files it chang
         added: 1, modified: 1, deleted: 1, delivered: box, files_included: true, bytes: 4, changed_here_too: 0,
       });
 
-      await gw.runTool(`cp -a ${box}/files/. .`);
+      await gw.runTool(`cp -R ${box}/files/. .`);
       assert.deepEqual([here("app.py"), here("tests/test_app.py")], ["v2", "ok"]);
     },
     { exec: fileExec },

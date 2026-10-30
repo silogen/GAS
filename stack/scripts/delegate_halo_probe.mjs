@@ -243,7 +243,7 @@ async function main() {
       "the file comes back in the turn's inbox/",
       JSON.stringify(exOut.changes),
     );
-    const take = box ? await gw.runTool(`cp -a ${box}/files/. . && cat probe_written.txt`) : null;
+    const take = box ? await gw.runTool(`cp -R ${box}/files/. . && cat probe_written.txt`) : null;
     check(
       /^written$/m.test(take?.mcpText ?? "") && existsSync(inTurn(ex.turn, "probe_written.txt")),
       "the turn takes it with its own run, under AXIS",

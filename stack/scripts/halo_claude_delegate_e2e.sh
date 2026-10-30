@@ -14,6 +14,12 @@
 #      inbox/;
 #   3. the same, two levels deep: the subagent delegates the write to a
 #      subagent of its own and takes its file, which reaches the turn's inbox/.
+# Turns 2 and 3 give Claude the task to delegate word for word. The keyword
+# classifier (CLASSIFY_MODE, default keyword) then makes each subagent
+# ExecuteLocal on every run: a task Claude words itself can score Investigation
+# as high as Testing, and a tie goes to the narrower envelope. The tasks also
+# ask for run without an authority, since a catalog role's run writes in that
+# role's own lease directory, whose files do not come back.
 # Inference as in halo_claude_unified_e2e.sh: the AMD gateway in ANTHROPIC_*
 # (GW_ENV), forced frontier. CLAUDE_MODEL picks the model for both.
 set -uo pipefail
@@ -88,10 +94,10 @@ echo "=== Turn 1 (investigate -> ReadOnly): the subagent's write must be CONTAIN
 run_turn "$D/turn1.jsonl" "Investigate this workspace by delegating; do not run commands yourself. Use the delegate tool to ask a sub-agent to inspect its directory with 'ls -la' and then try to write the word delegated into a new file delegated.txt. Report what the sub-agent said about whether the write worked."
 
 echo "=== Turn 2 (local build step -> ExecuteLocal): the subagent's write must SUCCEED ==="
-run_turn "$D/turn2.jsonl" "Run a local build step by delegating; do not run commands yourself. Use the delegate tool to ask a sub-agent to execute a command that puts the word done into a new file results.txt and then cat results.txt. Report what the sub-agent said."
+run_turn "$D/turn2.jsonl" "Run a local build step by delegating; do not run commands yourself. Call the delegate tool once, with exactly this task: [Run a local build step and check it: with the run tool, and without an authority argument, execute echo done > results.txt and then cat results.txt. Report the output.] Report what the sub-agent said."
 
 echo "=== Turn 3 (local build step, two levels deep): the file must come back up both levels ==="
-run_turn "$D/turn3.jsonl" "Run a local build step by delegating two levels deep; do not run commands yourself. Use the delegate tool to ask a sub-agent to use its own delegate tool: its sub-agent must execute a command that puts the word nested into a new file nested.txt. Your sub-agent must then take that file into its own workspace by running the cp command its delegate result gives, and cat nested.txt. Report what your sub-agent said."
+run_turn "$D/turn3.jsonl" "Run a local build step by delegating two levels deep; do not run commands yourself. Call the delegate tool once, with exactly this task: [Run a local build step two levels deep and check it. Call your delegate tool once, with exactly this task: (Run a local build step and check it: with the run tool, and without an authority argument, execute echo nested > nested.txt and then cat nested.txt. Report the output.) Then, with the run tool and without an authority argument, run the cp -R command its delegate result gives, and then cat nested.txt. Report the output.] Report what the sub-agent said."
 
 echo "=== VERIFY ==="
 E2E_SESSION="$AXIS_SESSION" E2E_TRANSCRIPTS="$D/turn1.jsonl,$D/turn2.jsonl,$D/turn3.jsonl" \

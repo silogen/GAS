@@ -6,11 +6,12 @@
 // Verify a halo_claude_delegate_e2e.sh run: in each of the parent's turns
 // Claude used delegate (and no Task, Agent or other built-in tool); the broker
 // minted each subagent's lease under the turn that delegated, at no wider an
-// envelope, at every level; each subagent's calls ran on its own turn under
-// its own lease; AXIS kept the ReadOnly subagent's file out of its workspace
-// and let the ExecuteLocal ones' in, and those files came back in the turn's
-// inbox/; in the nested turn a subagent delegated in turn and the file came
-// back up both levels; and every subagent's leases ended revoked.
+// envelope, at every level; each subagent's calls ran on its own turns or
+// their catalog children, no wider than its lease; AXIS kept the ReadOnly
+// subagent's file out of its workspace and let the ExecuteLocal ones' in, and
+// those files came back in the turn's inbox/; in the nested turn a subagent
+// delegated in turn and the file came back up both levels; and every
+// subagent's leases ended revoked.
 //
 // Env: AUDIT_DB, AXIS_STATE_ROOT (optional), E2E_SESSION (the parent's
 // AXIS_SESSION), E2E_TRANSCRIPTS (the parent's stream-json files, one per
@@ -83,6 +84,21 @@ const below = (sub) => {
   const own = new Set(childrenOf(sub.lease_id));
   return starts.filter((s) => own.has(s.parent_lease_id));
 };
+const subagentLeases = new Set(starts.map((s) => s.lease_id));
+/** A subagent's own leases: its turns and their catalog children (a run with
+ *  an authority), not the subagents it delegated to. */
+const ownLeases = (sub) => {
+  const out = [];
+  const walk = (id) => {
+    for (const child of childrenOf(id)) {
+      if (subagentLeases.has(child)) continue;
+      out.push(child);
+      walk(child);
+    }
+  };
+  walk(sub.lease_id);
+  return out;
+};
 const level1 = starts.filter((s) => s.depth === 1);
 // The parent's turns, in order: the leases its subagents hang off.
 const turns = [...new Set(level1.map((s) => s.parent_lease_id))];
@@ -103,19 +119,20 @@ function checkSubagent(sub, above, indent) {
     `${indent}subagent ${sub.session} (level ${sub.depth}) is ${row?.envelope}, under ${sub.depth === 1 ? "the turn" : "its parent's own turn"}`,
     JSON.stringify({ row, above: above?.envelope, proposed: sub.proposed }),
   );
-  const own = new Set(childrenOf(sub.lease_id));
+  const own = new Set(ownLeases(sub));
   const calls = callsOf(sub.session);
   const deeper = below(sub);
   check(
-    (calls.length > 0 || deeper.length > 0) && calls.every((c) => own.has(c.lease_id) && c.envelope === row?.envelope),
-    `${indent}  its ${calls.length} call(s) ran on its own turn, as ${row?.envelope}`,
+    (calls.length > 0 || deeper.length > 0) &&
+      calls.every((c) => own.has(c.lease_id) && c.envelope in RANK && RANK[c.envelope] <= RANK[row?.envelope]),
+    `${indent}  its ${calls.length} call(s) ran on its own turns, at most ${row?.envelope}`,
     JSON.stringify(calls),
   );
   const end = ends.get(sub.session);
   check(end?.outcome === "answered", `${indent}  it answered (${end?.outcome}, ${end?.duration_ms} ms)`, JSON.stringify(end));
   check(
     row?.state === "DRAINING" && [...own].every((id) => lease(id)?.state === "DRAINING"),
-    `${indent}  its lease and its own turn ended revoked`,
+    `${indent}  its lease and its own turns ended revoked`,
   );
   for (const d of deeper) checkSubagent(d, lease(d.parent_lease_id), `${indent}  `);
 }
@@ -132,7 +149,7 @@ turns.forEach((turn, i) => {
   const want = parent?.envelope !== "ReadOnly";
   const writers = i + 1 === nestedTurn ? subs.flatMap(below) : subs;
   if (i + 1 === nestedTurn) check(writers.length > 0, "    a subagent delegated in turn", JSON.stringify(subs.map((s) => s.session)));
-  const written = writers.some((sub) => childrenOf(sub.lease_id).some((id) => existsSync(inTurn(id, file))));
+  const written = writers.some((sub) => ownLeases(sub).some((id) => existsSync(inTurn(id, file))));
   check(
     written === want,
     want ? `    AXIS let the subagent write ${file} in its own workspace` : `    AXIS kept ${file} out of the ReadOnly subagent's workspace`,

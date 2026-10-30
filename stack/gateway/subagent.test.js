@@ -58,7 +58,7 @@ test("a result names what the subagent changed and how to take it, and says when
 
   const changes = { added: ["a b.txt"], modified: [], deleted: ["it's.txt"] };
   const text = describeChanges(changes, { dir: "inbox/subagent-1", files: 1, bytes: 3, included: true }, ["a b.txt"]);
-  assert.ok(text.includes("To take them: cp -a inbox/subagent-1/files/. ."), text);
+  assert.ok(text.includes("To take them: cp -R inbox/subagent-1/files/. ."), text);
   assert.ok(text.includes("rm -f -- 'it'\\''s.txt'"), text);
   assert.ok(text.includes("This turn has changed a b.txt too since the sub-agent started"), text);
 
@@ -66,6 +66,6 @@ test("a result names what the subagent changed and how to take it, and says when
   const big = describeChanges(many, { dir: "inbox/subagent-2", files: 25, bytes: 9e9, included: false });
   assert.ok(big.includes(", and 5 more."), big);
   assert.ok(big.includes("too many or too large to hand over (25 file(s), 9000000000 bytes)"), big);
-  assert.equal(big.includes("cp -a"), false);
+  assert.equal(big.includes("cp -R"), false);
   assert.ok(describeChanges(many, null).endsWith("They could not be handed over."));
 });
