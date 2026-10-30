@@ -75,6 +75,7 @@ export function subagentTimeout(cfg, now = Date.now()) {
 // conversation, its listener and token, and the outside MCP servers it runs.
 const PARENT_ONLY = [
   "AXIS_SESSION",
+  "AXIS_PARENT_SESSION",
   "AXIS_LEASE_ID",
   "AXIS_LEASE_EPOCH",
   "AXIS_PARENT_LEASE_ID",
@@ -92,14 +93,16 @@ const PARENT_ONLY = [
 ];
 
 /** The env of a subagent's gateway: the parent's, without that session's own
- *  fields, presenting the minted lease, at its level and with its deadline.
- *  The parent's sampler keeps sampling the node. */
-export function subagentGatewayEnv(env, { session, lease, parentLease, envelope, token, depth, deadline, rootSession }) {
+ *  fields, presenting the minted lease, at its level and with its deadline,
+ *  and naming the delegating session as its parent (DefenseClaw's
+ *  parent_session_id). The parent's sampler keeps sampling the node. */
+export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession }) {
   const out = { ...env };
   for (const key of PARENT_ONLY) delete out[key];
   return {
     ...out,
     AXIS_SESSION: session,
+    AXIS_PARENT_SESSION: parentSession,
     AXIS_LEASE_ID: lease,
     AXIS_PARENT_LEASE_ID: parentLease,
     AXIS_ENVELOPE: envelope,

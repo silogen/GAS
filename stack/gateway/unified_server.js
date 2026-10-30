@@ -1222,7 +1222,17 @@ export function createUnifiedGateway({
     let ran;
     try {
       sub = createUnifiedGateway({
-        env: subagentGatewayEnv(env, { session, lease, parentLease, envelope: minted.envelope, token, depth, deadline, rootSession }),
+        env: subagentGatewayEnv(env, {
+          session,
+          parentSession: identity.session,
+          lease,
+          parentLease,
+          envelope: minted.envelope,
+          token,
+          depth,
+          deadline,
+          rootSession,
+        }),
         exec,
         createSandbox,
         approvals: null,

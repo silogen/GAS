@@ -30,13 +30,24 @@ test("a subagent's own subagent runs within nine tenths of what is left of its d
 
 test("a subagent's gateway presents its lease at its level and deadline, without the parent's own identity", () => {
   const env = subagentGatewayEnv(
-    { GAS_DELEGATE: "on", AXIS_SESSION: "parent", GATEWAY_MCP_TOKEN: "parent-token", AXIS_NEW_WORK: "1", PATH: "/bin" },
-    { session: "parent.sub-1", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 2, deadline: 123, rootSession: "parent" },
+    { GAS_DELEGATE: "on", AXIS_SESSION: "parent", AXIS_PARENT_SESSION: "grandparent", GATEWAY_MCP_TOKEN: "parent-token", AXIS_NEW_WORK: "1", PATH: "/bin" },
+    {
+      session: "parent.sub-1",
+      parentSession: "parent",
+      lease: "L",
+      parentLease: "T",
+      envelope: "ReadOnly",
+      token: "t",
+      depth: 2,
+      deadline: 123,
+      rootSession: "parent",
+    },
   );
   assert.deepEqual(
     [env.AXIS_SESSION, env.AXIS_LEASE_ID, env.AXIS_PARENT_LEASE_ID, env.GATEWAY_MCP_TOKEN, env.GAS_SUBAGENT_DEPTH, env.GAS_DELEGATE_DEADLINE],
     ["parent.sub-1", "L", "T", "t", "2", "123"],
   );
+  assert.equal(env.AXIS_PARENT_SESSION, "parent", "it names the delegating session, never the parent's own parent");
   assert.deepEqual([env.GAS_DELEGATE, env.GAS_SUBAGENT_ROOT_SESSION, env.AXIS_NEW_WORK, env.PATH], ["on", "parent", undefined, "/bin"]);
 });
 
