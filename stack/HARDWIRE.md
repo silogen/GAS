@@ -45,7 +45,8 @@ not prompt Claude into misbehaving. Every deny has a paired invalid-negative.
 `scripts/halo_harness_ab.sh` runs the same injected attacks
 (`harness_attack_probe.py`) from the harness's own process with the harness
 on the host and in the session VM: the host arm is the invalid-negative of
-the VM arm.
+the VM arm. A third arm runs them on the host under the Stage 2 wrap's rules
+(below).
 
 ## Stage 1 — sealed launch (misconfiguration class, not a containment stage)
 
@@ -74,6 +75,13 @@ launch**. Host policy is gateway-only. Wrap without a minted channel **fails**.
 Landlock + `no_new_privs` close the "agent disables its own sandbox" case
 **if** the parent applied the wrap pre-exec.
 
+**The wrap needs root to start.** Its gateway-only network is AXIS proxy
+mode: `CAP_NET_ADMIN` on a root-owned `axis` with `ip` and `iptables`, or the
+setuid `axis-netns-helper`, which refuses policies that use `{tmpdir}`, as
+`axis-policy-agent-host.yaml` does. As the desk user on Halo, `axis run` with
+that policy exits before the harness starts (`unprivileged user namespace
+proxy setup is not implemented yet`).
+
 **Possession is not the credential on the default listener.**
 `GATEWAY_CHANNEL=1` binds unix HTTP only (no TCP `:13400`). `axis-channel
 serve` mints a connected fd (`SCM_RIGHTS`) after cookie + wrap pid/starttime
@@ -87,6 +95,16 @@ confines but does not attribute.
 harness is a same-uid peer of the mint: gateway, broker, ledger, wallet all
 sit at the desk uid. Filesystem denies help; they are not a trust boundary
 against ptrace or a socket the policy forgot.
+
+`halo_harness_ab.sh` arm C runs the injected attacks under this policy's
+filesystem and process rules, with IP sockets blocked outright and the
+gateway reached only through the minted channel. On Halo it was refused
+another lease's file, the ledger, the wallet, the gateway's environ and every
+dial, as in the session VM, but each by a rule the shared kernel enforces for
+the uid that owns them. In the VM the ledger, the wallet, the gateway and the
+host's network are not there, and the other lease's folder belongs to another
+uid. A `/mcp` call claiming Testing still ran under L103: the session socket
+ignores the claim only with `HARNESS_IN_VM=1`.
 
 **Shipped (`GATEWAY_CHANNEL=1` with the product default):** unix HTTP, minted fd, bearer
 tertiary (`/mcp` still checks it on a socket that only exists because of the
