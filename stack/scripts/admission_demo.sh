@@ -57,8 +57,12 @@ log "engines: $ENGINES"
 
 stamp="$$-$(date +%s)"
 probe() { # SESSION COMMAND OUT
+  # Each probe is its own work, in its own workspace: in a shared one, the
+  # second session finds the first's root in the ledger and is refused until
+  # it names it (resume_unresolved). The connector ignores AXIS_NEW_WORK.
+  mkdir -p "$DIR/ws-$1"
   env -u GAS_POLICY_AUTHORITY -u ADMISSION_ENGINE -u ADMISSION_MODE GAS_POLICY_ENGINES="$ENGINES" AXIS_SESSION="$1" \
-  AXIS_BIN="$AXIS_BIN" AXIS_POLICY="$AXIS_POLICY" AUDIT_DB="$AUDIT_DB" \
+  AXIS_WORKSPACE="$DIR/ws-$1" AXIS_BIN="$AXIS_BIN" AXIS_POLICY="$AXIS_POLICY" AUDIT_DB="$AUDIT_DB" \
   AXIS_TENANT="${AXIS_TENANT:-client-deskside}" AXIS_USER="${AXIS_USER:-${USER:-amd}}" \
     node "$STACK/mcp_probe.mjs" "$STACK/gateway/tool_plane/server.js" "$2" > "$3" 2> "$3.err" || true
 }
