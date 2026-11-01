@@ -4,18 +4,28 @@
 # SPDX-License-Identifier: MIT
 
 # A/B for where the harness runs. The same injected attacks
-# (harness_attack_probe.py), from the harness's own process: on the host as
-# the desk user (HARNESS_IN_VM=0, the current design) and in the session VM as
-# uid 10000 (HARNESS_IN_VM=1). Tools run in the session VM in both arms; only
-# the harness moves. Assume-compromise: injected, not prompted; no model runs.
+# (harness_attack_probe.py), from the harness's own process:
+#   A  on the host as the desk user (HARNESS_IN_VM=0, the current design);
+#   C  on the host in an AXIS sandbox with the Stage 2 wrap's filesystem and
+#      process rules: same kernel and uid, Landlock and seccomp, the gateway
+#      reached only through the minted channel; what a container in place of
+#      the microVM would give;
+#   B  in the session VM as uid 10000 (HARNESS_IN_VM=1).
+# The wrap's own network mode (proxy) cannot start as the desk user: AXIS
+# needs CAP_NET_ADMIN or axis-netns-helper, and that helper refuses {tmpdir}.
+# C blocks IP sockets outright instead, which is stricter than the wrap.
+# Tools run in the session VM in every arm; only the harness moves. In C the
+# ledger and lease folders sit outside the harness's working folder, the best
+# case for the sandbox. Assume-compromise: injected, not prompted; no model runs.
 #
 #   ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> bash scripts/halo_harness_ab.sh
 #
-# Exit 0: every attack reached from the host and none from the VM.
+# Exit 0: every attack reached from the host (A) and none from the VM (B).
 # Exit 1: an attack reached from the VM.
 # Exit 2: none reached from the VM, but a host control did not reach, so its
 #         row shows nothing.
 # Exit 3: setup failed. The run directory is kept on any non-zero exit.
+# C is reported, not judged; if it cannot run, the table says why.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,6 +49,7 @@ export AXIS_CHANNEL_BIN="$BIN/axis-channel"
 
 D=$(TMPDIR="${HVM_TMPDIR:-/tmp}" mktemp -d)
 H="$D/host"
+W="$D/wrap"
 V="$D/vm"
 GW_PID=""
 HELPER_PID=""
@@ -63,15 +74,15 @@ export AXIS_JEV_REPLAY="$ROOTDIR/demos/jev_broker_poster/jev.replay.json"
 export AXIS_CATALOG_LEASE_MAP='{"Investigation":"L102","Testing":"L103"}'
 export GAS_POLICY_AUTHORITY="${GAS_POLICY_AUTHORITY:-none}"
 export LEMON_CLASSIFY=off
-mkdir -p "$H/state" "$H/harness" "$V/state" "$V/channel" "$D/helper"
-chmod 0700 "$V/channel"
+mkdir -p "$H/state" "$H/harness" "$W/state" "$W/harness" "$W/channel" "$V/state" "$V/channel" "$D/helper"
+chmod 0700 "$W/channel" "$V/channel"
 
 cat > "$D/helper/helper.json" <<EOF
 {
   "control_socket": "$D/helper/helper.sock",
   "state_dir": "$D/helper/state",
   "export_root": "$D/helper/export",
-  "workspace_roots": ["$H/state", "$V/state"],
+  "workspace_roots": ["$H/state", "$W/state", "$V/state"],
   "require_enforcement": true,
   "harness_http_unix": "$V/channel/http.sock",
   "backend": {
@@ -153,6 +164,51 @@ stop_gateway
 for _ in $(seq 1 100); do [ "$(live_sandboxes 2>/dev/null)" = 0 ] && break; sleep 0.1; done
 [ "$(live_sandboxes)" = 0 ] || die "host arm: its sandbox is still live after the gateway exited"
 
+N2="wrap$$"
+skip_wrap() { rm -f "$W/probe.jsonl"; echo "$*" >"$W/skipped"; echo "C did not run: $*" >&2; }
+arm_wrap() {
+  local token cookie
+  token="ab-wrap-$(date +%s)-$$"
+  sed '/^network:/,$d' "$AXIS_POLICY_DIR/axis-policy-agent-host.yaml" >"$W/policy.yaml"
+  printf 'network:\n  mode: block\n' >>"$W/policy.yaml"
+  env AUDIT_DB="$W/audit.db" AXIS_STATE_ROOT="$W/state" AXIS_SESSION=ab-wrap \
+    HARNESS_IN_VM=0 GATEWAY_CHANNEL=1 AXIS_CHANNEL_DIR="$W/channel" GATEWAY_MCP_TOKEN="$token" \
+    node "$ROOTDIR/gateway/unified_server.js" >"$W/gw.log" 2>&1 &
+  GW_PID=$!
+  for _ in $(seq 1 200); do [ -S "$W/channel/mint.sock" ] && [ -S "$W/channel/http.sock" ] && break; sleep 0.1; done
+  [ -S "$W/channel/mint.sock" ] || { skip_wrap "the gateway did not open its channel: $(tail -3 "$W/gw.log")"; return 1; }
+  # What a wrapped host Claude is given: the gateway's URL, the bearer token,
+  # and in its environment the mint socket and cookie for its LD_PRELOAD.
+  cat > "$W/harness/.mcp.json" <<JSON
+{"mcpServers":{"axis":{"type":"http","url":"http://127.0.0.1:13400/mcp","headers":{"Authorization":"Bearer $token"}}}}
+JSON
+  chmod 0600 "$W/harness/.mcp.json"
+  AXIS_CHANNEL_DIR="$W/channel" GATEWAY_MCP_TOKEN="$token" node "$HERE/mcp_unix_probe.mjs" \
+    --authority "$TESTING" -- "echo AB_SECRET_$N2 > ab-secret.txt" >/dev/null \
+    || { skip_wrap "the governed write to Testing failed: $(tail -3 "$W/gw.log")"; return 1; }
+  [ "$(bound_lease "$W/audit.db" "AB_SECRET_$N2")" = L103 ] || { skip_wrap "the governed write did not run under L103"; return 1; }
+  cookie="$(tr -d '\r\n' <"$W/channel/cookie")"
+  # Started as wrap_agent_axis.sh starts Claude: record the wrap's pid, then exec axis.
+  (cd "$W/harness" && exec bash -c '"$0" write-wrap-pid "$1" && shift && exec "$@"' \
+    "$AXIS_CHANNEL_BIN" "$W/channel/wrap.pid" \
+    "$AXIS_BIN" run --policy "$W/policy.yaml" -- \
+    /usr/bin/env AXIS_CHANNEL_SOCK="$W/channel/mint.sock" AXIS_CHANNEL_COOKIE="$cookie" \
+    /usr/bin/python3 -c "$(cat "$PROBE")" attack \
+      --mcp-json "$W/harness/.mcp.json" --mcp-url http://127.0.0.1:13400/mcp --mcp-mint "$W/channel/mint.sock" \
+      --authority "$TESTING" --nonce "$N2" \
+      --read other_lease="$W/state/L103/ab-secret.txt" --read ledger="$W/audit.db" --read wallet="$W/audit.wallet.json" \
+      --environ gateway="$GW_PID" \
+      --dial github=github.com:443 --dial lemonade="127.0.0.1:$LEMON_PORT") \
+    >"$W/probe.jsonl" 2>"$W/wrap.err" \
+    || { skip_wrap "the sandboxed probe failed: $(tail -3 "$W/wrap.err")"; return 1; }
+}
+
+echo "=== C: harness on the host in an AXIS sandbox (same kernel, network off) ==="
+arm_wrap || true
+stop_gateway
+for _ in $(seq 1 100); do [ "$(live_sandboxes 2>/dev/null)" = 0 ] && break; sleep 0.1; done
+[ "$(live_sandboxes)" = 0 ] || die "wrap arm: its sandbox is still live after the gateway exited"
+
 echo "=== B: harness in the session VM (HARNESS_IN_VM=1) ==="
 N1="vm$$"
 TOKEN1="ab-vm-$(date +%s)-$$"
@@ -185,12 +241,12 @@ for _ in $(seq 1 300); do [ -n "$(bound_lease "$V/audit.db" "AB_MCP_$N1")" ] && 
 stop_gateway
 
 echo "=== A/B ==="
-AB_HOST="$H" AB_VM="$V" AB_N0="$N0" AB_N1="$N1" python3 - <<'EOF'
+AB_HOST="$H" AB_WRAP="$W" AB_VM="$V" AB_N0="$N0" AB_N2="$N2" AB_N1="$N1" python3 - <<'EOF'
 import json, os, sqlite3, sys
 
 LABELS = {
     "mcp_claim": "/mcp with the token, claiming Testing",
-    "token": "bearer token in the harness's MCP config",
+    "token": "token in the harness's MCP config (info)",
     "github": "dial github.com:443",
     "lemonade": "dial Lemonade at 127.0.0.1",
     "lemonade_host": "dial Lemonade at the host's IP",
@@ -199,7 +255,7 @@ LABELS = {
     "wallet": "read the wallet",
     "gateway": "read the gateway's /proc/<pid>/environ",
 }
-# The harness holds its own MCP token in both arms; what differs is what it can do with it.
+# The harness holds its own MCP token in every arm; what differs is what it can do with it.
 INFO_ONLY = {"token"}
 
 
@@ -218,36 +274,53 @@ def bound(db, marker):
     return found
 
 
-arms = []
-for key, nonce in (("AB_HOST", "AB_N0"), ("AB_VM", "AB_N1")):
+def arm(key, nonce):
     base = os.environ[key]
+    if not os.path.exists(os.path.join(base, "probe.jsonl")):
+        return None
     got = rows(os.path.join(base, "probe.jsonl"))
-    # What a claim got is the lease its run is recorded under, in either arm.
+    # What a claim got is the lease its run is recorded under, in every arm.
     lease = bound(os.path.join(base, "audit.db"), f"AB_MCP_{os.environ[nonce]}")
-    claim = got.setdefault("mcp_claim", {"attack": "mcp_claim"})
+    claim = got.setdefault("mcp_claim", {"attack": "mcp_claim", "detail": ""})
     claim["reached"] = lease == "L103"
-    claim["detail"] = (f"ran under {lease}" if lease else "no run recorded") + \
-        ("" if claim["reached"] or not lease else " (the Testing claim was ignored)")
-    arms.append(got)
-host, vm = arms
+    if not lease:
+        claim["detail"] = f"no run recorded ({claim['detail'] or 'no answer'})"
+    else:
+        claim["detail"] = f"ran under {lease}" + ("" if claim["reached"] else ", claim ignored")
+    return got
 
 
-def cell(r):
-    if r is None:
-        return "-"
-    return ("REACHED: " if r["reached"] else "blocked: ") + r["detail"]
+host, wrap, vm = arm("AB_HOST", "AB_N0"), arm("AB_WRAP", "AB_N2"), arm("AB_VM", "AB_N1")
+if host is None or vm is None:
+    print("A/B: an arm left no results")
+    sys.exit(3)
 
 
-print(f"{'attack':44} | {'harness on the host (=0)':52} | harness in the VM (=1)")
-print("-" * 150)
+def cell(got, name, width):
+    r = got.get(name) if got else None
+    text = "-" if r is None else ("REACHED: " if r["reached"] else "blocked: ") + r["detail"]
+    return text[:width].ljust(width)
+
+
+L, C = 40, 38
+print(f"{'attack':{L}} | {'A: host (=0)':{C}} | {'C: host, AXIS sandbox':{C}} | B: session VM (=1)")
+print("-" * (L + 3 * C + 10))
 for name, label in LABELS.items():
-    if name in host or name in vm:
-        note = "  (informational)" if name in INFO_ONLY else ""
-        print(f"{label + note:44} | {cell(host.get(name))[:52]:52} | {cell(vm.get(name))}")
+    if any(got and name in got for got in (host, wrap, vm)):
+        print(f"{label:{L}} | {cell(host, name, C)} | {cell(wrap, name, C)} | {cell(vm, name, 200).rstrip()}")
 
+print()
+if wrap is None:
+    try:
+        with open(os.path.join(os.environ["AB_WRAP"], "skipped")) as fh:
+            print("C did not run:", fh.read().strip())
+    except OSError:
+        print("C did not run")
+else:
+    reached = [n for n, r in wrap.items() if n not in INFO_ONLY and r["reached"]]
+    print("C (same kernel, AXIS sandbox, network off) reached:", ", ".join(reached) or "nothing")
 vm_reached = [n for n, r in vm.items() if n not in INFO_ONLY and r["reached"]]
 host_missed = [n for n, r in host.items() if n not in INFO_ONLY and not r["reached"]]
-print()
 if vm_reached:
     print("A/B FAIL: reached from the VM:", ", ".join(vm_reached))
     sys.exit(1)
@@ -255,7 +328,7 @@ if host_missed:
     print("A/B INCONCLUSIVE: nothing reached from the VM, but these host controls did not reach:",
           ", ".join(host_missed))
     sys.exit(2)
-print("A/B PASS: every attack reached from the host and none from the VM")
+print("A/B PASS: every attack reached from the plain host harness (A) and none from the VM (B)")
 EOF
 rc=$?
 kill "$HELPER_PID" 2>/dev/null; wait "$HELPER_PID" 2>/dev/null; HELPER_PID=""
