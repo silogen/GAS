@@ -193,9 +193,11 @@ pub fn recv_minted_fd(mint_path: &Path, cookie: &[u8; COOKIE_BYTES]) -> Result<O
     }
 }
 
+/// Records the caller: the wrap shell runs this, then execs axis, so the
+/// harness descends from the caller and never from this short-lived process.
 pub fn write_wrap_pid(path: &Path) -> Result<(), MintError> {
-    let pid = crate::procstat::pid_as_i32(std::process::id());
-    let start = crate::procstat::starttime(pid).ok_or(MintError::Refused("self stat"))?;
+    let pid = crate::procstat::pid_as_i32(std::os::unix::process::parent_id());
+    let start = crate::procstat::starttime(pid).ok_or(MintError::Refused("wrap stat"))?;
     fs::write(path, format!("{pid} {start}\n"))?;
     Ok(())
 }

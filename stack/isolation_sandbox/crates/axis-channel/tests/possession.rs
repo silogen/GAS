@@ -146,6 +146,48 @@ fn unrelated_pid_is_not_a_channel() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn a_shell_that_records_its_wrap_pid_mints_after_exec() {
+    let root = dir();
+    let http = root.join("http.sock");
+    let mint = root.join("mint.sock");
+    let pid_file = root.join("wrap.pid");
+    let http_thread = spawn_http(&http);
+    thread::sleep(Duration::from_millis(30));
+    let listener = bind_mint(&mint).unwrap();
+    let server = MintServer {
+        http_sock: http,
+        cookie: cookie(),
+        wrap_pid: 0,
+        wrap_starttime: 0,
+        wrap_pid_file: Some(pid_file.clone()),
+    };
+    let mint_thread = thread::spawn(move || serve_one(&listener, &server));
+    let bin = env!("CARGO_BIN_EXE_axis-channel");
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            r#""$0" write-wrap-pid "$1" && exec "$0" mint --mint-sock "$2" --cookie "$3""#,
+            bin,
+        ])
+        .arg(&pid_file)
+        .arg(&mint)
+        .arg(COOKIE_HEX)
+        .stdin(Stdio::null())
+        .output()
+        .expect("sh");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("CHANNEL"),
+        "status={:?} stdout={stdout} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    mint_thread.join().unwrap().expect("serve");
+    http_thread.join().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
 fn free_tcp_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
