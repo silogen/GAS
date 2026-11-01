@@ -5,9 +5,9 @@
 // The admission engine both gateway servers (unified_server.js and the
 // standalone server.js) ask about each `run` call before the broker commits it.
 // It is the one gate that reads what a command does: the AMD rules
-// (shared/admission/amd_rules.js) or DefenseClaw (shared/admission/
-// defenseclaw.js), whichever GAS_POLICY_AUTHORITY names; DefenseClaw by
-// default.
+// (shared/admission/amd_rules.js) and DefenseClaw (shared/admission/
+// defenseclaw.js), whichever GAS_POLICY_ENGINES names; both by default, the
+// strictest verdict deciding (shared/admission/combined.js).
 
 import { resolve } from "node:path";
 

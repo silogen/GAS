@@ -304,7 +304,7 @@ treat containment as `admission.decision=refuse`.
 ```
 
 **Example D — refused by the admission engine before the receipt
-(`GAS_POLICY_AUTHORITY=amd`; from a run with real AXIS, trimmed):**
+(`GAS_POLICY_ENGINES=amd`; from a run with real AXIS, trimmed):**
 
 ```json
 {
@@ -570,9 +570,9 @@ What happened **after** admission.
 
 | Value | Meaning |
 |-------|---------|
-| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy authority (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
+| `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy engines (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
-| `guard_unavailable` | The policy authority gave no verdict (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
+| `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -612,10 +612,10 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 |-------|--------|---------|
 | `admission.decision` | `admit` \| `refuse` \| `require_approval` | Policy/authority object. Never `deny`. |
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
-| `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
+| `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by, or, with both engines, `admission.engine.policy_digest`. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` is additive). Not ground truth. |
-| `admission.engine` | object \| absent | The policy authority's record of the call, absent only with `GAS_POLICY_AUTHORITY=none`: `name` (the authority: `defenseclaw` \| `amd-rules`), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). Additive: no schema bump. |
+| `admission.engine` | object \| absent | The policy engines' record of the call, absent only with `GAS_POLICY_ENGINES=none`: `name` (the engine that judged, `defenseclaw` \| `amd-rules`, or `defenseclaw+amd-rules` when both did), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). When both engines judged, `engines` holds each one's own block in the same shape (DefenseClaw's first), the top level is their combination (below), and `version` is null. Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
 `admission.decision = 'refuse'` vs `outcome = 'command_error'`.
@@ -623,18 +623,26 @@ Operator filter (D2.2): `scripts/query_refusals.py` —
 Containment during an already-admitted call stays `decision=allow` +
 `outcome=command_error`.
 
-**Policy authority.** `GAS_POLICY_AUTHORITY` names the one authority whose
-verdict is enforced; `admission.engine.name` records it on every call.
-`defenseclaw`, the default, asks a DefenseClaw gateway about each call before
-the broker commits it, on its Claude Code PreToolUse route; its policy digest
-is `sha256:` and the content hash of DefenseClaw's running configuration
-(`/health` `provenance.content_hash`), which pins the rule pack.
+**Policy engines.** `GAS_POLICY_ENGINES` names the engines that judge each
+call before the broker commits it, and `admission.engine.name` records them
+on every call. They check a call; the lease and the catalog grant it.
+`defenseclaw` asks a DefenseClaw gateway, on its Claude Code PreToolUse route;
+its policy digest is `sha256:` and the content hash of DefenseClaw's running
+configuration (`/health` `provenance.content_hash`), which pins the rule pack.
 `amd` asks the AMD rules (`platforms/halo/admission-rules.yaml`,
-`ADMISSION_RULES` to override) instead, and its digest is the rules file's.
-`none`, for tests, leaves the broker and AXIS as the gates and records no
-`admission.engine`. Whatever the authority, the lease checks and their
-precedence above are the connector's own.
-The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
+`ADMISSION_RULES` to override), in process, and its digest is the rules
+file's and the AXIS policy's. The default, `defenseclaw,amd`, asks both at
+once and enforces the stricter verdict: either engine's refusal refuses the
+call, either's hold holds it, and the call is admitted only when both admit
+it. An engine with no answer refuses the call (`guard_unavailable`) unless the
+other refused it. The combined block's `rule_ids` are both engines', in
+order; its `severity` is the higher; `evaluation_id` is DefenseClaw's; and
+its `policy_digest` is the SHA-256 of both engines' digests, null when either
+cannot name its policy. `none`, for tests, leaves the broker and AXIS as the
+gates and records no `admission.engine`. Whatever the engines, the lease
+checks and their precedence above are the connector's own.
+`GAS_POLICY_AUTHORITY`, which named a single engine, stops the connector when
+set. The optional Claude Code hook (§15) also asks DefenseClaw, and only logs.
 
 ### Lease policy and limits
 

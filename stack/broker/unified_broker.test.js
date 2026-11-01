@@ -42,7 +42,7 @@ test("the unified gateway admits through the broker process and never opens the 
   const env = {
     GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
     AUDIT_DB: join(dir, "gateway", "audit.db"),
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-broker",
@@ -117,7 +117,7 @@ test("a subagent's gateway mints its turns under its own lease: never wider, and
   const env = {
     GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
     AUDIT_DB: join(dir, "gateway", "audit.db"),
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-subagent",

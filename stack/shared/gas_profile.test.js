@@ -36,7 +36,7 @@ test("dev profile is a no-op", () => {
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, no policy authority, ingress off, missing sandbox or broker", () => {
+test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, missing sandbox or broker", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
     LEMON_CLASSIFY: "off",
@@ -44,7 +44,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
     AXIS_CONSULT_REPLAY: "/tmp/consult.json",
     GATEWAY_APPROVER: "ops",
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     GAS_INGRESS: "off",
     GAS_LEASE_LIMITS: "off",
   });
@@ -54,11 +54,22 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("AXIS_JEV_REPLAY"));
   assert.ok(g.reasons.includes("AXIS_CONSULT_REPLAY"));
   assert.ok(g.reasons.includes("GATEWAY_APPROVER self-approval"));
-  assert.ok(g.reasons.includes("GAS_POLICY_AUTHORITY=none"));
+  assert.ok(g.reasons.includes("GAS_POLICY_ENGINES=none (production needs defenseclaw,amd)"));
   assert.ok(g.reasons.includes("GAS_INGRESS=off"));
   assert.ok(g.reasons.includes("GAS_LEASE_LIMITS=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
+});
+
+test("production needs both policy engines, however the setting lists them", () => {
+  const reasons = (engines) =>
+    productionGuard({ GAS_PROFILE: "production", ...(engines === undefined ? {} : { GAS_POLICY_ENGINES: engines }) })
+      .reasons.filter((r) => r.startsWith("GAS_POLICY_ENGINES"));
+  assert.deepEqual(reasons(undefined), [], "the default names both");
+  assert.deepEqual(reasons("amd, defenseclaw"), []);
+  assert.deepEqual(reasons("defenseclaw"), ["GAS_POLICY_ENGINES=defenseclaw (production needs defenseclaw,amd)"]);
+  assert.deepEqual(reasons("amd"), ["GAS_POLICY_ENGINES=amd (production needs defenseclaw,amd)"]);
+  assert.deepEqual(reasons("cisco"), ["GAS_POLICY_ENGINES=cisco (production needs defenseclaw,amd)"]);
 });
 
 const CONSULT = { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_TOKEN_FILE: fileURLToPath(import.meta.url) };
