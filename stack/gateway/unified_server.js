@@ -57,9 +57,10 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { RELEASE_ON, harnessLaunchFromEnv as vmHarnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { harnessLaunchFromEnv } from "../shared/harness_launch.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
@@ -215,6 +216,8 @@ export function createUnifiedGateway({
         if (chokepoint !== undefined) extra.chokepoint = chokepoint;
         const limitsDigest = leaseLimitsDigest(env);
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
+        const launch = harnessLaunchFromEnv(env);
+        if (launch) extra.harness_launch = launch;
         // Bind first, then emit: session_start is the campaign bookend.
         const s = commitLineageStart(sink, { identity, env });
         if (s && !s.ok) {
@@ -1101,7 +1104,7 @@ if (invokedAsMain()) {
       process.exit(2);
     }
     try {
-      harnessLaunchFromEnv(process.env);
+      vmHarnessLaunchFromEnv(process.env);
     } catch (e) {
       console.error(`[gateway] FAIL: ${e.message} (${hostHarness})`);
       process.exit(2);

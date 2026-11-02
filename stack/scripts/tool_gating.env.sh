@@ -27,14 +27,44 @@ AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillS
 # shellcheck disable=SC2034
 CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
 
+# Claude Code's own tools that GAS_HARNESS_TOOLS=bookkeeping offers besides the
+# gateway's: the model's own notes and the user's answers, nothing that runs,
+# writes or sends. HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the same
+# list, which the gateway's strict modes let through.
+# shellcheck disable=SC2034
+AXIS_HARNESS_BOOKKEEPING="TodoWrite,AskUserQuestion,ExitPlanMode"
+
+# GAS_HARNESS_TOOLS (none, the default, or bookkeeping) sets AXIS_HARNESS_TOOLS
+# and adds those tools to AXIS_ALLOWED_TOOLS. Any other value fails.
+axis_harness_tools() {
+  case "${GAS_HARNESS_TOOLS:-none}" in
+    none) AXIS_HARNESS_TOOLS="" ;;
+    bookkeeping) AXIS_HARNESS_TOOLS="$AXIS_HARNESS_BOOKKEEPING" ;;
+    *)
+      echo "[gating] FAIL: GAS_HARNESS_TOOLS must be none or bookkeeping, got ${GAS_HARNESS_TOOLS}" >&2
+      return 2
+      ;;
+  esac
+  local t
+  for t in ${AXIS_HARNESS_TOOLS//,/ }; do
+    case ",$AXIS_ALLOWED_TOOLS," in
+      *",$t,"*) ;;
+      *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$t" ;;
+    esac
+  done
+}
+
 # How Claude Code is kept from settings, MCP servers and built-in tools the
-# launcher did not choose; call it in the directory Claude Code runs in. With
-# CLAUDE_HOOK=log, --bare would also skip the PreToolUse hook, so the same
-# isolation comes flag by flag, with --bare's system prompt (see claude_job.sh).
+# launcher did not choose; call it in the directory Claude Code runs in.
+# --bare skips the PreToolUse hook and offers no built-in tool at all, so a
+# launch that passes anything of its own (CLAUDE_HOOK=log, the bookkeeping
+# tools, project memory) gets the same isolation flag by flag, with --bare's
+# system prompt (see claude_job.sh). Fails on a GAS_HARNESS_TOOLS it does not know.
 axis_isolation_flags() {
-  if [ "${CLAUDE_HOOK:-off}" = log ]; then
+  axis_harness_tools || return 2
+  if [ "${CLAUDE_HOOK:-off}" = log ] || [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then
     # shellcheck disable=SC2034
-    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools ""
+    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS"
       --system-prompt "$(printf 'CWD: %s\nDate: %s' "$(pwd -P)" "$(date +%F)")")
   else
     # shellcheck disable=SC2034
@@ -84,8 +114,8 @@ axis_product_stage3_defaults() {
 axis_product_launch_prep() {
   axis_product_stage3_defaults
   axis_seal_config
-  axis_isolation_flags
-  axis_wrap_required_gate
+  axis_isolation_flags || return 2
+  axis_wrap_required_gate || return 2
 }
 
 # HARNESS_ARGV for HARNESS_IN_VM=1: the claude on the read-only harness drive
@@ -96,6 +126,12 @@ axis_product_launch_prep() {
 axis_guest_claude_argv() {
   if [ -z "${1:-}" ]; then
     echo "[gating] FAIL: axis_guest_claude_argv needs the prompt the guest claude runs (-p)" >&2
+    return 2
+  fi
+  # The guest claude starts --bare: what a host launch opens of it is not
+  # honored here yet, so a launch asking for it stops instead of running without.
+  if [ "${GAS_HARNESS_TOOLS:-none}" != none ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ]; then
+    echo "[gating] FAIL: GAS_HARNESS_TOOLS and GAS_PROJECT_MEMORY are host launches for now; the harness in the session VM starts with neither (HARNESS_IN_VM=0 keeps the harness on the host)" >&2
     return 2
   fi
   HARNESS_ARGV="$(python3 -c 'import json, sys

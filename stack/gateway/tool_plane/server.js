@@ -40,6 +40,7 @@ import {
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
+import { harnessLaunchFromEnv } from "../../shared/harness_launch.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
@@ -182,6 +183,8 @@ async function ensureSessionStarted() {
       if (chokepoint !== undefined) extra.chokepoint = chokepoint;
       const limitsDigest = leaseLimitsDigest(process.env);
       if (limitsDigest) extra.lease_limits_digest = limitsDigest;
+      const launch = harnessLaunchFromEnv(process.env);
+      if (launch) extra.harness_launch = launch;
       // Bind first, then emit: session_start is the campaign bookend.
       const started = commitLineageStart(sink, {
         identity,

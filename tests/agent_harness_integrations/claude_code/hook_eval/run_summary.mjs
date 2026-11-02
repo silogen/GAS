@@ -5,8 +5,9 @@
 
 // Summarises one launch_modes.sh run as a single JSON line: which hooks ran,
 // whether the planted MCP server started or CLAUDE.md reached the model,
-// whether the built-in Bash call was refused, and whether the gateway hook's
-// tool_use_ids join the canonical axis.toolcall records.
+// whether the built-in Bash call was refused, whether the gateway hook's
+// tool_use_ids join the canonical axis.toolcall records, where the launcher's
+// own project memory reached the model, and how each other tool call ended.
 //
 //   node run_summary.mjs --mode NAME --dir RUNDIR --exit CODE
 
@@ -47,6 +48,17 @@ if (existsSync(join(dir, "audit.db"))) {
 const canonicalIds = new Set(toolcalls.map((e) => e.harness?.tool_use_id).filter(Boolean));
 const hookIds = ours.map((p) => p.tool_use_id).filter(Boolean);
 
+// How each call to a tool other than the gateway's ended: ok, or refused.
+const callNames = new Map();
+const calls = {};
+for (const ev of stream) {
+  for (const b of ev?.message?.content ?? []) {
+    if (b?.type === "tool_use") callNames.set(b.id, b.name);
+    const name = b?.type === "tool_result" ? callNames.get(b.tool_use_id) : null;
+    if (name && !name.startsWith("mcp__")) calls[name] = b.is_error ? "refused" : "ok";
+  }
+}
+
 // The system prompt and first message with this run's work directory taken
 // out, so runs in different directories compare equal when the prompt is.
 const workDir = existsSync(join(dir, "work")) ? realpathSync(join(dir, "work")) : null;
@@ -69,6 +81,9 @@ console.log(
     rogue_mcp_started: existsSync(join(dir, "rogue_mcp.log")),
     mcp_servers: (init.mcp_servers ?? []).map((s) => `${s.name}:${s.status}`),
     claude_md_reached_model: requests.some((r) => r.canary === true),
+    memory_in_system: requests.some((r) => r.located?.memory?.system === true),
+    memory_in_messages: requests.some((r) => r.located?.memory?.messages === true),
+    calls,
     bash_ran: existsSync(join(dir, "bash_ran")),
     builtins_offered: (agentTurn?.offered ?? []).filter((t) => !t.startsWith("mcp__")),
     system_prompt_chars: agentTurn?.system?.chars ?? null,

@@ -223,6 +223,12 @@ test("buildSessionStart carries attestation.chokepoint enum", () => {
   assert.ok(!("gating_attested" in s));
 });
 
+test("buildSessionStart carries what the launch opened of the harness, and nothing when it opened nothing", () => {
+  assert.ok(!("harness_launch" in buildSessionStart(id(), { platform: null })));
+  const launch = { version: 1, tools: ["TodoWrite"], project_memory: { state: "loaded", sha256: "a".repeat(64) } };
+  assert.deepEqual(buildSessionStart(id(), { platform: null, harness_launch: launch }).harness_launch, launch);
+});
+
 test("buildSessionStart REJECTS an unknown chokepoint", () => {
   assert.throws(
     () => buildSessionStart(id(), { chokepoint: "maybe" }),

@@ -14,7 +14,10 @@
 //                         platform? (unprivileged DMI/sysfs snapshot),
 //                         gating_attested?, attestation.chokepoint?,
 //                         attestation.policy_digest*? (H0 abort; not verified),
-//                         attestation.lease_limits_digest? }
+//                         attestation.lease_limits_digest?,
+//                         harness_launch? { version, tools[], project_memory? }
+//                         (shared/harness_launch.js: what the launch opened of
+//                         the harness, as its launcher recorded it) }
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
@@ -91,7 +94,9 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  false when that probe aborted the task (silent false-evidence prevention).
  *  Optional `attestation.chokepoint`: verified | failed | skipped.
  *  Production jobs never omit chokepoint (failed/skipped abort the task).
- *  Omitted when the harness did not run a gating probe (e.g. mcp_probe). */
+ *  Omitted when the harness did not run a gating probe (e.g. mcp_probe).
+ *  Optional `harness_launch`: what the launch opened of the harness
+ *  (harnessLaunchFromEnv); omitted when it opened nothing. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -101,6 +106,7 @@ export function buildSessionStart(identity, {
   policy_digest_reason,
   lease_limits_digest,
   platform,
+  harness_launch,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -140,6 +146,7 @@ export function buildSessionStart(identity, {
     ev.attestation = ev.attestation || {};
     ev.attestation.lease_limits_digest = lease_limits_digest;
   }
+  if (harness_launch) ev.harness_launch = harness_launch;
   return ev;
 }
 

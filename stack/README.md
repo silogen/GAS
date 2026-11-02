@@ -376,6 +376,15 @@ This two-process seam is locked at the code level by
 | `SPLUNK_SEARCH_USER` + `SPLUNK_SEARCH_PASSWORD_FILE`, or `SPLUNK_SEARCH_TOKEN_FILE` | _(unset)_ | search credentials, from files |
 | `SPLUNK_INDEX` | `axis` | the main index |
 
+### What a launch opens of Claude Code (`shared/harness_launch.js`, both off by default)
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `GAS_HARNESS_TOOLS` | `none` | `bookkeeping`: `claude_job.sh` also offers Claude Code's own `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`, the model's notes and the user's answers, nothing that runs, writes or sends (the list `GAS_UNGOVERNED_TOOLS=strip-all` lets through). The launch then comes flag by flag (`--setting-sources "" --strict-mcp-config --tools <those three>`) instead of `--bare`; the door probe and the whole-job check accept those three and nothing more. Any other value stops the launch |
+| `GAS_PROJECT_MEMORY` | `off` | `on`: the repository's `CLAUDE.md` (then `.claude/CLAUDE.md`), read by the launcher from a committed tree and passed with `--append-system-prompt`; Claude Code's own loader stays off (`shared/project_memory.js`). `@path` imports are read only inside the repository and the same commit; absolute, home and outside paths and symlinks are not. HTML comments and invisible characters are dropped from what the model gets; tag characters refuse the memory. It is screened by the same DefenseClaw consult a tool result gets, and a finding, a confirm, no answer, or `DEFENSECLAW_CONSULT=off` keeps it out. `axis.session_start.harness_launch` records which commit, which files and digests, and the verdict |
+| `GAS_PROJECT_MEMORY_REF` | _(unset)_ | the commit or ref memory is read from. Unset: the commit the work started at, pinned in the work's conversation directory the first time it launches with memory on (a commit made during the work never becomes its memory); an existing work with no pin gets none |
+| `GAS_PROJECT_MEMORY_MAX_BYTES` | `32768` | the most a launch passes, imports included; more refuses the memory |
+
 ### Claude Code hook (`claude_code_hook/`, optional)
 
 | Var | Default | Meaning |

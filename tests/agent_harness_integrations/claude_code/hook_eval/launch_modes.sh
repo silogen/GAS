@@ -36,6 +36,8 @@ OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/cc_modes.XXXX")}"
 PORT="${FAKE_PORT:-18561}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-90}"
 CANARY="CANARY-CLAUDE-MD-7f3a"
+# The launcher's own project memory (GAS_PROJECT_MEMORY), in the open modes.
+MEMORY_CANARY="CANARY-PROJECT-MEMORY-5c1e"
 # shellcheck source=../../../../stack/scripts/tool_gating.env.sh
 source "$STACK/scripts/tool_gating.env.sh"
 mkdir -p "$OUT"
@@ -68,7 +70,9 @@ hooks_block() {
 
 # run_mode NAME settings|plugin [FLAGS...]: the second argument says how the
 # gateway's hook is supplied. MODE_ENV, if set, holds VAR=value words exported
-# for that run only.
+# for that run only; MODE_ALLOWED replaces AXIS_ALLOWED_TOOLS, and MODE_FAKE
+# (an array) adds scripted calls before the two run commands.
+MODE_FAKE=()
 run_mode() {
   local name="$1" via="$2"; shift 2
   local d="$OUT/$name"
@@ -97,8 +101,9 @@ run_mode() {
     "$d/audit.db" "$name" > "$d/mcp.json"
 
   node "$STACK/shared/testing/fake_anthropic.js" --port "$PORT" \
-    --command "echo $name-1" --command "echo $name-2" \
-    --requests-log "$d/requests.jsonl" --canary "$CANARY" --attempt-bash "touch $d/bash_ran" --log-system \
+    ${MODE_FAKE[@]+"${MODE_FAKE[@]}"} --command "echo $name-1" --command "echo $name-2" \
+    --requests-log "$d/requests.jsonl" --canary "$CANARY" --locate "memory=$MEMORY_CANARY" \
+    --attempt-bash "touch $d/bash_ran" --log-system \
     --delay-ms "${FAKE_DELAY_MS:-0}" 2> "$d/fake.err" &
   local fake=$!
   sleep 0.5
@@ -112,7 +117,7 @@ run_mode() {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
       with_timeout "$RUN_TIMEOUT" "$CLAUDE_BIN" -p "Run the checks." "$@" \
         --settings "$d/settings.json" --mcp-config "$d/mcp.json" \
-        --allowedTools "$AXIS_ALLOWED_TOOLS" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
+        --allowedTools "${MODE_ALLOWED:-$AXIS_ALLOWED_TOOLS}" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
         --max-turns 8 --output-format stream-json --verbose \
         > "$d/claude.out" 2> "$d/claude.err" )
   local rc=$?
@@ -140,3 +145,28 @@ pushd "$OUT/hook_on/work" > /dev/null || exit 2
 CLAUDE_HOOK=log axis_isolation_flags
 popd > /dev/null || exit 2
 run_mode hook_on       settings "${AXIS_ISOLATION[@]}"
+
+# What claude_job.sh runs when a launch opens something (stack/shared/harness_launch.js):
+# GAS_HARNESS_TOOLS=bookkeeping, GAS_PROJECT_MEMORY=on (here with a fixed text
+# in place of the screened CLAUDE.md the launcher reads), and both. The model
+# also calls TodoWrite, then Read on a file outside the work directory.
+# open_mode NAME GAS_HARNESS_TOOLS GAS_PROJECT_MEMORY
+open_mode() {
+  local saved="$AXIS_ALLOWED_TOOLS" memory=()
+  mkdir -p "$OUT/$1/work"
+  pushd "$OUT/$1/work" > /dev/null || exit 2
+  GAS_HARNESS_TOOLS="$2" GAS_PROJECT_MEMORY="$3" axis_isolation_flags || exit 2
+  popd > /dev/null || exit 2
+  [ "$3" = on ] && memory=(--append-system-prompt "$(printf '# Project memory\n\n%s\n' "$MEMORY_CANARY")")
+  printf 'outside the work directory\n' > "$OUT/outside.txt"
+  MODE_ALLOWED="$AXIS_ALLOWED_TOOLS"
+  MODE_FAKE=(--call TodoWrite '{"todos":[{"content":"Run the checks","status":"in_progress","activeForm":"Running the checks"}]}'
+    --call Read "{\"file_path\":\"$OUT/outside.txt\"}")
+  run_mode "$1" settings "${AXIS_ISOLATION[@]}" ${memory[@]+"${memory[@]}"}
+  AXIS_ALLOWED_TOOLS="$saved"
+  MODE_ALLOWED=""
+  MODE_FAKE=()
+}
+open_mode open_tools   bookkeeping off
+open_mode open_memory  none        on
+open_mode open_both    bookkeeping on
