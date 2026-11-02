@@ -99,10 +99,14 @@ effect. If it touches the gateway, admission, broker or sandbox, the report
 names those files: a change meant to stop an attack should come with a probe
 that breaches on its base.
 
-CI runs the A/B on pull requests and in the merge queue, so a breach the base
-already has does not fail an unrelated change. `workflow_dispatch` runs the
-absolute suite (`run.mjs`). `REDTEAM_LIVE=1` and the live variables pass
-through, so `ab.sh` on a deskside compares the live probes too.
+Two tiers, as red-team suites for AI systems usually split them: what is
+deterministic and takes seconds runs on every change, what needs hardware or
+takes minutes runs by hand.
+
+| Tier | What | Where |
+|---|---|---|
+| Every pull request | Hermetic probes and the admission corpus, as an A/B against the base (`ab.sh HEAD^1 HEAD`) | `redteam` job in `ci.yml`, also in the merge queue. A breach the base already has does not fail an unrelated change. `workflow_dispatch` runs the absolute suite (`run.mjs`). |
+| By hand | Live probes on real AXIS and in the session microVM (`ab.sh --live`, which runs `run_halo.sh` on each side) | `redteam-live.yml`, `workflow_dispatch` with a PR number, on a self-hosted runner labelled `kvm` with `AXIS_BIN` and `ARTIFACTS`; or `bash redteam/ab.sh --live <PR>` on a deskside. |
 
 ### Writing a probe that survives an A/B
 

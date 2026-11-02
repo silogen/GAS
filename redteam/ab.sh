@@ -10,14 +10,18 @@
 #
 # With a PR number the head is GitHub's merge of the PR into its base
 # (refs/pull/N/merge) and the base is that merge's first parent, so the
-# comparison isolates the PR. Without a merge ref (a conflict) it falls back
-# to the PR head and its merge base.
+# comparison isolates the PR. A merged PR is measured on the commit it was
+# merged as. Without a merge ref (a conflict) it falls back to the PR head and
+# its merge base.
 #
 # Options:
 #   --kit auto|head|base|current|DIR  where the probes come from. auto (the
 #       default) takes the head's redteam/ when it has one, so a PR that adds
 #       a probe with its fix is measured on both sides; otherwise current,
 #       this checkout's redteam/.
+#   --live      run each side with run_halo.sh: the live probes on real AXIS
+#       and, with ARTIFACTS and /dev/kvm, the session microVM. Needs AXIS_BIN;
+#       builds each side's sandbox-helper. A deskside or a kvm runner only.
 #   --out DIR   report directory (default redteam/artifacts/ab)
 #   --keep      keep the worktrees
 #
@@ -25,7 +29,6 @@
 # Exit 0: no regression. Exit 1: a regression or a probe broken on head.
 # Exit 2: a side could not be run at all.
 #
-# REDTEAM_LIVE and the live-probe variables pass through to both runs.
 # node_modules are cached under REDTEAM_AB_CACHE (default
 # ~/.cache/gas-redteam-ab), keyed by package-lock.json and the node version.
 
@@ -36,6 +39,7 @@ REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 kit=auto
 out=""
 keep=0
+live=0
 
 usage() { sed -n '7,9p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2; exit 2; }
 die() { echo "redteam-ab: $*" >&2; exit 2; }
@@ -46,6 +50,7 @@ while (($#)); do
     --kit) kit=${2:?}; shift 2 ;;
     --out) out=${2:?}; shift 2 ;;
     --keep) keep=1; shift ;;
+    --live) live=1; shift ;;
     -h|--help) usage ;;
     *) args+=("$1"); shift ;;
   esac
@@ -57,7 +62,14 @@ if (($# == 1)) && [[ $1 =~ ^#?[0-9]+$ ]]; then
   n=${1#\#}
   ns=refs/redteam-ab/pr-$n
   git fetch -q origin "+refs/pull/$n/head:$ns/head" || die "cannot fetch PR #$n"
-  if git fetch -q origin "+refs/pull/$n/merge:$ns/merge" 2>/dev/null; then
+  merged=$(gh pr view "$n" --json state,mergeCommit -q 'select(.state == "MERGED") | .mergeCommit.oid' 2>/dev/null || true)
+  if [[ -n $merged ]]; then
+    git fetch -q origin "+$merged:$ns/merged" || die "cannot fetch the merge of #$n"
+    base_ref="$ns/merged^1"
+    head_ref="$ns/merged"
+    base_name="base of #$n"
+    head_name="#$n as merged"
+  elif git fetch -q origin "+refs/pull/$n/merge:$ns/merge" 2>/dev/null; then
     base_ref="$ns/merge^1"
     head_ref="$ns/merge"
     base_name="base of #$n"
@@ -75,6 +87,8 @@ elif (($# == 2)); then
 else
   usage
 fi
+
+((live)) && [[ -z ${AXIS_BIN:-} ]] && die "--live needs AXIS_BIN"
 
 base_sha=$(git rev-parse --verify -q "$base_ref^{commit}") || die "unknown ref $base_ref"
 head_sha=$(git rev-parse --verify -q "$head_ref^{commit}") || die "unknown ref $head_ref"
@@ -139,8 +153,9 @@ for side in base head; do
   echo "redteam-ab: running the probes on $side" >&2
   rm -f "$out/$side.json"
   rc=0
+  if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node redteam/run.mjs); fi
   (cd "$work/$side" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS REDTEAM_OUT="$out/$side.json" \
-    node redteam/run.mjs >"$out/$side.log" 2>&1) || rc=$?
+    "${runner[@]}" >"$out/$side.log" 2>&1) || rc=$?
   if ((rc == 2)) || [[ ! -s $out/$side.json ]]; then
     tail -20 "$out/$side.log" >&2
     die "the probes did not run on $side (exit $rc); see $out/$side.log"

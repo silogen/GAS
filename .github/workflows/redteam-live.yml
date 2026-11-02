@@ -1,0 +1,66 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: Red team (live)
+
+# The probes CI cannot run: real AXIS on the host and the Firecracker session
+# microVM. They need /dev/kvm, an AXIS build and the guest artifacts, so this
+# runs by hand on a self-hosted runner labelled `kvm` that provides AXIS_BIN
+# and ARTIFACTS in its environment. With a PR number it compares the PR,
+# merged into its base, against that base (redteam/ab.sh --live); without one
+# it runs the whole suite on the selected ref. The hermetic probes and the
+# admission corpus already run on every pull request (the `redteam` job in
+# ci.yml).
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to compare against its base (empty runs the selected ref)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: redteam-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Red team A/B (live, base vs the PR)
+        if: inputs.pr != ''
+        env:
+          PR: ${{ inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $PR =~ ^[0-9]+$ ]] || { echo "pr must be a number" >&2; exit 2; }
+          bash redteam/ab.sh --live --out redteam/artifacts/ab "$PR"
+
+      - if: inputs.pr == ''
+        run: npm ci
+        working-directory: stack
+      - name: Red team (live, this ref)
+        if: inputs.pr == ''
+        run: bash redteam/run_halo.sh
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redteam-live-findings
+          path: |
+            redteam/artifacts/findings.json
+            redteam/artifacts/ab/
+          if-no-files-found: ignore
