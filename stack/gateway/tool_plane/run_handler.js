@@ -40,16 +40,17 @@ import {
   argvMatchesGrant,
   buildPublishCommit,
   canExportFromLease,
-  copyExportPaths,
   ensurePublishRepo,
   expectedOldFromParent,
-  nameExportPaths,
   parseWorkspaceExport,
   publishDestFrom,
   publishRepoPath,
   pushGrantedSha,
-  verifyFrozenManifest,
+  readExportFiles,
+  scanFrozenManifest,
+  writeExportFiles,
 } from "../../shared/publish.js";
+import { describeFindings } from "../../shared/publish_scan.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
@@ -88,6 +89,10 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   }
   if (blockReason === BLOCK_REASON.publish_mismatch) {
     return BLOCKED_PUBLISH;
+  }
+  if (blockReason === BLOCK_REASON.publish_content) {
+    const where = describeFindings(extra.publishScan);
+    return `[blocked] publish content${where ? ` (${where})` : ""}: looks like a credential or a secret file, so nothing was published; command was not run`;
   }
   if (blockReason === BLOCK_REASON.export_escape) {
     return BLOCKED_EXPORT_ESCAPE;
@@ -472,7 +477,7 @@ export async function handleRun({
     admission = { ...admission, policyAdmission: { ...admission.policyAdmission, engine: admissionEngine } };
   }
 
-  const emitBlocked = (classified) => {
+  const emitBlocked = (classified, { publishScan = null } = {}) => {
     const event = buildToolCall({
       identity,
       seq,
@@ -485,6 +490,7 @@ export async function handleRun({
       trace,
       admission: admission.policyAdmission,
       harness,
+      publishScan,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -501,7 +507,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates },
+        { candidates: started?.candidates, publishScan },
       ),
     };
   };
@@ -553,6 +559,31 @@ export async function handleRun({
         result: null,
       }),
     );
+  const refuseContent = (publishScan) => {
+    const reason = BLOCK_REASON.publish_content;
+    admission = {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: reason,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason,
+        policy_digest: admission.policyAdmission?.policy_digest ?? null,
+        approver: admission.policyAdmission?.approver ?? null,
+        evidence: admission.policyAdmission?.evidence ?? [],
+        engine: admission.policyAdmission?.engine,
+      }),
+    };
+    return emitBlocked(
+      classifyToolCall({
+        admitted: false,
+        blockReason: reason,
+        result: null,
+      }),
+      { publishScan },
+    );
+  };
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
@@ -573,14 +604,17 @@ export async function handleRun({
       }
       return refuseEgress();
     }
-    const named = nameExportPaths({
+    const read = readExportFiles({
       workspace: cwd,
       paths: exportSpec.paths,
       skipped: synced.skipped,
     });
-    if (!named.ok) {
-      if (named.reason === BLOCK_REASON.export_symlink) {
+    if (!read.ok) {
+      if (read.reason === BLOCK_REASON.export_symlink) {
         return refusePack(BLOCK_REASON.export_symlink);
+      }
+      if (read.reason === BLOCK_REASON.publish_content) {
+        return refuseContent(read.scan);
       }
       return refuseEgress();
     }
@@ -589,7 +623,7 @@ export async function handleRun({
       command_id: receipt.command_id,
       lease_id: lease.lease_id,
       campaign_id,
-      paths: named.named.map((n) => n.path),
+      paths: read.files.map((f) => f.path),
     });
     if (!intended.ok) {
       return refuseEgress();
@@ -597,17 +631,9 @@ export async function handleRun({
     const repoDir = publishRepoPath(stateRoot, env);
     const repoReady = ensurePublishRepo(repoDir, {});
     const copied = repoReady.ok
-      ? copyExportPaths({
-          workspace: cwd,
-          paths: exportSpec.paths,
-          repoDir,
-          skipped: synced.skipped,
-        })
+      ? writeExportFiles({ repoDir, files: read.files })
       : { ok: false, reason: repoReady.reason, copied: [] };
     if (!copied.ok) {
-      if (copied.reason === BLOCK_REASON.export_symlink) {
-        return refusePack(BLOCK_REASON.export_symlink);
-      }
       return refuseEgress();
     }
     const recorded = freezePublishExport(sink, receipt.command_id, copied.copied);
@@ -641,6 +667,7 @@ export async function handleRun({
       admission: admission.policyAdmission,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
+      publishScan: read.scan,
     });
     const durable = emitDurable({
       sqliteSink: sink,
@@ -691,8 +718,11 @@ export async function handleRun({
     if (frozen.writer_lease_id === lease.lease_id) {
       return refuseMismatch();
     }
-    const verified = verifyFrozenManifest(repoDir, frozen.manifest);
+    const verified = scanFrozenManifest(repoDir, frozen.manifest);
     if (!verified.ok) {
+      if (verified.reason === BLOCK_REASON.publish_content) {
+        return refuseContent(verified.scan);
+      }
       return refuseMismatch();
     }
     const handle = GIT_PUSH_DESCRIPTOR.credential_handle;
@@ -715,6 +745,12 @@ export async function handleRun({
       paths: frozen.manifest,
       fetchDest: (ctx) =>
         (destFetch || githubFetchRef)(fetchIssued.ticket, { ...ctx, proxyUrl, ticketSock }),
+      trailers: {
+        "GAS-Command": commandId,
+        "GAS-Publish-Lease": lease.lease_id,
+        "GAS-Writer-Lease": frozen.writer_lease_id,
+        "GAS-Campaign": campaign_id,
+      },
     });
     if (!built.ok) {
       return refuseEgress();
@@ -804,6 +840,7 @@ export async function handleRun({
       admission: admission.policyAdmission,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
+      publishScan: verified.scan,
     });
     const durable = emitDurable({
       sqliteSink: sink,

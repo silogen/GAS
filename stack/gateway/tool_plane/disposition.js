@@ -83,6 +83,7 @@ export const BLOCK_REASON = {
   writer_lease_stale_epoch: "writer_lease_stale_epoch",
   egress_refused: "egress_refused",
   publish_mismatch: "publish_mismatch",
+  publish_content: "publish_content",
   export_escape: "export_escape",
   export_symlink: "export_symlink",
   export_too_many: "export_too_many",
