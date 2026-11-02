@@ -18,6 +18,9 @@
 // runs the same checks on the local_dev backend with a stand-in AXIS: the
 // receipt path is the same, the sandbox isolates nothing. REQUIRE_MICROVM=1
 // refuses that fallback. BWRAP overrides /usr/bin/bwrap for the VMM jail.
+// AXIS_POLICY_DIR, AXIS_CATALOG, GAS_AUTHORITY_MANIFEST and GAS_AUTHORITY_ANCHORS,
+// when set, go to the broker and the gateway alike: with a manifest, the probe
+// also checks that the broker accepted it and stamped its leases with its version.
 
 import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -32,6 +35,11 @@ import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
 
 const BROKERD = fileURLToPath(new URL("../broker/brokerd.mjs", import.meta.url));
+const AUTHORITY_ENV = Object.fromEntries(
+  ["AXIS_POLICY_DIR", "AXIS_CATALOG", "GAS_AUTHORITY_MANIFEST", "GAS_AUTHORITY_ANCHORS"]
+    .filter((k) => process.env[k])
+    .map((k) => [k, process.env[k]]),
+);
 let fails = 0;
 const check = (ok, what, detail) => {
   if (ok) {
@@ -137,7 +145,7 @@ async function main() {
       helper: join(run, "b-helper.sock"),
       proxy: join(run, "b-proxy.sock"),
     };
-    const readOnly = policyPathForEnvelope(ENVELOPE.ReadOnly, {});
+    const readOnly = policyPathForEnvelope(ENVELOPE.ReadOnly, AUTHORITY_ENV);
     daemons.push(
       await startDaemon(
         "brokerd",
@@ -151,6 +159,7 @@ async function main() {
           BROKER_HELPER_SOCKET: broker.helper,
           BROKER_PROXY_SOCKET: broker.proxy,
           AXIS_POLICY: readOnly,
+          ...AUTHORITY_ENV,
         },
         [broker.gateway, broker.helper, broker.proxy],
         join(run, "broker.log"),
@@ -222,6 +231,7 @@ async function main() {
       LEMON_CLASSIFY_MODE: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       GPU_TELEMETRY: "off",
+      ...AUTHORITY_ENV,
     };
     gw = createUnifiedGateway({ env });
     check(gw.sink.ok(), "the gateway's ledger is the broker process");
@@ -256,6 +266,18 @@ async function main() {
       JSON.stringify(handle),
     );
     check(!existsSync(env.AUDIT_DB), "the gateway never opened a ledger of its own");
+    if (AUTHORITY_ENV.GAS_AUTHORITY_MANIFEST) {
+      const accepted = db
+        .prepare("SELECT data FROM events WHERE event = 'broker.authority_manifest'")
+        .all()
+        .map((r) => JSON.parse(r.data).version);
+      const stamped = db.prepare("SELECT DISTINCT authority_version AS v FROM leases").all().map((r) => r.v);
+      check(
+        accepted.length === 1 && stamped.length === 1 && stamped[0] === accepted[0],
+        "the broker accepted the authority manifest and every lease it minted carries its version",
+        `accepted=${JSON.stringify(accepted)} leases=${JSON.stringify(stamped)}`,
+      );
+    }
 
     const policyText = (path) => readFileSync(path, "utf8");
     const direct = async (receiptId, policy = policyText(readOnly)) => {
@@ -299,7 +321,7 @@ async function main() {
     check(second?.receipt?.lease_id === lease, "the broker admits a second run on the same lease", JSON.stringify(second?.admission));
     const wide = await direct(
       second?.receipt?.command_id,
-      policyText(policyPathForEnvelope(ENVELOPE.WriteCapable, {})),
+      policyText(policyPathForEnvelope(ENVELOPE.WriteCapable, AUTHORITY_ENV)),
     );
     check(refused(wide, "policy_not_entitled"), "a policy the lease is not entitled to is refused", JSON.stringify(wide));
 
