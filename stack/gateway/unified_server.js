@@ -16,7 +16,8 @@
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
-//   - tools:     POST /mcp — MCP over Streamable HTTP
+//   - tools:     POST /mcp — MCP over Streamable HTTP: run, and with
+//                GAS_FILE_TOOLS=on the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
 // axis.toolcall correlate. The two-process entrypoints remain the decoupled
 // alternative; this is the integrated default.
@@ -51,6 +52,7 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
+import { compileFileCall, fileToolDefinitions, fileToolsOn } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -129,6 +131,7 @@ export function createUnifiedGateway({
   };
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
+  cfg.fileTools = fileToolsOn(env);
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
@@ -415,7 +418,8 @@ export function createUnifiedGateway({
   // A command the policy authority held for approval waits here for the
   // approver. Approved, it runs once, as a new tool call under fresh lease
   // checks whose record names the approval; anything else returns the held
-  // call. The approver sees the redacted command; the ledger never does.
+  // call. The approver sees the redacted command (a file call as its shell
+  // form); the ledger never does.
   async function approveHeldCommand(held, runArgs) {
     const engine = runArgs.admissionEngine ?? null;
     const approval = {
@@ -431,7 +435,7 @@ export function createUnifiedGateway({
     };
     emitApproval("pending", approval);
     log(`command seq=${runArgs.seq}: approval ${approval.approval_id} requested (${approval.rule_ids.join(",") || "policy"})`);
-    const d = await approver.request({ ...approval, command: redactCommand(runArgs.command), reason: engine?.reason ?? null });
+    const d = await approver.request({ ...approval, command: redactCommand(runArgs.shell ?? runArgs.command), reason: engine?.reason ?? null });
     let result = held;
     if (d.decision === "approved") {
       result = await handleRun({
@@ -724,7 +728,23 @@ export function createUnifiedGateway({
     return { claimedRaw: authority, missing: false };
   }
 
-  async function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+  function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    return runGoverned({ command }, execImpl, harness, authority, channelLeaseId);
+  }
+
+  // A file tool call (tool_plane/file_tools.js) goes down run's path.
+  // Arguments the tool cannot take are refused before anything is asked or run.
+  function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    const call = compileFileCall(name, args);
+    if (!call.ok) return Promise.resolve({ ran: false, mcpText: call.text, event: null });
+    return runGoverned(call, execImpl, harness, authority, channelLeaseId);
+  }
+
+  // `spec` is a run call ({ command }) or a compiled file call, which also
+  // names what the policy authority is asked (admission), what the ledger
+  // records (argvRedacted, tool) and what an approver sees (shell).
+  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
+    const { command } = spec;
     if (harness) identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
@@ -818,7 +838,10 @@ export function createUnifiedGateway({
                 }),
             }));
         const judged = await admission.judge({
-          command,
+          command: spec.admission?.command ?? command,
+          tool: spec.admission?.tool,
+          input: spec.admission?.input,
+          argvRedacted: spec.argvRedacted,
           identity: call,
           trace,
           cwd: admissionCwd(stateRoot, call),
@@ -826,6 +849,7 @@ export function createUnifiedGateway({
         });
         const runArgs = {
           command,
+          ...(spec.argvRedacted ? { argvRedacted: spec.argvRedacted, toolName: spec.tool, shell: spec.shell } : {}),
           identity: call,
           seq,
           trace,
@@ -886,6 +910,24 @@ export function createUnifiedGateway({
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
+    if (cfg.fileTools) {
+      for (const def of fileToolDefinitions(roleHelp)) {
+        mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
+          const out = await runFileTool(
+            def.name,
+            args,
+            exec,
+            {
+              client: mcp.server.getClientVersion?.() ?? null,
+              toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+            },
+            authority,
+            channelLeaseId,
+          );
+          return { content: [{ type: "text", text: out.mcpText }] };
+        });
+      }
+    }
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
       await ensureSession();
       return {
@@ -1011,7 +1053,7 @@ export function createUnifiedGateway({
   }
 
   return {
-    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideReady,

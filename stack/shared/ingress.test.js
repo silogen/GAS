@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  FILE_TOOLS,
   SOURCE_CLASS,
   contentConsult,
   exceedsTaintCap,
@@ -178,7 +179,18 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
   assert.deepEqual(
     [...ingressConfig({}).workspaceTools],
-    ["mcp__axis__run", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+    [
+      "mcp__axis__run",
+      "mcp__axis__session_info",
+      "mcp__axis__read",
+      "mcp__axis__write",
+      "mcp__axis__edit",
+      "mcp__axis__glob",
+      "mcp__axis__grep",
+      "TodoWrite",
+      "AskUserQuestion",
+      "ExitPlanMode",
+    ],
   );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
@@ -320,4 +332,18 @@ test("ungovernedToolUses: calls to tools the model was not offered, in both shap
   ]);
   assert.deepEqual(ungovernedToolUses(anthropic()), [{ id: "toolu_2", name: "mcp__qa__ask" }]);
   assert.deepEqual(ungovernedToolUses({ messages: [{ role: "user", content: "hi" }] }), []);
+});
+
+test("the gateway's file tools are its own under strip-all and refuse: offered, and never an ungoverned call", () => {
+  const fileTools = FILE_TOOLS.map((t) => `mcp__axis__${t}`);
+  const body = {
+    tools: [...fileTools, "Read"].map((name) => ({ name, input_schema: { type: "object" } })),
+    messages: [
+      { role: "user", content: "fix it" },
+      { role: "assistant", content: fileTools.map((name, i) => ({ type: "tool_use", id: `toolu_${i}`, name, input: {} })) },
+    ],
+  };
+  assert.deepEqual(offerOnlyServedTools(body), ["Read"], "Claude Code's own Read goes; the gateway's read stays");
+  assert.deepEqual(body.tools.map((t) => t.name), fileTools);
+  assert.deepEqual(ungovernedToolUses(body), []);
 });

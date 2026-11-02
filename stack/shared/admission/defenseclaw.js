@@ -20,7 +20,10 @@
 // the generic /api/v1/inspect/tool is not, and there ordinary sensitive reads
 // stay advisory. So the default route is the PreToolUse one, under the
 // harness's tool_use_id when there is one. `route: "inspect"` keeps the
-// generic route.
+// generic route. A call to one of the gateway's file tools is presented as
+// the Claude Code tool it stands for (Read, Write, Edit, Glob or Grep), with
+// its arguments in that tool's shape, so DefenseClaw's rules for those tools
+// judge the path and the content rather than a shell string.
 //
 // What is taken from the answer. `raw_action` is DefenseClaw's judgement before
 // its own observe mode downgraded it to `action: allow`, so the verdict uses
@@ -48,6 +51,9 @@ const ROUTE_PATH = {
   "claudecode-hook": "/api/v1/claude-code/hook",
   inspect: "/api/v1/inspect/tool",
 };
+
+/** Claude Code's file tools, which the gateway's file tools stand for. */
+const FILE_TOOLS = new Set(["Read", "Write", "Edit", "Glob", "Grep"]);
 
 /** True when a request to `url` would carry the gateway token unencrypted to
  *  another machine: plain http to anything but loopback. */
@@ -224,17 +230,19 @@ export class DefenseClawAdmission {
   async close() {}
 
   #requestBody(call) {
-    const command = typeof call?.command === "string" ? call.command : "";
     const session = call?.identity?.session;
+    const file = FILE_TOOLS.has(call?.tool) && call.input !== null && typeof call.input === "object";
+    const tool = file ? call.tool : "Bash";
+    const input = file ? call.input : { command: typeof call?.command === "string" ? call.command : "" };
     if (this.#route === "inspect") {
-      const body = { tool: "Bash", args: { command } };
+      const body = { tool, args: input };
       if (session) body.session_id = session;
       return body;
     }
     const body = {
       hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      tool_input: { command },
+      tool_name: tool,
+      tool_input: input,
       tool_use_id: call?.toolUseId || `axis-${randomUUID()}`,
     };
     if (session) body.session_id = session;

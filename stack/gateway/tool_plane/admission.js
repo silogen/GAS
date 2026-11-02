@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 // The admission engine both gateway servers (unified_server.js and the
-// standalone server.js) ask about each `run` call before the broker commits it.
+// standalone server.js) ask about each `run` call, and the unified gateway
+// about each file tool call (file_tools.js), before the broker commits it.
 // It is the one gate that reads what a command does: the AMD rules
 // (shared/admission/amd_rules.js) or DefenseClaw (shared/admission/
 // defenseclaw.js), whichever GAS_POLICY_AUTHORITY names; DefenseClaw by
@@ -28,21 +29,27 @@ export function admissionCwd(stateRoot, identity) {
 /**
  * The configured engine. Throws on a setting that cannot be used, so a bad
  * setting stops the server at startup rather than surprising a call.
- * @returns {{ label: string, judge: (call: { command: string, identity: object, trace: object|null, cwd?: string|null, toolUseId?: string|null }) => Promise<object> }}
- *   judge resolves to handleRun's admission inputs: {} without an engine.
+ * @returns {{ label: string, judge: (call: { command: string, tool?: string, input?: object|null,
+ *   argvRedacted?: string[]|null, identity: object, trace: object|null, cwd?: string|null,
+ *   toolUseId?: string|null }) => Promise<object> }}
+ *   judge resolves to handleRun's admission inputs: {} without an engine. A
+ *   file tool call names the Claude Code tool it stands for (tool) and its
+ *   arguments (input); command is then its shell form.
  */
 export function connectorAdmission(env = process.env) {
   const { name, engine, mode } = admissionFromEnv(env);
   return {
     label: engine ? `${name}/${mode}` : "none",
-    judge: async ({ command, identity, trace, cwd = null, toolUseId = null }) => {
+    judge: async ({ command, tool = "run", input = null, argvRedacted = null, identity, trace, cwd = null, toolUseId = null }) => {
       if (!engine) return {};
       return judgeCall(
         engine,
         mode,
         buildAdmissionCall({
+          tool,
+          input,
           command,
-          argvRedacted: ["bash", "-c", redactCommand(command)],
+          argvRedacted: argvRedacted ?? ["bash", "-c", redactCommand(command)],
           cwd,
           identity: identity.identityBlock(),
           trace,

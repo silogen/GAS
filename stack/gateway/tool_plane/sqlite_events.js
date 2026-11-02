@@ -18,6 +18,7 @@
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
+//                         attributes{"tool.name": run | a file tool},
 //                         command{seq, argv_redacted},
 //                         decision, outcome, block_reason, sandbox_hint,
 //                         admission{decision, reason, policy_digest, approver, evidence[]},
@@ -206,6 +207,7 @@ export function buildToolCall({
   commandId = null,
   handleId = null,
   harness = null,
+  toolName = "run",
 }) {
   assertJointDisposition({
     decision,
@@ -231,7 +233,7 @@ export function buildToolCall({
     ...lineage,
     attributes: {
       "axis.turn": trace?.turn ?? null,
-      "tool.name": "run",
+      "tool.name": toolName,
     },
     identity: identity.identityBlock(),
     policy: policyBlock(identity),

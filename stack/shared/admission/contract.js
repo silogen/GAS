@@ -21,10 +21,14 @@
 //
 //   close() -> Promise    Idempotent.
 //
-//   call    = { tool, command, argvRedacted, cwd, identity, trace, toolUseId }
-//             `command` is the raw command: an engine has to see what it
-//             judges. It must not echo it back. `toolUseId` is the harness's
-//             id for the call, or null.
+//   call    = { tool, input, command, argvRedacted, cwd, identity, trace, toolUseId }
+//             `tool` is "run", or for one of the gateway's file tools the
+//             Claude Code tool it stands for (Read, Write, Edit, Glob, Grep),
+//             with `input` its arguments in that tool's shape (null for run).
+//             `command` is the raw command, for a file tool the shell command
+//             that does the same: an engine has to see what it judges. It
+//             must not echo it back. `toolUseId` is the harness's id for the
+//             call, or null.
 //   Verdict = { decision: admit | refuse | require_approval,
 //               reachable: boolean,
 //               reason: string | null,
@@ -47,9 +51,10 @@ export const ADMISSION_MODES = Object.freeze(["observe", "enforce"]);
 export const SEVERITIES = Object.freeze(["NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 
 /** The call handed to an engine. */
-export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId }) {
+export function buildAdmissionCall({ tool = "run", input = null, command, argvRedacted, cwd, identity, trace, toolUseId }) {
   return {
-    tool: "run",
+    tool,
+    input: input ?? null,
     command,
     argvRedacted,
     cwd: cwd ?? null,

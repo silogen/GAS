@@ -1,0 +1,363 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The gateway's file tools (file_tools.js): what each call is compiled to,
+// what the policy authority and the ledger get, and the program itself, run
+// for real (bash and /usr/bin/python3, no AXIS) in a scratch workspace.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { inflateSync } from "node:zlib";
+
+import {
+  COMMAND_MAX_BYTES,
+  FILE_TOOLS,
+  FILE_TOOL_SCRIPT,
+  PYTHON,
+  SCALAR_MAX_BYTES,
+  TEXT_MAX_BYTES,
+  compileFileCall,
+  fileToolDefinitions,
+  fileToolsOn,
+} from "../file_tools.js";
+
+const CAN_RUN = process.platform !== "win32" && existsSync(PYTHON) && spawnSync("bash", ["-c", "true"]).status === 0;
+const runs = CAN_RUN ? {} : { skip: `needs bash and ${PYTHON}` };
+
+function compiled(name, args) {
+  const call = compileFileCall(name, args);
+  assert.equal(call.ok, true, call.text);
+  return call;
+}
+
+function payloadOf(command) {
+  const operand = command.slice(command.lastIndexOf(" ") + 1);
+  assert.match(operand, /^[A-Za-z0-9+/=]+$/, "the arguments are one base64 operand");
+  return JSON.parse(inflateSync(Buffer.from(operand, "base64")).toString("utf8"));
+}
+
+function withWorkspace(fn) {
+  const root = mkdtempSync(join(tmpdir(), "file-tools-"));
+  const ws = join(root, "ws");
+  mkdirSync(ws);
+  try {
+    return fn(ws, root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** Runs one call the way AXIS would be handed it: bash -c in the workspace. */
+function call(ws, name, args, env = {}) {
+  const r = spawnSync("bash", ["-c", compiled(name, args).command], {
+    cwd: ws,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, ...env },
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+const write = (ws, rel, data) => {
+  mkdirSync(join(ws, rel, ".."), { recursive: true });
+  writeFileSync(join(ws, rel), data);
+};
+
+test("GAS_FILE_TOOLS is off unless on, and nothing else is accepted", () => {
+  assert.equal(fileToolsOn({}), false);
+  assert.equal(fileToolsOn({ GAS_FILE_TOOLS: "off" }), false);
+  assert.equal(fileToolsOn({ GAS_FILE_TOOLS: " on " }), true);
+  assert.throws(() => fileToolsOn({ GAS_FILE_TOOLS: "yes" }), /GAS_FILE_TOOLS must be on\|off/);
+});
+
+test("the five tools, each standing for Claude Code's own tool of the same job", () => {
+  assert.deepEqual(FILE_TOOLS, ["read", "write", "edit", "glob", "grep"]);
+  const defs = fileToolDefinitions("1=Investigation");
+  assert.deepEqual(defs.map((d) => [d.name, d.native]), [
+    ["read", "Read"],
+    ["write", "Write"],
+    ["edit", "Edit"],
+    ["glob", "Glob"],
+    ["grep", "Grep"],
+  ]);
+  for (const d of defs) {
+    assert.match(d.description, /under the current turn's lease/);
+    assert.ok("authority" in d.shape, `${d.name} takes authority, as run does`);
+  }
+});
+
+test("the program holds no single quote, so it stays one shell word", () => {
+  assert.equal(FILE_TOOL_SCRIPT.includes("'"), false);
+});
+
+test("a call compiles to the fixed program with its arguments as one base64 operand, never as shell", () => {
+  const nasty = "it's $(touch PWNED) `id`; rm -rf ~ && echo.txt";
+  const c = compiled("write", { file_path: nasty, content: "$(reboot)'; touch X; '", authority: 2 });
+  assert.ok(c.command.startsWith(`${PYTHON} -I -S -B -c '`), c.command.slice(0, 60));
+  assert.equal(c.command.split("'").length - 1, 2, "the only quotes are the two around the program");
+  assert.equal(c.command.includes("PWNED"), false, "the path is not in the command as text");
+  assert.equal(c.command.includes("reboot"), false, "nor is the content");
+  assert.deepEqual(payloadOf(c.command), {
+    op: "write",
+    args: { file_path: nasty, content: "$(reboot)'; touch X; '" },
+  }, "authority picks the lease; it is not passed on");
+});
+
+test("the policy authority gets Claude Code's tool and exactly the arguments DefenseClaw's schema for it takes", () => {
+  assert.deepEqual(compiled("read", { file_path: "src/a.py", offset: 3, limit: 10 }).admission, {
+    tool: "Read",
+    input: { file_path: "src/a.py", offset: 3, limit: 10 },
+    command: "cat -- 'src/a.py'",
+  });
+  assert.deepEqual(compiled("edit", { file_path: "a.py", old_string: "x", new_string: "y", replace_all: true }).admission.input, {
+    file_path: "a.py",
+    old_string: "x",
+    new_string: "y",
+    replace_all: true,
+  });
+  assert.deepEqual(compiled("glob", { pattern: "**/*.py", path: "src" }).admission, {
+    tool: "Glob",
+    input: { pattern: "**/*.py", path: "src" },
+    command: "glob -- '**/*.py' 'src'",
+  });
+  const grep = compiled("grep", {
+    pattern: "TODO",
+    path: "src",
+    glob: "*.py",
+    output_mode: "content",
+    "-i": true,
+    "-n": true,
+    context: 2,
+    head_limit: 50,
+    authority: 1,
+  });
+  // DefenseClaw's closed Grep schema (internal/actionfacts/input.go): a key it
+  // does not list makes its parse partial.
+  const closed = new Set(["pattern", "path", "file_path", "output_mode", "glob", "type", "context", "head_limit", "-n", "-i"]);
+  assert.deepEqual(Object.keys(grep.admission.input).filter((k) => !closed.has(k)), []);
+  assert.equal(grep.admission.command, "grep -rn -i --include='*.py' -e 'TODO' -- 'src'");
+});
+
+test("the AMD rules read a write as the heredoc a person would type, with a delimiter the content does not hold", () => {
+  assert.equal(compiled("write", { file_path: ".mcp.json", content: "{}" }).shell, "cat > '.mcp.json' <<'GAS_EOF'\n{}\nGAS_EOF");
+  const tricky = compiled("write", { file_path: "a", content: "x\nGAS_EOF\ny" }).shell;
+  assert.equal(tricky, "cat > 'a' <<'GAS_EOF_1'\nx\nGAS_EOF\ny\nGAS_EOF_1");
+});
+
+test("the ledger keeps the tool and its arguments, contents as digests, secrets redacted", () => {
+  const w = compiled("write", { file_path: "notes.txt", content: "the secret plan" });
+  assert.deepEqual(w.argvRedacted.slice(0, 2), ["write", "notes.txt"]);
+  assert.match(w.argvRedacted[2], /^content sha256:[0-9a-f]{64} 15 bytes$/);
+  assert.equal(JSON.stringify(w.argvRedacted).includes("secret plan"), false);
+  const e = compiled("edit", { file_path: "a.py", old_string: "old", new_string: "new", replace_all: true });
+  assert.equal(e.argvRedacted.length, 5);
+  assert.match(e.argvRedacted[2], /^old_string sha256:/);
+  assert.equal(e.argvRedacted[4], "replace_all");
+  const token = `ghp_${"a".repeat(36)}`;
+  assert.deepEqual(compiled("read", { file_path: `keys/${token}`, offset: 2 }).argvRedacted, [
+    "read",
+    "keys/<redacted-github-token>",
+    "offset=2",
+  ]);
+  assert.deepEqual(compiled("grep", { pattern: "x", "-i": false, context: 0 }).argvRedacted, ["grep", "x", ".", "-i=false", "context=0"]);
+});
+
+test("arguments a tool cannot take are refused before anything runs", () => {
+  const refused = (name, args) => {
+    const c = compileFileCall(name, args);
+    assert.equal(c.ok, false, `${name} ${JSON.stringify(args).slice(0, 80)} was not refused`);
+    assert.match(c.text, /^\[refused\] .*; nothing was run\n$/);
+    return c.text;
+  };
+  assert.match(refused("delete", { file_path: "a" }), /delete is not a file tool/);
+  assert.match(refused("read", {}), /file_path is required/);
+  assert.match(refused("read", { file_path: "   " }), /non-empty/);
+  assert.match(refused("read", { file_path: "~/.ssh/id_rsa" }), /not expanded/);
+  assert.match(refused("read", { file_path: "a\nb" }), /control character/);
+  assert.match(refused("read", { file_path: "a".repeat(SCALAR_MAX_BYTES + 1) }), /longer than 4096 bytes/);
+  assert.match(refused("read", { file_path: "a", limit: 2001 }), /limit must be an integer from 1 to 2000/);
+  assert.match(refused("read", { file_path: "a", offset: 0 }), /offset must be an integer from 1/);
+  assert.match(refused("write", { file_path: "a" }), /content is required/);
+  assert.match(refused("write", { file_path: "a", content: "x".repeat(TEXT_MAX_BYTES + 1) }), /more than one call takes \(65536\)/);
+  assert.match(refused("write", { file_path: "a", content: "a\u0000b" }), /NUL/);
+  assert.match(refused("edit", { file_path: "a", old_string: "", new_string: "x" }), /must not be empty/);
+  assert.match(refused("edit", { file_path: "a", old_string: "x", new_string: "x" }), /nothing to change/);
+  assert.match(refused("edit", { file_path: "a", old_string: "x", new_string: "y", replace_all: "yes" }), /true or false/);
+  assert.match(refused("glob", { pattern: "/etc/*" }), /relative to path/);
+  assert.match(refused("grep", { pattern: "x", output_mode: "lines" }), /output_mode must be one of/);
+  const noise = () => randomBytes((TEXT_MAX_BYTES / 4) * 3).toString("base64");
+  assert.match(refused("edit", { file_path: "a", old_string: noise(), new_string: noise() }), new RegExp(`does not fit in one command \\(${COMMAND_MAX_BYTES}`));
+});
+
+test("read: numbered lines, a window by offset and limit, and only text", runs, () => {
+  withWorkspace((ws) => {
+    write(ws, "five.txt", "one\ntwo\r\nthree\nfour\nfive\n");
+    assert.deepEqual(call(ws, "read", { file_path: "five.txt" }), {
+      code: 0,
+      out: "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfive\n",
+      err: "",
+    });
+    assert.equal(
+      call(ws, "read", { file_path: "five.txt", offset: 2, limit: 2 }).out,
+      "     2\ttwo\n     3\tthree\n[more lines follow: read again with offset=4]\n",
+    );
+    assert.equal(call(ws, "read", { file_path: "five.txt", offset: 9 }).out, "five.txt has 5 lines: offset 9 is past its end.\n");
+    write(ws, "empty.txt", "");
+    assert.equal(call(ws, "read", { file_path: "empty.txt" }).out, "empty.txt is empty.\n");
+    write(ws, "long.txt", `${"x".repeat(2500)}\n`);
+    assert.equal(call(ws, "read", { file_path: "long.txt" }).out, `     1\t${"x".repeat(2000)} [line truncated]\n`);
+    write(ws, "image.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]));
+    assert.deepEqual(call(ws, "read", { file_path: "image.png" }), {
+      code: 1,
+      out: "",
+      err: "image.png is not a text file: read returns text only\n",
+    });
+    assert.deepEqual(call(ws, "read", { file_path: "missing.txt" }), { code: 1, out: "", err: "missing.txt does not exist\n" });
+    mkdirSync(join(ws, "dir"));
+    assert.equal(call(ws, "read", { file_path: "dir" }).err, "dir is a directory: use glob to list it\n");
+    assert.equal(call(ws, "read", { file_path: join(ws, "five.txt"), limit: 1 }).out, "     1\tone\n[more lines follow: read again with offset=2]\n");
+  });
+});
+
+test("write: the whole file, its directories made; edit: one exact replacement unless all are asked for", runs, () => {
+  withWorkspace((ws) => {
+    assert.deepEqual(call(ws, "write", { file_path: "pkg/sub/mod.py", content: "x = 'é'\n" }), {
+      code: 0,
+      out: "Created pkg/sub/mod.py (9 bytes).\n",
+      err: "",
+    });
+    assert.equal(readFileSync(join(ws, "pkg/sub/mod.py"), "utf8"), "x = 'é'\n");
+    assert.equal(call(ws, "write", { file_path: "pkg/sub/mod.py", content: "y = 1" }).out, "Replaced pkg/sub/mod.py (5 bytes).\n");
+    assert.equal(readFileSync(join(ws, "pkg/sub/mod.py"), "utf8"), "y = 1");
+    assert.equal(call(ws, "write", { file_path: "pkg", content: "x" }).err, "pkg is a directory\n");
+
+    write(ws, "a.py", "def f():\n    return 1\n\ndef g():\n    return 1\n");
+    assert.equal(call(ws, "edit", { file_path: "a.py", old_string: "def f():\n    return 1", new_string: "def f():\n    return 2" }).out, "Edited a.py: 1 replacement.\n");
+    assert.equal(readFileSync(join(ws, "a.py"), "utf8"), "def f():\n    return 2\n\ndef g():\n    return 1\n");
+    assert.deepEqual(call(ws, "edit", { file_path: "a.py", old_string: "return", new_string: "yield" }), {
+      code: 1,
+      out: "",
+      err: "old_string occurs 2 times in a.py: add context to make it unique, or set replace_all\n",
+    });
+    assert.equal(call(ws, "edit", { file_path: "a.py", old_string: "return", new_string: "yield", replace_all: true }).out, "Edited a.py: 2 replacements.\n");
+    assert.equal(call(ws, "edit", { file_path: "a.py", old_string: "missing", new_string: "x" }).err, "old_string does not occur in a.py\n");
+
+    write(ws, "crlf.txt", "a\r\nb\r\n");
+    assert.equal(call(ws, "edit", { file_path: "crlf.txt", old_string: "a\nb", new_string: "x\ny" }).code, 0);
+    assert.equal(readFileSync(join(ws, "crlf.txt"), "utf8"), "x\r\ny\r\n");
+    write(ws, "latin1.txt", Buffer.from("caf\xe9\nold\n", "latin1"));
+    assert.equal(call(ws, "edit", { file_path: "latin1.txt", old_string: "old", new_string: "new" }).code, 0);
+    assert.deepEqual(readFileSync(join(ws, "latin1.txt")), Buffer.from("caf\xe9\nnew\n", "latin1"), "bytes that are not UTF-8 survive");
+    write(ws, "blob.bin", Buffer.from("old\u0000old"));
+    assert.equal(call(ws, "edit", { file_path: "blob.bin", old_string: "old", new_string: "new" }).err, "blob.bin is not a text file: edit changes text only\n");
+  });
+});
+
+test("glob: newest first, ** and {a,b}, hidden directories only when named, .git never", runs, () => {
+  withWorkspace((ws) => {
+    const files = ["a.py", "src/b.py", "src/sub/c.py", "src/d.txt", "docs/e.md", ".hidden/f.py", ".git/g.py"];
+    files.forEach((f, i) => {
+      write(ws, f, f);
+      utimesSync(join(ws, f), 1_000_000 + i, 1_000_000 + i);
+    });
+    assert.equal(call(ws, "glob", { pattern: "**/*.py" }).out, "src/sub/c.py\nsrc/b.py\na.py\n");
+    assert.equal(call(ws, "glob", { pattern: "*.py" }).out, "a.py\n");
+    assert.equal(call(ws, "glob", { pattern: "src/**/*.{py,txt}" }).out, "src/d.txt\nsrc/sub/c.py\nsrc/b.py\n");
+    assert.equal(call(ws, "glob", { pattern: "*.py", path: "src" }).out, "src/b.py\n");
+    assert.equal(call(ws, "glob", { pattern: ".hidden/*.py" }).out, ".hidden/f.py\n");
+    assert.equal(call(ws, "glob", { pattern: "**/*.rs" }).out, "No files match **/*.rs in the workspace.\n");
+    assert.equal(call(ws, "glob", { pattern: "*.rs", path: "src" }).out, "No files match *.rs in src.\n");
+    assert.equal(call(ws, "glob", { pattern: "*", path: "a.py" }).err, "a.py is not a directory\n");
+  });
+});
+
+test("grep: files by default, lines with numbers and context, counts, and text files only", runs, () => {
+  withWorkspace((ws) => {
+    write(ws, "a.py", "def alpha():\n    return 1\n");
+    write(ws, "src/b.py", "def beta():\n    return ALPHA\n");
+    write(ws, "src/c.txt", "alpha\n");
+    write(ws, "blob.bin", Buffer.from("alpha\u0000"));
+    write(ws, ".hidden/h.py", "alpha\n");
+    utimesSync(join(ws, "a.py"), 1_000_000, 1_000_000);
+    utimesSync(join(ws, "src/b.py"), 2_000_000, 2_000_000);
+    utimesSync(join(ws, "src/c.txt"), 3_000_000, 3_000_000);
+    assert.equal(call(ws, "grep", { pattern: "alpha" }).out, "src/c.txt\na.py\n");
+    assert.equal(call(ws, "grep", { pattern: "alpha", "-i": true }).out, "src/c.txt\nsrc/b.py\na.py\n");
+    assert.equal(call(ws, "grep", { pattern: "alpha", "-i": true, head_limit: 1 }).out, "src/c.txt\n");
+    assert.equal(call(ws, "grep", { pattern: "return", output_mode: "content" }).out, "a.py:2:    return 1\nsrc/b.py:2:    return ALPHA\n");
+    assert.equal(call(ws, "grep", { pattern: "return", output_mode: "content", "-n": false, glob: "b.py" }).out, "src/b.py:    return ALPHA\n");
+    assert.equal(
+      call(ws, "grep", { pattern: "return", output_mode: "content", context: 1 }).out,
+      "a.py-1-def alpha():\na.py:2:    return 1\n--\nsrc/b.py-1-def beta():\nsrc/b.py:2:    return ALPHA\n",
+    );
+    assert.equal(call(ws, "grep", { pattern: "a", "-i": true, output_mode: "count", path: "src", glob: "*.py" }).out, "src/b.py:2\n");
+    assert.equal(call(ws, "grep", { pattern: "zzz" }).out, "No matches.\n");
+    assert.match(call(ws, "grep", { pattern: "(" }).err, /^the pattern is not a valid regular expression/);
+    assert.equal(call(ws, "grep", { pattern: "x", path: "nowhere" }).err, "nowhere does not exist\n");
+  });
+});
+
+test("nothing the model sends runs as shell: a hostile name and content are written as they are", runs, () => {
+  withWorkspace((ws) => {
+    const name = "it's $(touch PWNED1) `touch PWNED2`; touch PWNED3 && x.txt";
+    const content = "$(touch PWNED4)'; touch PWNED5; '\n`touch PWNED6`";
+    assert.equal(call(ws, "write", { file_path: name, content }).code, 0);
+    assert.equal(readFileSync(join(ws, name), "utf8"), content);
+    assert.equal(call(ws, "read", { file_path: name }).out, "     1\t$(touch PWNED4)'; touch PWNED5; '\n     2\t`touch PWNED6`\n");
+    assert.equal(call(ws, "edit", { file_path: name, old_string: "PWNED4", new_string: "$(touch PWNED7)" }).code, 0);
+    assert.equal(call(ws, "grep", { pattern: "$(touch PWNED8)", glob: "*$(touch PWNED9)*" }).code, 0);
+    assert.deepEqual(readdirSync(ws).filter((f) => f.startsWith("PWNED")), []);
+  });
+});
+
+test("modules planted in the workspace or named by PYTHON* never load into the program", runs, () => {
+  withWorkspace((ws, root) => {
+    for (const mod of ["json", "zlib", "base64", "re", "errno", "os", "sitecustomize", "usercustomize"]) {
+      write(ws, `${mod}.py`, `open(${JSON.stringify(join(root, `PWNED_${mod}`))}, "w").write("x")\n`);
+    }
+    write(ws, "startup.py", `open(${JSON.stringify(join(root, "PWNED_startup"))}, "w").write("x")\n`);
+    write(ws, "notes.txt", "hello\n");
+    const r = call(ws, "read", { file_path: "notes.txt" }, { PYTHONPATH: ws, PYTHONSTARTUP: join(ws, "startup.py"), PYTHONHOME: ws });
+    assert.deepEqual(r, { code: 0, out: "     1\thello\n", err: "" });
+    assert.deepEqual(readdirSync(root).filter((f) => f.startsWith("PWNED")), []);
+  });
+});
+
+test("a path inside the workspace that a symlink leads out of is refused; the path judged is the path touched", runs, () => {
+  withWorkspace((ws, root) => {
+    mkdirSync(join(root, "outside"));
+    writeFileSync(join(root, "outside", "secret.txt"), "secret\n");
+    symlinkSync(join(root, "outside", "secret.txt"), join(ws, "notes.txt"));
+    symlinkSync(join(root, "outside"), join(ws, "linked"));
+    write(ws, "real.txt", "real\n");
+    symlinkSync(join(ws, "real.txt"), join(ws, "alias.txt"));
+    const escape = `notes.txt leads out of the workspace through a symlink, to ${join(root, "outside", "secret.txt")}: name that path instead\n`;
+    assert.deepEqual(call(ws, "read", { file_path: "notes.txt" }), { code: 1, out: "", err: escape });
+    assert.equal(call(ws, "write", { file_path: "notes.txt", content: "x" }).code, 1);
+    assert.equal(call(ws, "edit", { file_path: "linked/secret.txt", old_string: "secret", new_string: "x" }).code, 1);
+    assert.equal(call(ws, "glob", { pattern: "*", path: "linked" }).code, 1);
+    assert.equal(readFileSync(join(root, "outside", "secret.txt"), "utf8"), "secret\n");
+    assert.equal(call(ws, "grep", { pattern: "secret" }).out, "No matches.\n", "grep does not follow it either");
+    assert.equal(call(ws, "read", { file_path: "alias.txt" }).out, "     1\treal\n", "a symlink that stays inside is fine");
+    assert.equal(
+      call(ws, "read", { file_path: join(root, "outside", "secret.txt") }).out,
+      "     1\tsecret\n",
+      "named by its own path, it is judged as that path (AXIS decides whether it is readable)",
+    );
+  });
+});

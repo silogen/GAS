@@ -31,6 +31,16 @@ const RULES = [
 
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
 
+// What the rules read: a Bash call's command, a message's content, and for a
+// file tool call (Read, Write, Edit, Glob, Grep) its string arguments, the
+// path and the content, as DefenseClaw's own rules for those tools read them.
+function judgedText(tool, input, content) {
+  if (tool && tool !== "Bash" && input && typeof input === "object") {
+    return Object.values(input).filter((v) => typeof v === "string").join("\n");
+  }
+  return String(input?.command ?? content ?? "");
+}
+
 export async function startFakeDefenseClaw({
   token = "dc-test-token",
   mode = "observe",
@@ -83,7 +93,9 @@ export async function startFakeDefenseClaw({
         return send(400, { error: "invalid JSON body" });
       }
       requests.push({ url: req.url, body: parsed, headers: req.headers });
-      const command = String((hook ? parsed?.tool_input?.command : (parsed?.args?.command ?? parsed?.content)) ?? "");
+      const command = hook
+        ? judgedText(parsed?.tool_name, parsed?.tool_input)
+        : judgedText(parsed?.tool, parsed?.args, parsed?.content);
       if (!hook && command.length > scanCapChars) return send(504, { error: "scan timeout" });
       const hits = RULES.filter((r) => r.re.test(command));
       const order = ["allow", "alert", "confirm", "block"];

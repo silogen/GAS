@@ -50,9 +50,13 @@
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info, the file tools,
+#                         TodoWrite,AskUserQuestion,ExitPlanMode
 #                                          the gateway's own tools and the harness's
 #                                          bookkeeping: results trusted as the user's side
+#   GAS_FILE_TOOLS        off              on: read, write, edit, glob and grep on /mcp,
+#                                          each down run's path (lease, verdict, receipt,
+#                                          AXIS under the turn's envelope); text only
 #   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
