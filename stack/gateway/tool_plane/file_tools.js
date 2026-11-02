@@ -27,7 +27,8 @@
 // call can reach.
 //
 // What comes back is text only. A file with a NUL byte is refused as binary,
-// so no image reaches the model past the ingress screen, which reads text.
+// so no image reaches the model past the ingress screen, which reads text;
+// it reads a read result without the line numbers (inference_plane/ingress_screen.js).
 //
 // Arguments stay within what DefenseClaw parses whole (4 KiB for a path or
 // pattern, 64 KiB for any other string); a larger call is refused here, before
