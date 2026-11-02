@@ -61,10 +61,15 @@ check(){
   [ "$v" = "go$GO_VERSION" ] && row go ok "$v" || { row go MISSING "need go$GO_VERSION, found ${v:-none}"; core_ok=1; }
   v="$(cargo --version 2>/dev/null)"
   [ -n "$v" ] && row rust ok "$v" || { row rust MISSING ""; core_ok=1; }
-  # A branch AXIS_REF matches any build from AXIS_REPO; a SHA must match exactly.
-  v="$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)"; built="${v#* }"
+  # A branch AXIS_REF matches any build from AXIS_REPO: --check does not fetch,
+  # so it cannot tell where the branch is now. A tag or SHA must be the commit
+  # built; one the AXIS clone cannot resolve is not installed.
+  v="$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)"; built="${v#* }"; want=""
+  if ! git -C "$HALO_TOOLS/repos/axis" show-ref -q --verify "refs/remotes/origin/$AXIS_REF" 2>/dev/null; then
+    want="$(git -C "$HALO_TOOLS/repos/axis" rev-parse -q --verify "$AXIS_REF^{commit}" 2>/dev/null || echo "$AXIS_REF")"
+  fi
   if [ -x "$HALO_TOOLS/bin/axis" ] && [ "${v%% *}" = "$AXIS_REPO" ] \
-     && { [[ ! "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] || [ "$built" = "$AXIS_REF" ]; }; then
+     && { [ -z "$want" ] || [ "$built" = "$want" ]; }; then
     row axis ok "$(axis --version 2>/dev/null) @ ${built:0:7} ($AXIS_REF)"
   else row axis MISSING "need $AXIS_REPO @ $AXIS_REF"; core_ok=1; fi
   [ -d "$ROOT/stack/node_modules/better-sqlite3" ] && row npm-deps ok "stack/node_modules" || { row npm-deps MISSING ""; core_ok=1; }

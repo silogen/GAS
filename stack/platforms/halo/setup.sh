@@ -58,13 +58,14 @@ if [ ! -d "$HALO_TOOLS/repos/axis/.git" ]; then
   git clone --filter=blob:none "$AXIS_REPO" "$HALO_TOOLS/repos/axis"
 fi
 # Check out AXIS_REF on every run. A full SHA already present needs no fetch;
-# anything else (a branch such as main) is fetched, so reruns pick up new commits.
+# anything else (a branch such as main, a tag) is fetched, so reruns pick up new
+# commits. --tags keeps new release tags resolvable for install.sh --check.
 ( cd "$HALO_TOOLS/repos/axis" \
   && git remote set-url origin "$AXIS_REPO" \
   && if [[ "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null; then
        git checkout --detach "$AXIS_REF"
      else
-       git fetch --filter=blob:none origin "$AXIS_REF" && git checkout --detach FETCH_HEAD
+       git fetch --filter=blob:none --tags origin "$AXIS_REF" && git checkout --detach FETCH_HEAD
      fi )
 AXIS_COMMIT="$(git -C "$HALO_TOOLS/repos/axis" rev-parse HEAD)"
 say "AXIS $AXIS_REF -> ${AXIS_COMMIT:0:12}"
