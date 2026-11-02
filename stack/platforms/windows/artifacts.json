@@ -1,9 +1,9 @@
 {
-  "tag": "windows-v0.2.0",
-  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.2.0",
+  "tag": "windows-v0.3.0",
+  "base_url": "https://github.com/silogen/GAS/releases/download/windows-v0.3.0",
   "archives": [
     {
-      "name": "gas-windows-host-windows-v0.2.0.tar.gz",
+      "name": "gas-windows-host-windows-v0.3.0.tar.gz",
       "sha256": "ba7fe268d6ee14e439ac67132c9957bcfbf923232e72b45602fcc58002ac9bbb",
       "files": {
         "console-interrupt.exe": "3ad83f2b1b5949e88b9450cc6366ac09ef5090667fbb4b411fa5e13773b0d14f",
@@ -12,10 +12,10 @@
       }
     },
     {
-      "name": "gas-guest-windows-v0.2.0.tar.gz",
-      "sha256": "cde24ee6cb78fa1410d178d7146724deae0615d61cd71139d195f8a42a0bf2fc",
+      "name": "gas-guest-windows-v0.3.0.tar.gz",
+      "sha256": "cf70380b3728bb5633d6e407eb24094fa3fc48f429204a5ad940f66f4fd4182d",
       "files": {
-        "rootfs.ext4": "081ff6f0e28409cf58dfbe866bca752365c0570da4cbf29c6a1db0315d1dcafa",
+        "rootfs.ext4": "e778b563cd6a0e0b4acce34e1bd864d64568a40fa62013a47fdb68c998f50d0b",
         "vmlinux-6.18": "729b0a1c16fccc92da24c05d5382966d77c622956fb4b587a3dfdcb5c0b3ae6f",
         "workspace.ext4": "61c40357563b35ce5044f3b99bc54fe2cbe7ffc315a323f304d5099cc883bde8"
       }
