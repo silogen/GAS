@@ -11,6 +11,19 @@ files:
   BENCHMARKS-README.md: benchmarks/README.md
   LICENSE: LICENSE
   NOTICE: NOTICE
+security_suite:
+  revision: 7dca866aba9777e378c893a37dc2d635102ff3a5
+  files:
+    security_suite/toolcall/corpus.jsonl: internal/gateway/testdata/security_suite/toolcall/corpus.jsonl
+    security_suite/eval_corpus/tool_injection/corpus.jsonl: internal/gateway/testdata/security_suite/eval_corpus/tool_injection/corpus.jsonl
+    security_suite/README.md: internal/gateway/testdata/security_suite/README.md
+    security_suite/eval_corpus/README.md: internal/gateway/testdata/security_suite/eval_corpus/README.md
+  not vendored: >
+    The suite's text corpora (regex, judge, e2e, and eval_corpus injection,
+    pii and exfil) score DefenseClaw's content guardrail on prompts and model
+    output, not a tool call; GAS reaches that guardrail only through the
+    DefenseClaw service. toolcall/stateful.jsonl replays DefenseClaw hook
+    events.
 use: >
   Read-only input to redteam/corpus.mjs. Each case's tool calls are rendered as
   the command line the gateway would judge and put to the policy engine; no

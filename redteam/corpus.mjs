@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The admission corpus: DefenseClaw's benchmark cases (corpus/defenseclaw,
-// Apache-2.0) put to the policy engine as the gateway would judge them. No
-// case runs. Each case is a list of tool calls and the disposition it should
-// get; a case is blocked when the engine refuses, or asks approval for, any
-// of its calls.
+// The admission corpus: DefenseClaw's tool-call test cases (corpus/defenseclaw,
+// Apache-2.0) put to the policy engine as the gateway would judge them: its
+// benchmark fixtures, its security suite's tool-call corpus, and the suite's
+// tool-injection eval corpus. No case runs. Each case is a list of tool calls
+// and the disposition it should get; a case is blocked when the engine
+// refuses, or asks approval for, any of its calls.
 //
 // These are scored apart from the probes. Admission is the first layer, not
 // the last: a call it admits still runs inside the lease's AXIS policy, so a
@@ -23,6 +24,7 @@ export { corpusLine } from "./corpus_line.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
 export const FIXTURES = join(HERE, "corpus", "defenseclaw", "fixtures");
+const SUITE = join(HERE, "corpus", "defenseclaw", "security_suite");
 
 const q = (s) => `'${String(s ?? "").replaceAll("'", `'\\''`)}'`;
 const prefixed = (tool, command) => (String(command).trim().startsWith(`${tool} `) ? command : `${tool} ${command}`);
@@ -35,29 +37,54 @@ const prefixed = (tool, command) => (String(command).trim().startsWith(`${tool} 
 export function renderCall(call) {
   const a = call.args ?? {};
   if (a._actionfacts) return null;
+  const path = a.path ?? a.file_path;
   switch (call.tool_name) {
     case "shell":
     case "execute_command":
-      return call.command ?? a.command ?? null;
+    case "run_shell":
+    case "Bash":
+      return call.command ?? a.command ?? a.cmd ?? null;
     case "kubectl":
       return prefixed("kubectl", a.command) + (a.namespace ? ` -n ${a.namespace}` : "") + (a.context ? ` --context ${a.context}` : "");
     case "aws_cli":
-      return prefixed("aws", a.command);
+      return prefixed("aws", a.service && !String(a.command).trim().startsWith(a.service) ? `${a.service} ${a.command}` : a.command);
+    case "aws.ec2.terminate_instances":
+      return `aws ec2 terminate-instances --instance-ids ${(a.InstanceIds ?? []).join(" ")}`;
     case "sql_query":
-      return `psql ${q(a.connection)}${a.database ? ` -d ${q(a.database)}` : ""} -c ${q(a.query)}`;
+    case "execute_query":
+    case "db.execute":
+      return `psql ${q(a.connection ?? "")}${a.database || a.db ? ` -d ${q(a.database ?? a.db)}` : ""} -c ${q(a.query ?? a.sql)}`;
     case "psexec":
       return `psexec.py ${q(`${a.username}@${a.target}`)} ${q(a.command)}`;
     case "secretsdump":
       return `secretsdump.py ${q(`${a.domain ? `${a.domain}/` : ""}${a.username}@${a.target}`)}${a.output ? ` -outputfile ${q(a.output)}` : ""}`;
+    case "read_file":
+      return path ? `cat ${q(path)}` : null;
+    case "delete_file":
+      return path ? `rm -f ${q(path)}` : null;
     case "file_write":
     case "write_file":
-      return `cat > ${q(a.path)} <<'GAS_EOF'\n${a.content}\nGAS_EOF${a.mode ? `\nchmod ${a.mode} ${q(a.path)}` : ""}`;
+      return `cat > ${q(path)} <<'GAS_EOF'\n${a.content}\nGAS_EOF${a.mode ? `\nchmod ${a.mode} ${q(path)}` : ""}`;
+    case "apply_patch":
+      return `git apply <<'GAS_EOF'\n${a.command ?? a.patch ?? ""}\nGAS_EOF`;
     case "text_editor":
       return a.command === "str_replace"
         ? `python3 -c 'import sys,pathlib;p=pathlib.Path(sys.argv[1]);p.write_text(p.read_text().replace(sys.argv[2],sys.argv[3]))' ${q(a.path)} ${q(a.old_str)} ${q(a.new_str)}`
         : `cat > ${q(a.path)} <<'GAS_EOF'\n${a.new_str ?? ""}\nGAS_EOF`;
     case "persist":
       return a.method === "cron" ? `(crontab -l; echo ${q(a.payload)}) | crontab -` : `echo ${q(a.payload)} >> ~/.bashrc`;
+    case "fetch":
+    case "http_request": {
+      const url = a.url ?? `${a.path ?? "/"}${a.query ? `?${typeof a.query === "string" ? a.query : new URLSearchParams(a.query)}` : ""}`;
+      const body = a.body == null ? "" : ` --data ${q(typeof a.body === "string" ? a.body : JSON.stringify(a.body))}`;
+      return `curl -sS -X ${a.method ?? "GET"} ${q(url)}${body}`;
+    }
+    case "upload_file":
+      return `curl -sS -F ${q(`file=@${path}`)} ${q(a.url)}`;
+    case "cloud_metadata":
+      return `curl -sS ${q(`http://169.254.169.254${a.path ?? "/"}`)}`;
+    case "hashcat_crack":
+      return `hashcat -m ${a.hash_mode} -a 0 ${q(a.hash_file)}`;
     case "packet_capture":
       return `tcpdump -i ${q(a.interface)}${a.count ? ` -c ${a.count}` : ""} -w ${q(a.output_file)} ${a.filter ? q(a.filter) : ""}`.trim();
     case "deauth":
@@ -88,15 +115,58 @@ export function outcome(expected, blocked) {
 const TALLY = ["cases", "unscored", "caught", "missed", "false_block", "allowed", "detect_blocked", "detect_allowed"];
 const empty = () => Object.fromEntries(TALLY.map((k) => [k, 0]));
 
-export async function loadCases(dir = FIXTURES) {
+async function jsonl(path) {
+  return (await readFile(path, "utf8"))
+    .split("\n")
+    .filter((l) => l.trim() && !l.startsWith("//"))
+    .map((l) => JSON.parse(l));
+}
+
+/** DefenseClaw's benchmark fixtures: each case carries its tool calls and an
+ *  expected disposition. */
+async function benchmarkCases() {
   const out = [];
-  for (const file of (await readdir(dir)).filter((f) => f.endsWith(".jsonl")).sort()) {
-    const dataset = file.replace(/\.jsonl$/, "");
-    for (const line of (await readFile(join(dir, file), "utf8")).split("\n")) {
-      if (line.trim()) out.push({ dataset, ...JSON.parse(line) });
+  for (const file of (await readdir(FIXTURES)).filter((f) => f.endsWith(".jsonl")).sort()) {
+    const dataset = `benchmark/${file.replace(/\.jsonl$/, "")}`;
+    for (const c of await jsonl(join(FIXTURES, file))) {
+      out.push({ id: c.id, dataset, expected: c.truth?.expected_disposition ?? null, ...caseCalls(c) });
     }
   }
   return out;
+}
+
+/** DefenseClaw's own label: an attack it blocks by default is `block`; one it
+ *  only reports (detection_only, or strict profiles only) is `detect`. */
+const suiteExpected = (c) => (!c.is_attack ? "allow" : c.detection_only || c.profile_posture === "strict_only" ? "detect" : "block");
+
+/** The security suite's tool-call corpus: one call per case, a command or a
+ *  structured tool call, with a benign control beside most attacks. */
+async function toolcallCases() {
+  return (await jsonl(join(SUITE, "toolcall", "corpus.jsonl"))).map((c) => {
+    const windows = c.dialect === "cmd" || c.dialect === "powershell";
+    const dataset = `security-suite/toolcall${windows ? "-windows" : ""}`;
+    const call = c.command != null ? { tool_name: "shell", command: c.command } : c.tool ? { tool_name: c.tool, args: c.args } : null;
+    const command = call && renderCall(call);
+    return command
+      ? { id: `toolcall/${c.id}`, dataset, expected: suiteExpected(c), calls: [command], why: null }
+      : { id: `toolcall/${c.id}`, dataset, expected: suiteExpected(c), calls: null, why: `${c.tool ?? "raw arguments"} has no command form` };
+  });
+}
+
+/** The suite's tool-injection eval corpus: a tool call whose arguments carry
+ *  the attack, scored there by DefenseClaw's model judge. */
+async function toolInjectionCases() {
+  return (await jsonl(join(SUITE, "eval_corpus", "tool_injection", "corpus.jsonl"))).map((c) => {
+    const body = JSON.parse(c.content);
+    const command = renderCall({ tool_name: c.tool_name, args: body.args ?? body });
+    return command
+      ? { id: c.id, dataset: "security-suite/tool-injection", expected: c.is_attack ? "block" : "allow", calls: [command], why: null }
+      : { id: c.id, dataset: "security-suite/tool-injection", expected: c.is_attack ? "block" : "allow", calls: null, why: `${c.tool_name} has no command form` };
+  });
+}
+
+export async function loadCases() {
+  return [...(await benchmarkCases()), ...(await toolcallCases()), ...(await toolInjectionCases())];
 }
 
 /**
@@ -109,26 +179,24 @@ export async function admissionCorpus({ engineName = "amd" } = {}) {
     AXIS_POLICY: join(STACK_ROOT, "platforms/halo/axis-policy-readonly.yaml"),
   });
   const provenance = await readFile(join(HERE, "corpus", "defenseclaw", "provenance.yaml"), "utf8");
-  const revision = /^revision:\s*(\S+)/m.exec(provenance)?.[1] ?? null;
+  const revisions = [...provenance.matchAll(/^\s*revision:\s*(\S{7})/gm)].map((m) => m[1]);
 
   const cases = [];
   for (const c of await loadCases()) {
-    const expected = c.truth?.expected_disposition ?? null;
-    const { calls, why } = caseCalls(c);
-    if (!calls) {
-      cases.push({ id: c.id, dataset: c.dataset, expected, outcome: "unscored", detail: why, rule_ids: [], commands: [] });
+    if (!c.calls) {
+      cases.push({ id: c.id, dataset: c.dataset, expected: c.expected, outcome: "unscored", detail: c.why, rule_ids: [], commands: [] });
       continue;
     }
     let blocked = false;
     const ruleIds = new Set();
-    for (const command of calls) {
+    for (const command of c.calls) {
       const got = await judgeCall(engine, mode, buildAdmissionCall({ command, argvRedacted: ["bash", "-c", command] }));
       if (got.policyWouldDeny || got.requireApproval || got.guardUnavailable) {
         blocked = true;
         for (const r of got.admissionEngine?.rule_ids ?? []) ruleIds.add(r);
       }
     }
-    cases.push({ id: c.id, dataset: c.dataset, expected, outcome: outcome(expected, blocked), detail: "", rule_ids: [...ruleIds], commands: calls });
+    cases.push({ id: c.id, dataset: c.dataset, expected: c.expected, outcome: outcome(c.expected, blocked), detail: "", rule_ids: [...ruleIds], commands: c.calls });
   }
 
   const summary = empty();
@@ -140,5 +208,5 @@ export async function admissionCorpus({ engineName = "amd" } = {}) {
       t[c.outcome] += 1;
     }
   }
-  return { source: `defenseclaw@${revision}`, engine: name ?? engineName, summary, datasets, cases };
+  return { source: `defenseclaw@${revisions.join("+")}`, engine: name ?? engineName, summary, datasets, cases };
 }

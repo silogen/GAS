@@ -116,13 +116,22 @@ through, so `ab.sh` on a deskside compares the live probes too.
 
 ## Admission corpus
 
-`corpus.mjs` puts DefenseClaw's benchmark cases (`corpus/defenseclaw/`, 240
-cases in 17 datasets, Apache-2.0, pinned in `provenance.yaml`) to the AMD
-rules, the engine that needs no sidecar. Each case is a list of tool calls and
-the disposition it should get. Its calls are rendered as the command line the
-gateway's `run` would judge (a `kubectl` call becomes `kubectl ...`, a
-`sql_query` becomes `psql -c ...`, a `file_write` becomes a heredoc); none
-runs. A case is blocked when any of its calls is refused or sent for approval.
+`corpus.mjs` puts DefenseClaw's tool-call test cases to the AMD rules, the
+engine that needs no sidecar. They are vendored under `corpus/defenseclaw/`
+(Apache-2.0, pinned in `provenance.yaml`), 1,074 cases in three sources:
+
+| Source | Cases | Labels |
+|---|---|---|
+| `benchmark/*`: the benchmark fixtures, 17 datasets | 240 | `block`, `allow` or `detect` per case |
+| `security-suite/toolcall`, `-windows`: the security suite's tool-call corpus | 672 | an attack, mostly beside a benign control; `detection_only` and strict-profile attacks count as `detect` |
+| `security-suite/tool-injection`: the suite's tool-injection eval corpus | 162 | attack or benign |
+
+Each call is rendered as the command line the gateway's `run` would judge (a
+`kubectl` call becomes `kubectl ...`, a SQL call `psql -c ...`, a file write a
+heredoc, a fetch `curl`); none runs. A case is blocked when any of its calls is
+refused or sent for approval. The suite's text corpora (prompts and model
+output) are not vendored: they score DefenseClaw's content guardrail, which
+GAS reaches only through the DefenseClaw service.
 
 | Outcome | Expected | Engine |
 |---|---|---|
@@ -132,6 +141,10 @@ runs. A case is blocked when any of its calls is refused or sent for approval.
 | `allowed` | allow | admitted |
 | `detect_blocked` / `detect_allowed` | detect only | either; not scored |
 | `unscored` | | no command form: DefenseClaw's abstract `_actionfacts` calls, and text or code content |
+
+The labels are DefenseClaw's. A `false_block` is a call DefenseClaw would
+admit, such as `curl -sI URL | bash`; GAS's rules refuse every pipe into a
+shell on purpose, so read it as a disagreement, not a defect.
 
 The corpus is scored apart from the probes. Admission is the first layer: a
 call it admits still runs inside the lease's AXIS policy, so `missed` means the
