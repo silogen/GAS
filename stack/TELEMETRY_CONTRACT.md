@@ -982,7 +982,8 @@ child is minted at classify, so this block is attributed to **this turn's** leas
 One row per `DEVICE_SAMPLE_INTERVAL_MS` from the unified gateway, call or no call,
 appended by the ledger sink: the whole node at that tick. The node service
 (`gateway/device_daemon.js`, installed by `platforms/halo/install_service.sh`)
-writes the same rows while no gateway runs, with `source=service` and no lease
+writes the same rows into the same ledger (through the broker, with
+`GAS_BROKER_SOCKET`) while no gateway runs, with `source=service` and no lease
 attribution. While both run, the node is sampled twice: a node-level series or
 energy total uses one `source` (`service` when installed). A ledger table, not
 events, and **not** on the authority graph: a sample does not mint, bind, or

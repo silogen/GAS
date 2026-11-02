@@ -65,6 +65,9 @@ export class SessionIdentity {
       workspace: this.workspace,
     });
     this.lineage = resolveLineage(env, { user: this.user });
+    // The lease AXIS_LEASE_ID presents, which the start binds: a subagent's own
+    // lease, or the work-root a session resumes. Its turns are minted under it.
+    this.presentedLeaseId = this.lineage.lease_id;
     this.walletHit = this.walletCandidates().length > 0;
     this.lineageBound = false;
     this.leaseCreatedAt = Date.now() / 1000;

@@ -229,10 +229,11 @@ async function ensureSessionStarted() {
 
 // Per-turn child leases. The inference proxy proposes an envelope per user turn
 // (an `llm.turn_classified` ledger row); on a new turn the broker mints a child
-// lease under the durable work-root carrying that envelope, and the acting lease
-// switches to it so the turn's tool calls run under the envelope's policy.
+// lease carrying that envelope under the lease the session presented (a
+// subagent's own) or else the durable work-root, and the acting lease switches
+// to it so the turn's tool calls run under the envelope's policy.
 // Inert when no proxy writes classifications (latestTurnEnvelope → null): the
-// session keeps acting under the root, preserving legacy behaviour.
+// session keeps acting under the lease it started on, preserving legacy behaviour.
 let lastTurn = -1;
 let turnLeaseId = null;
 
@@ -293,8 +294,9 @@ server.tool(
       }
       if (s?.ok) bindConversation();
     }
-    // New user turn → mint a child under the work-root at the turn's envelope and
-    // switch the acting lease to it, before any lease-scoped work is computed.
+    // New user turn → mint the turn's child lease (under the work-root, or a
+    // subagent's own lease) and switch the acting lease to it, before any
+    // lease-scoped work is computed.
     maybeMintTurnChild(trace);
     const turnLease = turnLeaseId;
     const call = identity.forCall();

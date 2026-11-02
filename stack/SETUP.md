@@ -71,7 +71,10 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 `node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
 `SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
 to the main index. Nothing in this repository runs it: the orchestrator runs it
-after each session, or a timer does.
+after each session, or a timer does. With the broker (`GAS_BROKER_SOCKET`), the
+ledger is the broker's `/var/lib/gas-broker/audit.db`, which only the
+`gas-broker` user can read: run the shipper as that user, with `AUDIT_DB` set
+to it.
 
 **Policy authority.** `GAS_POLICY_AUTHORITY` picks who decides policy, and the
 connector enforces that authority's verdict. DefenseClaw is the default

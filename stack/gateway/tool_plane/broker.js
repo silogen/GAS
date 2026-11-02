@@ -29,9 +29,9 @@ import {
   LEASE_STATE,
 } from "../../shared/lease_authority.js";
 import { HARNESS_RECEIPT_PREFIX, liveLease } from "../../broker/checks.js";
-import { capMintToEnvelope } from "../../shared/catalog_admit.js";
+import { capMintToEnvelope, envelopeWithin } from "../../shared/catalog_admit.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
-import { ENVELOPE, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
 import {
   auditRequired,
@@ -588,7 +588,8 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
 }
 
 /**
- * Mint the per-turn child lease under the durable work-root. The proxy PROPOSES
+ * Mint the per-turn child lease under `parent_lease_id` (the lease the session
+ * presented, a subagent's own) or else the durable work-root. The proxy PROPOSES
  * the envelope (an EVENTS-plane row); this is the only place it becomes STATE —
  * the broker GRANTS, and it derives the approval requirement from the ENVELOPE
  * itself (it does NOT trust the proposal plane's `approval` field): WriteCapable
@@ -598,9 +599,11 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
  * H0-verified) for the effective envelope here — a stale/forged caller digest is
  * never trusted. A
  * revoked/draining root makes the mint fail parent_not_active (the cascade),
- * which holds the turn.
+ * which holds the turn. A child of a lease that has an envelope (a subagent
+ * under its turn, a subagent's turn under the subagent) gets at most that
+ * envelope, and no egress or AXIS capabilities when it is narrowed (`capped`).
  *
- * @returns {{minted:boolean, held:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
+ * @returns {{minted:boolean, held:boolean, capped?:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
  *   null when the sink is not a ledger (unit-test memSink).
  */
 export function commitTurnChild(sink, {
@@ -644,9 +647,14 @@ export function commitTurnChild(sink, {
   if (!parent) {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
+  // Never wider than the lease it is minted under. A work-root has no envelope
+  // of its own, so a turn under it keeps the one it was granted.
+  const ceiling = sink.leases?.()?.get(parent)?.envelope ?? null;
+  const capped = !envelopeWithin(ceiling, effective);
+  if (capped) effective = normalizeEnvelope(ceiling);
   // The AXIS capabilities come from the broker's own catalog row for the turn's
   // category, not from the proposal, and only when the turn got the row's envelope.
-  const axis = held ? [] : rowCapabilities(catalog, category, effective);
+  const axis = held || capped ? [] : rowCapabilities(catalog, category, effective);
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
   const sel = selectPolicyForLease({ envelope: effective, axis }, env);
   const lease_id = randomUUID();
@@ -657,7 +665,7 @@ export function commitTurnChild(sink, {
     parent_lease_id: parent,
     envelope: sel.envelope,
     policy_digest: sel.policyDigest,
-    egress: held ? [] : egress,
+    egress: held || capped ? [] : egress,
     axis: sel.axis ?? [],
   });
   if (!mint?.ok) {
@@ -672,6 +680,7 @@ export function commitTurnChild(sink, {
   return {
     minted: true,
     held,
+    capped,
     envelope: sel.envelope,
     policyDigest: sel.policyDigest,
     policyReason: sel.verified ? null : sel.reason,

@@ -1,0 +1,300 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The programs beside the gateway that use the ledger, with GAS_BROKER_SOCKET:
+// a subagent's lease, an operator's revoke, the session_start evidence of an
+// aborted start and the sampler service's rows are the broker's writes, the
+// conversation planner reads leases from it, and the gateway's AUDIT_DB is
+// never opened.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+
+import { startBrokerProcess as startBroker } from "./test_support.js";
+import { startDeviceDaemon } from "../gateway/device_daemon.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { commitLineageStart, commitRunAdmit, commitTurnChild, retireLeaseCone } from "../gateway/tool_plane/broker.js";
+import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
+import { ENVELOPE } from "../shared/envelope_policy.js";
+import { bindHarnessConversation, conversationsDir, harnessConfigDir } from "../shared/work_conversation.js";
+
+const SCRIPTS = fileURLToPath(new URL("../scripts/", import.meta.url));
+const PATH = `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`;
+const HOST = { cpu_times: { idle: 1, total: 2 }, mem_used_bytes: 10, mem_total_bytes: 100, uptime_s: 5 };
+const CONVERSATION = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+function identityFor(session, env = {}) {
+  return new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1", ...env });
+}
+
+function admit(sink, identity, seq) {
+  return commitRunAdmit(sink, { identity, seq, env: {}, argvRedacted: ["bash", "-c", "true"], evidence: [] });
+}
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), "gas-scripts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** Runs a command to completion with only PATH and `env`. Never rejects. */
+function run(cmd, args, env) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { env: { PATH, ...env }, timeout: 30_000 }, (err, stdout, stderr) => {
+      resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, stdout, stderr });
+    });
+  });
+}
+
+const script = (name, args, env) => run(process.execPath, [join(SCRIPTS, name), ...args], env);
+
+/** spawn_subagent_session.sh; the sub-session prints the lease, campaign and envelope it was handed. */
+function spawnSubagent(env) {
+  const handed =
+    "const e = process.env; process.stdout.write(JSON.stringify({ lease: e.AXIS_LEASE_ID, campaign: e.AXIS_CAMPAIGN_ID, envelope: e.AXIS_ENVELOPE }))";
+  return run("bash", [join(SCRIPTS, "spawn_subagent_session.sh"), "--", process.execPath, "-e", handed], env);
+}
+
+/** A work-root and a turn under it at `envelope`, through the broker. */
+function workWithTurn(sink, envelope) {
+  const identity = identityFor("s-parent");
+  commitLineageStart(sink, { identity, env: {} });
+  const turn = commitTurnChild(sink, { identity, envelope, approval: "allow", egress: [], env: {} });
+  assert.equal(turn.lease.envelope, envelope);
+  return { root: identity.lineage.lease_id, turn: turn.lease.lease_id };
+}
+
+test("a subagent spawned with GAS_BROKER_SOCKET gets its lease from the broker, and its run is admitted", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const { turn } = workWithTurn(sink, ENVELOPE.ExecuteLocal);
+
+  const auditDb = join(dir, "audit.db");
+  const spawned = await spawnSubagent({
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: auditDb,
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+  });
+  assert.equal(spawned.code, 0, spawned.stderr);
+  const { lease, campaign, envelope } = JSON.parse(spawned.stdout);
+  const child = sink.leases().get(lease);
+  assert.equal(child.parent_lease_id, turn);
+  assert.equal(child.envelope, ENVELOPE.ExecuteLocal);
+  assert.equal(envelope, ENVELOPE.ExecuteLocal);
+  assert.equal(existsSync(auditDb), false);
+
+  // The sub-session presents the child: the broker finds it and admits the run.
+  const sub = identityFor("s-subagent", { AXIS_LEASE_ID: lease, AXIS_CAMPAIGN_ID: campaign });
+  const started = commitLineageStart(sink, { identity: sub, env: {} });
+  assert.equal(started.ok, true);
+  assert.equal(started.minted, false);
+  const admitted = admit(sink, sub, 0);
+  assert.equal(admitted.admission.run, true);
+  assert.equal(admitted.receipt.lease_id, lease);
+});
+
+test("a subagent that asks for more than its turn has gets the turn's envelope, and is told so", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const { turn } = workWithTurn(sink, ENVELOPE.ReadOnly);
+
+  const spawned = await spawnSubagent({
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_ENVELOPE: "ExecuteLocal",
+  });
+  assert.equal(spawned.code, 0, spawned.stderr);
+  const { lease, envelope } = JSON.parse(spawned.stdout);
+  assert.equal(sink.leases().get(lease).envelope, ENVELOPE.ReadOnly);
+  assert.equal(envelope, ENVELOPE.ReadOnly);
+  assert.ok(
+    spawned.stderr.includes(`${lease} is ReadOnly, not ExecuteLocal (no wider than its parent ${turn})`),
+    spawned.stderr,
+  );
+  assert.match(spawned.stderr, /\[subagent\] .* envelope=ReadOnly/);
+});
+
+test("revoke_lease.mjs with GAS_BROKER_SOCKET revokes in the broker, not in an old ledger left at AUDIT_DB", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-revoke");
+  commitLineageStart(sink, { identity, env: {} });
+  const root = identity.lineage.lease_id;
+  const turn = commitTurnChild(sink, { identity, envelope: ENVELOPE.ReadOnly, egress: [], env: {} }).lease.lease_id;
+  // A migrated install: a copy of the ledger is still at the gateway's AUDIT_DB.
+  const auditDb = join(dir, "audit.db");
+  const ledger = b.db();
+  await ledger.backup(auditDb);
+  ledger.close();
+
+  const out = await script("revoke_lease.mjs", [auditDb, root], { GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET });
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stdout, /\[revoke\] OK \S+ -> DRAINING leases_revoked=2 ledger=broker:/);
+  assert.equal(sink.leases().get(root).state, "DRAINING");
+  assert.equal(sink.leases().get(turn).state, "DRAINING");
+  const next = admit(sink, identity, 0);
+  assert.equal(next.admission.run, false);
+  assert.equal(next.leaseRevoked, true);
+
+  const old = new Database(auditDb, { readonly: true });
+  assert.deepEqual(old.prepare("SELECT DISTINCT state FROM leases").all(), [{ state: "ACTIVE" }]);
+  old.close();
+});
+
+test("without a broker, revoke_lease.mjs revokes the lease and its descendants in the file it names", async (t) => {
+  const dir = tempDir(t);
+  const auditDb = join(dir, "audit.db");
+  const sink = new SqliteEventSink({ dbPath: auditDb });
+  const identity = identityFor("s-local");
+  commitLineageStart(sink, { identity, env: {} });
+  const root = identity.lineage.lease_id;
+  const turn = commitTurnChild(sink, { identity, envelope: ENVELOPE.ReadOnly, egress: [], env: {} }).lease.lease_id;
+  await sink.close();
+
+  const out = await script("revoke_lease.mjs", [auditDb, root], {});
+  assert.equal(out.code, 0, out.stderr);
+  const db = new Database(auditDb, { readonly: true });
+  const state = (id) => db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(id).state;
+  assert.equal(state(root), "DRAINING");
+  assert.equal(state(turn), "DRAINING");
+  db.close();
+
+  const missing = await script("revoke_lease.mjs", [auditDb, "L-not-there"], {});
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /FATAL: revoke\(L-not-there\) failed state=none/);
+});
+
+test("the session_start evidence of an aborted start goes to the broker's ledger", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const env = {
+    GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_SESSION: "s-abort",
+    EXPECTED_POLICY_DIGEST: `sha256:${"0".repeat(64)}`,
+  };
+  const digest = await script("emit_policy_digest_session_start.mjs", ["mismatch"], env);
+  assert.equal(digest.code, 0, digest.stderr);
+  const gating = await script("emit_gating_session_start.mjs", ["failed"], env);
+  assert.equal(gating.code, 0, gating.stderr);
+  assert.equal(existsSync(env.AUDIT_DB), false);
+
+  const db = b.db();
+  const rows = db.prepare("SELECT event, session, data FROM events ORDER BY id").all();
+  db.close();
+  assert.deepEqual(
+    rows.map((r) => [r.event, r.session]),
+    [
+      ["axis.session_start", "s-abort"],
+      ["axis.session_start", "s-abort"],
+    ],
+  );
+  const [policy, gate] = rows.map((r) => JSON.parse(r.data));
+  assert.equal(policy.attestation.policy_digest_match, false);
+  assert.equal(policy.attestation.policy_digest_reason, "mismatch");
+  assert.equal(gate.attestation.chokepoint, "failed");
+  assert.equal(gate.gating_attested, false);
+});
+
+test("the sampler service with GAS_BROKER_SOCKET records its rows in the broker's ledger", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const auditDb = join(dir, "audit.db");
+  const d = startDeviceDaemon({
+    env: { GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET, AUDIT_DB: auditDb, AXIS_DEVICE_ID: "node-7", RUNTIME_HEALTH: "off" },
+    sample: () => null,
+    host: () => HOST,
+    log: () => {},
+  });
+  try {
+    assert.equal(d.sampler.running, true);
+    assert.equal(d.sink.ok(), true);
+    await d.sampler.settled();
+  } finally {
+    await d.close();
+  }
+  assert.equal(existsSync(auditDb), false);
+  const db = b.db();
+  const rows = db.prepare("SELECT source, device_id, lease_id, mem_used_bytes FROM device_samples").all();
+  db.close();
+  assert.deepEqual(rows, [{ source: "service", device_id: "node-7", lease_id: null, mem_used_bytes: 10 }]);
+});
+
+test("work_conversation.mjs with GAS_BROKER_SOCKET resumes only work the broker holds ACTIVE, whatever an old ledger at AUDIT_DB says", async (t) => {
+  const b = await startBroker(t);
+  const dir = tempDir(t);
+  const sink = b.ledger();
+  const live = identityFor("s-live");
+  commitLineageStart(sink, { identity: live, env: {} });
+  const revoked = identityFor("s-revoked");
+  commitLineageStart(sink, { identity: revoked, env: { AXIS_NEW_WORK: "1" } });
+  const [liveWork, revokedWork] = [live.lineage.lease_id, revoked.lineage.lease_id];
+  const auditDb = join(dir, "audit.db");
+  const ledger = b.db();
+  await ledger.backup(auditDb);
+  ledger.close();
+  assert.deepEqual(retireLeaseCone(sink, revokedWork), [revokedWork]);
+
+  for (const root of [liveWork, revokedWork]) {
+    bindHarnessConversation({ env: { GAS_HARNESS_CONVERSATION_ID: CONVERSATION }, auditDb, rootLeaseId: root });
+  }
+  const projects = join(harnessConfigDir(conversationsDir(auditDb, {}), CONVERSATION), "projects", "-work");
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${CONVERSATION}.jsonl`), "{}\n");
+
+  const plan = async (env) => {
+    const out = await script("work_conversation.mjs", ["plan"], { AUDIT_DB: auditDb, ...env });
+    assert.equal(out.code, 0, out.stderr);
+    const lines = out.stdout.trim().split("\n");
+    return Object.fromEntries(lines.map((line) => line.replace(/^export /, "").match(/^(\w+)='(.*)'$/).slice(1)));
+  };
+  const broker = { GAS_BROKER_SOCKET: b.env.BROKER_GATEWAY_SOCKET };
+  const resumed = await plan({ ...broker, AXIS_LEASE_ID: liveWork });
+  assert.deepEqual([resumed.GAS_CONVERSATION_MODE, resumed.GAS_HARNESS_CONVERSATION_ID], ["resume", CONVERSATION]);
+  const fresh = await plan({ ...broker, AXIS_LEASE_ID: revokedWork });
+  assert.deepEqual([fresh.GAS_CONVERSATION_MODE, fresh.GAS_CONVERSATION_REASON], ["fresh", "work_not_active"]);
+  // The copy at AUDIT_DB still holds it ACTIVE.
+  assert.equal((await plan({ AXIS_LEASE_ID: revokedWork })).GAS_CONVERSATION_MODE, "resume");
+});
+
+test("with GAS_BROKER_SOCKET set and the broker down, nothing opens AUDIT_DB: the writers fail and the planner plans as with no ledger", async (t) => {
+  const dir = tempDir(t);
+  const env = {
+    GAS_BROKER_SOCKET: join(dir, "gateway.sock"),
+    GAS_BROKER_TIMEOUT_MS: "500",
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_PARENT_LEASE_ID: "L-parent",
+    AXIS_ENVELOPE: "ReadOnly",
+  };
+  const outs = await Promise.all([
+    run("bash", [join(SCRIPTS, "spawn_subagent_session.sh"), "--", "true"], env),
+    script("revoke_lease.mjs", [env.AUDIT_DB, "L-parent"], env),
+    script("emit_policy_digest_session_start.mjs", ["mismatch"], env),
+    script("emit_gating_session_start.mjs", ["failed"], env),
+  ]);
+  for (const out of outs) {
+    assert.notEqual(out.code, 0, out.stdout);
+    assert.match(out.stderr, /broker not reachable/);
+  }
+  const planned = await script("work_conversation.mjs", ["plan"], { ...env, AXIS_LEASE_ID: "L-parent" });
+  assert.equal(planned.code, 0, planned.stderr);
+  assert.match(planned.stderr, /broker not reachable/);
+  assert.match(planned.stdout, /GAS_CONVERSATION_REASON='no_conversation'/);
+
+  const d = startDeviceDaemon({ env: { ...env, RUNTIME_HEALTH: "off" }, sample: () => null, host: () => HOST, log: () => {} });
+  assert.equal(d.sink.ok(), false);
+  await d.close();
+  assert.equal(existsSync(env.AUDIT_DB), false);
+});

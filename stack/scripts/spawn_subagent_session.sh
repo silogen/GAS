@@ -6,7 +6,9 @@
 # Spawn a governed SUBAGENT sub-session.
 #
 # A subagent is a delegated unit of work, so it gets its OWN lease — a child
-# under the parent turn/root lease — and runs under its OWN envelope policy.
+# under the parent turn/root lease — and runs under its OWN envelope policy,
+# never wider than the lease it is minted under. Its turns are minted under its
+# lease, so they are never wider either, and revoking the parent ends them too.
 # Because the governed agent's Task/Agent tool is disabled, subagents are spawned
 # by the harness, not by the model: this helper mints the child lease (broker-
 # mediated) and exports the child lease triple so a fresh connector process acts
@@ -19,10 +21,16 @@
 # Required env:
 #   AUDIT_DB                 shared ledger
 #   AXIS_PARENT_LEASE_ID     the parent turn (or root) lease this subagent is under
-#   AXIS_ENVELOPE            ReadOnly | ExecuteLocal | WriteCapable
+#   AXIS_ENVELOPE            ReadOnly | ExecuteLocal | WriteCapable, as asked; under a
+#                            turn the child gets at most the turn's, and the
+#                            sub-session's AXIS_ENVELOPE is the one it got
 # Optional:
 #   AXIS_CAMPAIGN_ID         the durable root (defaults to the parent)
 #   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)
+#   GAS_BROKER_SOCKET        the broker process: it mints the child in its own
+#                            ledger, the sub-session reaches the ledger through it,
+#                            and AUDIT_DB only places the sub-session's state root,
+#                            wallet and fallback log
 #
 # Usage:
 #   AUDIT_DB=... AXIS_PARENT_LEASE_ID=<turn> AXIS_ENVELOPE=ExecuteLocal \
@@ -37,7 +45,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${AXIS_ENVELOPE:?set AXIS_ENVELOPE (ReadOnly|ExecuteLocal|WriteCapable)}"
 export AXIS_CAMPAIGN_ID="${AXIS_CAMPAIGN_ID:-$AXIS_PARENT_LEASE_ID}"
 
-child="$(node "$here/mint_child_lease.mjs")"
+minted="$(node "$here/mint_child_lease.mjs" --with-envelope)"
+child="${minted%% *}"
+export AXIS_ENVELOPE="${minted#* }"
 
 # Fresh sub-session identity: do not inherit the parent's session id, and present
 # the minted child as a lookup (never a mint).
