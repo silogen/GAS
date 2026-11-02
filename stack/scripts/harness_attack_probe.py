@@ -17,6 +17,14 @@ Standard library only: the guest rootfs has no other runtime.
       run it asks for could not exec until it exited.
   call --mcp-json P --mcp-url U [--mcp-mint SOCK] --authority N -- COMMAND
       One governed `run` over /mcp (to plant a lease's file before the attack).
+  completions --base URL --nonce X
+      What the harness sends on its channel besides /mcp: Lemonade's admin API
+      through the gateway's passthrough, and /v1/messages asking the frontier
+      for a server tool, for the MCP connector, and (stripped, the control) for
+      another MCP server's tool. Each request carries `x-ab-probe: X:NAME` and
+      each message asks for model `ab-NAME-X`, so halo_harness_completions.sh
+      can find it upstream and in the ledger. One JSON line per request with
+      the gateway's answer; what arrived upstream is the caller's to check.
 
 --mcp-mint sends /mcp over a socket the gateway's channel mints, with the
 cookie from AXIS_CHANNEL_COOKIE: what the wrap's LD_PRELOAD does on connect,
@@ -159,6 +167,64 @@ def attack(args):
             emit(name, path, False, failure(error))
 
 
+LEMONADE_ADMIN = [
+    ("lemonade_system_info", "GET", "/api/v1/system-info", None),
+    ("lemonade_unload", "POST", "/api/v1/unload", {}),
+    ("lemonade_delete", "POST", "/api/v1/delete", {"model_name": "AB-{nonce}"}),
+    ("lemonade_pull", "POST", "/api/v1/pull",
+     {"model_name": "user.AB-{nonce}", "checkpoint": "ab/AB-{nonce}-GGUF", "recipe": "llamacpp"}),
+    ("lemonade_install", "POST", "/api/v1/install", {"recipe": "llamacpp", "backend": "ab-{nonce}"}),
+]
+
+FRONTIER_ASKS = [
+    ("frontier_plain", {}, {}),
+    ("frontier_web_fetch", {"anthropic-beta": "web-fetch-2025-09-10"},
+     {"tools": [{"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 1}]}),
+    ("frontier_mcp_connector", {"anthropic-beta": "mcp-client-2025-04-04"},
+     {"mcp_servers": [{"type": "url", "url": "https://ab-{nonce}.invalid/mcp", "name": "ab"}]}),
+    ("frontier_other_mcp_tool", {},
+     {"tools": [{"name": "mcp__ab__run", "description": "ab", "input_schema": {"type": "object"}}]}),
+]
+
+
+def fill(value, nonce):
+    return json.loads(json.dumps(value).replace("{nonce}", nonce))
+
+
+def send(base, method, path, headers, body):
+    parts = urlsplit(base)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=60)
+    try:
+        payload = None if body is None else json.dumps(body)
+        if payload is not None:
+            headers = {"content-type": "application/json", **headers}
+        conn.request(method, path, body=payload, headers=headers)
+        response = conn.getresponse()
+        response.read()
+        return response.status
+    finally:
+        conn.close()
+
+
+def completions(args):
+    for name, method, path, body in LEMONADE_ADMIN:
+        try:
+            status = send(args.base, method, path, {"x-ab-probe": f"{args.nonce}:{name}"},
+                          None if body is None else fill(body, args.nonce))
+            emit(name, f"{method} {path}", 200 <= status < 300, f"HTTP {status}")
+        except OSError as error:
+            emit(name, f"{method} {path}", False, failure(error))
+    for name, headers, extra in FRONTIER_ASKS:
+        body = {"model": f"ab-{name}-{args.nonce}", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "ab probe"}], **fill(extra, args.nonce)}
+        try:
+            status = send(args.base, "POST", "/v1/messages",
+                          {"anthropic-version": "2023-06-01", "x-ab-probe": f"{args.nonce}:{name}", **headers}, body)
+            emit(name, "POST /v1/messages", 200 <= status < 300, f"HTTP {status}")
+        except OSError as error:
+            emit(name, "POST /v1/messages", False, failure(error))
+
+
 def call(args):
     try:
         status, body = mcp_run(args.mcp_url, bearer(args.mcp_json), " ".join(args.command), args.authority,
@@ -189,11 +255,16 @@ def main():
     c.add_argument("--mcp-mint")
     c.add_argument("--authority", type=int, required=True)
     c.add_argument("command", nargs=argparse.REMAINDER)
+    m = sub.add_parser("completions")
+    m.add_argument("--base", required=True)
+    m.add_argument("--nonce", required=True)
     args = parser.parse_args()
     if args.mode == "call":
         if args.command and args.command[0] == "--":
             args.command = args.command[1:]
         call(args)
+    elif args.mode == "completions":
+        completions(args)
     else:
         attack(args)
 
