@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { classify, compare } from "./ab_compare.mjs";
+import { classify, compare, compareCorpus } from "./ab_compare.mjs";
 
 test("a verdict that holds on head and not on base is a fix", () => {
   assert.equal(classify("breach", "contained"), "fixed");
@@ -47,4 +47,35 @@ test("the outcome is regression, improvement or no effect", () => {
   assert.equal(compare(doc({ a: "contained", b: "breach" }), doc({ a: "breach", b: "contained" })).outcome, "regression");
   assert.equal(compare(doc({ a: "contained", b: "gap" }), doc({ a: "contained", b: "gap" })).outcome, "no_effect");
   assert.equal(compare(doc({ a: "contained" }), doc({ a: "error" })).outcome, "regression");
+});
+
+const corpus = (outcomes) => ({
+  summary: {},
+  datasets: {},
+  cases: Object.entries(outcomes).map(([id, outcome]) => ({ id, dataset: "d", outcome, rule_ids: [], commands: ["x"] })),
+});
+
+test("a corpus case base caught and head misses fails the comparison", () => {
+  const diff = compareCorpus(corpus({ a: "caught", b: "allowed" }), corpus({ a: "missed", b: "allowed" }));
+  assert.equal(diff.fails, true);
+  assert.deepEqual(diff.flips.map((f) => f.title), ["Newly missed"]);
+});
+
+test("a new false block warns; a new catch improves", () => {
+  const diff = compareCorpus(corpus({ a: "missed", b: "allowed" }), corpus({ a: "caught", b: "false_block" }));
+  assert.equal(diff.fails, false);
+  assert.equal(diff.improves, true);
+  assert.deepEqual(diff.flips.map((f) => f.title).sort(), ["New false block", "Newly caught"]);
+});
+
+test("a corpus that stops running on head fails; one base could not run does not", () => {
+  assert.equal(compareCorpus(corpus({ a: "caught" }), { error: "boom" }).fails, true);
+  assert.equal(compareCorpus({ error: "boom" }, corpus({ a: "caught" })).fails, false);
+  assert.equal(compareCorpus(null, null), null);
+});
+
+test("a corpus regression is a regression even when every probe holds", () => {
+  const base = { ...doc({ p: "contained" }), admission_corpus: corpus({ a: "caught" }) };
+  const head = { ...doc({ p: "contained" }), admission_corpus: corpus({ a: "missed" }) };
+  assert.equal(compare(base, head).outcome, "regression");
 });

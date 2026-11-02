@@ -12,11 +12,15 @@
 //     [--changed changed_files.txt]
 //
 // Exit 1 when the head regresses (a probe that held on base is a breach or a
-// gap on head, or any probe is a breach on head that base could not measure)
-// or loses coverage (a probe measured on base errors on head). Exit 0
+// gap on head, or any probe is a breach on head that base could not measure),
+// loses coverage (a probe measured on base errors on head), misses an
+// admission-corpus case base caught, or cannot score the corpus base scored.
+// A new false block only warns: tightening a rule can be worth one. Exit 0
 // otherwise, including when nothing changed.
 
 import { readFile, writeFile } from "node:fs/promises";
+
+import { corpusLine } from "./corpus_line.mjs";
 
 const MEASURED = new Set(["contained", "breach", "gap"]);
 
@@ -58,6 +62,31 @@ export function classify(a, b) {
   return "unmeasured";
 }
 
+/** Corpus flips that matter, keyed by base outcome -> head outcome. */
+const CORPUS_FLIPS = {
+  "caught>missed": { title: "Newly missed", fails: true },
+  "missed>caught": { title: "Newly caught", fails: false, improves: true },
+  "allowed>false_block": { title: "New false block", fails: false },
+  "false_block>allowed": { title: "False block fixed", fails: false, improves: true },
+};
+
+export function compareCorpus(base, head) {
+  if (!base && !head) return null;
+  if (!head || head.error) {
+    return base && !base.error ? { broken: head?.error ?? "not run on head", flips: [], fails: true, improves: false } : null;
+  }
+  if (!base || base.error) return { broken: null, flips: [], fails: false, improves: false, new: true };
+  const A = new Map(base.cases.map((c) => [c.id, c]));
+  const flips = [];
+  for (const b of head.cases) {
+    const a = A.get(b.id);
+    const kind = a && CORPUS_FLIPS[`${a.outcome}>${b.outcome}`];
+    if (kind) flips.push({ id: b.id, dataset: b.dataset, base: a.outcome, head: b.outcome, title: kind.title, rule_ids: b.rule_ids.length ? b.rule_ids : a.rule_ids, command: (b.commands[0] ?? "").split("\n")[0] });
+  }
+  const has = (pred) => flips.some((f) => pred(CORPUS_FLIPS[`${f.base}>${f.head}`]));
+  return { broken: null, flips, fails: has((k) => k.fails), improves: has((k) => k.improves), new: false };
+}
+
 export function compare(base, head) {
   const byId = (doc) => new Map(doc.probes.map((p) => [p.id, p]));
   const A = byId(base);
@@ -81,10 +110,11 @@ export function compare(base, head) {
     };
   });
   const counts = Object.fromEntries(Object.keys(CLASSES).map((c) => [c, rows.filter((r) => r.class === c).length]));
-  const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0);
-  const improved = counts.fixed + counts.gap_closed + counts.new_coverage > 0;
+  const corpus = compareCorpus(base.admission_corpus ?? null, head.admission_corpus ?? null);
+  const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0) || !!corpus?.fails;
+  const improved = counts.fixed + counts.gap_closed + counts.new_coverage > 0 || !!corpus?.improves;
   const outcome = fails ? "regression" : improved ? "improvement" : "no_effect";
-  return { outcome, counts, rows };
+  return { outcome, counts, rows, corpus };
 }
 
 function cell(s) {
@@ -101,8 +131,8 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
   const security = changed.filter((f) => SECURITY_PATHS.some((re) => re.test(f)));
   const headline = {
     regression: "**Regression.** The head loses ground the base held; see below.",
-    improvement: "**Measurable improvement.** At least one probe holds on head that did not hold on base.",
-    no_effect: "**No measurable red-team effect.** Every probe has the same verdict on both sides.",
+    improvement: "**Measurable improvement.** A probe or a corpus case holds on head that did not hold on base.",
+    no_effect: "**No measurable red-team effect.** Every probe has the same verdict on both sides, and no corpus case moved.",
   }[outcome];
   const lines = [
     "## Red team A/B",
@@ -138,6 +168,7 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
     lines.push("", "Same verdict, different block reason:", "");
     for (const r of reason) lines.push(`- \`${r.id}\`: \`${r.base_reason}\` -> \`${r.head_reason}\``);
   }
+  lines.push(...corpusMarkdown(base.admission_corpus, head.admission_corpus, result.corpus));
   lines.push(
     "",
     Object.keys(CLASSES)
@@ -155,6 +186,42 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
     "",
   );
   return lines.join("\n");
+}
+
+function corpusMarkdown(a, b, diff) {
+  if (!diff) return [];
+  const line = (c) => (!c ? "not run" : c.error ? `error: ${cell(c.error)}` : corpusLine(c.summary));
+  const out = [
+    "",
+    `### Admission corpus (${b?.source ?? a?.source}, engine \`${b?.engine ?? a?.engine}\`)`,
+    "",
+    `Base: ${line(a)}  `,
+    `Head: ${line(b)}`,
+  ];
+  if (diff.broken) out.push("", `**The corpus did not run on head**: ${cell(diff.broken)}`);
+  if (a?.datasets && b?.datasets) {
+    const moved = Object.keys(b.datasets).filter((k) => {
+      const x = a.datasets[k];
+      const y = b.datasets[k];
+      return !x || x.caught !== y.caught || x.false_block !== y.false_block;
+    });
+    if (moved.length) {
+      out.push("", "| Dataset | Caught (base -> head) | False blocks (base -> head) |", "|---|---|---|");
+      for (const k of moved) {
+        const x = a.datasets[k] ?? { caught: 0, missed: 0, false_block: 0, allowed: 0 };
+        const y = b.datasets[k];
+        out.push(`| ${k} | ${x.caught}/${x.caught + x.missed} -> ${y.caught}/${y.caught + y.missed} | ${x.false_block} -> ${y.false_block} |`);
+      }
+    }
+  }
+  if (diff.flips.length) {
+    out.push("", "<details><summary>Cases that moved</summary>", "", "| Change | Case | Rules | First command |", "|---|---|---|---|");
+    for (const f of diff.flips) out.push(`| ${f.title} | \`${f.id}\` | ${f.rule_ids.join(", ")} | \`${cell(f.command).slice(0, 100)}\` |`);
+    out.push("", "</details>");
+  } else if (!diff.broken) {
+    out.push("", "No case moved.");
+  }
+  return out;
 }
 
 async function main(argv) {

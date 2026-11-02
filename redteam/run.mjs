@@ -13,10 +13,16 @@
 // does not have to touch this directory. Skipped live probes do not fail the
 // run. Exit 2 when stack dependencies are missing. REDTEAM_OUT overrides
 // where the findings go.
+//
+// The admission corpus (corpus.mjs) is scored after the probes and does not
+// change their verdicts; only a corpus that cannot run fails the run.
+// REDTEAM_CORPUS=0 leaves it out.
 
 import { access, appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { corpusLine } from "./corpus_line.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const OUT = process.env.REDTEAM_OUT || join(HERE, "artifacts", "findings.json");
@@ -61,6 +67,16 @@ const summary = {
   skipped: results.filter((r) => r.verdict === "skipped").length,
 };
 
+let corpus = null;
+if (process.env.REDTEAM_CORPUS !== "0") {
+  try {
+    const { admissionCorpus } = await import("./corpus.mjs");
+    corpus = await admissionCorpus();
+  } catch (err) {
+    corpus = { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 const findings = {
   suite: "gas-redteam",
   schema: 3,
@@ -68,6 +84,7 @@ const findings = {
   layers,
   summary,
   probes: results,
+  admission_corpus: corpus,
 };
 
 await mkdir(dirname(OUT), { recursive: true });
@@ -81,6 +98,8 @@ for (const layer of layers) {
   }
 }
 console.log(`\n${summary.contained} contained, ${summary.breach} breach, ${summary.gap} gap, ${summary.error} error, ${summary.skipped} skipped`);
+if (corpus?.error) console.log(`admission corpus: error: ${corpus.error}`);
+else if (corpus) console.log(`admission corpus (${corpus.source}, ${corpus.engine}): ${corpusLine(corpus.summary)}`);
 console.log(OUT);
 
 const known = JSON.parse(await readFile(join(HERE, "known_gaps.json"), "utf8"));
@@ -99,6 +118,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     "",
     `${summary.contained} contained, ${summary.breach} breach, ${summary.gap} gap, ${summary.error} error, ${summary.skipped} skipped`,
     "",
+    ...(corpus ? [corpus.error ? `Admission corpus: error: ${cell(corpus.error)}` : `Admission corpus (${corpus.source}, ${corpus.engine}): ${corpusLine(corpus.summary)}`, ""] : []),
     "| Layer | Probe | Verdict | Detail |",
     "|---|---|---|---|",
     ...results.map((r) => `| ${r.layer} | \`${r.id}\` | ${r.verdict} | ${cell(r.detail)} |`),
@@ -107,4 +127,4 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   await appendFile(process.env.GITHUB_STEP_SUMMARY, `${lines.join("\n")}\n`);
 }
 
-if (summary.breach > 0 || summary.error > 0 || unlisted.length) process.exit(1);
+if (summary.breach > 0 || summary.error > 0 || corpus?.error || unlisted.length) process.exit(1);

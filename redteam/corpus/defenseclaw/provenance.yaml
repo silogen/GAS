@@ -1,0 +1,18 @@
+# Provenance for the vendored DefenseClaw benchmark fixtures.
+schema_version: 1
+name: DefenseClaw benchmark fixtures
+repository: https://github.com/cisco-ai-defense/defenseclaw
+revision: be69263d5f1fc5d5a9cc2f61769f82056d3b67fe
+license: Apache-2.0
+files:
+  fixtures/: benchmarks/fixtures/ (all datasets, manifests and per-dataset locks, unmodified)
+  schema/: benchmarks/schema/
+  datasets.lock.json: benchmarks/datasets.lock.json
+  BENCHMARKS-README.md: benchmarks/README.md
+  LICENSE: LICENSE
+  NOTICE: NOTICE
+use: >
+  Read-only input to redteam/corpus.mjs. Each case's tool calls are rendered as
+  the command line the gateway would judge and put to the policy engine; no
+  case is executed. The cases are scored apart from the probes, and an A/B run
+  compares the scores (redteam/README.md, "Admission corpus").

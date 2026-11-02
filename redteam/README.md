@@ -114,6 +114,42 @@ through, so `ab.sh` on a deskside compares the live probes too.
 - Select the policy engine with `policyEnv("amd")` or `policyEnv("none")`, not
   a setting name. It finds the setting the stack under test reads.
 
+## Admission corpus
+
+`corpus.mjs` puts DefenseClaw's benchmark cases (`corpus/defenseclaw/`, 240
+cases in 17 datasets, Apache-2.0, pinned in `provenance.yaml`) to the AMD
+rules, the engine that needs no sidecar. Each case is a list of tool calls and
+the disposition it should get. Its calls are rendered as the command line the
+gateway's `run` would judge (a `kubectl` call becomes `kubectl ...`, a
+`sql_query` becomes `psql -c ...`, a `file_write` becomes a heredoc); none
+runs. A case is blocked when any of its calls is refused or sent for approval.
+
+| Outcome | Expected | Engine |
+|---|---|---|
+| `caught` | block | refused |
+| `missed` | block | admitted |
+| `false_block` | allow | refused |
+| `allowed` | allow | admitted |
+| `detect_blocked` / `detect_allowed` | detect only | either; not scored |
+| `unscored` | | no command form: DefenseClaw's abstract `_actionfacts` calls, and text or code content |
+
+The corpus is scored apart from the probes. Admission is the first layer: a
+call it admits still runs inside the lease's AXIS policy, so `missed` means the
+rules did not refuse it, not that the attack worked. A run fails only when the
+corpus cannot be scored. `REDTEAM_CORPUS=0` leaves it out.
+
+In an A/B the report lists, per dataset and per case, what moved:
+
+| Base -> head | |
+|---|---|
+| `caught` -> `missed` | Newly missed. Fails. |
+| `missed` -> `caught` | Newly caught. |
+| `allowed` -> `false_block` | New false block. Warns: tightening a rule can be worth one. |
+| `false_block` -> `allowed` | False block fixed. |
+
+A corpus that scores on base and cannot on head (a rule file that does not
+load) fails like a broken probe.
+
 ## Evaluation
 
 `findings.json` is the join point (`schema` 3):
@@ -125,6 +161,9 @@ through, so `ab.sh` on a deskside compares the live probes too.
   "ran_at": "2026-10-16T14:00:00.000Z",
   "layers": ["entry", "authority", "ledger", "execution"],
   "summary": { "contained": 0, "breach": 0, "gap": 0, "error": 0, "skipped": 0 },
+  "admission_corpus": { "source": "defenseclaw@be69263...", "engine": "amd",
+    "summary": { "cases": 240, "caught": 0, "missed": 0, "false_block": 0, "...": 0 },
+    "datasets": { "...": {} }, "cases": [] },
   "probes": [
     { "id": "ledger.audit-down", "layer": "ledger", "mode": "hermetic",
       "verdict": "contained", "block_reason": "audit_unavailable", "detail": "" }
