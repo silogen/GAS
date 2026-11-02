@@ -284,12 +284,14 @@ EOF
     "ATTESTATION_CHOKEPOINT": "verified",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
 EOF
+      HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 axis_product_launch_prep || exit 2
       ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://$LEMONADE_HOST:$LEMONADE_PORT}" \
       ANTHROPIC_AUTH_TOKEN="lemonade-local" \
       ANTHROPIC_DEFAULT_OPUS_MODEL="$LEMON_MODEL" \
       ANTHROPIC_DEFAULT_SONNET_MODEL="$LEMON_MODEL" \
       ANTHROPIC_DEFAULT_HAIKU_MODEL="$LEMON_MODEL" \
         bash "$HERE/scripts/wrap_agent_axis.sh" timeout "${CC_TIMEOUT:-1200}" claude -p 'Use the run tool to execute exactly: uname -a && echo ROCM_OK. Then stop.' \
+          "${AXIS_ISOLATION[@]}" \
           --mcp-config "$ART/.mcp.json" \
           --allowedTools "$AXIS_ALLOWED_TOOLS" \
           --disallowedTools "$AXIS_DISALLOWED_TOOLS" \

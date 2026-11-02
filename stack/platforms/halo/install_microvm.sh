@@ -62,6 +62,16 @@ sha256sum "$OUT/vmlinux" | cut -d' ' -f1 > "$OUT/vmlinux.sha256"
 say "building sandbox-helper"
 cargo build -q --release --manifest-path "$SBX/Cargo.toml" --bin sandbox-helper
 
+# The read-only harness drive for HARNESS_IN_VM=1, packed from this host's
+# claude and node: the helper's backend.harness_source.
+if command -v claude >/dev/null; then
+  say "packing the Claude harness tree"
+  bash "$HALO_DIR/../../scripts/pack_claude_harness_tree.sh" "$OUT/claude-harness" >/dev/null
+  say "harness tree $OUT/claude-harness (helper backend.harness_source; CLAUDE_HARNESS_TREE for halo_claude_harness_vm_e2e.sh)"
+else
+  say "no claude on PATH: no harness tree, so the session VM has no claude to start"
+fi
+
 say "boot smoke test (5 calls in a Firecracker sandbox)"
 # The helper's unix sockets live under TMPDIR and must stay under 108 bytes.
 TMPDIR=/tmp ARTIFACTS="$OUT" N=5 bash "$SBX/scripts/e2e-firecracker.sh"

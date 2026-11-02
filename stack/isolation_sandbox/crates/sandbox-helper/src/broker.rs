@@ -4,10 +4,11 @@
 
 //! Receipt redemption. Before each exec the helper asks the broker whether
 //! the call's receipt may run now, in this session and lease directory, under
-//! this policy. The broker decides; the helper refuses on anything but a yes,
-//! and the refusal is the call's, not the sandbox's.
+//! this policy; before it starts the harness, whether this session may start
+//! exactly this harness. The broker decides; the helper refuses on anything
+//! but a yes, and the refusal is the call's, not the sandbox's.
 
-use std::{fmt::Write as _, time::Duration};
+use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
 
 use sandbox_protocol::{read_json_line, write_json_line};
 use serde::{Deserialize, Serialize};
@@ -27,12 +28,20 @@ pub struct Redeem<'a> {
     pub policy_sha256: &'a str,
 }
 
+/// What the broker is asked for one harness start.
+#[derive(Debug, Serialize)]
+pub struct RedeemHarness<'a> {
+    pub command_id: &'a str,
+    pub session: &'a str,
+    pub harness_sha256: &'a str,
+}
+
 #[derive(Serialize)]
-struct Request<'a> {
+struct Request<'a, T> {
     id: u64,
     op: &'static str,
     #[serde(flatten)]
-    redeem: &'a Redeem<'a>,
+    body: &'a T,
 }
 
 #[derive(Deserialize)]
@@ -55,9 +64,68 @@ pub fn policy_digest(policy: &str) -> String {
         })
 }
 
+/// `sha256:<hex>` of what a `start_harness` runs: argv, env, cwd and MCP
+/// config as received. Each field is length-prefixed, so no two specs share a
+/// digest. The gateway computes the same (client `harnessDigest`) when it asks
+/// the broker for the receipt.
+#[must_use]
+pub fn harness_digest(
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+    mcp_json: Option<&str>,
+) -> String {
+    let mut hash = Sha256::new();
+    let mut field = |text: &str| {
+        hash.update(format!("{}:", text.len()).as_bytes());
+        hash.update(text.as_bytes());
+    };
+    field("harness-v1");
+    field(&argv.len().to_string());
+    for arg in argv {
+        field(arg);
+    }
+    field(&env.len().to_string());
+    for (key, value) in env {
+        field(key);
+        field(value);
+    }
+    for part in [cwd, mcp_json] {
+        match part {
+            Some(text) => {
+                field("1");
+                field(text);
+            }
+            None => field("0"),
+        }
+    }
+    hash.finalize()
+        .iter()
+        .fold(String::from("sha256:"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
 /// Asks the broker to redeem one receipt. A broker that cannot be reached,
 /// is answered by the wrong uid, or says no, refuses the call.
 pub async fn redeem(broker: &BrokerConfig, redeem: &Redeem<'_>) -> Result<(), HelperError> {
+    ask(broker, "receipt.redeem", redeem).await
+}
+
+/// Asks the broker to redeem one harness receipt, on the same terms.
+pub async fn redeem_harness(
+    broker: &BrokerConfig,
+    redeem: &RedeemHarness<'_>,
+) -> Result<(), HelperError> {
+    ask(broker, "harness.redeem", redeem).await
+}
+
+async fn ask<T: Serialize>(
+    broker: &BrokerConfig,
+    op: &'static str,
+    body: &T,
+) -> Result<(), HelperError> {
     let exchange = async {
         let stream = UnixStream::connect(&broker.socket)
             .await
@@ -73,11 +141,7 @@ pub async fn redeem(broker: &BrokerConfig, redeem: &Redeem<'_>) -> Result<(), He
             )));
         }
         let mut stream = BufReader::new(stream);
-        let request = Request {
-            id: 1,
-            op: "receipt.redeem",
-            redeem,
-        };
+        let request = Request { id: 1, op, body };
         write_json_line(&mut stream, &request)
             .await
             .map_err(|error| refused(format!("broker write: {error}")))?;
@@ -209,5 +273,51 @@ mod tests {
             assert_eq!(policy_digest(&policy), pin, "{stem}");
         }
         assert_eq!(policy_digest("a\r\nb\rc\n"), policy_digest("a\nb\nc\n"));
+    }
+
+    /// The same vectors as the client's harnessDigest test.
+    #[test]
+    fn harness_digest_matches_the_client() {
+        let argv = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let env = BTreeMap::from([
+            ("HOME".to_string(), "/home/harness".to_string()),
+            ("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:13400".to_string()),
+        ]);
+        let mcp = Some("{\"mcpServers\":{}}");
+        assert_eq!(
+            harness_digest(&argv(&["/harness/bin/claude", "-p", "hi"]), &env, Some("/home/harness"), mcp),
+            "sha256:4b1deca250191a8b69f34b5464c7ef1f3ceda2a99dbb51b9b1293dd97263d0db"
+        );
+        assert_eq!(
+            harness_digest(&argv(&["/harness/bin/claude", "-p hi"]), &env, Some("/home/harness"), mcp),
+            "sha256:0c8f5932e3829be314d237f78f1bdd05097745ce295b8c96ddb4dcfe5e501d90"
+        );
+        assert_eq!(
+            harness_digest(&argv(&["/usr/local/bin/axis-channel", "messages-probe"]), &BTreeMap::new(), None, None),
+            "sha256:abe5f272677392b3431904a66d91096a908666c9a2b45d4cfa7c9d57ada98c6a"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_harness_start_is_redeemed_with_its_digest() {
+        let redeem = RedeemHarness {
+            command_id: "harness:s1:x",
+            session: "s1",
+            harness_sha256: "sha256:00",
+        };
+        let (path, task) = fake_broker("{\"id\":1,\"ok\":true}\n");
+        redeem_harness(&config(path, me()), &redeem).await.unwrap();
+        let request = task.await.unwrap().unwrap();
+        assert_eq!(request["op"], "harness.redeem");
+        assert_eq!(request["command_id"], "harness:s1:x");
+        assert_eq!(request["session"], "s1");
+        assert_eq!(request["harness_sha256"], "sha256:00");
+
+        let (path, _task) = fake_broker("{\"id\":1,\"ok\":false,\"error\":\"harness_mismatch\"}\n");
+        let error = redeem_harness(&config(path, me()), &redeem).await.unwrap_err();
+        assert!(
+            matches!(&error, HelperError::Rejected(message) if message.contains("harness_mismatch")),
+            "{error}"
+        );
     }
 }

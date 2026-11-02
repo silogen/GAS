@@ -1,0 +1,29 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+You are fixing a bug in the Flask repository that is checked out in your current
+working directory. Use ONLY the `run` tool (mcp__axis__run) for everything —
+exploring files and editing files. You do not have direct file access; every
+action must be a shell command passed to `run`.
+
+The bug:
+---
+Require a non-empty name for Blueprints. Things do not work correctly if a
+Blueprint is given an empty name. A `ValueError` should be raised when a Blueprint
+is constructed with an empty name.
+---
+
+Do this:
+1. Find where the Blueprint class validates its name (look in src/flask/blueprints.py).
+   It already raises ValueError when the name contains a dot "."; add an analogous
+   check that raises ValueError when the name is empty.
+2. Make the edit through the `run` tool. Prefer a Python heredoc that reads the
+   file, inserts the new check next to the existing dot check, and writes it back
+   (e.g. `python3 - <<'PY' ... PY`). Avoid `sed -i`. Keep the change minimal.
+3. This machine has no network and none of Flask's Python packages, so do not
+   install anything and do not run pytest: the grader runs the tests. Check your
+   edit by printing the lines around it (e.g. `grep -n -A2 -B2 "ValueError" src/flask/blueprints.py`).
+
+Keep it tight: a couple of `run` calls to inspect, one to edit, one to check. Then
+stop and report what you changed.

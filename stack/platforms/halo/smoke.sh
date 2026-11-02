@@ -59,6 +59,7 @@ run_scenario(){ # NAME EXPECT [ENV...]
   echo "== $name =="
   if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "  port $PORT in use; set SMOKE_PORT"; result[$name]=FAIL; return; fi
   GATEWAY_MCP_TOKEN="$token" env AUDIT_DB="$db" AXIS_SESSION="smoke-$name" GATEWAY_PORT="$PORT" \
+    HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
     LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LOCAL_MODEL" LEMON_TRANSLATE_LOCAL=1 \
     LEMON_CLASSIFY_MODE=keyword DEVICE_SAMPLE_INTERVAL_MS=1000 \
     LEMON_ROUTER=off LEMON_FORCE_FRONTIER=0 "$@" \

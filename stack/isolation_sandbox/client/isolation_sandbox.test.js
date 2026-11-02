@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
-import { createSessionSandbox, controlRequest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+import { createSessionSandbox, controlRequest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
 
 test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
   const raw =
@@ -150,6 +150,57 @@ test("one session sandbox: empty boot, per-call cwd and policy, scoped sync-back
   } finally {
     helper.close();
   }
+});
+
+test("startHarness maps to start_harness and returns pid/uid", async () => {
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
+    if (op.operation === "start_harness")
+      return ok({
+        kind: "harness_started",
+        result: { pid: 42, uid: 10000, waited: true, exit_code: 0, stdout: "HTTP/1.1 401", stderr: "" },
+      });
+    return ok({ kind: "destroyed" });
+  });
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+    const started = await sandbox.startHarness({
+      argv: ["/usr/local/bin/axis-channel", "messages-probe"],
+      wait: true,
+      timeoutMs: 15000,
+      env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
+    });
+    assert.equal(started.uid, 10000);
+    assert.equal(started.waited, true);
+    assert.equal(helper.requests[1].op.operation, "start_harness");
+    assert.equal(helper.requests[1].op.spec.wait, true);
+    assert.equal("receipt" in helper.requests[1].op.spec, false);
+    await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:r" });
+    assert.equal(helper.requests[2].op.spec.receipt, "harness:s1:r");
+    await sandbox.close();
+  } finally {
+    helper.close();
+  }
+});
+
+// The same vectors as broker.rs harness_digest_matches_the_client.
+test("harnessDigest binds argv, env, cwd and MCP config, field by field", () => {
+  const full = {
+    argv: ["/harness/bin/claude", "-p", "hi"],
+    env: { HOME: "/home/harness", ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
+    cwd: "/home/harness",
+    mcpJson: '{"mcpServers":{}}',
+  };
+  assert.equal(harnessDigest(full), "sha256:4b1deca250191a8b69f34b5464c7ef1f3ceda2a99dbb51b9b1293dd97263d0db");
+  assert.equal(
+    harnessDigest({ ...full, argv: ["/harness/bin/claude", "-p hi"] }),
+    "sha256:0c8f5932e3829be314d237f78f1bdd05097745ce295b8c96ddb4dcfe5e501d90",
+  );
+  assert.equal(
+    harnessDigest({ argv: ["/usr/local/bin/axis-channel", "messages-probe"] }),
+    "sha256:abe5f272677392b3431904a66d91096a908666c9a2b45d4cfa7c9d57ada98c6a",
+  );
+  assert.equal(harnessDigest({ ...full, env: { ...full.env, LD_PRELOAD: "/x.so" } }) === harnessDigest(full), false);
 });
 
 test("helper errors surface with their kind", async () => {

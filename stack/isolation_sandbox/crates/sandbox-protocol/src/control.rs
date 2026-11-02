@@ -70,6 +70,30 @@ pub struct ExecSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessSpec {
+    pub sandbox_id: String,
+    pub argv: Vec<String>,
+    /// Guest path. Defaults to `GUEST_HARNESS_HOME`. Must not be the lease tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Wait for exit (probe / DAC). Default: detach the long-lived harness.
+    #[serde(default)]
+    pub wait: bool,
+    #[serde(default)]
+    pub timeout_ms: u64,
+    /// Written to `<cwd>/.mcp.json` as the harness user (HTTP MCP, no stdio child).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_json: Option<String>,
+    /// The broker's harness receipt. A helper configured with a broker
+    /// redeems it before it starts anything, and refuses without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlOperation {
     Create {
@@ -104,6 +128,10 @@ pub enum ControlOperation {
     },
     Destroy {
         sandbox_id: String,
+    },
+    /// Spawn uid 10000 in the guest without AXIS (completions via guest-proxy).
+    StartHarness {
+        spec: HarnessSpec,
     },
     /// Handles owned by the caller.
     List,
@@ -165,6 +193,20 @@ pub struct ExecResult {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HarnessResult {
+    pub pid: i32,
+    pub uid: u32,
+    pub waited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportResult {
     pub path: String,
     pub files: u64,
@@ -192,6 +234,7 @@ pub enum ControlResult {
     Imported { import: ImportResult },
     Synced { export: ExportResult },
     Destroyed,
+    HarnessStarted { result: HarnessResult },
     Listed { handles: Vec<SandboxHandle> },
 }
 
@@ -284,6 +327,20 @@ mod tests {
             panic!("expected exec");
         };
         assert_eq!(spec.receipt.as_deref(), Some("run:s1:n:0"));
+    }
+
+    #[test]
+    fn start_harness_control_round_trips() {
+        let request = r#"{"version":1,"op":{"operation":"start_harness","spec":{
+            "sandbox_id":"sbx-1","argv":["/usr/local/bin/axis-channel","messages-probe"],
+            "wait":true,"timeout_ms":15000}}}"#;
+        let request: ControlRequest = serde_json::from_str(request).unwrap();
+        let ControlOperation::StartHarness { spec } = request.op else {
+            panic!("expected start_harness");
+        };
+        assert_eq!(spec.sandbox_id, "sbx-1");
+        assert!(spec.wait);
+        assert_eq!(spec.timeout_ms, 15_000);
     }
 
     #[test]

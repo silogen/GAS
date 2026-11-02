@@ -18,7 +18,10 @@ use std::{
     io,
     os::{
         fd::{AsFd, OwnedFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -38,8 +41,11 @@ use nix::{
 use sandbox_protocol::{
     read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady,
+    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
+#[cfg(test)]
+use sandbox_protocol::GUEST_HARNESS_UID;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::File,
@@ -96,6 +102,28 @@ pub const DEFAULT_ENV_ALLOW: &[&str] = &[
     "NO_COLOR",
     "PYTHONDONTWRITEBYTECODE",
     "PYTHONUNBUFFERED",
+    "TERM",
+    "TZ",
+];
+
+/// Variables the harness (uid 10000) may set. `ANTHROPIC_BASE_URL` if present
+/// must be [`GUEST_HARNESS_BASE_URL`]. `LD_*` / `PATH` into the lease tree are
+/// refused.
+pub const HARNESS_ENV_ALLOW: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "CI",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
+    "CLAUDE_CONFIG_DIR",
+    "COLUMNS",
+    "DISABLE_AUTOUPDATER",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LINES",
+    "NO_COLOR",
+    "PATH",
     "TERM",
     "TZ",
 ];
@@ -166,9 +194,17 @@ pub struct RunnerConfig {
     /// The cgroup a call with limits runs in; its parent must offer cpu,
     /// memory and pids. A call with limits is refused where it cannot be made.
     pub call_cgroup: PathBuf,
+    /// `MemTotal` of the machine the runner is on, in MiB. A call's
+    /// `memory.max` stays below it by a reserve for the harness, the runner
+    /// and guest-proxy, whatever the lease allows. `None`: no cap (tests).
+    pub memory_total_mb: Option<u64>,
     pub workspace_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
+    /// Distinct from `tool_user`. `None` means the runner's own uid (tests).
+    pub harness_user: Option<ToolUser>,
+    pub harness_home: PathBuf,
+    pub harness_root: PathBuf,
     pub canary_path: Option<PathBuf>,
     /// Set when booted as a snapshot template: run after the restore, before
     /// the token is read, to attach the clone's workspace and token drives.
@@ -192,9 +228,13 @@ impl Default for RunnerConfig {
             policy_path: DEFAULT_POLICY_PATH.into(),
             call_policy_dir: DEFAULT_CALL_POLICY_DIR.into(),
             call_cgroup: DEFAULT_CALL_CGROUP.into(),
+            memory_total_mb: None,
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
+            harness_user: None,
+            harness_home: GUEST_HARNESS_HOME.into(),
+            harness_root: GUEST_HARNESS_ROOT.into(),
             canary_path: None,
             restore_hook: None,
             env_allow: DEFAULT_ENV_ALLOW
@@ -223,11 +263,23 @@ impl RunnerConfig {
             policy_path: path_env("SANDBOX_RUNNER_POLICY", defaults.policy_path)?,
             call_policy_dir: path_env("SANDBOX_RUNNER_CALL_POLICY_DIR", defaults.call_policy_dir)?,
             call_cgroup: path_env("SANDBOX_RUNNER_CALL_CGROUP", defaults.call_cgroup)?,
+            memory_total_mb: Some(memory_total_mb()?),
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
                 .map(|value| ToolUser::parse(&value))
                 .transpose()?,
+            harness_user: env_string("SANDBOX_RUNNER_HARNESS_USER")?
+                .map(|value| ToolUser::parse(&value))
+                .transpose()?,
+            harness_home: path_env(
+                "SANDBOX_RUNNER_HARNESS_HOME",
+                defaults.harness_home,
+            )?,
+            harness_root: path_env(
+                "SANDBOX_RUNNER_HARNESS_ROOT",
+                defaults.harness_root,
+            )?,
             canary_path: env_string("SANDBOX_RUNNER_CANARY")?.map(PathBuf::from),
             restore_hook: env_string("SANDBOX_RUNNER_RESTORE_HOOK")?.map(PathBuf::from),
             env_allow: match env_string("SANDBOX_RUNNER_ENV_ALLOW")? {
@@ -265,6 +317,8 @@ impl RunnerConfig {
             ("call cgroup", &self.call_cgroup),
             ("workspace", &self.workspace_path),
             ("setpriv", &self.setpriv_path),
+            ("harness home", &self.harness_home),
+            ("harness root", &self.harness_root),
         ] {
             validate_absolute_normalized(path)
                 .map_err(|message| RunnerError::Configuration(format!("{name}: {message}")))?;
@@ -277,6 +331,18 @@ impl RunnerConfig {
         }
         if self.workspace_path == Path::new("/") {
             return Err(RunnerError::Configuration("workspace must not be /".into()));
+        }
+        if self.harness_home == Path::new("/") || self.harness_root == Path::new("/") {
+            return Err(RunnerError::Configuration(
+                "harness home and root must not be /".into(),
+            ));
+        }
+        if let (Some(tool), Some(harness)) = (self.tool_user, self.harness_user) {
+            if tool.uid == harness.uid {
+                return Err(RunnerError::Configuration(
+                    "harness uid must differ from the tool uid".into(),
+                ));
+            }
         }
         if self.tool_user.is_none() && nix::unistd::geteuid().is_root() {
             return Err(RunnerError::Configuration(
@@ -490,6 +556,7 @@ where
     )
     .await?;
 
+    let mut harness_pid: Option<i32> = None;
     loop {
         let line = match read_json_line(&mut stream, config.max_request_bytes).await {
             Ok(line) => line,
@@ -538,7 +605,7 @@ where
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request).await
+            dispatch(config, request, &mut harness_pid).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -566,6 +633,7 @@ where
             }
         }
         if should_shutdown {
+            stop_tools(config.harness_user);
             return Ok(());
         }
     }
@@ -579,7 +647,11 @@ enum Reply {
     },
 }
 
-async fn dispatch(config: &RunnerConfig, request: RunnerRequest) -> Reply {
+async fn dispatch(
+    config: &RunnerConfig,
+    request: RunnerRequest,
+    harness_pid: &mut Option<i32>,
+) -> Reply {
     let request_id = request.request_id().to_owned();
     if request_id.is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
         return Reply::Frame(error_response(
@@ -648,6 +720,29 @@ async fn dispatch(config: &RunnerConfig, request: RunnerRequest) -> Reply {
         RunnerRequest::Shutdown { .. } => Reply::Frame(RunnerResponse::Shutdown {
             version: RUNNER_PROTOCOL_VERSION,
             request_id,
+        }),
+        RunnerRequest::StartHarness {
+            argv,
+            cwd,
+            env,
+            wait,
+            timeout_ms,
+            mcp_json,
+            ..
+        } => Reply::Frame(match run_harness(
+            config,
+            argv,
+            &cwd,
+            env,
+            wait,
+            timeout_ms,
+            mcp_json.as_deref(),
+            harness_pid,
+        )
+        .await
+        {
+            Ok(started) => started.into_response(request_id),
+            Err(error) => error_response(request_id, &error),
         }),
         RunnerRequest::Import { .. } => Reply::Frame(error_response(
             request_id,
@@ -870,16 +965,51 @@ pub fn build_tool_command(
     };
     let command = tool_command(config, argv, cwd, env, &policy_path);
     let command = match limits {
-        Some(limits) => in_cgroup(command, &limit_call(&config.call_cgroup, limits)?),
+        Some(limits) => in_cgroup(
+            command,
+            &limit_call(&config.call_cgroup, limits, config.memory_total_mb)?,
+        ),
         None => command,
     };
     Ok((command, timeout_ms))
 }
 
+/// Least memory kept back from a call for the rest of the machine.
+const MIN_MEMORY_RESERVE_MB: u64 = 256;
+/// Least memory a call is given, however small the machine.
+const MIN_CALL_MEMORY_MB: u64 = 64;
+
+/// The most a call may hold on a machine of `total_mb`: all but a quarter,
+/// at least `MIN_MEMORY_RESERVE_MB`, kept for the harness, the runner and
+/// guest-proxy. A lease's 8 GiB in a 2 GiB VM would otherwise be no limit,
+/// and one tool would take the guest, and the harness with it, out of memory.
+fn call_memory_cap_mb(total_mb: u64) -> u64 {
+    let reserve = (total_mb / 4).max(MIN_MEMORY_RESERVE_MB);
+    total_mb.saturating_sub(reserve).max(MIN_CALL_MEMORY_MB)
+}
+
+/// `MemTotal` from /proc/meminfo, in MiB.
+fn memory_total_mb() -> Result<u64, RunnerError> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|error| RunnerError::Internal(format!("/proc/meminfo: {error}")))?;
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kb| kb.trim().parse::<u64>().ok())
+        .map(|kb| kb / 1024)
+        .ok_or_else(|| RunnerError::Internal("/proc/meminfo has no MemTotal".into()))
+}
+
 /// Writes `limits` to the call cgroup, making it on first use, and returns
 /// its `cgroup.procs`. Where it cannot, the call is refused
 /// (`limits_unavailable`): a call that must be limited never runs unlimited.
-fn limit_call(cgroup: &Path, limits: &CallLimits) -> Result<PathBuf, RunnerError> {
+/// Memory is the lease's, capped by `call_memory_cap_mb` of `memory_total_mb`.
+fn limit_call(
+    cgroup: &Path,
+    limits: &CallLimits,
+    memory_total_mb: Option<u64>,
+) -> Result<PathBuf, RunnerError> {
     if limits.tasks == 0 || limits.memory_mb == 0 || limits.cpu_millis < 10 {
         return Err(RunnerError::InvalidRequest(
             "limits need tasks and memory_mb above 0 and cpu_millis of at least 10".into(),
@@ -905,7 +1035,10 @@ fn limit_call(cgroup: &Path, limits: &CallLimits) -> Result<PathBuf, RunnerError
         _ => {}
     }
     write(cgroup.join("pids.max"), limits.tasks.to_string())?;
-    write(cgroup.join("memory.max"), limits.memory_mb.saturating_mul(1024 * 1024).to_string())?;
+    let memory_mb = memory_total_mb.map_or(limits.memory_mb, |total| {
+        limits.memory_mb.min(call_memory_cap_mb(total))
+    });
+    write(cgroup.join("memory.max"), memory_mb.saturating_mul(1024 * 1024).to_string())?;
     // Without swap accounting there is no file, and no swap to limit.
     let swap = cgroup.join("memory.swap.max");
     if swap.exists() {
@@ -1178,6 +1311,253 @@ fn validate_cwd_path(path: &Path, workspace: &Path) -> Result<(), String> {
         return Err(format!("cwd must be inside {}", workspace.display()));
     }
     Ok(())
+}
+
+const MAX_MCP_JSON_BYTES: usize = 32 * 1024;
+
+struct HarnessOutcome {
+    pid: i32,
+    uid: u32,
+    waited: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl HarnessOutcome {
+    fn into_response(self, request_id: String) -> RunnerResponse {
+        RunnerResponse::HarnessStarted {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            pid: self.pid,
+            uid: self.uid,
+            waited: self.waited,
+            exit_code: self.exit_code,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        }
+    }
+}
+
+fn harness_uid(config: &RunnerConfig) -> u32 {
+    config
+        .harness_user
+        .map_or_else(|| nix::unistd::getuid().as_raw(), |user| user.uid)
+}
+
+fn harness_env_allow() -> BTreeSet<String> {
+    HARNESS_ENV_ALLOW.iter().map(|&name| name.to_owned()).collect()
+}
+
+fn validate_harness_base_url(env: &BTreeMap<String, String>) -> Result<(), RunnerError> {
+    match env.get("ANTHROPIC_BASE_URL") {
+        None => Ok(()),
+        Some(url)
+            if url == GUEST_HARNESS_BASE_URL
+                || url.as_str() == format!("{GUEST_HARNESS_BASE_URL}/") =>
+        {
+            Ok(())
+        }
+        Some(url) => Err(RunnerError::InvalidRequest(format!(
+            "ANTHROPIC_BASE_URL must be {GUEST_HARNESS_BASE_URL}, not {url:?}"
+        ))),
+    }
+}
+
+fn validate_harness_path_env(env: &BTreeMap<String, String>, workspace: &Path) -> Result<(), RunnerError> {
+    let Some(path) = env.get("PATH") else {
+        return Ok(());
+    };
+    if path.split(':').any(|part| {
+        part.is_empty()
+            || part.contains("..")
+            || Path::new(part).starts_with(workspace)
+    }) {
+        return Err(RunnerError::InvalidRequest(
+            "PATH must not include the lease workspace or relative components".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_harness_argv(argv: &[String], config: &RunnerConfig) -> Result<(), RunnerError> {
+    validate_argv(argv)?;
+    let program = Path::new(&argv[0]);
+    validate_absolute_normalized(program).map_err(RunnerError::InvalidRequest)?;
+    if program.starts_with(&config.workspace_path) {
+        return Err(RunnerError::InvalidRequest(
+            "harness argv must not run from the lease workspace".into(),
+        ));
+    }
+    if config.harness_user.is_none() {
+        return Ok(());
+    }
+    let allowed = program.starts_with(&config.harness_root)
+        || argv[0] == "/usr/local/bin/axis-channel"
+        || program.starts_with("/usr/bin")
+        || program.starts_with("/bin");
+    if !allowed {
+        return Err(RunnerError::InvalidRequest(format!(
+            "harness program {} is not under {}, /usr/local/bin/axis-channel, /usr/bin, or /bin",
+            program.display(),
+            config.harness_root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_harness_cwd(cwd: &Path, config: &RunnerConfig) -> Result<(), RunnerError> {
+    validate_absolute_normalized(cwd).map_err(RunnerError::InvalidRequest)?;
+    if cwd.starts_with(&config.workspace_path) {
+        return Err(RunnerError::InvalidRequest(
+            "harness cwd must not be the lease workspace".into(),
+        ));
+    }
+    if cwd.starts_with(&config.harness_home) || cwd.starts_with(&config.harness_root) {
+        return Ok(());
+    }
+    Err(RunnerError::InvalidRequest(format!(
+        "harness cwd must be under {} or {}",
+        config.harness_home.display(),
+        config.harness_root.display()
+    )))
+}
+
+fn write_mcp_json(cwd: &Path, json: &str, owner: Option<ToolUser>) -> Result<(), RunnerError> {
+    if json.len() > MAX_MCP_JSON_BYTES || json.as_bytes().contains(&0) || !json.contains("http") {
+        return Err(RunnerError::InvalidRequest(
+            "mcp_json must be HTTP MCP config, not a stdio child".into(),
+        ));
+    }
+    if json.contains("\"command\"") || json.contains("\"args\"") {
+        return Err(RunnerError::InvalidRequest(
+            "mcp_json must be HTTP MCP; stdio command/args are refused".into(),
+        ));
+    }
+    let path = cwd.join(".mcp.json");
+    std::fs::write(&path, json.as_bytes())
+        .map_err(|error| RunnerError::Io(format!("write .mcp.json: {error}")))?;
+    chown_tool(&path, owner).map_err(|error| RunnerError::Io(format!("chown .mcp.json: {error}")))?;
+    Ok(())
+}
+
+fn harness_command(config: &RunnerConfig, argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
+    let mut command_args = Vec::new();
+    let program = if let Some(user) = config.harness_user {
+        command_args.extend([
+            format!("--reuid={}", user.uid),
+            format!("--regid={}", user.gid),
+            "--clear-groups".into(),
+            "--no-new-privs".into(),
+            "--inh-caps=-all".into(),
+            "--bounding-set=-all".into(),
+            "--".into(),
+        ]);
+        command_args.extend(argv);
+        config.setpriv_path.clone()
+    } else {
+        let program = PathBuf::from(&argv[0]);
+        command_args.extend(argv.into_iter().skip(1));
+        program
+    };
+    ToolCommandSpec {
+        program,
+        args: command_args,
+        cwd,
+        env,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_harness(
+    config: &RunnerConfig,
+    argv: Vec<String>,
+    cwd: &str,
+    env: BTreeMap<String, String>,
+    wait: bool,
+    timeout_ms: u64,
+    mcp_json: Option<&str>,
+    harness_pid: &mut Option<i32>,
+) -> Result<HarnessOutcome, RunnerError> {
+    validate_harness_argv(&argv, config)?;
+    let cwd = PathBuf::from(cwd);
+    validate_harness_cwd(&cwd, config)?;
+    validate_environment(&env, &harness_env_allow())?;
+    validate_harness_base_url(&env)?;
+    validate_harness_path_env(&env, &config.workspace_path)?;
+    if wait {
+        let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
+        if let Some(json) = mcp_json {
+            write_mcp_json(&cwd, json, config.harness_user)?;
+        }
+        let spec = harness_command(config, argv, cwd, env);
+        let output = execute(&spec, config.max_output_bytes, timeout_ms).await?;
+        Ok(HarnessOutcome {
+            pid: 0,
+            uid: harness_uid(config),
+            waited: true,
+            exit_code: Some(output.exit_code),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    } else {
+        if timeout_ms != 0 {
+            return Err(RunnerError::InvalidRequest(
+                "detached start_harness must not set timeout_ms".into(),
+            ));
+        }
+        if let Some(pid) = *harness_pid {
+            if !live_pids_of(harness_uid(config)).is_empty()
+                && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok()
+            {
+                return Err(RunnerError::Rejected("harness already started".into()));
+            }
+        }
+        if let Some(json) = mcp_json {
+            write_mcp_json(&cwd, json, config.harness_user)?;
+        }
+        let spec = harness_command(config, argv, cwd.clone(), env);
+        let pid = spawn_detached_harness(config, &spec)?;
+        *harness_pid = Some(pid);
+        Ok(HarnessOutcome {
+            pid,
+            uid: harness_uid(config),
+            waited: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn spawn_detached_harness(config: &RunnerConfig, spec: &ToolCommandSpec) -> Result<i32, RunnerError> {
+    let log = config.harness_home.join("harness.log");
+    let stdout = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|error| RunnerError::SpawnFailed(format!("harness.log: {error}")))?;
+    let stderr = stdout
+        .try_clone()
+        .map_err(|error| RunnerError::SpawnFailed(format!("harness.log: {error}")))?;
+    let mut command = std::process::Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .env("PATH", spec.env.get("PATH").map_or(TOOL_PATH, String::as_str))
+        .env("HOME", &config.harness_home)
+        .env("TMPDIR", "/tmp")
+        .env("LANG", "C.UTF-8")
+        .envs(&spec.env)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
+    i32::try_from(child.id()).map_err(|_| RunnerError::SpawnFailed("pid overflow".into()))
 }
 
 fn validate_absolute_normalized(path: &Path) -> Result<(), String> {
@@ -1587,6 +1967,7 @@ fn parse_env<T: std::str::FromStr>(name: &str, default: T) -> Result<T, RunnerEr
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt};
@@ -1744,6 +2125,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_call_never_gets_the_memory_the_rest_of_the_machine_needs() {
+        let root = fake_cgroup_parent("call-cgroup-cap", "cpu memory pids");
+        let cgroup = root.join("gas-call");
+        let config = RunnerConfig {
+            call_cgroup: cgroup.clone(),
+            memory_total_mb: Some(2048),
+            ..config()
+        };
+        let read = || std::fs::read_to_string(cgroup.join("memory.max")).unwrap();
+        build_limited(&config, &LIMITS).unwrap();
+        assert_eq!(read(), (1536_u64 * 1024 * 1024).to_string(), "8 GiB lease in a 2 GiB VM");
+        build_limited(&config, &CallLimits { memory_mb: 256, ..LIMITS }).unwrap();
+        assert_eq!(read(), (256_u64 * 1024 * 1024).to_string(), "a smaller lease keeps its own");
+        assert_eq!(call_memory_cap_mb(1024), 768);
+        assert_eq!(call_memory_cap_mb(256), MIN_CALL_MEMORY_MB);
+        assert_eq!(call_memory_cap_mb(131_072), 98_304);
+        assert!(memory_total_mb().unwrap() > 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[tokio::test]
     async fn the_cgroup_join_runs_the_command_only_once_it_joined() {
         let dir = scratch("cgroup-join");
@@ -1887,6 +2289,88 @@ mod tests {
         }
         let env = BTreeMap::from([("TERM".to_owned(), "xterm".to_owned())]);
         assert!(validate_environment(&env, &allow).is_ok());
+    }
+
+    #[test]
+    fn harness_env_is_a_narrower_allowlist_and_pins_the_guest_proxy() {
+        let allow = harness_env_allow();
+        for name in ["LD_PRELOAD", "BASH_ENV", "PYTHONPATH", "AXIS_POLICY"] {
+            let env = BTreeMap::from([(name.to_owned(), "x".to_owned())]);
+            assert!(validate_environment(&env, &allow).is_err(), "{name}");
+        }
+        let ok = BTreeMap::from([
+            ("ANTHROPIC_BASE_URL".to_owned(), GUEST_HARNESS_BASE_URL.to_owned()),
+            ("CLAUDE_CONFIG_DIR".to_owned(), format!("{GUEST_HARNESS_HOME}/.claude")),
+            ("PATH".to_owned(), "/harness/bin:/usr/bin".to_owned()),
+        ]);
+        assert!(validate_environment(&ok, &allow).is_ok());
+        assert!(validate_harness_base_url(&ok).is_ok());
+        let mut bad = ok.clone();
+        bad.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            "https://api.anthropic.com".into(),
+        );
+        assert!(validate_harness_base_url(&bad).is_err());
+        let mut lease_path = BTreeMap::from([("PATH".to_owned(), "/work/session/bin:/usr/bin".to_owned())]);
+        assert!(validate_harness_path_env(&lease_path, Path::new("/work/session")).is_err());
+        lease_path.insert("PATH".into(), "/harness/bin:/usr/bin".into());
+        assert!(validate_harness_path_env(&lease_path, Path::new("/work/session")).is_ok());
+    }
+
+    #[test]
+    fn harness_stays_off_the_lease_tree_and_is_not_axis() {
+        let cfg = config();
+        assert!(validate_harness_cwd(Path::new("/work/session/L1"), &cfg).is_err());
+        assert!(validate_harness_cwd(Path::new(GUEST_HARNESS_HOME), &cfg).is_ok());
+        assert!(validate_harness_argv(
+            &["/work/session/evil".into()],
+            &cfg
+        )
+        .is_err());
+        let with_user = RunnerConfig {
+            harness_user: Some(ToolUser {
+                uid: GUEST_HARNESS_UID,
+                gid: GUEST_HARNESS_UID,
+            }),
+            ..cfg.clone()
+        };
+        assert!(validate_harness_argv(
+            &["/usr/local/bin/axis-channel".into(), "messages-probe".into()],
+            &with_user
+        )
+        .is_ok());
+        assert!(validate_harness_argv(&["/tmp/claude".into()], &with_user).is_err());
+        let command = harness_command(
+            &with_user,
+            vec!["/usr/local/bin/axis-channel".into(), "messages-probe".into()],
+            PathBuf::from(GUEST_HARNESS_HOME),
+            BTreeMap::new(),
+        );
+        assert_eq!(command.program, Path::new(DEFAULT_SETPRIV_PATH));
+        assert!(command.args.contains(&"--no-new-privs".to_owned()));
+        assert!(!command.args.iter().any(|arg| arg == "run" || arg == DEFAULT_AXIS_PATH));
+        assert_eq!(
+            command.args[command.args.len() - 2],
+            "/usr/local/bin/axis-channel"
+        );
+        assert!(write_mcp_json(
+            Path::new("/tmp"),
+            r#"{"mcpServers":{"axis":{"command":"node"}}}"#,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn harness_uid_is_not_the_tool_uid() {
+        let mut cfg = config();
+        cfg.harness_user = Some(ToolUser {
+            uid: 10000,
+            gid: 10000,
+        });
+        assert!(cfg.validate().is_ok());
+        cfg.harness_user = cfg.tool_user;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

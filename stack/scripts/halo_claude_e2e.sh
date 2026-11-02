@@ -18,6 +18,11 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
+# shellcheck source=./tool_gating.env.sh
+source "$HERE/tool_gating.env.sh"
+export HARNESS_IN_VM=0
+export GATEWAY_CHANNEL=0
+axis_product_launch_prep || exit 2
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
 [ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 
@@ -29,8 +34,6 @@ export AUDIT_DB=$D/audit.db
 export AXIS_STATE_ROOT=$D/state
 export AXIS_USER=test AXIS_TENANT=t
 export AXIS_SESSION=claude-e2e-root
-
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
 
 cat > "$D/.mcp.json" <<JSON
 {"mcpServers":{"axis":{"command":"node","args":["$ROOTDIR/gateway/tool_plane/server.js"]}}}
@@ -62,8 +65,9 @@ run_claude() {  # $1=lease $2=envelope $3=prompt
   local lease="$1" env="$2" prompt="$3"
   AXIS_LEASE_ID="$lease" AXIS_PARENT_LEASE_ID="$ROOT" AXIS_CAMPAIGN_ID="$ROOT" AXIS_ENVELOPE="$env" \
   AXIS_SESSION="claude-e2e-$env" \
-  timeout 200 claude -p "$prompt" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
-    --allowedTools "mcp__axis__run" --disallowedTools "$GATE" \
+  timeout 200 bash "$HERE/wrap_agent_axis.sh" claude -p "$prompt" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
+    "${AXIS_ISOLATION[@]}" \
+    --allowedTools "$AXIS_ALLOWED_TOOLS" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
     --mcp-config "$D/.mcp.json" --permission-mode acceptEdits 2>&1 | tail -8
 }
 

@@ -8,6 +8,7 @@ members = [
     "crates/sandbox-protocol",
     "crates/sandbox-runner",
     "crates/sandbox-helper",
+    "crates/axis-channel",
 ]
 
 [workspace.package]
@@ -18,7 +19,8 @@ license = "MIT"
 publish = false
 
 [workspace.lints.rust]
-# deny, not forbid: the runner wraps openat2's RawFd. No other crate uses unsafe.
+# deny, not forbid: the runner wraps openat2's RawFd; axis-channel uses
+# SCM_RIGHTS and AF_VSOCK. No other crate uses unsafe.
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

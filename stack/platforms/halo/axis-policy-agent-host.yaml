@@ -1,0 +1,69 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+version: 1
+name: coding-agent-host
+
+# Parent wrap for the Claude CLI process tree. Containment, not authority.
+# Gateway-only network: the wrapped process may reach 127.0.0.1:13400 and
+# nowhere else. Not github.com. Not package repositories. Not ~/.claude
+# (product launches use a sealed CLAUDE_CONFIG_DIR under {tmpdir}).
+#
+# This is not a replacement for per-call axis run. The MCP connector still
+# sandboxes each run with the child policy. Nested Landlock is an
+# intersection: {workspace} and {tmpdir} stay on the parent so mcp__axis__run
+# can still exec. wrap_agent_axis.sh fails closed if NEST_OK does not print.
+#
+# With GATEWAY_CHANNEL=1 the wrap's connect() to 127.0.0.1:13400 is replaced
+# by a minted unix fd (SCM_RIGHTS). Loopback TCP is not the channel (CWE-291).
+runtime:
+  provider: axis_native
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /etc
+    - /proc
+    - /dev
+    - "~/.nvm"
+    - "~/.local"
+    - "~/halo-toolchain"
+  read_write:
+    - "{workspace}"
+    - "{tmpdir}"
+  deny:
+    - "~/.ssh"
+    - "~/.gnupg"
+    - "~/.aws"
+    - "~/.git-credentials"
+    - "~/.netrc"
+    - "~/.docker/config.json"
+    - "~/.kube/config"
+    - "~/.claude"
+    - "/var/run/docker.sock"
+    - "/run/docker.sock"
+    - "/var/run/containerd/containerd.sock"
+    - "/run/containerd/containerd.sock"
+  compatibility: best_effort
+
+process:
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  blocked_syscalls:
+    - ptrace
+    - mount
+    - bpf
+    - io_uring_setup
+
+network:
+  mode: proxy
+  policies:
+    - name: gateway
+      endpoints:
+        - host: 127.0.0.1
+          port: 13400

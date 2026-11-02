@@ -15,6 +15,7 @@ import { RemoteLedger, verifyBrokerSocket } from "./client.js";
 import { startBrokerProcess as startBroker } from "./test_support.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
+  commitHarnessStart,
   commitLineageStart,
   commitPublishExport,
   commitPublishGrant,
@@ -24,6 +25,7 @@ import {
   freezePublishExport,
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
+import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
 
@@ -116,6 +118,47 @@ test("a receipt is refused for another session, another lease, an unentitled pol
   assert.ok(r2);
   assert.deepEqual(retireLeaseCone(sink, root).sort(), [root, child.lease.lease_id].sort());
   assert.equal((await ask(r2)).error, "lease_not_active");
+});
+
+test("a harness receipt starts one harness, for its session and digest, while its lease lives", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-harness");
+  commitLineageStart(sink, { identity, env: {} });
+  const root = identity.lineage.lease_id;
+  const digest = harnessDigest({ argv: ["/harness/bin/claude"], cwd: "/home/harness" });
+  const issued = commitHarnessStart(sink, { identity, harness_sha256: digest });
+  assert.equal(issued.ok, true, issued.reason);
+  assert.match(issued.command_id, /^harness:s-harness:/);
+  const ask = (over = {}) =>
+    b.helper({ op: "harness.redeem", command_id: issued.command_id, session: "s-harness", harness_sha256: digest, ...over });
+
+  assert.equal((await ask({ session: "s-other" })).error, "wrong_session");
+  assert.equal((await ask({ harness_sha256: harnessDigest({ argv: ["/bin/sh"] }) })).error, "harness_mismatch");
+  // A harness receipt is not a run receipt, nor a run receipt a harness one.
+  const asRun = { op: "receipt.redeem", command_id: issued.command_id, session: "s-harness", lease_id: root, policy_sha256: READONLY };
+  assert.equal((await b.helper(asRun)).error, "invalid_receipt");
+  assert.equal((await ask({ command_id: admit(sink, identity, 0).receipt.command_id })).error, "invalid_receipt");
+  assert.equal((await b.gateway({ op: "harness.redeem" })).error, "op_not_allowed");
+  assert.equal((await b.helper({ op: "commitHarnessStart" })).error, "op_not_allowed");
+  assert.equal((await b.gateway({ op: "emit", event: { event: "axis.harness.redeemed", time: 1 } })).error, "broker_event");
+
+  const first = await ask();
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.lease_id, root);
+  assert.equal((await ask()).error, "receipt_spent");
+
+  // Revoked: an unspent receipt is refused, and no new one is issued.
+  const pending = commitHarnessStart(sink, { identity, harness_sha256: digest });
+  assert.equal(pending.ok, true);
+  retireLeaseCone(sink, root);
+  assert.equal((await ask({ command_id: pending.command_id })).error, "lease_not_active");
+  assert.equal(commitHarnessStart(sink, { identity, harness_sha256: digest }).ok, false);
+
+  const db = b.db();
+  const events = db.prepare("SELECT event FROM events WHERE event LIKE 'axis.harness.%' ORDER BY id").all().map((r) => r.event);
+  assert.deepEqual(events, ["axis.harness.intent", "axis.harness.redeemed", "axis.harness.intent"]);
+  db.close();
 });
 
 test("each socket answers only its own principal's operations", async (t) => {

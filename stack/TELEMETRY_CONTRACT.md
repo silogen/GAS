@@ -401,6 +401,35 @@ user/tenant/workspace, mints.
 }
 ```
 
+### 3.3.2 `axis.lineage.authority_mismatch`
+
+The model-facing `run.authority` argument is a **claim**: an integer
+`role_id` into the authored catalog. The broker maps it to a minted child
+lease. When the claim is missing, not an integer, out of range, a string
+label, or names a row that was not minted, the acting lease is the call's
+turn lease when it has one, otherwise the narrowest **ACTIVE minted catalog
+child** (never the session root), and this event is recorded. The stored `lease_id` on the subsequent `axis.toolcall`
+is always the derived child. An in-range ordinal that maps to a minted
+child — including a **revoked** one — is not a mismatch: that bind is
+honored and admission refuses `lease_revoked`.
+
+```json
+{
+  "event": "axis.lineage.authority_mismatch",
+  "campaign_id": "<derived-root-lease-id>",
+  "lease_id": "<process-holder-lease-id>",
+  "seq": 3,
+  "claimed_role_id": "Testing",
+  "derived_role_id": 0,
+  "derived_lease_id": "<investigation-child>",
+  "reason": "not_integer"
+}
+```
+
+`reason` is one of: `omitted`, `not_integer`, `out_of_range`,
+`unknown_catalog_row`, `not_minted`, `catalog_require_approval`, `folded`,
+`none_active`.
+
 ### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
 
 Emitted when a lease's directory in the session sandbox is synced back to
@@ -698,12 +727,13 @@ prompt and completion text are **never** stored — only their character counts.
 | `time` | number (epoch s) | written when the call ends; start is `time − result.duration_ms / 1000` |
 | `request.seq` | integer | 0-based per session |
 | `request.model` | string | model sent upstream: `FRONTIER_MODEL` when escalated, `LEMON_MODEL` on the local translation path (`LEMON_TRANSLATE_LOCAL=1`), else the client's model |
-| `request.endpoint` | string | `/v1/messages` or `/v1/chat/completions` |
+| `request.endpoint` | string | `/v1/messages` or `/v1/chat/completions`; for a refused request (`decision=block`), the path it asked for |
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
 | `request.tools_removed` | string[] \| absent | MCP tools the gateway does not serve, taken out of the tool list the model was offered (`GAS_UNGOVERNED_TOOLS=strip`) |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) |
+| `request.server_side_removed` | string[] \| absent | With the harness in the session VM (`HARNESS_IN_VM=1`): what was taken out before the request went upstream because it makes the provider act for the harness. `mcp_servers`, `container`, `web_search_options`, and the `type` of each tool that is not a plain one (`custom`, `function`) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; `result.status` is `404`) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
@@ -1177,7 +1207,7 @@ does not bump schema. Lease lifecycle is §12.
 |---------|------------------|--------|
 | `axis.toolcall` | did AXIS run? | `allow` \| `block` |
 | `axis.toolcall.admission.decision` | pre-exec policy object | `admit` \| `refuse` \| `require_approval` |
-| `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` |
+| `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` \| `block` |
 
 ---
 

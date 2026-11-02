@@ -48,7 +48,7 @@ import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./tr
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
-import { ingressConfig, stripUngovernedTools } from "../../shared/ingress.js";
+import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
 import { isProduction } from "../../shared/gas_profile.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 
@@ -78,6 +78,7 @@ function parseJsonEnv(v) {
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
+ *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -90,6 +91,7 @@ export function createInferenceProxy({
   onAuditedRequest = null,
   lineageOf = null,
   harnessOf = null,
+  harnessInVm = false,
 } = {}) {
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
@@ -179,6 +181,8 @@ export function createInferenceProxy({
 
   const MESSAGE_PATHS = ["/v1/messages", "/v1/chat/completions"];
   const isMessageEndpoint = (url) => MESSAGE_PATHS.some((p) => url.split("?")[0].endsWith(p));
+  const isCountTokens = (req, url) => req.method === "POST" && url.split("?")[0].endsWith("/v1/messages/count_tokens");
+  const isRootCheck = (req, url) => (req.method === "GET" || req.method === "HEAD") && url.split("?")[0] === "/";
 
   function readBody(req) {
     return new Promise((resolve, reject) => {
@@ -213,6 +217,17 @@ export function createInferenceProxy({
     const audited = req.method === "POST" && isMessageEndpoint(url);
 
     if (!audited) {
+      // Claude Code checks the base URL's root before its first message and
+      // does not start on a refusal: the gateway answers it, Lemonade never sees it.
+      if (harnessInVm && isRootCheck(req, url)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(req.method === "HEAD" ? undefined : "{}");
+        return;
+      }
+      if (harnessInVm && !isCountTokens(req, url)) {
+        await refuseOffChannel(res, url);
+        return;
+      }
       await proxyPassthrough(req, res, url, bodyBuf);
       return;
     }
@@ -240,7 +255,8 @@ export function createInferenceProxy({
     // servers reach it only through the gateway's own tools.
     let forwardBuf = bodyBuf;
     const toolsRemoved = ingressCfg.stripUngoverned && reqBody ? stripUngovernedTools(reqBody, ingressCfg.mcpServerName) : [];
-    if (toolsRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+    const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
+    if (toolsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
 
     // Tool results are screened before the turn is classified or the request
     // routed: a result that taints narrows the session first, and a withheld
@@ -356,6 +372,7 @@ export function createInferenceProxy({
         gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
         lineage: requestLineage(),
         toolsRemoved,
+        serverSideRemoved,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -424,7 +441,27 @@ export function createInferenceProxy({
       routing: routed, trace, gpu,
       lineage: requestLineage(),
       toolsRemoved,
+      serverSideRemoved,
     });
+  }
+
+  // Lemonade's admin API (pull, delete, load, unload, install) would act on the
+  // host for the harness: the session channel carries message requests only.
+  async function refuseOffChannel(res, url) {
+    await ensureStarted();
+    emitLlmRequest({
+      identity, seq: identity.nextSeq(),
+      model: "unknown", endpoint: url.split("?")[0], stream: false,
+      messages: null, promptChars: null, decision: "block",
+      result: { status: 404, durationMs: 0 },
+      routing: { enabled: false, reachable: false, tier: "local", upstream: null },
+      trace: traceState.ensure(), gpu: null, lineage: requestLineage(),
+    });
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      type: "error",
+      error: { type: "not_found_error", message: "the session channel carries message requests only" },
+    }));
   }
 
   async function streamAndCollect(upstream, res) {

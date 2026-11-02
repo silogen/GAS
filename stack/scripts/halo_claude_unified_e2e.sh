@@ -12,6 +12,11 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
+# shellcheck source=./tool_gating.env.sh
+source "$HERE/tool_gating.env.sh"
+export HARNESS_IN_VM=0
+export GATEWAY_CHANNEL=0
+axis_product_launch_prep || exit 2
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
 [ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 
@@ -25,8 +30,6 @@ export AXIS_SESSION=unified-sess
 export AXIS_USER=test AXIS_TENANT=t
 export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1
-
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
 
 # --- start the UNIFIED gateway: full inference pipeline + /mcp tools ---
 # The AMD gateway is the frontier upstream (force-frontier so the proxy attaches
@@ -55,8 +58,9 @@ cat > "$D/.mcp.json" <<JSON
 JSON
 
 run_turn() {
-  timeout 200 claude -p "$1" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
-    --allowedTools "mcp__axis__run" --disallowedTools "$GATE" \
+  timeout 200 bash "$HERE/wrap_agent_axis.sh" claude -p "$1" ${CLAUDE_MODEL:+--model "$CLAUDE_MODEL"} \
+    "${AXIS_ISOLATION[@]}" \
+    --allowedTools "$AXIS_ALLOWED_TOOLS" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
     --mcp-config "$D/.mcp.json" 2>&1 | tail -4
 }
 
@@ -68,7 +72,7 @@ run_turn "Run a local build step: use the run tool (your only tool) to execute a
 
 echo "=== VERIFY ==="
 # the unified daemon mints its root in-process; find it from the leases table
-ROOT=$(AUDIT_DB="$AUDIT_DB" node -e '
+ROOT=$(cd "$ROOTDIR" && AUDIT_DB="$AUDIT_DB" node -e '
 import("better-sqlite3").then(({default:D})=>{const db=new D(process.env.AUDIT_DB,{readonly:true});
 const r=db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL LIMIT 1").get();
 process.stdout.write(r?r.lease_id:""); db.close();});' 2>/dev/null)

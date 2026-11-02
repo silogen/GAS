@@ -10,7 +10,8 @@
 //                   gateway/tool_plane/broker.js (lineage start, run admit and
 //                   receipt, turn and catalog children, retire, publish
 //                   export, grant and consume).
-//   helper socket   the sandbox helper redeems a run receipt before each exec.
+//   helper socket   the sandbox helper redeems a run receipt before each exec,
+//                   and a harness receipt before it starts the harness.
 //   proxy socket    the credential proxy and the file hop check a ticket or
 //                   an apply against live STATE.
 //
@@ -33,7 +34,7 @@ import { isProduction } from "../shared/gas_profile.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
 import { envFlag } from "../gateway/tool_plane/disposition.js";
-import { DEFAULT_RECEIPT_TTL_S, checkFileGrant, checkTicket, liveLease, redeemReceipt } from "./checks.js";
+import { DEFAULT_RECEIPT_TTL_S, checkFileGrant, checkTicket, liveLease, redeemHarness, redeemReceipt } from "./checks.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
@@ -155,6 +156,13 @@ export async function startBroker({
       });
       return { ok: true, result, identity: identityPatch(identity) };
     },
+    commitHarnessStart: ({ identity: wire, harness_sha256 }) => ({
+      ok: true,
+      result: writers.commitHarnessStart(sink, {
+        identity: identityFromWire(wire),
+        harness_sha256: str(harness_sha256),
+      }),
+    }),
     commitTurnChild: ({ args = {} }) => ({
       ok: true,
       result: writers.commitTurnChild(sink, {
@@ -224,6 +232,11 @@ export async function startBroker({
       return out.ok
         ? { ok: true, lease_id: out.lease_id, envelope: out.envelope, policy_digest: out.policy_digest }
         : { ok: false, error: out.reason };
+    },
+    "harness.redeem": (msg) => {
+      const out = redeemHarness(sink, msg, { ttlS: receiptTtlS });
+      if (!out.ok) log(`harness receipt ${str(msg.command_id) ?? "?"} refused: ${out.reason}`);
+      return out.ok ? { ok: true, lease_id: out.lease_id } : { ok: false, error: out.reason };
     },
   };
 

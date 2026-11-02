@@ -7,13 +7,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-import { createUnifiedGateway } from "./unified_server.js";
+import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
@@ -145,6 +146,108 @@ test("unified: a turn that rebinds the session mid-call neither changes the call
     assert.equal(out.event.lease_id, "L103", "the call keeps the lease it started with");
     assert.equal(gw.identity.lineage.lease_id, "L-NEXT-TURN", "the call's catalog bind does not undo the new turn");
     assert.equal(gw.identity.lineage.envelope, "ReadOnly");
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HARNESS_IN_VM session channel ignores guest authority; lease socket forces bind", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-lease-ch-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "lease-channel",
+    AXIS_USER: "alice",
+    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_CATALOG: CATALOG,
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+    LEMON_CLASSIFY: "off",
+    HARNESS_IN_VM: "1",
+    GAS_POLICY_AUTHORITY: "none",
+  };
+  const gw = createUnifiedGateway({ env, exec: okExec });
+  try {
+    await gw.ensureSession();
+    const forged = await gw.runTool("echo SESSION_CLAIM", undefined, null, 1);
+    assert.equal(forged.ran, true);
+    assert.equal(forged.event.lease_id, "L102", "session socket must not honor guest Testing ordinal");
+    const testing = await gw.runTool("echo ON_L103", undefined, null, 0, "L103");
+    assert.equal(testing.ran, true);
+    assert.equal(testing.event.lease_id, "L103");
+    const missing = await gw.runTool("echo NOPE", undefined, null, 1, "L999");
+    assert.equal(missing.ran, false);
+    assert.equal(missing.event.block_reason, "unknown_lease");
+    if (process.platform !== "win32") {
+      const ch = join(dir, "channel");
+      mkdirSync(ch, { recursive: true, mode: 0o700 });
+      await gw.bindLeaseChannels(ch);
+      assert.equal(existsSync(leaseChannelSock(ch, "L102")), true);
+      assert.equal(existsSync(leaseChannelSock(ch, "L103")), true);
+    }
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("in-flight Testing finishes after revoke; next admit is lease_revoked (not a stop button)", { timeout: 15_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-inflight-"));
+  let releaseExec;
+  const started = new Promise((resolve) => {
+    releaseExec = resolve;
+  });
+  const delayedExec = async () => {
+    releaseExec();
+    await new Promise((r) => setTimeout(r, 400));
+    return {
+      code: 0,
+      stdout: "INFLIGHT_DONE",
+      stderr: "",
+      stderrRaw: "",
+      stdoutRaw: "INFLIGHT_DONE",
+      timedOut: false,
+      durationMs: 400,
+    };
+  };
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "inflight-revoke",
+    AXIS_USER: "alice",
+    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_CATALOG: CATALOG,
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+    LEMON_CLASSIFY: "off",
+    GAS_POLICY_AUTHORITY: "none",
+  };
+  const gw = createUnifiedGateway({ env, exec: delayedExec });
+  try {
+    await gw.ensureSession();
+    const running = gw.runTool("sleep-inflight", undefined, null, 1);
+    await started;
+    const revoked = gw.sink.applyLeaseCommand({
+      command_id: "revoke:L103:inflight",
+      op: LEASE_OP.revoke,
+      lease_id: "L103",
+    });
+    assert.equal(revoked.ok, true);
+    const inflight = await running;
+    assert.equal(inflight.ran, true, "in-flight AXIS must finish after revoke");
+    assert.equal(inflight.event.lease_id, "L103");
+    assert.equal(inflight.event.block_reason, null);
+
+    const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 1);
+    assert.equal(after.ran, false);
+    assert.equal(after.event.block_reason, "lease_revoked");
+
+    const sibling = await gw.runTool("echo SIBLING_OK", undefined, null, 0);
+    assert.equal(sibling.ran, true);
+    assert.equal(sibling.event.lease_id, "L102");
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });

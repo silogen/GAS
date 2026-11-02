@@ -221,6 +221,7 @@ export function buildLlmRequest({
   lineage,
   harness = null,
   toolsRemoved = [],
+  serverSideRemoved = [],
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -265,6 +266,7 @@ export function buildLlmRequest({
       messages: messages ?? null,
       prompt_chars: promptChars ?? null,
       ...(toolsRemoved.length ? { tools_removed: toolsRemoved } : {}),
+      ...(serverSideRemoved.length ? { server_side_removed: serverSideRemoved } : {}),
     },
     decision,
     routing: routingBlock(routing),

@@ -166,6 +166,11 @@ export class BrokerRemote {
     return r.result;
   }
 
+  commitHarnessStart({ identity, harness_sha256 } = {}) {
+    const r = this.#write("commitHarnessStart", { identity: identityToWire(identity), harness_sha256 });
+    return r?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable, command_id: null };
+  }
+
   commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {

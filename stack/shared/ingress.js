@@ -155,6 +155,26 @@ export function stripUngovernedTools(body, serverName = "axis") {
   return removed;
 }
 
+// What makes the provider act for the client instead of answering it: connect
+// to an MCP server, run code in a container, search or fetch the web. A tool
+// that is not a plain one (Anthropic `custom`, OpenAI `function`) is a server tool.
+const SERVER_SIDE_FIELDS = ["mcp_servers", "container", "web_search_options"];
+const PLAIN_TOOL_TYPES = new Set([undefined, "custom", "function"]);
+
+export function stripServerSide(body) {
+  if (!body || typeof body !== "object") return [];
+  const removed = SERVER_SIDE_FIELDS.filter((field) => body[field] !== undefined);
+  for (const field of removed) delete body[field];
+  if (Array.isArray(body.tools)) {
+    const server = body.tools.filter((t) => t && typeof t === "object" && !PLAIN_TOOL_TYPES.has(t.type));
+    if (server.length) {
+      body.tools = body.tools.filter((t) => !server.includes(t));
+      removed.push(...server.map((t) => String(t.type)));
+    }
+  }
+  return removed;
+}
+
 export function ingressDigest(text) {
   return `sha256:${createHash("sha256").update(String(text ?? ""), "utf8").digest("hex")}`;
 }

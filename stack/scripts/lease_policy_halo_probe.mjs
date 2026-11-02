@@ -547,6 +547,8 @@ async function startGateway(name, extraEnv) {
     LEMON_CLASSIFY: "off",
     AXIS_POLICY: NATIVE,
     GATEWAY_PORT: "0",
+    HARNESS_IN_VM: "0",
+    GATEWAY_CHANNEL: "0",
     ...extraEnv,
   });
   const child = spawn(process.execPath, [SERVER], { env, stdio: ["ignore", "ignore", "pipe"] });

@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Host-side control of the already-booted session sandbox (exec / startHarness).
+
+import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
+
+const sock = process.env.SANDBOX_SOCKET;
+if (!sock) {
+  console.error("SANDBOX_SOCKET is required");
+  process.exit(2);
+}
+
+const [op, ...rest] = process.argv.slice(2);
+const listed = await controlRequest(sock, { operation: "list" });
+if (op === "list") {
+  console.log(JSON.stringify(listed));
+  process.exit(0);
+}
+const handle = listed.handles?.[0];
+if (!handle) {
+  console.error("no sandbox");
+  process.exit(1);
+}
+const sandbox_id = handle.sandbox_id;
+
+if (op === "exec") {
+  const command = rest.join(" ");
+  const cwd = process.env.GUEST_CWD || undefined;
+  const body = await controlRequest(
+    sock,
+    {
+      operation: "exec",
+      spec: {
+        sandbox_id,
+        argv: ["bash", "-c", command],
+        timeout_ms: Number(process.env.GUEST_TIMEOUT_MS || 30_000),
+        env: {},
+        ...(cwd ? { cwd } : {}),
+      },
+    },
+    { timeoutMs: Number(process.env.GUEST_TIMEOUT_MS || 30_000) + 15_000 },
+  );
+  const r = body.result;
+  process.stdout.write(r.stdout || "");
+  process.stderr.write(r.stderr || "");
+  process.exit(r.exit_code === 0 ? 0 : r.exit_code || 1);
+}
+
+if (op === "harness") {
+  const wait = process.env.HARNESS_WAIT === "1" || rest.includes("messages-probe") || rest.includes("connect-probe");
+  const body = await controlRequest(
+    sock,
+    {
+      operation: "start_harness",
+      spec: {
+        sandbox_id,
+        argv: rest,
+        cwd: process.env.HARNESS_CWD || "/home/harness",
+        env: {
+          ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
+          HOME: "/home/harness",
+          CLAUDE_CONFIG_DIR: "/home/harness/.claude",
+          PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
+        },
+        wait,
+        timeout_ms: wait ? Number(process.env.HARNESS_TIMEOUT_MS || 30_000) : 0,
+      },
+    },
+    { timeoutMs: wait ? Number(process.env.HARNESS_TIMEOUT_MS || 30_000) + 15_000 : 30_000 },
+  );
+  const r = body.result;
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
+  if (wait) process.exit(r.exit_code === 0 ? 0 : r.exit_code || 1);
+  console.error(`harness pid=${r.pid} uid=${r.uid}`);
+  process.exit(0);
+}
+
+console.error("usage: guest_sandbox_ctl.mjs list|exec <cmd>|harness <argv...>");
+process.exit(2);

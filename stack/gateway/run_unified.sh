@@ -72,6 +72,12 @@
 #                                          for a CPU-only local model whose prefill
 #                                          outlasts 5 min (needs optional `undici`)
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
+#   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
+#                                          :13400. Set 0 to keep TCP (older Halo e2e).
+#   HARNESS_IN_VM         1                startHarness in the session VM
+#                                          (needs GATEWAY_CHANNEL=1 and SANDBOX_SOCKET).
+#                                          wrap_agent_axis.sh is not this launch.
+#                                          Set 0 for the host-harness path.
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
 #                                          mcp.json Authorization header
@@ -83,6 +89,19 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
 
 export GATEWAY_PORT="${GATEWAY_PORT:-13400}"
+# Product default is Stage 3. Explicit 0 keeps the host-harness path.
+case "${HARNESS_IN_VM:-}" in
+  0 | false | off | no) ;;
+  *)
+    export HARNESS_IN_VM="${HARNESS_IN_VM:-1}"
+    case "${GATEWAY_CHANNEL:-}" in
+      0 | false | off | no) ;;
+      *) export GATEWAY_CHANNEL="${GATEWAY_CHANNEL:-1}" ;;
+    esac
+    export SANDBOX_PROFILE="${SANDBOX_PROFILE:-high_assurance}"
+    export SANDBOX_PREWARM="${SANDBOX_PREWARM:-1}"
+    ;;
+esac
 export AXIS_POLICY_DIR="${AXIS_POLICY_DIR:-$stack/platforms/halo}"
 export AXIS_POLICY="${AXIS_POLICY:-$AXIS_POLICY_DIR/axis-policy-readonly.yaml}"
 export AXIS_CATALOG="${AXIS_CATALOG:-$stack/catalog/deskside.catalog.json}"

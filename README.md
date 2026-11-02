@@ -44,6 +44,7 @@ is [`stack/TELEMETRY_CONTRACT.md`](./stack/TELEMETRY_CONTRACT.md).
 | [DefenseClaw hook](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook) | Records DefenseClaw's verdict beside each Claude Code tool call. |
 | [Session microVM](./stack/isolation_sandbox/README.md) | One Firecracker microVM per agent session, AXIS enforcing inside. |
 | [Threat model](./THREAT_MODEL.md) | Why every tool call is isolated, not only every session: assets, adversaries, controls, residual risks. |
+| [HARDWIRE](./stack/HARDWIRE.md) | Product launch: sealed `CLAUDE_CONFIG_DIR`, wrap-absent fail-closed, vsock bind. |
 | [Splunk shipper](./stack/TELEMETRY_CONTRACT.md#14-splunk-a-witness-copy-of-the-ledger) | Copies the ledger to Splunk HEC. |
 | [Agent integrations](./tests/agent_harness_integrations/README.md) | Claude Code and gaia on real tasks, end to end. |
 | Benchmarks | [Isolation latency](./experiments/latency_bench/README.md), [router tokenomics](./experiments/tokenomics_tau_bench/README.md), [GPU telemetry](./experiments/gpu_telemetry/README.md), [session replay](./experiments/session_replay/README.md). |

@@ -51,6 +51,7 @@ import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
   createSessionSandbox,
+  harnessDigest,
   SandboxError,
 } from "../../isolation_sandbox/client/isolation_sandbox.js";
 
@@ -114,13 +115,18 @@ export function treeFingerprint(dir) {
  * Deployment profile from SANDBOX_PROFILE. Unset or "standard": sandboxes of
  * any backend, host AXIS without SANDBOX_SOCKET. "high_assurance", or any
  * value not understood: microVM sandboxes only, nothing else runs. Windows
- * has no host AXIS, so it is always high_assurance.
+ * has no host AXIS, so it is always high_assurance. microvmBackend is the one
+ * backend high_assurance accepts: OpenVMM on Windows, Firecracker elsewhere.
  */
 export function sandboxProfile(env, platform = process.platform) {
   const value = env.SANDBOX_PROFILE || "standard";
-  if (platform === "win32") return { name: "high_assurance", requireAssurance: "high", hostFallback: false };
+  if (platform === "win32") {
+    return { name: "high_assurance", requireAssurance: "high", microvmBackend: "openvmm", hostFallback: false };
+  }
   if (value === "standard") return { name: value, requireAssurance: null, hostFallback: true };
-  return { name: "high_assurance", requireAssurance: "high", hostFallback: false, requested: value };
+  return {
+    name: "high_assurance", requireAssurance: "high", microvmBackend: "firecracker", hostFallback: false, requested: value,
+  };
 }
 
 /** A lease's limits as the sandbox protocol's CallLimits; null without. */
@@ -161,7 +167,63 @@ function readOnlyPolicyPath(env) {
 /** SANDBOX_SOCKET / SANDBOX_PROFILE / SANDBOX_SYNC wiring shared by the stdio
  *  connector and the unified gateway. The helper's workspace_roots must
  *  include the state root. */
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed }) {
+export function envFlagOn(value) {
+  return /^(1|true|on|yes)$/i.test(String(value || "").trim());
+}
+
+/** Guest harness launch for `HARNESS_IN_VM=1`. `HARNESS_ARGV` is what the VM
+ *  starts as uid 10000: the RO-drive `claude` (scripts/tool_gating.env.sh
+ *  axis_guest_claude_argv), or a probe the caller names. There is no default;
+ *  an unnamed harness is refused, not replaced by a probe. MCP is HTTP to the
+ *  same origin; no stdio child. */
+export function harnessLaunchFromEnv(env = process.env) {
+  const raw = String(env.HARNESS_ARGV || "").trim();
+  if (!raw) throw new Error("HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts");
+  let argv;
+  try {
+    argv = JSON.parse(raw);
+  } catch {
+    argv = null;
+  }
+  if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === "string")) {
+    throw new Error("HARNESS_ARGV must be a JSON array of strings");
+  }
+  const wait = envFlagOn(env.HARNESS_WAIT);
+  const token = String(env.GATEWAY_MCP_TOKEN || "").trim();
+  const mcpJson = token
+    ? JSON.stringify({
+        mcpServers: {
+          axis: {
+            type: "http",
+            url: "http://127.0.0.1:13400/mcp",
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        },
+      })
+    : undefined;
+  return {
+    argv,
+    wait,
+    timeoutMs: wait ? Number(env.HARNESS_TIMEOUT_MS || 30_000) : 0,
+    cwd: String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness",
+    env: {
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
+      // Claude -p will not send /v1/messages without a key. This is not
+      // frontier authority: the host gateway stamps FRONTIER_AUTH on escalate.
+      ANTHROPIC_API_KEY: "sk-ant-guest-proxy",
+      CLAUDE_CONFIG_DIR: "/home/harness/.claude",
+      HOME: "/home/harness",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
+      CI: "1",
+      PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
+    },
+    mcpJson,
+  };
+}
+
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -169,6 +231,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   if (!profile.hostFallback && !env.SANDBOX_SOCKET) {
     log("SANDBOX_PROFILE=high_assurance without SANDBOX_SOCKET: every run is refused");
   }
+  const harnessInVm = envFlagOn(env.HARNESS_IN_VM);
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
         socketPath: env.SANDBOX_SOCKET,
@@ -177,11 +240,15 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         syncEach: env.SANDBOX_SYNC === "each",
         floorPolicyPath: readOnlyPolicyPath(env),
         requireAssurance: profile.requireAssurance,
+        microvmBackend: profile.microvmBackend,
         idleCloseMs: idleCloseMsFromEnv(env),
         requireReceipts: isProduction(env),
         log,
         onRelease,
         onSyncFailed,
+        harnessInVm,
+        harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env) : null,
+        authorizeHarness,
       })
     : null;
   return { profile, executor };
@@ -215,14 +282,16 @@ export class SessionSandboxExecutor {
    * @param {{ socketPath: string, sessionId: string, stateRoot: string,
    *   syncEach?: boolean, create?: typeof createSessionSandbox,
    *   readPolicy?: (path: string) => string, log?: (...a: unknown[]) => void,
-   *   requireAssurance?: string | null, idleCloseMs?: number, requireReceipts?: boolean,
+   *   requireAssurance?: string | null, microvmBackend?: string, idleCloseMs?: number,
+   *   requireReceipts?: boolean,
    *   onRelease?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, synced: any, syncError: string | null }) => void,
    *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, syncError: string }) => void }} opts
    *   synced is the helper's sync-back result, null when the directory did not
    *   reach the host; syncError then says why. requireReceipts refuses a helper
-   *   that does not redeem receipts with the broker.
+   *   that does not redeem receipts with the broker. authorizeHarness(digest)
+   *   asks the broker for the harness receipt ({ ok, reason, command_id }).
    */
   constructor({
     socketPath,
@@ -234,10 +303,14 @@ export class SessionSandboxExecutor {
     readPolicy = (path) => readFileSync(path, "utf8"),
     log = () => {},
     requireAssurance = null,
+    microvmBackend = "firecracker",
     idleCloseMs = 0,
     requireReceipts = false,
     onRelease = () => {},
     onSyncFailed = () => {},
+    harnessInVm = false,
+    harnessLaunch = null,
+    authorizeHarness = null,
   }) {
     this.socketPath = socketPath;
     this.sessionId = sessionId;
@@ -248,10 +321,14 @@ export class SessionSandboxExecutor {
     this.readPolicy = readPolicy;
     this.log = log;
     this.requireAssurance = requireAssurance;
+    this.microvmBackend = microvmBackend;
     this.idleCloseMs = idleCloseMs;
     this.requireReceipts = requireReceipts;
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
+    this.harnessInVm = harnessInVm;
+    this.harnessLaunch = harnessLaunch;
+    this.authorizeHarness = authorizeHarness;
     /** @type {Promise<any> | null} */
     this.ready = null;
     /** @type {Map<string, { dir: string, inboxSeen: string }>} leases imported into the sandbox */
@@ -378,6 +455,7 @@ export class SessionSandboxExecutor {
     } catch (e) {
       this.ready = null;
       this.log(`session sandbox prewarm failed: ${e.message}`);
+      if (this.harnessInVm) throw e;
       return null;
     }
   }
@@ -680,7 +758,17 @@ export class SessionSandboxExecutor {
         sessionId: this.sessionId,
         workspaceSource: this.stateRoot,
         emptyWorkspace: true,
-      }).then((sandbox) => this.#checkAssurance(sandbox));
+      }).then(async (sandbox) => {
+        const checked = await this.#checkAssurance(sandbox);
+        if (this.harnessInVm) {
+          this.log("starting guest harness (uid 10000, no AXIS wrap)");
+          // Detach: a wait=true probe inside ensureSession deadlocks on /v1/messages.
+          const launch = { ...(this.harnessLaunch || harnessLaunchFromEnv()), wait: false, timeoutMs: 0 };
+          const receipt = await this.#harnessReceipt(checked, launch);
+          await checked.startHarness({ ...launch, receipt });
+        }
+        return checked;
+      });
       this.ready.then(
         (sandbox) => {
           const info = sandbox.bindInfo();
@@ -695,12 +783,27 @@ export class SessionSandboxExecutor {
     return this.ready;
   }
 
+  /** The broker's receipt for this harness start. A broker refusal stops the
+   *  start; so does a helper that redeems receipts when there is none. Only a
+   *  helper without a broker, with no ledger to ask, starts without one. */
+  async #harnessReceipt(sandbox, launch) {
+    const redeems = sandbox.bindInfo().receipts === true;
+    const answer = this.authorizeHarness ? await this.authorizeHarness(harnessDigest(launch)) : null;
+    if (answer?.ok && answer.command_id) return answer.command_id;
+    if (!redeems && (!answer || answer.reason === "store_unavailable")) return null;
+    await sandbox.close().catch(() => {});
+    throw new SandboxError("rejected", `no broker receipt for the harness: ${answer?.reason ?? "no broker to ask"}`);
+  }
+
   async #checkAssurance(sandbox) {
     if (!this.requireAssurance && !this.requireReceipts) return sandbox;
     const info = sandbox.bindInfo();
     let refusal = null;
     if (this.requireAssurance && info.assurance !== this.requireAssurance) {
       refusal = `backend ${info.backend} (assurance ${info.assurance ?? "unknown"}) is not ${this.requireAssurance}`;
+    } else if (this.requireAssurance === "high" && info.backend !== this.microvmBackend) {
+      // Host attributes backend/assurance. A guest Hello cannot raise oci to high.
+      refusal = `guest cannot raise assurance: backend ${info.backend} is not ${this.microvmBackend}`;
     } else if (this.requireAssurance && info.enforcing !== true) {
       refusal = `backend ${info.backend} does not report AXIS enforcing`;
     } else if (this.requireReceipts && info.receipts !== true) {

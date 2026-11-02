@@ -12,7 +12,8 @@
 # snapshots this VM once the runner reports ready, and the runner of each
 # restored clone runs sandbox-attach itself.
 #
-# Drives (order fixed by sandbox-helper): vda rootfs (ro), vdb workspace, vdc token.
+# Drives (order fixed by sandbox-helper): vda rootfs (ro), vdb workspace,
+# vdc token, vdd harness (ro).
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -41,6 +42,9 @@ case " $(cat /proc/cmdline) " in
         # are polled out and keep working.
         exec 1>/dev/kmsg 2>&1 ;;
     *)
+        # lo first: guest-proxy in sandbox-attach binds 127.0.0.1:13400.
+        ip link set lo up 2>/dev/null || true
+        hostname session-sandbox
         /sbin/sandbox-attach ;;
 esac
 
@@ -51,5 +55,8 @@ hostname session-sandbox
 # sandbox-protocol; the helper listens on and formats the workspace for them.
 export SANDBOX_RUNNER_TRANSPORT=vsock:2:10240
 export SANDBOX_RUNNER_TOOL_USER=10001:10001
+export SANDBOX_RUNNER_HARNESS_USER=10000:10000
+export SANDBOX_RUNNER_HARNESS_HOME=/home/harness
+export SANDBOX_RUNNER_HARNESS_ROOT=/harness
 export SANDBOX_RUNNER_CANARY=/var/lib/session-sandbox/canary
 exec /usr/local/bin/sandbox-runner

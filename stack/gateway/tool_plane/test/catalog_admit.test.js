@@ -16,7 +16,7 @@ import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
-import { proposerView, questionsFromCatalog } from "../../../shared/catalog.js";
+import { proposerView, questionsFromCatalog, assertCatalog } from "../../../shared/catalog.js";
 import {
   capMintToEnvelope,
   decideBroker,
@@ -44,6 +44,25 @@ async function loadFixtures() {
   return { catalog, jev };
 }
 
+test("assertCatalog requires dense role_id ordinals", () => {
+  assert.throws(
+    () =>
+      assertCatalog({
+        rows: [
+          {
+            label: "Investigation",
+            description: "x",
+            envelope: "ReadOnly",
+            authority_boundary: true,
+            approval: "allow",
+            egress: [],
+          },
+        ],
+      }),
+    /role_id/,
+  );
+});
+
 test("proposer sees label names and descriptions only", async () => {
   const { catalog } = await loadFixtures();
   const view = proposerView(catalog);
@@ -55,6 +74,7 @@ test("proposer sees label names and descriptions only", async () => {
   assert.equal(blob.includes("WriteCapable"), false);
   assert.equal(blob.includes("egress"), false);
   assert.equal(blob.includes("github"), false);
+  assert.equal(blob.includes("role_id"), false);
   const questions = questionsFromCatalog(catalog);
   const qblob = JSON.stringify(questions);
   assert.equal(qblob.includes("WriteCapable"), false);

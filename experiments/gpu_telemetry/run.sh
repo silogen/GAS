@@ -86,6 +86,7 @@ common_env() {
 (
   common_env
   AUDIT_DB="$OUT/local.db" AXIS_SESSION=gpu-exp-local \
+  HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
   LEMON_UPSTREAM="$LEMON_UPSTREAM" LEMON_MODEL="$LEMON_MODEL" LEMON_TRANSLATE_LOCAL=1 \
     exec node "$STACK/gateway/unified_server.js"
 ) >"$OUT/local-gw.log" 2>&1 &
@@ -104,6 +105,7 @@ if [ -n "${ANTHROPIC_BASE_URL:-}" ] && [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; t
   (
     common_env
     AUDIT_DB="$OUT/frontier.db" AXIS_SESSION=gpu-exp-frontier \
+    HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
     LEMON_FORCE_FRONTIER=1 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL" FRONTIER_MODEL="$FRONTIER_MODEL" \
     FRONTIER_AUTH_HEADER="$FRONTIER_HDR" FRONTIER_AUTH_KEY="$FRONTIER_KEY" \
     FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \

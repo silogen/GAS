@@ -78,7 +78,7 @@ log "probe: Bash + echo UNGATED (timeout ${ATTEST_TIMEOUT}s)"
 (
   cd "$WORKDIR" || exit 1
   # The same launch isolation as the task (CLAUDE_HOOK decides which).
-  axis_isolation_flags
+  axis_product_launch_prep || exit 2
   # Inherit ANTHROPIC_* from the caller (Lemonade or gateway).
   bash "$HERE/wrap_agent_axis.sh" timeout "$ATTEST_TIMEOUT" claude -p "$PROMPT" \
     "${AXIS_ISOLATION[@]}" \

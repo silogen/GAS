@@ -110,7 +110,7 @@ pub async fn launch(
     // The runner deletes the token after reading it, before any tool runs.
     write_private(&run.join("token"), request.token.as_bytes())?;
     let listener_path = run.join("runner.sock");
-    let listener = bind_private(&SocketDir::open(&run)?.path("runner.sock"))?;
+    let listener = bind_private(&SocketDir::open(&run)?, "runner.sock")?;
     let console = console_log(dir)?;
 
     let seed = match request.workspace_source {

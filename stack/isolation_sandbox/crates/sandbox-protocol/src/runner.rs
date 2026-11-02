@@ -17,12 +17,27 @@ pub const RUNNER_PROTOCOL_VERSION: u16 = 1;
 /// Guest port the runner dials on the host (vsock CID 2). `guest/sandbox-init`
 /// passes the same port to the runner.
 pub const RUNNER_VSOCK_PORT: u32 = 10_240;
+/// Guest Claude / harness HTTP. Helper splices this vsock to the gateway's
+/// minted unix HTTP socket. Not the runner control port.
+pub const HARNESS_VSOCK_PORT: u32 = 10_241;
 
 /// The unprivileged uid and gid tools run as in the guest; they own the
 /// workspace. `guest/Containerfile`, `guest/sandbox-init` and
 /// `guest/sandbox-attach` use the same ids.
 pub const GUEST_TOOL_UID: u32 = 10_001;
 pub const GUEST_TOOL_GID: u32 = 10_001;
+
+/// Long-lived harness (Claude) in the same guest. Distinct from the tool uid
+/// so `stop_tools` after each AXIS call cannot kill it. Lease directories stay
+/// `GUEST_TOOL_UID:0700`; this uid cannot `open()` them.
+pub const GUEST_HARNESS_UID: u32 = 10_000;
+pub const GUEST_HARNESS_GID: u32 = 10_000;
+/// Read-only harness tree (`vdd`). Node / `claude` live here, never in rootfs.
+pub const GUEST_HARNESS_ROOT: &str = "/harness";
+/// Writable harness home (`CLAUDE_CONFIG_DIR` storage). Not a second route.
+pub const GUEST_HARNESS_HOME: &str = "/home/harness";
+/// Guest-proxy origin the harness must use. Anything else is refused.
+pub const GUEST_HARNESS_BASE_URL: &str = "http://127.0.0.1:13400";
 
 /// What the runner measured about AXIS before accepting any work.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,6 +135,21 @@ pub enum RunnerRequest {
         version: u16,
         request_id: String,
     },
+    /// Spawn as `GUEST_HARNESS_UID` without AXIS. `wait`: run to completion
+    /// (probe / DAC). Otherwise detach (long-lived Claude).
+    StartHarness {
+        version: u16,
+        request_id: String,
+        argv: Vec<String>,
+        cwd: String,
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        wait: bool,
+        #[serde(default)]
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_json: Option<String>,
+    },
 }
 
 impl RunnerRequest {
@@ -129,7 +159,8 @@ impl RunnerRequest {
             Self::Exec { version, .. }
             | Self::Export { version, .. }
             | Self::Import { version, .. }
-            | Self::Shutdown { version, .. } => *version,
+            | Self::Shutdown { version, .. }
+            | Self::StartHarness { version, .. } => *version,
         }
     }
 
@@ -139,7 +170,8 @@ impl RunnerRequest {
             Self::Exec { request_id, .. }
             | Self::Export { request_id, .. }
             | Self::Import { request_id, .. }
-            | Self::Shutdown { request_id, .. } => request_id,
+            | Self::Shutdown { request_id, .. }
+            | Self::StartHarness { request_id, .. } => request_id,
         }
     }
 }
@@ -190,6 +222,19 @@ pub enum RunnerResponse {
         version: u16,
         request_id: String,
     },
+    HarnessStarted {
+        version: u16,
+        request_id: String,
+        pid: i32,
+        uid: u32,
+        waited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        stdout: String,
+        #[serde(default)]
+        stderr: String,
+    },
     Error {
         version: u16,
         request_id: String,
@@ -205,6 +250,7 @@ impl RunnerResponse {
             | Self::ExportReady { request_id, .. }
             | Self::Imported { request_id, .. }
             | Self::Shutdown { request_id, .. }
+            | Self::HarnessStarted { request_id, .. }
             | Self::Error { request_id, .. } => request_id,
         }
     }
@@ -272,6 +318,31 @@ mod tests {
         let back: RunnerProtocolError = serde_json::from_str(&json).unwrap();
         assert_eq!(back.kind, RunnerErrorKind::Rejected);
         assert_eq!(back.message, "export_escape");
+    }
+
+    #[test]
+    fn start_harness_round_trips() {
+        let request = RunnerRequest::StartHarness {
+            version: 1,
+            request_id: "r1".into(),
+            argv: vec!["/usr/local/bin/axis-channel".into(), "messages-probe".into()],
+            cwd: GUEST_HARNESS_HOME.into(),
+            env: BTreeMap::from([(
+                "ANTHROPIC_BASE_URL".into(),
+                GUEST_HARNESS_BASE_URL.into(),
+            )]),
+            wait: true,
+            timeout_ms: 15_000,
+            mcp_json: None,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("start_harness"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<RunnerRequest>(&json).unwrap(),
+            request
+        );
+        assert_eq!(GUEST_HARNESS_UID, 10_000);
+        assert_ne!(GUEST_HARNESS_UID, GUEST_TOOL_UID);
     }
 
     #[test]

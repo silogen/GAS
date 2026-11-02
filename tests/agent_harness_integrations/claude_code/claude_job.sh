@@ -10,9 +10,10 @@
 # AXIS sandbox (sole enforcement layer) -> the SQLite audit event builder (local
 # AUDIT_DB).
 #
-# Claude Code itself is NOT sandboxed; what is contained + audited is each command
-# it runs via `run`. Built-in tools are disallowed so `run` is the only way the
-# model can touch the machine.
+# Claude Code itself is NOT a microVM. Product launch seals CLAUDE_CONFIG_DIR
+# (never ~/.claude) and optionally wraps the CLI in host AXIS. Built-in tools
+# are disallowed so `run` is the only *model* tool — that is an allowlist, not
+# a missing route. See stack/HARDWIRE.md.
 #
 # Args: $1 = path to .mcp.json, $2 = prompt file
 # Env:  inference access (ANTHROPIC_* or the GATEWAY_KEY alias; see
@@ -67,7 +68,10 @@ echo '{"apiKeyHelper":""}' > "$_CC_SETTINGS"
 # Same allow/deny lists and launch isolation as the door probe (tool_gating.env.sh).
 # shellcheck source=../../../stack/scripts/tool_gating.env.sh
 source "$_HERE/../../../stack/scripts/tool_gating.env.sh"
-axis_isolation_flags
+export HARNESS_IN_VM=0
+export GATEWAY_CHANNEL=0
+axis_product_launch_prep || exit 2
+_WRAP="$_HERE/../../../stack/scripts/wrap_agent_axis.sh"
 
 # The work's conversation (stack/shared/work_conversation.js): AXIS_LEASE_ID
 # resumes the one bound to that work, anything else starts a new one, in a
@@ -97,7 +101,7 @@ _CC_GATE=(
 # always has.
 export CLAUDE_HOOK="${CLAUDE_HOOK:-off}"
 if [ "$CLAUDE_HOOK" = off ]; then
-  exec timeout "${CC_TIMEOUT:-900}" claude -p "$PROMPT" "${_CC_GATE[@]}"
+  exec timeout "${CC_TIMEOUT:-900}" bash "$_WRAP" claude -p "$PROMPT" "${_CC_GATE[@]}"
 fi
 
 # --- CLAUDE_HOOK=log: the optional PreToolUse hook, which only logs ----------
@@ -126,11 +130,8 @@ export CLAUDE_HOOK_CLIENT_VERSION="${CLAUDE_HOOK_CLIENT_VERSION:-$(claude --vers
 
 # A config directory of its own unless one was chosen, so no account-wide
 # Claude Code state (auto-memory, ~/.claude.json) reaches the run.
-_CC_CONFIG_TMP=""
-if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
-  _CC_CONFIG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cc-config.XXXXXX")"
-  export CLAUDE_CONFIG_DIR="$_CC_CONFIG_TMP"
-fi
+# axis_product_launch_prep already sealed CLAUDE_CONFIG_DIR when unset.
+_CC_CONFIG_TMP="${AXIS_SEALED_CONFIG:-}"
 
 "$_NODE" -e '
   const [settingsPath, node, hook] = process.argv.slice(1);
@@ -140,7 +141,7 @@ fi
   require("fs").writeFileSync(settingsPath, JSON.stringify(settings));
 ' "$_CC_SETTINGS" "$_NODE" "$_HOOK_DIR/pretooluse.mjs"
 
-timeout "${CC_TIMEOUT:-900}" claude -p "$PROMPT" "${_CC_GATE[@]}"
+timeout "${CC_TIMEOUT:-900}" bash "$_WRAP" claude -p "$PROMPT" "${_CC_GATE[@]}"
 _rc=$?
 "$_NODE" "$_HOOK_DIR/drain.mjs" || echo "claude_job: hook events are still waiting in $CLAUDE_HOOK_SPOOL" >&2
 [ -n "$_CC_CONFIG_TMP" ] && rm -rf "$_CC_CONFIG_TMP"

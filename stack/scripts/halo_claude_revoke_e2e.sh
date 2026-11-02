@@ -14,6 +14,11 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
+# shellcheck source=./tool_gating.env.sh
+source "$HERE/tool_gating.env.sh"
+export HARNESS_IN_VM=0
+export GATEWAY_CHANNEL=0
+axis_product_launch_prep || exit 2
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh"; nvm use 22 >/dev/null 2>&1
 [ -n "${GW_ENV:-}" ] && source "$GW_ENV"
 
@@ -25,7 +30,6 @@ export AUDIT_DB=$D/audit.db
 export AXIS_STATE_ROOT=$D/state
 export AXIS_USER="${AXIS_USER:-test}" AXIS_TENANT="${AXIS_TENANT:-t}"
 
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
 cat > "$D/.mcp.json" <<JSON
 {"mcpServers":{"axis":{"command":"node","args":["$ROOTDIR/gateway/tool_plane/server.js"]}}}
 JSON
@@ -44,7 +48,9 @@ echo "root=$ROOT child=$CHILD"
 run_claude() {  # $1=prompt
   AXIS_LEASE_ID="$CHILD" AXIS_PARENT_LEASE_ID="$ROOT" AXIS_CAMPAIGN_ID="$ROOT" AXIS_ENVELOPE="ExecuteLocal" \
   AXIS_SESSION="revoke-child-$2" \
-  timeout 150 claude -p "$1" --allowedTools "mcp__axis__run" --disallowedTools "$GATE" \
+  timeout 150 bash "$HERE/wrap_agent_axis.sh" claude -p "$1" \
+    "${AXIS_ISOLATION[@]}" \
+    --allowedTools "$AXIS_ALLOWED_TOOLS" --disallowedTools "$AXIS_DISALLOWED_TOOLS" \
     --mcp-config "$D/.mcp.json" 2>&1 | tail -4
 }
 

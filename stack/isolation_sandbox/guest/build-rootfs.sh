@@ -10,6 +10,8 @@
 #
 # Needs docker with buildx (no root, no loop mounts). Put the printed digest in
 # helper.json as backend.rootfs_sha256 so the helper refuses any other image.
+# Rebuild to pick up guest-proxy, uid 10000, /harness, and axis-channel
+# messages-probe / connect-probe. Claude is not in this image.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

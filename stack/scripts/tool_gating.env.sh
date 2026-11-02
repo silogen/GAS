@@ -3,11 +3,17 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Shared Claude Code tool allow/deny lists for the deskside gateway.
+# Shared Claude Code tool allow/deny lists and product-launch prep.
 #
-# The security property is "Claude never gets Bash" — only these flags.
-# Source this from claude_job.sh, attest_tool_gating.sh, and run_integration.sh
-# so the probe uses the *same* lists as the real task.
+# Flags are an allowlist, not a missing route. Product launches call
+# axis_product_launch_prep so CLAUDE_CONFIG_DIR is sealed and wrap-absent
+# fails when AXIS_WRAP_REQUIRED is set. See stack/HARDWIRE.md.
+#
+# Source this from claude_job.sh, attest_tool_gating.sh, halo_claude_*.sh,
+# and run_integration.sh so the probe uses the *same* lists as the real task.
+#
+# shellcheck disable=SC2034
+_AXIS_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck disable=SC2034
 AXIS_ALLOWED_TOOLS="${AXIS_ALLOWED_TOOLS:-mcp__axis__run}"
@@ -34,4 +40,69 @@ axis_isolation_flags() {
     # shellcheck disable=SC2034
     AXIS_ISOLATION=(--bare)
   fi
+}
+
+# Never let ~/.claude/settings.json be the config dir. Product launches must
+# call this; interactive `claude` without it is out of product.
+axis_seal_config() {
+  if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
+    # shellcheck disable=SC2034
+    AXIS_SEALED_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/cc-config.XXXXXX")"
+    export CLAUDE_CONFIG_DIR="$AXIS_SEALED_CONFIG"
+  fi
+}
+
+# Wrap-absent must fail the launch when the product requires a wrap.
+# CVE-shaped fail-open: empty/off wrap silently becoming "no containment."
+axis_wrap_required_gate() {
+  case "${AXIS_WRAP_REQUIRED:-}" in
+    1 | true | on | yes) ;;
+    *) return 0 ;;
+  esac
+  case "${AXIS_WRAP_AGENT:-}" in
+    1 | true | on | yes) return 0 ;;
+  esac
+  echo "[gating] FAIL: wrap-absent (AXIS_WRAP_REQUIRED=1 but AXIS_WRAP_AGENT is off)" >&2
+  return 2
+}
+
+# Product default is Stage 3. Explicit 0/false/off/no keeps the host-harness
+# path (older Halo e2e). GATEWAY_CHANNEL follows unless already pinned off.
+axis_product_stage3_defaults() {
+  case "${HARNESS_IN_VM:-}" in
+    0 | false | off | no) return 0 ;;
+  esac
+  export HARNESS_IN_VM="${HARNESS_IN_VM:-1}"
+  case "${GATEWAY_CHANNEL:-}" in
+    0 | false | off | no) ;;
+    *) export GATEWAY_CHANNEL="${GATEWAY_CHANNEL:-1}" ;;
+  esac
+  export SANDBOX_PROFILE="${SANDBOX_PROFILE:-high_assurance}"
+  export SANDBOX_PREWARM="${SANDBOX_PREWARM:-1}"
+}
+
+axis_product_launch_prep() {
+  axis_product_stage3_defaults
+  axis_seal_config
+  axis_isolation_flags
+  axis_wrap_required_gate
+}
+
+# HARNESS_ARGV for HARNESS_IN_VM=1: the claude on the read-only harness drive
+# (pack_claude_harness_tree.sh), one prompt, the same tool lists as a host
+# launch, MCP over HTTP to the gateway. The gateway refuses to start without
+# a HARNESS_ARGV.
+#   axis_guest_claude_argv "<prompt>"
+axis_guest_claude_argv() {
+  if [ -z "${1:-}" ]; then
+    echo "[gating] FAIL: axis_guest_claude_argv needs the prompt the guest claude runs (-p)" >&2
+    return 2
+  fi
+  HARNESS_ARGV="$(python3 -c 'import json, sys
+prompt, allowed, disallowed = sys.argv[1:4]
+print(json.dumps(["/harness/bin/claude", "-p", prompt,
+  "--bare", "--mcp-config", "/home/harness/.mcp.json",
+  "--allowedTools", allowed, "--disallowedTools", disallowed,
+  "--permission-mode", "acceptEdits"]))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+  export HARNESS_ARGV
 }
