@@ -5,12 +5,15 @@
 // What a launch opens of Claude Code itself, beside the gateway's tools. Both
 // settings are off by default, and the launch is then what it always was:
 //
-//   GAS_HARNESS_TOOLS   none | bookkeeping: Claude Code's own TodoWrite,
-//                       ExitPlanMode and AskUserQuestion (HARNESS_BOOKKEEPING_TOOLS
-//                       in shared/ingress.js, the same list the gateway's strict
-//                       modes let through). They hold the model's own notes and
-//                       the user's answers; none of them runs, writes or sends
-//                       anything outside the harness.
+//   GAS_HARNESS_TOOLS   none | bookkeeping | planning: Claude Code's own
+//                       TodoWrite (bookkeeping), and with planning also
+//                       AskUserQuestion, EnterPlanMode and ExitPlanMode, whose
+//                       answers come from GAS's approver through the unified
+//                       gateway's permission tool (gateway/planning.js).
+//                       HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the
+//                       planning list, which the gateway's strict modes let
+//                       through. None of them runs, writes or sends anything
+//                       outside the harness.
 //   GAS_PROJECT_MEMORY  off | on: the repository's CLAUDE.md, which the launcher
 //                       reads from the work's pinned commit and screens, in the
 //                       system prompt (shared/project_memory.js). Claude Code's
@@ -29,7 +32,8 @@ import { createHash } from "node:crypto";
 
 import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
 
-export const HARNESS_TOOL_MODES = Object.freeze(["none", "bookkeeping"]);
+export const HARNESS_TOOL_MODES = Object.freeze(["none", "bookkeeping", "planning"]);
+const MODE_TOOLS = Object.freeze({ none: [], bookkeeping: ["TodoWrite"], planning: [...HARNESS_BOOKKEEPING_TOOLS] });
 export const PROJECT_MEMORY_MODES = Object.freeze(["off", "on"]);
 export const HARNESS_LAUNCH_VERSION = 1;
 
@@ -40,9 +44,9 @@ const PINNED_BY = new Set(["env", "work", "work_start"]);
 export function harnessTools(env = {}) {
   const mode = String(env.GAS_HARNESS_TOOLS ?? "").trim() || "none";
   if (!HARNESS_TOOL_MODES.includes(mode)) {
-    throw new Error(`GAS_HARNESS_TOOLS must be ${HARNESS_TOOL_MODES.join(" or ")}, got ${mode}`);
+    throw new Error(`GAS_HARNESS_TOOLS must be none, bookkeeping or planning, got ${mode}`);
   }
-  return { mode, tools: mode === "bookkeeping" ? [...HARNESS_BOOKKEEPING_TOOLS] : [] };
+  return { mode, tools: [...MODE_TOOLS[mode]] };
 }
 
 /** GAS_PROJECT_MEMORY: off (default) or on. */

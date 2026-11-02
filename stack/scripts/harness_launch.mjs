@@ -91,12 +91,22 @@ async function main(argv) {
   for (const key of ENV_KEYS) if (axisEnv[key] !== undefined) env[key] = String(axisEnv[key]);
 
   let tools;
+  let toolMode;
   let memoryMode;
   try {
-    ({ tools } = harnessTools(env));
+    ({ mode: toolMode, tools } = harnessTools(env));
     memoryMode = projectMemoryMode(env);
   } catch (e) {
     console.error(`[harness-launch] ${e.message}`);
+    return 2;
+  }
+  // Questions and plan approvals go to GAS's approver, which only the unified
+  // gateway has.
+  if (toolMode === "planning" && config?.mcpServers?.axis?.command) {
+    console.error(
+      "[harness-launch] GAS_HARNESS_TOOLS=planning needs the unified gateway: its questions and plan approvals " +
+        "go to GAS's approver, which the stdio connector does not have.",
+    );
     return 2;
   }
   // A stdio connector has no taint cap, so memory nobody named, which the

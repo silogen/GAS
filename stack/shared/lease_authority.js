@@ -63,6 +63,9 @@ export const LEASE_CODE = {
   conflicting_intent: "conflicting_intent",
 };
 
+/** An approved plan's digest, as an execution lease carries it. */
+export const PLAN_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */
 export const DEFAULT_LEASE_TTL_SEC = 7 * 24 * 3600;
 
@@ -158,6 +161,7 @@ function snapshot(row) {
     principal_user: row.principal_user ?? null,
     principal_tenant: row.principal_tenant ?? null,
     principal_workspace: row.principal_workspace ?? null,
+    plan_digest: row.plan_digest ?? null,
   };
 }
 
@@ -338,6 +342,11 @@ export function migrateLeaseAuthority(db) {
       db.exec(`ALTER TABLE leases ADD COLUMN ${col} TEXT`);
     }
   }
+  // The digest of the approved plan an execution lease was minted for
+  // (gateway/unified_server.js submitPlan). Null on every other lease.
+  if (!after.includes("plan_digest")) {
+    db.exec("ALTER TABLE leases ADD COLUMN plan_digest TEXT");
+  }
   db.exec(
     "CREATE INDEX IF NOT EXISTS leases_by_principal ON leases(principal_user, principal_tenant, principal_workspace)",
   );
@@ -500,18 +509,18 @@ export class LeaseAuthority {
     this.#getLease = db.prepare(
       `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry,
               envelope, policy_digest, egress, axis, cred_ref,
-              principal_user, principal_tenant, principal_workspace
+              principal_user, principal_tenant, principal_workspace, plan_digest
        FROM leases WHERE lease_id = ?`,
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace
+        principal_user, principal_tenant, principal_workspace, plan_digest
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace
+        @principal_user, @principal_tenant, @principal_workspace, @plan_digest
       )
     `);
     this.#updateLease = db.prepare(`
@@ -923,6 +932,11 @@ export class LeaseAuthority {
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
+      // A lease minted under an execution lease runs under the same approved plan.
+      plan_digest:
+        typeof cmd.plan_digest === "string" && PLAN_DIGEST.test(cmd.plan_digest)
+          ? cmd.plan_digest
+          : (parent?.plan_digest ?? null),
     });
     return okResult(this.get(lease_id));
   }

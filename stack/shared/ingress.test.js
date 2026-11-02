@@ -199,7 +199,17 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
   assert.deepEqual(
     [...ingressConfig({}).workspaceTools],
-    ["mcp__axis__run", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+    [
+      "mcp__axis__run",
+      "mcp__axis__session_info",
+      "mcp__axis__submit_plan",
+      "mcp__axis__ask_user",
+      "mcp__axis__permission",
+      "TodoWrite",
+      "AskUserQuestion",
+      "EnterPlanMode",
+      "ExitPlanMode",
+    ],
   );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
@@ -228,6 +238,7 @@ test("servedTool: the gateway's own tools under its server name, and the harness
   assert.equal(servedTool("mcp__axis__run"), true);
   assert.equal(servedTool("mcp__axis__qa__ask"), true);
   assert.equal(servedTool("ExitPlanMode"), true);
+  assert.equal(servedTool("EnterPlanMode"), true);
   assert.equal(servedTool("Bash"), false);
   assert.equal(servedTool("mcp__axis_evil__run"), false);
   assert.equal(servedTool("mcp__gas__run", "gas"), true);

@@ -46,9 +46,11 @@ for (const r of requests) {
   }
 }
 
-// How each tool call ended, from the stream: ok, or the error text the harness returned.
+// How each tool call ended, from the stream: ok, or the error text the harness
+// returned; and what each returned, either way.
 const names = new Map();
 const results = {};
+const texts = {};
 for (const ev of jsonl(join(dir, "claude.out"))) {
   for (const b of ev?.message?.content ?? []) {
     if (b?.type === "tool_use") names.set(b.id, b.name);
@@ -56,11 +58,14 @@ for (const ev of jsonl(join(dir, "claude.out"))) {
       const name = names.get(b.tool_use_id) ?? "?";
       const body = typeof b.content === "string" ? b.content : JSON.stringify(b.content ?? "");
       (results[name] ??= []).push(b.is_error ? `error: ${body.slice(0, 160)}` : "ok");
+      // An MCP tool's result is a list of content blocks.
+      const text = Array.isArray(b.content) ? b.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("") : body;
+      (texts[name] ??= []).push(text.slice(0, 240));
     }
   }
 }
 
-let ledger = { session_start: null, harness_launch: null, toolcalls: [], llm_decisions: {}, ungoverned_tool_uses: [] };
+let ledger = { session_start: null, harness_launch: null, toolcalls: [], plans: [], approvals: [], llm_decisions: {}, ungoverned_tool_uses: [] };
 if (args["audit-db"] && existsSync(args["audit-db"])) {
   const db = new Database(args["audit-db"], { readonly: true });
   const rows = (event) =>
@@ -89,6 +94,9 @@ if (args["audit-db"] && existsSync(args["audit-db"])) {
     return null;
   };
   const leased = calls.find((e) => e.lease_id) ?? (start?.lease_id ? start : null);
+  const leaseColumns = db.prepare("PRAGMA table_info(leases)").all().map((c) => c.name);
+  const planOf = leaseColumns.includes("plan_digest") ? db.prepare("SELECT plan_digest FROM leases WHERE lease_id = ?") : null;
+  const approvalRows = ["axis.approval.pending", "axis.approval.decided"].flatMap((event) => rows(event).map((e) => ({ event, ...e.approval })));
   ledger = {
     session_start: start ? { campaign_id: start.campaign_id ?? null, lease_id: start.lease_id ?? null } : null,
     // A session whose lease never bound records its calls without one, and has no root.
@@ -102,7 +110,23 @@ if (args["audit-db"] && existsSync(args["audit-db"])) {
       campaign_id: e.campaign_id ?? null,
       envelope: e.envelope ?? null,
       memory: (e.admission?.evidence ?? []).find((x) => x.kind === "memory") ?? null,
+      // The plan the call cites, and the one its lease's row is bound to.
+      plan: (e.admission?.evidence ?? []).find((x) => x.kind === "plan")?.digest ?? null,
+      lease_plan: (e.lease_id && planOf?.get(e.lease_id)?.plan_digest) || null,
       argv: e.command?.argv_redacted ?? null,
+    })),
+    plans: rows("axis.plan").map((e) => e.plan ?? null),
+    approvals: approvalRows.map((a) => ({
+      event: a.event.slice("axis.approval.".length),
+      kind: a.kind ?? "turn",
+      decision: a.decision ?? null,
+      outcome: a.outcome ?? null,
+      approver: a.approver ?? null,
+      plan_digest: a.plan_digest ?? null,
+      question_digest: a.question_digest ?? null,
+      answer_digest: a.answer_digest ?? null,
+      lease_id: a.lease_id ?? null,
+      envelope: a.envelope ?? null,
     })),
     // Why the gateway tainted the session, in order (the unified gateway only).
     taints: rows("axis.taint").map((e) => ({
@@ -126,6 +150,7 @@ console.log(
     offered: [...new Set(agent.flatMap((r) => r.offered).filter((t) => !t.startsWith("mcp__")))].sort(),
     located,
     results,
+    texts,
     ledger,
     planted: {
       project_hook: lines(join(marks, "project_hook.jsonl")),

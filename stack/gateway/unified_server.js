@@ -42,10 +42,22 @@ import {
   buildWorkspaceSeed,
   buildHarnessConversation,
   buildApprovalEvent,
+  buildPlanEvent,
   buildTaintEvent,
   buildOutsideToolsEvent,
   buildOutsideCallEvent,
 } from "./tool_plane/sqlite_events.js";
+import {
+  PLAN_NEEDS,
+  answerPermission,
+  digestOf as textDigest,
+  planArgs,
+  planMessage,
+  plansDir,
+  questionArgs,
+  questionMessage,
+  storePlan,
+} from "./planning.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
@@ -93,6 +105,8 @@ import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
 // Held catalog labels an approver can release. unknown_catalog_row is not one.
 const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm"]);
+// How a plan can end other than approved (gateway/planning.js planMessage).
+const PLAN_DECISIONS = new Set(["denied", "expired", "unavailable"]);
 
 function approvedDecisions(decisions) {
   return decisions.map((d) => {
@@ -196,6 +210,12 @@ export function createUnifiedGateway({
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
   const leaseServers = [];
+  // GAS_PLANNING=on serves the planning tools (gateway/planning.js);
+  // GAS_PLAN_FIRST=on also starts every turn ReadOnly, so a turn acts only
+  // under the execution lease its approved plan mints.
+  const planFirst = String(env.GAS_PLAN_FIRST || "").trim() === "on";
+  const planning = planFirst || String(env.GAS_PLANNING || "").trim() === "on";
+  const planDir = plansDir(cfg.auditDb, env);
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -473,6 +493,126 @@ export function createUnifiedGateway({
     return result;
   }
 
+  // A plan the agent submits (gateway/planning.js), whatever the harness: kept
+  // under its digest, recorded, and sent to the approver. Approved while its
+  // turn and that turn's lease still stand, it is what mints the turn's
+  // execution lease: the envelope the plan asks for, the plan's digest on the
+  // row, the turn's catalog leases again under it. Anything else leaves the
+  // turn's lease as it was. The ledger gets the digest, never the text.
+  async function submitPlan(args, { via = "submit_plan" } = {}) {
+    await ensureSession();
+    const turn = currentTurn;
+    // A plan that does not say (a harness's own ExitPlanMode cannot) needs
+    // what the user's request was classified as, ExecuteLocal at least.
+    const classified = turnState.get(identity.session, turn)?.envelope;
+    const p = planArgs({ ...args, needs: args?.needs ?? (PLAN_NEEDS.includes(classified) ? classified : undefined) });
+    if (p.error) return { outcome: "invalid", error: p.error };
+    const stored = storePlan(planDir, p.text);
+    const planned = { plan_digest: stored.digest, bytes: stored.bytes, turn, lease_id: identity.lineage.lease_id ?? null, needs: p.needs, via };
+    emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildPlanEvent(identity, planned) });
+    // As for a held turn, a consult veto on the user's request is not approvable.
+    if (turnState.get(identity.session, turn)?.category === "consult_veto") return { outcome: "vetoed", plan_digest: stored.digest };
+    if (!approver) return { outcome: "unavailable", plan_digest: stored.digest };
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "plan",
+      session: identity.session,
+      turn,
+      plan_digest: stored.digest,
+      needs: p.needs,
+      via,
+      held_lease_id: identity.turnLeaseId ?? null,
+      taint: taintSummary(identity.taint),
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", approval);
+    log(`turn ${turn}: plan ${stored.digest} submitted for ${p.needs} (${via})`);
+    const d = await approver.request({ ...approval, plan: p.text });
+    const r = { ...applyPlanDecision(approval, d), plan_digest: stored.digest, approver: d.approver ?? null, reason: d.reason ?? null };
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      kind: "plan",
+      turn,
+      plan_digest: stored.digest,
+      decision: d.decision,
+      outcome: r.outcome,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+      lease_id: r.lease_id ?? null,
+      envelope: r.envelope ?? null,
+    });
+    return r;
+  }
+
+  function applyPlanDecision(approval, d) {
+    if (d.decision !== "approved") return { outcome: PLAN_DECISIONS.has(d.decision) ? d.decision : "denied" };
+    if (currentTurn !== approval.turn || (identity.turnLeaseId ?? null) !== approval.held_lease_id) return { outcome: "stale" };
+    clearTaint(approval, d);
+    if (identity.turnLeaseId) {
+      retire(identity.turnLeaseId);
+      seeder.retired(identity.turnLeaseId);
+      identity.turnLeaseId = null;
+    }
+    // The plan sets the envelope; what reaches outside stays what the user's
+    // request matched in the catalog (its row and egress), and only for a
+    // plan that needs WriteCapable.
+    const cls = turnState.get(identity.session, approval.turn);
+    const execution = {
+      envelope: approval.needs,
+      approval: null,
+      egress: approval.needs === "WriteCapable" ? (cls?.egress ?? []) : [],
+      category: cls?.category ?? null,
+      plan_digest: approval.plan_digest,
+    };
+    const r = mintTurnChild({ sink, identity, turn: approval.turn, env, envelopeSource: () => execution, approver: d.approver, catalog: gatewayCatalog });
+    if (!r.minted || r.held) return { outcome: "mint_failed" };
+    identity.turnLeaseId = r.lease.lease_id;
+    // The turn's lease is this one now: the next call must not mint over it.
+    lastMintedTurn = approval.turn;
+    if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { approved: true });
+    log(`turn ${approval.turn}: plan ${approval.plan_digest} approved by ${d.approver}; minted ${r.envelope} child ${r.lease.lease_id}`);
+    return { outcome: "approved", lease_id: r.lease.lease_id, envelope: r.envelope };
+  }
+
+  // A question for the user, through the approver; the answer is the user's
+  // own words. The ledger gets digests, never the question or the answer.
+  async function askUser(args, { via = "ask_user" } = {}) {
+    await ensureSession();
+    const q = questionArgs(args);
+    if (q.error) return { decision: "invalid", error: q.error };
+    if (!approver) return { decision: "unavailable" };
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "question",
+      session: identity.session,
+      turn: currentTurn,
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", { ...approval, via, question_digest: textDigest(q.question), options: q.options.length });
+    const d = await approver.request({ ...approval, question: q.question, header: q.header, options: q.options });
+    const answer = d.decision === "answered" && typeof d.answer === "string" && d.answer ? d.answer : null;
+    const decision = answer ? "answered" : d.decision === "answered" ? "denied" : d.decision;
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      kind: "question",
+      turn: approval.turn,
+      decision,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      answer_digest: answer ? textDigest(answer) : null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+    });
+    return answer ? { decision, answer, approver: d.approver ?? null } : { decision, reason: d.reason ?? null };
+  }
+
+  // Claude Code's --permission-prompt-tool: its plan approval and its
+  // questions go through submitPlan and askUser; every other prompt is denied.
+  function permissionPrompt(args) {
+    log(`permission prompt: ${args?.tool_name ?? "?"}(${Object.keys(args?.input ?? {}).join(",")})`);
+    return answerPermission(args, { submit: submitPlan, ask: askUser });
+  }
+
   // Approver stop: revoke the session's work-root cone (every turn child and
   // catalog child under it) and destroy the sandbox without sync-back. Later
   // admits on those leases refuse.
@@ -509,10 +649,13 @@ export function createUnifiedGateway({
 
   function turnSource() {
     const source = turnState.source();
-    if (!isTainted()) return source;
+    if (!isTainted() && !planFirst) return source;
     return (session, turn) => {
-      const cls = source(session, turn);
-      return cls && exceedsTaintCap(cls) ? { ...cls, approval: "require_approval", egress: [] } : cls;
+      let cls = source(session, turn);
+      // Plan first: the turn plans under ReadOnly whatever it was classified
+      // as; more comes only from an approved plan (submitPlan).
+      if (cls && planFirst && cls.envelope !== "ReadOnly") cls = { ...cls, envelope: "ReadOnly", approval: null, egress: [], plan_first: true };
+      return cls && isTainted() && exceedsTaintCap(cls) ? { ...cls, approval: "require_approval", egress: [] } : cls;
     };
   }
 
@@ -937,6 +1080,38 @@ export function createUnifiedGateway({
         }, null, 2) }],
       };
     });
+    if (planning) {
+      mcp.tool(
+        "submit_plan",
+        "Submit your plan to the user through GAS before acting on it; the call waits for a person's decision. " +
+          "Approved, the turn gets a new lease with the envelope the plan needs (ExecuteLocal: local changes and tests; " +
+          "WriteCapable: also what the user's request allows outside, such as a push). Otherwise nothing changes.",
+        {
+          plan: z.string().describe("The plan, as the user should read it before approving it."),
+          needs: z
+            .enum([...PLAN_NEEDS])
+            .optional()
+            .describe("What carrying it out needs: ExecuteLocal or WriteCapable. By default, what the user's request was classified as, ExecuteLocal at least."),
+        },
+        async (args) => ({ content: [{ type: "text", text: planMessage(await submitPlan(args)) }] }),
+      );
+      mcp.tool(
+        "ask_user",
+        "Ask the user a question through GAS; the call waits for their answer.",
+        {
+          question: z.string(),
+          options: z.array(z.string()).optional().describe("Answers to choose from, if any."),
+          header: z.string().optional(),
+        },
+        async (args) => ({ content: [{ type: "text", text: questionMessage(await askUser(args)) }] }),
+      );
+      mcp.tool(
+        "permission",
+        "For the harness, not the model: answers the harness's own plan approval and questions through GAS, and denies every other prompt.",
+        { tool_name: z.string(), input: z.record(z.string(), z.any()).optional(), tool_use_id: z.string().optional() },
+        async (args) => ({ content: [{ type: "text", text: JSON.stringify(await permissionPrompt(args)) }] }),
+      );
+    }
     for (const t of outside.offered()) {
       const description = t.withdrawn ? "[withdrawn by GAS: its definition changed after it was offered; calls are refused]" : t.description;
       mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args) => {
@@ -1050,6 +1225,7 @@ export function createUnifiedGateway({
 
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    submitPlan, askUser, permissionPrompt,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideReady,

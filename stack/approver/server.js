@@ -18,30 +18,41 @@
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
-//      Either may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
+//   -> {op:"request", approval:{approval_id, kind:"plan", session, turn, plan, plan_digest, needs, held_lease_id}}
+//   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
+//      Any may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
 //      the model has seen this session (shared/ingress.js).
 //   <- {type:"queued", approval_id, expires_at}
-//   <- {type:"decision", approval_id, decision: approved|denied|expired, approver, reason, decided_at,
-//       clear_taint?:{reason}}
+//   <- {type:"decision", approval_id, decision: approved|denied|expired|answered, approver, reason, decided_at,
+//       clear_taint?:{reason}, answer?}
 //   <- {type:"stop", session, approver, reason, at}
 // Admin protocol:
-//   -> {op:"list"}                                   <- {type:"list", pending:[...]}
+//   -> {op:"list"}                                   <- {type:"list", pending:[...]} (plans clipped)
+//   -> {op:"show", approval_id}                      <- {type:"approval", approval}
 //   -> {op:"approve", approval_id, approver, clear_taint?:{reason}}
 //                                                    <- {type:"ok"} | {type:"error", error}
 //   -> {op:"deny", approval_id, approver, reason?}
+//   -> {op:"answer", approval_id, approver, answer}  a question only
 //   -> {op:"stop", session, approver, reason?}
 // clear_taint, on a tainted request only, also lifts the session's taint until
 // the next result that taints; it needs a written reason, which goes to the
-// gateway's ledger and this log.
+// gateway's ledger and this log. A plan is the model's proposal: approving it
+// is what gives the turn the envelope it asks for. A question is answered, not
+// approved. This log keeps the digests of plans, questions and answers, never
+// their text.
 
 import net from "node:net";
+import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 
 import { readLines, send } from "./protocol.js";
 
-const ADMIN_OPS = new Set(["list", "approve", "deny", "stop"]);
+const ADMIN_OPS = new Set(["list", "show", "approve", "deny", "answer", "stop"]);
+const KINDS = new Set(["turn", "command", "plan", "question"]);
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export const PLAN_MAX_CHARS = 16384;
+const LISTED_PLAN_CHARS = 1200;
 
 function str(v, max = 256) {
   return typeof v === "string" ? v.slice(0, max) : null;
@@ -50,6 +61,8 @@ function str(v, max = 256) {
 function strs(v, max = 64, n = 8) {
   return Array.isArray(v) ? v.map((s) => str(s, max)).filter(Boolean).slice(0, n) : [];
 }
+
+const textDigest = (text) => `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 
 const CLASSIFIER_VERDICTS = new Set(["flagged", "no_flag", "no_answer"]);
 
@@ -116,9 +129,13 @@ export async function startApprover({
     }
   }
 
-  function decide(id, decision, approver, reason = null, clearTaint = null) {
+  function decide(id, decision, approver, reason = null, clearTaint = null, answer = null) {
     const p = pending.get(id);
     if (!p) return { type: "error", error: "unknown approval_id" };
+    const question = p.approval.kind === "question";
+    if (decision === "approved" && question) return { type: "error", error: `a question is answered: gas-approve answer ${id} <answer>` };
+    if (decision === "answered" && !question) return { type: "error", error: "only a question is answered; approve or deny this one" };
+    if (decision === "answered" && !answer) return { type: "error", error: "an answer needs text" };
     if (clearTaint) {
       if (!p.approval.taint) return { type: "error", error: "this request is not tainted; nothing to clear" };
       if (!clearTaint.reason || clearTaint.reason.trim().length < MIN_CLEAR_REASON) {
@@ -135,10 +152,26 @@ export async function startApprover({
       reason,
       decided_at: now() / 1000,
       ...(clearTaint ? { clear_taint: { reason: clearTaint.reason.trim() } } : {}),
+      ...(decision === "answered" ? { answer } : {}),
     };
-    record({ ...msg, session: p.approval.session, turn: p.approval.turn, envelope: p.approval.envelope });
+    record({
+      ...msg,
+      answer: undefined,
+      ...(decision === "answered" ? { answer_digest: textDigest(answer) } : {}),
+      session: p.approval.session,
+      turn: p.approval.turn,
+      kind: p.approval.kind,
+      envelope: p.approval.envelope,
+      ...(p.approval.kind === "plan" ? { plan_digest: p.approval.plan_digest, needs: p.approval.needs } : {}),
+    });
     send(p.socket, msg);
     return { type: "ok" };
+  }
+
+  /** What the admin side sees: a plan clipped in a list, whole when shown. */
+  function view(approval, { whole = false } = {}) {
+    if (approval.kind !== "plan" || whole || approval.plan.length <= LISTED_PLAN_CHARS) return approval;
+    return { ...approval, plan: approval.plan.slice(0, LISTED_PLAN_CHARS), plan_clipped: true };
   }
 
   function onGatewayRequest(socket, msg) {
@@ -156,7 +189,17 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "duplicate approval_id" });
       return;
     }
-    const kind = a.kind === "command" ? "command" : "turn";
+    const kind = KINDS.has(a.kind) ? a.kind : "turn";
+    // What is approved is the text shown, whole, under its own digest: a plan
+    // is refused, never clipped, and its digest is computed here.
+    if (kind === "plan" && (typeof a.plan !== "string" || !a.plan || a.plan.length > PLAN_MAX_CHARS || a.plan_digest !== textDigest(a.plan))) {
+      send(socket, { type: "error", approval_id: id, error: "a plan approval needs the whole plan and the sha256 digest of its text" });
+      return;
+    }
+    if (kind === "question" && !str(a.question, 2000)) {
+      send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
+      return;
+    }
     const approval = {
       approval_id: id,
       kind,
@@ -175,13 +218,33 @@ export async function startApprover({
             lease_id: str(a.lease_id, 64),
           }
         : {}),
+      ...(kind === "plan"
+        ? {
+            plan: str(a.plan, PLAN_MAX_CHARS),
+            plan_digest: str(a.plan_digest, 80),
+            needs: str(a.needs, 32),
+            held_lease_id: str(a.held_lease_id, 64),
+          }
+        : {}),
+      ...(kind === "question"
+        ? { question: str(a.question, 2000), header: str(a.header, 64), options: strs(a.options, 200, 8) }
+        : {}),
       requested_at: now() / 1000,
       expires_at: now() / 1000 + timeoutS,
     };
     const timer = setTimeout(() => decide(id, "expired", null, "timeout"), timeoutS * 1000);
     timer.unref?.();
     pending.set(id, { approval, socket, timer });
-    record({ type: "pending", ...approval });
+    // The log keeps digests: never a plan's text, a question or its options.
+    record({
+      type: "pending",
+      ...approval,
+      plan: undefined,
+      question: undefined,
+      header: undefined,
+      options: undefined,
+      ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
+    });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
   }
 
@@ -189,8 +252,12 @@ export async function startApprover({
     const approver = str(msg?.approver, 64);
     switch (msg?.op) {
       case "list":
-        send(socket, { type: "list", pending: [...pending.values()].map((p) => p.approval) });
+        send(socket, { type: "list", pending: [...pending.values()].map((p) => view(p.approval)) });
         return;
+      case "show": {
+        const p = pending.get(str(msg.approval_id, 128));
+        return send(socket, p ? { type: "approval", approval: view(p.approval, { whole: true }) } : { type: "error", error: "unknown approval_id" });
+      }
       case "approve":
       case "deny": {
         if (!approver) return send(socket, { type: "error", error: "approver name required" });
@@ -199,6 +266,10 @@ export async function startApprover({
           socket,
           decide(str(msg.approval_id, 128), msg.op === "approve" ? "approved" : "denied", approver, str(msg.reason), clearTaint),
         );
+      }
+      case "answer": {
+        if (!approver) return send(socket, { type: "error", error: "approver name required" });
+        return send(socket, decide(str(msg.approval_id, 128), "answered", approver, null, null, str(msg.answer, 2000)));
       }
       case "stop": {
         const session = str(msg.session);

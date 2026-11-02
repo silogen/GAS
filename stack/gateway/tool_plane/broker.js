@@ -612,6 +612,7 @@ export function commitTurnChild(sink, {
   egress = [],
   catalog = null,
   category = null,
+  plan_digest = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
@@ -624,6 +625,7 @@ export function commitTurnChild(sink, {
       egress,
       catalog,
       category,
+      plan_digest,
       env,
     });
   }
@@ -659,6 +661,8 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held ? [] : egress,
     axis: sel.axis ?? [],
+    // An execution lease is minted for the approved plan with this digest.
+    ...(typeof plan_digest === "string" && plan_digest ? { plan_digest } : {}),
   });
   if (!mint?.ok) {
     return {

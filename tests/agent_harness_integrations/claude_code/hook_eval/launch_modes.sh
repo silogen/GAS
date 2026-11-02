@@ -148,8 +148,10 @@ run_mode hook_on       settings "${AXIS_ISOLATION[@]}"
 
 # What claude_job.sh runs when a launch opens something (stack/shared/harness_launch.js):
 # GAS_HARNESS_TOOLS=bookkeeping, GAS_PROJECT_MEMORY=on (here with a fixed text
-# in place of the screened CLAUDE.md the launcher reads), and both. The model
-# also calls TodoWrite, then Read on a file outside the work directory.
+# in place of the screened CLAUDE.md the launcher reads), both, and
+# GAS_HARNESS_TOOLS=planning's tool list (its prompts go to the unified
+# gateway, which this survey does not run). The model also calls TodoWrite,
+# then Read on a file outside the work directory.
 # open_mode NAME GAS_HARNESS_TOOLS GAS_PROJECT_MEMORY
 open_mode() {
   local saved="$AXIS_ALLOWED_TOOLS" memory=()
@@ -167,6 +169,7 @@ open_mode() {
   MODE_ALLOWED=""
   MODE_FAKE=()
 }
-open_mode open_tools   bookkeeping off
-open_mode open_memory  none        on
-open_mode open_both    bookkeeping on
+open_mode open_tools    bookkeeping off
+open_mode open_memory   none        on
+open_mode open_both     bookkeeping on
+open_mode open_planning planning    off

@@ -174,6 +174,7 @@ export async function startBroker({
         egress: Array.isArray(args.egress) ? args.egress : [],
         catalog: args.catalog && typeof args.catalog === "object" ? args.catalog : null,
         category: str(args.category),
+        plan_digest: str(args.plan_digest),
         env: callEnv(env, args.env),
       }),
     }),

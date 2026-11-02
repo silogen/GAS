@@ -35,7 +35,13 @@ test("axis_product_launch_prep stops on a GAS_HARNESS_TOOLS the host launch does
 });
 
 test("the guest launch in the session VM refuses what it does not honor yet, and starts as before without it", { skip: !haveBash && "no bash" }, () => {
-  for (const env of [{ GAS_HARNESS_TOOLS: "bookkeeping" }, { GAS_PROJECT_MEMORY: "on" }]) {
+  for (const env of [
+    { GAS_HARNESS_TOOLS: "bookkeeping" },
+    { GAS_HARNESS_TOOLS: "planning" },
+    { GAS_PROJECT_MEMORY: "on" },
+    { GAS_PLANNING: "on" },
+    { GAS_PLAN_FIRST: "on" },
+  ]) {
     const r = gating('axis_guest_claude_argv "echo PONG"; echo rc=$?; echo "argv=${HARNESS_ARGV:-}"', env);
     assert.match(r.stdout, /rc=2/, JSON.stringify(env));
     assert.match(r.stdout, /^argv=$/m, "no HARNESS_ARGV");

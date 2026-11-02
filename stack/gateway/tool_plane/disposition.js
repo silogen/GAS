@@ -145,6 +145,7 @@ export const EVIDENCE_KIND = {
   base_model: "base_model",
   ingress: "ingress",
   memory: "memory",
+  plan: "plan",
 };
 
 export function digestOf(value) {
@@ -165,6 +166,7 @@ export function citeAdmissionEvidence({
   chokepoint = null,
   harness = null,
   memory = { digest: null, reason: "no_launch_record" },
+  plan = null,
   ingress = [],
 } = {}) {
   const out = [];
@@ -185,6 +187,8 @@ export function citeAdmissionEvidence({
   const cited = { kind: EVIDENCE_KIND.memory, digest: typeof memory?.digest === "string" ? memory.digest : null };
   if (memory?.reason) cited.reason = String(memory.reason);
   out.push(cited);
+  // The approved plan the acting lease was minted for (an execution lease only).
+  if (typeof plan === "string" && plan) out.push({ kind: EVIDENCE_KIND.plan, digest: plan });
   for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
     if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });
   }

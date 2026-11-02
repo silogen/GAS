@@ -3,14 +3,17 @@
 //
 // SPDX-License-Identifier: MIT
 
-// gas-approve: decide held turns and held commands on the approver's admin socket.
+// gas-approve: decide held turns, held commands and plans, and answer the
+// agent's questions, on the approver's admin socket.
 //
 //   gas-approve list
+//   gas-approve show <approval_id>           the whole plan or question
 //   gas-approve approve <approval_id>
 //   gas-approve approve <approval_id> --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints
 //   gas-approve deny <approval_id> [reason]
+//   gas-approve answer <approval_id> <answer>
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
@@ -26,9 +29,34 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | approve <id> [--clear-taint <reason>] | deny <id> [reason] | stop <session> [reason]",
+    "usage: gas-approve list | show <id> | approve <id> [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
   );
   process.exit(64);
+}
+
+const indent = (text, n = 12) =>
+  String(text ?? "")
+    .split("\n")
+    .slice(0, n)
+    .map((l) => `    | ${l}`)
+    .join("\n");
+
+/** A plan or a question, as a person reads it before deciding. */
+function printProposal(p, { whole = false } = {}) {
+  if (p.kind === "plan") {
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} plan ${p.plan_digest} needs ${p.needs} waiting ${age(p.requested_at)}`);
+    console.log(indent(p.plan, whole ? Infinity : 12));
+    if (!whole && (p.plan_clipped || p.plan.split("\n").length > 12)) console.log(`    (more: gas-approve show ${p.approval_id})`);
+    return true;
+  }
+  if (p.kind === "question") {
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} question${p.header ? ` [${p.header}]` : ""} waiting ${age(p.requested_at)}`);
+    console.log(indent(p.question, whole ? Infinity : 12));
+    if (p.options?.length) console.log(`    options: ${p.options.join(" | ")}`);
+    console.log(`    answer with: gas-approve answer ${p.approval_id} "<answer>"`);
+    return true;
+  }
+  return false;
 }
 
 function age(sec) {
@@ -54,6 +82,8 @@ function printTaint(t, id) {
 
 let msg;
 if (cmd === "list") msg = { op: "list" };
+else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
+else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, approver, answer: rest.join(" ").trim() };
 else if (cmd === "approve" && arg && rest[0] === "--clear-taint") {
   const reason = rest.slice(1).join(" ").trim();
   if (!reason) usage();
@@ -68,9 +98,15 @@ try {
     console.error(`gas-approve: ${reply.error}`);
     process.exit(1);
   }
-  if (reply.type === "list") {
+  if (reply.type === "approval") {
+    if (!printProposal(reply.approval, { whole: true })) console.log(JSON.stringify(reply.approval, null, 2));
+  } else if (reply.type === "list") {
     if (reply.pending.length === 0) console.log("nothing held");
     for (const p of reply.pending) {
+      if (printProposal(p)) {
+        printTaint(p.taint, p.approval_id);
+        continue;
+      }
       if (p.kind === "command") {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
@@ -84,6 +120,8 @@ try {
     }
   } else if (cmd === "stop") {
     console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
+  } else if (cmd === "answer") {
+    console.log(`answered ${arg} as ${approver}`);
   } else {
     const cleared = msg.clear_taint ? " and cleared the session's taint" : "";
     console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg}${cleared} as ${approver}`);

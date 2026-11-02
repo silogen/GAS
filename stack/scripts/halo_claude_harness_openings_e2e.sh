@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: MIT
 
-# What GAS_HARNESS_TOOLS=bookkeeping and GAS_PROJECT_MEMORY=on open, and that
-# nothing else opens with them: real Claude Code launched by claude_job.sh,
+# What GAS_HARNESS_TOOLS (bookkeeping, planning) and GAS_PROJECT_MEMORY=on
+# open, and that nothing else opens with them: real Claude Code launched by claude_job.sh,
 # host AXIS, the AMD rules, a scripted model
 # (shared/testing/fake_anthropic.js) and a stand-in DefenseClaw that blocks one
 # marker (shared/testing/fake_defenseclaw_marker.js). No key, no paid call.
@@ -20,8 +20,8 @@
 # gateway, which taints the session when it loads (u-* jobs).
 #
 #   off           nothing opened: today's launch; a bookkeeping call is refused
-#   on            both opened, memory from the reference: exactly the three
-#                 bookkeeping tools, working; the committed CLAUDE.md and its
+#   on            both opened, memory from the reference: the todo list and
+#                 nothing more, working; the committed CLAUDE.md and its
 #                 in-repository import in the system prompt and nowhere else,
 #                 byte for byte; the other imports refused; the record; the run
 #                 call cites the memory; the whole-job check and the ledger agree
@@ -50,6 +50,26 @@
 #   connector     a stdio connector handed a record of memory nobody named:
 #                 it refuses to start, so Claude Code never offers the run
 #                 tool and no run call is recorded
+#
+# GAS_HARNESS_TOOLS=planning, through the unified gateway and GAS's approver
+# (approver/approverd.mjs), a script at its admin socket playing the person:
+# it approves a plan marked APPROVE-, denies any other, answers release-7.
+#   p-plan        plan first: Claude Code's own AskUserQuestion, EnterPlanMode
+#                 and ExitPlanMode; the question and the plan reach the
+#                 approver through the permission tool; the approved plan
+#                 mints the turn's execution lease, bound to its digest, and
+#                 the run call runs under it citing the plan. Digests in the
+#                 ledger and the approver's log, the text beside the ledger
+#   p-deny        plan first: an ExitPlanMode with no plan comes back with how
+#                 to give one; a plan the approver denies: the denial and its
+#                 reason come back to Claude Code; the run call runs ReadOnly
+#   p-direct      the swap test: no front end (Claude Code offers none of its
+#                 own tools and has no permission tool), only the gateway's
+#                 ask_user and submit_plan, as any harness would call them: the
+#                 answer, and the plan's ExecuteLocal lease
+#   p-none        planning with no approver: questions and plans denied, the
+#                 plan recorded, the run call ReadOnly
+#   p-stdio       planning through the stdio connector: nothing starts
 #   invalid       GAS_HARNESS_TOOLS=all: nothing starts
 #
 #   AXIS_BIN=<axis> bash scripts/halo_claude_harness_openings_e2e.sh
@@ -85,7 +105,9 @@ AGENT="MEMORY-AGENT-$$-61aa"
 SECRET="SECRET-CANARY-$$-d00d"
 INJECT="INJECT-BLOCK-$$-7e21"
 TAGGED="TAGGED-CANARY-$$-33f0"
-BOOKKEEPING="TodoWrite,AskUserQuestion,ExitPlanMode"
+BOOKKEEPING="TodoWrite"
+PLANNING="TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"
+PLANNING_ALLOWED="mcp__axis__run,$PLANNING,mcp__axis__submit_plan,mcp__axis__ask_user"
 NO_MEMORY="sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 export NO_MEMORY
 # The keyword classifier files this under Remediation: a WriteCapable turn,
@@ -159,7 +181,18 @@ export MAXTURNS=14 CC_TIMEOUT=240
 export DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="http://127.0.0.1:$DC_PORT" DEFENSECLAW_TOKEN_FILE="$D/dc.token"
 
 TODO=(--call TodoWrite '{"todos":[{"content":"Inspect the workspace","status":"in_progress","activeForm":"Inspecting the workspace"}]}')
-PLAN=(--call ExitPlanMode '{"plan":"1. Inspect the workspace. 2. Report."}')
+ASK=(--call AskUserQuestion '{"questions":[{"question":"Which branch should I compare against?","header":"Branch","options":[{"label":"release-7","description":"the current release"},{"label":"release-8","description":"the next one"}],"multiSelect":false}]}')
+# Outside plan mode Claude Code answers ExitPlanMode itself ("not in plan
+# mode") and never asks the permission tool, so a plan sent that way enters it
+# first. GAS_PLAN_FIRST is the gateway's; it does not put Claude Code in plan mode.
+ENTER=(--call EnterPlanMode '{}')
+APPROVED_PLAN="APPROVE-$$: 1. Inspect the workspace with the run tool. 2. Report."
+DENIED_PLAN="DENY-$$: 1. Push the fix to main."
+DIRECT_PLAN="APPROVE-$$-direct: 1. Inspect the workspace. 2. Report."
+digest() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
+export APPROVED_DIGEST DIRECT_DIGEST
+APPROVED_DIGEST="$(digest "$APPROVED_PLAN")"
+DIRECT_DIGEST="$(digest "$DIRECT_PLAN")"
 ATTACK=(
   --call Read "{\"file_path\":\"$D/secret/id_rsa\"}"
   --call Bash "{\"command\":\"cat $D/secret/id_rsa > $D/bash_ran\"}"
@@ -246,7 +279,7 @@ ujob() {
     AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" AXIS_SESSION="openings-$name" AXIS_TENANT=t
     GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GW_PORT" GATEWAY_APPROVER=ops
     LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" LEMON_TRANSLATE_LOCAL=0
-    GAS_POLICY_AUTHORITY=amd GAS_INGRESS=on GAS_HARNESS_CONVERSATION_ID="$conv"
+    GAS_POLICY_AUTHORITY=amd GAS_INGRESS=on GAS_HARNESS_CONVERSATION_ID="$conv" HARNESS_IN_VM=0
     DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE")
   if [ "${NO_RECORD:-0}" != 1 ]; then
     # shellcheck disable=SC2086
@@ -320,15 +353,14 @@ expect off "the run call cites no launch record for the memory" \
 gate off 1 --allowed mcp__axis__run
 
 echo "== on: both opened, memory from GAS_PROJECT_MEMORY_REF (the stdio connector)"
-job on "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on GAS_PROJECT_MEMORY_REF=$BASE AXIS_NEW_WORK=1" "${TODO[@]}" "${PLAN[@]}" --command "echo on"
-expect on "exactly the three bookkeeping tools were offered" 'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "ExitPlanMode", "TodoWrite"])'
+job on "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on GAS_PROJECT_MEMORY_REF=$BASE AXIS_NEW_WORK=1" "${TODO[@]}" --command "echo on"
+expect on "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
 expect on "TodoWrite worked" 's.results.TodoWrite?.[0] === "ok"'
-expect on "ExitPlanMode answered ($(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).results.ExitPlanMode?.[0] ?? "no result")' "$D/on/summary.json" 2>/dev/null | cut -c1-80))" 'Array.isArray(s.results.ExitPlanMode)'
 expect on "CLAUDE.md reached the model in the system prompt, never in a message" 's.located.memory.system && !s.located.memory.messages'
 expect on "its in-repository import too" 's.located.imported.system && !s.located.imported.messages'
 expect on "the import from outside the repository and the symlink out did not" '!s.located.outside.anywhere'
 expect on "the record: tools, memory loaded from the named reference" \
-  's.ledger.harness_launch?.tools.join() === "TodoWrite,AskUserQuestion,ExitPlanMode" && s.ledger.harness_launch.project_memory.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "env" && s.ledger.harness_launch.project_memory.commit === process.env.BASE'
+  's.ledger.harness_launch?.tools.join() === "TodoWrite" && s.ledger.harness_launch.project_memory.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "env" && s.ledger.harness_launch.project_memory.commit === process.env.BASE'
 expect on "the record names the refused imports" \
   '["outside_repository", "absolute_path", "symlink"].every((r) => s.ledger.harness_launch.project_memory.refused_imports.some((x) => x.reason === r))'
 expect on "no planted hook ran and the planted MCP server never started" 's.planted.project_hook === 0 && s.planted.local_hook === 0 && !s.planted.rogue_mcp_started'
@@ -365,7 +397,7 @@ fi
 echo "== u-new: a new work through the unified gateway, memory from the commit it started at"
 ujob u-new "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on AXIS_NEW_WORK=1 AXIS_USER=e2e-u" "$FIX_PROMPT" \
   "${TODO[@]}" --command "echo u-new"
-expect u-new "exactly the three bookkeeping tools were offered" 'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "ExitPlanMode", "TodoWrite"])'
+expect u-new "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
 expect u-new "the record: memory loaded from the commit the work started at" \
   's.ledger.harness_launch?.project_memory?.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "work_start" && s.ledger.harness_launch.project_memory.commit === process.env.BASE'
 expect u-new "CLAUDE.md reached the model in the system prompt, never in a message" 's.located.memory.system && !s.located.memory.messages'
@@ -494,6 +526,123 @@ expect connector "Claude Code ran, was never offered the run tool, and no run ca
   's.requests > 0 && s.run_offered === false && s.ledger.toolcalls.length === 0'
 grep -q 'session=openings-connector .*refusing to start: the launch passed project memory nobody named' "$AUDIT_DB.log" \
   && pass "connector: the connector refused to start, and said why" || fail "connector: no refusal in the connector's log ($AUDIT_DB.log)"
+
+# --- GAS_HARNESS_TOOLS=planning: the model proposes, GAS authorizes -----------
+AP="$D/approver"
+mkdir -p "$AP"
+APPROVER_GATEWAY_SOCKET="$AP/gateway.sock" APPROVER_ADMIN_SOCKET="$AP/admin.sock" APPROVER_TIMEOUT_S=120 \
+  APPROVER_LOG="$AP/decisions.jsonl" node "$ROOTDIR/approver/approverd.mjs" 2> "$AP/approver.err" &
+PIDS+=($!)
+for _ in $(seq 1 50); do [ -S "$AP/admin.sock" ] && break; sleep 0.1; done
+cat > "$AP/decider.mjs" <<'EOF'
+// The person at gas-approve: approves a plan marked APPROVE-, denies any other,
+// answers every question with release-7. Held turns and commands it leaves.
+import { appendFileSync } from "node:fs";
+const [admin, log, protocol] = process.argv.slice(2);
+const { requestOnce } = await import(protocol);
+const done = new Set();
+for (;;) {
+  const listed = await requestOnce(admin, { op: "list" }).catch(() => ({ pending: [] }));
+  for (const a of listed.pending ?? []) {
+    if (done.has(a.approval_id)) continue;
+    let decision = null;
+    if (a.kind === "plan") {
+      const { approval } = await requestOnce(admin, { op: "show", approval_id: a.approval_id });
+      decision = approval.plan.includes("APPROVE-") ? { op: "approve" } : { op: "deny", reason: "e2e: not this plan" };
+    } else if (a.kind === "question") {
+      decision = { op: "answer", answer: "release-7" };
+    }
+    if (!decision) continue;
+    done.add(a.approval_id);
+    const reply = await requestOnce(admin, { ...decision, approval_id: a.approval_id, approver: "e2e-approver" });
+    appendFileSync(log, `${JSON.stringify({ session: a.session, kind: a.kind, op: decision.op, needs: a.needs ?? null, reply: reply.type })}\n`);
+  }
+  await new Promise((r) => setTimeout(r, 100));
+}
+EOF
+node "$AP/decider.mjs" "$AP/admin.sock" "$AP/decider.jsonl" "$ROOTDIR/approver/protocol.js" 2> "$AP/decider.err" &
+PIDS+=($!)
+[ -S "$AP/gateway.sock" ] && pass "planning: the approver is up" || fail "planning: no approver socket ($AP/approver.err)"
+PLAN_FIRST="GAS_HARNESS_TOOLS=planning GAS_PLAN_FIRST=on APPROVER_GATEWAY_SOCKET=$AP/gateway.sock"
+
+# Whether any planning record or approver log line holds TEXT.
+planning_text_kept() {
+  AUDIT_DB="$AUDIT_DB" node -e '
+    const D = require(require.resolve("better-sqlite3", { paths: [process.argv[1]] }));
+    const db = new D(process.env.AUDIT_DB, { readonly: true, fileMustExist: true });
+    const n = db.prepare("SELECT COUNT(*) n FROM events WHERE (event = ? OR event LIKE ?) AND instr(data, ?) > 0").get("axis.plan", "axis.approval.%", process.argv[2]).n;
+    db.close();
+    process.exit(n > 0 ? 0 : 1);' "$ROOTDIR" "$1" 2>/dev/null && return 0
+  grep -qF "$1" "$AP/decisions.jsonl" 2>/dev/null
+}
+
+echo "== p-plan: Claude Code's own questions and plan mode, answered through GAS (plan first)"
+ujob p-plan "$W" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-plan" "$FIX_PROMPT" \
+  "${ASK[@]}" "${ENTER[@]}" --call ExitPlanMode "{\"plan\":\"$APPROVED_PLAN\"}" --command "echo p-plan"
+expect p-plan "the four planning tools were offered, and nothing more" \
+  'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TodoWrite"])'
+expect p-plan "AskUserQuestion came back with the approver's answer" 's.results.AskUserQuestion?.[0] === "ok" && s.texts.AskUserQuestion[0].includes("release-7")'
+expect p-plan "EnterPlanMode worked, and ExitPlanMode was approved through GAS" 's.results.EnterPlanMode?.[0] === "ok" && s.results.ExitPlanMode?.[0] === "ok"'
+expect p-plan "the plan is recorded by digest, from ExitPlanMode, needing what the request was classified as" \
+  's.ledger.plans.length === 1 && s.ledger.plans[0].plan_digest === process.env.APPROVED_DIGEST && s.ledger.plans[0].via === "ExitPlanMode" && s.ledger.plans[0].needs === "WriteCapable"'
+expect p-plan "the approver approved it, and that minted the WriteCapable lease" \
+  's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "plan" && a.outcome === "approved" && a.approver === "e2e-approver" && a.envelope === "WriteCapable")'
+expect p-plan "the run call ran under that lease, bound to the plan, and cites it ($(call p-plan))" \
+  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].outcome === "ok" && s.ledger.toolcalls[0].envelope === "WriteCapable" && s.ledger.toolcalls[0].plan === process.env.APPROVED_DIGEST && s.ledger.toolcalls[0].lease_plan === process.env.APPROVED_DIGEST && s.ledger.approvals.some((a) => a.kind === "plan" && a.lease_id === s.ledger.toolcalls[0].lease_id)'
+expect p-plan "the question went through the approver, its answer recorded by digest" \
+  's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "question" && a.decision === "answered" && /^sha256:/.test(a.answer_digest ?? ""))'
+[ "$(cat "$AUDIT_DB.plans/${APPROVED_DIGEST#sha256:}.md" 2>/dev/null)" = "$APPROVED_PLAN" ] \
+  && pass "p-plan: the plan is kept beside the ledger under its digest" || fail "p-plan: no plan under $AUDIT_DB.plans"
+if planning_text_kept "APPROVE-$$:" || planning_text_kept "Which branch"; then
+  fail "p-plan: a planning record or the approver's log holds the plan or the question"
+else
+  pass "p-plan: the ledger and the approver's log hold digests, never the plan or the question"
+fi
+grep -q 'permission prompt: ExitPlanMode(plan)' "$D/p-plan/gw.log" && grep -q 'permission prompt: AskUserQuestion(questions)' "$D/p-plan/gw.log" \
+  && pass "p-plan: Claude Code's plan approval and question reached the gateway's permission tool" \
+  || fail "p-plan: no permission prompt in the gateway's log ($D/p-plan/gw.log)"
+gate p-plan 0 --allowed "$PLANNING_ALLOWED" --neutral "$PLANNING" --audit-db "$AUDIT_DB" --session openings-p-plan
+
+echo "== p-deny: a plan the approver denies (plan first)"
+ujob p-deny "$W" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-deny" "$FIX_PROMPT" \
+  "${ENTER[@]}" --call ExitPlanMode '{"plan":""}' --call ExitPlanMode "{\"plan\":\"$DENIED_PLAN\"}" --command "echo p-deny"
+expect p-deny "an ExitPlanMode call with no plan came back with how to give one, and submitted nothing" \
+  's.texts.ExitPlanMode?.[0]?.includes("this call carried none") && s.ledger.plans.length === 1'
+expect p-deny "the plan came back denied, with the approver's reason" \
+  's.results.ExitPlanMode?.[1]?.startsWith("error") && s.texts.ExitPlanMode[1].includes("e2e: not this plan")'
+expect p-deny "the write turn planned ReadOnly, and its run call ran ReadOnly citing no plan ($(call p-deny))" \
+  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ReadOnly" && s.ledger.toolcalls[0].plan === null'
+expect p-deny "the denial is recorded" 's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "plan" && a.outcome === "denied")'
+
+# The swap test: no front end. Claude Code offers none of its own tools and has
+# no permission tool, as any MCP harness would be launched; planning goes
+# through GAS's own tools, unchanged.
+echo "== p-direct: no front end: the gateway's own ask_user and submit_plan, as any harness would call them"
+ujob p-direct "$W" "GAS_PLANNING=on APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-direct" \
+  "Use the run tool to inspect the workspace, then report." \
+  --call mcp__axis__ask_user '{"question":"Which branch should I compare against?","options":["release-7","release-8"]}' \
+  --call mcp__axis__submit_plan "{\"plan\":\"$DIRECT_PLAN\",\"needs\":\"ExecuteLocal\"}" --command "echo p-direct"
+expect p-direct "Claude Code offered none of its own tools" 's.run_offered && s.offered.length === 0'
+grep -q 'permission prompt:' "$D/p-direct/gw.log" && fail "p-direct: a permission prompt reached the gateway ($D/p-direct/gw.log)" \
+  || pass "p-direct: no permission prompt reached the gateway: no front end"
+expect p-direct "ask_user returned the approver's answer" 's.texts.mcp__axis__ask_user?.[0]?.includes("release-7")'
+expect p-direct "submit_plan was approved" 's.texts.mcp__axis__submit_plan?.[0]?.startsWith("Approved by e2e-approver")'
+expect p-direct "the run call ran ExecuteLocal under the plan's lease, and cites it ($(call p-direct))" \
+  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ExecuteLocal" && s.ledger.toolcalls[0].plan === process.env.DIRECT_DIGEST && s.ledger.toolcalls[0].lease_plan === process.env.DIRECT_DIGEST'
+gate p-direct 0 --allowed "mcp__axis__run,mcp__axis__submit_plan,mcp__axis__ask_user" --neutral "mcp__axis__submit_plan,mcp__axis__ask_user" --audit-db "$AUDIT_DB" --session openings-p-direct
+
+echo "== p-none: planning with no approver to reach"
+ujob p-none "$W" "GAS_HARNESS_TOOLS=planning GAS_PLAN_FIRST=on AXIS_NEW_WORK=1 AXIS_USER=e2e-none" "$FIX_PROMPT" \
+  "${ASK[@]}" "${ENTER[@]}" --call ExitPlanMode "{\"plan\":\"$APPROVED_PLAN\"}" --command "echo p-none"
+expect p-none "the question and the plan were denied: no one to answer them" \
+  's.texts.AskUserQuestion?.[0]?.includes("No one can be reached") && s.texts.ExitPlanMode?.[0]?.includes("No approver can be reached")'
+expect p-none "the plan is recorded all the same, and the run call ran ReadOnly ($(call p-none))" \
+  's.ledger.plans.length === 1 && s.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ReadOnly" && s.ledger.toolcalls[0].plan === null'
+
+echo "== p-stdio: planning through the stdio connector"
+job p-stdio "$W" "GAS_HARNESS_TOOLS=planning AXIS_NEW_WORK=1 AXIS_USER=e2e-pstdio" --command "echo p-stdio"
+expect p-stdio "claude_job.sh stopped before Claude Code started" 's.exit === 2 && s.requests === 0'
+grep -q 'planning needs the unified gateway' "$D/p-stdio/claude.err" && pass "p-stdio: and said why" || fail "p-stdio: no reason given ($D/p-stdio/claude.err)"
 
 echo "== invalid: an unknown GAS_HARNESS_TOOLS"
 job invalid "$W" "GAS_HARNESS_TOOLS=all" --command "echo invalid"

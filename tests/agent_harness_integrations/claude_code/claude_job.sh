@@ -103,8 +103,16 @@ if [ "${GAS_HARNESS_TOOLS:-none}" != none ] || [ "${GAS_PROJECT_MEMORY:-off}" !=
   fi
 fi
 
+# Planning through GAS (axis_planning_on): submit_plan, ask_user and the
+# permission tool wait for a person at GAS's approver, so a tool call may wait
+# as long as the approver does.
+if axis_planning_on; then
+  export MCP_TOOL_TIMEOUT="${MCP_TOOL_TIMEOUT:-660000}"
+fi
+
 _CC_GATE=(
   "${AXIS_ISOLATION[@]}"
+  ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"}
   ${_CC_MEMORY[@]+"${_CC_MEMORY[@]}"}
   ${_CC_CONVERSATION[@]+"${_CC_CONVERSATION[@]}"}
   --settings "$_CC_SETTINGS"

@@ -50,9 +50,16 @@
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
-#                                          the gateway's own tools and the harness's
-#                                          bookkeeping: results trusted as the user's side
+#   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, session_info, submit_plan,
+#                                          ask_user, permission) and the harness's
+#                                          TodoWrite, AskUserQuestion, EnterPlanMode,
+#                                          ExitPlanMode: results trusted as the user's side
+#   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;
+#                                          a plan approved through the approver mints the
+#                                          turn's execution lease, bound to its digest
+#   GAS_PLAN_FIRST        off              on: also start every turn ReadOnly, whatever
+#                                          it was classified as (implies GAS_PLANNING)
+#   GAS_PLANS_DIR         <AUDIT_DB>.plans  where plans are kept under their digests
 #   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the

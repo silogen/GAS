@@ -27,26 +27,58 @@ AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillS
 # shellcheck disable=SC2034
 CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
 
-# Claude Code's own tools that GAS_HARNESS_TOOLS=bookkeeping offers besides the
-# gateway's: the model's own notes and the user's answers, nothing that runs,
-# writes or sends. HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the same
-# list, which the gateway's strict modes let through.
+# Claude Code's own tools a launch may offer besides the gateway's, nothing
+# that runs, writes or sends:
+#   GAS_HARNESS_TOOLS=bookkeeping  the model's own notes (TodoWrite)
+#   GAS_HARNESS_TOOLS=planning     also its questions and plan mode, as a front
+#                                  end to GAS's planning: the gateway's
+#                                  permission tool takes Claude Code's prompts
+#                                  (--permission-prompt-tool) to GAS's approver.
+#                                  Needs the unified gateway with GAS_PLANNING=on.
+# HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the planning list, which
+# the gateway's strict modes let through.
+#
+# Planning itself is the gateway's submit_plan and ask_user, the same for any
+# harness. They are allowed whenever planning is on (GAS_PLANNING or
+# GAS_PLAN_FIRST, the gateway's settings, or GAS_HARNESS_TOOLS=planning),
+# whatever else the launch offers; without the front end it works the same.
 # shellcheck disable=SC2034
-AXIS_HARNESS_BOOKKEEPING="TodoWrite,AskUserQuestion,ExitPlanMode"
+AXIS_HARNESS_BOOKKEEPING="TodoWrite"
+# shellcheck disable=SC2034
+AXIS_HARNESS_PLANNING="TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"
+# shellcheck disable=SC2034
+AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 
-# GAS_HARNESS_TOOLS (none, the default, or bookkeeping) sets AXIS_HARNESS_TOOLS
-# and adds those tools to AXIS_ALLOWED_TOOLS. Any other value fails.
+# Whether this launch plans through GAS.
+axis_planning_on() {
+  [ "${GAS_PLANNING:-off}" = on ] || [ "${GAS_PLAN_FIRST:-off}" = on ] || [ "${GAS_HARNESS_TOOLS:-none}" = planning ]
+}
+
+# GAS_HARNESS_TOOLS (none, the default, bookkeeping or planning) sets
+# AXIS_HARNESS_TOOLS, adds those tools (and, when planning is on, the
+# gateway's planning tools) to AXIS_ALLOWED_TOOLS, and sets
+# AXIS_PERMISSION_PROMPT, the flag claude_job.sh adds for planning's front
+# end. Any other value fails.
 axis_harness_tools() {
+  AXIS_PERMISSION_PROMPT=()
+  local add
   case "${GAS_HARNESS_TOOLS:-none}" in
     none) AXIS_HARNESS_TOOLS="" ;;
     bookkeeping) AXIS_HARNESS_TOOLS="$AXIS_HARNESS_BOOKKEEPING" ;;
+    planning)
+      AXIS_HARNESS_TOOLS="$AXIS_HARNESS_PLANNING"
+      # shellcheck disable=SC2034
+      AXIS_PERMISSION_PROMPT=(--permission-prompt-tool mcp__axis__permission)
+      ;;
     *)
-      echo "[gating] FAIL: GAS_HARNESS_TOOLS must be none or bookkeeping, got ${GAS_HARNESS_TOOLS}" >&2
+      echo "[gating] FAIL: GAS_HARNESS_TOOLS must be none, bookkeeping or planning, got ${GAS_HARNESS_TOOLS}" >&2
       return 2
       ;;
   esac
+  add="$AXIS_HARNESS_TOOLS"
+  axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
   local t
-  for t in ${AXIS_HARNESS_TOOLS//,/ }; do
+  for t in ${add//,/ }; do
     case ",$AXIS_ALLOWED_TOOLS," in
       *",$t,"*) ;;
       *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$t" ;;
@@ -130,8 +162,8 @@ axis_guest_claude_argv() {
   fi
   # The guest claude starts --bare: what a host launch opens of it is not
   # honored here yet, so a launch asking for it stops instead of running without.
-  if [ "${GAS_HARNESS_TOOLS:-none}" != none ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ]; then
-    echo "[gating] FAIL: GAS_HARNESS_TOOLS and GAS_PROJECT_MEMORY are host launches for now; the harness in the session VM starts with neither (HARNESS_IN_VM=0 keeps the harness on the host)" >&2
+  if [ "${GAS_HARNESS_TOOLS:-none}" != none ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] || axis_planning_on; then
+    echo "[gating] FAIL: GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY and planning are host launches for now; the harness in the session VM starts with none of them (HARNESS_IN_VM=0 keeps the harness on the host)" >&2
     return 2
   fi
   HARNESS_ARGV="$(python3 -c 'import json, sys

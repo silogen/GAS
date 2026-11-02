@@ -32,12 +32,20 @@ import { createHash } from "node:crypto";
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
 /** The harness's bookkeeping: the harness's or the user's own words, with no
- *  effect outside the harness. */
-export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
+ *  effect outside the harness. AskUserQuestion's answers and ExitPlanMode's
+ *  approval come from GAS's approver (the gateway's permission tool), never
+ *  from the harness itself; EnterPlanMode only changes how it works. */
+export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
+
+/** The gateway's planning tools: a plan submitted for approval, a question to
+ *  the user, and the permission tool a harness hands its own prompts to. Their
+ *  answers are GAS's or the user's words. */
+export const PLANNING_TOOLS = Object.freeze(["submit_plan", "ask_user", "permission"]);
 
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
   "mcp__axis__session_info",
+  ...PLANNING_TOOLS.map((t) => `mcp__axis__${t}`),
   ...HARNESS_BOOKKEEPING_TOOLS,
 ]);
 

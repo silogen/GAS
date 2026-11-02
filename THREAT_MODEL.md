@@ -97,6 +97,7 @@ per-call control that does.
 | Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | DefenseClaw's verdict, the receipt and AXIS enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
 | Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
+| A plan that grants itself authority | A harness's plan mode is a behaviour the model is asked to follow: its approval is a prompt the harness answers, or skips when nobody is there, and nothing ties what was approved to what then runs. | The model proposes; GAS authorizes (`GAS_PLANNING`, `gateway/planning.js`). A plan, from the gateway's `submit_plan` or a harness's own plan approval through the gateway's permission tool, becomes authority only when GAS's approver, its own uid, approves it. The approver checks the plan's digest against the text it shows and refuses a plan it cannot show whole. The approval mints the turn's execution lease, bound to the plan's digest, with the envelope the plan needs and only the catalog row and egress the user's request matched, and every call under it cites the plan. Denied, expired, unanswered or stale (the turn or its lease changed), nothing changes, and a request DefenseClaw vetoed cannot be planned past. With `GAS_PLAN_FIRST=on` every turn plans ReadOnly. A harness's own plan mode is only a front end: any MCP harness plans with `submit_plan` and `ask_user` alone, and gets the same approval, digest and lease. Claude Code's front end hands its prompts to the gateway's permission tool, which answers only plan approval and questions, and denies every other prompt. An approval grants a lease in GAS and nothing in the harness: the permission tool passes back only the plan, never the permissions a plan prompt asks for (Claude Code's `allowedPrompts`), which the approver never sees. Through the stdio connector, which has no approver, planning does not start. |
 | Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc` or agent configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json` and similar files at any depth. |
 
 ## What tool-call isolation does not cover
@@ -114,9 +115,17 @@ per-call control that does.
   untainted. The memory loader reads the pinned commit, so a file written
   after the pin never becomes memory for that work; the ways such a file
   still reaches the model are `run` output and sync-back, which carries
-  `CLAUDE.md` and git objects back with a work. Information-flow control and
-  plan-then-execute designs (CaMeL, FIDES, the design-patterns paper below)
-  address this layer more fully.
+  `CLAUDE.md` and git objects back with a work. With `GAS_PLAN_FIRST=on` a
+  turn acts beyond reading only under a plan a person approved, but the plan
+  is written by the same model the content may be steering, and the person
+  approves what it says. Information-flow control and plan-then-execute
+  designs that keep untrusted content away from the planner (CaMeL, FIDES, the
+  design-patterns paper below) address this layer more fully.
+- **Whether a call follows its plan.** An approved plan bounds the turn's
+  lease, not each call: the calls under it are judged one by one against the
+  lease (envelope, pinned policy, egress, DefenseClaw), not against the plan's
+  steps, so a command the plan never mentioned runs if the lease allows it.
+  Checking each call against the approved plan is not done here.
 - **Outside MCP servers.** Servers registered with `GAS_MCP_SERVERS` are
   started by the gateway on the host, not inside AXIS or the session sandbox.
   Their arguments and results are screened and a tainted session may call only

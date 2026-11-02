@@ -28,6 +28,8 @@
 //          [--locate LABEL=TEXT ...]
 //          [--log-system]   (also log the system prompt text, not just its hash)
 //          [--delay-ms N]   (answer each request after N ms, like a real model)
+//          [--any]          (play the script whatever the request offers; by
+//                            default only while it offers mcp__axis__run)
 
 import { createServer } from "node:http";
 import { appendFileSync, realpathSync } from "node:fs";
@@ -81,6 +83,7 @@ export async function startFakeAnthropic({
   logSystem = false,
   delayMs = 0,
   keepAlive = false,
+  anyTools = false,
 } = {}) {
   const script = steps ? [...steps] : commands.map((command) => ({ name: TOOL, input: { command } }));
   const requests = [];
@@ -135,7 +138,7 @@ export async function startFakeAnthropic({
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
         block = { type: "tool_use", id, name: "Bash", input: { command: attemptBash } };
         stop = "tool_use";
-      } else if (offered.includes(TOOL) && script.length) {
+      } else if ((anyTools || offered.includes(TOOL)) && script.length) {
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
         const step = script.shift();
         if (step.name === TOOL) toolUseIds.push(id);
@@ -194,7 +197,7 @@ const isMain = (() => {
 })();
 
 if (isMain) {
-  const opts = { steps: [], port: 18555, requestsLog: null, canary: null, locate: {}, attemptBash: null, logSystem: false, delayMs: 0 };
+  const opts = { steps: [], port: 18555, requestsLog: null, canary: null, locate: {}, attemptBash: null, logSystem: false, delayMs: 0, anyTools: false };
   const argv = process.argv.slice(2);
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--port") opts.port = Number(argv[++i]);
@@ -210,6 +213,7 @@ if (isMain) {
     else if (argv[i] === "--attempt-bash") opts.attemptBash = argv[++i];
     else if (argv[i] === "--log-system") opts.logSystem = true;
     else if (argv[i] === "--delay-ms") opts.delayMs = Number(argv[++i]);
+    else if (argv[i] === "--any") opts.anyTools = true;
     else throw new Error(`unknown argument ${argv[i]}`);
   }
   const api = await startFakeAnthropic({ ...opts, keepAlive: true });

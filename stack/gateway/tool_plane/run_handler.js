@@ -244,6 +244,7 @@ export async function handleRun({
     chokepoint: resolveChokepoint(env),
     harness,
     memory: memoryEvidence(harnessLaunchFromEnv(env)),
+    plan: identity.lineage?.plan_digest ?? null,
     ingress: identity.taint?.digests ?? [],
   });
   const sinkOk = Boolean(sink?.ok?.());

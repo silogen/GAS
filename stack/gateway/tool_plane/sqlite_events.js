@@ -436,6 +436,24 @@ export function buildOutsideCallEvent(identity, record) {
   return outsideEvent("axis.outside_call", identity, "call", record);
 }
 
+/** axis.plan: a plan the agent submitted for approval (gateway/planning.js):
+ *  its digest and size, the turn, the lease it was made under, the envelope
+ *  it asks for and how it came (submit_plan or a harness's ExitPlanMode);
+ *  never the text, which is kept beside the ledger under its digest. */
+export function buildPlanEvent(identity, plan) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.plan",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    plan,
+  };
+}
+
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
 
 /** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested

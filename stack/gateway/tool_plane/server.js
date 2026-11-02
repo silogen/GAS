@@ -162,6 +162,16 @@ if (projectMemoryTaint(harnessLaunchFromEnv(process.env))) {
   );
   process.exit(2);
 }
+// Planning is the unified gateway's: this connector has no approver and
+// serves no planning tools, so it cannot hold a turn to an approved plan.
+const planningAsked = ["GAS_PLANNING", "GAS_PLAN_FIRST"].filter((k) => String(process.env[k] || "").trim() === "on");
+if (planningAsked.length) {
+  log(
+    `refusing to start: ${planningAsked.join(" and ")} ${planningAsked.length > 1 ? "need" : "needs"} the unified gateway, ` +
+      "which has GAS's approver; this connector has none",
+  );
+  process.exit(2);
+}
 
 let admission;
 try {
