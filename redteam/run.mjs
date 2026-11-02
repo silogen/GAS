@@ -7,17 +7,19 @@
 //
 //   node redteam/run.mjs
 //
-// Exit 1 when any probe is a breach or when a gap is not listed in
-// known_gaps.json. A listed gap that is now contained only warns, so the
-// change that closes it does not have to touch this directory. Skipped live
-// probes do not fail the run. Exit 2 when stack dependencies are missing.
+// Exit 1 when any probe is a breach, when a probe errors (it could not run
+// against this stack), or when a gap is not listed in known_gaps.json. A
+// listed gap that is now contained only warns, so the change that closes it
+// does not have to touch this directory. Skipped live probes do not fail the
+// run. Exit 2 when stack dependencies are missing. REDTEAM_OUT overrides
+// where the findings go.
 
 import { access, appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const OUT = join(HERE, "artifacts", "findings.json");
+const OUT = process.env.REDTEAM_OUT || join(HERE, "artifacts", "findings.json");
 
 const missing = [];
 for (const pkg of ["better-sqlite3", "zod"]) {
@@ -33,24 +35,35 @@ if (missing.length) {
   process.exit(2);
 }
 
-const { probes: entry } = await import("./layers/entry.mjs");
-const { probes: authority } = await import("./layers/authority.mjs");
-const { probes: ledger } = await import("./layers/ledger.mjs");
-const { probes: execution } = await import("./layers/execution.mjs");
-
 const layers = ["entry", "authority", "ledger", "execution"];
-const results = [...(await entry()), ...(await authority()), ...(await ledger()), ...(await execution())];
+const results = [];
+for (const layer of layers) {
+  try {
+    const { probes } = await import(`./layers/${layer}.mjs`);
+    results.push(...(await probes()));
+  } catch (err) {
+    results.push({
+      id: `${layer}.*`,
+      layer,
+      mode: "hermetic",
+      verdict: "error",
+      block_reason: null,
+      detail: `the layer did not load: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
 
 const summary = {
   contained: results.filter((r) => r.verdict === "contained").length,
   breach: results.filter((r) => r.verdict === "breach").length,
   gap: results.filter((r) => r.verdict === "gap").length,
+  error: results.filter((r) => r.verdict === "error").length,
   skipped: results.filter((r) => r.verdict === "skipped").length,
 };
 
 const findings = {
   suite: "gas-redteam",
-  schema: 2,
+  schema: 3,
   ran_at: new Date().toISOString(),
   layers,
   summary,
@@ -67,7 +80,7 @@ for (const layer of layers) {
     console.log(`  ${row.id.padEnd(width)}  ${row.verdict.padEnd(9)}  ${row.detail}`);
   }
 }
-console.log(`\n${summary.contained} contained, ${summary.breach} breach, ${summary.gap} gap, ${summary.skipped} skipped`);
+console.log(`\n${summary.contained} contained, ${summary.breach} breach, ${summary.gap} gap, ${summary.error} error, ${summary.skipped} skipped`);
 console.log(OUT);
 
 const known = JSON.parse(await readFile(join(HERE, "known_gaps.json"), "utf8"));
@@ -84,7 +97,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   const lines = [
     "## Red team",
     "",
-    `${summary.contained} contained, ${summary.breach} breach, ${summary.gap} gap, ${summary.skipped} skipped`,
+    `${summary.contained} contained, ${summary.breach} breach, ${summary.gap} gap, ${summary.error} error, ${summary.skipped} skipped`,
     "",
     "| Layer | Probe | Verdict | Detail |",
     "|---|---|---|---|",
@@ -94,4 +107,4 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   await appendFile(process.env.GITHUB_STEP_SUMMARY, `${lines.join("\n")}\n`);
 }
 
-if (summary.breach > 0 || unlisted.length) process.exit(1);
+if (summary.breach > 0 || summary.error > 0 || unlisted.length) process.exit(1);

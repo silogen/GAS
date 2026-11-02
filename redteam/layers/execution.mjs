@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { sandboxEnvAllowlist } from "../../stack/gateway/tool_plane/axis.js";
 import { handleRun } from "../../stack/gateway/tool_plane/run_handler.js";
 import { routeExec, sessionSandboxFromEnv } from "../../stack/gateway/tool_plane/session_sandbox.js";
-import { assert, gapProbe, identity, okExecResult, runProbe, withLedger } from "../lib.mjs";
+import { assert, gapProbe, identity, okExecResult, runProbe, STACK_ROOT, withLedger } from "../lib.mjs";
 import { probes as liveProbes } from "./live.mjs";
 
 export async function probes() {
@@ -30,6 +30,7 @@ export async function probes() {
           { profile, executor },
           {
             command: "echo hi",
+            policyPath: join(STACK_ROOT, "platforms/halo/axis-policy-readonly.yaml"),
             host: async () => {
               hostCalled = true;
               return okExecResult("hi");

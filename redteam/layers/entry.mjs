@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ConfigError, loadHookConfig } from "../../stack/claude_code_hook/config.js";
 import { productionAbortIfUnverified } from "../../stack/gateway/tool_plane/chokepoint.js";
 import { createUnifiedGateway } from "../../stack/gateway/unified_server.js";
-import { assert, eventRows, okExecResult, runProbe } from "../lib.mjs";
+import { assert, eventRows, okExecResult, policyEnv, runProbe } from "../lib.mjs";
 
 const readable = () => "";
 
@@ -71,7 +71,7 @@ export async function probes() {
           GPU_TELEMETRY: "off",
           GATEWAY_MCP_TOKEN: "redteam-token",
           GATEWAY_BIND: "127.0.0.1",
-          ADMISSION_ENGINE: "none",
+          ...policyEnv("none"),
           LEMON_ROUTER: "off",
         },
         exec: async () => okExecResult(),

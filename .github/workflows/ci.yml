@@ -61,23 +61,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Two commits: on a pull request or in the merge queue HEAD is a merge
+      # and HEAD^1 is the base it is measured against.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: stack/package-lock.json
 
-      - run: npm ci
+      # A change fails on what it breaks, not on a breach its base already had.
+      - name: Red team A/B (hermetic, base vs this change)
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: bash redteam/ab.sh --out redteam/artifacts/ab HEAD^1 HEAD
+
+      - if: github.event_name == 'workflow_dispatch'
+        run: npm ci
         working-directory: stack
       - name: Red team (hermetic)
+        if: github.event_name == 'workflow_dispatch'
         run: node redteam/run.mjs
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: redteam-findings
-          path: redteam/artifacts/findings.json
+          path: |
+            redteam/artifacts/findings.json
+            redteam/artifacts/ab/
           if-no-files-found: ignore
 
   # The session-sandbox crates. Rust is pinned to the version

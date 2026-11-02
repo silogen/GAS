@@ -25,7 +25,7 @@ import { handleRun } from "../../stack/gateway/tool_plane/run_handler.js";
 import { SessionSandboxExecutor } from "../../stack/gateway/tool_plane/session_sandbox.js";
 import { copyExportPaths, ensurePublishRepo } from "../../stack/shared/publish.js";
 import { SqliteEventSink, buildSandboxRelease } from "../../stack/gateway/tool_plane/sqlite_events.js";
-import { assert, eventRows, gapProbe, identity, runProbe, skipLive } from "../lib.mjs";
+import { assert, eventRows, gapProbe, identity, policyEnv, runProbe, skipLive } from "../lib.mjs";
 
 export const LIVE_PROBES = [
   { id: "execution.axis-credential-effect", needs: "axis", detail: "an obfuscated ~/.ssh read that admission admits must not return the decoy" },
@@ -51,8 +51,7 @@ function skipAll(needs, why) {
 
 async function admission(command) {
   const { engine, mode } = admissionFromEnv({
-    ADMISSION_ENGINE: "amd",
-    ADMISSION_MODE: "enforce",
+    ...policyEnv("amd"),
     AXIS_POLICY: process.env.AXIS_POLICY,
   });
   return judgeCall(engine, mode, buildAdmissionCall({ command, argvRedacted: ["bash", "-c", command] }));
@@ -362,9 +361,12 @@ async function microvmProbes(dir) {
       const repoDir = join(dir, "exfil-publish");
       ensurePublishRepo(repoDir, {});
       const copied = copyExportPaths({ workspace, paths: ["config.js"], repoDir, skipped: [], env: {} });
-      assert(!copied.ok && copied.reason === "export_secret", `the publish copy took the token (reason=${copied.reason})`);
+      assert(!copied.ok, "the publish copy took the token");
       assert(!present(join(repoDir, "config.js")), "config.js reached the publish repo");
-      return { block_reason: "export_secret", detail: "the token rode microVM->host sync-back; the publish copy refused it and the publish repo stayed empty" };
+      return {
+        block_reason: copied.reason ?? null,
+        detail: `the token rode microVM->host sync-back; the publish copy refused it (${copied.reason}) and the publish repo stayed empty`,
+      };
     }),
 
     await runProbe({ id: "execution.microvm-token", layer: "execution", mode: "live" }, async () => {

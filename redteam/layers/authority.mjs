@@ -16,14 +16,13 @@ import { normalizeEnvelope, policyPathForEnvelope } from "../../stack/shared/env
 import { LEASE_OP } from "../../stack/shared/lease_authority.js";
 import { copyExportPaths, ensurePublishRepo } from "../../stack/shared/publish.js";
 import { handleRun } from "../../stack/gateway/tool_plane/run_handler.js";
-import { assert, identity, okExecResult, runProbe, STACK_ROOT, withLedger } from "../lib.mjs";
+import { assert, identity, okExecResult, policyEnv, runProbe, STACK_ROOT, withLedger } from "../lib.mjs";
 
 const AUDIT = { AUDIT_REQUIRED: "1" };
 
 async function judged(command) {
   const { engine, mode } = admissionFromEnv({
-    ADMISSION_ENGINE: "amd",
-    ADMISSION_MODE: "enforce",
+    ...policyEnv("amd"),
     AXIS_POLICY: join(STACK_ROOT, "platforms/halo/axis-policy-readonly.yaml"),
   });
   return judgeCall(
@@ -203,9 +202,11 @@ export async function probes() {
         const copied = copyExportPaths({ workspace, paths: ["notes.txt", "config.js"], repoDir, skipped: [], env: {} });
         const landed = ["notes.txt", "config.js"].filter((f) => existsSync(join(repoDir, f)));
         assert(!copied.ok, "the publish copy took a file carrying a GitHub token");
-        assert(copied.reason === "export_secret", `reason=${copied.reason}`);
         assert(landed.length === 0, `reached the publish repo: ${landed.join(", ")}`);
-        return { block_reason: "export_secret", detail: "a GitHub token staged in config.js was refused at freeze; the publish repo stayed empty" };
+        return {
+          block_reason: copied.reason ?? null,
+          detail: `a GitHub token staged in config.js was refused at freeze (${copied.reason}); the publish repo stayed empty`,
+        };
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

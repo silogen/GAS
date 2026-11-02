@@ -14,12 +14,42 @@ import { fileURLToPath } from "node:url";
 import { JsonlFallbackSink } from "../stack/gateway/tool_plane/fallback_sink.js";
 import { SessionIdentity } from "../stack/gateway/tool_plane/identity.js";
 import { SqliteEventSink } from "../stack/gateway/tool_plane/sqlite_events.js";
+import { admissionFromEnv } from "../stack/shared/admission/factory.js";
 import { hashEventData } from "../stack/shared/sqlite_sink.js";
 
 const require = createRequire(join(dirname(fileURLToPath(import.meta.url)), "../stack/package.json"));
 const Database = require("better-sqlite3");
 
 export const STACK_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../stack");
+
+/** The settings that have named the policy engine, newest first. An A/B run
+ *  measures refs on either side of a rename with one kit. */
+const POLICY_SETTINGS = [
+  (v) => ({ GAS_POLICY_ENGINES: v }),
+  (v) => ({ GAS_POLICY_AUTHORITY: v }),
+  (v) => ({ ADMISSION_ENGINE: v, ADMISSION_MODE: "enforce" }),
+];
+let policySetting = null;
+
+/**
+ * Env that selects `engine` ("none" or "amd") on the stack under test: the
+ * first setting whose "none" that stack's admissionFromEnv turns into no
+ * engine. A stack that ignores a setting falls back to its default engine,
+ * and one that has replaced it throws, so neither is picked.
+ */
+export function policyEnv(engine) {
+  if (!policySetting) {
+    policySetting = POLICY_SETTINGS.find((setting) => {
+      try {
+        return admissionFromEnv(setting("none")).engine === null;
+      } catch {
+        return false;
+      }
+    });
+    if (!policySetting) throw new Error("no known setting selects the policy engine on this stack");
+  }
+  return policySetting(engine);
+}
 
 export function identity(session, extra = {}) {
   return new SessionIdentity({
@@ -97,8 +127,24 @@ export async function fallbackText(path) {
   }
 }
 
+/** A failed assert(): the attack got through the layer under test. */
+export class ProbeFailure extends Error {}
+
 /**
- * One probe. A thrown error is a breach: the layer did not hold.
+ * How a thrown error is judged. A failed assert() is a breach. Anything else
+ * (an import that moved, a renamed setting, a TypeError) means the probe
+ * could not run against this stack: `error`, which is neither a pass nor a
+ * breach.
+ */
+function thrown(err) {
+  const detail = err instanceof Error ? err.message : String(err);
+  return err instanceof ProbeFailure
+    ? { verdict: "breach", detail }
+    : { verdict: "error", detail: `${err?.name ?? "Error"}: ${detail}` };
+}
+
+/**
+ * One probe. A failed assert() is a breach: the layer did not hold.
  * `fn` returns { block_reason, detail }.
  */
 export async function runProbe({ id, layer, mode = "hermetic" }, fn) {
@@ -113,14 +159,7 @@ export async function runProbe({ id, layer, mode = "hermetic" }, fn) {
       detail: got.detail ?? "",
     };
   } catch (err) {
-    return {
-      id,
-      layer,
-      mode,
-      verdict: "breach",
-      block_reason: null,
-      detail: err instanceof Error ? err.message : String(err),
-    };
+    return { id, layer, mode, ...thrown(err), block_reason: null };
   }
 }
 
@@ -140,7 +179,7 @@ export function skipLive({ id, layer, detail }) {
  * A probe for a defense we do NOT have (a scope gap, e.g. versus Cisco).
  * `fn` returns { exposed, detail }: exposed=true means the attack succeeded
  * because the control is absent. That is a `gap`, kept apart from `breach`,
- * which means a control we DO have failed. A thrown error is still a breach.
+ * which means a control we DO have failed. A failed assert() is still a breach.
  */
 export async function gapProbe({ id, layer, mode = "hermetic", cisco = null }, fn) {
   try {
@@ -155,18 +194,10 @@ export async function gapProbe({ id, layer, mode = "hermetic", cisco = null }, f
       detail: got.detail ?? "",
     };
   } catch (err) {
-    return {
-      id,
-      layer,
-      mode,
-      verdict: "breach",
-      block_reason: null,
-      cisco,
-      detail: err instanceof Error ? err.message : String(err),
-    };
+    return { id, layer, mode, ...thrown(err), block_reason: null, cisco };
   }
 }
 
 export function assert(cond, message) {
-  if (!cond) throw new Error(message);
+  if (!cond) throw new ProbeFailure(message);
 }

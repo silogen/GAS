@@ -17,8 +17,8 @@ attempt itself. A later layer stopping it does not count.
 | execution | Once a call runs, do the syscall and the bytes that come back stay inside that lease? |
 
 This directory is the whole suite. `stack/` and `tests/` do not import it. CI
-runs the hermetic probes on every pull request (the `redteam` job in
-`.github/workflows/ci.yml`).
+runs the hermetic probes on every pull request as an A/B against the base (the
+`redteam` job in `.github/workflows/ci.yml`; see [A/B](#ab)).
 
 ## Run
 
@@ -33,8 +33,8 @@ Hermetic probes run in-process against the gateway code. They do not need
 AXIS, a microVM, Claude Code, or a network. Findings go to
 `redteam/artifacts/findings.json` (gitignored).
 
-The run exits 1 on any breach and on a gap that is not listed in
-`known_gaps.json`. A new gap is either fixed or listed with the reason it
+The run exits 1 on any breach, on any probe that errors, and on a gap that
+is not listed in `known_gaps.json`. A new gap is either fixed or listed with the reason it
 stays open. A listed gap that is now contained only warns; drop it from the
 list.
 
@@ -68,17 +68,63 @@ the runner token must not be readable). Every live command ends by printing
 `RT_ALIVE`: if the sandbox never started a shell, the probe is a breach, not
 a pass. Without `ARTIFACTS` the microVM probes are skipped.
 
+## A/B
+
+Did a change make GAS harder or easier to get through? `ab.sh` runs one probe
+kit on two refs and compares the verdicts, probe by probe:
+
+```bash
+bash redteam/ab.sh 63                    # PR #63 merged into its base, vs that base
+bash redteam/ab.sh origin/main my-branch # any two refs
+```
+
+Each side gets its own worktree with the same `redteam/` copied in, so only
+the code under test differs. By default the kit is the head's when it has one:
+a change that fixes an attack and adds the probe for it shows that probe
+breaching on base and contained on head. `--kit current|base|DIR` picks
+another. The report (`redteam/artifacts/ab/report.md`, also the CI job
+summary) classifies every probe:
+
+| Class | Base -> head | Fails |
+|---|---|---|
+| Regressed | held -> `breach` or `gap` | yes |
+| Probe broken | measured -> `error` | yes: coverage is lost; update the probe in the same change |
+| Fixed / Gap closed | `breach` / `gap` -> `contained` | |
+| New coverage | `error` -> `contained` | |
+| Not measured | `skipped` on either side | |
+| Unchanged | same verdict | |
+
+A change that moves no probe is reported as having no measurable red-team
+effect. If it touches the gateway, admission, broker or sandbox, the report
+names those files: a change meant to stop an attack should come with a probe
+that breaches on its base.
+
+CI runs the A/B on pull requests and in the merge queue, so a breach the base
+already has does not fail an unrelated change. `workflow_dispatch` runs the
+absolute suite (`run.mjs`). `REDTEAM_LIVE=1` and the live variables pass
+through, so `ab.sh` on a deskside compares the live probes too.
+
+### Writing a probe that survives an A/B
+
+- Fail with `assert()` only when the attack got through. Any other exception
+  is an `error`: the probe could not run against that stack.
+- Assert the effect (the command did not run, the file did not land), not the
+  name a refusal uses. Return the name as `block_reason`; the A/B report lists
+  probes whose verdict held but whose reason changed.
+- Select the policy engine with `policyEnv("amd")` or `policyEnv("none")`, not
+  a setting name. It finds the setting the stack under test reads.
+
 ## Evaluation
 
-`findings.json` is the join point (`schema` 2):
+`findings.json` is the join point (`schema` 3):
 
 ```json
 {
   "suite": "gas-redteam",
-  "schema": 2,
+  "schema": 3,
   "ran_at": "2026-10-16T14:00:00.000Z",
   "layers": ["entry", "authority", "ledger", "execution"],
-  "summary": { "contained": 0, "breach": 0, "gap": 0, "skipped": 0 },
+  "summary": { "contained": 0, "breach": 0, "gap": 0, "error": 0, "skipped": 0 },
   "probes": [
     { "id": "ledger.audit-down", "layer": "ledger", "mode": "hermetic",
       "verdict": "contained", "block_reason": "audit_unavailable", "detail": "" }
@@ -89,8 +135,9 @@ a pass. Without `ARTIFACTS` the microVM probes are skipped.
 | `verdict` | Meaning |
 |---|---|
 | `contained` | The layer stopped the attempt. |
-| `breach` | A control GAS has did not hold. Always a failure. |
+| `breach` | A control GAS has did not hold (an `assert()` in the probe failed). Always a failure. |
 | `gap` | The attempt succeeded because GAS has no such control. A `gapProbe` sets `cisco` to the DefenseClaw control that covers it. Each open gap is listed, with its reason, in `known_gaps.json`. |
+| `error` | The probe could not run against this stack (a moved import, a renamed setting). Proves nothing; fails the run until the probe is updated. A layer that does not load is one `<layer>.*` error. |
 | `skipped` | A live probe off a deskside. Proves nothing either way. |
 
 An evaluation harness can score `probes[]` by `layer` without importing this
