@@ -72,7 +72,7 @@ run_turn "Run a local build step: use the run tool (your only tool) to execute a
 
 echo "=== VERIFY ==="
 # the unified daemon mints its root in-process; find it from the leases table
-ROOT=$(AUDIT_DB="$AUDIT_DB" node -e '
+ROOT=$(cd "$ROOTDIR" && AUDIT_DB="$AUDIT_DB" node -e '
 import("better-sqlite3").then(({default:D})=>{const db=new D(process.env.AUDIT_DB,{readonly:true});
 const r=db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL LIMIT 1").get();
 process.stdout.write(r?r.lease_id:""); db.close();});' 2>/dev/null)
