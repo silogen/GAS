@@ -57,20 +57,25 @@ if [ ! -d "$HALO_TOOLS/repos/axis/.git" ]; then
   say "cloning $AXIS_REPO"
   git clone --filter=blob:none "$AXIS_REPO" "$HALO_TOOLS/repos/axis"
 fi
-# Always (re)pin to AXIS_REF, even on reruns or when AXIS_REF is overridden, so the
-# working tree matches the pinned commit rather than whatever it happened to be on.
+# Check out AXIS_REF on every run. A full SHA already present needs no fetch;
+# anything else (a branch such as main) is fetched, so reruns pick up new commits.
 ( cd "$HALO_TOOLS/repos/axis" \
   && git remote set-url origin "$AXIS_REPO" \
-  && { git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null || git fetch --filter=blob:none origin "$AXIS_REF"; } \
-  && git checkout --detach "$AXIS_REF" )
-# bin/.axis-ref records what the binaries were built from, so a build from
-# another repo or ref is rebuilt rather than kept.
-if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)" != "$AXIS_REPO $AXIS_REF" ]; then
+  && if [[ "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null; then
+       git checkout --detach "$AXIS_REF"
+     else
+       git fetch --filter=blob:none origin "$AXIS_REF" && git checkout --detach FETCH_HEAD
+     fi )
+AXIS_COMMIT="$(git -C "$HALO_TOOLS/repos/axis" rev-parse HEAD)"
+say "AXIS $AXIS_REF -> ${AXIS_COMMIT:0:12}"
+# bin/.axis-ref records the repo and commit the binaries were built from, so a
+# build from another repo or commit is rebuilt rather than kept.
+if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)" != "$AXIS_REPO $AXIS_COMMIT" ]; then
   say "building AXIS (cargo build --release; a few minutes)"
   ( cd "$HALO_TOOLS/repos/axis" && cargo build --release -p axis-cli -p axis-daemon -p axis-sandbox --bins )
   cp "$HALO_TOOLS/repos/axis/target/release/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$HALO_TOOLS/bin/"
   chmod 755 "$HALO_TOOLS/bin/"*
-  echo "$AXIS_REPO $AXIS_REF" > "$HALO_TOOLS/bin/.axis-ref"
+  echo "$AXIS_REPO $AXIS_COMMIT" > "$HALO_TOOLS/bin/.axis-ref"
 else say "AXIS present ($($HALO_TOOLS/bin/axis --version 2>/dev/null))"; fi
 
 # --- axis-channel (SCM_RIGHTS mint + LD_PRELOAD) ---------------------------

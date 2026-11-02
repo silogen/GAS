@@ -61,9 +61,12 @@ check(){
   [ "$v" = "go$GO_VERSION" ] && row go ok "$v" || { row go MISSING "need go$GO_VERSION, found ${v:-none}"; core_ok=1; }
   v="$(cargo --version 2>/dev/null)"
   [ -n "$v" ] && row rust ok "$v" || { row rust MISSING ""; core_ok=1; }
-  v="$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)"
-  if [ -x "$HALO_TOOLS/bin/axis" ] && [ "$v" = "$AXIS_REPO $AXIS_REF" ]; then row axis ok "$(axis --version 2>/dev/null) @ ${AXIS_REF:0:7}"
-  else row axis MISSING "need $AXIS_REPO @ ${AXIS_REF:0:7}"; core_ok=1; fi
+  # A branch AXIS_REF matches any build from AXIS_REPO; a SHA must match exactly.
+  v="$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)"; built="${v#* }"
+  if [ -x "$HALO_TOOLS/bin/axis" ] && [ "${v%% *}" = "$AXIS_REPO" ] \
+     && { [[ ! "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] || [ "$built" = "$AXIS_REF" ]; }; then
+    row axis ok "$(axis --version 2>/dev/null) @ ${built:0:7} ($AXIS_REF)"
+  else row axis MISSING "need $AXIS_REPO @ $AXIS_REF"; core_ok=1; fi
   [ -d "$ROOT/stack/node_modules/better-sqlite3" ] && row npm-deps ok "stack/node_modules" || { row npm-deps MISSING ""; core_ok=1; }
 
   echo; echo "Inference"

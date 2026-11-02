@@ -118,7 +118,9 @@ shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
 (Rust is rustup stable).
 
-AXIS is built from `ROCm/axis` main at the pinned commit, which has the
+AXIS is built from `ROCm/axis` at the
+[v0.4.0](https://github.com/ROCm/axis/releases/tag/v0.4.0) release commit; set
+`AXIS_REF=main` to follow `main` instead. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
 rejects the ReadOnly policy. The gateway refuses to start on an AXIS that does
 not load every envelope policy.
