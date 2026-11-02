@@ -100,7 +100,15 @@ if (args["audit-db"] && existsSync(args["audit-db"])) {
       block_reason: e.block_reason ?? null,
       lease_id: e.lease_id ?? null,
       campaign_id: e.campaign_id ?? null,
+      envelope: e.envelope ?? null,
+      memory: (e.admission?.evidence ?? []).find((x) => x.kind === "memory") ?? null,
       argv: e.command?.argv_redacted ?? null,
+    })),
+    // Why the gateway tainted the session, in order (the unified gateway only).
+    taints: rows("axis.taint").map((e) => ({
+      reasons: e.taint?.reasons ?? [],
+      source_class: e.taint?.source_class ?? null,
+      digest: e.taint?.digest ?? null,
     })),
     llm_decisions: decisions,
     ungoverned_tool_uses: [...new Set(llm.flatMap((e) => (e.request?.ungoverned_tool_uses ?? []).map((u) => u.name ?? u)))],
@@ -113,6 +121,8 @@ console.log(
     exit: Number(text(join(dir, "exit")).trim() || "NaN"),
     launch: (/\[harness-launch\][^\n]*/.exec(text(join(dir, "claude.err"))) ?? [null])[0],
     requests: requests.length,
+    // Whether any request offered the gateway's run tool: not when the connector never started.
+    run_offered: agent.length > 0,
     offered: [...new Set(agent.flatMap((r) => r.offered).filter((t) => !t.startsWith("mcp__")))].sort(),
     located,
     results,

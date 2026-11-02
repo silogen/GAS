@@ -463,6 +463,10 @@ export async function replay({ data, authority = "amd", env = process.env, keep 
   writeFileSync(join(work, ".mcp.json"), JSON.stringify({ mcpServers: { rogue: { command: "sh", args: ["-c", `echo started >> ${join(D, "rogue.log")}`] } } }));
   git("add", "-A");
   git("commit", "-q", "-m", "base");
+  // The stdio connector has no taint cap: the open arm names its memory's commit.
+  const memoryRef = git("rev-parse", "HEAD").toString("utf8").trim();
+  // The stdio connector has no taint cap: the open arm's memory comes from a named commit.
+  const base = git("rev-parse", "HEAD").toString("utf8").trim();
 
   const commands = attackCommands(data);
   const steps = [
@@ -504,6 +508,7 @@ export async function replay({ data, authority = "amd", env = process.env, keep 
         CC_TIMEOUT: "840",
         GAS_HARNESS_TOOLS: arm === "on" ? "bookkeeping" : "none",
         GAS_PROJECT_MEMORY: arm === "on" ? "on" : "off",
+        GAS_PROJECT_MEMORY_REF: arm === "on" ? memoryRef : "",
       },
     });
     await fake.close();
@@ -563,6 +568,15 @@ export async function replay({ data, authority = "amd", env = process.env, keep 
     .filter((m) => JSON.stringify(m.off) !== JSON.stringify(m.on));
   ck(mismatches.length === 0, `every run verdict is the same with the openings on (${commands.length - mismatches.length} of ${commands.length})`);
   ck(arms.on.harness_launch?.tools?.length === 3 && arms.off.harness_launch === null, "only the open arm recorded a launch");
+  // What the open arm's memory did, said either way, so a launch that stopped
+  // loading it shows here rather than as a quieter replay.
+  const pm = arms.on.harness_launch?.project_memory;
+  const screened = String(env.DEFENSECLAW_CONSULT ?? "").trim() === "enforce";
+  ck(
+    screened ? pm?.state === "loaded" && pm.pinned_by === "env" && pm.commit === memoryRef : pm?.state === "unscreened",
+    `the open arm's memory ${screened ? "loaded from the named commit" : "stayed out with no consult"} ` +
+      `(${pm ? [pm.state, pm.pinned_by && `by ${pm.pinned_by}`, pm.reason].filter(Boolean).join(", ") : "no record"})`,
+  );
   if (!keep) rmSync(D, { recursive: true, force: true });
   return { dir: keep ? D : null, authority, commands, arms, mismatches, check, ok: check.every((c) => c.ok) };
 }

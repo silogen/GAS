@@ -60,7 +60,8 @@ import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plan
 import { RELEASE_ON, harnessLaunchFromEnv as vmHarnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
-import { harnessLaunchFromEnv } from "../shared/harness_launch.js";
+import { harnessLaunchFromEnv, projectMemoryTaint } from "../shared/harness_launch.js";
+import { unrecordedMemory } from "../shared/project_memory.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
@@ -200,6 +201,8 @@ export function createUnifiedGateway({
   let classifyCounter = 0;
   let lastMintedTurn = -1;
   let sessionStart = null; // memoized once-only session start promise
+  // What the launcher opened of the harness (shared/harness_launch.js).
+  const harnessLaunch = harnessLaunchFromEnv(env);
 
   // Session start, parity with the stdio connector's ensureSessionStarted:
   //   (1) mint the work-root lease + remember it in the wallet;
@@ -216,8 +219,7 @@ export function createUnifiedGateway({
         if (chokepoint !== undefined) extra.chokepoint = chokepoint;
         const limitsDigest = leaseLimitsDigest(env);
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
-        const launch = harnessLaunchFromEnv(env);
-        if (launch) extra.harness_launch = launch;
+        if (harnessLaunch) extra.harness_launch = harnessLaunch;
         // Bind first, then emit: session_start is the campaign bookend.
         const s = commitLineageStart(sink, { identity, env });
         if (s && !s.ok) {
@@ -230,6 +232,16 @@ export function createUnifiedGateway({
           sink.emit(buildSessionStart(identity, extra));
         } catch (e) {
           log("session_start failed:", e.message || e);
+        }
+        // Project memory nobody named by GAS_PROJECT_MEMORY_REF: the session
+        // starts tainted, before its first turn or catalog lease is minted.
+        const memoryTaint = projectMemoryTaint(harnessLaunch);
+        if (memoryTaint) {
+          try {
+            taintSession(identity.session, currentTurn, memoryTaint);
+          } catch (e) {
+            log("project memory taint not recorded:", e.message || e);
+          }
         }
         if (
           sandboxing.executor &&
@@ -623,10 +635,32 @@ export function createUnifiedGateway({
       }),
     });
     log(
-      `turn ${turn}: tainted by ${ingress.tool || "unknown tool"} (${ingress.taint.join(",")})` +
+      `turn ${turn}: tainted by ${ingress.tool || ingress.source_class || "unknown tool"} (${ingress.taint.join(",")})` +
         (narrowed ? `; ${narrowed.from.envelope} lease retired, now ${narrowed.to?.envelope ?? "none"}` : ""),
     );
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
+  }
+
+  // GAS project memory in a request's system prompt that the launch record
+  // does not account for (a gateway started without the record, or a harness
+  // given other memory): the session is tainted as if the memory were
+  // unreviewed. Each block once, once its taint is recorded: until then the
+  // request is refused, and the next one tries again.
+  const recordedMemory = harnessLaunch?.project_memory?.state === "loaded" ? harnessLaunch.project_memory : null;
+  const memoryBlocksSeen = new Set();
+  function checkSystemMemory(_session, turn, texts) {
+    for (const digest of unrecordedMemory(texts, recordedMemory)) {
+      if (memoryBlocksSeen.has(digest)) continue;
+      taintSession(identity.session, turn, {
+        taint: ["project_memory_unrecorded"],
+        tool: null,
+        source_class: "project_memory",
+        digest,
+        withheld: false,
+        consult: null,
+      });
+      memoryBlocksSeen.add(digest);
+    }
   }
 
   // Single place the turn envelope is recorded in memory for the tool plane.
@@ -655,6 +689,7 @@ export function createUnifiedGateway({
     onIngress: taintSession,
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
+    onSystemPrompt: checkSystemMemory,
     onAuditedRequest: ensureSession,
     lineageOf: () =>
       identity.lineageBound

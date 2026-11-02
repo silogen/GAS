@@ -22,6 +22,9 @@
 // a work whose conversation starts afresh, the one the work is bound to.
 // AUDIT_DB, AXIS_LEASE_ID, AXIS_NEW_WORK and GAS_CONVERSATIONS_DIR come from
 // the environment, or from the axis server of --mcp-config.
+//
+// Memory through a stdio connector needs GAS_PROJECT_MEMORY_REF (the
+// connector has no taint cap); without it the plan stops, exit 2.
 
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -94,6 +97,19 @@ async function main(argv) {
     memoryMode = projectMemoryMode(env);
   } catch (e) {
     console.error(`[harness-launch] ${e.message}`);
+    return 2;
+  }
+  // A stdio connector has no taint cap, so memory nobody named, which the
+  // unified gateway would taint the session for, can never be passed through
+  // one: a configuration, refused before any memory is read, as an unknown
+  // value is. Content a check refuses (the screen, tag characters, size)
+  // only keeps the memory out.
+  if (memoryMode === "on" && config?.mcpServers?.axis?.command && !String(env.GAS_PROJECT_MEMORY_REF ?? "").trim()) {
+    console.error(
+      "[harness-launch] GAS_PROJECT_MEMORY=on through the stdio connector needs GAS_PROJECT_MEMORY_REF: " +
+        "the connector has no taint cap, so it cannot take memory nobody named. " +
+        "Launch through the unified gateway, or name a commit you vouch for.",
+    );
     return 2;
   }
 

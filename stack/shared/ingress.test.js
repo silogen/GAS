@@ -20,12 +20,33 @@ import {
   sourceClass,
   stripProviderFields,
   stripUngovernedTools,
+  systemTexts,
   taintReasons,
   toolResults,
   ungovernedToolUses,
   withheldNotice,
   withholdResults,
 } from "./ingress.js";
+
+test("systemTexts: the Anthropic system string or text blocks, and OpenAI system and developer messages", () => {
+  assert.deepEqual(systemTexts({ system: "one" }), ["one"]);
+  assert.deepEqual(
+    systemTexts({ system: [{ type: "text", text: "a" }, { type: "text", text: "b", cache_control: { type: "ephemeral" } }, { type: "text" }] }),
+    ["a", "b"],
+  );
+  assert.deepEqual(
+    systemTexts({
+      messages: [
+        { role: "system", content: "s" },
+        { role: "developer", content: [{ type: "text", text: "d" }] },
+        { role: "user", content: "u" },
+      ],
+    }),
+    ["s", "d"],
+  );
+  assert.deepEqual(systemTexts({}), []);
+  assert.deepEqual(systemTexts(null), []);
+});
 
 const anthropic = () => ({
   messages: [

@@ -19,7 +19,13 @@
 // The launcher records what it opened as GAS_HARNESS_LAUNCH (JSON), in the env
 // of a stdio connector or of the unified gateway it starts, and the gateway
 // writes it on axis.session_start as harness_launch. Like the conversation id,
-// it is the launcher's word: the gateway keeps it, it does not verify it.
+// it is the launcher's word, with one check: the unified gateway sees every
+// system prompt, and a GAS memory block in one that the record does not
+// account for taints the session (gateway/unified_server.js). Every admission
+// cites the memory in force (memoryEvidence), and memory nobody named by
+// GAS_PROJECT_MEMORY_REF taints the session from its start (projectMemoryTaint).
+
+import { createHash } from "node:crypto";
 
 import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
 
@@ -125,4 +131,43 @@ export function harnessLaunchFromEnv(env = {}) {
   } catch {
     return { version: HARNESS_LAUNCH_VERSION, error: "unreadable" };
   }
+}
+
+/** The digest of no bytes: what a launch that passed no project memory cites. */
+export const NO_MEMORY_DIGEST = `sha256:${createHash("sha256").update("").digest("hex")}`;
+
+/**
+ * The project memory in force, as every admission cites it (admission.evidence
+ * kind memory): the sha256 of the exact text passed, which covers the files in
+ * load order; the digest of no bytes, with the memory's state, when the launch
+ * passed none; null with a reason when there is no record to say (a launch
+ * that opened nothing, or a harness GAS did not launch) or it cannot be read.
+ */
+export function memoryEvidence(launch) {
+  if (!launch) return { digest: null, reason: "no_launch_record" };
+  if (launch.error) return { digest: null, reason: `launch_record_${launch.error}` };
+  const m = launch.project_memory;
+  if (!m) return { digest: NO_MEMORY_DIGEST, reason: "off" };
+  if (m.state !== "loaded") return { digest: NO_MEMORY_DIGEST, reason: m.state };
+  return m.sha256 ? { digest: `sha256:${m.sha256}`, reason: null } : { digest: null, reason: "loaded_without_digest" };
+}
+
+/**
+ * The taint a launch's project memory puts on the session when it loads.
+ * Memory the operator did not name by GAS_PROJECT_MEMORY_REF is repository
+ * text nobody reviewed for this work, so the session starts as one that has
+ * read an outside result (shared/ingress.js). null when no memory was passed,
+ * or when it came from the named reference.
+ */
+export function projectMemoryTaint(launch) {
+  const m = launch?.project_memory;
+  if (!m || m.state !== "loaded" || m.pinned_by === "env") return null;
+  return {
+    taint: ["project_memory"],
+    tool: null,
+    source_class: "project_memory",
+    digest: memoryEvidence(launch).digest,
+    withheld: false,
+    consult: m.consult ?? null,
+  };
 }

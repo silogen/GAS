@@ -51,6 +51,7 @@ import {
   verifyFrozenManifest,
 } from "../../shared/publish.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
+import { harnessLaunchFromEnv, memoryEvidence } from "../../shared/harness_launch.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
 const BLOCKED_AUDIT =
@@ -242,6 +243,7 @@ export async function handleRun({
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
+    memory: memoryEvidence(harnessLaunchFromEnv(env)),
     ingress: identity.taint?.digests ?? [],
   });
   const sinkOk = Boolean(sink?.ok?.());

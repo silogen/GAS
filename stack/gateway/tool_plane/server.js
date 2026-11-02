@@ -40,7 +40,7 @@ import {
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
-import { harnessLaunchFromEnv } from "../../shared/harness_launch.js";
+import { harnessLaunchFromEnv, projectMemoryTaint } from "../../shared/harness_launch.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
@@ -150,6 +150,17 @@ function bindConversation() {
   } catch (e) {
     log("harness conversation binding failed:", e.message || e);
   }
+}
+
+// This connector has no taint cap (the unified gateway has one): a launch
+// whose record says it passed project memory nobody named by
+// GAS_PROJECT_MEMORY_REF would need one, so it does not start.
+if (projectMemoryTaint(harnessLaunchFromEnv(process.env))) {
+  log(
+    "refusing to start: the launch passed project memory nobody named by GAS_PROJECT_MEMORY_REF, " +
+      "and this connector has no taint cap (launch through the unified gateway, or name the commit)",
+  );
+  process.exit(2);
 }
 
 let admission;

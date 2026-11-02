@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -12,11 +13,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  NO_MEMORY_DIGEST,
   cleanHarnessLaunch,
   harnessLaunchFromEnv,
   harnessTools,
   launchOpens,
+  memoryEvidence,
   projectMemoryMode,
+  projectMemoryTaint,
 } from "./harness_launch.js";
 import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
 
@@ -77,6 +81,40 @@ test("the record keeps known fields only, clipped, and says when it cannot be re
   assert.equal(out.project_memory.refused_imports[0].reason, "absolute_path");
   assert.equal(cleanHarnessLaunch({ project_memory: { state: "sideloaded" } }).project_memory.state, "refused");
   assert.equal(cleanHarnessLaunch({ project_memory: { sha256: "not-hex", commit: "zz" } }).project_memory.sha256, undefined);
+});
+
+test("the memory every admission cites: the text's digest, the digest of no bytes with the state, or null with why", () => {
+  const none = `sha256:${createHash("sha256").update("").digest("hex")}`;
+  const text = "a".repeat(64);
+  assert.equal(NO_MEMORY_DIGEST, none);
+  assert.deepEqual(memoryEvidence(null), { digest: null, reason: "no_launch_record" });
+  assert.deepEqual(memoryEvidence({ version: 1, error: "unreadable" }), { digest: null, reason: "launch_record_unreadable" });
+  assert.deepEqual(memoryEvidence({ version: 1, tools: ["TodoWrite"] }), { digest: none, reason: "off" });
+  for (const state of ["absent", "withheld", "unscreened", "refused"]) {
+    assert.deepEqual(memoryEvidence({ version: 1, tools: [], project_memory: { state, sha256: text } }), { digest: none, reason: state });
+  }
+  assert.deepEqual(memoryEvidence({ version: 1, tools: [], project_memory: { state: "loaded", sha256: text } }), { digest: `sha256:${text}`, reason: null });
+  assert.deepEqual(memoryEvidence({ version: 1, tools: [], project_memory: { state: "loaded" } }), { digest: null, reason: "loaded_without_digest" });
+});
+
+test("loaded memory taints the session unless it came from GAS_PROJECT_MEMORY_REF", () => {
+  const sha = "a".repeat(64);
+  const record = (pinned_by, state = "loaded") => ({ version: 1, tools: [], project_memory: { state, pinned_by, sha256: sha, consult: { class: "clean" } } });
+  for (const by of ["work_start", "work"]) {
+    assert.deepEqual(projectMemoryTaint(record(by)), {
+      taint: ["project_memory"],
+      tool: null,
+      source_class: "project_memory",
+      digest: `sha256:${sha}`,
+      withheld: false,
+      consult: { class: "clean" },
+    });
+  }
+  assert.equal(projectMemoryTaint(record("env")), null);
+  assert.equal(projectMemoryTaint(record("work_start", "withheld")), null);
+  assert.equal(projectMemoryTaint({ version: 1, tools: ["TodoWrite"] }), null);
+  assert.equal(projectMemoryTaint({ version: 1, error: "unreadable" }), null);
+  assert.equal(projectMemoryTaint(null), null);
 });
 
 // tool_gating.env.sh in bash, as the launchers source it. A bash that does not
@@ -179,7 +217,7 @@ const assignments = (stdout) =>
       .map(([, k, v]) => [k, v.replace(/'\\''/g, "'")]),
   );
 
-test("harness_launch.mjs: memory that passes the screen is written mode 600, and the record goes into a stdio connector's env", async (t) => {
+test("harness_launch.mjs: through a stdio connector, memory needs the named commit; then it is written mode 600 and the record goes into the connector's env", async (t) => {
   const repo = repoWith({ "CLAUDE.md": "# Notes\n\nRun the tests with `npm test`.\n" });
   const dc = await standInDefenseClaw(() => ({ action: "allow", severity: "NONE" }));
   const work = mkdtempSync(join(tmpdir(), "gas-launch-"));
@@ -191,13 +229,22 @@ test("harness_launch.mjs: memory that passes the screen is written mode 600, and
   writeFileSync(join(work, "token"), "tok");
   const cfg = join(work, "mcp.json");
   writeFileSync(cfg, JSON.stringify({ mcpServers: { axis: { command: "node", args: ["server.js"], env: { AUDIT_DB: join(work, "audit.db") } } } }));
-  const r = await plan(["--workdir", repo, "--mcp-config", cfg, "--out", join(work, "out")], {
+  const settings = {
     GAS_HARNESS_TOOLS: "bookkeeping",
     GAS_PROJECT_MEMORY: "on",
     DEFENSECLAW_CONSULT: "enforce",
     DEFENSECLAW_URL: dc.url,
     DEFENSECLAW_TOKEN_FILE: join(work, "token"),
-  });
+  };
+  const unnamed = await plan(["--workdir", repo, "--mcp-config", cfg, "--out", join(work, "unnamed")], settings);
+  assert.equal(unnamed.status, 2);
+  assert.match(unnamed.stderr, /needs GAS_PROJECT_MEMORY_REF/);
+  assert.equal(unnamed.stdout, "");
+  assert.ok(!existsSync(`${cfg}.launch.json`) && !existsSync(join(work, "unnamed")), "nothing written");
+  assert.equal(dc.seen.length, 0, "no memory read");
+
+  const head = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"]).toString("utf8").trim();
+  const r = await plan(["--workdir", repo, "--mcp-config", cfg, "--out", join(work, "out")], { ...settings, GAS_PROJECT_MEMORY_REF: head });
   assert.equal(r.status, 0, r.stderr);
   const a = assignments(r.stdout);
   assert.equal(a.GAS_PROJECT_MEMORY_STATE, "loaded");
@@ -207,12 +254,39 @@ test("harness_launch.mjs: memory that passes the screen is written mode 600, and
   const record = JSON.parse(a.GAS_HARNESS_LAUNCH);
   assert.deepEqual(record.tools, [...HARNESS_BOOKKEEPING_TOOLS]);
   assert.equal(record.project_memory.state, "loaded");
-  assert.equal(record.project_memory.pinned_by, "work_start");
+  assert.equal(record.project_memory.pinned_by, "env");
+  assert.equal(record.project_memory.commit, head);
   assert.ok(!("text" in record.project_memory));
   const written = JSON.parse(readFileSync(a.GAS_MCP_CONFIG, "utf8"));
   assert.equal(written.mcpServers.axis.env.GAS_HARNESS_LAUNCH, a.GAS_HARNESS_LAUNCH);
   assert.equal(written.mcpServers.axis.env.AUDIT_DB, join(work, "audit.db"));
   assert.ok(dc.seen.length >= 2 && dc.seen.every((b) => b.tool === "message" && b.direction === "prompt"));
+});
+
+test("the stdio connector refuses to start on a record of memory nobody named, and starts on one from the named commit", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "gas-connector-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const record = (pinned_by) =>
+    JSON.stringify({ version: 1, tools: [], project_memory: { state: "loaded", commit: "c".repeat(40), pinned_by, sha256: "a".repeat(64), bytes: 10 } });
+  const start = (pinned_by) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [join(STACK, "gateway", "tool_plane", "server.js")], {
+        env: { ...process.env, AUDIT_DB: join(work, `${pinned_by}.db`), AXIS_STATE_ROOT: join(work, `${pinned_by}-state`), GAS_HARNESS_LAUNCH: record(pinned_by) },
+      });
+      let stderr = "";
+      child.stderr.on("data", (c) => (stderr += c));
+      child.stdin.end();
+      const timer = setTimeout(() => child.kill(), 5000);
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolve({ status, stderr });
+      });
+    });
+  const unnamed = await start("work_start");
+  assert.equal(unnamed.status, 2);
+  assert.match(unnamed.stderr, /refusing to start: the launch passed project memory nobody named by GAS_PROJECT_MEMORY_REF/);
+  const named = await start("env");
+  assert.doesNotMatch(named.stderr, /project memory nobody named/);
 });
 
 test("harness_launch.mjs: no consult means no memory, and a finding withholds it", async (t) => {
@@ -260,6 +334,10 @@ test("harness_launch.mjs: an HTTP gateway's config is left as it was, and the re
     assert.deepEqual(JSON.parse(readFileSync(a.GAS_MCP_CONFIG, "utf8")), http);
     assert.deepEqual(JSON.parse(a.GAS_HARNESS_LAUNCH), { version: 1, tools: [...HARNESS_BOOKKEEPING_TOOLS] });
     assert.ok(!existsSync(join(work, "out")));
+    // The unified gateway taints the session for memory nobody named, so no reference is needed through it.
+    const memory = await plan(["--workdir", work, "--mcp-config", cfg], { GAS_PROJECT_MEMORY: "on" });
+    assert.equal(memory.status, 0, memory.stderr);
+    assert.equal(assignments(memory.stdout).GAS_PROJECT_MEMORY_STATE, "absent");
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

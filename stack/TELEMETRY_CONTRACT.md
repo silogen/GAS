@@ -210,7 +210,7 @@ axis.session_end     (once, on shutdown)
 | `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable` / `axis_refused`). |
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
-| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as `claude_job.sh` recorded it in `GAS_HARNESS_LAUNCH`: the launcher's word, kept, not verified. **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, the defaults). `tools`: the Claude Code tools offered besides the gateway's (`TodoWrite`, `AskUserQuestion`, `ExitPlanMode` under `GAS_HARNESS_TOOLS=bookkeeping`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. |
+| `harness_launch` | object \| omitted | What the launch opened of the harness itself (`shared/harness_launch.js`), as `claude_job.sh` recorded it in `GAS_HARNESS_LAUNCH`: the launcher's word, kept. The unified gateway checks one part of it: a GAS memory block in a system prompt that the record does not account for taints the session (§3.5); memory the record says was not reviewed taints it at start; every admission cites the record's memory (`admission.evidence` `memory`). **Omitted** when the launch opened nothing (`GAS_HARNESS_TOOLS=none`, `GAS_PROJECT_MEMORY=off`, the defaults). `tools`: the Claude Code tools offered besides the gateway's (`TodoWrite`, `AskUserQuestion`, `ExitPlanMode` under `GAS_HARNESS_TOOLS=bookkeeping`). `project_memory`, under `GAS_PROJECT_MEMORY=on`: `state` (`loaded`, `withheld` by the screen, `unscreened` when no consult answered, `refused` by the loader, `absent`), `reason`, the `commit` it was read from and what pinned it (`pinned_by`: `env`, `work`, `work_start`), the `sha256` and `bytes` of the text passed in the system prompt, each file's path, `sha256` and size, the `refused_imports` (`from`, `import`, `reason`), `hidden_chars` dropped, and the `consult` (class, rule ids, policy digest). Never the text itself. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
 ### 3.2 `axis.toolcall`
@@ -243,7 +243,7 @@ axis.session_end     (once, on shutdown)
     "reason": null,
     "policy_digest": null,
     "approver": null,
-    "evidence": []
+    "evidence": [{ "kind": "memory", "digest": null, "reason": "no_launch_record" }]
   },
   "harness": { "client": "claude-code", "client_version": "2.1.121", "tool_use_id": "toolu_01…" },
   "result": { "exit": 0, "duration_ms": 45, "timed_out": false }
@@ -272,7 +272,7 @@ This is an admitted call that failed in the box, not a named refuse:**
     "reason": null,
     "policy_digest": null,
     "approver": null,
-    "evidence": []
+    "evidence": [{ "kind": "memory", "digest": null, "reason": "no_launch_record" }]
   },
   "result": { "exit": 1, "duration_ms": 12, "timed_out": false }
 }
@@ -298,7 +298,7 @@ treat containment as `admission.decision=refuse`.
     "reason": "policy",
     "policy_digest": null,
     "approver": null,
-    "evidence": []
+    "evidence": [{ "kind": "memory", "digest": null, "reason": "no_launch_record" }]
   },
   "result": { "exit": null, "duration_ms": null, "timed_out": false }
 }
@@ -323,7 +323,7 @@ treat containment as `admission.decision=refuse`.
     "reason": "policy",
     "policy_digest": "sha256:3c330027e0a1aa2b768183acb66062c10b8a21dbaa568b5de901fe815ee0e18c",
     "approver": null,
-    "evidence": [],
+    "evidence": [{ "kind": "memory", "digest": null, "reason": "no_launch_record" }],
     "engine": {
       "name": "amd-rules",
       "version": "amd-deskside-default@1",
@@ -465,6 +465,17 @@ from the helper's handle, not from the guest.
 
 Emitted when a tool result taints the session (§6.6 and §6.7 say which do),
 and when an approver clears it. The taint lasts the session unless cleared.
+Project memory taints too, whatever `GAS_INGRESS` says: memory the launch
+record says it loaded from a commit the operator did not name by
+`GAS_PROJECT_MEMORY_REF` (`pinned_by` `work_start` or `work`) taints the
+session when it starts, before its first turn lease (reason `project_memory`),
+and a GAS memory block in a request's system prompt that the record does not
+account for, byte for byte, taints it (reason `project_memory_unrecorded`).
+Both rows have `tool` `null`, `source_class` `project_memory` and the
+memory's `digest`. The standalone inference proxy and the stdio connector
+have no cap and write no `axis.taint`; the stdio connector refuses to start
+on a launch record of memory nobody named, and the launcher does not plan
+one (`scripts/harness_launch.mjs`).
 `taint` carries the session's taint so far (`taint_id`, `since_turn`,
 `reasons`, `tools`, `rule_ids`, the newest 16 `digests`, and `evidence`: per
 tainting result, newest 8, its `tool`, `source_class`, `digest`, `reasons` and
@@ -614,7 +625,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.reason` | string \| null | Why. `policy` / `require_approval` / `lease_revoked` / `cross_lease_state` / infra notes. Reserved (not emitted): `skill_unsigned`, `skill_quarantined`, `skill_tombstoned`. |
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
-| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` is additive). Not ground truth. |
+| `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**, with `reason` (at most 64 characters) where a citation needs one. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). `memory` is on **every** admission: the project memory in force (`shared/harness_launch.js` `memoryEvidence`), the `sha256:` of the exact text passed in the system prompt, which covers the files in load order (§3.1 `harness_launch.project_memory.sha256`); the digest of no bytes (`sha256:e3b0c442…b855`) with `reason` the memory's state (`off`, `absent`, `withheld`, `unscreened`, `refused`) when the launch passed none; `null` with `reason` `no_launch_record` (a launch that opened nothing, or a harness GAS did not launch) or `launch_record_unreadable` when there is no record to say. A row without a `memory` citation was written before the field existed. Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` and `memory` are additive). Not ground truth. |
 | `admission.engine` | object \| absent | The policy authority's record of the call, absent only with `GAS_POLICY_AUTHORITY=none`: `name` (the authority: `defenseclaw` \| `amd-rules`), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
@@ -1200,8 +1211,8 @@ WHERE l.campaign_id IS NOT w.root;
 
 ## 11. Classification (schema 1.2)
 
-D2 adds meaning on the D1 identifiers. It does not rename them. It does not fill
-`evidence[]` (stays `[]`). It does not emit Merkle/SNP/PCR/signatures. H0.1 may
+D2 adds meaning on the D1 identifiers. It does not rename them. It adds
+nothing to `evidence[]`. It does not emit Merkle/SNP/PCR/signatures. H0.1 may
 put a software `policy_digest` on `session_start`; that is not a PCR quote and
 does not bump schema. Lease lifecycle is §12.
 
@@ -1239,7 +1250,7 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
 TTL, saga compensation, M3, evidence, and attestation are not D3. The two-tree
 poster is D4 (`scripts/two_tree_poster.mjs`): a labelled replay file keys
 `revoke` on one root; it is not a live DefenseClaw feed and does not prove
-Cisco detection. Schema stays 1.2. `evidence[]` stays `[]`.
+Cisco detection. Schema stays 1.2. It adds nothing to `evidence[]`.
 
 ```sql
 -- D4-shaped walk: four snapshot fields, no clocks
@@ -1280,7 +1291,7 @@ refuse.
 
 This increment does not parse `run` argv for paths (that would be a checker).
 Halo `{tmpdir}` in the AXIS yaml remains shared — durable isolation is the
-lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
+lease workspace. It adds nothing to `evidence[]`. Schema stays 1.2. Demo:
 `scripts/state_isolation_demo.mjs`.
 
 ---

@@ -93,7 +93,7 @@ per-call control that does.
 |---|---|---|
 | Persistence across calls | A call that runs untrusted code (for example `pytest` on repository code) leaves a background process, an `LD_PRELOAD`, or a shadowed `git` on `PATH`, and it waits for a later call that has more authority. | `axis run` destroys its sandbox when the command exits. The runner kills every tool-uid process after each call, including `cmd &` and `setsid`. `LD_*`, `GCONV_PATH` and `BASH_ENV` never reach a tool. |
 | Privilege accumulation | The session boundary must allow the union of what every call needs, so an untrusted test run gets the same network and credentials as the push. | Each call runs under its lease's envelope (`ReadOnly`, `ExecuteLocal`, `WriteCapable`), each mapped to its own digest-pinned AXIS policy and resource limits. Unknown envelopes resolve to `ReadOnly`. `WriteCapable` without an approver is downgraded. |
-| Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Every envelope policy keeps the sandbox's network blocked. A lease's egress claim is carried out on the host by the gateway's egress hop (the parsed git push), which checks audience, envelope, destination and approver. A tainted session gets no egress at all. |
+| Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Every envelope policy keeps the sandbox's network blocked. A lease's egress claim is carried out on the host by the gateway's egress hop (the parsed git push), which checks audience, envelope, destination and approver. The unified gateway gives a tainted session no egress at all; the split setup (standalone inference proxy, stdio connector) has no cap: it records and withholds flagged results, narrows nothing, and refuses to start a launch that would need the cap (project memory nobody named). Same input, two outcomes, by design: where there is a cap the session is tainted and goes on; where there is none, refusing is the only way to fail closed. |
 | Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | DefenseClaw's verdict, the receipt and AXIS enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
 | Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
@@ -104,12 +104,19 @@ per-call control that does.
 - **Steering the next call.** An injected instruction in call N's output can
   still influence which command the agent asks for in call N+1. Per-call
   isolation bounds what that command can do; it does not stop the request.
-  With `GAS_INGRESS=on`, a flagged or outside result taints the session and
-  narrows it to `ExecuteLocal` with no egress, but workspace content is trusted
-  by where it comes from: an instruction reworded past DefenseClaw's rules in a
-  repo file or a dependency reaches the model untainted. Information-flow
-  control and plan-then-execute designs (CaMeL, FIDES, the design-patterns
-  paper below) address this layer more fully.
+  With `GAS_INGRESS=on`, a flagged or outside result taints the session, and
+  the unified gateway narrows a tainted session to `ExecuteLocal` with no
+  egress; project memory (`GAS_PROJECT_MEMORY=on`) that the operator did not
+  name by `GAS_PROJECT_MEMORY_REF` taints it from its start, and through the
+  stdio connector, which has no cap, it is refused. But workspace
+  content is trusted by where it comes from: an instruction reworded past
+  DefenseClaw's rules in a repo file or a dependency reaches the model
+  untainted. The memory loader reads the pinned commit, so a file written
+  after the pin never becomes memory for that work; the ways such a file
+  still reaches the model are `run` output and sync-back, which carries
+  `CLAUDE.md` and git objects back with a work. Information-flow control and
+  plan-then-execute designs (CaMeL, FIDES, the design-patterns paper below)
+  address this layer more fully.
 - **Outside MCP servers.** Servers registered with `GAS_MCP_SERVERS` are
   started by the gateway on the host, not inside AXIS or the session sandbox.
   Their arguments and results are screened and a tainted session may call only

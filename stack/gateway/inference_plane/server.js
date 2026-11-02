@@ -57,6 +57,7 @@ import {
   stripProviderFields,
   stripServerSide,
   stripUngovernedTools,
+  systemTexts,
   ungovernedToolUses,
 } from "../../shared/ingress.js";
 import { isProduction } from "../../shared/gas_profile.js";
@@ -85,6 +86,7 @@ function parseJsonEnv(v) {
  *   onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
  *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
  *   onIngressClassified?: ((record: object) => void)|null,
+ *   onSystemPrompt?: ((session: string, turn: number, texts: string[]) => void|Promise<void>)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
@@ -98,6 +100,7 @@ export function createInferenceProxy({
   onIngress = null,
   onIngressCheck = null,
   onIngressClassified = null,
+  onSystemPrompt = null,
   onAuditedRequest = null,
   lineageOf = null,
   harnessOf = null,
@@ -326,6 +329,20 @@ export function createInferenceProxy({
         }),
       );
       return;
+    }
+
+    // The system prompt, before the turn is classified (the unified gateway
+    // checks it for project memory its launch record does not account for).
+    // A check that fails stops the request here.
+    if (reqBody && typeof onSystemPrompt === "function") {
+      try {
+        await onSystemPrompt(identity.session, trace?.turn ?? 0, systemTexts(reqBody));
+      } catch (e) {
+        console.error("[lemon-proxy] system prompt check failed:", e.message || e);
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "system prompt check failed; request not forwarded" } }));
+        return;
+      }
     }
 
     // Tool results are screened before the turn is classified or the request

@@ -259,5 +259,5 @@ test("an engine that cannot judge blocks as guard_unavailable in enforce, and ru
 test("without an engine nothing about the record changes", async () => {
   const { events } = await run("ls", { mode: "observe", admissionEngine: null });
   assert.ok(!("engine" in events.at(-1).admission));
-  assert.deepEqual(events.at(-1).admission.evidence, []);
+  assert.deepEqual(events.at(-1).admission.evidence, [{ kind: "memory", digest: null, reason: "no_launch_record" }]);
 });

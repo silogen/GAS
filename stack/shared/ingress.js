@@ -326,6 +326,23 @@ export function toolResults(body) {
   return out;
 }
 
+/** A request's system text, one entry per piece: the Anthropic Messages
+ *  `system` (a string or text blocks), or OpenAI chat `system` and
+ *  `developer` messages. */
+export function systemTexts(body) {
+  const out = [];
+  const add = (content) => {
+    const text = contentText(content);
+    if (text) out.push(text);
+  };
+  if (typeof body?.system === "string") add(body.system);
+  else if (Array.isArray(body?.system)) for (const b of body.system) add([b]);
+  for (const m of Array.isArray(body?.messages) ? body.messages : []) {
+    if (m?.role === "system" || m?.role === "developer") add(m.content);
+  }
+  return out;
+}
+
 export function sourceClass(tool, workspaceTools) {
   return tool && workspaceTools.has(tool) ? SOURCE_CLASS.workspace : SOURCE_CLASS.outside;
 }
