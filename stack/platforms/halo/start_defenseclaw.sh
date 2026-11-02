@@ -27,6 +27,9 @@
 # judge call). With it on, DefenseClaw's defaults apply: every judge, the
 # regex_judge strategy, tool results by rules only. A caller of the gateway
 # must then wait longer than a judge call (DEFENSECLAW_TIMEOUT_MS).
+# DC_JUDGE_PROMPT sets the strategy for prompts alone (regex_only |
+# regex_judge | judge_first): regex_only runs no prompt judge and keeps the
+# tool judge.
 #
 # The gateway logs "hook contract admission failed: agent version not
 # probed" for its LLM guardrail proxy: only `defenseclaw setup` records the
@@ -44,7 +47,10 @@ DC_JUDGE="${DC_JUDGE:-off}"
 DC_JUDGE_BASE_URL="${DC_JUDGE_BASE_URL:-http://127.0.0.1:${LEMONADE_PORT:-13305}/api}"
 DC_JUDGE_HOOK_TIMEOUT="${DC_JUDGE_HOOK_TIMEOUT:-15}"
 DC_JUDGE_MODEL="${DC_JUDGE_MODEL:-}"
+DC_JUDGE_PROMPT="${DC_JUDGE_PROMPT:-}"
 case "$DC_JUDGE" in on|off) ;; *) echo "DC_JUDGE must be on|off, got $DC_JUDGE" >&2; exit 2 ;; esac
+case "$DC_JUDGE_PROMPT" in ""|regex_only|regex_judge|judge_first) ;;
+  *) echo "DC_JUDGE_PROMPT must be regex_only|regex_judge|judge_first, got $DC_JUDGE_PROMPT" >&2; exit 2 ;; esac
 BIN="$HALO_TOOLS/bin/defenseclaw-gateway"
 SRC="$HALO_TOOLS/repos/defenseclaw"
 AMD_RULES="$HALO_DIR/defenseclaw/rules/amd.yaml"
@@ -183,11 +189,13 @@ else
   done
   digest="$(build_packs)" || exit 2
   strategy=regex_only
+  prompt_yaml=""
   judge_yaml=""
   if [ "$DC_JUDGE" = on ]; then
     [ -n "$DC_JUDGE_MODEL" ] || DC_JUDGE_MODEL="$(lemonade_model)"
     [ -n "$DC_JUDGE_MODEL" ] || { echo "DC_JUDGE=on needs DC_JUDGE_MODEL, or a model loaded in Lemonade ($DC_JUDGE_BASE_URL/v1/health)" >&2; exit 2; }
     strategy=regex_judge
+    [ -n "$DC_JUDGE_PROMPT" ] && prompt_yaml="  detection_strategy_prompt: $DC_JUDGE_PROMPT"
     judge_yaml="  judge:
     enabled: true
     hook_connectors: [claudecode]
@@ -212,6 +220,7 @@ guardrail:
       path: $DEFENSECLAW_HOME/policies/guardrail/amd
       digest: sha256:${digest#sha256:}
   detection_strategy: $strategy
+$prompt_yaml
   port: $DC_GUARDRAIL_PORT
   hilt:
     enabled: $DC_HILT
