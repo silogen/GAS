@@ -84,7 +84,10 @@ test("production allows llm only with a pinned model, a loopback URL, and the LA
     ...CONSULT,
   };
   const ok = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M" });
-  assert.deepEqual(ok.reasons, layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"]);
+  assert.deepEqual(ok.reasons, [
+    ...(layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"]),
+    "GAS_AUTHORITY_MANIFEST unset",
+  ]);
   assert.equal(ok.selector, "llm");
 
   const off = productionGuard({ ...base, AXIS_SELECTOR_MODEL: "m", AXIS_SELECTOR_CROSSCHECK: "off" });

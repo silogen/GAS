@@ -31,6 +31,8 @@ import net from "node:net";
 import { chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 import { isMainThread } from "node:worker_threads";
 
+import { authorityConfigured, loadAuthority } from "../shared/authority_manifest.js";
+import { checkAuthorityFiles } from "../shared/authority_files.js";
 import { capMintToEnvelope, childGrantsFromCatalog, turnGrantFromCatalog } from "../shared/catalog_admit.js";
 import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
@@ -62,6 +64,54 @@ function callEnv(own, claimed) {
 
 function str(v) {
   return typeof v === "string" && v ? v : null;
+}
+
+/**
+ * The authority manifest, checked against the floor this ledger holds (every
+ * version accepted at an earlier start) and recorded in it, with every file it
+ * names. Leases minted from then on carry its version. Production refuses to
+ * start without one or on any failure. Dev logs a failure: what the manifest
+ * names is then refused at use, and without a manifest the .digest pins decide.
+ */
+function acceptAuthority(sink, env, log) {
+  const fail = (msg) => {
+    if (isProduction(env)) throw new Error(`broker: ${msg}`);
+    log(msg);
+    return null;
+  };
+  if (!authorityConfigured(env)) {
+    return isProduction(env) ? fail("GAS_AUTHORITY_MANIFEST unset: production mints only under a signed authority manifest") : null;
+  }
+  const seen = sink.authorityManifests();
+  if (!seen) return fail("authority manifest: the ledger's earlier manifests cannot be read");
+  const digests = new Map();
+  let version = 0;
+  for (const s of seen) {
+    if (!digests.has(s.version)) digests.set(s.version, s.digest);
+    version = Math.max(version, s.version);
+  }
+  const authority = loadAuthority(env, { floor: { version, digests } });
+  if (!authority.ok) return fail(`authority manifest refused: ${authority.error || authority.reason}`);
+  const bad = checkAuthorityFiles(env).filter((f) => !f.ok);
+  if (bad.length) {
+    return fail(`authority manifest v${authority.version}: ${bad.map((f) => `${f.name} ${f.reason} (${f.path})`).join(", ")}`);
+  }
+  const dropped = sink.health().dropped;
+  sink.emit({
+    event: "broker.authority_manifest",
+    time: Date.now() / 1000,
+    version: authority.version,
+    manifest_digest: authority.digest,
+    key_id: authority.key_id,
+    created_at: authority.created_at,
+    created_by: authority.created_by,
+    floor: authority.floor,
+    files: Object.fromEntries(authority.files),
+  });
+  if (sink.health().dropped !== dropped) return fail("authority manifest: the ledger did not record it");
+  sink.leases()?.setAuthorityVersion(authority.version);
+  log(`authority manifest v${authority.version} ${authority.digest} (key ${authority.key_id}, floor ${authority.floor})`);
+  return authority;
 }
 
 function listen(server, path, gid) {
@@ -104,7 +154,14 @@ export async function startBroker({
   if (!gatewaySocket) throw new Error("broker: no gateway socket");
   const sink = new SqliteSink({ dbPath });
   if (!sink.ok()) throw new Error(`broker: ledger ${dbPath}: ${sink.health().lastError}`);
-  const catalog = loadPinnedCatalog(env, { log });
+  let catalog;
+  try {
+    acceptAuthority(sink, env, log);
+    catalog = loadPinnedCatalog(env, { log });
+  } catch (e) {
+    sink.close();
+    throw e;
+  }
   // AXIS_CATALOG_LEASE_MAP lets a test name catalog children; production mints its own ids.
   const gatewayLeaseIds = !isProduction(env);
 

@@ -16,6 +16,10 @@
 //                          the default policy: the same files the gateway uses
 //   AXIS_CATALOG           the catalog, pin-checked at start; turn and catalog
 //                          leases are minted from its rows, never the gateway's
+//   GAS_AUTHORITY_MANIFEST, GAS_AUTHORITY_ANCHORS   the signed manifest of the
+//                          catalog and policies, and the keys it must be signed
+//                          with; required in production. A version below one
+//                          this ledger accepted before is refused.
 
 import { startBroker } from "./server.js";
 import { DEFAULT_RECEIPT_TTL_S } from "./checks.js";

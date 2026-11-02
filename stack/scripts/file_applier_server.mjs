@@ -9,12 +9,13 @@
 // live grant with the broker; required in production.
 
 import { brokerCheckerFromEnv } from "../broker/client.js";
-import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 import { startFileApplier } from "../shared/file_applier.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 
 const catalogPath = String(process.env.FILE_APPLIER_CATALOG || defaultCatalogPath()).trim();
-const catalog = loadCatalogFile(catalogPath);
+const catalog = loadPinnedCatalog(process.env, { path: catalogPath, log: (...a) => console.error("[file-applier]", ...a) });
+if (!catalog) throw new Error(`file applier: catalog ${catalogPath} did not load`);
 const broker = brokerCheckerFromEnv(process.env, { production: isProduction(process.env) });
 const applier = await startFileApplier({ catalog, broker });
 console.log(`FILE_APPLIER_SOCK ${applier.ticketSock}`);

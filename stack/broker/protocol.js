@@ -45,6 +45,7 @@ export const BROKER_EVENTS = new Set([
   "axis.harness.intent",
   "axis.harness.redeemed",
   "axis.ticket.checked",
+  "broker.authority_manifest",
 ]);
 
 /** Calls onMessage(obj) per JSON line. A line that is too long or not JSON closes the socket. */

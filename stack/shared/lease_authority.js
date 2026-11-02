@@ -332,6 +332,11 @@ export function migrateLeaseAuthority(db) {
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
   }
+  // The version of the authority manifest the broker minted the lease under
+  // (shared/authority_manifest.js); null without one.
+  if (!cols.includes("authority_version")) {
+    db.exec("ALTER TABLE leases ADD COLUMN authority_version INTEGER");
+  }
   const after = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   for (const col of ["principal_user", "principal_tenant", "principal_workspace"]) {
     if (!after.includes(col)) {
@@ -487,6 +492,7 @@ export class LeaseAuthority {
   #tx;
   #clock;
   #ttlSec;
+  #authorityVersion = null;
 
   constructor(db, { clock, ttlSec } = {}) {
     if (!db) {
@@ -507,11 +513,11 @@ export class LeaseAuthority {
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace
+        principal_user, principal_tenant, principal_workspace, authority_version
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace
+        @principal_user, @principal_tenant, @principal_workspace, @authority_version
       )
     `);
     this.#updateLease = db.prepare(`
@@ -536,6 +542,11 @@ export class LeaseAuthority {
 
   #now() {
     return this.#clock();
+  }
+
+  /** Every lease minted from now on records this authority manifest version. */
+  setAuthorityVersion(version) {
+    this.#authorityVersion = Number.isSafeInteger(version) ? version : null;
   }
 
   get(lease_id) {
@@ -923,6 +934,7 @@ export class LeaseAuthority {
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
+      authority_version: this.#authorityVersion,
     });
     return okResult(this.get(lease_id));
   }

@@ -18,8 +18,8 @@
 
 import { GITHUB_CREDENTIAL_HANDLE } from "../shared/effect_grant.js";
 import { startCredentialProxy } from "../shared/credential_proxy.js";
-import { defaultCatalogPath, githubCatalogDest, loadCatalogFile } from "../shared/catalog.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { defaultCatalogPath, githubCatalogDest } from "../shared/catalog.js";
+import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { GithubAppMinter, readGithubAppConfig, scrubStandingGithubEnv } from "../shared/github_app_token.js";
 import { brokerCheckerFromEnv } from "../broker/client.js";
 
@@ -47,7 +47,9 @@ if (!app.ok) {
 
 let dest;
 try {
-  const catalog = loadCatalogFile(process.env.CATALOG_PATH || defaultCatalogPath());
+  const path = process.env.CATALOG_PATH || defaultCatalogPath();
+  const catalog = loadPinnedCatalog(process.env, { path, log: (...a) => console.error("credential proxy:", ...a) });
+  if (!catalog) throw new Error("catalog did not load");
   dest = githubCatalogDest(catalog);
 } catch {
   console.error("credential proxy: catalog");
