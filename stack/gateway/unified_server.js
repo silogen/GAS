@@ -658,6 +658,7 @@ export function createUnifiedGateway({
         ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
         : null,
     harnessOf: () => identity.harness || null,
+    harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
 
   const deviceSampler = startDeviceSampler({

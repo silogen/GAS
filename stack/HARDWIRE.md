@@ -128,6 +128,16 @@ path is the authentication) → helper splice → host gateway. Admitted exec
 uses vsock **10240** (host-initiated after intent + receipt) in the **same**
 VM. Broker, ledger, and credentials stay on the host.
 
+**Completions are messages only.** That route reaches the gateway's inference
+plane, so with `HARNESS_IN_VM=1` the session socket forwards message requests
+(and `count_tokens`), answers a check of its root itself, and refuses the
+rest, recorded as `llm.request` `decision=block`: Lemonade's admin API (pull,
+delete, load, unload, install) would act on the host for the harness. Before a message goes upstream,
+`mcp_servers`, `container`, `web_search_options` and server tools are taken
+out (`request.server_side_removed`): they would have the provider connect,
+run code, search or fetch for the harness, with the gateway's key.
+`scripts/halo_harness_completions.sh` measures both from the guest.
+
 **Two uids, not a readable workspace.** Harness uid 10000. Tool uid stays
 10001. Runner `stop_tools` still kills 10001 only. Guest-proxy stays
 root. Lease directories stay 10001:0700 — do not `chown` `/work/session`

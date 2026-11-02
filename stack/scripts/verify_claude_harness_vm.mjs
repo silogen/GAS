@@ -23,10 +23,16 @@ if (!dbPath || !existsSync(dbPath)) {
 }
 
 const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-const llm = db
+const requests = db
   .prepare("SELECT data FROM events WHERE event='llm.request' ORDER BY id")
   .all()
   .map((r) => JSON.parse(r.data));
+// A request the session channel refused reached the gateway but is not a completion.
+const refused = requests.filter((e) => e.decision === "block");
+const llm = requests.filter((e) => e.decision !== "block");
+if (refused.length) {
+  console.log(`refused on the session channel: ${refused.map((e) => e.request?.endpoint).join(", ")}`);
+}
 const tool = db
   .prepare("SELECT data FROM events WHERE event='axis.toolcall' ORDER BY id")
   .all()
@@ -37,7 +43,7 @@ const intent = db
   .map((r) => JSON.parse(r.data));
 
 if (!llm.length) {
-  console.error("FAIL: no llm.request (HTTP 200 on the splice is not enough)");
+  console.error(`FAIL: no forwarded llm.request (HTTP 200 on the splice is not enough; ${refused.length} refused)`);
   process.exit(1);
 }
 const sid = (e) => e.identity?.session || e.identity?.session_id || e.session;
