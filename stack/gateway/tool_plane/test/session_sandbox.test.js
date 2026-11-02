@@ -482,6 +482,8 @@ test("high_assurance refuses a weaker sandbox and one that is not enforcing", as
   for (const [opts, pattern] of [
     [{ backend: "oci", assurance: "low" }, /assurance low\) is not high/],
     [{ backend: "oci", assurance: "high", enforcing: true }, /guest cannot raise assurance/],
+    [{ backend: "openvmm", assurance: "high", enforcing: true }, /backend openvmm is not firecracker/],
+    [{ backend: "firecracker", assurance: "high", microvmBackend: "openvmm" }, /backend firecracker is not openvmm/],
     [{ backend: "firecracker", assurance: "high", enforcing: false }, /does not report AXIS enforcing/],
   ]) {
     const root = stateRoot();
@@ -492,6 +494,19 @@ test("high_assurance refuses a weaker sandbox and one that is not enforcing", as
     assert.equal(only(calls, "destroy").length, 1);
     assert.equal(only(calls, "exec").length, 0);
   }
+});
+
+test("high_assurance runs in the platform's microVM: Firecracker, or OpenVMM on Windows", async () => {
+  for (const platform of ["linux", "win32"]) {
+    const { requireAssurance, microvmBackend } = sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }, platform);
+    const root = stateRoot();
+    const { ex, calls } = executor(root, { backend: microvmBackend, assurance: "high", requireAssurance, microvmBackend });
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+    assert.equal(r.code, 0, platform);
+    assert.equal(only(calls, "exec").length, 1, platform);
+  }
+  assert.equal(sandboxProfile({ SANDBOX_PROFILE: "high_assurance" }, "linux").microvmBackend, "firecracker");
+  assert.equal(sandboxProfile({}, "win32").microvmBackend, "openvmm");
 });
 
 test("production refuses a helper that does not redeem receipts with the broker", async () => {

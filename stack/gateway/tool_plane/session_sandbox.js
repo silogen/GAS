@@ -115,13 +115,18 @@ export function treeFingerprint(dir) {
  * Deployment profile from SANDBOX_PROFILE. Unset or "standard": sandboxes of
  * any backend, host AXIS without SANDBOX_SOCKET. "high_assurance", or any
  * value not understood: microVM sandboxes only, nothing else runs. Windows
- * has no host AXIS, so it is always high_assurance.
+ * has no host AXIS, so it is always high_assurance. microvmBackend is the one
+ * backend high_assurance accepts: OpenVMM on Windows, Firecracker elsewhere.
  */
 export function sandboxProfile(env, platform = process.platform) {
   const value = env.SANDBOX_PROFILE || "standard";
-  if (platform === "win32") return { name: "high_assurance", requireAssurance: "high", hostFallback: false };
+  if (platform === "win32") {
+    return { name: "high_assurance", requireAssurance: "high", microvmBackend: "openvmm", hostFallback: false };
+  }
   if (value === "standard") return { name: value, requireAssurance: null, hostFallback: true };
-  return { name: "high_assurance", requireAssurance: "high", hostFallback: false, requested: value };
+  return {
+    name: "high_assurance", requireAssurance: "high", microvmBackend: "firecracker", hostFallback: false, requested: value,
+  };
 }
 
 /** A lease's limits as the sandbox protocol's CallLimits; null without. */
@@ -235,6 +240,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         syncEach: env.SANDBOX_SYNC === "each",
         floorPolicyPath: readOnlyPolicyPath(env),
         requireAssurance: profile.requireAssurance,
+        microvmBackend: profile.microvmBackend,
         idleCloseMs: idleCloseMsFromEnv(env),
         requireReceipts: isProduction(env),
         log,
@@ -276,7 +282,8 @@ export class SessionSandboxExecutor {
    * @param {{ socketPath: string, sessionId: string, stateRoot: string,
    *   syncEach?: boolean, create?: typeof createSessionSandbox,
    *   readPolicy?: (path: string) => string, log?: (...a: unknown[]) => void,
-   *   requireAssurance?: string | null, idleCloseMs?: number, requireReceipts?: boolean,
+   *   requireAssurance?: string | null, microvmBackend?: string, idleCloseMs?: number,
+   *   requireReceipts?: boolean,
    *   onRelease?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, synced: any, syncError: string | null }) => void,
    *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
@@ -296,6 +303,7 @@ export class SessionSandboxExecutor {
     readPolicy = (path) => readFileSync(path, "utf8"),
     log = () => {},
     requireAssurance = null,
+    microvmBackend = "firecracker",
     idleCloseMs = 0,
     requireReceipts = false,
     onRelease = () => {},
@@ -313,6 +321,7 @@ export class SessionSandboxExecutor {
     this.readPolicy = readPolicy;
     this.log = log;
     this.requireAssurance = requireAssurance;
+    this.microvmBackend = microvmBackend;
     this.idleCloseMs = idleCloseMs;
     this.requireReceipts = requireReceipts;
     this.onRelease = onRelease;
@@ -792,9 +801,9 @@ export class SessionSandboxExecutor {
     let refusal = null;
     if (this.requireAssurance && info.assurance !== this.requireAssurance) {
       refusal = `backend ${info.backend} (assurance ${info.assurance ?? "unknown"}) is not ${this.requireAssurance}`;
-    } else if (this.requireAssurance === "high" && info.backend !== "firecracker") {
+    } else if (this.requireAssurance === "high" && info.backend !== this.microvmBackend) {
       // Host attributes backend/assurance. A guest Hello cannot raise oci to high.
-      refusal = `guest cannot raise assurance: backend ${info.backend} is not firecracker`;
+      refusal = `guest cannot raise assurance: backend ${info.backend} is not ${this.microvmBackend}`;
     } else if (this.requireAssurance && info.enforcing !== true) {
       refusal = `backend ${info.backend} does not report AXIS enforcing`;
     } else if (this.requireReceipts && info.receipts !== true) {
