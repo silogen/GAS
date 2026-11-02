@@ -7,7 +7,9 @@
 # (task/instance.json), with Claude Code in the session microVM
 # (HARNESS_IN_VM=1, the product default). The unified gateway starts Claude in
 # the guest with prompt_vm.txt; its only tool is the gateway's `run`, admitted
-# under the turn's lease and executed in that VM. The checkout reaches the VM
+# under the turn's lease and executed in that VM. With GAS_FILE_TOOLS=on it
+# also has the gateway's file tools, which go the same way, and the prompt is
+# prompt_vm_file_tools.txt. The checkout reaches the VM
 # the product way: the base commit's files sit in the work-root's directory,
 # which seeds the turn's lease before its first call, and the lease's directory
 # comes back to the host when the session ends. Claude's patch is its diff
@@ -210,7 +212,9 @@ log "the base commit's files are in the work-root's directory: $(find "$STATE/$R
   "$(find "$STATE/$ROOT" -type l | wc -l) symlinks (a seed copies no links)"
 
 log "=== 2. resume the work-root; Claude starts in the session VM with the task ==="
-axis_guest_claude_argv "$(sed '/^#/d' "$HERE/prompt_vm.txt" | sed '/./,$!d')" || die "axis_guest_claude_argv"
+PROMPT_VM="$HERE/prompt_vm.txt"
+[ "${GAS_FILE_TOOLS:-off}" = on ] && PROMPT_VM="$HERE/prompt_vm_file_tools.txt"
+axis_guest_claude_argv "$(sed '/^#/d' "$PROMPT_VM" | sed '/./,$!d')" || die "axis_guest_claude_argv"
 start_gateway "$D/gw2.log" AXIS_LEASE_ID="$ROOT" ${ROOT_EPOCH:+AXIS_LEASE_EPOCH="$ROOT_EPOCH"} HARNESS_ARGV="$HARNESS_ARGV"
 # Claude is seen either in the guest's process list or by its first completion.
 # Once seen in the list, it is done when it leaves it; otherwise when no new
@@ -272,11 +276,13 @@ SOLVED="$(sed -n 's/^SOLVED=//p' "$ART/grade.out" | tail -1)"
 tail -6 "$ART/grade.out"
 
 log "=== 5. what the ledger says ==="
-AB_DB="$ART/audit.db" AB_ROOT="$ROOT" AB_HEAD="$HEAD_LEASE" AB_SOLVED="${SOLVED:-unknown}" python3 - <<'EOF' | tee "$ART/SUMMARY.txt"
+AB_DB="$ART/audit.db" AB_ROOT="$ROOT" AB_HEAD="$HEAD_LEASE" AB_SOLVED="${SOLVED:-unknown}" AB_FILE_TOOLS="${GAS_FILE_TOOLS:-off}" python3 - <<'EOF' | tee "$ART/SUMMARY.txt"
 import json, os, sqlite3, sys
+from collections import Counter
 
 d = sqlite3.connect(os.environ["AB_DB"])
 root, head, solved = os.environ["AB_ROOT"], os.environ["AB_HEAD"], os.environ["AB_SOLVED"]
+file_tools = os.environ["AB_FILE_TOOLS"] == "on"
 
 
 def events(name):
@@ -313,6 +319,8 @@ print(f"instance pallets__flask-5014, Claude Code in the session VM (HARNESS_IN_
 print(f"work-root {root[:8]}; the turn lease {head[:8]} envelope={turn.get('envelope')} (approver swe-eval)")
 print(f"llm.request forwarded: {len(forwarded)}; refused on the session channel: {', '.join(refused) or 'none'}")
 print(f"axis.toolcall: {len(calls)}, in the session VM: {len(in_vm)}, under the turn lease: {len(on_head)}, on the root: {len(on_root)}")
+by_tool = Counter((c.get("attributes") or {}).get("tool.name", "run") for c in calls)
+print("by tool: " + (", ".join(f"{name} {n}" for name, n in sorted(by_tool.items())) or "none"))
 if seed:
     print(f"the turn lease was seeded with {seed.get('files')} files from {str(seed.get('source_lease_id'))[:8]}"
           f" ({len(seed.get('skipped') or [])} skipped{', refused: ' + str(seed.get('refused')) if seed.get('refused') else ''})")
@@ -323,11 +331,13 @@ checks = [
     (bool(seed) and seed.get("source_lease_id") == root and (seed.get("files") or 0) > 0,
      "the turn lease started with the checkout, seeded from the work-root"),
     (len(forwarded) > 0, "Claude's completions went through the session channel"),
-    (len(calls) > 0, "Claude called run"),
+    (len(calls) > 0, "Claude called the gateway's tools"),
     (calls and len(in_vm) == len(calls), "every call ran in the session VM"),
     (calls and len(on_head) == len(calls), "every call ran under the seeded turn lease"),
     (solved == "yes", "the grade passed (FAIL_TO_PASS)"),
 ]
+if file_tools:
+    checks.append((any(t != "run" for t in by_tool), "Claude used the gateway's file tools (GAS_FILE_TOOLS=on)"))
 for ok, label in checks:
     print(f"  {'OK  ' if ok else 'FAIL'} {label}")
 sys.exit(0 if all(ok for ok, _ in checks) else 1)
