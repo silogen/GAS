@@ -353,6 +353,16 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
   if (approver) socketDir(io, approver, uid, "APPROVER_GATEWAY_SOCKET", out);
   const tickets = String(env.GATEWAY_CREDENTIAL_TICKET_SOCK || "").trim();
   if (tickets) otherServiceSocketDir(io, tickets, uid, "GATEWAY_CREDENTIAL_TICKET_SOCK", out);
+  // The session door: the kernel names whoever starts the session, through a helper only root could change.
+  const door = String(env.GATEWAY_SESSION_DOOR || "").trim();
+  if (door) {
+    ownSocketDir(io, door, uid, "GATEWAY_SESSION_DOOR", out);
+    const helper = String(env.GAS_PEERCRED_BIN || "").trim();
+    if (!helper) out.add("GAS_PEERCRED_BIN unset: the gateway would build its own helper to read the session door's caller");
+    else rootOnlyPath(io, helper, "GAS_PEERCRED_BIN", out);
+  }
+  const dcHook = String(env.DEFENSECLAW_HOOK_SOCKET || "").trim();
+  if (dcHook) otherServiceSocketDir(io, dcHook, uid, "DEFENSECLAW_HOOK_SOCKET", out);
   return out.list;
 }
 

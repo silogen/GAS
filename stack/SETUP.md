@@ -232,6 +232,28 @@ with a tombstone that nothing reopens. Auditors in the `gas-audit` group read
 `/var/lib/gas-audit/audit.db`, a snapshot the broker refreshes after
 checkpoints, never the live ledger.
 
+**Who the session is for.** The installed gateway runs as `gas`, so its own
+account says nothing about the person. Its session starts only when the desk
+user asks for it at the session door, `/run/gas-session/door.sock` (group
+`gas-session`: `gas` and `--desk-user`; log in again after the install to
+join it):
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
+```
+
+The gateway reads that caller's uid from the kernel (`SO_PEERCRED`, through
+`/opt/gas/bin/gas-peercred`, which the installer builds from
+`shared/peercred.c`), and the session's events and leases record that
+account as verified (`identity.user_source=kernel`, `identity.uid`,
+`principal_uid`). Until then it runs nothing. One gateway is one session: a
+second account is refused and recorded, and so are root and `gas` itself.
+`AXIS_USER=--desk-user` in `gateway.env` names the one account that may start
+it. With `DEFENSECLAW_ROUTE=agent-gateway` the gateway passes that uid to
+DefenseClaw as `acting_for`; DefenseClaw honours it only on a managed device
+whose signed policy lists `gas` as a trusted connector, and selects that
+person's profile (`DEFENSECLAW_HOOK_SOCKET`, README).
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.

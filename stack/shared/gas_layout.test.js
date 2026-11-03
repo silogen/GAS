@@ -230,6 +230,27 @@ test("the sandbox helper is another account, and the gateway does the state tree
   );
 });
 
+test("the session door is the gateway's own socket, and the helper that reads its caller is root's", () => {
+  const env = { ...ENV, GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GAS_PEERCRED_BIN: "/opt/gas/bin/gas-peercred" };
+  const withDoor = (change = () => {}) => (f) => {
+    f["/run/gas-session"] = dir(GAS, 0o711);
+    f["/opt/gas/bin/gas-peercred"] = file(0, 0o755);
+    change(f);
+  };
+  assert.deepEqual(problems(withDoor(), { env }), []);
+  some(problems(withDoor(), { env: { ...env, GAS_PEERCRED_BIN: "" } }), /GAS_PEERCRED_BIN unset/);
+  some(problems(withDoor((f) => { f["/opt/gas/bin/gas-peercred"] = file(GAS, 0o755); }), { env }), /GAS_PEERCRED_BIN: .* owned by uid 990, not root/);
+  some(problems(withDoor((f) => { f["/run/gas-session"] = dir(DESK, 0o711); }), { env }), /GATEWAY_SESSION_DOOR: \/run\/gas-session is owned by uid 1000/);
+  some(problems(withDoor((f) => { f["/run/gas-session"] = dir(GAS, 0o733); }), { env }), /GATEWAY_SESSION_DOOR: \/run\/gas-session is writable by group or others/);
+});
+
+test("a managed DefenseClaw's hook socket is another service's", () => {
+  const env = { ...ENV, DEFENSECLAW_HOOK_SOCKET: "/run/defenseclaw-hook/hook.sock" };
+  assert.deepEqual(problems((f) => { f["/run/defenseclaw-hook"] = dir(0, 0o755); }, { env }), []);
+  some(problems((f) => { f["/run/defenseclaw-hook"] = dir(GAS, 0o755); }, { env }), /DEFENSECLAW_HOOK_SOCKET: .* this gateway's own/);
+  some(problems((f) => { f["/run/defenseclaw-hook"] = dir(DESK, 0o755); }, { env }), /DEFENSECLAW_HOOK_SOCKET: .* login uid 1000/);
+});
+
 test("the gateway refuses a ticket socket its own account owns; a proxy not running yet is fine", () => {
   const env = { ...ENV, GATEWAY_CREDENTIAL_PROXY: "http://127.0.0.1:13410", GATEWAY_CREDENTIAL_TICKET_SOCK: "/run/gas-cred/ticket.sock" };
   assert.deepEqual(problems(() => {}, { env }), []);

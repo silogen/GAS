@@ -55,6 +55,11 @@
 #                       gas-broker-helper (broker; gas-sandbox), gas-broker-proxy (broker;
 #                       gas-cred), gas-ticket-socket (credential proxy; gas). Node cannot
 #                       see a unix-socket caller's uid, so the group is the whole check.
+#   session door        /run/gas-session/door.sock (gas:gas-session, 0660), where
+#                       --desk-user starts the gateway's session: gas-session holds gas
+#                       and --desk-user, and the gateway reads which uid asked with
+#                       SO_PEERCRED through /opt/gas/bin/gas-peercred (built here from
+#                       stack/shared/peercred.c). The session is that account's.
 #   units               gas-broker, gas-sandbox, gas-policy, gas-gateway, gas-cred with an
 #                       App, and gas-approver (install_approver.sh) when --approver is given
 #
@@ -142,6 +147,7 @@ HELPER="${HELPER:-$STACK/isolation_sandbox/target/release/sandbox-helper}"
 [ -x "$HELPER" ] || die "no sandbox-helper at $HELPER (cargo build --release in stack/isolation_sandbox, or --helper)"
 [ -x /usr/bin/bwrap ] || die "bubblewrap is missing (apt install bubblewrap)"
 [ -e /dev/kvm ] || die "/dev/kvm is missing"
+command -v cc >/dev/null || die "no C compiler (cc): it builds gas-peercred, which reads the session door's caller"
 [ -n "$LEDGER_KEY" ] || die "--ledger-key <dir with ledger-key.auth and ledger-key.pub.pem> is required"
 for f in ledger-key.auth ledger-key.pub.pem; do
   [ -s "$LEDGER_KEY/$f" ] || die "no $LEDGER_KEY/$f (install_ledger_key.sh)"
@@ -246,6 +252,8 @@ if [ "$CRED" = 1 ]; then
 else
   socket_group gas-broker-proxy gas-broker
 fi
+# The session door's group says who may reach it; the kernel says who asked.
+socket_group gas-session gas "$DESK_USER"
 gid_of(){ getent group "$1" | cut -d: -f3; }
 for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   dev="${pair%%:*}" who="${pair#*:}"
@@ -278,6 +286,9 @@ install -m 0755 "$HELPER" "$OPT.new/bin/sandbox-helper"
 install -m 0755 "$MICROVM/firecracker" "$OPT.new/microvm/firecracker"
 install -m 0644 "$MICROVM/vmlinux" "$OPT.new/microvm/vmlinux"
 install -m 0644 "$MICROVM/rootfs.ext4" "$OPT.new/microvm/rootfs.ext4"
+# The file applier's hardening (shared/peercred.js compilePeercred).
+cc -O2 -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie \
+  -Wl,-z,relro,-z,now -o "$OPT.new/bin/gas-peercred" "$STACK/shared/peercred.c"
 if [ "$NO_DC" = 0 ]; then
   install -m 0755 "$DC_TOOLS/bin/defenseclaw-gateway" "$OPT.new/bin/defenseclaw-gateway"
   install -d -m 0755 "$OPT.new/repos/defenseclaw"
@@ -360,6 +371,9 @@ chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   echo "AXIS_USER=$DESK_USER"
+  echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
+  echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
+  echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
   # Only places the wallet and state tree: the ledger is the broker's.
   echo "AUDIT_DB=$VAR/audit.db"
   echo "GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock"
@@ -570,6 +584,8 @@ After=network.target gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] ||
 [Service]
 User=gas
 Group=gas
+RuntimeDirectory=gas-session
+RuntimeDirectoryMode=0711
 WorkingDirectory=$VAR
 EnvironmentFile=$ETC/gateway.env
 Environment=PATH=$OPT/bin:/usr/bin:/bin
@@ -639,6 +655,9 @@ $(if [ "$CRED" = 1 ]; then
 else
   echo "  publish     none: no GitHub App (--github-app-id, --github-app-installation, --github-app-key)"
 fi)
+  session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
+              (group gas-session: log in again first; the gateway runs nothing until then,
+              and the session is the account the kernel names)
   /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it)
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
