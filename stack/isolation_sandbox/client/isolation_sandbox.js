@@ -338,6 +338,7 @@ export class SessionSandbox {
       assurance: h.assurance ?? null,
       kernel_sha256: h.image.kernel_sha256 ?? null,
       rootfs_sha256: h.image.rootfs_sha256 ?? null,
+      skills_digest: h.image.skills_digest ?? null,
       axis_sha256: h.enforcement.axis_sha256,
       policy_sha256: h.enforcement.policy_sha256,
       enforcing: Boolean(

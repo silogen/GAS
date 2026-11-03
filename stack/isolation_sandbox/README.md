@@ -26,6 +26,7 @@ host (trusted)                                    microVM per session (untrusted
 │   import, sync_back, destroy │◀─ vsock 10241 ──│ guest-proxy :13400 (a wire)      │
 │   attach_terminal (filtered) │◀─ vsock 10242 ──│ harness pty (the runner relays)  │
 │ firecracker (VMM, no NIC)    │                 │ harness uid 10000, tools 10001   │
+│                              │                 │ /skills (vde, ro, when set)      │
 └──────────────────────────────┘                 └──────────────────────────────────┘
 ```
 
@@ -70,7 +71,7 @@ tool cannot change it.
 |---|---|---|---|
 | `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
 | `client/terminal.js` | in a terminal client | `attachTerminal`, the terminal's frames, the modes to undo on leaving | draw anything the helper did not pass |
-| `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
+| `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive and, when configured, the skills drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 and the skill set's digest | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
 | `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
 | `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e) | parse HTTP, sit with the ledger |
@@ -238,6 +239,9 @@ rootless podman.
 - **No host mount.** The workspace is copied into a per-sandbox ext4 disk with
   `mkfs.ext4 -d`, which keeps symlinks as symlinks and never follows them. The VM
   cannot write to any host path.
+- **Read-only skill set.** The helper packs a hashed copy of the set, never the
+  source, and attaches it read-only; nothing in the VM can change it, and a call
+  reads it only where its policy grants `/skills` ([Skill set](#skill-set)).
 - **Hostile export.** An export lands in a fresh directory, never in the source
   tree. Only regular files and directories are written, so links and device nodes
   are skipped and `..` paths are refused. Files that make host tools run
@@ -343,6 +347,44 @@ the jail.
   use ROCm (`/dev/kfd`, `/dev/dri`). GPU is not needed today. If it becomes needed,
   either run GPU calls in a container backend at a lower assurance level, or move
   to a microVM with VFIO passthrough (Cloud Hypervisor or QEMU).
+
+## Skill set
+
+GAS's launcher can list a pinned, screened skill set in the model's system
+prompt (`GAS_SKILLS`); the model reads a skill and runs its scripts with `run`.
+For those calls to find the set in the VM, the firecracker backend takes the
+same set and its pin:
+
+```json
+"backend": {
+  "kind": "firecracker",
+  "skills_source": "/opt/gas-skills",
+  "skills_digest": "sha256:<the set's digest>"
+}
+```
+
+- **The pin.** `sha256:` over one line per folder (`d <path>`) and one per
+  file (`f <755|644> <sha256 of its bytes> <path>`), each ending in a newline,
+  depth first with names in UTF-16 order, the root as `.`. A file counts as
+  755 when any execute bit is set. This is the digest `GAS_SKILLS_DIGEST`
+  pins.
+- **At startup** the helper copies the set into `<state_dir>/sbx-skills/`:
+  folders and regular files only, at most 128 files, 64 KiB each, 256 KiB in
+  all, 6 folders deep. A link, a device or a set past a limit stops the
+  helper, and so does a copy that does not hash to `skills_digest`. The copy,
+  never the source, is packed into one `skills.ext4` (0644 files, 0755
+  scripts and folders) that every VM shares, like the harness drive. To change
+  the set, change the pin and restart the helper.
+- **In the VM** the drive is `vde`, read-only (`is_read_only: true`), mounted
+  `ro,nosuid,nodev` at `/skills`. It is outside every lease directory, so a
+  call reads it only where its lease's policy grants `/skills` (AXIS grants
+  read and execute on read-only paths), and nothing a call writes reaches it.
+  It is never exported or synced back.
+- **On the handle** `image.skills_digest` is the set's digest, beside the
+  kernel and rootfs digests, so the gateway can check that a sandbox shows the
+  set its launch screened. Without `skills_source` there is no `vde` and no
+  digest.
+- Only the firecracker backend takes `skills_source`.
 
 ## Run it
 

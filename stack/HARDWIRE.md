@@ -175,6 +175,17 @@ rootfs. Rebuild the rootfs to pick up uid 10000, `/harness`, and
 tree mounts writable, the job is not green — this tree does not substitute a
 harness digest-absence footnote.
 
+**Read-only skills drive.** Same owner and shape, for GAS's skill set. With
+`skills_source` and `skills_digest`, the helper copies the set into
+`<state_dir>/sbx-skills/` (folders and regular files only, within the
+launcher's limits), hashes the copy, and does not start unless it is the pin.
+It packs that copy, never the source, into one `skills.ext4`: `--ro-bind`
+into every jail, `is_read_only: true`, mounted `ro,nosuid,nodev` at
+`/skills` from `/dev/vde`. The handle reports the set (`image.skills_digest`).
+`/skills` is outside every lease directory: a call reads it only where its
+policy grants it, and nothing a call writes reaches it (EROFS, from the VMM
+down). Without `skills_source` there is no `vde`.
+
 `bind_private` (host, 0700 sandbox dir, bwrap VMM as desk uid — not
 Firecracker jailer): parent opened `O_DIRECTORY|O_NOFOLLOW`, ownership/mode
 verified, **bind-to-temp-then-rename**. Applied to **vsock.sock_10241** as

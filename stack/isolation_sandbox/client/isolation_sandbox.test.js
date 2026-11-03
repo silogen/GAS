@@ -95,6 +95,7 @@ test("session lifecycle maps to create, exec, destroy", async () => {
     assert.equal(typeof result.durationMs, "number");
     assert.equal(sandbox.bindInfo().enforcing, true);
     assert.equal(sandbox.bindInfo().rootfs_sha256, "r");
+    assert.equal(sandbox.bindInfo().skills_digest, null, "no skill set, no digest");
     await sandbox.close();
     await sandbox.close();
 
@@ -103,6 +104,19 @@ test("session lifecycle maps to create, exec, destroy", async () => {
     assert.deepEqual(helper.requests[1].op.spec.argv, ["bash", "-c", "echo hi"]);
     assert.equal(helper.requests[0].op.spec.lease.campaign_id, "L1");
     await assert.rejects(sandbox.exec({ command: "true" }), /closed/);
+  } finally {
+    helper.close();
+  }
+});
+
+test("bindInfo names the skill set the sandbox shows", async () => {
+  const digest = `sha256:${"a".repeat(64)}`;
+  const handle = { ...HANDLE, image: { ...HANDLE.image, skills_digest: digest } };
+  const helper = await fakeHelper(() => ok({ kind: "created", handle }));
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+    assert.equal(sandbox.bindInfo().skills_digest, digest);
+    assert.equal(sandbox.handle.image.skills_digest, digest);
   } finally {
     helper.close();
   }

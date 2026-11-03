@@ -190,6 +190,10 @@ pub struct ImageRef {
     pub kernel_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_sha256: Option<String>,
+    /// The skill set on the read-only `vde` drive: `sha256:<hex>` over its
+    /// tree (the isolation sandbox README, "Skill set"). Absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
