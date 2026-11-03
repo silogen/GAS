@@ -113,7 +113,7 @@ pass() { echo "  PASS  $*"; }
 fail() { echo "  FAIL  $*"; fails=$((fails + 1)); }
 free_port() {
   local p="$1"
-  while ss -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; do p=$((p + 1)); done
+  while ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; do p=$((p + 1)); done
   echo "$p"
 }
 FAKE_PORT="$(free_port "${FAKE_PORT:-18581}")"
@@ -196,7 +196,7 @@ node -e '
     .listen(Number(process.argv[2]), "127.0.0.1");' "$D/sink.log" "$SINK_PORT" 2> "$D/sink.err" &
 PIDS+=($!)
 for _ in $(seq 1 50); do curl -sf -m 1 "http://127.0.0.1:$DC_PORT/health" >/dev/null && break; sleep 0.1; done
-for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -qE "[:.]$SINK_PORT[[:space:]]" && break; sleep 0.1; done
+for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -qE "[:.]${SINK_PORT}[[:space:]]" && break; sleep 0.1; done
 printf 'tok\n' > "$D/dc.token"
 
 export AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$D/state"
@@ -315,7 +315,7 @@ ujob() {
   for kv in $settings; do gwenv+=("$kv"); done
   (cd "$ROOTDIR" && exec env "${gwenv[@]}" node gateway/unified_server.js) > "$J/gw.log" 2>&1 &
   gw=$!
-  for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -qE "[:.]$GW_PORT[[:space:]]" && break; sleep 0.1; done
+  for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -qE "[:.]${GW_PORT}[[:space:]]" && break; sleep 0.1; done
   node "$ROOTDIR/shared/testing/fake_anthropic.js" --port "$FAKE_PORT" --requests-log "$J/requests.jsonl" --log-system \
     "${LOCATE[@]}" "$@" 2> "$J/fake.err" &
   fake=$!
