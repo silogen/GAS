@@ -206,7 +206,7 @@ impl Backend {
                         )));
                     }
                 }
-                let (template, skills_digest) =
+                let (template, (skills_digest, skills_refused)) =
                     build_candidate_state(&mut fc, state_dir, boot_timeout).await?;
                 Ok(Self::Firecracker {
                     config: fc,
@@ -214,6 +214,7 @@ impl Backend {
                         kernel_sha256: Some(kernel),
                         rootfs_sha256: Some(rootfs),
                         skills_digest,
+                        skills_refused,
                     },
                     template,
                 })
@@ -548,24 +549,29 @@ async fn prepare_drives(
 /// All live at fixed paths under `state_dir`, so a candidate that fails
 /// clears them: `auto` may then try another Firecracker candidate. A failed
 /// template moves to `sbx-template-failed-<n>`, keeping its `console.log`;
-/// the next helper start sweeps it like any `sbx-` dir. Returns the template
-/// and the skill set's digest.
+/// the next helper start sweeps it like any `sbx-` dir. Returns the template,
+/// and the skill set's digest or the reason it was refused.
 async fn build_candidate_state(
     fc: &mut FirecrackerConfig,
     state_dir: &Path,
     boot_timeout: Duration,
-) -> Result<(Option<Template>, Option<String>), HelperError> {
+) -> Result<(Option<Template>, (Option<String>, Option<String>)), HelperError> {
     let built = async {
         fc.harness_image = build_shared_harness(fc, &state_dir.join(HARNESS_DIR)).await?;
-        let skills = build_shared_skills(fc, &state_dir.join(SKILLS_DIR)).await?;
-        fc.skills_image = skills.as_ref().map(|(image, _)| image.clone());
-        let skills_digest = skills.map(|(_, digest)| digest);
+        let skills = match build_shared_skills(fc, &state_dir.join(SKILLS_DIR)).await? {
+            Skills::Unset => (None, None),
+            Skills::Packed { image, digest } => {
+                fc.skills_image = Some(image);
+                (Some(digest), None)
+            }
+            Skills::Refused(reason) => (None, Some(reason)),
+        };
         let template = if fc.snapshot_template {
             Some(build_template(fc, &state_dir.join(TEMPLATE_DIR), boot_timeout).await?)
         } else {
             None
         };
-        Ok((template, skills_digest))
+        Ok((template, skills))
     }
     .await;
     let Err(error) = built else {
@@ -621,16 +627,28 @@ async fn build_shared_harness(
     Ok(image)
 }
 
+/// The skill set as the helper found it at start.
+enum Skills {
+    /// No `skills_source`: no drive.
+    Unset,
+    /// Packed from a copy whose digest is the pin.
+    Packed { image: PathBuf, digest: String },
+    /// Configured but refused, and why. Every sandbox boots without the drive,
+    /// and the handle and `describe` carry the reason, so a launcher can
+    /// leave the set out of the model's prompt or stop.
+    Refused(String),
+}
+
 /// Packs the skill set once per helper start, from a private copy whose
 /// digest is the pin, so the drive holds exactly the bytes that were hashed.
-/// A set that does not hash to its pin stops the helper, as a kernel or
-/// rootfs digest mismatch does. `None` when the helper has no set.
+/// A set that is refused or does not hash to its pin leaves no drive; only
+/// a state dir the helper cannot create stops it.
 async fn build_shared_skills(
     config: &FirecrackerConfig,
     dir: &Path,
-) -> Result<Option<(PathBuf, String)>, HelperError> {
+) -> Result<Skills, HelperError> {
     let (Some(source), Some(pin)) = (&config.skills_source, &config.skills_digest) else {
-        return Ok(None);
+        return Ok(Skills::Unset);
     };
     let started = Instant::now();
     DirBuilder::new()
@@ -638,26 +656,46 @@ async fn build_shared_skills(
         .create(dir)
         .map_err(|error| HelperError::Config(format!("skills dir: {error}")))?;
     let tree = dir.join("tree");
-    let digest = crate::skills::stage(source, &tree).map_err(|reason| {
-        HelperError::Config(format!("skills_source {}: {reason}", source.display()))
-    })?;
+    let packed = pack_skills(config, source, pin, dir, &tree).await;
+    let _ = fs::remove_dir_all(&tree);
+    match packed {
+        Ok((image, digest)) => {
+            tracing::info!(
+                image = %image.display(),
+                digest = %digest,
+                build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "skills image ready"
+            );
+            Ok(Skills::Packed { image, digest })
+        }
+        Err(reason) => {
+            tracing::error!(%reason, "skill set refused: sandboxes boot without the skills drive");
+            Ok(Skills::Refused(reason))
+        }
+    }
+}
+
+/// Copies `source` into `tree`, checks the copy against `pin`, and packs it
+/// into `dir`; the error is the reason the set is refused.
+async fn pack_skills(
+    config: &FirecrackerConfig,
+    source: &Path,
+    pin: &str,
+    dir: &Path,
+    tree: &Path,
+) -> Result<(PathBuf, String), String> {
+    let digest = crate::skills::stage(source, tree)
+        .map_err(|reason| format!("skills_source {}: {reason}", source.display()))?;
     if !digest.eq_ignore_ascii_case(pin) {
-        return Err(HelperError::Config(format!(
+        return Err(format!(
             "skills digest mismatch: expected {pin}, found {digest}"
-        )));
+        ));
     }
     let image = dir.join(SKILLS_DRIVE);
-    build_skills_image(config, &image, &tree)
+    build_skills_image(config, &image, tree)
         .await
-        .map_err(|error| HelperError::Config(format!("skills image: {error}")))?;
-    let _ = fs::remove_dir_all(&tree);
-    tracing::info!(
-        image = %image.display(),
-        digest = %digest,
-        build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "skills image ready"
-    );
-    Ok(Some((image, digest)))
+        .map_err(|error| format!("skills image: {error}"))?;
+    Ok((image, digest))
 }
 
 /// Guest connects to host CID 2 port P; Firecracker forwards it to `<uds>_<P>`.
@@ -1350,7 +1388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_skills_image_holds_the_pinned_set_and_nothing_else() {
+    async fn shared_skills_image_holds_the_pinned_set_and_a_refused_set_none() {
         use std::os::unix::fs::PermissionsExt;
         let mkfs = Path::new("/usr/sbin/mkfs.ext4");
         let debugfs = Path::new("/usr/sbin/debugfs");
@@ -1367,15 +1405,17 @@ mod tests {
         let pin = crate::skills::stage(&root.join("set"), &root.join("pin-tree")).unwrap();
 
         let mut config = fc_config();
-        assert!(build_shared_skills(&config, &root.join("none")).await.unwrap().is_none());
+        assert!(matches!(build_shared_skills(&config, &root.join("none")).await.unwrap(), Skills::Unset));
         assert!(!root.join("none").exists(), "no set, no drive");
 
         config.skills_source = Some(root.join("set"));
         config.skills_digest = Some(pin.to_uppercase().replacen("SHA256:", "sha256:", 1));
-        let (image, digest) = build_shared_skills(&config, &root.join(SKILLS_DIR))
+        let Skills::Packed { image, digest } = build_shared_skills(&config, &root.join(SKILLS_DIR))
             .await
             .unwrap()
-            .unwrap();
+        else {
+            panic!("the pinned set is packed");
+        };
         assert_eq!(image, root.join(SKILLS_DIR).join(SKILLS_DRIVE));
         assert_eq!(digest, pin, "the handle reports the digest the helper computed");
         assert!(!root.join(SKILLS_DIR).join("tree").exists(), "only the image is kept");
@@ -1392,19 +1432,25 @@ mod tests {
         assert!(debug("stat /review/SKILL.md").contains("Mode:  0644"));
 
         config.skills_digest = Some(format!("sha256:{}", "0".repeat(64)));
-        let err = build_shared_skills(&config, &root.join("sbx-skills-wrong"))
+        let Skills::Refused(reason) = build_shared_skills(&config, &root.join("sbx-skills-wrong"))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("skills digest mismatch") && err.contains(&pin), "{err}");
+            .unwrap()
+        else {
+            panic!("a wrong pin is refused, not fatal");
+        };
+        assert!(reason.contains("skills digest mismatch") && reason.contains(&pin), "{reason}");
+        assert!(!root.join("sbx-skills-wrong").join(SKILLS_DRIVE).exists(), "nothing is packed");
+        assert!(!root.join("sbx-skills-wrong").join("tree").exists());
 
         std::os::unix::fs::symlink("/etc/shadow", root.join("set/review/shadow")).unwrap();
         config.skills_digest = Some(pin.clone());
-        let err = build_shared_skills(&config, &root.join("sbx-skills-link"))
+        let Skills::Refused(reason) = build_shared_skills(&config, &root.join("sbx-skills-link"))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("symlink: review/shadow"), "{err}");
+            .unwrap()
+        else {
+            panic!("a link is refused, not fatal");
+        };
+        assert!(reason.contains("symlink: review/shadow"), "{reason}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1550,7 +1596,7 @@ mod tests {
             .await
             .unwrap();
         assert!(template.is_none());
-        assert!(skills.is_none());
+        assert_eq!(skills, (None, None));
         assert_eq!(
             second.harness_image,
             state.join(HARNESS_DIR).join(HARNESS_DRIVE)

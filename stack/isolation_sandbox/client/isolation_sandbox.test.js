@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
-import { createSessionSandbox, controlRequest, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
+import { createSessionSandbox, controlRequest, describeHelper, harnessDigest, SandboxError, stripAxisLogs } from "./isolation_sandbox.js";
 
 test("stripAxisLogs drops AXIS tracing and banners, keeps tool output", () => {
   const raw =
@@ -109,14 +109,34 @@ test("session lifecycle maps to create, exec, destroy", async () => {
   }
 });
 
-test("bindInfo names the skill set the sandbox shows", async () => {
+test("bindInfo names the skill set the sandbox shows, or why it has none", async () => {
   const digest = `sha256:${"a".repeat(64)}`;
   const handle = { ...HANDLE, image: { ...HANDLE.image, skills_digest: digest } };
   const helper = await fakeHelper(() => ok({ kind: "created", handle }));
   try {
     const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
     assert.equal(sandbox.bindInfo().skills_digest, digest);
+    assert.equal(sandbox.bindInfo().skills_refused, null);
     assert.equal(sandbox.handle.image.skills_digest, digest);
+  } finally {
+    helper.close();
+  }
+  const refused = { ...HANDLE, image: { ...HANDLE.image, skills_refused: "skills digest mismatch" } };
+  const helper2 = await fakeHelper(() => ok({ kind: "created", handle: refused }));
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper2.socketPath, sessionId: "s1" });
+    assert.deepEqual([sandbox.bindInfo().skills_digest, sandbox.bindInfo().skills_refused], [null, "skills digest mismatch"]);
+  } finally {
+    helper2.close();
+  }
+});
+
+test("describeHelper asks what every sandbox boots, before any exists", async () => {
+  const info = { backend: "firecracker", assurance: "high", image: { kernel_sha256: "k", skills_refused: "symlink: a/b" } };
+  const helper = await fakeHelper(({ op }) => (op.operation === "describe" ? ok({ kind: "described", helper: info }) : ok({ kind: "destroyed" })));
+  try {
+    assert.deepEqual(await describeHelper({ socketPath: helper.socketPath }), info);
+    assert.deepEqual(helper.requests.map((r) => r.op), [{ operation: "describe" }]);
   } finally {
     helper.close();
   }

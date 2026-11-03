@@ -6,7 +6,8 @@
 # e2e-skills.sh — the read-only skills drive in a real Firecracker sandbox:
 # the helper packs a pinned skill set, the VM shows it at /skills, a call
 # reads and runs it only where its policy grants /skills, nothing in the VM
-# writes it, and a set that is not its pin stops the helper.
+# writes it, and a set that is not its pin leaves no drive while the helper
+# says why (describe, the handle, its log).
 #
 #   ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> bash scripts/e2e-skills.sh
 #
@@ -97,25 +98,28 @@ for template in true false; do
   stop_helper
 done
 
-echo "=== a set that does not hash to its pin stops the helper"
-wrong="sha256:$(printf '0%.0s' $(seq 1 64))"
-if start_helper wrong-pin "$wrong" false; then
-  echo "FAIL the helper started with a wrong pin"; failed=1; stop_helper
-elif grep -q "skills digest mismatch: expected $wrong, found $pin" "$work/wrong-pin/helper.log"; then
-  echo "PASS refused: $(grep -o 'skills digest mismatch.*' "$work/wrong-pin/helper.log" | head -1)"
-else
-  echo "FAIL the helper exited for another reason"; tail -5 "$work/wrong-pin/helper.log"; failed=1
-fi
+refused_case() { # NAME DIGEST REASON: the helper starts without the drive and says why
+  local name="$1" digest="$2" reason="$3"
+  if ! start_helper "$name" "$digest" false; then
+    echo "FAIL the helper did not start"; tail -5 "$work/$name/helper.log"; failed=1; return
+  fi
+  if grep -q 'skill set refused' "$work/$name/helper.log" && grep -qF "$reason" "$work/$name/helper.log"; then
+    echo "PASS the helper started and logged: $(grep -o 'reason=.*' "$work/$name/helper.log" | head -1)"
+  else
+    echo "FAIL no 'skill set refused' with the reason in the helper log"; failed=1
+  fi
+  node "$HERE/skills_check.mjs" refused --socket "$work/$name/helper.sock" --reason "$reason" \
+    --policy "$ROOT/guest/axis-policy.yaml" || failed=1
+  stop_helper
+}
 
-echo "=== a link in the set stops the helper, whatever the pin"
+echo "=== a set that does not hash to its pin: no drive, and the helper says why"
+wrong="sha256:$(printf '0%.0s' $(seq 1 64))"
+refused_case wrong-pin "$wrong" "skills digest mismatch: expected $wrong, found $pin"
+
+echo "=== a link in the set: the same, whatever the pin"
 ln -s /etc/passwd "$set_dir/review/passwd"
-if start_helper link "$pin" false; then
-  echo "FAIL the helper started with a link in the set"; failed=1; stop_helper
-elif grep -q 'symlink: review/passwd' "$work/link/helper.log"; then
-  echo "PASS refused: $(grep -o 'skills_source.*' "$work/link/helper.log" | head -1)"
-else
-  echo "FAIL the helper exited for another reason"; tail -5 "$work/link/helper.log"; failed=1
-fi
+refused_case link "$pin" "symlink: review/passwd"
 rm "$set_dir/review/passwd"
 
 if [ "$failed" = 0 ]; then echo "e2e-skills: every check passed"; else echo "e2e-skills: FAILED" >&2; exit 1; fi

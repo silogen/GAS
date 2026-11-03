@@ -339,6 +339,7 @@ export class SessionSandbox {
       kernel_sha256: h.image.kernel_sha256 ?? null,
       rootfs_sha256: h.image.rootfs_sha256 ?? null,
       skills_digest: h.image.skills_digest ?? null,
+      skills_refused: h.image.skills_refused ?? null,
       axis_sha256: h.enforcement.axis_sha256,
       policy_sha256: h.enforcement.policy_sha256,
       enforcing: Boolean(
@@ -450,4 +451,12 @@ export async function createSessionSandbox({
   return new SessionSandbox(socketPath, body.handle, {
     tree: treeBin ? { bin: treeBin, root: workspaceSource } : null,
   });
+}
+
+/** What every sandbox of the helper at `socketPath` boots, before any exists:
+ *  { backend, assurance, image }. image.skills_digest names its skill set;
+ *  image.skills_refused says why a helper configured with one has none. */
+export async function describeHelper({ socketPath, timeoutMs = 5_000 }) {
+  const body = await controlRequest(socketPath, { operation: "describe" }, { timeoutMs });
+  return body.helper;
 }

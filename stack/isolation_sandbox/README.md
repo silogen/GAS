@@ -69,7 +69,7 @@ tool cannot change it.
 
 | Component | Runs | Does | Does not |
 |---|---|---|---|
-| `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
+| `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `describeHelper`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
 | `client/terminal.js` | in a terminal client | `attachTerminal`, the terminal's frames, the modes to undo on leaving | draw anything the helper did not pass |
 | `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive and, when configured, the skills drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 and the skill set's digest | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
 | `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
@@ -370,20 +370,26 @@ same set and its pin:
   pins.
 - **At startup** the helper copies the set into `<state_dir>/sbx-skills/`:
   folders and regular files only, at most 128 files, 64 KiB each, 256 KiB in
-  all, 6 folders deep. A link, a device or a set past a limit stops the
-  helper, and so does a copy that does not hash to `skills_digest`. The copy,
-  never the source, is packed into one `skills.ext4` (0644 files, 0755
-  scripts and folders) that every VM shares, like the harness drive. To change
-  the set, change the pin and restart the helper.
+  all, 6 folders deep. The copy, never the source, is packed into one
+  `skills.ext4` (0644 files, 0755 scripts and folders) that every VM shares,
+  like the harness drive. To change the set, change the pin and restart the
+  helper.
+- **A refused set.** A link, a device, a set past a limit, or a copy that does
+  not hash to `skills_digest` is refused, not fatal: the helper starts and
+  every VM boots without the drive. It logs why and reports it as
+  `image.skills_refused`, so a launcher can leave the set out of the model's
+  prompt or stop (GAS's launcher asks a person through its approver).
 - **In the VM** the drive is `vde`, read-only (`is_read_only: true`), mounted
   `ro,nosuid,nodev` at `/skills`. It is outside every lease directory, so a
   call reads it only where its lease's policy grants `/skills` (AXIS grants
   read and execute on read-only paths), and nothing a call writes reaches it.
   It is never exported or synced back.
-- **On the handle** `image.skills_digest` is the set's digest, beside the
-  kernel and rootfs digests, so the gateway can check that a sandbox shows the
-  set its launch screened. Without `skills_source` there is no `vde` and no
-  digest.
+- **On the handle, and from `describe`** (`describeHelper` in the client,
+  before any sandbox exists): `image.skills_digest` is the set's digest, beside
+  the kernel and rootfs digests, and `image.skills_refused` says why a helper
+  configured with a set has none. A launcher checks the set before it lists
+  it; the gateway checks each sandbox's handle against what the launch
+  listed. Without `skills_source` there is no `vde` and neither field.
 - Only the firecracker backend takes `skills_source`.
 
 ## Run it

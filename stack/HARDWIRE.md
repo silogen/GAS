@@ -178,10 +178,12 @@ harness digest-absence footnote.
 **Read-only skills drive.** Same owner and shape, for GAS's skill set. With
 `skills_source` and `skills_digest`, the helper copies the set into
 `<state_dir>/sbx-skills/` (folders and regular files only, within the
-launcher's limits), hashes the copy, and does not start unless it is the pin.
-It packs that copy, never the source, into one `skills.ext4`: `--ro-bind`
-into every jail, `is_read_only: true`, mounted `ro,nosuid,nodev` at
-`/skills` from `/dev/vde`. The handle reports the set (`image.skills_digest`).
+launcher's limits), hashes the copy, and packs it only if it is the pin:
+never the source, into one `skills.ext4`, `--ro-bind` into every jail,
+`is_read_only: true`, mounted `ro,nosuid,nodev` at `/skills` from
+`/dev/vde`. The handle and `describe` report the set
+(`image.skills_digest`), or why a configured one was refused
+(`image.skills_refused`, and then there is no `vde`).
 `/skills` is outside every lease directory: a call reads it only where its
 policy grants it, and nothing a call writes reaches it (EROFS, from the VMM
 down). Without `skills_source` there is no `vde`.

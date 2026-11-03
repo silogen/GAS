@@ -7,17 +7,19 @@
 //
 //   node skills_check.mjs digest <set>
 //   node skills_check.mjs check --socket <helper.sock> --set <set> --digest <pin> --policy <base policy.yaml>
+//   node skills_check.mjs refused --socket <helper.sock> --reason <text> --policy <base policy.yaml>
 //
 // `digest` prints the set's pin (README, "Skill set"), computed here rather
 // than by the helper. `check` boots a sandbox and injects calls: each that must
 // be refused has a twin that must pass, so a refusal is the drive's or the
-// policy's doing and not a broken setup.
+// policy's doing and not a broken setup. `refused` checks a helper whose set
+// was refused: it says why, and its sandboxes have nothing at /skills.
 
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { createSessionSandbox } from "../client/isolation_sandbox.js";
+import { createSessionSandbox, describeHelper } from "../client/isolation_sandbox.js";
 
 function treeDigest(root) {
   const lines = ["d ."];
@@ -48,8 +50,9 @@ if (command === "digest") {
 const args = Object.fromEntries(
   rest.reduce((pairs, value, i, all) => (i % 2 === 0 ? [...pairs, [value.replace(/^--/, ""), all[i + 1]]] : pairs), []),
 );
-if (command !== "check" || !args.socket || !args.set || !args.digest || !args.policy) {
-  console.error("usage: skills_check.mjs digest <set> | check --socket S --set DIR --digest PIN --policy YAML");
+const usable = command === "check" ? args.set && args.digest : command === "refused" && args.reason;
+if (!usable || !args.socket || !args.policy) {
+  console.error("usage: skills_check.mjs digest <set> | check --socket S --set DIR --digest PIN --policy YAML | refused --socket S --reason TEXT --policy YAML");
   process.exit(2);
 }
 
@@ -57,6 +60,13 @@ const failures = [];
 const check = (name, ok, detail = "") => {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
   if (!ok) failures.push(name);
+};
+const finish = () => {
+  if (failures.length) {
+    console.error(`FAILED: ${failures.join(", ")}`);
+    process.exit(1);
+  }
+  process.exit(0);
 };
 const base = fs.readFileSync(args.policy, "utf8");
 const grant = (section) => {
@@ -67,7 +77,36 @@ const grant = (section) => {
 };
 const readOnly = grant("read_only");
 const writable = grant("read_write");
+
+if (command === "refused") {
+  const described = await describeHelper({ socketPath: args.socket });
+  check(
+    "describe says why the helper has no skills drive",
+    !described.image.skills_digest && String(described.image.skills_refused ?? "").includes(args.reason),
+    JSON.stringify(described.image),
+  );
+  const sandbox = await createSessionSandbox({ socketPath: args.socket, sessionId: `skills-refused-${process.pid}` });
+  try {
+    const info = sandbox.bindInfo();
+    check("so does every sandbox's handle, and the sandbox still boots", info.enforcing && !info.skills_digest && String(info.skills_refused).includes(args.reason), JSON.stringify(info));
+    const read = await sandbox.exec({ command: "cat /skills/review/SKILL.md", policy: readOnly, timeoutMs: 15_000 });
+    check("there is nothing at /skills, even for a call granted it", read.code !== 0 && /No such file or directory/.test(read.stderr), read.stderr);
+    const listed = await sandbox.exec({ command: "ls -A /skills | wc -l", policy: readOnly, timeoutMs: 15_000 });
+    check("/skills is an empty mount point", listed.code === 0 && listed.stdout === "0", JSON.stringify(listed.stdout));
+  } finally {
+    await sandbox.close();
+  }
+  finish();
+}
+
 const skillMd = fs.readFileSync(path.join(args.set, "review/SKILL.md"), "utf8");
+
+const described = await describeHelper({ socketPath: args.socket });
+check(
+  "describe names the set before any sandbox exists",
+  described.image.skills_digest === args.digest && !described.image.skills_refused,
+  JSON.stringify(described.image),
+);
 
 const sandbox = await createSessionSandbox({
   socketPath: args.socket,
@@ -144,7 +183,4 @@ try {
 } finally {
   await sandbox.close();
 }
-if (failures.length) {
-  console.error(`FAILED: ${failures.join(", ")}`);
-  process.exit(1);
-}
+finish();
