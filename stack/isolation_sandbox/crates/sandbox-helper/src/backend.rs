@@ -558,7 +558,8 @@ async fn build_candidate_state(
 ) -> Result<(Option<Template>, (Option<String>, Option<String>)), HelperError> {
     let built = async {
         fc.harness_image = build_shared_harness(fc, &state_dir.join(HARNESS_DIR)).await?;
-        let skills = match build_shared_skills(fc, &state_dir.join(SKILLS_DIR)).await? {
+        let skills = build_shared_skills(fc, &state_dir.join(SKILLS_DIR)).await?;
+        let skills = match skills {
             Skills::Unset => (None, None),
             Skills::Packed { image, digest } => {
                 fc.skills_image = Some(image);

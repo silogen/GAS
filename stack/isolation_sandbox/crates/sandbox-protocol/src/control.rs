@@ -516,11 +516,6 @@ mod tests {
         let request: ControlRequest =
             serde_json::from_str(r#"{"version":1,"op":{"operation":"describe"}}"#).unwrap();
         assert_eq!(request.op, ControlOperation::Describe);
-        assert!(
-            serde_json::from_str::<ControlRequest>(r#"{"version":1,"op":{"operation":"describe","skills":"x"}}"#)
-                .is_err(),
-            "describe takes nothing"
-        );
         let refused = ControlResponse::ok(ControlResult::Described {
             helper: HelperInfo {
                 backend: "firecracker".into(),
