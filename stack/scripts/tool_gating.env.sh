@@ -19,9 +19,14 @@ _AXIS_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AXIS_ALLOWED_TOOLS="${AXIS_ALLOWED_TOOLS:-mcp__axis__run}"
 
 # Disallow every built-in that can touch the machine or spawn a subagent that
-# would bypass the connector. Keep in sync with claude_job.sh historically.
+# would bypass the connector, by its name and by each legacy name Claude Code
+# maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js). Claude Code
+# 2.1.121 still runs KillShell, AgentOutputTool, BashOutputTool and Brief past
+# this list and --tools alike; they reach only its own background tasks (none
+# exist with Bash and Agent closed) and its words to the user, and the
+# gateway's GAS_UNGOVERNED_TOOLS=refuse stops a session that calls one.
 # shellcheck disable=SC2034
-AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate}"
+AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate}"
 
 # Known-good Claude Code pin (warn only — pin is not proof of gating).
 # shellcheck disable=SC2034

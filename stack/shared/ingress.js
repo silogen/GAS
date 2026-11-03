@@ -37,6 +37,22 @@ export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "ou
  *  from the harness itself; EnterPlanMode only changes how it works. */
 export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
 
+/** Claude Code's legacy tool names, each with the tool it runs (2.1.121's
+ *  legacy-name table). A call by one of them reaches that tool even when the
+ *  launch's --tools leaves it out and --disallowedTools names both; only Task
+ *  stops there, at Agent's permission check. The other four act only on the
+ *  harness's own background tasks, none of which exist with Bash and Agent
+ *  closed, or on its words to the user. The gateway sees each as a call to a
+ *  tool it never offered (GAS_UNGOVERNED_TOOLS), and the launcher's deny
+ *  lists name every one (scripts/tool_gating.env.sh). */
+export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
+  Task: "Agent",
+  KillShell: "TaskStop",
+  AgentOutputTool: "TaskOutput",
+  BashOutputTool: "TaskOutput",
+  Brief: "SendUserMessage",
+});
+
 /** The gateway's planning tools: a plan submitted for approval, a question to
  *  the user, and the permission tool a harness hands its own prompts to. Their
  *  answers are GAS's or the user's words. */

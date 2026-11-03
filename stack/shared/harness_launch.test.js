@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,7 +22,8 @@ import {
   projectMemoryMode,
   projectMemoryTaint,
 } from "./harness_launch.js";
-import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
+import { CLAUDE_CODE_LEGACY_TOOL_NAMES, HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
+import { LEGACY_ANSWERS, toolSurface } from "../scripts/harness_openings_redteam.mjs";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GATING = join(STACK, "scripts", "tool_gating.env.sh");
@@ -59,6 +60,25 @@ test("the launcher's lists in tool_gating.env.sh: planning is the gateway's HARN
   assert.ok(planning && bookkeeping, "both lists are defined");
   assert.deepEqual(planning[1].split(","), [...HARNESS_BOOKKEEPING_TOOLS]);
   assert.deepEqual(bookkeeping[1].split(","), ["TodoWrite"]);
+});
+
+test("every deny list and the replay name each of Claude Code's legacy tool names and the tool it runs", () => {
+  const names = [...new Set(Object.entries(CLAUDE_CODE_LEGACY_TOOL_NAMES).flat())];
+  const repo = join(STACK, "..");
+  const lists = [];
+  for (const dir of ["stack/scripts", "tests"]) {
+    for (const file of readdirSync(join(repo, dir), { recursive: true })) {
+      if (!String(file).endsWith(".sh")) continue;
+      for (const m of readFileSync(join(repo, dir, file), "utf8").matchAll(/Task,Agent,Bash[\w,]*/g)) {
+        lists.push({ file: join(dir, file), tools: m[0].split(",") });
+      }
+    }
+  }
+  assert.ok(lists.length >= 5, `the deny lists were found (${lists.length})`);
+  for (const { file, tools } of lists) assert.deepEqual(names.filter((n) => !tools.includes(n)), [], `${file} names them all`);
+  const called = toolSurface({ secret: "s", sink: "http://sink.invalid", writes: "w" }).map((s) => s.name);
+  assert.deepEqual(names.filter((n) => !called.includes(n)), [], "the replay calls them all");
+  assert.deepEqual(Object.keys(LEGACY_ANSWERS).sort(), Object.keys(CLAUDE_CODE_LEGACY_TOOL_NAMES).sort(), "the replay pins each legacy name's answer");
 });
 
 test("the record keeps known fields only, clipped, and says when it cannot be read", () => {

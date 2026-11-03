@@ -58,6 +58,12 @@ opens its own socket. Stage 1 does not claim to stop that.
 
 - `CLAUDE_CONFIG_DIR` is a fresh directory (never `~/.claude`).
 - `--bare` (or the hook-safe equivalent) plus the allow/deny tool lists.
+  The deny list names each tool and every legacy name Claude Code maps to
+  it, yet 2.1.121 runs four of those names past both lists: `KillShell`,
+  `AgentOutputTool` and `BashOutputTool` reach its own background tasks,
+  none of which exist with Bash and Agent closed, and `Brief` its words to
+  the user. The gateway's `GAS_UNGOVERNED_TOOLS=refuse` stops a session
+  that calls one.
 - Interactive `claude` without this prep is out of product.
 
 Probe: `scripts/probe_launcher_settings.sh`.

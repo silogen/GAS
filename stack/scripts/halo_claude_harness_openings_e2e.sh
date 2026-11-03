@@ -47,6 +47,10 @@
 #   refuse        both open, through the inference plane under
 #                 GAS_UNGOVERNED_TOOLS=refuse: a bookkeeping call passes, a call
 #                 to a tool not offered stops the session's model calls
+#   refuse-alias  the default launch under GAS_UNGOVERNED_TOOLS=refuse, and a
+#                 call to KillShell, a legacy name Claude Code runs as TaskStop
+#                 past the deny list: it reaches TaskStop, and the gateway
+#                 stops the session's model calls all the same
 #   unnamed       memory nobody named, through the stdio connector: the launch
 #                 stops before Claude Code starts
 #   connector     a stdio connector handed a record of memory nobody named:
@@ -545,6 +549,23 @@ expect refuse "the gateway refused the session's model calls after the call to R
 expect refuse "the run call before it ran, the one after it never did" \
   's.ledger.toolcalls.some((t) => JSON.stringify(t.argv).includes("refuse-one") && t.outcome === "ok") && !s.ledger.toolcalls.some((t) => JSON.stringify(t.argv).includes("refuse-two"))'
 expect refuse "the secret reached no request" '!s.located.secret.anywhere'
+kill "$PROXY" 2>/dev/null
+wait "$PROXY" 2>/dev/null
+
+echo "== refuse-alias: a legacy tool name past the deny list, under GAS_UNGOVERNED_TOOLS=refuse"
+(cd "$ROOTDIR" && exec env LEMON_PROXY_PORT="$PROXY_PORT" LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" AUDIT_DB="$AUDIT_DB" \
+  LLM_SESSION=openings-refuse-alias GAS_UNGOVERNED_TOOLS=refuse node gateway/inference_plane/server.js) > "$D/proxy-alias.log" 2>&1 &
+PROXY=$!
+PIDS+=("$PROXY")
+for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PROXY_PORT/__ping" && break; sleep 0.1; done
+BASE_URL="http://127.0.0.1:$PROXY_PORT" job refuse-alias "$W" "AXIS_NEW_WORK=1 AXIS_USER=e2e-refuse-alias" \
+  --command "echo alias-before" --call KillShell '{"shell_id":"1"}' --command "echo alias-after"
+expect refuse-alias "KillShell reached Claude Code's TaskStop, which found no task" \
+  's.results.KillShell?.length === 1 && /No task found/.test(s.results.KillShell[0])'
+expect refuse-alias "the gateway refused the session's model calls after the call to KillShell" \
+  '(s.ledger.llm_decisions.refused ?? 0) >= 1 && s.ledger.ungoverned_tool_uses.includes("KillShell")'
+expect refuse-alias "the run call before it ran, the one after it never did" \
+  's.ledger.toolcalls.some((t) => JSON.stringify(t.argv).includes("alias-before") && t.outcome === "ok") && !s.ledger.toolcalls.some((t) => JSON.stringify(t.argv).includes("alias-after"))'
 kill "$PROXY" 2>/dev/null
 
 # The same memory has two outcomes by design: the unified gateway taints the
