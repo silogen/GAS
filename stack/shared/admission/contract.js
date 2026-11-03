@@ -47,7 +47,7 @@ export const ADMISSION_MODES = Object.freeze(["observe", "enforce"]);
 export const SEVERITIES = Object.freeze(["NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 
 /** The call handed to an engine. */
-export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId }) {
+export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId, root = null }) {
   return {
     tool: "run",
     command,
@@ -56,6 +56,7 @@ export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace
     identity: identity ?? null,
     trace: trace ?? null,
     toolUseId: toolUseId ?? null,
+    root: root ?? null,
   };
 }
 

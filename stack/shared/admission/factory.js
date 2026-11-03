@@ -11,7 +11,10 @@
 //
 //   defenseclaw  (default) Cisco DefenseClaw decides. DEFENSECLAW_URL,
 //                DEFENSECLAW_TOKEN_FILE (required), DEFENSECLAW_TIMEOUT_MS,
-//                DEFENSECLAW_VERSION, DEFENSECLAW_ROUTE
+//                DEFENSECLAW_VERSION, DEFENSECLAW_ROUTE (claudecode-hook,
+//                inspect or agent-gateway). DEFENSECLAW_HOOK_SOCKET sends to a
+//                managed DefenseClaw's hook socket instead, where the kernel
+//                names the caller: agent-gateway only, and no token
 //   amd          the AMD rules decide, in process. ADMISSION_RULES (default
 //                platforms/halo/admission-rules.yaml)
 //   none         no policy check: only the lease and AXIS stop a call. For
@@ -78,11 +81,8 @@ export function admissionFromEnv(env = process.env, opts = {}) {
 
 function defenseClawFromEnv(env, mode, opts) {
   const problems = [];
+  const socketPath = String(env.DEFENSECLAW_HOOK_SOCKET || "").trim() || null;
   const url = (env.DEFENSECLAW_URL || "http://127.0.0.1:18970").trim();
-  if (!/^https?:\/\/[^/]+/.test(url)) problems.push(`DEFENSECLAW_URL=${url} is not an http(s) URL`);
-  else if (tokenInTheClear(url)) {
-    problems.push(`DEFENSECLAW_URL=${url} would send the gateway token in the clear: use https, or a loopback host`);
-  }
   const route = (env.DEFENSECLAW_ROUTE || "claudecode-hook").trim();
   if (!ROUTES.includes(route)) problems.push(`DEFENSECLAW_ROUTE=${route} is not one of ${ROUTES.join(", ")}`);
   const timeoutMs = Number(env.DEFENSECLAW_TIMEOUT_MS || 2000);
@@ -90,15 +90,24 @@ function defenseClawFromEnv(env, mode, opts) {
     problems.push(`DEFENSECLAW_TIMEOUT_MS=${env.DEFENSECLAW_TIMEOUT_MS} must be a positive integer`);
   }
   let token = "";
-  const tokenFile = env.DEFENSECLAW_TOKEN_FILE || "";
-  if (!tokenFile) {
-    problems.push("GAS_POLICY_AUTHORITY=defenseclaw needs DEFENSECLAW_TOKEN_FILE, the gateway token's file");
+  if (socketPath) {
+    // The hook socket names its caller by kernel uid and serves a gateway only the agent-gateway route.
+    if (route !== "agent-gateway") problems.push(`DEFENSECLAW_HOOK_SOCKET needs DEFENSECLAW_ROUTE=agent-gateway, not ${route}`);
   } else {
-    try {
-      token = readFileSync(tokenFile, "utf8").trim();
-      if (!token) problems.push(`DEFENSECLAW_TOKEN_FILE=${tokenFile} is empty`);
-    } catch (e) {
-      problems.push(`DEFENSECLAW_TOKEN_FILE=${tokenFile} cannot be read: ${e.code || e.message}`);
+    if (!/^https?:\/\/[^/]+/.test(url)) problems.push(`DEFENSECLAW_URL=${url} is not an http(s) URL`);
+    else if (tokenInTheClear(url)) {
+      problems.push(`DEFENSECLAW_URL=${url} would send the gateway token in the clear: use https, or a loopback host`);
+    }
+    const tokenFile = env.DEFENSECLAW_TOKEN_FILE || "";
+    if (!tokenFile) {
+      problems.push("GAS_POLICY_AUTHORITY=defenseclaw needs DEFENSECLAW_TOKEN_FILE, the gateway token's file");
+    } else {
+      try {
+        token = readFileSync(tokenFile, "utf8").trim();
+        if (!token) problems.push(`DEFENSECLAW_TOKEN_FILE=${tokenFile} is empty`);
+      } catch (e) {
+        problems.push(`DEFENSECLAW_TOKEN_FILE=${tokenFile} cannot be read: ${e.code || e.message}`);
+      }
     }
   }
   if (problems.length) throw new Error(`invalid admission configuration:\n  - ${problems.join("\n  - ")}`);
@@ -107,6 +116,7 @@ function defenseClawFromEnv(env, mode, opts) {
     token,
     mode,
     route,
+    socketPath,
     timeoutMs,
     version: env.DEFENSECLAW_VERSION || null,
     clientName: "deskside-connector",

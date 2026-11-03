@@ -19,7 +19,10 @@
 #                                       (install_service_accounts.sh, for the gas-policy service)
 #
 # Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
-# DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
+# DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw),
+# DC_AGENT_GATEWAY (off; on: also serve the agent-gateway hook route that
+# DEFENSECLAW_ROUTE=agent-gateway asks; DefenseClaw 1.0.6 and later, older
+# builds refuse the key).
 #
 # The gateway logs "hook contract admission failed: agent version not
 # probed" for its LLM guardrail proxy: only `defenseclaw setup` records the
@@ -126,6 +129,14 @@ gateway:
   api_bind: 127.0.0.1
   api_port: $DC_PORT
 EOF
+  if [ "${DC_AGENT_GATEWAY:-off}" = on ]; then
+    cat >> "$DEFENSECLAW_HOME/config.yaml" <<EOF
+connectors:
+  agent_gateway:
+    enabled: true
+    instance_name: gas
+EOF
+  fi
 }
 
 case "${1:-}" in

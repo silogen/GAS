@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { DefenseClawAdmission } from "../../../shared/admission/defenseclaw.js";
+import { DefenseClawAdmission, actingFor } from "../../../shared/admission/defenseclaw.js";
 import { engineBlock, validateVerdict } from "../../../shared/admission/contract.js";
 import { describeAdmissionContract } from "../../../shared/admission/conformance.js";
 import { admissionFromEnv } from "../../../shared/admission/factory.js";
@@ -24,21 +24,23 @@ import { FAKE_CONTENT_HASH, startFakeDefenseClaw } from "../../../shared/testing
 
 const TIMEOUT_MS = 300;
 
-describeAdmissionContract(
-  "DefenseClawAdmission (fake gateway)",
-  "defenseclaw",
-  async () => {
-    const dc = await startFakeDefenseClaw();
-    return {
-      engine: new DefenseClawAdmission({ url: dc.url, token: dc.token, timeoutMs: TIMEOUT_MS }),
-      makeUnreachable: () => dc.close(),
-      makeSlow: () => dc.hang(),
-      timeoutMs: TIMEOUT_MS,
-      cleanup: () => dc.close(),
-    };
-  },
-  { fixtures: [] },
-);
+for (const route of ["claudecode-hook", "agent-gateway"]) {
+  describeAdmissionContract(
+    `DefenseClawAdmission (fake gateway, ${route})`,
+    "defenseclaw",
+    async () => {
+      const dc = await startFakeDefenseClaw();
+      return {
+        engine: new DefenseClawAdmission({ url: dc.url, token: dc.token, timeoutMs: TIMEOUT_MS, route }),
+        makeUnreachable: () => dc.close(),
+        makeSlow: () => dc.hang(),
+        timeoutMs: TIMEOUT_MS,
+        cleanup: () => dc.close(),
+      };
+    },
+    { fixtures: [] },
+  );
+}
 
 const LIVE_URL = process.env.DEFENSECLAW_URL;
 const LIVE_TOKEN_FILE = process.env.DEFENSECLAW_TOKEN_FILE;
@@ -247,4 +249,98 @@ test("an answer the client cannot interpret is unreachable, not a guess", async 
   const reply = (body) => new DefenseClawAdmission({ token: "t", fetchImpl: async () => new Response(body, { status: 200 }) });
   assert.match((await reply("not json").evaluate(callFor("ls"))).reason, /not JSON/);
   assert.match((await reply('{"action":"quarantine"}').evaluate(callFor("ls"))).reason, /unknown action/);
+});
+
+// The session's user as the session door binds it (gateway/session_door.js).
+const KERNEL = { session: "admission-fixture", user: "alice", user_source: "kernel", uid: 1001, tenant: "client-deskside", device_id: "fixture-device" };
+
+test("the agent-gateway route sends GAS's run as a pre_tool shell event, within the route's closed contract", async () => {
+  await withGateway(async (dc) => {
+    const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token, route: "agent-gateway" });
+    const v = await engine.evaluate(callFor("cat ~/.ssh/id_rsa", { toolUseId: "toolu_01abc", root: "root-lease-1" }));
+    const [{ url, body, headers }] = dc.requests;
+    assert.equal(url, "/api/v1/agent-gateway/hook");
+    assert.deepEqual(body, {
+      event: "pre_tool",
+      session_id: "admission-fixture",
+      tool_use_id: "toolu_01abc",
+      tool: { name: "run", kind: "shell", input: { command: "cat ~/.ssh/id_rsa" } },
+      cwd: "/work/repo",
+      root_session_id: "root-lease-1",
+    });
+    assert.equal(headers.authorization, `Bearer ${dc.token}`, "a per-user DefenseClaw takes the gateway token, as on every hook route");
+    assert.equal(v.decision, "refuse");
+    assert.deepEqual(v.engine.ruleIds, ["PATH-SSH-KEY"]);
+    await engine.evaluate(callFor("ls"));
+    assert.equal(dc.requests[1].body.root_session_id, undefined, "no root lease bound, none named");
+  }, { mode: "action" });
+});
+
+test("acting_for names only a uid the kernel named; a user GAS only asserts is never sent", async () => {
+  await withGateway(async (dc) => {
+    const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token, route: "agent-gateway" });
+    await engine.evaluate(callFor("ls"));
+    await engine.evaluate(callFor("ls", { identity: { ...KERNEL, user_source: "os" } }));
+    await engine.evaluate(callFor("ls", { identity: KERNEL }));
+    assert.equal(dc.requests[0].body.acting_for, undefined, "AXIS_USER is asserted by the launcher");
+    assert.equal(dc.requests[1].body.acting_for, undefined, "the gateway's own login is not who started the session");
+    assert.deepEqual(dc.requests[2].body.acting_for, { user: "1001" });
+    assert.equal(dc.requests[2].actingForIgnored, "untrusted_caller", "a per-user DefenseClaw ignores it and says so");
+  });
+  assert.equal(actingFor({ user_source: "kernel", uid: "1001" }), null);
+  assert.equal(actingFor({ user_source: "kernel", uid: -1 }), null);
+  assert.equal(actingFor(null), null);
+  await withGateway(async (dc) => {
+    const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token });
+    await engine.evaluate(callFor("ls", { identity: KERNEL, root: "root-lease-1" }));
+    assert.equal(dc.requests[0].body.acting_for, undefined, "only the agent-gateway route takes a principal");
+    assert.equal(dc.requests[0].body.root_session_id, undefined);
+  });
+});
+
+test("a trusted connector's call without its principal is a refusal DefenseClaw made, not an outage", async () => {
+  await withGateway(async (dc) => {
+    const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token, route: "agent-gateway" });
+    const missing = await engine.evaluate(callFor("ls"));
+    assert.equal(missing.reachable, true);
+    assert.equal(missing.decision, "refuse");
+    assert.equal(missing.reason, "DefenseClaw refused the call: acting_for_required");
+    assert.deepEqual(validateVerdict(missing), []);
+    const outside = await engine.evaluate(callFor("ls", { identity: { ...KERNEL, uid: 1002 } }));
+    assert.equal(outside.reason, "DefenseClaw refused the call: acting_for_not_allowed");
+    const ok = await engine.evaluate(callFor("ls", { identity: KERNEL }));
+    assert.equal(ok.decision, "admit");
+    assert.equal(dc.requests.at(-1).actingFor, "1001");
+    assert.equal(engine.health().ok, true);
+    dc.failWith(403);
+    assert.equal((await engine.evaluate(callFor("ls", { identity: KERNEL }))).reachable, false, "a 403 that is no block is still an outage");
+  }, { trustedConnector: { allow: ["1001"] }, mode: "action" });
+});
+
+test("over a managed DefenseClaw's hook socket the kernel names the caller, so no token is sent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dc-hook-"));
+  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\dc-hook-${process.pid}-${Date.now()}` : join(dir, "hook.sock");
+  const dc = await startFakeDefenseClaw({ socketPath, trustedConnector: { allow: ["1001"] }, mode: "action" });
+  try {
+    const engine = new DefenseClawAdmission({ socketPath, token: "unused", route: "agent-gateway" });
+    const v = await engine.evaluate(callFor("cat ~/.ssh/id_rsa", { identity: KERNEL }));
+    assert.equal(v.reachable, true);
+    assert.equal(v.decision, "refuse");
+    assert.deepEqual(v.engine.ruleIds, ["PATH-SSH-KEY"]);
+    assert.equal(v.policyDigest, `sha256:${FAKE_CONTENT_HASH}`);
+    assert.equal(dc.requests[0].headers.authorization, undefined);
+    assert.equal(dc.requests[0].actingFor, "1001");
+    assert.equal(engine.health().target, `unix:${socketPath}/api/v1/agent-gateway/hook`);
+  } finally {
+    await dc.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DEFENSECLAW_HOOK_SOCKET needs the agent-gateway route, and no token file", () => {
+  const dc = (env) => admissionFromEnv({ GAS_POLICY_AUTHORITY: "defenseclaw", ...env });
+  const hook = "/run/defenseclaw-hook/hook.sock";
+  assert.throws(() => dc({ DEFENSECLAW_HOOK_SOCKET: hook }), /needs DEFENSECLAW_ROUTE=agent-gateway, not claudecode-hook/);
+  const { engine } = dc({ DEFENSECLAW_HOOK_SOCKET: hook, DEFENSECLAW_ROUTE: "agent-gateway" });
+  assert.equal(engine.health().target, `unix:${hook}/api/v1/agent-gateway/hook`);
 });

@@ -22,6 +22,19 @@
 // harness's tool_use_id when there is one. `route: "inspect"` keeps the
 // generic route.
 //
+// `route: "agent-gateway"` is DefenseClaw 1.0.6's route for gateways that run
+// agents through their own tools (connectors.agent_gateway, off by default):
+// each call is a `pre_tool` event for GAS's own `run`, as a shell command, with
+// the work's root lease as `root_session_id`. When the kernel named the
+// session's user (identity.user_source "kernel", the gateway's session door),
+// the event also names that uid in `acting_for`: the person GAS acts for. A
+// per-user DefenseClaw ignores it and audits that it did; on a managed device
+// whose signed policy lists the gateway's account as a trusted connector, it
+// selects the person's profile, and DefenseClaw refuses that account's calls
+// without it. A principal GAS only asserts (env, os) is never sent. `socketPath`
+// sends over DefenseClaw's managed hook socket, where the kernel names the
+// caller and no token is used.
+//
 // What is taken from the answer. `raw_action` is DefenseClaw's judgement before
 // its own observe mode downgraded it to `action: allow`, so the verdict uses
 // it. The rule ids and titles are kept, and the gateway's evaluation id, which
@@ -38,16 +51,50 @@
 // restart with another configuration in between is attributed to neither.
 
 import { randomUUID } from "node:crypto";
+import { request } from "node:http";
 
 import { ADMISSION_MODES, SEVERITIES, unreachableVerdict } from "./contract.js";
 
 export const ENGINE_NAME = "defenseclaw";
-export const ROUTES = Object.freeze(["claudecode-hook", "inspect"]);
+export const ROUTES = Object.freeze(["claudecode-hook", "inspect", "agent-gateway"]);
 
 const ROUTE_PATH = {
   "claudecode-hook": "/api/v1/claude-code/hook",
   inspect: "/api/v1/inspect/tool",
+  "agent-gateway": "/api/v1/agent-gateway/hook",
 };
+
+/** The person a call is made for, as DefenseClaw's acting_for: only a uid the kernel named. */
+export function actingFor(identity) {
+  if (identity?.user_source !== "kernel" || !Number.isInteger(identity.uid) || identity.uid < 0) return null;
+  return { user: String(identity.uid) };
+}
+
+/** A fetch for the few calls this client makes, over a unix socket. */
+export function unixSocketFetch(socketPath) {
+  return (url, { method = "GET", headers = {}, body, signal } = {}) =>
+    new Promise((resolve, reject) => {
+      const u = new URL(url);
+      const req = request({ socketPath, method, path: `${u.pathname}${u.search}`, headers }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            text: async () => text,
+            json: async () => JSON.parse(text),
+          });
+        });
+      });
+      req.on("error", reject);
+      if (signal?.aborted) req.destroy(new Error("aborted"));
+      else signal?.addEventListener("abort", () => req.destroy(new Error("aborted")), { once: true });
+      req.end(body);
+    });
+}
 
 /** True when a request to `url` would carry the gateway token unencrypted to
  *  another machine: plain http to anything but loopback. */
@@ -79,6 +126,7 @@ export class DefenseClawAdmission {
   #client;
   #connector;
   #route;
+  #socketPath;
   #provenance = null;
   #ok = true;
   #lastError = null;
@@ -87,12 +135,14 @@ export class DefenseClawAdmission {
    * @param {{ url?: string, token?: string, mode?: "observe"|"enforce",
    *           version?: string|null, timeoutMs?: number, fetchImpl?: Function,
    *           clientName?: string, connector?: string|null,
-   *           route?: "claudecode-hook"|"inspect" }} opts
+   *           route?: "claudecode-hook"|"inspect"|"agent-gateway",
+   *           socketPath?: string|null }} opts
    *   `connector` names a DefenseClaw connector whose scoped hook token is in
    *   use; DefenseClaw accepts such a token on the inspect route only over
    *   loopback and only with that name in X-DefenseClaw-Connector.
    *   `version` is recorded as given; without it the gateway's own
-   *   binary_version is.
+   *   binary_version is. `socketPath` is the managed hook socket: `url` and
+   *   `token` are then not used.
    */
   constructor({
     url = "http://127.0.0.1:18970",
@@ -100,26 +150,29 @@ export class DefenseClawAdmission {
     mode = "observe",
     version = null,
     timeoutMs = 2000,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = null,
     clientName = "deskside-admission",
     connector = null,
     route = "claudecode-hook",
+    socketPath = null,
   } = {}) {
     if (!ADMISSION_MODES.includes(mode)) throw new Error(`admission mode must be observe|enforce, got ${mode}`);
     if (!ROUTES.includes(route)) throw new Error(`DefenseClaw route must be ${ROUTES.join("|")}, got ${route}`);
-    this.#url = String(url).replace(/\/+$/, "");
-    this.#token = token;
+    this.#socketPath = socketPath || null;
+    this.#url = this.#socketPath ? "http://localhost" : String(url).replace(/\/+$/, "");
+    this.#token = this.#socketPath ? "" : token;
     this.#mode = mode;
     this.#version = version;
     this.#timeoutMs = timeoutMs;
-    this.#fetch = fetchImpl;
+    this.#fetch = fetchImpl ?? (this.#socketPath ? unixSocketFetch(this.#socketPath) : globalThis.fetch);
     this.#client = clientName;
     this.#connector = connector;
     this.#route = route;
   }
 
   health() {
-    return { ok: this.#ok, target: `${this.#url}${ROUTE_PATH[this.#route]}`, lastError: this.#lastError };
+    const at = this.#socketPath ? `unix:${this.#socketPath}` : this.#url;
+    return { ok: this.#ok, target: `${at}${ROUTE_PATH[this.#route]}`, lastError: this.#lastError };
   }
 
   async evaluate(call) {
@@ -148,13 +201,13 @@ export class DefenseClawAdmission {
         latencyMs: performance.now() - started,
       });
     };
-    if (!this.#token) return unreachable("no DefenseClaw gateway token configured");
+    if (!this.#token && !this.#socketPath) return unreachable("no DefenseClaw gateway token configured");
 
     const headers = {
-      authorization: `Bearer ${this.#token}`,
       "content-type": "application/json",
       "x-defenseclaw-client": this.#client,
     };
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`;
     if (this.#connector) headers["x-defenseclaw-connector"] = this.#connector;
 
     const ctrl = new AbortController();
@@ -183,7 +236,29 @@ export class DefenseClawAdmission {
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) return unreachable(`DefenseClaw ${route} returned HTTP ${res.status}`);
+    if (!res.ok) {
+      // The agent-gateway route refuses a principal it will not take (acting_for_required,
+      // acting_for_not_allowed, ...) with 403 and action block: a deny, not an outage.
+      const refusal = route === "agent-gateway" && res.status === 403 ? blockReason(text) : null;
+      if (!refusal) return unreachable(`DefenseClaw ${route} returned HTTP ${res.status}`);
+      this.#ok = true;
+      this.#lastError = null;
+      return {
+        decision: "refuse",
+        reachable: true,
+        reason: `DefenseClaw refused the call: ${refusal}`,
+        policyDigest: before && after && before.digest === after.digest ? after.digest : null,
+        engine: {
+          name: ENGINE_NAME,
+          version: this.#version ?? after?.version ?? null,
+          mode: this.#mode,
+          severity: "NONE",
+          ruleIds: [],
+          latencyMs: performance.now() - started,
+          evaluationId: null,
+        },
+      };
+    }
 
     let v;
     try {
@@ -231,6 +306,20 @@ export class DefenseClawAdmission {
       if (session) body.session_id = session;
       return body;
     }
+    if (this.#route === "agent-gateway") {
+      // The route's closed contract (schemas/connectors/agent-gateway-hook.json): nothing else may be sent.
+      const body = {
+        event: "pre_tool",
+        session_id: session || `axis-${randomUUID()}`,
+        tool_use_id: call?.toolUseId || `axis-${randomUUID()}`,
+        tool: { name: "run", kind: "shell", input: { command } },
+      };
+      if (call?.cwd) body.cwd = call.cwd;
+      const person = actingFor(call?.identity);
+      if (person) body.acting_for = person;
+      if (call?.root) body.root_session_id = call.root;
+      return body;
+    }
     const body = {
       hook_event_name: "PreToolUse",
       tool_name: "Bash",
@@ -246,10 +335,9 @@ export class DefenseClawAdmission {
    *  without it a verdict still stands, with policyDigest null. */
   async #readProvenance(signal) {
     try {
-      const res = await this.#fetch(`${this.#url}/health`, {
-        headers: { authorization: `Bearer ${this.#token}`, "x-defenseclaw-client": this.#client },
-        signal,
-      });
+      const headers = { "x-defenseclaw-client": this.#client };
+      if (this.#token) headers.authorization = `Bearer ${this.#token}`;
+      const res = await this.#fetch(`${this.#url}/health`, { headers, signal });
       const p = res.ok ? (await res.json())?.provenance : null;
       const hash = typeof p?.content_hash === "string" && /^[0-9a-f]{64}$/.test(p.content_hash) ? p.content_hash : null;
       return hash
@@ -258,6 +346,18 @@ export class DefenseClawAdmission {
     } catch {
       return null;
     }
+  }
+}
+
+/** The reason of a refusal answered as `{ action: "block", reason }`, or null. */
+function blockReason(text) {
+  try {
+    const v = JSON.parse(text);
+    return String(v?.action || "").toLowerCase() === "block" && typeof v.reason === "string" && v.reason
+      ? v.reason.slice(0, 128)
+      : null;
+  } catch {
+    return null;
   }
 }
 

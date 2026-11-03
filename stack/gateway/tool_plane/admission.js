@@ -47,6 +47,7 @@ export function connectorAdmission(env = process.env) {
           identity: identity.identityBlock(),
           trace,
           toolUseId,
+          root: identity.lineageBound ? identity.lineage?.campaign_id || null : null,
         }),
       );
     },
