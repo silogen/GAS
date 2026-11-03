@@ -97,7 +97,7 @@ export function isResumable(row) {
 
 const LEASE_COLUMNS =
   "lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, axis, cred_ref, " +
-  "principal_user, principal_tenant, principal_workspace";
+  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source";
 
 const OPS = new Set(Object.values(LEASE_OP));
 
@@ -121,6 +121,10 @@ function payloadOf(cmd) {
     principal_workspace: cmd.principal_workspace ?? null,
     // Only when present, so a mint without capabilities replays as before.
     ...(axisPayload(cmd.axis) ? { axis: axisPayload(cmd.axis) } : {}),
+    // Likewise a principal the kernel did not name.
+    ...(cmd.principal_uid != null
+      ? { principal_uid: cmd.principal_uid, principal_source: cmd.principal_source ?? null }
+      : {}),
   };
 }
 
@@ -182,6 +186,8 @@ function snapshot(row) {
     principal_user: row.principal_user ?? null,
     principal_tenant: row.principal_tenant ?? null,
     principal_workspace: row.principal_workspace ?? null,
+    principal_uid: row.principal_uid ?? null,
+    principal_source: row.principal_source ?? null,
   };
 }
 
@@ -361,6 +367,14 @@ export function migrateLeaseAuthority(db) {
     if (!after.includes(col)) {
       db.exec(`ALTER TABLE leases ADD COLUMN ${col} TEXT`);
     }
+  }
+  // The principal's uid when the kernel named it (principal_source "kernel",
+  // the gateway's session door); null on a principal that was only asserted.
+  if (!after.includes("principal_uid")) {
+    db.exec("ALTER TABLE leases ADD COLUMN principal_uid INTEGER");
+  }
+  if (!after.includes("principal_source")) {
+    db.exec("ALTER TABLE leases ADD COLUMN principal_source TEXT");
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS leases_by_principal ON leases(principal_user, principal_tenant, principal_workspace)",
@@ -550,11 +564,11 @@ export class LeaseAuthority {
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace
+        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace
+        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source
       )
     `);
     this.#updateLease = db.prepare(`
@@ -1051,6 +1065,10 @@ export class LeaseAuthority {
       payload.principal_user = raw.principal_user ?? null;
       payload.principal_tenant = raw.principal_tenant ?? null;
       payload.principal_workspace = raw.principal_workspace ?? null;
+      if (raw.principal_uid != null) {
+        payload.principal_uid = raw.principal_uid;
+        payload.principal_source = raw.principal_source ?? null;
+      }
       payload.expiry = parseExpiry(raw.expiry);
       payload.ttl_sec = this.#ttlSec;
     }
@@ -1159,6 +1177,16 @@ export class LeaseAuthority {
     const own = created_at + this.#ttlSec;
     const parentExp = parent ? this.#effectiveExpiry(parent) : null;
     const expiry = parentExp == null ? own : Math.min(own, parentExp);
+    // The uid and its source travel with the user they name: a command that
+    // names its own user brings its own, a child that names none inherits all three.
+    const principal =
+      cmd.principal_user != null
+        ? { principal_user: cmd.principal_user, principal_uid: cmd.principal_uid ?? null, principal_source: cmd.principal_source ?? null }
+        : {
+            principal_user: parent?.principal_user ?? null,
+            principal_uid: parent?.principal_uid ?? null,
+            principal_source: parent?.principal_source ?? null,
+          };
     this.#insertLease.run({
       lease_id,
       parent_lease_id,
@@ -1172,7 +1200,7 @@ export class LeaseAuthority {
       egress: egressPayload(cmd.egress),
       axis: axisPayload(cmd.axis),
       cred_ref: cmd.cred_ref ?? null,
-      principal_user: cmd.principal_user ?? parent?.principal_user ?? null,
+      ...principal,
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,

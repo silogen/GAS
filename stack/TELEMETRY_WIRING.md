@@ -40,7 +40,7 @@ as the work key.
 | --- | --- |
 | Agent / workload inventory (CIS-AGT-01 / CIS-CC-11) | DefenseClaw (or equivalent) inventory: name, version, process, skills, plugins, MCP, owner, policy version, enforcement mode. Join to work via `campaign_id` once an agent id exists. `harness.client` is not this. |
 | MCP-server inventory | Discovery of MCP servers on the node, not “the gateway is one MCP endpoint.” |
-| Accountable owner / SSO | Real auth. `identity.user` is asserted (`env` / `os`). `sso` is reserved. |
+| Accountable owner / SSO | Real auth across machines. On one machine the session door gives a verified local account (`identity.user_source=kernel`, `identity.uid`, the root's `principal_uid`); without it `identity.user` is asserted (`env` / `os`). `sso` is reserved. |
 | Skill provenance (`skill_unsigned` / quarantined / tombstoned; remaining `evidence[]` kinds) | Skill store: hash on write, refuse unsigned. Content plane, not tokenomics. |
 
 ## Cisco / customer operating loop (not this broker)

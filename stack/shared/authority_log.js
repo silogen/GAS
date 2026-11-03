@@ -49,7 +49,7 @@ export const GENESIS_PREV = "0".repeat(64);
 /** The event whose `expiry` explains an admitted call's sliding expiry. */
 export const INTENT_EVENT = "axis.toolcall.intent";
 
-const PRINCIPAL_FIELDS = ["principal_user", "principal_tenant", "principal_workspace"];
+const PRINCIPAL_FIELDS = ["principal_user", "principal_tenant", "principal_workspace", "principal_uid", "principal_source"];
 
 /**
  * Lease columns the log fixes, besides `expiry` (sameExpiry). A row that
@@ -526,7 +526,7 @@ export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
     ? db
         .prepare(
           `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress,
-                  axis, cred_ref, principal_user, principal_tenant, principal_workspace
+                  axis, cred_ref, principal_user, principal_tenant, principal_workspace, principal_uid, principal_source
              FROM leases ORDER BY created_at, rowid`,
         )
         .all()
@@ -553,6 +553,9 @@ export function startAuthorityLog(db, log, { ttlSec = null } = {}) {
           principal_user: raw.principal_user ?? null,
           principal_tenant: raw.principal_tenant ?? null,
           principal_workspace: raw.principal_workspace ?? null,
+          ...(raw.principal_uid != null
+            ? { principal_uid: raw.principal_uid, principal_source: raw.principal_source ?? null }
+            : {}),
           expiry: expiryValue(raw.expiry),
           ttl_sec: ttlSec,
           legacy_authority_head,

@@ -166,6 +166,12 @@ function emitResumeOffer(sink, identity, candidates) {
   });
 }
 
+/** The root's principal uid, when the kernel named the session's user (the session door). */
+function kernelPrincipal(identity) {
+  if (identity?.userSource !== "kernel" || !Number.isInteger(identity.uid)) return {};
+  return { principal_uid: identity.uid, principal_source: "kernel" };
+}
+
 function mintRoot(sink, identity, env) {
   const lease_id = randomUUID();
   const mint = sink.applyLeaseNested({
@@ -176,6 +182,7 @@ function mintRoot(sink, identity, env) {
     principal_user: identity?.user ?? null,
     principal_tenant: identity?.tenant ?? null,
     principal_workspace: identity?.workspace ?? null,
+    ...kernelPrincipal(identity),
   });
   if (storeDown(mint)) {
     return startFail(LEASE_CODE.store_unavailable);

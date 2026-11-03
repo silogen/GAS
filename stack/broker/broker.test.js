@@ -83,6 +83,18 @@ test("the gateway admits through the broker process and the helper redeems the r
   db.close();
 });
 
+test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-door");
+  identity.bindKernelUser({ uid: 1001, user: "dev" });
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const db = b.db();
+  const row = db.prepare("SELECT principal_user, principal_uid, principal_source FROM leases WHERE lease_id = ?").get(identity.lineage.lease_id);
+  assert.deepEqual({ ...row }, { principal_user: "dev", principal_uid: 1001, principal_source: "kernel" });
+  db.close();
+});
+
 test("a receipt is refused for another session, another lease, an unentitled policy, or a revoked lease", async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();

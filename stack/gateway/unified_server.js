@@ -45,7 +45,9 @@ import {
   buildTaintEvent,
   buildOutsideToolsEvent,
   buildOutsideCallEvent,
+  buildSessionDoorRefused,
 } from "./tool_plane/sqlite_events.js";
+import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
@@ -120,7 +122,9 @@ function approvedDecisions(decisions) {
 /**
  * Build a unified gateway over shared state. Returns handles for embedding and
  * testing. `exec` is injectable so tests can prove the flow without real AXIS;
- * `createSandbox` replaces the session-sandbox helper client the same way.
+ * `createSandbox` replaces the session-sandbox helper client the same way, and
+ * `sessionDoor` the session door's kernel and user database (readPeer,
+ * lookupAccount, ownUid; session_door.js).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -128,6 +132,7 @@ export function createUnifiedGateway({
   createSandbox = null,
   approvals = undefined,
   leaseCgroups = null,
+  sessionDoor = {},
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   assertProductionReady(env);
@@ -236,15 +241,18 @@ export function createUnifiedGateway({
   let classifyCounter = 0;
   let lastMintedTurn = -1;
   let sessionStart = null; // memoized once-only session start promise
+  let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
 
   // Session start, parity with the stdio connector's ensureSessionStarted:
   //   (1) mint the work-root lease + remember it in the wallet;
   //   (2) stamp D0 gating/chokepoint attestation on axis.session_start;
   //   (3) run catalog/JEV admission when AXIS_TASK is set (mint catalog children).
   // Memoized so concurrent inference + tool paths start the session exactly once.
+  // With a session door, the start waits for the session's user to be bound there.
   function ensureSession() {
     if (!sessionStart) {
       sessionStart = (async () => {
+        if (door) await door.bound;
         const gating_attested = gatingAttestedFromEnv(env);
         const chokepoint = resolveChokepoint(env);
         const extra = {};
@@ -252,6 +260,7 @@ export function createUnifiedGateway({
         if (chokepoint !== undefined) extra.chokepoint = chokepoint;
         const limitsDigest = leaseLimitsDigest(env);
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
+        if (door) extra.session_door = { pid: door.startedBy().pid };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = commitLineageStart(sink, { identity, env });
         if (s && !s.ok) {
@@ -698,6 +707,21 @@ export function createUnifiedGateway({
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
 
+  const doorConfig = sessionDoorFromEnv(env);
+  if (doorConfig) {
+    door = createSessionDoor({
+      ...sessionDoor,
+      config: doorConfig,
+      identity,
+      env,
+      log,
+      start: ensureSession,
+      onBound: (who) => infProxy.identity.adoptKernelUser(who),
+      record: (refused) =>
+        emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
+    });
+  }
+
   const deviceSampler = startDeviceSampler({
     sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),
     health: createRuntimeHealth({ env }),
@@ -966,6 +990,13 @@ export function createUnifiedGateway({
     return async (req, res) => {
      try {
       const url = (req.url || "").split("?")[0];
+      // With a session door, nothing in the session runs until its user is bound there.
+      const notStarted = () => {
+        if (!door || door.isBound()) return false;
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "session_not_started", detail: `start the session at ${door.path}` }));
+        return true;
+      };
       if (url === "/mcp") {
         if (!originOk(req)) {
           res.writeHead(403, { "content-type": "application/json" });
@@ -977,6 +1008,7 @@ export function createUnifiedGateway({
           res.end(JSON.stringify({ error: "unauthorized" }));
           return;
         }
+        if (notStarted()) return;
         const chunks = [];
         for await (const c of req) chunks.push(c);
         const bodyBuf = Buffer.concat(chunks);
@@ -995,6 +1027,7 @@ export function createUnifiedGateway({
         res.end(JSON.stringify({ error: "lease_channel_is_mcp_only" }));
         return;
       }
+      if (notStarted()) return;
       await infProxy.handle(req, res);
      } catch (err) {
        // Safety net: never leave a socket hung on an unhandled rejection.
@@ -1027,6 +1060,7 @@ export function createUnifiedGateway({
 
   async function close() {
     stopExpiryWatcher();
+    await door?.close().catch((e) => log("session door close:", e.message || e));
     for (const srv of leaseServers) {
       try { srv.close(); } catch { /* best-effort */ }
     }
@@ -1051,6 +1085,7 @@ export function createUnifiedGateway({
 
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    door,
     ledgerReady: ledger.ready, checkpointer: ledger.checkpointer,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
@@ -1199,6 +1234,13 @@ if (invokedAsMain()) {
   };
 
   const listen = () => {
+    gw.door?.listen().then(
+      () => console.error(`[gateway] session door ${gw.door.path}: the session starts when its user asks there (scripts/session_door.mjs start)`),
+      (e) => {
+        console.error(`[gateway] FAIL: session door ${gw.door.path}: ${e.message || e}`);
+        process.exit(2);
+      },
+    );
     if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
       const dir = resolveChannelDir(process.env);
       mkdirSync(dir, { recursive: true, mode: 0o700 });

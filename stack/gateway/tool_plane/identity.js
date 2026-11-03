@@ -48,6 +48,8 @@ export class SessionIdentity {
     const { user, source } = resolveUser(env);
     this.user = user;
     this.userSource = source;
+    // The user's uid, only once the kernel has named it (bindKernelUser).
+    this.uid = null;
     this.tenant = (env.AXIS_TENANT || "").trim() || "client-deskside";
     this.deviceId = (env.AXIS_DEVICE_ID || "").trim() || hostnameSafe();
     this.policySource = (env.AXIS_POLICY_SOURCE || "").trim() || "local-control";
@@ -165,15 +167,40 @@ export class SessionIdentity {
     return leaseRecordFromLineage(this.lineage, this.leaseCreatedAt);
   }
 
-  /** The identity block embedded in every event. */
+  /** The identity block embedded in every event. `uid` only when the kernel named the user. */
   identityBlock() {
     return {
       session: this.session,
       user: this.user,
       user_source: this.userSource,
+      ...(this.uid !== null ? { uid: this.uid } : {}),
       tenant: this.tenant,
       device_id: this.deviceId,
     };
+  }
+
+  /**
+   * The session's user as the kernel named it: the uid of whoever started the
+   * session through the session door, and that uid's account. Bound once,
+   * before the session starts; returns false when that uid is already bound and
+   * throws for another. The lineage's actor and principal, and the wallet key,
+   * follow the user unless they were set apart from it.
+   */
+  bindKernelUser({ uid, user }) {
+    if (!Number.isInteger(uid) || uid < 0 || !user) throw new Error("bindKernelUser needs a uid and its account name");
+    if (this.userSource === "kernel") {
+      if (this.uid !== uid) throw new Error(`session ${this.session} belongs to uid ${this.uid}`);
+      return false;
+    }
+    const before = this.user;
+    this.user = user;
+    this.uid = uid;
+    this.userSource = "kernel";
+    if (this.lineage.actor === before) this.lineage.actor = user;
+    if (this.lineage.principal === before) this.lineage.principal = user;
+    this.walletKey = walletKey({ user, tenant: this.tenant, workspace: this.workspace });
+    this.walletHit = this.walletCandidates().length > 0;
+    return true;
   }
 
   /** Wallet last-N roots for this user×tenant×workspace. Not a grant.

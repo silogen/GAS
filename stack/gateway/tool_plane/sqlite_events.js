@@ -101,6 +101,7 @@ export function buildSessionStart(identity, {
   policy_digest_reason,
   lease_limits_digest,
   platform,
+  session_door,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -140,7 +141,24 @@ export function buildSessionStart(identity, {
     ev.attestation = ev.attestation || {};
     ev.attestation.lease_limits_digest = lease_limits_digest;
   }
+  // The process that started the session at the session door; its uid is identity.uid.
+  if (session_door) ev.session_door = session_door;
   return ev;
+}
+
+/** axis.session_door: a start the session door refused, and why, with the
+ *  caller the kernel named. Lineage only once the session has a lease. */
+export function buildSessionDoorRefused(identity, refused) {
+  const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
+  const lineage = !bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.session_door",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    refused,
+  };
 }
 
 /** session_end — emitted once per session. `telemetry` is proxy coverage for
