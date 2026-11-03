@@ -128,6 +128,31 @@ test("a new work pins HEAD; a commit made during the work never becomes its memo
   assert.match(named.text, /AGENT-WRITTEN/, "an operator who names a ref gets that ref");
 });
 
+test("a work whose conversation starts afresh keeps its pin, conversation after conversation", async (t) => {
+  const r = repoWith({ "CLAUDE.md": "BASE-NOTES\n" }, t);
+  const dir = mkdtempSync(join(tmpdir(), "gas-memory-convs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const conv = (n) => join(dir, `conversation-${n}`, "gas-project-memory.json");
+  const base = r.head();
+  const first = await planProjectMemory({ workdir: r.dir, pins: [conv(1)], pinWrite: conv(1), consult: consultSaying() });
+  assert.equal(first.pinned_by, "work_start");
+  r.commit({ "CLAUDE.md": "AGENT-WRITTEN\n" });
+  // Each launch is a new conversation (the transcript stayed in the session VM);
+  // the work is bound to the one before.
+  for (const n of [2, 3, 4]) {
+    const m = await planProjectMemory({ workdir: r.dir, pins: [conv(n), conv(n - 1)], pinWrite: conv(n), existingWork: true, consult: consultSaying() });
+    assert.equal(m.pinned_by, "work", `launch ${n}`);
+    assert.equal(m.commit, base, `launch ${n}`);
+    assert.doesNotMatch(m.text, /AGENT-WRITTEN/);
+    assert.equal(readPin(conv(n))?.commit, base, `launch ${n} carried the pin into its own conversation`);
+  }
+  // Invalid-negative: a launch sees only its own conversation and the one the
+  // work is bound to, so the chain holds only through the carried pins.
+  rmSync(conv(4));
+  const lost = await planProjectMemory({ workdir: r.dir, pins: [conv(5), conv(4)], pinWrite: conv(5), existingWork: true, consult: consultSaying() });
+  assert.deepEqual(lost, { state: "absent", reason: "no_pin_for_existing_work", files: [] });
+});
+
 test("a pin for another repository, an unreadable one, or one naming a missing commit gives no memory", async (t) => {
   const r = repoWith({ "CLAUDE.md": "x\n" }, t);
   const dir = mkdtempSync(join(tmpdir(), "gas-memory-pin-"));

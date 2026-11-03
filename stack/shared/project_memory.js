@@ -200,8 +200,9 @@ export function writePin(path, { commit, repository }) {
 
 /**
  * Which commit the memory comes from: GAS_PROJECT_MEMORY_REF; else the work's
- * pin, the first of `pins` that exists; else HEAD for a new work, to be pinned.
- * @returns {{ commit: string, pinned_by: "env"|"work"|"work_start" } | { reason: string }}
+ * pin, the first of `pins` that exists (`path`); else HEAD for a new work, to
+ * be pinned.
+ * @returns {{ commit: string, pinned_by: "env"|"work"|"work_start", path?: string } | { reason: string }}
  */
 export function memoryCommit(repo, { env = {}, pins = [], existingWork = false } = {}) {
   const ref = String(env.GAS_PROJECT_MEMORY_REF ?? "").trim();
@@ -214,7 +215,7 @@ export function memoryCommit(repo, { env = {}, pins = [], existingWork = false }
     const pin = readPin(path);
     if (!pin) return { reason: "pin_unreadable" };
     if (pin.repository !== repo.root) return { reason: "pin_for_another_repository" };
-    return repo.commitOf(pin.commit) === pin.commit ? { commit: pin.commit, pinned_by: "work" } : { reason: "pinned_commit_missing" };
+    return repo.commitOf(pin.commit) === pin.commit ? { commit: pin.commit, pinned_by: "work", path } : { reason: "pinned_commit_missing" };
   }
   if (existingWork) return { reason: "no_pin_for_existing_work" };
   const head = repo.commitOf("HEAD");
@@ -377,8 +378,10 @@ export async function screenMemory({ raw, text }, { env = {}, consult = undefine
 
 /**
  * The project memory for one launch: from which commit, which files, whether
- * the screen passed it, and the text when it did. Writes the work's pin the
- * first time (`pinWrite`).
+ * the screen passed it, and the text when it did. Writes the work's pin to
+ * `pinWrite` the first time, and again when it was found elsewhere: a work's
+ * conversation can start afresh (its transcript gone, or kept inside the
+ * session VM with the harness), and the pin goes on with the work.
  */
 export async function planProjectMemory({
   env = {},
@@ -394,7 +397,9 @@ export async function planProjectMemory({
   const maxBytes = Math.min(Number.isInteger(limit) && limit > 0 ? limit : DEFAULT_MAX_BYTES, ingressConfig(env).scanChars);
   const at = memoryCommit(repo, { env, pins, existingWork });
   if (at.reason) return { state: "absent", reason: at.reason, files: [] };
-  if (at.pinned_by === "work_start" && pinWrite) writePin(pinWrite, { commit: at.commit, repository: repo.root });
+  if (pinWrite && (at.pinned_by === "work_start" || (at.pinned_by === "work" && at.path !== pinWrite))) {
+    writePin(pinWrite, { commit: at.commit, repository: repo.root });
+  }
   const base = { commit: at.commit, pinned_by: at.pinned_by };
   const read = readMemory(repo, at.commit, { maxBytes });
   const record = (f) => ({ path: f.path, sha256: f.sha256, bytes: f.bytes });

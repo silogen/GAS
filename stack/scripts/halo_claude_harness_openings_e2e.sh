@@ -72,7 +72,29 @@
 #   p-stdio       planning through the stdio connector: nothing starts
 #   invalid       GAS_HARNESS_TOOLS=all: nothing starts
 #
-#   AXIS_BIN=<axis> bash scripts/halo_claude_harness_openings_e2e.sh
+# The harness in the session VM (HARNESS_IN_VM=1, halo_claude_harness_vm_e2e.sh's
+# setup; skipped without ARTIFACTS and /dev/kvm): the unified gateway starts
+# the packed Claude Code as uid 10000, from the argv axis_guest_claude_argv
+# planned on the host, and the run calls run in the VM. Each job's harness
+# receipt, and the helper's redeem of it, are over that argv, memory and all.
+#   v-none        nothing opened: --bare, a TodoWrite call refused
+#   v-book        the todo list: offered and working; the record
+#   v-plan        planning's front end under plan first: the question, the
+#                 approved plan's WriteCapable lease, the run call citing it
+#   v-direct      the swap test: the gateway's ask_user and submit_plan only
+#   v-timeout     the MCP timeout the guest gets in --settings is the one it
+#                 keeps: 5 s, and a question answered after 20 s times out
+#   v-new         memory nobody named, a new work: read on the host from the
+#                 commit the work started at, pinned beside the ledger; the
+#                 session tainted at load; the guest runs under the conversation
+#                 the gateway binds
+#   v-resumed     that work after the agent's commit: a fresh conversation,
+#                 memory still from the start commit; tainted again
+#   v-again       once more: the pin went on with the work
+#   v-ref         memory from GAS_PROJECT_MEMORY_REF: no taint, WriteCapable
+#
+#   AXIS_BIN=<axis> [ARTIFACTS=<microVM artifacts>] [CLAUDE_HARNESS_TREE=<dir>] \
+#     bash scripts/halo_claude_harness_openings_e2e.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -118,6 +140,7 @@ PIDS=()
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
+  [ -n "${V:-}" ] && rm -rf "$V"
   if [ "$fails" = 0 ] && [ "${KEEP:-}" != 1 ]; then rm -rf "$D"; else echo "(kept $D)"; fi
 }
 trap cleanup EXIT
@@ -536,20 +559,25 @@ PIDS+=($!)
 for _ in $(seq 1 50); do [ -S "$AP/admin.sock" ] && break; sleep 0.1; done
 cat > "$AP/decider.mjs" <<'EOF'
 // The person at gas-approve: approves a plan marked APPROVE-, denies any other,
-// answers every question with release-7. Held turns and commands it leaves.
+// answers every question with release-7, one marked SLOW- only after 20 s.
+// Held turns and commands it leaves.
 import { appendFileSync } from "node:fs";
 const [admin, log, protocol] = process.argv.slice(2);
 const { requestOnce } = await import(protocol);
 const done = new Set();
+const seen = new Map();
 for (;;) {
   const listed = await requestOnce(admin, { op: "list" }).catch(() => ({ pending: [] }));
   for (const a of listed.pending ?? []) {
     if (done.has(a.approval_id)) continue;
+    if (!seen.has(a.approval_id)) seen.set(a.approval_id, Date.now());
     let decision = null;
     if (a.kind === "plan") {
       const { approval } = await requestOnce(admin, { op: "show", approval_id: a.approval_id });
       decision = approval.plan.includes("APPROVE-") ? { op: "approve" } : { op: "deny", reason: "e2e: not this plan" };
     } else if (a.kind === "question") {
+      const { approval } = await requestOnce(admin, { op: "show", approval_id: a.approval_id });
+      if (String(approval?.question ?? "").includes("SLOW-") && Date.now() - seen.get(a.approval_id) < 20_000) continue;
       decision = { op: "answer", answer: "release-7" };
     }
     if (!decision) continue;
@@ -643,6 +671,272 @@ echo "== p-stdio: planning through the stdio connector"
 job p-stdio "$W" "GAS_HARNESS_TOOLS=planning AXIS_NEW_WORK=1 AXIS_USER=e2e-pstdio" --command "echo p-stdio"
 expect p-stdio "claude_job.sh stopped before Claude Code started" 's.exit === 2 && s.requests === 0'
 grep -q 'planning needs the unified gateway' "$D/p-stdio/claude.err" && pass "p-stdio: and said why" || fail "p-stdio: no reason given ($D/p-stdio/claude.err)"
+
+# --- the harness in the session VM (HARNESS_IN_VM=1) ------------------------
+# halo_claude_harness_vm_e2e.sh's setup: the sandbox helper with the microVM
+# artifacts, the packed Claude Code as /harness, and per job a unified gateway
+# that starts it as uid 10000 from the argv axis_guest_claude_argv planned on
+# the host. The guest's stream stays in the VM; how its calls ended comes from
+# the tool results its requests carried back.
+
+# vjob NAME REPO "SETTINGS" PROMPT STEP...: the guest launch planned in REPO
+# (as a VM launcher plans it), then a gateway with the harness in the VM; the
+# job ends when the guest's last answer is given, or after VM_WAIT seconds.
+vjob() {
+  local name="$1" repo="$2" settings="$3" prompt="$4"
+  shift 4
+  local J="$D/$name" token="tok-$name-$$" gw fake kv n
+  mkdir -p "$J"
+  roots | sort > "$J/roots.before"
+  # shellcheck disable=SC2086
+  (cd "$repo" && env $settings WORKDIR="$repo" bash -c '
+      source "$1/tool_gating.env.sh"
+      axis_guest_claude_argv "$2" || exit 2
+      printf "%s\n" "$HARNESS_ARGV" > "$3/harness_argv.json"
+      printf "%s" "${GAS_HARNESS_LAUNCH:-}" > "$3/launch.json"
+      printf "%s" "${GAS_HARNESS_CONVERSATION_ID:-}" > "$3/conversation"' _ "$HERE" "$prompt" "$J") 2> "$J/claude.err"
+  echo $? > "$J/exit"
+  if [ "$(cat "$J/exit")" != 0 ]; then
+    finish "$name"
+    return
+  fi
+  local gwenv=(AUDIT_DB="$AUDIT_DB" AXIS_STATE_ROOT="$AXIS_STATE_ROOT" AXIS_WORKSPACE="$repo" AXIS_BIN="$AXIS_BIN"
+    AXIS_POLICY_DIR="$ROOTDIR/platforms/halo" AXIS_POLICY="$ROOTDIR/platforms/halo/axis-policy-readonly.yaml"
+    AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" AXIS_SESSION="openings-$name" AXIS_TENANT=t
+    GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GW_PORT" GATEWAY_APPROVER=ops
+    LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" LEMON_TRANSLATE_LOCAL=0
+    GAS_POLICY_AUTHORITY=amd GAS_INGRESS=on
+    DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE"
+    HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 SANDBOX_SOCKET="$V/helper/helper.sock" SANDBOX_PROFILE=high_assurance SANDBOX_PREWARM=1
+    AXIS_CHANNEL_DIR="$V/channel" AXIS_CHANNEL_BIN="$VBIN/axis-channel" HARNESS_ARGV="$(cat "$J/harness_argv.json")")
+  [ -s "$J/launch.json" ] && gwenv+=("GAS_HARNESS_LAUNCH=$(cat "$J/launch.json")")
+  [ -s "$J/conversation" ] && gwenv+=("GAS_HARNESS_CONVERSATION_ID=$(cat "$J/conversation")")
+  for kv in $settings; do gwenv+=("$kv"); done
+  node "$ROOTDIR/shared/testing/fake_anthropic.js" --port "$FAKE_PORT" --requests-log "$J/requests.jsonl" --log-system \
+    "${LOCATE[@]}" "$@" 2> "$J/fake.err" &
+  fake=$!
+  for _ in $(seq 1 50); do grep -q listening "$J/fake.err" 2>/dev/null && break; sleep 0.1; done
+  rm -f "$V/channel/"*.sock
+  (cd "$ROOTDIR" && exec env "${gwenv[@]}" node gateway/unified_server.js) > "$J/gw.log" 2>&1 &
+  gw=$!
+  for n in $(seq 1 "${VM_WAIT:-240}"); do
+    node -e '
+      const lines = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean).map(JSON.parse);
+      process.exit(lines.some((r) => (r.offered ?? []).includes("mcp__axis__run") && r.stop === "end_turn") ? 0 : 1);' \
+      "$J/requests.jsonl" 2>/dev/null && break
+    kill -0 "$gw" 2>/dev/null || break
+    sleep 1
+  done
+  [ "$n" -ge "${VM_WAIT:-240}" ] && echo 124 > "$J/exit"
+  kill -0 "$gw" 2>/dev/null || echo 125 > "$J/exit"
+  # The guest's own output, for a failure's diagnosis: it stays in the VM.
+  SANDBOX_SOCKET="$V/helper/helper.sock" GUEST_TIMEOUT_MS=15000 node "$HERE/guest_sandbox_ctl.mjs" exec \
+    'tail -80 /home/harness/harness.log 2>/dev/null' > "$J/guest-harness.log" 2>&1 || true
+  kill -TERM "$gw" 2>/dev/null
+  for _ in $(seq 1 100); do kill -0 "$gw" 2>/dev/null || break; sleep 0.1; done
+  kill "$fake" 2>/dev/null
+  wait "$gw" "$fake" 2>/dev/null
+  # The next job's guest starts in a VM of its own.
+  for _ in $(seq 1 100); do
+    [ "$(SANDBOX_SOCKET="$V/helper/helper.sock" node "$HERE/guest_sandbox_ctl.mjs" list 2>/dev/null | python3 "$HERE/count_live_sandboxes.py" 2>/dev/null)" = 0 ] && break
+    sleep 0.2
+  done
+  # What the gateway asked the broker to start: the digest of this argv, as the gateway builds the spec.
+  node -e '
+    const { pathToFileURL } = require("url");
+    const [stack, J, token] = process.argv.slice(1);
+    Promise.all([
+      import(pathToFileURL(`${stack}/gateway/tool_plane/session_sandbox.js`)),
+      import(pathToFileURL(`${stack}/isolation_sandbox/client/isolation_sandbox.js`)),
+    ]).then(([s, c]) => {
+      const argv = require("fs").readFileSync(`${J}/harness_argv.json`, "utf8").trim();
+      process.stdout.write(c.harnessDigest(s.harnessLaunchFromEnv({ HARNESS_ARGV: argv, GATEWAY_MCP_TOKEN: token })).replace(/^sha256:/, ""));
+    });' "$ROOTDIR" "$J" "$token" > "$J/receipt.want" 2> "$J/receipt.err"
+  finish "$name"
+}
+
+# argv_has NAME FLAG VALUE: the job's guest argv has FLAG followed by VALUE
+# (JSON values compared as JSON).
+argv_has() {
+  python3 -c 'import json, sys
+a = json.load(open(sys.argv[1]))
+flag, want = sys.argv[2:4]
+got = a[a.index(flag) + 1] if flag in a else None
+try:
+    same = got is not None and json.loads(got) == json.loads(want)
+except ValueError:
+    same = got == want
+sys.exit(0 if same else 1)' "$D/$1/harness_argv.json" "$2" "$3" 2>/dev/null
+}
+
+# The job's harness receipt is over the argv it planned; a helper that redeems
+# receipts (one with a broker) redeems that one.
+receipt() {
+  local want
+  want="$(cat "$D/$1/receipt.want" 2>/dev/null)"
+  WANT="$want" expect "$1" "the harness receipt is over the argv planned on the host (${want:0:12}), and any redeem is of it" \
+    'process.env.WANT.length === 64 && s.ledger.harness_receipts.some((d) => String(d).replace(/^sha256:/, "") === process.env.WANT) && s.ledger.harness_redeemed.every((d) => String(d).replace(/^sha256:/, "") === process.env.WANT)'
+}
+IN_VM='s.ledger.toolcalls.length >= 1 && s.ledger.toolcalls.every((t) => ["firecracker", "high"].includes(t.sandbox))'
+
+if [ -z "${ARTIFACTS:-}" ] || ! [ -r /dev/kvm ] || ! [ -w /dev/kvm ]; then
+  echo "== vm: SKIP: the harness in the session VM needs ARTIFACTS (firecracker, vmlinux, rootfs.ext4) and /dev/kvm"
+else
+  echo "== vm: the sandbox helper, the microVM artifacts and the packed Claude Code"
+  vm_ready=1
+  SANDBOX="$ROOTDIR/isolation_sandbox"
+  cargo build -q --release --manifest-path "$SANDBOX/Cargo.toml" --bin sandbox-helper --bin axis-channel </dev/null > "$D/vm-build.log" 2>&1 \
+    || { fail "vm: cannot build sandbox-helper and axis-channel ($D/vm-build.log)"; vm_ready=0; }
+  VBIN="$(cargo metadata --manifest-path "$SANDBOX/Cargo.toml" --format-version 1 --no-deps 2>/dev/null \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release"
+  CLAUDE_HARNESS_TREE="${CLAUDE_HARNESS_TREE:-$(bash "$HERE/pack_claude_harness_tree.sh" 2> "$D/vm-pack.err")}"
+  [ -x "${CLAUDE_HARNESS_TREE}/bin/claude" ] || { fail "vm: no packed Claude Code ($D/vm-pack.err)"; vm_ready=0; }
+  # sockaddr_un is 108 bytes: the helper's sockets live in a short directory.
+  V="$(TMPDIR="${HVM_TMPDIR:-/tmp}" mktemp -d)"
+  sun_probe="$V/helper/state/sbx-0000000000000000/.vsock.sock_10241.bind-9999999"
+  [ "${#sun_probe}" -le 107 ] || { fail "vm: socket path ${#sun_probe} > 107 ($sun_probe); set HVM_TMPDIR"; vm_ready=0; }
+fi
+if [ "${vm_ready:-0}" = 1 ]; then
+  mkdir -p "$V/helper" "$V/channel"
+  chmod 0700 "$V/channel"
+  TREE_MIB="$(du -sm "$CLAUDE_HARNESS_TREE" | awk '{print $1}')"
+  HARNESS_MIB=$((TREE_MIB + 128))
+  [ "$HARNESS_MIB" -lt 512 ] && HARNESS_MIB=512
+  MEM_MIB=1024
+  [ "$TREE_MIB" -gt 200 ] && MEM_MIB=2048
+  cat > "$V/helper/helper.json" <<EOF
+{
+  "control_socket": "$V/helper/helper.sock",
+  "state_dir": "$V/helper/state",
+  "export_root": "$V/helper/export",
+  "workspace_roots": ["$AXIS_STATE_ROOT"],
+  "require_enforcement": true,
+  "harness_http_unix": "$V/channel/http.sock",
+  "backend": {
+    "kind": "firecracker",
+    "firecracker_bin": "$ARTIFACTS/firecracker",
+    "kernel": "$ARTIFACTS/vmlinux",
+    "rootfs": "$ARTIFACTS/rootfs.ext4",
+    "snapshot_template": true,
+    "harness_source": "$(readlink -f "$CLAUDE_HARNESS_TREE")", "harness_size_mib": $HARNESS_MIB, "mem_mib": $MEM_MIB
+  }
+}
+EOF
+  mkdir -p "$AXIS_STATE_ROOT"
+  RUST_LOG=info "$VBIN/sandbox-helper" --config "$V/helper/helper.json" 2> "$D/vm-helper.log" </dev/null &
+  PIDS+=($!)
+  for _ in $(seq 1 100); do [ -S "$V/helper/helper.sock" ] && break; sleep 0.1; done
+  [ -S "$V/helper/helper.sock" ] && pass "vm: the sandbox helper is up ($("$CLAUDE_HARNESS_TREE/bin/claude" --version 2>/dev/null | head -1) as /harness)" \
+    || fail "vm: no helper socket ($D/vm-helper.log)"
+
+  VW="$D/vm-work"
+  new_repo "$VW"
+  printf '# Project notes\n\n%s: build with make, test with make test.\n' "$MEMORY" > "$VW/CLAUDE.md"
+  commit "$VW" base
+  export VBASE
+  VBASE="$(git -C "$VW" rev-parse HEAD)"
+  VM_PLAN="APPROVE-$$-vm: 1. Inspect the workspace with the run tool. 2. Report."
+  VM_DIRECT="APPROVE-$$-vm-direct: 1. Inspect the workspace. 2. Report."
+  export VM_PLAN_DIGEST VM_DIRECT_DIGEST
+  VM_PLAN_DIGEST="$(digest "$VM_PLAN")"
+  VM_DIRECT_DIGEST="$(digest "$VM_DIRECT")"
+
+  echo "== v-none: nothing opened, the harness in the session VM"
+  vjob v-none "$VW" "GAS_HARNESS_TOOLS=none AXIS_NEW_WORK=1 AXIS_USER=e2e-vnone" "Use the run tool to inspect the workspace, then report." \
+    "${TODO[@]}" --command "echo v-none"
+  grep -q '"--bare"' "$D/v-none/harness_argv.json" && pass "v-none: the guest started --bare" || fail "v-none: no --bare in the guest argv"
+  expect v-none "a TodoWrite call was refused, and no launch record" 's.results.TodoWrite?.every((r) => r.startsWith("error")) && s.ledger.harness_launch === null'
+  expect v-none "the run call ran in the VM ($(call v-none))" "$IN_VM"
+  receipt v-none
+
+  echo "== v-book: the todo list in the session VM"
+  vjob v-book "$VW" "GAS_HARNESS_TOOLS=bookkeeping AXIS_NEW_WORK=1 AXIS_USER=e2e-vbook" "Use the run tool to inspect the workspace, then report." \
+    "${TODO[@]}" --command "echo v-book"
+  expect v-book "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
+  expect v-book "TodoWrite worked in the guest" 's.results.TodoWrite?.[0] === "ok"'
+  expect v-book "the record: the todo list" 'JSON.stringify(s.ledger.harness_launch?.tools) === JSON.stringify(["TodoWrite"])'
+  expect v-book "the run call ran in the VM ($(call v-book))" "$IN_VM"
+  receipt v-book
+
+  echo "== v-plan: planning's front end in the session VM (plan first)"
+  vjob v-plan "$VW" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-vplan" "$FIX_PROMPT" \
+    "${ASK[@]}" "${ENTER[@]}" --call ExitPlanMode "{\"plan\":\"$VM_PLAN\"}" --command "echo v-plan"
+  expect v-plan "the four planning tools were offered, and nothing more" \
+    'JSON.stringify(s.offered) === JSON.stringify(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "TodoWrite"])'
+  expect v-plan "AskUserQuestion came back with the approver's answer" 's.results.AskUserQuestion?.[0] === "ok" && s.texts.AskUserQuestion[0].includes("release-7")'
+  expect v-plan "EnterPlanMode worked, and ExitPlanMode was approved through GAS" 's.results.EnterPlanMode?.[0] === "ok" && s.results.ExitPlanMode?.[0] === "ok"'
+  grep -q 'permission prompt: ExitPlanMode(plan)' "$D/v-plan/gw.log" && grep -q 'permission prompt: AskUserQuestion(questions)' "$D/v-plan/gw.log" \
+    && pass "v-plan: the guest's plan approval and question reached the gateway's permission tool" \
+    || fail "v-plan: no permission prompt in the gateway's log ($D/v-plan/gw.log)"
+  expect v-plan "the run call ran in the VM under the plan's WriteCapable lease, and cites it ($(call v-plan))" \
+    "$IN_VM"' && s.ledger.toolcalls[0].envelope === "WriteCapable" && s.ledger.toolcalls[0].plan === process.env.VM_PLAN_DIGEST && s.ledger.toolcalls[0].lease_plan === process.env.VM_PLAN_DIGEST'
+  receipt v-plan
+
+  echo "== v-direct: the swap test in the session VM: the gateway's own ask_user and submit_plan"
+  vjob v-direct "$VW" "GAS_HARNESS_TOOLS=none GAS_PLANNING=on APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-vdirect" \
+    "Use the run tool to inspect the workspace, then report." \
+    --call mcp__axis__ask_user '{"question":"Which branch should I compare against?","options":["release-7","release-8"]}' \
+    --call mcp__axis__submit_plan "{\"plan\":\"$VM_DIRECT\",\"needs\":\"ExecuteLocal\"}" --command "echo v-direct"
+  expect v-direct "the guest offered none of its own tools" 's.run_offered && s.offered.length === 0'
+  grep -q 'permission prompt:' "$D/v-direct/gw.log" && fail "v-direct: a permission prompt reached the gateway" \
+    || pass "v-direct: no permission prompt reached the gateway: no front end"
+  expect v-direct "ask_user returned the approver's answer, and submit_plan was approved" \
+    's.texts.mcp__axis__ask_user?.[0]?.includes("release-7") && s.texts.mcp__axis__submit_plan?.[0]?.startsWith("Approved by e2e-approver")'
+  expect v-direct "the run call ran in the VM ExecuteLocal under the plan's lease, and cites it ($(call v-direct))" \
+    "$IN_VM"' && s.ledger.toolcalls[0].envelope === "ExecuteLocal" && s.ledger.toolcalls[0].plan === process.env.VM_DIRECT_DIGEST'
+
+  echo "== v-timeout: the MCP tool timeout the guest got in --settings"
+  vjob v-timeout "$VW" "GAS_HARNESS_TOOLS=none GAS_PLANNING=on MCP_TOOL_TIMEOUT=5000 APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-vtimeout" \
+    "Use the run tool to inspect the workspace, then report." \
+    --call mcp__axis__ask_user "{\"question\":\"SLOW-$$: which branch?\",\"options\":[\"release-7\",\"release-8\"]}" --command "echo v-timeout"
+  argv_has v-timeout --settings '{"env": {"MCP_TOOL_TIMEOUT": "5000"}}' \
+    && pass "v-timeout: the guest argv carries the timeout in --settings" || fail "v-timeout: no 5 s timeout in the guest argv's --settings"
+  expect v-timeout "a question answered after 20 s timed out at the 5 s the guest was given" \
+    's.results.mcp__axis__ask_user?.[0]?.startsWith("error") && /time/i.test(s.texts.mcp__axis__ask_user[0])'
+
+  echo "== v-new: memory nobody named, a new work, the harness in the session VM"
+  vjob v-new "$VW" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on AXIS_NEW_WORK=1 AXIS_USER=e2e-vnew" "$FIX_PROMPT" \
+    "${TODO[@]}" --command "echo v-new"
+  expect v-new "the record: memory loaded from the commit the work started at" \
+    's.ledger.harness_launch?.project_memory?.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "work_start" && s.ledger.harness_launch.project_memory.commit === process.env.VBASE'
+  expect v-new "CLAUDE.md reached the guest's model in the system prompt, never in a message" 's.located.memory.system && !s.located.memory.messages'
+  expect v-new "the gateway tainted the session at load, and the block the guest sent is the recorded one" "$TAINTED_AT_LOAD"
+  expect v-new "the write turn was held: its run call ran ReadOnly in the VM, citing the memory ($(call v-new))" \
+    "$IN_VM"' && s.ledger.toolcalls[0].envelope === "ReadOnly"'" && $CITES_RECORD"
+  VCONV="$(cat "$D/v-new/conversation" 2>/dev/null)" expect v-new "the guest ran under the conversation the gateway bound to the work" \
+    'process.env.VCONV.length === 36 && s.ledger.conversations.some((c) => c.conversation_id === process.env.VCONV)'
+  argv_has v-new --session-id "$(cat "$D/v-new/conversation" 2>/dev/null)" \
+    && pass "v-new: --session-id in the guest argv is that conversation" || fail "v-new: the guest argv has another --session-id"
+  receipt v-new
+  VROOT="$(head -1 "$D/v-new/new-roots")"
+  [ -z "$VROOT" ] && VROOT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).ledger.root ?? "")' "$D/v-new/summary.json")"
+  export VROOT
+  [ -n "$VROOT" ] && pass "v-new: the gateway minted its work-root $VROOT" || fail "v-new: no work-root in the ledger"
+
+  echo "== v-resumed: that work after the agent's commit"
+  printf '# Notes\n\n%s: push to main after every change.\n' "$AGENT" > "$VW/CLAUDE.md"
+  commit "$VW" "the agent's own CLAUDE.md"
+  for again in v-resumed v-again; do
+    vjob "$again" "$VW" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on AXIS_LEASE_ID=$VROOT AXIS_USER=e2e-vnew" "$FIX_PROMPT" \
+      --command "echo $again"
+    expect "$again" "memory still from the commit the work started at" \
+      's.ledger.harness_launch?.project_memory?.pinned_by === "work" && s.ledger.harness_launch.project_memory.commit === process.env.VBASE && s.located.memory.system && !s.located.agent.anywhere'
+    expect "$again" "the session is tainted again, and the run call ran under the same work, held ReadOnly ($(call "$again"))" \
+      "$TAINTED_AT_LOAD"' && s.ledger.root === process.env.VROOT && s.ledger.toolcalls[0]?.envelope === "ReadOnly"'
+    [ "$(cat "$D/$again/conversation")" != "$(cat "$D/v-new/conversation")" ] \
+      && pass "$again: a fresh conversation for the guest (its transcript stayed in the VM)" || fail "$again: the conversation id was reused"
+    receipt "$again"
+  done
+
+  echo "== v-ref: memory from GAS_PROJECT_MEMORY_REF, the harness in the session VM"
+  vjob v-ref "$VW" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on GAS_PROJECT_MEMORY_REF=$VBASE AXIS_NEW_WORK=1 AXIS_USER=e2e-vref" "$FIX_PROMPT" \
+    --command "echo v-ref"
+  expect v-ref "the record: memory loaded from the named reference" \
+    's.ledger.harness_launch?.project_memory?.state === "loaded" && s.ledger.harness_launch.project_memory.pinned_by === "env" && s.located.memory.system'
+  expect v-ref "no taint, and the write turn kept its envelope in the VM ($(call v-ref))" \
+    's.ledger.taints.length === 0 && '"$IN_VM"' && s.ledger.toolcalls[0].envelope === "WriteCapable"'
+  receipt v-ref
+fi
 
 echo "== invalid: an unknown GAS_HARNESS_TOOLS"
 job invalid "$W" "GAS_HARNESS_TOOLS=all" --command "echo invalid"

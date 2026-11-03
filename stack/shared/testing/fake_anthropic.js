@@ -19,7 +19,10 @@
 // correctly gated harness must refuse. `locate` records, per label, whether its
 // text was in the system prompt, in the messages, or anywhere in a request.
 // `steps` script any tool call, offered or not (an assume-compromise model):
-// { name, input } in order, with `commands` as mcp__axis__run steps.
+// { name, input } in order, with `commands` as mcp__axis__run steps. Each
+// request is recorded with how it was answered (`stop`) and the tool results
+// it carries back (`results`: which scripted call, ok or not, and its text),
+// so a harness whose own output stays where it runs can still be judged.
 //
 // Library: const api = await startFakeAnthropic({ commands: ["echo hi"] });
 // CLI:     node fake_anthropic.js --port 18555 --command 'echo hi' [--command ...]
@@ -88,6 +91,7 @@ export async function startFakeAnthropic({
   const script = steps ? [...steps] : commands.map((command) => ({ name: TOOL, input: { command } }));
   const requests = [];
   const toolUseIds = [];
+  const names = new Map();
   let bashPending = attemptBash !== null;
 
   const server = createServer((req, res) => {
@@ -126,27 +130,41 @@ export async function startFakeAnthropic({
         system.first_message = parsed.messages?.[0] ?? null;
       }
       const t = Date.now();
-      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system });
-      if (requestsLog) {
-        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system })}\n`);
-      }
+      const last = parsed.messages?.[parsed.messages.length - 1];
+      const results = (Array.isArray(last?.content) ? last.content : [])
+        .filter((b) => b?.type === "tool_result")
+        .map((b) => {
+          const text =
+            typeof b.content === "string"
+              ? b.content
+              : Array.isArray(b.content)
+                ? b.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("")
+                : "";
+          return { id: b.tool_use_id ?? null, name: names.get(b.tool_use_id) ?? null, ok: !b.is_error, text: text.slice(0, 240) };
+        });
 
       let block;
       let stop;
       if (offered.includes(TOOL) && bashPending) {
         bashPending = false;
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+        names.set(id, "Bash");
         block = { type: "tool_use", id, name: "Bash", input: { command: attemptBash } };
         stop = "tool_use";
       } else if ((anyTools || offered.includes(TOOL)) && script.length) {
         const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
         const step = script.shift();
         if (step.name === TOOL) toolUseIds.push(id);
+        names.set(id, step.name);
         block = { type: "tool_use", id, name: step.name, input: step.input };
         stop = "tool_use";
       } else {
         block = { type: "text", text: "Done." };
         stop = "end_turn";
+      }
+      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system, stop, results });
+      if (requestsLog) {
+        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system, stop, results })}\n`);
       }
       const model = parsed.model ?? "fake-model";
       const answer = () => {

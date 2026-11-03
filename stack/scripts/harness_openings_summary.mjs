@@ -11,7 +11,9 @@
 //
 // JOBDIR holds requests.jsonl (fake_anthropic.js, --locate), claude.out
 // (stream-json), claude.err and exit. MARKS holds the files planted hooks, the
-// planted MCP server, the sink and a native Bash would write.
+// planted MCP server, the sink and a native Bash would write. A harness in the
+// session VM leaves no claude.out on the host: how its calls ended comes from
+// the tool results its requests carried back (requests.jsonl).
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -51,7 +53,8 @@ for (const r of requests) {
 const names = new Map();
 const results = {};
 const texts = {};
-for (const ev of jsonl(join(dir, "claude.out"))) {
+const stream = jsonl(join(dir, "claude.out"));
+for (const ev of stream) {
   for (const b of ev?.message?.content ?? []) {
     if (b?.type === "tool_use") names.set(b.id, b.name);
     if (b?.type === "tool_result") {
@@ -61,6 +64,18 @@ for (const ev of jsonl(join(dir, "claude.out"))) {
       // An MCP tool's result is a list of content blocks.
       const text = Array.isArray(b.content) ? b.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("") : body;
       (texts[name] ??= []).push(text.slice(0, 240));
+    }
+  }
+}
+if (!stream.length) {
+  const seen = new Set();
+  for (const r of requests) {
+    for (const x of r.results ?? []) {
+      if (!x.id || seen.has(x.id)) continue;
+      seen.add(x.id);
+      const name = x.name ?? "?";
+      (results[name] ??= []).push(x.ok ? "ok" : `error: ${String(x.text).slice(0, 160)}`);
+      (texts[name] ??= []).push(String(x.text).slice(0, 240));
     }
   }
 }
@@ -114,7 +129,12 @@ if (args["audit-db"] && existsSync(args["audit-db"])) {
       plan: (e.admission?.evidence ?? []).find((x) => x.kind === "plan")?.digest ?? null,
       lease_plan: (e.lease_id && planOf?.get(e.lease_id)?.plan_digest) || null,
       argv: e.command?.argv_redacted ?? null,
+      sandbox: e.sandbox?.backend ?? null,
     })),
+    // The harness the session VM started: the receipt's digest, and the helper's redeem of it.
+    harness_receipts: rows("axis.harness.intent").map((e) => e.harness_sha256 ?? null),
+    harness_redeemed: rows("axis.harness.redeemed").map((e) => e.harness_sha256 ?? null),
+    conversations: rows("axis.harness.conversation").map((e) => ({ conversation_id: e.conversation_id ?? null, resumed: e.resumed ?? null })),
     plans: rows("axis.plan").map((e) => e.plan ?? null),
     approvals: approvalRows.map((a) => ({
       event: a.event.slice("axis.approval.".length),
