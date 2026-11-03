@@ -29,7 +29,8 @@
 # must then wait longer than a judge call (DEFENSECLAW_TIMEOUT_MS).
 # DC_JUDGE_PROMPT sets the strategy for prompts alone (regex_only |
 # regex_judge | judge_first): regex_only runs no prompt judge and keeps the
-# tool judge.
+# tool judge. DC_JUDGE_MAX_PARALLEL (DefenseClaw's 0, no limit) is how many
+# judge calls go to the model at once; with a limit, tool calls go first.
 #
 # The gateway logs "hook contract admission failed: agent version not
 # probed" for its LLM guardrail proxy: only `defenseclaw setup` records the
@@ -51,6 +52,9 @@ DC_JUDGE_PROMPT="${DC_JUDGE_PROMPT:-}"
 case "$DC_JUDGE" in on|off) ;; *) echo "DC_JUDGE must be on|off, got $DC_JUDGE" >&2; exit 2 ;; esac
 case "$DC_JUDGE_PROMPT" in ""|regex_only|regex_judge|judge_first) ;;
   *) echo "DC_JUDGE_PROMPT must be regex_only|regex_judge|judge_first, got $DC_JUDGE_PROMPT" >&2; exit 2 ;; esac
+DC_JUDGE_MAX_PARALLEL="${DC_JUDGE_MAX_PARALLEL:-}"
+case "$DC_JUDGE_MAX_PARALLEL" in ""|[0-9]|[0-9][0-9]) ;;
+  *) echo "DC_JUDGE_MAX_PARALLEL must be a number from 0 to 99, got $DC_JUDGE_MAX_PARALLEL" >&2; exit 2 ;; esac
 BIN="$HALO_TOOLS/bin/defenseclaw-gateway"
 SRC="$HALO_TOOLS/repos/defenseclaw"
 AMD_RULES="$HALO_DIR/defenseclaw/rules/amd.yaml"
@@ -199,7 +203,8 @@ else
     judge_yaml="  judge:
     enabled: true
     hook_connectors: [claudecode]
-    hook_timeout: $DC_JUDGE_HOOK_TIMEOUT
+    hook_timeout: $DC_JUDGE_HOOK_TIMEOUT${DC_JUDGE_MAX_PARALLEL:+
+    max_parallel: $DC_JUDGE_MAX_PARALLEL}
     llm:
       model: $DC_JUDGE_MODEL
       base_url: $DC_JUDGE_BASE_URL
