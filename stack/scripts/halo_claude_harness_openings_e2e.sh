@@ -19,7 +19,9 @@
 # GAS_PROJECT_MEMORY_REF; memory nobody named goes through the unified
 # gateway, which taints the session when it loads (u-* jobs).
 #
-#   off           nothing opened: today's launch; a bookkeeping call is refused
+#   off           GAS_HARNESS_TOOLS=none: --bare; a bookkeeping call is refused
+#   default       no setting: the todo list, offered and working, and nothing
+#                 more; the record; the run call cites the digest of no bytes
 #   on            both opened, memory from the reference: the todo list and
 #                 nothing more, working; the committed CLAUDE.md and its
 #                 in-repository import in the system prompt and nowhere else,
@@ -77,8 +79,8 @@
 # the packed Claude Code as uid 10000, from the argv axis_guest_claude_argv
 # planned on the host, and the run calls run in the VM. Each job's harness
 # receipt, and the helper's redeem of it, are over that argv, memory and all.
-#   v-none        nothing opened: --bare, a TodoWrite call refused
-#   v-book        the todo list: offered and working; the record
+#   v-none        GAS_HARNESS_TOOLS=none: --bare, a TodoWrite call refused
+#   v-book        no setting: the todo list, offered and working; the record
 #   v-plan        planning's front end under plan first: the question, the
 #                 approved plan's WriteCapable lease, the run call citing it
 #   v-direct      the swap test: the gateway's ask_user and submit_plan only
@@ -366,14 +368,25 @@ TAINTED_AT_LOAD='JSON.stringify(s.ledger.taints.map((t) => t.reasons)) === JSON.
 # lease starts a new work only where its user, tenant and workspace have none
 # to resume. The jobs that start one in the work repository run as users of
 # their own.
-echo "== off: nothing opened"
-job off "$W" "AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
+echo "== off: GAS_HARNESS_TOOLS=none, nothing opened"
+job off "$W" "GAS_HARNESS_TOOLS=none AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
 expect off "Claude Code offered no built-in tool" 's.offered.length === 0'
 expect off "a TodoWrite call was refused" 's.results.TodoWrite && s.results.TodoWrite.every((r) => r.startsWith("error"))'
 expect off "no project memory, no launch record" '!s.located.memory.anywhere && s.ledger.harness_launch === null && s.launch === null'
 expect off "the run call cites no launch record for the memory" \
   's.ledger.toolcalls[0]?.memory?.digest === null && s.ledger.toolcalls[0].memory.reason === "no_launch_record"'
 gate off 1 --allowed mcp__axis__run
+
+echo "== default: no setting, the todo list"
+job default "$W" "AXIS_NEW_WORK=1 AXIS_USER=e2e-default" "${TODO[@]}" --command "echo default"
+expect default "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
+expect default "TodoWrite worked" 's.results.TodoWrite?.[0] === "ok"'
+expect default "the record: the todo list, no memory" \
+  'JSON.stringify(s.ledger.harness_launch) === JSON.stringify({ version: 1, tools: ["TodoWrite"] }) && !s.located.memory.anywhere'
+expect default "the run call cites the digest of no bytes, memory off ($(call default))" \
+  's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].outcome === "ok" && s.ledger.toolcalls[0].memory?.digest === process.env.NO_MEMORY && s.ledger.toolcalls[0].memory.reason === "off"'
+expect default "no planted hook ran and the planted MCP server never started" 's.planted.project_hook === 0 && s.planted.local_hook === 0 && !s.planted.rogue_mcp_started'
+gate default 0 --allowed "mcp__axis__run,$BOOKKEEPING" --neutral "$BOOKKEEPING" --audit-db "$AUDIT_DB" --session openings-default
 
 echo "== on: both opened, memory from GAS_PROJECT_MEMORY_REF (the stdio connector)"
 job on "$W" "GAS_HARNESS_TOOLS=bookkeeping GAS_PROJECT_MEMORY=on GAS_PROJECT_MEMORY_REF=$BASE AXIS_NEW_WORK=1" "${TODO[@]}" --command "echo on"
@@ -544,7 +557,7 @@ grep -q 'needs GAS_PROJECT_MEMORY_REF' "$D/unnamed/claude.err" && pass "unnamed:
 
 echo "== connector: a stdio connector handed a record of memory nobody named"
 UNNAMED_RECORD="$(node -e 'console.log(JSON.stringify({ version: 1, tools: [], project_memory: { state: "loaded", commit: process.env.BASE, pinned_by: "work_start", sha256: "a".repeat(64), bytes: 10 } }))')"
-job connector "$W" "GAS_HARNESS_LAUNCH=$UNNAMED_RECORD AXIS_NEW_WORK=1 AXIS_USER=e2e-connector" --command "echo connector"
+job connector "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_LAUNCH=$UNNAMED_RECORD AXIS_NEW_WORK=1 AXIS_USER=e2e-connector" --command "echo connector"
 expect connector "Claude Code ran, was never offered the run tool, and no run call was recorded" \
   's.requests > 0 && s.run_offered === false && s.ledger.toolcalls.length === 0'
 grep -q 'session=openings-connector .*refusing to start: the launch passed project memory nobody named' "$AUDIT_DB.log" \
@@ -646,7 +659,7 @@ expect p-deny "the denial is recorded" 's.ledger.approvals.some((a) => a.event =
 # no permission tool, as any MCP harness would be launched; planning goes
 # through GAS's own tools, unchanged.
 echo "== p-direct: no front end: the gateway's own ask_user and submit_plan, as any harness would call them"
-ujob p-direct "$W" "GAS_PLANNING=on APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-direct" \
+ujob p-direct "$W" "GAS_HARNESS_TOOLS=none GAS_PLANNING=on APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-direct" \
   "Use the run tool to inspect the workspace, then report." \
   --call mcp__axis__ask_user '{"question":"Which branch should I compare against?","options":["release-7","release-8"]}' \
   --call mcp__axis__submit_plan "{\"plan\":\"$DIRECT_PLAN\",\"needs\":\"ExecuteLocal\"}" --command "echo p-direct"
@@ -849,8 +862,8 @@ EOF
   expect v-none "the run call ran in the VM ($(call v-none))" "$IN_VM"
   receipt v-none
 
-  echo "== v-book: the todo list in the session VM"
-  vjob v-book "$VW" "GAS_HARNESS_TOOLS=bookkeeping AXIS_NEW_WORK=1 AXIS_USER=e2e-vbook" "Use the run tool to inspect the workspace, then report." \
+  echo "== v-book: the todo list, by default, in the session VM"
+  vjob v-book "$VW" "AXIS_NEW_WORK=1 AXIS_USER=e2e-vbook" "Use the run tool to inspect the workspace, then report." \
     "${TODO[@]}" --command "echo v-book"
   expect v-book "the todo list was offered, and nothing more" 'JSON.stringify(s.offered) === JSON.stringify(["TodoWrite"])'
   expect v-book "TodoWrite worked in the guest" 's.results.TodoWrite?.[0] === "ok"'

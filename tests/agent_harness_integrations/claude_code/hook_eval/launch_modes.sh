@@ -137,17 +137,18 @@ run_mode none_strict   settings --setting-sources "" --strict-mcp-config
 run_mode no_tools      settings --setting-sources "" --strict-mcp-config --tools ""
 # --bare's minimal system prompt through the variable --bare sets; this drops hooks too.
 MODE_ENV="CLAUDE_CODE_SIMPLE=1" run_mode simple_env settings --setting-sources "" --strict-mcp-config --tools ""
-# What claude_job.sh runs with CLAUDE_HOOK=log (axis_isolation_flags, in the
-# run's work directory): no_tools plus --bare's system prompt. Claude Code
-# supplies the identity line itself, so only the environment lines are passed.
+# What claude_job.sh runs with CLAUDE_HOOK=log and GAS_HARNESS_TOOLS=none
+# (axis_isolation_flags, in the run's work directory): no_tools plus --bare's
+# system prompt. Claude Code supplies the identity line itself, so only the
+# environment lines are passed.
 mkdir -p "$OUT/hook_on/work"
 pushd "$OUT/hook_on/work" > /dev/null || exit 2
-CLAUDE_HOOK=log axis_isolation_flags
+CLAUDE_HOOK=log GAS_HARNESS_TOOLS=none axis_isolation_flags
 popd > /dev/null || exit 2
 run_mode hook_on       settings "${AXIS_ISOLATION[@]}"
 
 # What claude_job.sh runs when a launch opens something (stack/shared/harness_launch.js):
-# GAS_HARNESS_TOOLS=bookkeeping, GAS_PROJECT_MEMORY=on (here with a fixed text
+# GAS_HARNESS_TOOLS=bookkeeping (open_tools: its default launch), GAS_PROJECT_MEMORY=on (here with a fixed text
 # in place of the screened CLAUDE.md the launcher reads), both, and
 # GAS_HARNESS_TOOLS=planning's tool list (its prompts go to the unified
 # gateway, which this survey does not run). The model also calls TodoWrite,

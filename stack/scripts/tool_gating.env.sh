@@ -29,7 +29,8 @@ CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
 
 # Claude Code's own tools a launch may offer besides the gateway's, nothing
 # that runs, writes or sends:
-#   GAS_HARNESS_TOOLS=bookkeeping  the model's own notes (TodoWrite)
+#   GAS_HARNESS_TOOLS=bookkeeping  the model's own notes (TodoWrite); the default
+#   GAS_HARNESS_TOOLS=none         none of them: the launch is --bare
 #   GAS_HARNESS_TOOLS=planning     also its questions and plan mode, as a front
 #                                  end to GAS's planning: the gateway's
 #                                  permission tool takes Claude Code's prompts
@@ -51,10 +52,10 @@ AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 
 # Whether this launch plans through GAS.
 axis_planning_on() {
-  [ "${GAS_PLANNING:-off}" = on ] || [ "${GAS_PLAN_FIRST:-off}" = on ] || [ "${GAS_HARNESS_TOOLS:-none}" = planning ]
+  [ "${GAS_PLANNING:-off}" = on ] || [ "${GAS_PLAN_FIRST:-off}" = on ] || [ "${GAS_HARNESS_TOOLS:-bookkeeping}" = planning ]
 }
 
-# GAS_HARNESS_TOOLS (none, the default, bookkeeping or planning) sets
+# GAS_HARNESS_TOOLS (bookkeeping, the default, none or planning) sets
 # AXIS_HARNESS_TOOLS, adds those tools (and, when planning is on, the
 # gateway's planning tools) to AXIS_ALLOWED_TOOLS, and sets
 # AXIS_PERMISSION_PROMPT, the flag claude_job.sh adds for planning's front
@@ -62,7 +63,7 @@ axis_planning_on() {
 axis_harness_tools() {
   AXIS_PERMISSION_PROMPT=()
   local add
-  case "${GAS_HARNESS_TOOLS:-none}" in
+  case "${GAS_HARNESS_TOOLS:-bookkeeping}" in
     none) AXIS_HARNESS_TOOLS="" ;;
     bookkeeping) AXIS_HARNESS_TOOLS="$AXIS_HARNESS_BOOKKEEPING" ;;
     planning)
@@ -90,8 +91,10 @@ axis_harness_tools() {
 # launcher did not choose; call it in the directory Claude Code runs in.
 # --bare skips the PreToolUse hook and offers no built-in tool at all, so a
 # launch that passes anything of its own (CLAUDE_HOOK=log, the bookkeeping
-# tools, project memory) gets the same isolation flag by flag, with --bare's
-# system prompt (see claude_job.sh). Fails on a GAS_HARNESS_TOOLS it does not know.
+# tools, which the default launch offers, project memory) gets the same
+# isolation flag by flag, with --bare's system prompt (see claude_job.sh);
+# GAS_HARNESS_TOOLS=none with nothing else is --bare. Fails on a
+# GAS_HARNESS_TOOLS it does not know.
 axis_isolation_flags() {
   axis_harness_tools || return 2
   if [ "${CLAUDE_HOOK:-off}" = log ] || [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then

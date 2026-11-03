@@ -82,6 +82,16 @@ test("the guest launch with nothing opened is --bare, and records nothing", { sk
   assert.equal(g.conv, null);
 });
 
+test("the default guest launch offers the todo list, flag by flag, with its record", { skip }, () => {
+  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`);
+  assert.equal(r.status, 0, r.stderr);
+  const g = guest(r.stdout);
+  assert.equal(after(g.argv, "--tools"), "TodoWrite");
+  assert.ok(!g.argv.includes("--bare"));
+  assert.equal(after(g.argv, "--allowedTools"), "mcp__axis__run,TodoWrite");
+  assert.deepEqual(g.launch, { version: 1, tools: ["TodoWrite"] });
+});
+
 test("the guest launch offers the todo list, and planning's front end, flag by flag in the guest's own directory", { skip }, () => {
   const book = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "bookkeeping" });
   assert.equal(book.status, 0, book.stderr);

@@ -27,8 +27,10 @@ import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GATING = join(STACK, "scripts", "tool_gating.env.sh");
 
-test("GAS_HARNESS_TOOLS: none by default, bookkeeping is the todo list, planning the gateway's whole list", () => {
-  assert.deepEqual(harnessTools({}), { mode: "none", tools: [] });
+test("GAS_HARNESS_TOOLS: the todo list by default, none for nothing, planning the gateway's whole list", () => {
+  assert.deepEqual(harnessTools({}), { mode: "bookkeeping", tools: ["TodoWrite"] });
+  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "" }), { mode: "bookkeeping", tools: ["TodoWrite"] });
+  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "none" }), { mode: "none", tools: [] });
   assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "bookkeeping" }).tools, ["TodoWrite"]);
   assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "planning" }).tools, [...HARNESS_BOOKKEEPING_TOOLS]);
   for (const bad of ["all", "Bash", "bookkeeping,Bash", "default"]) {
@@ -42,8 +44,9 @@ test("GAS_PROJECT_MEMORY: off by default, on or off only", () => {
   assert.throws(() => projectMemoryMode({ GAS_PROJECT_MEMORY: "yes" }), /off or on/);
 });
 
-test("a launch opens nothing unless a setting says so", () => {
-  assert.equal(launchOpens({}), false);
+test("a launch opens the todo list by default, and nothing with GAS_HARNESS_TOOLS=none", () => {
+  assert.equal(launchOpens({}), true);
+  assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "none" }), false);
   assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "none", GAS_PROJECT_MEMORY: "off" }), false);
   assert.equal(launchOpens({ GAS_HARNESS_TOOLS: "bookkeeping" }), true);
   assert.equal(launchOpens({ GAS_PROJECT_MEMORY: "on" }), true);
@@ -133,10 +136,22 @@ function gating(script, env = {}) {
   });
 }
 
-test("tool_gating.env.sh: today's launch is --bare and offers only run", { skip: !haveBash && "no bash" }, () => {
-  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"');
+test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only run", { skip: !haveBash && "no bash" }, () => {
+  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none" });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split("\n"), ["mcp__axis__run", "--bare"]);
+});
+
+test("tool_gating.env.sh: the default launch is the todo list's, flag by flag", { skip: !haveBash && "no bash" }, () => {
+  for (const env of [{}, { GAS_HARNESS_TOOLS: "" }]) {
+    const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "$AXIS_HARNESS_TOOLS" "${AXIS_ISOLATION[@]}"', env);
+    assert.equal(r.status, 0, r.stderr);
+    const [allowed, harness, ...flags] = r.stdout.trim().split("\n");
+    assert.equal(allowed, "mcp__axis__run,TodoWrite", JSON.stringify(env));
+    assert.equal(harness, "TodoWrite");
+    assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
+    assert.ok(!flags.includes("--bare"));
+  }
 });
 
 test("tool_gating.env.sh: bookkeeping comes flag by flag, offers only the todo list, and allows it", { skip: !haveBash && "no bash" }, () => {
@@ -167,7 +182,7 @@ test("tool_gating.env.sh: planning offers the four tools, allows the gateway's p
 });
 
 test("tool_gating.env.sh: project memory alone comes flag by flag with no built-in tool", { skip: !haveBash && "no bash" }, () => {
-  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_PROJECT_MEMORY: "on" });
+  const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_PROJECT_MEMORY: "on" });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, ...flags] = r.stdout.trim().split("\n");
   assert.equal(allowed, "mcp__axis__run");
@@ -176,7 +191,7 @@ test("tool_gating.env.sh: project memory alone comes flag by flag with no built-
 
 test("tool_gating.env.sh: planning without the front end is today's launch plus the gateway's planning tools", { skip: !haveBash && "no bash" }, () => {
   for (const setting of [{ GAS_PLANNING: "on" }, { GAS_PLAN_FIRST: "on" }]) {
-    const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${#AXIS_PERMISSION_PROMPT[@]}" "${AXIS_ISOLATION[@]}"', setting);
+    const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${#AXIS_PERMISSION_PROMPT[@]}" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", ...setting });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.trim().split("\n"), ["mcp__axis__run,mcp__axis__submit_plan,mcp__axis__ask_user", "0", "--bare"], JSON.stringify(setting));
   }

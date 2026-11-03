@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-// What a launch opens of Claude Code itself, beside the gateway's tools. Both
-// settings are off by default, and the launch is then what it always was:
+// What a launch opens of Claude Code itself, beside the gateway's tools. By
+// default the todo list, which runs, writes and sends nothing; none keeps the
+// launch --bare, as it was before:
 //
-//   GAS_HARNESS_TOOLS   none | bookkeeping | planning: Claude Code's own
-//                       TodoWrite (bookkeeping), and with planning also
+//   GAS_HARNESS_TOOLS   bookkeeping (default) | none | planning: Claude Code's
+//                       own TodoWrite (bookkeeping), and with planning also
 //                       AskUserQuestion, EnterPlanMode and ExitPlanMode, whose
 //                       answers come from GAS's approver through the unified
 //                       gateway's permission tool (gateway/planning.js).
@@ -14,7 +15,7 @@
 //                       planning list, which the gateway's strict modes let
 //                       through. None of them runs, writes or sends anything
 //                       outside the harness.
-//   GAS_PROJECT_MEMORY  off | on: the repository's CLAUDE.md, which the launcher
+//   GAS_PROJECT_MEMORY  off (default) | on: the repository's CLAUDE.md, which the launcher
 //                       reads from the work's pinned commit and screens, in the
 //                       system prompt (shared/project_memory.js). Claude Code's
 //                       own loader stays off.
@@ -40,9 +41,9 @@ export const HARNESS_LAUNCH_VERSION = 1;
 export const MEMORY_STATES = Object.freeze(["loaded", "withheld", "unscreened", "refused", "absent"]);
 const PINNED_BY = new Set(["env", "work", "work_start"]);
 
-/** GAS_HARNESS_TOOLS: which of Claude Code's own tools a launch offers. */
+/** GAS_HARNESS_TOOLS: which of Claude Code's own tools a launch offers; the todo list by default. */
 export function harnessTools(env = {}) {
-  const mode = String(env.GAS_HARNESS_TOOLS ?? "").trim() || "none";
+  const mode = String(env.GAS_HARNESS_TOOLS ?? "").trim() || "bookkeeping";
   if (!HARNESS_TOOL_MODES.includes(mode)) {
     throw new Error(`GAS_HARNESS_TOOLS must be none, bookkeeping or planning, got ${mode}`);
   }
@@ -58,7 +59,7 @@ export function projectMemoryMode(env = {}) {
   return mode;
 }
 
-/** True when the launch opens anything; false keeps today's launch. */
+/** True when the launch opens anything; false keeps it --bare. */
 export function launchOpens(env = {}) {
   return harnessTools(env).tools.length > 0 || projectMemoryMode(env) === "on";
 }

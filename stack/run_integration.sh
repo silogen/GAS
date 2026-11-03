@@ -301,8 +301,8 @@ EOF
       if grep -E '"type":"tool_use"' "$ART/claude_cc.out" 2>/dev/null | grep -q 'mcp__axis__run' \
          && grep -q "$(hostname)" "$ART/claude_cc.out" 2>/dev/null; then CC_TOOL=1; fi
       check "[functional] model emitted mcp__axis__run -> real sandbox output" "[ $CC_TOOL -ge 1 ]"
-      check "[mid-task] stream-json deny-list: every tool_use is mcp__axis__run" \
-        "python3 '$HERE/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed mcp__axis__run"
+      check "[mid-task] stream-json deny-list: every tool_use is one the launch offered" \
+        "python3 '$HERE/scripts/check_stream_json_gating.py' '$ART/claude_cc.out' --allowed '$AXIS_ALLOWED_TOOLS' --neutral '$AXIS_HARNESS_TOOLS'"
       log "NOTE: functional tool emission depends on the 7B's tool-calling ability"
       fi
     fi
