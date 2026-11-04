@@ -387,7 +387,9 @@ Observation, not a grant. Emitted when omit-`AXIS_LEASE_ID` start sees at
 least one resumable root for this identity in the ledger (or wallet last-N).
 The start then refuses `resume_unresolved` and names those roots. Empty
 wallet on the same ledger still refuses. A different db, or a different
-user/tenant/workspace, mints.
+user/tenant/workspace, mints. At a session door the start's answer names
+them too (`unbound`), and the user's new work there (`new_work`, this
+start's `AXIS_NEW_WORK`) mints without an offer.
 
 ```json
 {

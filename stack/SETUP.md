@@ -249,7 +249,17 @@ account as verified (`identity.user_source=kernel`, `identity.uid`,
 `principal_uid`). Until then it runs nothing. One gateway is one session: a
 second account is refused and recorded, and so are root and `gas` itself.
 `AXIS_USER=--desk-user` in `gateway.env` names the one account that may start
-it. With `DEFENSECLAW_ROUTE=agent-gateway` the gateway passes that uid to
+it.
+
+Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
+is refused there as standing configuration). So while the ledger holds live
+work of yours, a start binds none: the door's answer names that work
+(`unbound`) and the session runs nothing. Start new work from the door, or
+name the root to resume as `AXIS_LEASE_ID` in `gateway.env`:
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
+``` With `DEFENSECLAW_ROUTE=agent-gateway` the gateway passes that uid to
 DefenseClaw as `acting_for`; DefenseClaw honours it only on a managed device
 whose signed policy lists `gas` as a trusted connector, and selects that
 person's profile (`DEFENSECLAW_HOOK_SOCKET`, README).

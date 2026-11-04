@@ -657,7 +657,8 @@ else
 fi)
   session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
               (group gas-session: log in again first; the gateway runs nothing until then,
-              and the session is the account the kernel names)
+              and the session is the account the kernel names; --new-work for new work
+              while the ledger holds live work of $DESK_USER's)
   /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it)
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify

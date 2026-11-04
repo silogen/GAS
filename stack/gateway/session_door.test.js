@@ -38,17 +38,20 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990 } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
   const refused = [];
+  const asks = [];
   let starts = 0;
   const door = createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: doorPath(dir), ...env }),
     identity,
-    start: async () => {
+    start: async (a) => {
       starts += 1;
+      asks.push(a);
+      return onStart ? onStart(a, identity) : undefined;
     },
     record: (r) => refused.push(r),
     readPeer: kernel.readPeer,
@@ -58,7 +61,11 @@ async function withDoor(fn, { env = {}, ownUid = 990 } = {}) {
   });
   await door.listen();
   try {
-    await fn({ door, identity, kernel, refused, starts: () => starts, ask: (start) => askSessionDoor(door.path, { start }) });
+    await fn({
+      door, identity, kernel, refused, asks,
+      starts: () => starts,
+      ask: (start, newWork = false) => askSessionDoor(door.path, { start, newWork }),
+    });
   } finally {
     await door.close();
     rmSync(dir, { recursive: true, force: true });
@@ -139,8 +146,8 @@ test("in the user layout the gateway's own account is the person who started it"
   }, { env: { GAS_LAYOUT: "user" }, ownUid: 1001 });
 });
 
-test("a start takes no arguments: what the session works on is the gateway's configuration", async () => {
-  await withDoor(async ({ door, kernel }) => {
+test("a start takes one field, new_work: which root to resume is the gateway's configuration", async () => {
+  await withDoor(async ({ door, kernel, asks }) => {
     kernel.set({ uid: 1001, pid: 7 });
     const post = (body) =>
       new Promise((resolve, reject) => {
@@ -153,10 +160,57 @@ test("a start takes no arguments: what the session works on is the gateway's con
         req.end(body);
       });
     assert.deepEqual(await post('{"lease_id":"someone-elses-root"}'), { status: 400, body: { error: "unknown_field" } });
+    assert.deepEqual(await post('{"new_work":"yes"}'), { status: 400, body: { error: "bad_body" } });
+    assert.deepEqual(await post("new work"), { status: 400, body: { error: "bad_body" } });
+    assert.deepEqual(await post("[]"), { status: 400, body: { error: "bad_body" } });
     assert.equal((await post("x".repeat(2048))).status, 413);
     assert.equal(door.isBound(), false);
     assert.equal((await post("{}")).status, 200);
+    assert.deepEqual(asks, [{ newWork: false, first: true }]);
+    assert.equal(door.askedNewWork(), false);
   });
+});
+
+test("new work is the start's own ask: a start that bound no work names the live work and binds new work when asked again; a session that has its work refuses it", async () => {
+  const live = { ok: false, code: "resume_unresolved", candidates: [{ lease_id: "R-old", campaign_id: "R-old" }] };
+  const onStart = ({ newWork }, identity) => {
+    if (identity.lineageBound) return { ok: true, minted: false };
+    if (!newWork) return live;
+    identity.bindLease({ lease_id: "R-new", parent_lease_id: null, lease_epoch: 1, campaign_id: "R-new" });
+    return { ok: true, minted: true };
+  };
+  await withDoor(async ({ door, kernel, asks, ask }) => {
+    kernel.set({ uid: 1001, pid: 8 });
+    let r = await ask(true);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.lease_id, null);
+    assert.deepEqual(r.body.unbound, { code: "resume_unresolved", candidates: ["R-old"] });
+    assert.deepEqual((await ask(false)).body.unbound, r.body.unbound, "and says so when asked how the session is");
+
+    kernel.set({ uid: 1002, pid: 9 });
+    assert.equal((await ask(true, true)).body.error, "session_belongs_to_another_user", "another uid cannot ask for it");
+
+    kernel.set({ uid: 1001, pid: 8 });
+    r = await ask(true, true);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.lease_id, "R-new");
+    assert.equal("unbound" in r.body, false);
+    assert.deepEqual(asks, [{ newWork: false, first: true }, { newWork: true, first: false }]);
+    assert.equal(door.askedNewWork(), false, "the start that bound the session did not ask for it");
+
+    assert.deepEqual(await ask(true, true), { status: 409, body: { error: "session_has_work", lease_id: "R-new" } });
+    assert.equal(asks.length, 2, "a refused ask starts nothing");
+    assert.equal((await ask(true)).status, 200, "without it, the same session again");
+  }, { onStart });
+
+  await withDoor(async ({ door, kernel, asks, ask }) => {
+    kernel.set({ uid: 1001, pid: 10 });
+    const r = await ask(true, true);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.lease_id, "R-new");
+    assert.equal(door.askedNewWork(), true, "the start that binds the session can ask for it");
+    assert.deepEqual(asks, [{ newWork: true, first: true }]);
+  }, { onStart });
 });
 
 test("the door is the gateway's own socket: 0600, or 0660 under GATEWAY_SESSION_DOOR_GID", { skip: process.platform === "win32" }, async () => {
@@ -293,6 +347,89 @@ test("the gateway runs nothing until the session's user is bound, then records t
   } finally {
     if (!closed) await gw.close();
     await new Promise((r) => gw.httpServer.close(() => r()));
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("beside live work of the user's the start binds none and names it; new work at the door mints a root the kernel's uid owns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-work-"));
+  const auditDb = join(dir, "audit.db");
+  const base = {
+    AUDIT_DB: auditDb,
+    GAS_POLICY_AUTHORITY: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "alice",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const open = [];
+  const gateway = (session, { door = true } = {}) => {
+    const kernel = fakeKernel();
+    kernel.set({ uid: 1001, gid: 1001, pid: 900 + open.length });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: session, ...(door ? { GATEWAY_SESSION_DOOR: doorPath(dir) } : {}) },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    return gw;
+  };
+  const shut = async (gw) => {
+    open.splice(open.indexOf(gw), 1);
+    await gw.close();
+  };
+  try {
+    // alice's earlier work, from before the door (an asserted user), still live.
+    const before = gateway("gw-before", { door: false });
+    await before.ensureSession();
+    const old = before.identity.lineage.lease_id;
+    assert.ok(old);
+    await shut(before);
+
+    const later = gateway("gw-later");
+    await later.door.listen();
+    let r = await askSessionDoor(later.door.path, { start: true });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.lease_id, null);
+    assert.deepEqual(r.body.unbound, { code: "resume_unresolved", candidates: [old] });
+    assert.equal((await later.runTool("echo hi")).ran, false, "and the session runs nothing");
+    r = await askSessionDoor(later.door.path, { start: true, newWork: true });
+    assert.equal(r.status, 200);
+    const root = r.body.lease_id;
+    assert.ok(root && root !== old);
+    assert.equal(r.body.campaign_id, root);
+    assert.equal("unbound" in r.body, false);
+    assert.equal((await later.runTool("echo hi")).ran, true, "it runs under the new root");
+    assert.equal((await askSessionDoor(later.door.path, { start: true, newWork: true })).body.error, "session_has_work");
+    await shut(later);
+
+    const fresh = gateway("gw-fresh");
+    await fresh.door.listen();
+    r = await askSessionDoor(fresh.door.path, { start: true, newWork: true });
+    assert.equal(r.status, 200);
+    const freshRoot = r.body.lease_id;
+    assert.ok(freshRoot && ![old, root].includes(freshRoot), "the start that binds the session can ask for it");
+    await shut(fresh);
+
+    const db = new Database(auditDb, { readonly: true });
+    const row = (id) => ({ ...db.prepare("SELECT parent_lease_id, principal_user, principal_uid, principal_source FROM leases WHERE lease_id = ?").get(id) });
+    assert.deepEqual(row(old), { parent_lease_id: null, principal_user: "alice", principal_uid: null, principal_source: null });
+    for (const id of [root, freshRoot]) {
+      assert.deepEqual(row(id), { parent_lease_id: null, principal_user: "alice", principal_uid: 1001, principal_source: "kernel" }, id);
+    }
+    const offers = (session) =>
+      db.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.lineage.resume_offer' AND json_extract(data, '$.identity.session') = ?").get(session).n;
+    assert.ok(offers("gw-later") >= 1);
+    assert.equal(offers("gw-fresh"), 0, "new work offers nothing to resume");
+    db.close();
+  } finally {
+    for (const gw of [...open]) await shut(gw).catch(() => {});
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     } catch (e) {

@@ -242,6 +242,19 @@ export function createUnifiedGateway({
   let lastMintedTurn = -1;
   let sessionStart = null; // memoized once-only session start promise
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
+  let lineageStart = null; // the work-root's last answer (commitLineageStart), for the door
+
+  // Bind the session's work-root. newWork is AXIS_NEW_WORK for this start only:
+  // the session door's ask, as the configuration cannot carry it.
+  function startLineage(newWork = false) {
+    const s = commitLineageStart(sink, { identity, env: newWork ? { ...env, AXIS_NEW_WORK: "1" } : env });
+    lineageStart = s;
+    if (s?.ok && typeof identity.rememberWallet === "function") {
+      identity.rememberWallet({ lease_id: identity.lineage.lease_id });
+    }
+    if (s?.ok) bindConversation();
+    return s;
+  }
 
   // Session start, parity with the stdio connector's ensureSessionStarted:
   //   (1) mint the work-root lease + remember it in the wallet;
@@ -262,13 +275,10 @@ export function createUnifiedGateway({
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         if (door) extra.session_door = { pid: door.startedBy().pid };
         // Bind first, then emit: session_start is the campaign bookend.
-        const s = commitLineageStart(sink, { identity, env });
+        const s = startLineage(door?.askedNewWork() === true);
         if (s && !s.ok) {
           identity.catalogAdmit = { skipped: true, reason: s.code || "unknown_lease", authorities: [] };
-        } else if (s?.ok && typeof identity.rememberWallet === "function") {
-          identity.rememberWallet({ lease_id: identity.lineage.lease_id });
         }
-        if (s?.ok) bindConversation();
         try {
           sink.emit(buildSessionStart(identity, extra));
         } catch (e) {
@@ -715,7 +725,12 @@ export function createUnifiedGateway({
       identity,
       env,
       log,
-      start: ensureSession,
+      // A later start that finds no work-root asks again, as a call would, with its own ask.
+      start: async ({ newWork = false, first = false } = {}) => {
+        await ensureSession();
+        if (!first && !identity.lineageBound) startLineage(newWork);
+        return lineageStart;
+      },
       onBound: (who) => infProxy.identity.adoptKernelUser(who),
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
@@ -796,13 +811,7 @@ export function createUnifiedGateway({
     // A start that did not bind is retried on the session, not only the call:
     // a call binds only itself, and the next call would see its root as a
     // resume candidate.
-    if (!identity.lineageBound) {
-      const s = commitLineageStart(sink, { identity, env });
-      if (s?.ok && typeof identity.rememberWallet === "function") {
-        identity.rememberWallet({ lease_id: identity.lineage.lease_id });
-      }
-      if (s?.ok) bindConversation();
-    }
+    if (!identity.lineageBound) startLineage();
     mintTurnIfNeeded(currentTurn);
     const turnLease = identity.turnLeaseId;
     const claim = claimedRawFor(authority, channelLeaseId);
