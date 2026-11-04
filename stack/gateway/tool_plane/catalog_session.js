@@ -16,6 +16,8 @@ import { callLayaLocal, layaSelectionFromEnv } from "../../shared/laya_selector.
 import { callLlmSelector } from "../../shared/llm_selector.js";
 import { assertReplayMatchesPrompt } from "../../shared/selector_replay.js";
 import { commitCatalogChildren } from "./broker.js";
+import { otelEnvelope } from "./otel.js";
+import { newSpanId } from "./trace.js";
 
 function flag(env, key) {
   const v = env?.[key];
@@ -73,6 +75,7 @@ function emitAdmit(sink, identity, {
   const event = {
     event: "axis.catalog.admit",
     time: Date.now() / 1000,
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
     identity: identity.identityBlock?.() || null,
     parent_lease_id,
     campaign_id: identity.lineage.campaign_id,

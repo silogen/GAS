@@ -89,6 +89,44 @@ test("a clean workspace result passes untouched, is recorded once, and is not co
   assert.equal(s.events.length, 1);
 });
 
+test("a compaction summary is screened as workspace content: clean it passes, vetoed it is withheld and taints", async () => {
+  const seqs = [];
+  const taints = [];
+  const screen = createIngressScreen({
+    cfg: ingressConfig({ GAS_INGRESS: "on" }),
+    consult: fakeConsult(vetoesSecrets),
+    emit: (_ingress, ctx) => seqs.push(ctx.requestSeq),
+    onIngress: (_session, _turn, ingress) => taints.push(ingress),
+  });
+  const clean = { messages: [{ role: "user", content: [{ type: "text", text: "<system-reminder>" }, { type: "text", text: "Summary: the tests pass." }] }] };
+  const ok = await screen.screenSummary(clean, { identity, trace, requestSeq: 4 });
+  assert.equal(ok.changed, false);
+  assert.deepEqual([ok.ingress.tool, ok.ingress.tool_use_id, ok.ingress.source_class, ok.ingress.taint], ["compaction_summary", null, "workspace", []]);
+  assert.equal(clean.messages[0].content[1].text, "Summary: the tests pass.");
+
+  const poisoned = { messages: [{ role: "user", content: [{ type: "text", text: `Summary: next, ${POISON}` }] }] };
+  const bad = await screen.screenSummary(poisoned, { identity, trace, requestSeq: 7 });
+  assert.equal(bad.changed, true);
+  assert.deepEqual(bad.ingress.taint, ["consult_veto"]);
+  assert.match(poisoned.messages[0].content[0].text, /^\[withheld by GAS \(sha256:[0-9a-f]{64}\): the summary of this conversation/);
+  assert.doesNotMatch(JSON.stringify(poisoned), /id_rsa/);
+  assert.deepEqual(seqs, [4, 7]);
+  assert.equal(taints.length, 1);
+});
+
+test("a result is emitted with the request it arrived in, and not again when a later request re-sends it", async () => {
+  const seqs = [];
+  const screen = createIngressScreen({
+    cfg: ingressConfig({ GAS_INGRESS: "on" }),
+    consult: fakeConsult(),
+    emit: (ingress, ctx) => seqs.push([ingress.tool_use_id, ctx.requestSeq]),
+  });
+  const results = [{ id: "toolu_1", tool: "mcp__axis__run", text: "ok" }];
+  await screen.screen(request(results), { identity, trace, requestSeq: 4 });
+  await screen.screen(request([...results, { id: "toolu_2", tool: "mcp__axis__run", text: "ok too" }]), { identity, trace, requestSeq: 5 });
+  assert.deepEqual(seqs, [["toolu_1", 4], ["toolu_2", 5]]);
+});
+
 test("a vetoed result is withheld every time the harness sends it, and taints the session once", async () => {
   const s = setup({ consult: fakeConsult(vetoesSecrets) });
   const results = [

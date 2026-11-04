@@ -8,7 +8,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { consultSummary, createPromptConsult } from "./admit_consult.js";
+import { applySessionDefault, consultSummary, createPromptConsult, sessionEnabled } from "./admit_consult.js";
 import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { classifyTurnEnvelope, decideBroker, heldLabels, mintedLabels } from "./catalog_admit.js";
 import { startFakeDefenseClaw } from "./testing/fake_defenseclaw.js";
@@ -32,6 +32,16 @@ async function withDc(fn, opts = {}) {
 test("off by default", () => {
   assert.equal(createPromptConsult({}), null);
   assert.throws(() => createPromptConsult({ DEFENSECLAW_CONSULT: "observe" }), /off\|enforce/);
+});
+
+test("DEFENSECLAW_SESSION: the unified gateway's default is on when DefenseClaw is consulted; a set value stands", () => {
+  const consulted = { DEFENSECLAW_CONSULT: "enforce" };
+  assert.equal(applySessionDefault(consulted), true);
+  assert.equal(sessionEnabled(consulted), true);
+  for (const env of [{}, { DEFENSECLAW_CONSULT: "off" }, { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_SESSION: "off" }]) {
+    assert.equal(applySessionDefault(env), false);
+    assert.equal(sessionEnabled(env), false);
+  }
 });
 
 test("the prompt is inspected as a message; a clean verdict leaves the admit alone", async () => {

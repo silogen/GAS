@@ -49,9 +49,15 @@ minted="$(node "$here/mint_child_lease.mjs" --with-envelope)"
 child="${minted%% *}"
 export AXIS_ENVELOPE="${minted#* }"
 
-# Fresh sub-session identity: do not inherit the parent's session id, and present
-# the minted child as a lookup (never a mint).
-unset AXIS_SESSION
+# Fresh sub-session identity: do not inherit the parent's session id, but name it
+# as AXIS_PARENT_SESSION (the session whose turn AXIS_PARENT_LEASE_ID is, unless
+# the caller names another), which the sub-session tells DefenseClaw as
+# parent_session_id; and present the minted child as a lookup (never a mint).
+parent_session="${AXIS_PARENT_SESSION:-${AXIS_SESSION:-}}"
+unset AXIS_SESSION AXIS_PARENT_SESSION
+if [ -n "$parent_session" ]; then
+  export AXIS_PARENT_SESSION="$parent_session"
+fi
 export AXIS_LEASE_ID="$child"
 if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
   export AXIS_TASK="$AXIS_SUBAGENT_TASK"

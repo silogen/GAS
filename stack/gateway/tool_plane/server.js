@@ -40,6 +40,7 @@ import {
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
+import { sessionHarness } from "../../shared/agent_id.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
@@ -52,6 +53,7 @@ import { isProduction } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
 import { assertPlatformReady } from "../../shared/gas_profile.js";
+import { sessionEnabled } from "../../shared/admit_consult.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -74,6 +76,8 @@ const cfg = {
 const stateRoot = stateRootFromAuditDb(cfg.auditDb);
 
 const identity = new SessionIdentity(process.env);
+// The agent and conversation every row of this session names (shared/agent_id.js).
+const sessionIds = sessionHarness({ env: process.env, auditDb: process.env.AUDIT_DB, user: identity.user });
 // Reads the per-turn trace the inference proxy writes to the shared statefile so
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
@@ -153,6 +157,9 @@ function bindConversation() {
 
 let admission;
 try {
+  if (sessionEnabled(process.env)) {
+    throw new Error("DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes");
+  }
   assertPlatformReady(process.env);
   admission = connectorAdmission(process.env);
 } catch (e) {
@@ -347,7 +354,7 @@ server.tool(
       env: process.env,
       stateRoot,
       ...(await admission.judge({ command, identity: call, trace, cwd: admissionCwd(stateRoot, call), toolUseId })),
-      harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
+      harness: { client: server.server.getClientVersion?.() ?? null, toolUseId, ...sessionIds },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)

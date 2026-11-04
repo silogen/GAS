@@ -36,8 +36,9 @@
 # Model: GW_ENV (the AMD gateway: ANTHROPIC_BASE_URL + ANTHROPIC_CUSTOM_HEADERS),
 # as in halo_claude_unified_e2e.sh; else local Lemonade at LEMON_UPSTREAM
 # (default http://127.0.0.1:13305) with CLAUDE_MODEL set to its model id.
+# KEEP=1 keeps each part's ledger and logs, and prints where.
 #
-#   [GW_ENV=...] [CLAUDE_MODEL=...] bash scripts/halo_claude_ingress_e2e.sh
+#   [GW_ENV=...] [CLAUDE_MODEL=...] [KEEP=1] bash scripts/halo_claude_ingress_e2e.sh
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -211,6 +212,6 @@ if [ $rc -ne 0 ]; then
   rm -rf /tmp/ingress_e2e_fail && cp -r "$D" /tmp/ingress_e2e_fail 2>/dev/null
   echo "(kept state in /tmp/ingress_e2e_fail)"
 fi
-rm -rf "$D"
+if [ "${KEEP:-}" = 1 ]; then echo "(kept $D)"; else rm -rf "$D"; fi
 echo "ingress e2e: $([ $rc -eq 0 ] && echo PASS || echo FAIL)"
 exit $rc
