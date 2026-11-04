@@ -158,8 +158,9 @@ export function digestOf(value) {
  *  except `memory`, which every admission cites (shared/harness_launch.js
  *  memoryEvidence): a digest, or null with the reason, so a record without it
  *  is one written before the field existed. `ingress` is the digests of the
- *  tool results that tainted the session; the newest 16 are cited. Do not
- *  invent skill / retrieve / attach / base_model. */
+ *  tool results that tainted the session; the newest 16 are cited. `skill` is
+ *  GAS's skill set, only when the launch had GAS_SKILLS on. Do not invent
+ *  retrieve / attach / base_model. */
 export function citeAdmissionEvidence({
   policyDigest = null,
   envelope = null,
@@ -167,6 +168,7 @@ export function citeAdmissionEvidence({
   harness = null,
   memory = { digest: null, reason: "no_launch_record" },
   plan = null,
+  skills = null,
   ingress = [],
 } = {}) {
   const out = [];
@@ -189,6 +191,12 @@ export function citeAdmissionEvidence({
   out.push(cited);
   // The approved plan the acting lease was minted for (an execution lease only).
   if (typeof plan === "string" && plan) out.push({ kind: EVIDENCE_KIND.plan, digest: plan });
+  // GAS's skill set, when the launch had GAS_SKILLS on (shared/harness_launch.js skillsEvidence).
+  if (skills) {
+    const skill = { kind: EVIDENCE_KIND.skill, digest: typeof skills.digest === "string" ? skills.digest : null };
+    if (skills.reason) skill.reason = String(skills.reason);
+    out.push(skill);
+  }
   for (const digest of Array.isArray(ingress) ? ingress.slice(-16) : []) {
     if (typeof digest === "string" && digest) out.push({ kind: EVIDENCE_KIND.ingress, digest });
   }

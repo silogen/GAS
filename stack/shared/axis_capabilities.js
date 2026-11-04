@@ -8,6 +8,8 @@
 // read-only paths and, outside ReadOnly, device nodes; writes, denies,
 // syscalls, limits and network stay with the envelope. A lease records the
 // names it was granted, and its policy is its envelope's policy plus those.
+// The file may also list capabilities every lease gets (every_lease: GAS's
+// pinned skill set, shared/skills.js); those add read-only paths only.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -63,25 +65,38 @@ export function capabilityDefinitions(doc) {
   return defs;
 }
 
+/** The capabilities every lease gets (every_lease): each defined, none with devices. Throws. */
+export function everyLeaseNames(doc, defs) {
+  const names = normalizeAxis(doc?.every_lease ?? []);
+  for (const name of names) {
+    const def = defs.get(name);
+    if (!def) throw new Error(`axis-capabilities every_lease: ${name} is not defined`);
+    if (def.devices.length > 0) throw new Error(`axis-capabilities every_lease: ${name} grants devices, which not every lease may have`);
+  }
+  return names;
+}
+
 /**
  * The capability definitions in `dir`, checked against their pin (the sibling
- * axis-capabilities.digest, required). { ok, reason, defs, digest }; a missing
- * file is ok with no definitions, so a platform without one grants none.
+ * axis-capabilities.digest, required). { ok, reason, defs, everyLease, digest };
+ * a missing file is ok with no definitions, so a platform without one grants none.
  */
 export function loadCapabilities(dir) {
   const path = capabilitiesPath(dir);
-  if (!existsSync(path)) return { ok: true, reason: "none", defs: new Map(), digest: null };
+  if (!existsSync(path)) return { ok: true, reason: "none", defs: new Map(), everyLease: [], digest: null };
   const actual = digestFile(path);
   const pin = productionAbortIfDigestMismatch({
     actualDigest: actual,
     expectedDigest: pinnedDigest(path.replace(/\.yaml$/, ".digest")),
     required: true,
   });
-  if (pin.abort) return { ok: false, reason: `capabilities_${pin.reason}`, defs: new Map(), digest: actual };
+  if (pin.abort) return { ok: false, reason: `capabilities_${pin.reason}`, defs: new Map(), everyLease: [], digest: actual };
   try {
-    return { ok: true, reason: "ok", defs: capabilityDefinitions(parseYaml(readFileSync(path, "utf8"))), digest: actual };
+    const doc = parseYaml(readFileSync(path, "utf8"));
+    const defs = capabilityDefinitions(doc);
+    return { ok: true, reason: "ok", defs, everyLease: everyLeaseNames(doc, defs), digest: actual };
   } catch (e) {
-    return { ok: false, reason: "capabilities_invalid", error: e.message, defs: new Map(), digest: actual };
+    return { ok: false, reason: "capabilities_invalid", error: e.message, defs: new Map(), everyLease: [], digest: actual };
   }
 }
 

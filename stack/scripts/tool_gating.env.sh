@@ -17,15 +17,25 @@ _AXIS_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck disable=SC2034
 AXIS_ALLOWED_TOOLS="${AXIS_ALLOWED_TOOLS:-mcp__axis__run}"
+_AXIS_GATING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Disallow every built-in that can touch the machine or spawn a subagent that
 # would bypass the connector. Keep in sync with claude_job.sh historically.
 # shellcheck disable=SC2034
 AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate}"
 
-# Known-good Claude Code pin (warn only — pin is not proof of gating).
+# Known-good Claude Code pin (warn only — pin is not proof of gating). The
+# same release is pinned in stack/harness/releases.json, where the gateway
+# places every model call by its release (shared/harness_release.js).
 # shellcheck disable=SC2034
 CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
+
+# No deferred tool loading, whatever the release. The gateway serves no tool
+# search, so a release that holds tools back until one would hide run from the
+# model: 2.1.316 does, and offers a stub for it (DeferredToolPlaceholder) that
+# --tools does not close. With this set, 2.1.316 offers run up front and no
+# stub, and 2.1.121 qualifies exactly as without it (Halo run 2).
+export ENABLE_TOOL_SEARCH=false
 
 # Claude Code's own tools a launch may offer besides the gateway's, nothing
 # that runs, writes or sends:
@@ -53,6 +63,12 @@ AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 # Whether this launch plans through GAS.
 axis_planning_on() {
   [ "${GAS_PLANNING:-off}" = on ] || [ "${GAS_PLAN_FIRST:-off}" = on ] || [ "${GAS_HARNESS_TOOLS:-bookkeeping}" = planning ]
+}
+
+# Whether this launch looks for GAS's skill set (stack/shared/skills.js):
+# GAS_SKILLS=on, or auto, the default, with a set named in GAS_SKILLS_DIR.
+axis_skills_on() {
+  [ "${GAS_SKILLS:-auto}" = on ] || { [ "${GAS_SKILLS:-auto}" = auto ] && [ -n "${GAS_SKILLS_DIR:-}" ]; }
 }
 
 # GAS_HARNESS_TOOLS (bookkeeping, the default, none or planning) sets
@@ -87,20 +103,57 @@ axis_harness_tools() {
   done
 }
 
+# GAS_HARNESS_PROMPT (gas, the default, minimal or native) sets
+# AXIS_HARNESS_PROMPT: the system prompt Claude Code gets
+# (stack/shared/harness_prompt.js). Any other value fails.
+axis_harness_prompt() {
+  case "${GAS_HARNESS_PROMPT:-gas}" in
+    minimal | native | gas) AXIS_HARNESS_PROMPT="${GAS_HARNESS_PROMPT:-gas}" ;;
+    *)
+      echo "[gating] FAIL: GAS_HARNESS_PROMPT must be minimal, native or gas, got ${GAS_HARNESS_PROMPT}" >&2
+      return 2
+      ;;
+  esac
+}
+
+# GAS's prompt for a launch here: the planned file (GAS_SYSTEM_PROMPT_FILE), or
+# the same text from harness_launch.mjs for a probe that has no plan.
+axis_gas_prompt() {
+  if [ -n "${GAS_SYSTEM_PROMPT_FILE:-}" ]; then
+    cat "$GAS_SYSTEM_PROMPT_FILE"
+  else
+    node "$_AXIS_GATING_DIR/harness_launch.mjs" prompt --cwd "$(pwd -P)"
+  fi
+}
+
 # How Claude Code is kept from settings, MCP servers and built-in tools the
 # launcher did not choose; call it in the directory Claude Code runs in.
-# --bare skips the PreToolUse hook and offers no built-in tool at all, so a
-# launch that passes anything of its own (CLAUDE_HOOK=log, the bookkeeping
-# tools, which the default launch offers, project memory) gets the same
-# isolation flag by flag, with --bare's system prompt (see claude_job.sh);
-# GAS_HARNESS_TOOLS=none with nothing else is --bare. Fails on a
-# GAS_HARNESS_TOOLS it does not know.
+# --bare skips the PreToolUse hook, offers no built-in tool at all and has its
+# own minimal system prompt, so a launch that passes anything of its own
+# (CLAUDE_HOOK=log, the bookkeeping tools, which the default launch offers,
+# project memory, GAS's skills, a system prompt other than the minimal one)
+# gets the same isolation flag by flag, with the prompt GAS_HARNESS_PROMPT
+# names: minimal, --bare's (see claude_job.sh); native, Claude Code's own; gas,
+# GAS's. GAS_HARNESS_TOOLS=none with nothing else is --bare. Fails on a
+# GAS_HARNESS_TOOLS or GAS_HARNESS_PROMPT it does not know.
 axis_isolation_flags() {
   axis_harness_tools || return 2
-  if [ "${CLAUDE_HOOK:-off}" = log ] || [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then
+  axis_harness_prompt || return 2
+  if [ "${CLAUDE_HOOK:-off}" = log ] || [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ] ||
+    axis_skills_on || [ "$AXIS_HARNESS_PROMPT" != minimal ]; then
     # shellcheck disable=SC2034
-    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS"
-      --system-prompt "$(printf 'CWD: %s\nDate: %s' "$(pwd -P)" "$(date +%F)")")
+    AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS")
+    case "$AXIS_HARNESS_PROMPT" in
+      minimal) AXIS_ISOLATION+=(--system-prompt "$(printf 'CWD: %s\nDate: %s' "$(pwd -P)" "$(date +%F)")") ;;
+      gas)
+        local text
+        text="$(axis_gas_prompt)" && [ -n "$text" ] || {
+          echo "[gating] FAIL: GAS_HARNESS_PROMPT=gas, and GAS's prompt cannot be read" >&2
+          return 2
+        }
+        AXIS_ISOLATION+=(--system-prompt "$text")
+        ;;
+    esac
   else
     # shellcheck disable=SC2034
     AXIS_ISOLATION=(--bare)
@@ -163,6 +216,10 @@ axis_product_launch_prep() {
 # planning's permission tool, and GAS_PROJECT_MEMORY, which harness_launch.mjs
 # reads and screens here, on the host, from the work's checkout (WORKDIR, else
 # this directory), and which goes into the argv the harness receipt covers.
+# GAS_HARNESS_PROMPT=gas passes GAS's prompt, planned here for the guest's
+# directory, and native none, so the guest runs Claude Code's own. The guest
+# image has no skills drive yet: GAS_SKILLS=on stops the launch, and a set
+# GAS_SKILLS=auto finds is recorded as refused (session_vm) and left out.
 # Memory plans the guest's conversation (work_conversation.mjs, unless
 # GAS_CONVERSATION=off): its directory beside the ledger keeps the work's pin,
 # and the guest runs under its id. Its transcript stays in the VM, so each
@@ -177,13 +234,16 @@ axis_guest_claude_argv() {
     return 2
   fi
   axis_harness_tools || return 2
-  local memory="" session="" timeout="" plan conv_dir="" launch
-  local -a isolation=(--bare)
-  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then
-    isolation=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS"
-      --system-prompt "$(printf 'CWD: %s\nDate: %s' "${HARNESS_CWD:-/home/harness}" "$(date +%F)")")
+  axis_harness_prompt || return 2
+  # GAS's skill set needs a skills drive in the guest image, which it does not
+  # have yet: a guest launch asking for it stops instead of starting without.
+  if [ "${GAS_SKILLS:-auto}" = on ]; then
+    echo "[gating] FAIL: GAS_SKILLS=on is a host launch for now; the guest image has no skills drive (HARNESS_IN_VM=0 keeps the harness on the host)" >&2
+    return 2
   fi
-  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ]; then
+  local memory="" session="" timeout="" plan conv_dir="" launch text="" f cwd="${HARNESS_CWD:-/home/harness}"
+  local -a isolation=(--bare)
+  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" != off ] || [ "$AXIS_HARNESS_PROMPT" != minimal ] || axis_skills_on; then
     if [ "${GAS_PROJECT_MEMORY:-off}" = on ] && [ "${GAS_CONVERSATION:-on}" != off ]; then
       plan="$(node "$_AXIS_SCRIPTS/work_conversation.mjs" plan)" || {
         echo "[gating] FAIL: cannot plan the guest's conversation (GAS_CONVERSATION=off skips it)" >&2
@@ -193,17 +253,34 @@ axis_guest_claude_argv() {
       session="$(eval "$plan"; printf '%s' "$GAS_HARNESS_CONVERSATION_ID")"
       export GAS_HARNESS_CONVERSATION_ID="$session"
     fi
-    launch="$(CLAUDE_CONFIG_DIR="$conv_dir" GAS_HARNESS_CONVERSATION_ID="$session" \
-      node "$_AXIS_SCRIPTS/harness_launch.mjs" plan --workdir "${WORKDIR:-$(pwd -P)}")" || {
-      echo "[gating] FAIL: cannot plan what the guest launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY)" >&2
+    launch="$(CLAUDE_CONFIG_DIR="$conv_dir" GAS_HARNESS_CONVERSATION_ID="$session" HARNESS_IN_VM=1 \
+      node "$_AXIS_SCRIPTS/harness_launch.mjs" plan --workdir "${WORKDIR:-$(pwd -P)}" --prompt-cwd "$cwd")" || {
+      echo "[gating] FAIL: cannot plan what the guest launch opens (GAS_HARNESS_TOOLS, GAS_PROJECT_MEMORY, GAS_HARNESS_PROMPT)" >&2
       return 2
     }
     GAS_PROJECT_MEMORY_FILE=""
+    GAS_SYSTEM_PROMPT_FILE=""
     eval "$launch"
-    if [ -n "$GAS_PROJECT_MEMORY_FILE" ]; then
-      memory="$(cat "$GAS_PROJECT_MEMORY_FILE")"
-      rm -rf "$(dirname "$GAS_PROJECT_MEMORY_FILE")"
-    fi
+    [ -n "$GAS_PROJECT_MEMORY_FILE" ] && memory="$(cat "$GAS_PROJECT_MEMORY_FILE")"
+    [ -n "$GAS_SYSTEM_PROMPT_FILE" ] && text="$(cat "$GAS_SYSTEM_PROMPT_FILE")"
+    for f in "$GAS_PROJECT_MEMORY_FILE" "$GAS_SYSTEM_PROMPT_FILE"; do
+      [ -n "$f" ] && rm -rf "$(dirname "$f")"
+    done
+  fi
+  # A host launch's isolation, flag by flag, with the prompt GAS_HARNESS_PROMPT
+  # names, in the guest's directory: native passes none, so Claude Code's own.
+  if [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ] || [ "$AXIS_HARNESS_PROMPT" != minimal ]; then
+    isolation=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS")
+    case "$AXIS_HARNESS_PROMPT" in
+      minimal) isolation+=(--system-prompt "$(printf 'CWD: %s\nDate: %s' "$cwd" "$(date +%F)")") ;;
+      gas)
+        [ -n "$text" ] || {
+          echo "[gating] FAIL: GAS_HARNESS_PROMPT=gas, and the plan gave no prompt for the guest" >&2
+          return 2
+        }
+        isolation+=(--system-prompt "$text")
+        ;;
+    esac
   fi
   axis_planning_on && timeout="${MCP_TOOL_TIMEOUT:-660000}"
   HARNESS_ARGV="$(python3 -c 'import json, sys

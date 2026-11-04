@@ -19,6 +19,16 @@
 //                       reads from the work's pinned commit and screens, in the
 //                       system prompt (shared/project_memory.js). Claude Code's
 //                       own loader stays off.
+//   GAS_HARNESS_PROMPT  gas (default) | minimal | native: the system prompt
+//                       (shared/harness_prompt.js); minimal is --bare's.
+//   GAS_SKILLS          auto (default) | on | off: GAS's pinned, screened skill
+//                       set, listed in the system prompt and read with run
+//                       (shared/skills.js); auto uses the set GAS_SKILLS_DIR
+//                       names, and none when it names none.
+//
+// The record also names the harness release when the launcher read it
+// (shared/harness_release.js), as the gateway checks each model call against
+// the releases GAS has qualified.
 //
 // The launcher records what it opened as GAS_HARNESS_LAUNCH (JSON), in the env
 // of a stdio connector or of the unified gateway it starts, and the gateway
@@ -31,7 +41,10 @@
 
 import { createHash } from "node:crypto";
 
+import { PROMPT_MODES, promptMode } from "./harness_prompt.js";
+import { RELEASE_STATUSES } from "./harness_release.js";
 import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
+import { SKILL_STATES, skillsConfig } from "./skills.js";
 
 export const HARNESS_TOOL_MODES = Object.freeze(["none", "bookkeeping", "planning"]);
 const MODE_TOOLS = Object.freeze({ none: [], bookkeeping: ["TodoWrite"], planning: [...HARNESS_BOOKKEEPING_TOOLS] });
@@ -61,10 +74,16 @@ export function projectMemoryMode(env = {}) {
 
 /** True when the launch opens anything; false keeps it --bare. */
 export function launchOpens(env = {}) {
-  return harnessTools(env).tools.length > 0 || projectMemoryMode(env) === "on";
+  return (
+    harnessTools(env).tools.length > 0 ||
+    projectMemoryMode(env) === "on" ||
+    promptMode(env) !== "minimal" ||
+    skillsConfig(env) !== null
+  );
 }
 
 const SHA256 = /^[0-9a-f]{64}$/;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const MAX_LIST = 32;
 
@@ -121,6 +140,40 @@ export function cleanHarnessLaunch(raw) {
       consult: consultBlock(m.consult),
     });
   }
+  const p = raw.prompt;
+  if (p && typeof p === "object") {
+    out.prompt = compact({
+      mode: PROMPT_MODES.includes(p.mode) ? p.mode : null,
+      version: num(p.version),
+      sha256: hex(p.sha256, SHA256),
+      bytes: num(p.bytes),
+    });
+  }
+  const s = raw.skills;
+  if (s && typeof s === "object") {
+    out.skills = compact({
+      state: SKILL_STATES.includes(s.state) ? s.state : "refused",
+      reason: str(s.reason, 160),
+      dir: str(s.dir, 512),
+      pinned: hex(s.pinned, DIGEST),
+      digest: hex(s.digest, DIGEST),
+      skills: Array.isArray(s.skills) ? s.skills.slice(0, MAX_LIST).map((n) => str(n, 64)).filter(Boolean) : null,
+      files: num(s.files),
+      sha256: hex(s.sha256, SHA256),
+      bytes: num(s.bytes),
+      path: str(s.path, 512),
+      flagged: Array.isArray(s.flagged) ? s.flagged.slice(0, 8).map((f) => str(f, 512)).filter(Boolean) : null,
+      consult: consultBlock(s.consult),
+    });
+  }
+  const h = raw.harness;
+  if (h && typeof h === "object") {
+    out.harness = compact({
+      name: str(h.name, 64),
+      version: str(h.version, 32),
+      release: RELEASE_STATUSES.includes(h.release) ? h.release : null,
+    });
+  }
   return out;
 }
 
@@ -155,6 +208,19 @@ export function memoryEvidence(launch) {
   if (!m) return { digest: NO_MEMORY_DIGEST, reason: "off" };
   if (m.state !== "loaded") return { digest: NO_MEMORY_DIGEST, reason: m.state };
   return m.sha256 ? { digest: `sha256:${m.sha256}`, reason: null } : { digest: null, reason: "loaded_without_digest" };
+}
+
+/**
+ * The skill set in force, as every admission cites it (admission.evidence kind
+ * skill) when the launch looked for GAS's skill set: the sha256 of the list passed; the
+ * digest of no bytes, with the set's state, when it passed none. null when
+ * the launch record has no skills, so the citation is left out.
+ */
+export function skillsEvidence(launch) {
+  const s = launch?.skills;
+  if (!s) return null;
+  if (s.state !== "loaded") return { digest: NO_MEMORY_DIGEST, reason: s.state };
+  return s.sha256 ? { digest: `sha256:${s.sha256}`, reason: null } : { digest: null, reason: "loaded_without_digest" };
 }
 
 /**

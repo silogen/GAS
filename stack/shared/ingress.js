@@ -158,6 +158,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
+    ungovernedTools: ungoverned,
     stripUngoverned: ungoverned === "strip",
     stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
     refuseUngoverned: ungoverned === "refuse",

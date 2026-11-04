@@ -74,6 +74,7 @@ import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
 import { harnessLaunchFromEnv, projectMemoryTaint } from "../shared/harness_launch.js";
 import { unrecordedMemory } from "../shared/project_memory.js";
+import { unrecordedSkills } from "../shared/skills.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
@@ -790,14 +791,20 @@ export function createUnifiedGateway({
   // unreviewed. Each block once, once its taint is recorded: until then the
   // request is refused, and the next one tries again.
   const recordedMemory = harnessLaunch?.project_memory?.state === "loaded" ? harnessLaunch.project_memory : null;
+  // The same for a GAS skills list (shared/skills.js) the record does not account for.
+  const recordedSkills = harnessLaunch?.skills?.state === "loaded" ? harnessLaunch.skills : null;
   const memoryBlocksSeen = new Set();
   function checkSystemMemory(_session, turn, texts) {
-    for (const digest of unrecordedMemory(texts, recordedMemory)) {
+    const unrecorded = [
+      ...unrecordedMemory(texts, recordedMemory).map((digest) => ({ digest, reason: "project_memory_unrecorded", source_class: "project_memory" })),
+      ...unrecordedSkills(texts, recordedSkills).map((digest) => ({ digest, reason: "skills_unrecorded", source_class: "skills" })),
+    ];
+    for (const { digest, reason, source_class } of unrecorded) {
       if (memoryBlocksSeen.has(digest)) continue;
       taintSession(identity.session, turn, {
-        taint: ["project_memory_unrecorded"],
+        taint: [reason],
         tool: null,
-        source_class: "project_memory",
+        source_class,
         digest,
         withheld: false,
         consult: null,
