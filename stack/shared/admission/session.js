@@ -4,14 +4,15 @@
 
 // A GAS session as DefenseClaw sees it, with DEFENSECLAW_SESSION=on.
 //
-// Off (the default), GAS asks DefenseClaw about each command and each text on
-// its own. On, it also tells DefenseClaw how the session unfolds, under the GAS
-// session id on the Claude Code hook route: SessionStart, each turn's end
-// (Stop), how each run call ended, and SessionEnd. The turn's prompt is its
-// UserPromptSubmit (shared/admit_consult.js). DefenseClaw 1.x holds a run's
-// PreToolUse as a pending proposal until a PostToolUse for the same
-// tool_use_id says the call ran, and only such calls count as the first step
-// of its tool-call chains. The flag exists to measure what that adds.
+// Off, GAS asks DefenseClaw about each command and each text on its own. On
+// (the unified gateway's default when DefenseClaw is consulted), it also tells
+// DefenseClaw how the session unfolds, under the GAS session id on the Claude
+// Code hook route: SessionStart, each turn's end (Stop), how each run call
+// ended, and SessionEnd. The turn's prompt is its UserPromptSubmit
+// (shared/admit_consult.js), which DefenseClaw 1.0.6 also gives its tool judge
+// as the user's request. DefenseClaw 1.x holds a run's PreToolUse as a pending
+// proposal until a PostToolUse for the same tool_use_id says the call ran, and
+// only such calls count as the first step of its tool-call chains.
 //
 // A run is reported only when DefenseClaw judged it (GAS_POLICY_AUTHORITY=
 // defenseclaw): otherwise there is no proposal to resolve. By how it ended:

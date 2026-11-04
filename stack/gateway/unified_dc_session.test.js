@@ -104,6 +104,16 @@ test("flag off: DefenseClaw gets each run's PreToolUse and nothing else, so the 
   });
 });
 
+test("flag unset: with DefenseClaw consulted, the unified gateway reports the session", async () => {
+  await withGateway({ session: undefined }, async ({ gw, dc, env }) => {
+    await gw.runTool(DOWNLOAD);
+    assert.equal(env.DEFENSECLAW_SESSION, "on");
+    assert.deepEqual(dc.hookEvents(), ["SessionStart", "PreToolUse", "PostToolUse"]);
+    assert.equal(ledger(env, "axis.session_start")[0].defenseclaw_session, "on");
+    for (const r of dc.requests) assert.equal(r.headers["x-defenseclaw-session-id"], "gw-dc-session");
+  });
+});
+
 test("flag on: the download is confirmed by its report, running it raises the chain, and the session is tainted", async () => {
   await withGateway({ session: "on" }, async ({ gw, dc, env }) => {
     const first = await gw.runTool(DOWNLOAD);

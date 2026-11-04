@@ -31,13 +31,25 @@ import { isProduction } from "./gas_profile.js";
 export const CONSULT_MODES = Object.freeze(["off", "enforce"]);
 export const SESSION_MODES = Object.freeze(["off", "on"]);
 
-/** DEFENSECLAW_SESSION (off|on, off by default): whether GAS tells DefenseClaw
- *  how the session unfolds (shared/admission/session.js) or, as before, asks
- *  about each command and text on its own. */
+/** DEFENSECLAW_SESSION (off|on, off when unset here; the unified gateway sets
+ *  it with applySessionDefault): whether GAS tells DefenseClaw how the session
+ *  unfolds (shared/admission/session.js) or, as before, asks about each command
+ *  and text on its own. */
 export function sessionEnabled(env = {}) {
   const mode = String(env.DEFENSECLAW_SESSION || "off").trim() || "off";
   if (!SESSION_MODES.includes(mode)) throw new Error(`DEFENSECLAW_SESSION must be off|on, got ${mode}`);
   return mode === "on";
+}
+
+/** The unified gateway's default: DEFENSECLAW_SESSION=on when it is unset and
+ *  DefenseClaw is consulted (DEFENSECLAW_CONSULT=enforce). The session's events
+ *  come from both planes, so the standalone planes keep it off. Mutates `env`;
+ *  true when it set the flag. */
+export function applySessionDefault(env) {
+  if (!env || String(env.DEFENSECLAW_SESSION || "").trim()) return false;
+  if (consultConfig(env).mode !== "enforce") return false;
+  env.DEFENSECLAW_SESSION = "on";
+  return true;
 }
 
 export function consultConfig(env = {}) {

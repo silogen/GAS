@@ -84,7 +84,7 @@ import {
   taintReasons,
   withheldNotice,
 } from "../shared/ingress.js";
-import { consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
+import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "../shared/envelope_policy.js";
@@ -126,6 +126,8 @@ export function createUnifiedGateway({
   leaseCgroups = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
+  // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
+  applySessionDefault(env);
   assertProductionReady(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
