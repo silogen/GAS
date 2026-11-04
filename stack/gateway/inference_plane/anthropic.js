@@ -89,7 +89,9 @@ export function extractRequest(body) {
  *  The trace model groups one user prompt with all the LLM/tool calls it
  *  triggers until the next user prompt. The proxy uses this to mint a new trace
  *  only on a real user turn. Heuristic on the Anthropic Messages shape:
- *    - the LAST message must have role "user";
+ *    - the last message that is not a system one must have role "user" (on
+ *      some models Claude Code 2.1.317 sends its harness reminders as a
+ *      system message after the user's);
  *    - and it must NOT be a tool_result continuation (content contains a
  *      tool_result block), which is how Claude Code feeds a tool's output back.
  *  Robust to string content (always a human turn) and missing/garbled bodies
@@ -97,7 +99,10 @@ export function extractRequest(body) {
 export function isNewUserTurn(body) {
   const msgs = body?.messages;
   if (!Array.isArray(msgs) || msgs.length === 0) return true;
-  const last = msgs[msgs.length - 1];
+  let i = msgs.length - 1;
+  while (i >= 0 && (msgs[i]?.role === "system" || msgs[i]?.role === "developer")) i -= 1;
+  if (i < 0) return true;
+  const last = msgs[i];
   if (!last || last.role !== "user") return false;
   const content = last.content;
   if (typeof content === "string") return true;

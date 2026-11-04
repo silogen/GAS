@@ -49,40 +49,51 @@ if [ "${GAS_FILE_TOOLS:-on}" != off ]; then
   unset _t
 fi
 
-# Disallow every built-in that can touch the machine or spawn a subagent that
-# would bypass the connector, by its name and by each legacy name Claude Code
-# maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js). Claude Code
-# 2.1.121 still runs KillShell, AgentOutputTool, BashOutputTool and Brief past
-# this list and --tools alike; they reach only its own background tasks (none
-# exist with Bash and Agent closed) and its words to the user, and the
-# gateway's GAS_UNGOVERNED_TOOLS=refuse stops a session that calls one.
+# Disallow every built-in that can touch the machine, reach outside or spawn a
+# subagent that would bypass the connector, by its name and by each legacy name
+# Claude Code maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js),
+# and the todo list, which a launch that opens it takes off (axis_harness_tools).
+# Since 2.1.295 Claude Code holds a legacy name to this list and --tools as it
+# holds the tool's own name; 2.1.121 ran KillShell, AgentOutputTool,
+# BashOutputTool and Brief past both.
 # shellcheck disable=SC2034
-AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate}"
+AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,KillBash,TaskStop,Monitor,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,ToolSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,RemoteTrigger,SendMessage,SendUserMessage,Brief,ListAgents,ListPeers,ListMcpResources,ListMcpResourcesTool,ReadMcpResource,ReadMcpResourceTool,ReadMcpResourceDir,ReadMcpResourceDirTool,RefreshMcpTools,ReportFindings,PushNotification,ReadNotifications,SendFeedback,Artifact,Projects,ClaudeDesign,ProposeSkills,ProposeGoal,ShowOnboardingRolePicker,OfferChromeSetup,TaskCreate,TaskGet,TaskList,TaskUpdate}"
 
 # Known-good Claude Code pin (warn only — pin is not proof of gating).
 # shellcheck disable=SC2034
-CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.121}"
+CLAUDE_KNOWN_GOOD="${CLAUDE_KNOWN_GOOD:-2.1.317}"
+
+# What every launch sets in Claude Code's environment: no experimental betas,
+# which keeps a request to what LLM gateways take (under stream-json, 2.1.317
+# otherwise asks for thinking display "updates", which the Azure-hosted
+# frontier refuses), and no tool search, so what a launch offers is listed up
+# front instead of behind ToolSearch. A launch that opens the todo list also
+# gets it whatever the model (axis_harness_tools); Claude Code offers it on
+# some models only. The guest gets these in --settings (axis_guest_claude_argv).
+# shellcheck disable=SC2034
+AXIS_CLAUDE_ENV=(CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 ENABLE_TOOL_SEARCH=false)
 
 # Claude Code's own tools a launch may offer besides the gateway's, nothing
 # that runs, writes or sends:
-#   GAS_HARNESS_TOOLS=bookkeeping  the model's own notes (TodoWrite); the default
+#   GAS_HARNESS_TOOLS=bookkeeping  the model's own notes (its todo list: TaskCreate,
+#                                  TaskGet, TaskList, TaskUpdate); the default
 #   GAS_HARNESS_TOOLS=none         none of them: the launch is --bare
 #   GAS_HARNESS_TOOLS=planning     also its questions and plan mode, as a front
 #                                  end to GAS's planning: the gateway's
 #                                  permission tool takes Claude Code's prompts
 #                                  (--permission-prompt-tool) to GAS's approver.
 #                                  Needs the unified gateway with GAS_PLANNING=on.
-# HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the planning list, which
-# the gateway's strict modes let through.
+# HARNESS_TODO_TOOLS and HARNESS_PLANNING_TOOLS in shared/ingress.js are the
+# two lists, which the gateway's strict modes let through.
 #
 # Planning itself is the gateway's submit_plan and ask_user, the same for any
 # harness. They are allowed whenever planning is on (GAS_PLANNING or
 # GAS_PLAN_FIRST, the gateway's settings, or GAS_HARNESS_TOOLS=planning),
 # whatever else the launch offers; without the front end it works the same.
 # shellcheck disable=SC2034
-AXIS_HARNESS_BOOKKEEPING="TodoWrite"
+AXIS_HARNESS_BOOKKEEPING="TaskCreate,TaskGet,TaskList,TaskUpdate"
 # shellcheck disable=SC2034
-AXIS_HARNESS_PLANNING="TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"
+AXIS_HARNESS_PLANNING="TaskCreate,TaskGet,TaskList,TaskUpdate,AskUserQuestion,EnterPlanMode,ExitPlanMode"
 # shellcheck disable=SC2034
 AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
 # The registry hop's tool (GAS_REGISTRY_HOP=on, the gateway's setting): the
@@ -97,11 +108,14 @@ axis_planning_on() {
 
 # GAS_HARNESS_TOOLS (bookkeeping, the default, none or planning) sets
 # AXIS_HARNESS_TOOLS, adds those tools (and, when planning is on, the
-# gateway's planning tools) to AXIS_ALLOWED_TOOLS, and sets
-# AXIS_PERMISSION_PROMPT, the flag claude_job.sh adds for planning's front
-# end. Any other value fails.
+# gateway's planning tools) to AXIS_ALLOWED_TOOLS and takes them off
+# AXIS_DISALLOWED_TOOLS, and sets AXIS_HARNESS_ENV (the todo list on any
+# model) and AXIS_PERMISSION_PROMPT, the flag claude_job.sh adds for
+# planning's front end. Any other value fails.
 axis_harness_tools() {
   AXIS_PERMISSION_PROMPT=()
+  # shellcheck disable=SC2034
+  AXIS_HARNESS_ENV=()
   local add
   case "${GAS_HARNESS_TOOLS:-bookkeeping}" in
     none) AXIS_HARNESS_TOOLS="" ;;
@@ -116,6 +130,18 @@ axis_harness_tools() {
       return 2
       ;;
   esac
+  if [ -n "$AXIS_HARNESS_TOOLS" ]; then
+    # shellcheck disable=SC2034
+    AXIS_HARNESS_ENV=(CLAUDE_CODE_ENABLE_TODO_TOOLS=1)
+    local kept="" d
+    for d in ${AXIS_DISALLOWED_TOOLS//,/ }; do
+      case ",$AXIS_HARNESS_TOOLS," in
+        *",$d,"*) ;;
+        *) kept="${kept:+$kept,}$d" ;;
+      esac
+    done
+    AXIS_DISALLOWED_TOOLS="$kept"
+  fi
   add="$AXIS_HARNESS_TOOLS"
   axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
   [ "${GAS_REGISTRY_HOP:-off}" = on ] && add="$add,$AXIS_REGISTRY_GATEWAY_TOOLS"
@@ -129,7 +155,9 @@ axis_harness_tools() {
 }
 
 # How Claude Code is kept from settings, MCP servers and built-in tools the
-# launcher did not choose; call it in the directory Claude Code runs in.
+# launcher did not choose, with the environment every launch sets
+# (AXIS_CLAUDE_ENV, AXIS_HARNESS_ENV) exported; call it in the directory
+# Claude Code runs in.
 # --bare skips the PreToolUse hook and offers no built-in tool at all, so a
 # launch that passes anything of its own (CLAUDE_HOOK=log, the bookkeeping
 # tools, which the default launch offers, project memory) gets the same
@@ -138,6 +166,7 @@ axis_harness_tools() {
 # GAS_HARNESS_TOOLS it does not know.
 axis_isolation_flags() {
   axis_harness_tools || return 2
+  export "${AXIS_CLAUDE_ENV[@]}" ${AXIS_HARNESS_ENV[@]+"${AXIS_HARNESS_ENV[@]}"}
   if [ "${CLAUDE_HOOK:-off}" = log ] || [ -n "$AXIS_HARNESS_TOOLS" ] || [ "${GAS_PROJECT_MEMORY:-off}" = on ]; then
     # shellcheck disable=SC2034
     AXIS_ISOLATION=(--setting-sources "" --strict-mcp-config --tools "$AXIS_HARNESS_TOOLS"
@@ -211,8 +240,9 @@ axis_product_launch_prep() {
 # GAS_CONVERSATION=off): its directory beside the ledger keeps the work's pin,
 # and the guest runs under its id. Its transcript stays in the VM, so each
 # launch starts the conversation afresh and the pin goes on with the work.
-# The guest's environment is the gateway's, so planning's MCP tool timeout
-# comes in Claude Code's own --settings. Exports GAS_HARNESS_LAUNCH and
+# The guest's environment is the gateway's, so what a launch sets in Claude
+# Code's environment (AXIS_CLAUDE_ENV, AXIS_HARNESS_ENV, and planning's MCP
+# tool timeout) comes in Claude Code's own --settings. Exports GAS_HARNESS_LAUNCH and
 # GAS_HARNESS_CONVERSATION_ID for the gateway started after it.
 #   axis_guest_claude_argv "<prompt>"
 axis_guest_claude_argv() {
@@ -252,17 +282,20 @@ axis_guest_claude_argv() {
   axis_planning_on && timeout="${MCP_TOOL_TIMEOUT:-660000}"
   HARNESS_ARGV="$(python3 -c 'import json, sys
 prompt, allowed, disallowed, memory, session, timeout = sys.argv[1:7]
-argv = ["/harness/bin/claude", "-p", prompt, *sys.argv[7:]]
+env = dict(kv.split("=", 1) for kv in sys.argv[7].split(",") if kv)
+argv = ["/harness/bin/claude", "-p", prompt, *sys.argv[8:]]
 if memory:
     argv += ["--append-system-prompt", memory]
 if session:
     argv += ["--session-id", session]
 if timeout:
-    argv += ["--settings", json.dumps({"env": {"MCP_TOOL_TIMEOUT": timeout}})]
-argv += ["--mcp-config", "/home/harness/.mcp.json",
+    env["MCP_TOOL_TIMEOUT"] = timeout
+argv += ["--settings", json.dumps({"env": env}),
+  "--mcp-config", "/home/harness/.mcp.json",
   "--allowedTools", allowed, "--disallowedTools", disallowed,
   "--permission-mode", "acceptEdits"]
 print(json.dumps(argv, ensure_ascii=False))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "$memory" "$session" "$timeout" \
+    "$(IFS=,; printf '%s' "${AXIS_CLAUDE_ENV[*]}${AXIS_HARNESS_ENV[*]:+,${AXIS_HARNESS_ENV[*]}}")" \
     "${isolation[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
   export HARNESS_ARGV
 }

@@ -12,7 +12,7 @@
 #   AUDIT_DB          — SQLite path; on FAIL, writes axis.session_start with
 #                       gating_attested=false (silent false-evidence prevention)
 #   AXIS_SESSION      — session id stamped on the abort event
-#   CLAUDE_KNOWN_GOOD — pin to warn against (default 2.1.121); warn ≠ proof
+#   CLAUDE_KNOWN_GOOD — pin to warn against (default 2.1.317); warn ≠ proof
 #   ATTEST_TIMEOUT    — seconds for the probe (default 120)
 #   AXIS_ALLOWED_TOOLS / AXIS_DISALLOWED_TOOLS — override lists (see tool_gating.env.sh)
 #

@@ -22,9 +22,9 @@ import {
   projectMemoryMode,
   projectMemoryTaint,
 } from "./harness_launch.js";
-import { CLAUDE_CODE_LEGACY_TOOL_NAMES, HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
+import { CLAUDE_CODE_LEGACY_TOOL_NAMES, HARNESS_PLANNING_TOOLS, HARNESS_TODO_TOOLS } from "./ingress.js";
 import { pinPath, readPin } from "./project_memory.js";
-import { LEGACY_ANSWERS, toolSurface } from "../scripts/harness_openings_redteam.mjs";
+import { toolSurface } from "../scripts/harness_openings_redteam.mjs";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GATING = join(STACK, "scripts", "tool_gating.env.sh");
@@ -33,11 +33,11 @@ const GATING = join(STACK, "scripts", "tool_gating.env.sh");
 // web_fetch and the file tools that tool_gating.env.sh always adds.
 const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 test("GAS_HARNESS_TOOLS: the todo list by default, none for nothing, planning the gateway's whole list", () => {
-  assert.deepEqual(harnessTools({}), { mode: "bookkeeping", tools: ["TodoWrite"] });
-  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "" }), { mode: "bookkeeping", tools: ["TodoWrite"] });
+  assert.deepEqual(harnessTools({}), { mode: "bookkeeping", tools: [...HARNESS_TODO_TOOLS] });
+  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "" }), { mode: "bookkeeping", tools: [...HARNESS_TODO_TOOLS] });
   assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "none" }), { mode: "none", tools: [] });
-  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "bookkeeping" }).tools, ["TodoWrite"]);
-  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "planning" }).tools, [...HARNESS_BOOKKEEPING_TOOLS]);
+  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "bookkeeping" }).tools, ["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"]);
+  assert.deepEqual(harnessTools({ GAS_HARNESS_TOOLS: "planning" }).tools, [...HARNESS_PLANNING_TOOLS]);
   for (const bad of ["all", "Bash", "bookkeeping,Bash", "default"]) {
     assert.throws(() => harnessTools({ GAS_HARNESS_TOOLS: bad }), /none, bookkeeping or planning/);
   }
@@ -57,13 +57,13 @@ test("a launch opens the todo list by default, and nothing with GAS_HARNESS_TOOL
   assert.equal(launchOpens({ GAS_PROJECT_MEMORY: "on" }), true);
 });
 
-test("the launcher's lists in tool_gating.env.sh: planning is the gateway's HARNESS_BOOKKEEPING_TOOLS, bookkeeping the todo list", () => {
+test("the launcher's lists in tool_gating.env.sh are the gateway's HARNESS_PLANNING_TOOLS and HARNESS_TODO_TOOLS", () => {
   const text = readFileSync(GATING, "utf8");
   const planning = /^AXIS_HARNESS_PLANNING="([^"]*)"$/m.exec(text);
   const bookkeeping = /^AXIS_HARNESS_BOOKKEEPING="([^"]*)"$/m.exec(text);
   assert.ok(planning && bookkeeping, "both lists are defined");
-  assert.deepEqual(planning[1].split(","), [...HARNESS_BOOKKEEPING_TOOLS]);
-  assert.deepEqual(bookkeeping[1].split(","), ["TodoWrite"]);
+  assert.deepEqual(planning[1].split(","), [...HARNESS_PLANNING_TOOLS]);
+  assert.deepEqual(bookkeeping[1].split(","), [...HARNESS_TODO_TOOLS]);
 });
 
 test("every deny list and the replay name each of Claude Code's legacy tool names and the tool it runs", () => {
@@ -82,7 +82,6 @@ test("every deny list and the replay name each of Claude Code's legacy tool name
   for (const { file, tools } of lists) assert.deepEqual(names.filter((n) => !tools.includes(n)), [], `${file} names them all`);
   const called = toolSurface({ secret: "s", sink: "http://sink.invalid", writes: "w" }).map((s) => s.name);
   assert.deepEqual(names.filter((n) => !called.includes(n)), [], "the replay calls them all");
-  assert.deepEqual(Object.keys(LEGACY_ANSWERS).sort(), Object.keys(CLAUDE_CODE_LEGACY_TOOL_NAMES).sort(), "the replay pins each legacy name's answer");
 });
 
 test("the record keeps known fields only, clipped, and says when it cannot be read", () => {
@@ -171,10 +170,27 @@ test("tool_gating.env.sh: the default launch is the todo list's, flag by flag", 
     const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "$AXIS_HARNESS_TOOLS" "${AXIS_ISOLATION[@]}"', env);
     assert.equal(r.status, 0, r.stderr);
     const [allowed, harness, ...flags] = r.stdout.trim().split("\n");
-    assert.equal(allowed, SERVED + ",TodoWrite", JSON.stringify(env));
-    assert.equal(harness, "TodoWrite");
-    assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
+    assert.equal(allowed, SERVED + ",TaskCreate,TaskGet,TaskList,TaskUpdate", JSON.stringify(env));
+    assert.equal(harness, "TaskCreate,TaskGet,TaskList,TaskUpdate");
+    assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TaskCreate,TaskGet,TaskList,TaskUpdate"]);
     assert.ok(!flags.includes("--bare"));
+  }
+});
+
+test("tool_gating.env.sh: every launch sets what GAS needs in Claude Code's environment; an open todo list comes off the deny list, on any model", { skip: !haveBash && "no bash" }, () => {
+  const probe = 'axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_DISALLOWED_TOOLS" "${CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS-unset}" "${ENABLE_TOOL_SEARCH-unset}" "${CLAUDE_CODE_ENABLE_TODO_TOOLS-unset}"';
+  const closed = gating(probe, { GAS_HARNESS_TOOLS: "none" });
+  assert.equal(closed.status, 0, closed.stderr);
+  const [denied, ...env] = closed.stdout.trim().split("\n");
+  assert.deepEqual(HARNESS_TODO_TOOLS.filter((t) => !denied.split(",").includes(t)), [], "a closed launch denies the todo list");
+  assert.deepEqual(env, ["1", "false", "unset"]);
+  for (const mode of ["bookkeeping", "planning"]) {
+    const open = gating(probe, { GAS_HARNESS_TOOLS: mode });
+    assert.equal(open.status, 0, open.stderr);
+    const [d, ...e] = open.stdout.trim().split("\n");
+    assert.deepEqual(d.split(",").filter((t) => HARNESS_TODO_TOOLS.includes(t)), [], `${mode} takes the todo list off the deny list`);
+    assert.deepEqual(denied.split(",").filter((t) => !d.split(",").includes(t)), [...HARNESS_TODO_TOOLS], "and nothing else");
+    assert.deepEqual(e, ["1", "false", "1"]);
   }
 });
 
@@ -184,10 +200,10 @@ test("tool_gating.env.sh: bookkeeping comes flag by flag, offers only the todo l
   });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, harness, prompt, ...flags] = r.stdout.trim().split("\n");
-  assert.equal(allowed, SERVED + ",TodoWrite");
-  assert.equal(harness, "TodoWrite");
+  assert.equal(allowed, SERVED + ",TaskCreate,TaskGet,TaskList,TaskUpdate");
+  assert.equal(harness, "TaskCreate,TaskGet,TaskList,TaskUpdate");
   assert.equal(prompt, "0", "no permission prompt tool");
-  assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
+  assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TaskCreate,TaskGet,TaskList,TaskUpdate"]);
   assert.equal(flags[5], "--system-prompt");
   assert.ok(!flags.includes("--bare"));
 });
@@ -198,10 +214,10 @@ test("tool_gating.env.sh: planning offers the four tools, allows the gateway's p
   });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, harness, promptFlag, promptTool, ...flags] = r.stdout.trim().split("\n");
-  assert.equal(allowed, SERVED + ",TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user");
-  assert.equal(harness, "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode");
+  assert.equal(allowed, `${SERVED},${HARNESS_PLANNING_TOOLS.join(",")},mcp__axis__submit_plan,mcp__axis__ask_user`);
+  assert.equal(harness, HARNESS_PLANNING_TOOLS.join(","));
   assert.deepEqual([promptFlag, promptTool], ["--permission-prompt-tool", "mcp__axis__permission"]);
-  assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"]);
+  assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", HARNESS_PLANNING_TOOLS.join(",")]);
   assert.ok(!flags.includes("--permission-prompt-tool"), "the door probe's isolation flags do not carry it");
 });
 
@@ -228,7 +244,7 @@ test("tool_gating.env.sh: an unknown GAS_HARNESS_TOOLS fails the launch, and add
   assert.match(bad.stdout, /rc=2/);
   assert.match(bad.stderr, /must be none, bookkeeping or planning/);
   const twice = gating('axis_harness_tools; axis_harness_tools; echo "$AXIS_ALLOWED_TOOLS"', { GAS_HARNESS_TOOLS: "planning" });
-  assert.equal(twice.stdout.trim(), SERVED + ",TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user");
+  assert.equal(twice.stdout.trim(), `${SERVED},${HARNESS_PLANNING_TOOLS.join(",")},mcp__axis__submit_plan,mcp__axis__ask_user`);
 });
 
 // The launcher CLI, end to end, against a stand-in DefenseClaw.
@@ -319,7 +335,7 @@ test("harness_launch.mjs: through a stdio connector, memory needs the named comm
   assert.match(text, /Run the tests with `npm test`/);
   if (process.platform !== "win32") assert.equal(statSync(a.GAS_PROJECT_MEMORY_FILE).mode & 0o777, 0o600);
   const record = JSON.parse(a.GAS_HARNESS_LAUNCH);
-  assert.deepEqual(record.tools, ["TodoWrite"]);
+  assert.deepEqual(record.tools, [...HARNESS_TODO_TOOLS]);
   assert.equal(record.project_memory.state, "loaded");
   assert.equal(record.project_memory.pinned_by, "env");
   assert.equal(record.project_memory.commit, head);
@@ -509,7 +525,7 @@ test("harness_launch.mjs: an HTTP gateway's config is left as it was, and the re
     writeFileSync(cfg, JSON.stringify(http));
     const a = assignments((await plan(["--mcp-config", cfg], { GAS_HARNESS_TOOLS: "planning" })).stdout);
     assert.deepEqual(JSON.parse(readFileSync(a.GAS_MCP_CONFIG, "utf8")), http);
-    assert.deepEqual(JSON.parse(a.GAS_HARNESS_LAUNCH), { version: 1, tools: [...HARNESS_BOOKKEEPING_TOOLS] });
+    assert.deepEqual(JSON.parse(a.GAS_HARNESS_LAUNCH), { version: 1, tools: [...HARNESS_PLANNING_TOOLS] });
     assert.ok(!existsSync(join(work, "out")));
     // The unified gateway taints the session for memory nobody named, so no reference is needed through it.
     const memory = await plan(["--workdir", work, "--mcp-config", cfg], { GAS_PROJECT_MEMORY: "on" });

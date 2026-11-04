@@ -89,7 +89,7 @@ claude_code/
 | `axis` on PATH | the real sandbox (Landlock+seccomp+netns) | put it on PATH with `source ../../../stack/platforms/halo/env.sh` (binary built by `setup.sh`); verify `command -v axis` |
 | Node 22 + npm | connector + Claude Code | `node --version && npm --version` |
 | Python 3.11 (or `uv`) + git | flask task venv + clone | `python3.11 --version` / `uv --version` |
-| `claude` (Claude Code CLI, **known-good 2.1.121**) | the functional stage | `claude --version` — newer builds defer MCP tool loading, which can break the `--allowedTools mcp__axis__run` gating |
+| `claude` (Claude Code CLI, **known-good 2.1.317**) | the functional stage | `claude --version` — `claude_job.sh` sets `ENABLE_TOOL_SEARCH=false`, so `mcp__axis__run` is offered up front rather than deferred behind tool search, which builds since about 2.1.304 use behind a gateway |
 | inference access | Anthropic API **or** an Anthropic-compatible gateway (see above) | set `ANTHROPIC_API_KEY`, or `ANTHROPIC_BASE_URL`+`ANTHROPIC_AUTH_TOKEN` (custom-header gateway: `ANTHROPIC_CUSTOM_HEADERS`) |
 
 The sibling tree `../../../stack` and the vendored `./task` directory must be present alongside this

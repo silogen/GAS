@@ -7,14 +7,14 @@
 // launch --bare, as it was before:
 //
 //   GAS_HARNESS_TOOLS   bookkeeping (default) | none | planning: Claude Code's
-//                       own TodoWrite (bookkeeping), and with planning also
-//                       AskUserQuestion, EnterPlanMode and ExitPlanMode, whose
-//                       answers come from GAS's approver through the unified
-//                       gateway's permission tool (gateway/planning.js).
-//                       HARNESS_BOOKKEEPING_TOOLS in shared/ingress.js is the
-//                       planning list, which the gateway's strict modes let
-//                       through. None of them runs, writes or sends anything
-//                       outside the harness.
+//                       own todo list (HARNESS_TODO_TOOLS in shared/ingress.js:
+//                       TaskCreate, TaskGet, TaskList and TaskUpdate), and with
+//                       planning also AskUserQuestion, EnterPlanMode and
+//                       ExitPlanMode (HARNESS_PLANNING_TOOLS), whose answers
+//                       come from GAS's approver through the unified gateway's
+//                       permission tool (gateway/planning.js). The gateway's
+//                       strict modes let them through. None of them runs,
+//                       writes or sends anything outside the harness.
 //   GAS_PROJECT_MEMORY  off (default) | on: the repository's CLAUDE.md, which the launcher
 //                       reads from the work's pinned commit and screens, in the
 //                       system prompt (shared/project_memory.js). Claude Code's
@@ -31,10 +31,10 @@
 
 import { createHash } from "node:crypto";
 
-import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
+import { HARNESS_PLANNING_TOOLS, HARNESS_TODO_TOOLS } from "./ingress.js";
 
 export const HARNESS_TOOL_MODES = Object.freeze(["none", "bookkeeping", "planning"]);
-const MODE_TOOLS = Object.freeze({ none: [], bookkeeping: ["TodoWrite"], planning: [...HARNESS_BOOKKEEPING_TOOLS] });
+const MODE_TOOLS = Object.freeze({ none: [], bookkeeping: [...HARNESS_TODO_TOOLS], planning: [...HARNESS_PLANNING_TOOLS] });
 export const PROJECT_MEMORY_MODES = Object.freeze(["off", "on"]);
 export const HARNESS_LAUNCH_VERSION = 1;
 
