@@ -54,6 +54,13 @@
 // seen: it files the subagent's own agent under the parent session's agent,
 // one level down, and keeps the subagent's chains under its own session id.
 // Its rules read none of these.
+//
+// How long GAS waits. A request on the hook route names, in
+// X-DefenseClaw-Hook-Answer-Within-Ms, the time left of timeoutMs when it is
+// sent. DefenseClaw (1.0.6 and later) holds a PreToolUse's answer for its LLM
+// judge only that long, less its own margin and up to its own cap, then
+// answers with the rules' verdict. Without the header it holds the answer for
+// 2 s, however long the caller waits.
 
 import { randomBytes, randomUUID } from "node:crypto";
 
@@ -66,6 +73,8 @@ const ROUTE_PATH = {
   "claudecode-hook": "/api/v1/claude-code/hook",
   inspect: "/api/v1/inspect/tool",
 };
+
+const ANSWER_WITHIN_HEADER = "x-defenseclaw-hook-answer-within-ms";
 
 /** Claude Code hook events a stateful session sends. DefenseClaw takes a run's
  *  outcome from the event's name: PostToolUse is success, PostToolUseFailure
@@ -228,12 +237,17 @@ export class DefenseClawAdmission {
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.#timeoutMs);
+    const deadline = performance.now() + this.#timeoutMs;
     let res;
     let text;
     let before;
     let after;
     try {
       before = this.#provenance ?? (await this.#readProvenance(ctrl.signal));
+      // At least 1: DefenseClaw ignores 0 and would wait its 2 s default.
+      if (route === "claudecode-hook") {
+        headers[ANSWER_WITHIN_HEADER] = String(Math.max(1, Math.floor(deadline - performance.now())));
+      }
       res = await this.#fetch(`${this.#url}${ROUTE_PATH[route]}`, {
         method: "POST",
         headers,

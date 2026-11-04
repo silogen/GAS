@@ -369,7 +369,7 @@ This two-process seam is locked at the code level by
 | `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks; plain `http` only to a loopback host, so the token never crosses the network in the clear |
 | `DEFENSECLAW_TOKEN_FILE` | _(required; Halo's `env.sh`: `$DEFENSECLAW_HOME/token`)_ | file holding its API token, written by `platforms/halo/start_defenseclaw.sh` |
 | `DEFENSECLAW_ROUTE` | `claudecode-hook` | `claudecode-hook` asks its Claude Code PreToolUse route, which blocks; `inspect` its generic route, which only advises on reads |
-| `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, and refused |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, and refused. Each request on the Claude Code route names what is left of it in `X-DefenseClaw-Hook-Answer-Within-Ms`, and DefenseClaw (1.0.6 and later) holds the answer for its judge only that long, less 300 ms and at most 3.4 s, then answers with the rules' verdict |
 | `DEFENSECLAW_VERSION` | _(from `/health`)_ | the version recorded on `admission.engine` |
 
 ### Splunk (`splunk/ship_ledger.mjs`, `scripts/audit_read.mjs`, optional)
@@ -392,7 +392,7 @@ This two-process seam is locked at the code level by
 | `CLAUDE_HOOK_SPLUNK_URL` / `CLAUDE_HOOK_SPLUNK_TOKEN_FILE` | _(unset)_ | the hook index's HEC; unset keeps events in the spool. The token must not be the main index's |
 | `CLAUDE_HOOK_SPLUNK_INDEX` | `axis_cc_hook` | the hook index; may not be `SPLUNK_INDEX` |
 | `DEFENSECLAW_URL` / `DEFENSECLAW_TOKEN_FILE` | _(unset)_ | DefenseClaw gateway whose verdict the hook records; unset records none. Plain `http` only to a loopback host |
-| `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw; each request names what is left of it, as the connector's do |
 
 ### Inference plane
 
