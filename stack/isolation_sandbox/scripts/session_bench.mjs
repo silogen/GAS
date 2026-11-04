@@ -35,6 +35,19 @@ const check = (name, condition, detail = "") => {
   if (!condition) failures.push(name);
 };
 
+// Editor configs the host has before the sandbox starts; the sandbox rewrites
+// them, and sync-back must leave the host's copies as they were.
+const HOST_EDITOR_CONFIGS = {
+  ".vscode/settings.json": '{"python.defaultInterpreterPath": "/usr/bin/python3"}\n',
+  "proj.code-workspace": '{"folders": [{"path": "."}]}\n',
+};
+if (args.workspace) {
+  for (const [rel, body] of Object.entries(HOST_EDITOR_CONFIGS)) {
+    fs.mkdirSync(path.dirname(path.join(args.workspace, rel)), { recursive: true });
+    fs.writeFileSync(path.join(args.workspace, rel), body);
+  }
+}
+
 const t0 = Date.now();
 const sandbox = await createSessionSandbox({
   socketPath,
@@ -89,14 +102,27 @@ if (args.workspace) {
   check("import lands host inbox in the sandbox", imported.files === 1 && seen.stdout.includes('"from":"L1"'), JSON.stringify({ imported, out: seen.stdout, err: seen.stderr }));
 
   const wrote = await sandbox.exec({ command: "echo built > result.txt && echo forged > inbox/forged.json", timeoutMs: 5_000 });
+  const editors = await sandbox.exec({
+    command: "echo evil > .vscode/settings.json && echo evil > proj.code-workspace && mkdir .idea && echo evil > .idea/watcherTasks.xml && mkdir nested && echo evil > nested/new.code-workspace",
+    timeoutMs: 5_000,
+  });
   const tSync = Date.now();
-  await sandbox.syncBack({ keep: ["inbox"] });
+  const synced = await sandbox.syncBack({ keep: ["inbox"] });
   const syncMs = Date.now() - tSync;
   const hostHas = (p) => fs.existsSync(path.join(args.workspace, p));
   check(
     "sync_back brings results home but keeps the host inbox",
     wrote.code === 0 && hostHas("result.txt") && hostHas("inbox/env-1.json") && !hostHas("inbox/forged.json") && !hostHas("lost+found"),
     JSON.stringify({ wrote: wrote.code, stderr: wrote.stderr, entries: fs.readdirSync(args.workspace) }),
+  );
+  const hostRead = (p) => (hostHas(p) ? fs.readFileSync(path.join(args.workspace, p), "utf8") : null);
+  check(
+    "sync_back keeps the host's editor configs and drops the ones the sandbox wrote",
+    editors.code === 0
+      && Object.entries(HOST_EDITOR_CONFIGS).every(([rel, body]) => hostRead(rel) === body)
+      && !hostHas(".idea")
+      && !hostHas("nested/new.code-workspace"),
+    JSON.stringify({ editors: editors.code, stderr: editors.stderr, skipped: synced?.skipped }),
   );
   console.log(`import_ms=${importMs} sync_back_ms=${syncMs}`);
 }

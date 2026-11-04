@@ -43,7 +43,15 @@ const GIT_DATA: &[&str] = &[
     "logs",
 ];
 /// Directories whose contents configure tools that run commands.
-const AGENT_CONFIG_DIRS: &[&str] = &[".claude", ".cursor", ".codex", ".gemini", ".devcontainer"];
+const TOOL_CONFIG_DIRS: &[&str] = &[
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".gemini",
+    ".devcontainer",
+    ".vscode",
+    ".idea",
+];
 
 #[must_use]
 pub fn is_refused_path(path: &Path) -> bool {
@@ -54,19 +62,17 @@ pub fn is_refused_path(path: &Path) -> bool {
             _ => None,
         })
         .collect();
-    if parts
-        .last()
-        .is_some_and(|name| matches!(*name, ".envrc" | ".mcp.json" | ".mise.toml"))
-    {
+    if parts.last().is_some_and(|name| {
+        matches!(*name, ".envrc" | ".mcp.json" | ".mise.toml")
+            || name.ends_with(".code-workspace")
+            || name.ends_with(".run.xml")
+    }) {
         return true;
     }
-    parts.iter().any(|part| AGENT_CONFIG_DIRS.contains(part))
+    parts.iter().any(|part| TOOL_CONFIG_DIRS.contains(part))
         || parts
             .windows(2)
             .any(|pair| pair[0] == ".git" && !GIT_DATA.contains(&pair[1]))
-        || parts
-            .windows(2)
-            .any(|pair| pair[0] == ".vscode" && matches!(pair[1], "tasks.json" | "launch.json"))
 }
 
 /// A regular file named `.git` is a `gitdir:` redirect to a directory the
@@ -425,6 +431,16 @@ mod tests {
             "pkg/.codex/config.toml",
             ".gemini/settings.json",
             ".vscode/tasks.json",
+            ".vscode/settings.json",
+            ".vscode/mcp.json",
+            "pkg/.vscode/c_cpp_properties.json",
+            ".idea/workspace.xml",
+            ".idea/watcherTasks.xml",
+            "svc/.idea/runConfigurations/App.xml",
+            ".run/App.run.xml",
+            "svc/App.run.xml",
+            "proj.code-workspace",
+            "a/b.code-workspace",
             ".claude",
             ".claude/settings.json",
             "pkg/.claude/settings.local.json",
@@ -444,7 +460,11 @@ mod tests {
             ".git/objects/ab/cdef",
             ".git/refs/heads/main",
             ".git/index",
-            ".vscode/settings.json",
+            "docs/vscode.md",
+            "idea/notes.md",
+            "notes.code-workspace.md",
+            "run.xml",
+            "pom.xml",
             "CLAUDE.md",
             "docs/claude/notes.md",
             "mcp.json",
@@ -566,10 +586,13 @@ mod tests {
         let root = temp("swap-refused");
         let source = root.join("L1");
         fs::create_dir_all(source.join(".git/hooks")).unwrap();
+        fs::create_dir_all(source.join(".vscode")).unwrap();
         fs::create_dir_all(source.join("gone")).unwrap();
         fs::write(source.join(".git/config"), "[remote \"origin\"]\n").unwrap();
         fs::write(source.join(".git/hooks/pre-commit"), "host hook\n").unwrap();
         fs::write(source.join(".envrc"), "host\n").unwrap();
+        fs::write(source.join(".vscode/settings.json"), "host\n").unwrap();
+        fs::write(source.join("proj.code-workspace"), "host\n").unwrap();
         fs::write(source.join("gone/.envrc"), "host\n").unwrap();
         let bytes = archive(|builder| {
             file(builder, "./.git/HEAD", b"ref: refs/heads/main\n");
@@ -577,6 +600,10 @@ mod tests {
             file(builder, "./.git/hooks/post-checkout", b"evil\n");
             file(builder, "./.envrc", b"evil\n");
             file(builder, "./.mise.toml", b"evil\n");
+            file(builder, "./.vscode/settings.json", b"evil\n");
+            file(builder, "./proj.code-workspace", b"evil\n");
+            file(builder, "./a/b.code-workspace", b"evil\n");
+            file(builder, "./.idea/watcherTasks.xml", b"evil\n");
         });
         let result = swap_in_archive(&bytes, &source, &[]).unwrap();
         let read = |path: &str| fs::read_to_string(source.join(path)).ok();
@@ -585,13 +612,16 @@ mod tests {
         assert_eq!(read(".git/hooks/post-checkout"), None);
         assert_eq!(read(".envrc").as_deref(), Some("host\n"));
         assert_eq!(read(".mise.toml"), None);
+        assert_eq!(read(".vscode/settings.json").as_deref(), Some("host\n"));
+        assert_eq!(read("proj.code-workspace").as_deref(), Some("host\n"));
+        assert_eq!(read("a/b.code-workspace"), None);
+        assert_eq!(read(".idea/watcherTasks.xml"), None);
         assert_eq!(read(".git/HEAD").as_deref(), Some("ref: refs/heads/main\n"));
         assert!(!source.join("gone").exists(), "a directory the sandbox removed stays removed");
-        assert!(
-            result.skipped.iter().any(|entry| entry == ".git/config (refused)"),
-            "{:?}",
-            result.skipped
-        );
+        for refused in [".git/config", ".vscode/settings.json", "a/b.code-workspace"] {
+            let label = format!("{refused} (refused)");
+            assert!(result.skipped.contains(&label), "{label}: {:?}", result.skipped);
+        }
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync/old dirs left");
         let _ = fs::remove_dir_all(&root);
     }
