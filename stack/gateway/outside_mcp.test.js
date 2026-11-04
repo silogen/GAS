@@ -167,6 +167,18 @@ test("an outside server's tools are offered through the gateway under its name; 
   });
 });
 
+test("an outside call records the harness's tool_use_id, the key its result is recorded under", async () => {
+  await withOutside(async ({ client, call, rows }) => {
+    await client.callTool({
+      name: "qa__ask",
+      arguments: { question: "How do I parse ISO 8601 dates in Python?" },
+      _meta: { "claudecode/toolUseId": "toolu_outside0001" },
+    });
+    await call("qa__ask", { question: "And how do I print one?" });
+    assert.deepEqual(rows("axis.outside_call").map(({ call: c }) => c.tool_use_id), ["toolu_outside0001", null]);
+  });
+});
+
 test("a call whose input carries a key is refused, and nothing reaches the server", async () => {
   await withOutside(async ({ call, text, received, rows }) => {
     const res = await call("qa__ask", { question: `What does ${AWS_KEY} give access to?` });

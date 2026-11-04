@@ -275,8 +275,17 @@ function lookupPresented(sink, identity, presented, { complete = false } = {}) {
  * presented id → refuse, not mint.
  * Already bound → no GET-echo of epoch.
  * Returns null when the sink is not a ledger (unit-test memSink).
+ * The first start that binds keeps the session's lineage on
+ * identity.sessionLineage, for its bookends: each turn's lease rebinds
+ * identity.lineage afterwards.
  */
 export function commitLineageStart(sink, { identity, env = {} } = {}) {
+  const started = startLineage(sink, { identity, env });
+  if (started?.ok && identity && !identity.sessionLineage) identity.sessionLineage = { ...identity.lineage };
+  return started;
+}
+
+function startLineage(sink, { identity, env }) {
   if (sink?.brokerRemote) return sink.brokerRemote.commitLineageStart({ identity, env });
   if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
     return null;

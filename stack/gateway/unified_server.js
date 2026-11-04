@@ -60,6 +60,7 @@ import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plan
 import { RELEASE_ON, harnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder } from "./tool_plane/workspace_seed.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { sessionHarness } from "../shared/agent_id.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
@@ -131,6 +132,8 @@ export function createUnifiedGateway({
   cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
+  // The agent and conversation every row of this session names (shared/agent_id.js).
+  const sessionIds = sessionHarness({ env, auditDb: env.AUDIT_DB, user: identity.user });
   // GAS_BROKER_SOCKET: the broker process owns the ledger and this daemon never
   // opens it; AUDIT_DB then only places the state root, wallet and fallback.
   const sink =
@@ -223,6 +226,8 @@ export function createUnifiedGateway({
           identity.rememberWallet({ lease_id: identity.lineage.lease_id });
         }
         if (s?.ok) bindConversation();
+        // close() writes axis.session_end only for a started identity.
+        identity.start();
         try {
           sink.emit(buildSessionStart(identity, extra));
         } catch (e) {
@@ -645,6 +650,7 @@ export function createUnifiedGateway({
   // so both planes write one ledger, and we FORCE the proxy's session to the
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
+  let harnessClient = null;
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -657,9 +663,11 @@ export function createUnifiedGateway({
       identity.lineageBound
         ? { campaign_id: identity.lineage.campaign_id, lease_id: identity.lineage.lease_id }
         : null,
-    harnessOf: () => identity.harness || null,
+    harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
+  // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
+  identity.sessionTrace = infProxy.sessionTrace;
 
   const deviceSampler = startDeviceSampler({
     sink, deviceId: identity.deviceId, identity, env, diskPath: dirname(resolve(cfg.auditDb)),
@@ -725,7 +733,8 @@ export function createUnifiedGateway({
   }
 
   async function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
-    if (harness) identity.harness = harness;
+    harness = { ...(harness ?? {}), ...sessionIds };
+    identity.harness = harness;
     await ensureSession();
     const seq = identity.nextSeq();
     // Stamp the current turn's OTEL trace on the tool call so it correlates with
@@ -855,6 +864,16 @@ export function createUnifiedGateway({
     );
   }
 
+  // A fresh McpServer answers each /mcp request, so the one running a tool
+  // call never saw the harness's initialize; its clientInfo is kept here. One
+  // gateway session serves one harness.
+  function rememberClient(body) {
+    const init = (Array.isArray(body) ? body : [body]).find((m) => m?.method === "initialize");
+    const info = init?.params?.clientInfo;
+    if (info && typeof info === "object") harnessClient = { name: info.name, version: info.version };
+  }
+  const clientOf = (mcp) => mcp.server.getClientVersion?.() ?? harnessClient;
+
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
@@ -877,7 +896,7 @@ export function createUnifiedGateway({
           command,
           exec,
           {
-            client: mcp.server.getClientVersion?.() ?? null,
+            client: clientOf(mcp),
             toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
           },
           authority,
@@ -901,9 +920,9 @@ export function createUnifiedGateway({
     });
     for (const t of outside.offered()) {
       const description = t.withdrawn ? "[withdrawn by GAS: its definition changed after it was offered; calls are refused]" : t.description;
-      mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args) => {
+      mcp.tool(t.offered, description, zodShape(t.inputSchema), async (args, extra) => {
         await ensureSession();
-        return outside.call(t.offered, args);
+        return outside.call(t.offered, args, { toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null });
       });
     }
     return mcp;
@@ -948,6 +967,7 @@ export function createUnifiedGateway({
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         let body;
         try { body = JSON.parse(bodyBuf.toString("utf8") || "{}"); } catch { body = undefined; }
+        rememberClient(body);
         res.on("close", () => { transport.close(); mcp.close?.(); });
         await mcp.connect(transport);
         await transport.handleRequest(req, res, body);

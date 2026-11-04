@@ -12,10 +12,12 @@ import { fileURLToPath } from "node:url";
 import {
   assertPlatformReady,
   assertProductionReady,
+  assertSessionSeam,
   isProduction,
   layaResolvable,
   platformGuard,
   productionGuard,
+  sessionSeamReasons,
   verifyCatalogPin,
 } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
@@ -28,6 +30,16 @@ test("Windows refuses to start without a session sandbox; Linux does not need on
   assert.throws(() => assertPlatformReady({ SANDBOX_SOCKET: " " }, "win32"), /refused to start/);
   assert.doesNotThrow(() => assertPlatformReady({ SANDBOX_SOCKET: "\\\\.\\pipe\\gas-sandbox" }, "win32"));
   assert.equal(platformGuard({}, "linux").ok, true);
+});
+
+test("production needs one session id for both planes: AXIS_SESSION, and LLM_SESSION unset or equal", () => {
+  const prod = { GAS_PROFILE: "production" };
+  assert.deepEqual(sessionSeamReasons({ ...prod, AXIS_SESSION: "s1" }), []);
+  assert.deepEqual(sessionSeamReasons({ ...prod, AXIS_SESSION: "s1", LLM_SESSION: "s1" }), []);
+  assert.match(sessionSeamReasons({ ...prod, AXIS_SESSION: "s1", LLM_SESSION: "lp-other" })[0], /LLM_SESSION differs from AXIS_SESSION/);
+  assert.match(sessionSeamReasons(prod)[0], /AXIS_SESSION unset/);
+  assert.throws(() => assertSessionSeam({ ...prod, AXIS_SESSION: "s1", LLM_SESSION: "lp-other" }), /GAS_PROFILE=production refused/);
+  assert.deepEqual(sessionSeamReasons({ LLM_SESSION: "lp-other" }), [], "dev keeps the per-plane override");
 });
 
 test("dev profile is a no-op", () => {

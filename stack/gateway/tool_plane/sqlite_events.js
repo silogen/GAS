@@ -79,10 +79,18 @@ function policyBlock(identity) {
 /** Lineage on session bookends. Omitted until the broker has bound a lease_id.
  *  Callers must emit session_start AFTER commitLineageStart so a successful
  *  campaign has a start row on the graph. Probe scripts may omit the bind. */
-function sessionLineageFields(identity) {
-  if (!identity?.lineage?.lease_id) return {};
-  return lineageEventFields(identity.lineage);
+// Session rows also name the lease the session's lease was minted under, from
+// the lease row (bindLease): a subagent's sessions hang off its parent's turn in
+// the events alone, which is all a witness copy of the ledger holds.
+function sessionLineageFields(identity, lineage = identity?.lineage) {
+  if (!lineage?.lease_id) return {};
+  return { ...lineageEventFields(lineage), parent_lease_id: lineage.parent_lease_id ?? null };
 }
+
+/** The lineage a session's own rows name: the lease the broker bound the
+ *  session to (commitLineageStart), not the turn lease bound when the row is
+ *  written, so its start and end name the same lease. */
+const boundSessionLineage = (identity) => identity?.sessionLineage ?? identity?.lineage;
 
 const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
 
@@ -106,7 +114,7 @@ export function buildSessionStart(identity, {
     event: "axis.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
-    ...sessionLineageFields(identity),
+    ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
     platform: platform === undefined ? readPlatformSnapshot() : platform,
@@ -150,7 +158,7 @@ export function buildSessionEnd(identity, telemetry = null) {
     event: "axis.session_end",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
-    ...sessionLineageFields(identity),
+    ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
   };
   if (telemetry && typeof telemetry === "object") {
@@ -170,12 +178,14 @@ export function buildSessionEnd(identity, telemetry = null) {
  *  value its PreToolUse hook sees). Clipped so a client cannot bloat the
  *  record through it. */
 export function harnessBlock(harness) {
-  const { client = null, toolUseId = null } = harness ?? {};
+  const { client = null, toolUseId = null, agentId = null, conversationId = null } = harness ?? {};
   const clip = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
   return {
     client: clip(client?.name),
     client_version: clip(client?.version),
     tool_use_id: clip(toolUseId),
+    agent_id: clip(agentId),
+    conversation_id: clip(conversationId),
   };
 }
 
@@ -303,6 +313,7 @@ export function buildAuthorityMismatch(identity, {
   return {
     event: "axis.lineage.authority_mismatch",
     time: nowEpoch(),
+    ...(identity ? otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }) : {}),
     identity: identity?.identityBlock?.() ?? null,
     ...sessionLineageFields(identity),
     seq,
@@ -384,7 +395,7 @@ export function buildHarnessConversation(identity, { harness, conversation_id, r
     event: "axis.harness.conversation",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
-    ...sessionLineageFields(identity),
+    ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
     harness,
     conversation_id,
