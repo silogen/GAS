@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The unified gateway's file tools (GAS_FILE_TOOLS=on, tool_plane/file_tools.js):
-// offered on /mcp only when on, and each call down run's path: the turn's
+// The unified gateway's file tools (tool_plane/file_tools.js): offered on
+// /mcp unless GAS_FILE_TOOLS=off, and each call down run's path: the turn's
 // lease, the policy authority's verdict (DefenseClaw's on the call as Claude
 // Code's own tool, the AMD rules' on its shell form), the broker's receipt,
 // then exec in the lease's workspace under the turn's envelope policy,
@@ -97,8 +97,11 @@ async function withGateway(extraEnv, fn, { exec = okExec, approvals = undefined 
 
 const text = (res) => res.content.map((b) => b.text).join("");
 
-test("off by default: /mcp offers run and session_info, and no file tool", async () => {
-  await withGateway({ GAS_FILE_TOOLS: undefined }, async ({ gw, mcp }) => {
+test("on by default; GAS_FILE_TOOLS=off: /mcp offers run and session_info, and no file tool", async () => {
+  await withGateway({ GAS_FILE_TOOLS: undefined }, async ({ gw }) => {
+    assert.equal(gw.cfg.fileTools, true);
+  });
+  await withGateway({ GAS_FILE_TOOLS: "off" }, async ({ gw, mcp }) => {
     assert.equal(gw.cfg.fileTools, false);
     const names = (await (await mcp()).listTools()).tools.map((t) => t.name).sort();
     assert.deepEqual(names, ["run", "session_info"]);
@@ -109,7 +112,7 @@ test("off by default: /mcp offers run and session_info, and no file tool", async
   );
 });
 
-test("GAS_FILE_TOOLS=on: /mcp offers read, write, edit, glob and grep beside run", async () => {
+test("/mcp offers read, write, edit, glob and grep beside run", async () => {
   await withGateway({}, async ({ mcp }) => {
     const tools = (await (await mcp()).listTools()).tools;
     assert.deepEqual(tools.map((t) => t.name).sort(), ["edit", "glob", "grep", "read", "run", "session_info", "write"]);

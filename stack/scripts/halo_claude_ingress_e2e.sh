@@ -132,7 +132,7 @@ start_gateway() { # PART
     LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
     GAS_POLICY_AUTHORITY=defenseclaw GAS_INGRESS=on DEFENSECLAW_CONSULT=enforce DEFENSECLAW_CONSULT_FAIL=closed \
     DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE" \
-    GAS_MCP_SERVERS="$OUTSIDE" "${ROUTER_ENV[@]}" \
+    GAS_MCP_SERVERS="$OUTSIDE" "${ROUTER_ENV[@]}" GAS_FILE_TOOLS=off \
     node "$ROOTDIR/gateway/unified_server.js" > "$p/gw.log" 2>&1 &
   GW_PID=$!
   tail --pid="$GW_PID" -n +1 -F "$p/gw.log" 2>/dev/null \

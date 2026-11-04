@@ -586,7 +586,10 @@ function Set-ClaudeEnv {
   $gate = Get-Content (Join-Path $Stack "scripts\tool_gating.env.sh") -Raw
   $allowed = [regex]::Match($gate, 'AXIS_ALLOWED_TOOLS="\$\{AXIS_ALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
   $denied = [regex]::Match($gate, 'AXIS_DISALLOWED_TOOLS="\$\{AXIS_DISALLOWED_TOOLS:-([^}]*)\}"').Groups[1].Value
-  if (-not $allowed -or -not $denied) { Fail "could not read the tool lists from scripts\tool_gating.env.sh" }
+  $fileTools = [regex]::Match($gate, 'AXIS_FILE_TOOLS="([^"]*)"').Groups[1].Value
+  if (-not $allowed -or -not $denied -or -not $fileTools) { Fail "could not read the tool lists from scripts\tool_gating.env.sh" }
+  # The gateway serves its file tools unless GAS_FILE_TOOLS=off, as tool_gating.env.sh allows them.
+  if ($env:GAS_FILE_TOOLS -ne "off") { $allowed = "$allowed,$fileTools" }
   $script:ClaudeExe = $c
   $script:ClaudeCwd = $cwd
   $script:ClaudeArgs = @("--model", $m, "--mcp-config", (Join-Path $Run "mcp.json"), "--strict-mcp-config", "--allowedTools", $allowed, "--disallowedTools", $denied)

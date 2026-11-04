@@ -12,7 +12,8 @@
 #
 # Point Claude Code at it:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:${GATEWAY_PORT:-13400}
-#   claude -p "..." --mcp-config gateway/mcp.json --allowedTools mcp__axis__run ...
+#   claude -p "..." --mcp-config gateway/mcp.json \
+#     --allowedTools mcp__axis__run,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep ...
 #
 # Config (env; sensible defaults shown):
 #   GATEWAY_PORT          13400            listen port (inference + /mcp)
@@ -54,9 +55,10 @@
 #                         TodoWrite,AskUserQuestion,ExitPlanMode
 #                                          the gateway's own tools and the harness's
 #                                          bookkeeping: results trusted as the user's side
-#   GAS_FILE_TOOLS        off              on: read, write, edit, glob and grep on /mcp,
+#   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
 #                                          each down run's path (lease, verdict, receipt,
-#                                          AXIS under the turn's envelope); text only
+#                                          AXIS under the turn's envelope); text only.
+#                                          off: run alone
 #   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the

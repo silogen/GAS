@@ -7,7 +7,7 @@
 # (task/instance.json), with Claude Code in the session microVM
 # (HARNESS_IN_VM=1, the product default). The unified gateway starts Claude in
 # the guest with prompt_vm.txt; its only tool is the gateway's `run`, admitted
-# under the turn's lease and executed in that VM. With GAS_FILE_TOOLS=on it
+# under the turn's lease and executed in that VM. Unless GAS_FILE_TOOLS=off it
 # also has the gateway's file tools, which go the same way, and the prompt is
 # prompt_vm_file_tools.txt. The checkout reaches the VM
 # the product way: the base commit's files sit in the work-root's directory,
@@ -213,7 +213,7 @@ log "the base commit's files are in the work-root's directory: $(find "$STATE/$R
 
 log "=== 2. resume the work-root; Claude starts in the session VM with the task ==="
 PROMPT_VM="$HERE/prompt_vm.txt"
-[ "${GAS_FILE_TOOLS:-off}" = on ] && PROMPT_VM="$HERE/prompt_vm_file_tools.txt"
+[ "${GAS_FILE_TOOLS:-on}" != off ] && PROMPT_VM="$HERE/prompt_vm_file_tools.txt"
 axis_guest_claude_argv "$(sed '/^#/d' "$PROMPT_VM" | sed '/./,$!d')" || die "axis_guest_claude_argv"
 start_gateway "$D/gw2.log" AXIS_LEASE_ID="$ROOT" ${ROOT_EPOCH:+AXIS_LEASE_EPOCH="$ROOT_EPOCH"} HARNESS_ARGV="$HARNESS_ARGV"
 # Claude is seen either in the guest's process list or by its first completion.
@@ -276,13 +276,13 @@ SOLVED="$(sed -n 's/^SOLVED=//p' "$ART/grade.out" | tail -1)"
 tail -6 "$ART/grade.out"
 
 log "=== 5. what the ledger says ==="
-AB_DB="$ART/audit.db" AB_ROOT="$ROOT" AB_HEAD="$HEAD_LEASE" AB_SOLVED="${SOLVED:-unknown}" AB_FILE_TOOLS="${GAS_FILE_TOOLS:-off}" python3 - <<'EOF' | tee "$ART/SUMMARY.txt"
+AB_DB="$ART/audit.db" AB_ROOT="$ROOT" AB_HEAD="$HEAD_LEASE" AB_SOLVED="${SOLVED:-unknown}" AB_FILE_TOOLS="${GAS_FILE_TOOLS:-on}" python3 - <<'EOF' | tee "$ART/SUMMARY.txt"
 import json, os, sqlite3, sys
 from collections import Counter
 
 d = sqlite3.connect(os.environ["AB_DB"])
 root, head, solved = os.environ["AB_ROOT"], os.environ["AB_HEAD"], os.environ["AB_SOLVED"]
-file_tools = os.environ["AB_FILE_TOOLS"] == "on"
+file_tools = os.environ["AB_FILE_TOOLS"] != "off"
 
 
 def events(name):
@@ -337,7 +337,7 @@ checks = [
     (solved == "yes", "the grade passed (FAIL_TO_PASS)"),
 ]
 if file_tools:
-    checks.append((any(t != "run" for t in by_tool), "Claude used the gateway's file tools (GAS_FILE_TOOLS=on)"))
+    checks.append((any(t != "run" for t in by_tool), "Claude used the gateway's file tools"))
 for ok, label in checks:
     print(f"  {'OK  ' if ok else 'FAIL'} {label}")
 sys.exit(0 if all(ok for ok, _ in checks) else 1)

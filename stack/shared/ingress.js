@@ -35,7 +35,7 @@ export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "ou
  *  effect outside the harness. */
 export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
 
-/** The gateway's file tools (GAS_FILE_TOOLS=on, gateway/tool_plane/file_tools.js):
+/** The gateway's file tools (on unless GAS_FILE_TOOLS=off, gateway/tool_plane/file_tools.js):
  *  the user's files, read and written under the turn's lease like run. */
 export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"]);
 

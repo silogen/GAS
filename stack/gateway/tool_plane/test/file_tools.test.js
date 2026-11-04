@@ -35,6 +35,7 @@ import {
   compileFileCall,
   fileToolDefinitions,
   fileToolsOn,
+  fileToolsRunnable,
 } from "../file_tools.js";
 
 const CAN_RUN = process.platform !== "win32" && existsSync(PYTHON) && spawnSync("bash", ["-c", "true"]).status === 0;
@@ -78,11 +79,20 @@ const write = (ws, rel, data) => {
   writeFileSync(join(ws, rel), data);
 };
 
-test("GAS_FILE_TOOLS is off unless on, and nothing else is accepted", () => {
-  assert.equal(fileToolsOn({}), false);
-  assert.equal(fileToolsOn({ GAS_FILE_TOOLS: "off" }), false);
+test("GAS_FILE_TOOLS is on unless off, and nothing else is accepted", () => {
+  assert.equal(fileToolsOn({}), true);
   assert.equal(fileToolsOn({ GAS_FILE_TOOLS: " on " }), true);
+  assert.equal(fileToolsOn({ GAS_FILE_TOOLS: "off" }), false);
   assert.throws(() => fileToolsOn({ GAS_FILE_TOOLS: "yes" }), /GAS_FILE_TOOLS must be on\|off/);
+});
+
+test("the tools are offered only where their program can run: the session VM has python3, a host may not", () => {
+  const missing = () => false;
+  assert.equal(fileToolsRunnable({ SANDBOX_SOCKET: "/run/helper.sock" }, missing), true);
+  if (process.platform !== "win32") {
+    assert.equal(fileToolsRunnable({}, missing), false, `host AXIS without ${PYTHON}`);
+    assert.equal(fileToolsRunnable({}, () => true), true);
+  }
 });
 
 test("the five tools, each standing for Claude Code's own tool of the same job", () => {

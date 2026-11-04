@@ -528,7 +528,7 @@ or the result.
 | Field | Type | Description |
 |-------|------|-------------|
 | `seq` | integer | 0-based, monotonic per session |
-| `argv_redacted` | string[] | the executed argv with recognised secrets masked as `<redacted>`. For a file tool (`GAS_FILE_TOOLS=on`), the tool and its arguments instead, with each content as its digest and size, e.g. `["write", "src/app.py", "content sha256:… 812 bytes"]` |
+| `argv_redacted` | string[] | the executed argv with recognised secrets masked as `<redacted>`. For one of the gateway's file tools, the tool and its arguments instead, with each content as its digest and size, e.g. `["write", "src/app.py", "content sha256:… 812 bytes"]` |
 
 `attributes."tool.name"` is `run`, or the file tool's name (`read`, `write`,
 `edit`, `glob`, `grep`).

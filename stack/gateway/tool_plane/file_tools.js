@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The gateway's file tools (GAS_FILE_TOOLS=on): read, write, edit, glob and
-// grep on /mcp, each one governed call the way run is. A call takes run's
+// The gateway's file tools (on unless GAS_FILE_TOOLS=off): read, write, edit,
+// glob and grep on /mcp, each one governed call the way run is. A call takes run's
 // path through unified_server.js: the turn's lease, the policy authority's
 // verdict, the broker's receipt, then AXIS (the session VM, or host AXIS)
 // under the lease's envelope policy, recorded as axis.toolcall. A ReadOnly
@@ -36,19 +36,27 @@
 // arguments, with contents as digests (argv_redacted), and tool.name names it.
 
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { z } from "zod";
 
 import { FILE_TOOLS } from "../../shared/ingress.js";
 import { redactCommand } from "./axis.js";
+import { hostAxisRuns } from "./session_sandbox.js";
 
 export { FILE_TOOLS };
 
-/** GAS_FILE_TOOLS: off (the default) or on. Any other value stops the gateway. */
+/** GAS_FILE_TOOLS: on (the default) or off. Any other value stops the gateway. */
 export function fileToolsOn(env = process.env) {
-  const value = String(env.GAS_FILE_TOOLS ?? "").trim() || "off";
+  const value = String(env.GAS_FILE_TOOLS ?? "").trim() || "on";
   if (value !== "on" && value !== "off") throw new Error(`GAS_FILE_TOOLS must be on|off, got ${value}`);
   return value === "on";
+}
+
+/** Whether the program can run where calls run: the session VM's rootfs has
+ *  PYTHON; on host AXIS it has to be on the host. */
+export function fileToolsRunnable(env = process.env, exists = existsSync) {
+  return !hostAxisRuns(env) || exists(PYTHON);
 }
 
 // DefenseClaw's own limits (internal/actionfacts/limits.go): maxScalarBytes

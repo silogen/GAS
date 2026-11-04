@@ -18,13 +18,13 @@ _AXIS_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034
 AXIS_ALLOWED_TOOLS="${AXIS_ALLOWED_TOOLS:-mcp__axis__run}"
 
-# GAS_FILE_TOOLS=on: also the gateway's file tools, each a governed call like
-# run (gateway/tool_plane/file_tools.js). The unified gateway serves them only
-# under the same setting; Claude Code's own Read, Write, Edit, Glob and Grep
-# stay disallowed below.
+# Also the gateway's file tools, each a governed call like run
+# (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified
+# gateway serves them under the same setting. Claude Code's own Read, Write,
+# Edit, Glob and Grep stay disallowed below.
 # shellcheck disable=SC2034
 AXIS_FILE_TOOLS="mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep"
-if [ "${GAS_FILE_TOOLS:-off}" = on ]; then
+if [ "${GAS_FILE_TOOLS:-on}" != off ]; then
   for _t in ${AXIS_FILE_TOOLS//,/ }; do
     case ",$AXIS_ALLOWED_TOOLS," in
       *",$_t,"*) ;;

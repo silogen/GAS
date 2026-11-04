@@ -153,7 +153,7 @@ test("outsideServersFromEnv: a JSON list, each with a name and a command or a ur
 test("an outside server's tools are offered through the gateway under its name; a clean call goes out, recorded by digest", async () => {
   await withOutside(async ({ client, call, text, received, rows }) => {
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["qa__ask", "run", "session_info"]);
+    assert.deepEqual(names, ["edit", "glob", "grep", "qa__ask", "read", "run", "session_info", "write"]);
     const res = await call("qa__ask", { question: "How do I parse ISO 8601 dates in Python?" });
     assert.equal(text(res), "Use datetime.fromisoformat().");
     assert.deepEqual(received(), [{ tool: "ask", question: "How do I parse ISO 8601 dates in Python?" }]);

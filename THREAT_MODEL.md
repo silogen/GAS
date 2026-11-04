@@ -126,8 +126,8 @@ per-call control that does.
 - **The Claude Code hook.** It only logs and runs in the agent's own process
   tree, so it is not a control, even though it calls DefenseClaw. The
   `mcp__axis__run` connector is the only way commands run; the gateway's file
-  tools (`GAS_FILE_TOOLS=on`) take the same path, each call under the turn's
-  lease with a verdict and a receipt.
+  tools (on unless `GAS_FILE_TOOLS=off`) take the same path, each call under
+  the turn's lease with a verdict and a receipt.
 
 Tool-call isolation complements session isolation; it does not replace it.
 

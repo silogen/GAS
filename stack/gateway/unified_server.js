@@ -16,8 +16,8 @@
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
-//   - tools:     POST /mcp — MCP over Streamable HTTP: run, and with
-//                GAS_FILE_TOOLS=on the file tools, each down run's path
+//   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
+//                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
 // axis.toolcall correlate. The two-process entrypoints remain the decoupled
 // alternative; this is the integrated default.
@@ -52,7 +52,7 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
-import { compileFileCall, fileToolDefinitions, fileToolsOn } from "./tool_plane/file_tools.js";
+import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -142,6 +142,10 @@ export function createUnifiedGateway({
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
+  if (cfg.fileTools && !exec && !fileToolsRunnable(env)) {
+    cfg.fileTools = false;
+    log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
+  }
   if (standingIntent.length) {
     log(
       "ignored standing intent flags (unsupported in connector config):",

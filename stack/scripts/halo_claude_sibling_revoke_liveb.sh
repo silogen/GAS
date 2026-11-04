@@ -140,6 +140,7 @@ run_trial() {
     FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}' \
     GATEWAY_MCP_TOKEN="$MCP_TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GATEWAY_PORT" \
     SANDBOX_SOCKET="$SANDBOX_SOCKET" SANDBOX_PROFILE=high_assurance HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 \
+    GAS_FILE_TOOLS=off \
     node "$ROOTDIR/gateway/unified_server.js" > "$trial/gw.log" 2>&1 &
   local GW_PID=$!
   sleep 2
