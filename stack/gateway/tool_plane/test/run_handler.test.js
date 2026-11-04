@@ -325,6 +325,7 @@ test("handleRun: revoke(L2) refuses L3 next renew; sibling L4 still runs", async
     assert.equal(drained.event.decision, "block");
     assert.equal(drained.event.outcome, "not_run");
     assert.equal(drained.event.block_reason, "lease_revoked");
+    assert.equal(drained.mcpText, "[blocked] admission refused (the lease was revoked) under ReadOnly; command was not run");
     assert.equal(drained.event.lease_id, "L3");
     assert.equal(l4exec, 1);
     assert.equal(sibling.ran, true);
@@ -419,6 +420,7 @@ test("handleRun: sibling envelope declare is refuse cross_lease_state and does n
     assert.equal(share.event.admission.decision, "refuse");
     assert.equal(share.event.admission.reason, "cross_lease_state");
     assert.equal(share.event.block_reason, "cross_lease_state");
+    assert.match(share.mcpText, /^\[blocked\] admission refused \(another lease's state is not shared with this one\)/);
     assert.equal(share.event.decision, "block");
     assert.equal(share.event.outcome, "not_run");
     assert.deepEqual(share.event.admission.evidence, []);
@@ -1302,7 +1304,158 @@ test("handleRun: a lineage start whose write transaction fails is refused, not r
     assert.equal(execs, 0);
     assert.equal(out.ran, false);
     assert.equal(out.event.block_reason, BLOCK_REASON.unknown_lease);
+    assert.match(out.mcpText, /^\[blocked\] admission refused \(unknown lease\)/);
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 2026-11-04T05:08:11Z, and a fraction the text drops.
+const TAINTED_AT = 1793768891.5;
+const taintBy = (tool, reasons, cleared = null) => ({ cleared, began: { tool, reasons, at: TAINTED_AT }, digests: [] });
+
+test("refusals: a push with no egress names the envelope, and the taint that took the network away", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-egress-"));
+  try {
+    const push = (taint) => {
+      const id = identity("sess-refusal-egress");
+      id.lineage.envelope = ENVELOPE.ExecuteLocal;
+      if (taint) id.taint = taint;
+      return handleRun({
+        command: "git push origin main",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: noExec,
+      });
+    };
+    const plain = await push(null);
+    assert.equal(plain.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.equal(plain.mcpText, "[blocked] egress refused: ExecuteLocal has no network; command was not run");
+    assert.equal(
+      (await push(taintBy("mcp__qa__ask", ["outside_source"]))).mcpText,
+      "[blocked] egress refused: ExecuteLocal has no network, because the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); command was not run",
+    );
+    assert.equal(
+      (await push(taintBy("mcp__qa__ask", ["outside_source"], { by: "ops", reason: "read it" }))).mcpText,
+      plain.mcpText,
+      "a cleared taint is not named",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: a push GAS cannot parse says what goes out, under the envelope", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-parse-"));
+  try {
+    const id = identity("sess-refusal-parse");
+    id.lineage.envelope = ENVELOPE.WriteCapable;
+    const out = await handleRun({
+      command: "git push --force origin main",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: {},
+      exec: noExec,
+    });
+    assert.equal(out.mcpText, '[blocked] egress refused under WriteCapable: only a plain "git push [remote] [ref]" goes out; command was not run');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: a push from a lease that cannot push, or with no approver, says so", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-push-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    sink.applyLeaseCommand({
+      command_id: "mint:L-EL",
+      op: LEASE_OP.mint,
+      lease_id: "L-EL",
+      parent_lease_id: "L-ROOT",
+      envelope: ENVELOPE.ExecuteLocal,
+      egress: githubDest,
+    });
+    const push = (lease_id, approver) =>
+      handleRun({
+        command: "git push origin main",
+        identity: childIdentity(`sess-${lease_id}`, lease_id, "L-ROOT"),
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot: join(dir, "state"),
+        approver,
+        exec: noExec,
+      });
+    assert.equal(
+      (await push("L-EL", "ops")).mcpText,
+      "[blocked] egress refused: ExecuteLocal cannot push, only WriteCapable can; command was not run",
+    );
+    assert.equal(
+      (await push("L-PUB", null)).mcpText,
+      "[blocked] egress refused under WriteCapable: a push needs an approver, and none is set; command was not run",
+    );
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: an admission refusal names the envelope and the taint in force", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-admission-"));
+  try {
+    const id = identity("sess-refusal-admission");
+    id.taint = taintBy("mcp__axis__run", ["consult_veto"]);
+    const out = await handleRun({
+      command: "echo no",
+      identity: id,
+      seq: 0,
+      sink: memSink(),
+      fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+      env: { AXIS_ADMISSION_REFUSE: "1" },
+      exec: noExec,
+    });
+    assert.equal(
+      out.mcpText,
+      "[blocked] admission refused under ReadOnly, and a tool result was withheld (mcp__axis__run, 2026-11-04T05:08:11Z); command was not run",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: a command that ran and failed ends with its envelope; one that succeeded does not", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-failed-run-"));
+  try {
+    const run = (code, { envelope = ENVELOPE.ExecuteLocal, taint = null } = {}) => {
+      const id = identity("sess-failed-run");
+      id.lineage.envelope = envelope;
+      if (taint) id.taint = taint;
+      const stderr = code ? "Could not resolve host" : "";
+      return handleRun({
+        command: "pip install requests",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => ({ code, stdout: "out", stderr, stdoutRaw: "out", stderrRaw: stderr, timedOut: false, durationMs: 1 }),
+      });
+    };
+    assert.equal((await run(0)).mcpText, "out\n[exit 0]");
+    assert.equal((await run(1)).mcpText, "out\n[stderr]\nCould not resolve host\n[exit 1]\n[envelope ExecuteLocal: no network]");
+    const tainted = await run(1, { envelope: ENVELOPE.ReadOnly, taint: taintBy("mcp__qa__ask", ["outside_source"]) });
+    assert.equal(
+      tainted.mcpText.split("\n").at(-1),
+      "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

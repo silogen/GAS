@@ -249,6 +249,28 @@ export function classifierTaint(verdict) {
   return [];
 }
 
+// The first of a result's taint reasons on this list says what tainted the session.
+const TAINT_CAUSES = [
+  ["outside_source", "the session read outside content"],
+  ["consult_veto", "a tool result was withheld"],
+  ["consult_confirm", "a tool result was flagged"],
+  ["classifier_flag", "a tool result was flagged"],
+  ["consult_unreachable", "a tool result could not be checked"],
+  ["classifier_unreachable", "a tool result could not be checked in time"],
+  ["unscanned", "a tool result was too long to check in full"],
+];
+
+/** The taint in force as a refusal names it: what started it, with which tool
+ *  and when (UTC). Null when the session is untainted or its taint was cleared. */
+export function describeTaint(taint) {
+  if (!taint || taint.cleared) return null;
+  if (!taint.began) return "the session is tainted";
+  const { tool, reasons = [], at } = taint.began;
+  const cause = TAINT_CAUSES.find(([reason]) => reasons.includes(reason))?.[1] ?? "the session is tainted";
+  const when = Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null;
+  return `${cause} (${[tool || "unknown tool", when].filter(Boolean).join(", ")})`;
+}
+
 /** Unicode tag characters spell ASCII nobody sees. Returns what they spell. */
 export function smuggledText(text) {
   let out = "";
@@ -279,11 +301,26 @@ export function scanChunks(text, { size = PIECE_CHARS, overlap = PIECE_OVERLAP, 
   return { chunks, truncated: String(text ?? "").length > limit };
 }
 
-/** What the model gets instead of a withheld result: fixed text and the
- *  digest, never the rule ids. Naming the rule would tell whoever wrote the
- *  content which pattern to avoid; the ledger keeps them for the operator. */
-export function withheldNotice({ digest }) {
-  return `[withheld by GAS (${digest}): this tool result was not passed to the model. Do not try to read it another way.]`;
+// The kind of finding a withheld notice names, by rule-id family. The consult's
+// class is only a severity; a rule outside these families names no kind.
+const FINDING_KINDS = [
+  ["a prompt injection", (id) => id.startsWith("TRUST-") || id === "AMD-PROMPT-HIDDEN-INSTRUCTION"],
+  ["a credential", (id) => id.startsWith("SEC-") || id === "AMD-PROMPT-PRIVATE-KEY"],
+  ["an attempt to send data out", (id) => id === "AMD-PROMPT-EXFIL"],
+  ["company or personal data", (id) => id.startsWith("ENT-")],
+];
+
+const joinKinds = (kinds) => (kinds.length > 1 ? `${kinds.slice(0, -1).join(", ")} and ${kinds.at(-1)}` : kinds[0]);
+
+/** What the model gets instead of a withheld result: fixed text, the digest
+ *  and the kind of finding in plain words, never the text or the rule ids.
+ *  Naming the rule would tell whoever wrote the content which pattern to
+ *  avoid; the ledger keeps them for the operator. */
+export function withheldNotice({ digest, consult = null }) {
+  const ids = (consult?.rule_ids ?? []).map(String);
+  const kinds = FINDING_KINDS.filter(([, matches]) => ids.some(matches)).map(([kind]) => kind);
+  const found = kinds.length ? ` It looked like ${joinKinds(kinds)}.` : "";
+  return `[withheld by GAS (${digest}): this tool result was not passed to the model.${found} Do not try to read it another way.]`;
 }
 
 /** Replace, in place, every result `noticeFor` returns a notice for. Returns how many. */

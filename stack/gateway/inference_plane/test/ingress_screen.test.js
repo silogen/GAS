@@ -137,6 +137,7 @@ test("a vetoed result is withheld every time the harness sends it, and taints th
   assert.equal((await s.screen(body)).changed, true);
   assert.equal(forwarded(body, 0), "# Parser");
   assert.match(forwarded(body, 1), /^\[withheld by GAS \(sha256:[0-9a-f]{64}\): this tool result was not passed to the model/);
+  assert.match(forwarded(body, 1), /It looked like an attempt to send data out\./, "the notice names the kind of finding");
   assert.doesNotMatch(forwarded(body, 1), /AMD-PROMPT-EXFIL/, "the notice does not name the rule");
   assert.doesNotMatch(JSON.stringify(body), /id_rsa/);
   const [ev] = s.events.filter((e) => e.withheld);
