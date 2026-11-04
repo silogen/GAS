@@ -23,7 +23,7 @@ be set up on a deskside?
 |---|---|---|---|
 | `DEFENSECLAW_SESSION=on` | GAS sends `SessionStart`, each prompt as `UserPromptSubmit`, each run's outcome, `Stop` and `SessionEnd`, so DefenseClaw keeps the session | Rules only: three download-and-run chains caught that per-command checks miss, no false positives, and faster (no 600 ms wait for a `SessionStart` on each session's first tool call). With a local judge in DefenseClaw's local-model settings: no added time, and the tool judge gets the user's request and answers within its window | On: the unified gateway's default when DefenseClaw is consulted |
 | The judge (`DC_JUDGE=on`) | DefenseClaw asks a model about the calls its rules leave open (`regex_judge`) | 1.5–3.8 s per judged tool call on Halo. A verdict counts only within DefenseClaw's window for a tool call: 2 s, or up to 3.4 s when the caller sends `X-DefenseClaw-Hook-Answer-Within-Ms` | Off by default on Halo for now: neither model below is both accurate and fast enough |
-| Prompts by rules (`DC_JUDGE_PROMPT=regex_only`; DefenseClaw's `guardrail.detection_strategy_prompt: regex_only`) | No prompt judges; the tool judge stays, and still gets the user's request | Removes the queue the prompt judges cause: with them on, every prompt waited the full 15 s and the tool judge answered too late | Always, with a judge on a local model |
+| Prompts by rules (`DC_JUDGE_PROMPT=regex_only`, `start_defenseclaw.sh`'s default with the judge on; DefenseClaw's `guardrail.detection_strategy_prompt: regex_only`) | No prompt judges; the tool judge stays, and still gets the user's request | Removes the queue the prompt judges cause: with them on, every prompt waited the full 15 s and the tool judge answered too late | Always, with a judge on a local model |
 | `DC_JUDGE_MAX_PARALLEL=1` (`guardrail.judge.max_parallel`) | DefenseClaw sends one judge call at a time, the tool judge first | Keeps the queue short, but the prompt judges still don't fit | Only if the prompt judges are kept |
 | The judge model | | Qwen3-Coder-30B: fast enough (about 1.5 s per tool call), but blocked 5 of 20 ordinary coding sessions in DefenseClaw's benchmark. Gemma 4 26B: as accurate as Cisco's Bedrock result, but 2.5–3.8 s per tool call, past the window | Neither yet. Next to try: DefenseClaw's decision model, or a faster accurate model |
 
@@ -198,10 +198,11 @@ The lineage probe passes on 1.0.6. DefenseClaw files the records
   costs nothing, and it is what lets the tool judge know the user's request and
   answer in time. The unified gateway now turns it on whenever DefenseClaw is
   consulted; `DEFENSECLAW_SESSION=off` keeps the per-command checks alone.
-- **The judge off by default on Halo.** On, it runs in DefenseClaw's
-  local-model settings (`DC_JUDGE_PROMPT=regex_only`): the prompt judges don't
-  fit one local model, with or without `max_parallel: 1`. Neither model tested
-  is both accurate and fast enough for the window.
+- **The judge off by default on Halo.** On, `start_defenseclaw.sh` now runs it
+  in DefenseClaw's local-model settings (prompts by rules,
+  `DC_JUDGE_PROMPT=regex_judge` to keep the prompt judges): they don't fit one
+  local model, with or without `max_parallel: 1`. Neither model tested is both
+  accurate and fast enough for the window.
 - **For DefenseClaw:** cancel the model request when a judge call is dropped;
   `max_parallel: 1` as the default for a local endpoint; a higher window cap
   for a caller that, like GAS, waits for the answer; `enable_thinking: false`

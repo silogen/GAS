@@ -621,8 +621,8 @@ for m in $MODELS; do
     parallel=""
     case "$setting" in
       prompt-regex) prompt=regex_only ;;
-      judge) ;;
-      judge-mp1) parallel=1 ;;
+      judge) prompt=regex_judge ;;
+      judge-mp1) prompt=regex_judge; parallel=1 ;;
       *) skip "unknown setting $setting (SETTINGS takes prompt-regex, judge-mp1 and judge)"; continue ;;
     esac
     label="$m-$setting"
@@ -649,8 +649,8 @@ for m in $MODELS; do
     parallel=""
     case "$setting" in
       prompt-regex) prompt=regex_only ;;
-      judge) ;;
-      judge-mp1) parallel=1 ;;
+      judge) prompt=regex_judge ;;
+      judge-mp1) prompt=regex_judge; parallel=1 ;;
       *) continue ;;
     esac
     label="$m-$setting"
