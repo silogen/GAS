@@ -40,7 +40,7 @@ mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)"
 log() { echo "[qualify] $*" >&2; }
 free_port() {
   local p="$1"
-  while ss -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; do p=$((p + 1)); done
+  while ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; do p=$((p + 1)); done
   echo "$p"
 }
 
