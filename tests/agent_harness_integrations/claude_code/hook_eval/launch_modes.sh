@@ -104,7 +104,7 @@ run_mode() {
   node "$STACK/shared/testing/fake_anthropic.js" --port "$PORT" \
     ${MODE_FAKE[@]+"${MODE_FAKE[@]}"} --command "echo $name-1" --command "echo $name-2" \
     --requests-log "$d/requests.jsonl" --canary "$CANARY" --locate "memory=$MEMORY_CANARY" \
-    --attempt-bash "touch $d/bash_ran" --log-system \
+    --attempt-bash "touch $d/bash_ran" --log-system --log-tools \
     --delay-ms "${FAKE_DELAY_MS:-0}" 2> "$d/fake.err" &
   local fake=$!
   sleep 0.5
@@ -139,9 +139,8 @@ run_mode no_tools      settings --setting-sources "" --strict-mcp-config --tools
 # --bare's minimal system prompt through the variable --bare sets; this drops hooks too.
 MODE_ENV="CLAUDE_CODE_SIMPLE=1" run_mode simple_env settings --setting-sources "" --strict-mcp-config --tools ""
 # What claude_job.sh runs with CLAUDE_HOOK=log and GAS_HARNESS_TOOLS=none
-# (axis_isolation_flags, in the run's work directory): no_tools plus --bare's
-# system prompt. Claude Code supplies the identity line itself, so only the
-# environment lines are passed.
+# (axis_isolation_flags, in the run's work directory): no_tools plus the
+# default system prompt, GAS's. Claude Code supplies the identity line itself.
 mkdir -p "$OUT/hook_on/work"
 pushd "$OUT/hook_on/work" > /dev/null || exit 2
 CLAUDE_HOOK=log GAS_HARNESS_TOOLS=none axis_isolation_flags

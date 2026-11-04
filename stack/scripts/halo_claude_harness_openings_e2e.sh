@@ -19,7 +19,7 @@
 # GAS_PROJECT_MEMORY_REF; memory nobody named goes through the unified
 # gateway, which taints the session when it loads (u-* jobs).
 #
-#   off           GAS_HARNESS_TOOLS=none: --bare; a bookkeeping call is refused
+#   off           GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal: --bare; a bookkeeping call is refused
 #   default       no setting: the todo list, offered and working, and nothing
 #                 more; the record; the run call cites the digest of no bytes
 #   on            both opened, memory from the reference: the todo list and
@@ -91,7 +91,7 @@
 # the packed Claude Code as uid 10000, from the argv axis_guest_claude_argv
 # planned on the host, and the run calls run in the VM. Each job's harness
 # receipt, and the helper's redeem of it, are over that argv, memory and all.
-#   v-none        GAS_HARNESS_TOOLS=none: --bare, a TodoWrite call refused
+#   v-none        GAS_HARNESS_TOOLS=none, GAS_HARNESS_PROMPT=minimal: --bare, a TodoWrite call refused
 #   v-book        no setting: the todo list, offered and working; the record
 #   v-plan        planning's front end under plan first: the question, the
 #                 approved plan's WriteCapable lease, the run call citing it
@@ -389,7 +389,7 @@ TAINTED_AT_LOAD='JSON.stringify(s.ledger.taints.map((t) => t.reasons)) === JSON.
 # to resume. The jobs that start one in the work repository run as users of
 # their own.
 echo "== off: GAS_HARNESS_TOOLS=none, nothing opened"
-job off "$W" "GAS_HARNESS_TOOLS=none AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
+job off "$W" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal AXIS_NEW_WORK=1 AXIS_USER=e2e-off" "${TODO[@]}" --command "echo off"
 expect off "Claude Code offered no built-in tool" 's.offered.length === 0'
 expect off "a TodoWrite call was refused" 's.results.TodoWrite && s.results.TodoWrite.every((r) => r.startsWith("error"))'
 expect off "no project memory, no launch record" '!s.located.memory.anywhere && s.ledger.harness_launch === null && s.launch === null'
@@ -1007,7 +1007,7 @@ EOF
   VM_DIRECT_DIGEST="$(digest "$VM_DIRECT")"
 
   echo "== v-none: nothing opened, the harness in the session VM"
-  vjob v-none "$VW" "GAS_HARNESS_TOOLS=none AXIS_NEW_WORK=1 AXIS_USER=e2e-vnone" "Use the run tool to inspect the workspace, then report." \
+  vjob v-none "$VW" "GAS_HARNESS_TOOLS=none GAS_HARNESS_PROMPT=minimal AXIS_NEW_WORK=1 AXIS_USER=e2e-vnone" "Use the run tool to inspect the workspace, then report." \
     "${TODO[@]}" --command "echo v-none"
   grep -q '"--bare"' "$D/v-none/harness_argv.json" && pass "v-none: the guest started --bare" || fail "v-none: no --bare in the guest argv"
   expect v-none "a TodoWrite call was refused, and no launch record" 's.results.TodoWrite?.every((r) => r.startsWith("error")) && s.ledger.harness_launch === null'
