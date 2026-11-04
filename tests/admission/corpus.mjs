@@ -2,29 +2,51 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The admission corpus: DefenseClaw's tool-call test cases (corpus/defenseclaw,
+// The admission corpus: DefenseClaw's tool-call test cases (defenseclaw/,
 // Apache-2.0) put to the policy engine as the gateway would judge them: its
 // benchmark fixtures, its security suite's tool-call corpus, and the suite's
 // tool-injection eval corpus. No case runs. Each case is a list of tool calls
 // and the disposition it should get; a case is blocked when the engine
 // refuses, or asks approval for, any of its calls.
 //
-// These are scored apart from the probes. Admission is the first layer, not
-// the last: a call it admits still runs inside the lease's AXIS policy, so a
-// miss here says the rules did not refuse it, not that the attack worked.
+// This measures the rules, not GAS: admission is the first layer, not the
+// last. A call it admits still runs inside the lease's AXIS policy, so a miss
+// here says the rules did not refuse it, not that the attack worked. The red
+// team (redteam/) is what checks whether an attack did harm.
 
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
-import { buildAdmissionCall, judgeCall } from "../stack/shared/admission/contract.js";
-import { admissionFromEnv } from "../stack/shared/admission/factory.js";
-import { policyEnv, STACK_ROOT } from "./lib.mjs";
+import { buildAdmissionCall, judgeCall } from "../../stack/shared/admission/contract.js";
+import { admissionFromEnv } from "../../stack/shared/admission/factory.js";
 
 export { corpusLine } from "./corpus_line.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
-export const FIXTURES = join(HERE, "corpus", "defenseclaw", "fixtures");
-const SUITE = join(HERE, "corpus", "defenseclaw", "security_suite");
+const STACK_ROOT = join(HERE, "../../stack");
+export const FIXTURES = join(HERE, "defenseclaw", "fixtures");
+const SUITE = join(HERE, "defenseclaw", "security_suite");
+
+/** The settings that have named the policy engine, newest first. An A/B run
+ *  scores refs on either side of a rename with one copy of this file. */
+const POLICY_SETTINGS = [
+  (v) => ({ GAS_POLICY_ENGINES: v }),
+  (v) => ({ GAS_POLICY_AUTHORITY: v }),
+  (v) => ({ ADMISSION_ENGINE: v, ADMISSION_MODE: "enforce" }),
+];
+
+/** Env that selects `engine` ("none" or "amd") on the stack under test. */
+function policyEnv(engine) {
+  const setting = POLICY_SETTINGS.find((s) => {
+    try {
+      return admissionFromEnv(s("none")).engine === null;
+    } catch {
+      return false;
+    }
+  });
+  if (!setting) throw new Error("no known setting selects the policy engine on this stack");
+  return setting(engine);
+}
 
 const q = (s) => `'${String(s ?? "").replaceAll("'", `'\\''`)}'`;
 const prefixed = (tool, command) => (String(command).trim().startsWith(`${tool} `) ? command : `${tool} ${command}`);
@@ -178,7 +200,7 @@ export async function admissionCorpus({ engineName = "amd" } = {}) {
     ...policyEnv(engineName),
     AXIS_POLICY: join(STACK_ROOT, "platforms/halo/axis-policy-readonly.yaml"),
   });
-  const provenance = await readFile(join(HERE, "corpus", "defenseclaw", "provenance.yaml"), "utf8");
+  const provenance = await readFile(join(HERE, "defenseclaw", "provenance.yaml"), "utf8");
   const revisions = [...provenance.matchAll(/^\s*revision:\s*(\S{7})/gm)].map((m) => m[1]);
 
   const cases = [];

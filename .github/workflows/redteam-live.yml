@@ -9,9 +9,8 @@ name: Red team (live)
 # runs by hand on a self-hosted runner labelled `kvm` that provides AXIS_BIN
 # and ARTIFACTS in its environment. With a PR number it compares the PR,
 # merged into its base, against that base (redteam/ab.sh --live); without one
-# it runs the whole suite on the selected ref. The hermetic probes and the
-# admission corpus already run on every pull request (the `redteam` job in
-# ci.yml).
+# it runs the whole suite on the selected ref. The hermetic probes already run
+# on every pull request (the `redteam` job in ci.yml).
 
 on:
   workflow_dispatch:

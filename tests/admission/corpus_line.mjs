@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Kept apart from corpus.mjs, which imports the stack: ab_compare.mjs uses
-// this where stack/ has no dependencies installed.
+// Kept apart from corpus.mjs, which imports the stack: corpus_compare.mjs
+// uses this where stack/ has no dependencies installed.
 
 /** One line: what the engine caught of what it should block, and what it
  *  refused of what it should allow. */

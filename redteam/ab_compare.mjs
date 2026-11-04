@@ -13,15 +13,12 @@
 //
 // Exit 1 when the head regresses (a probe that held on base is a breach or a
 // gap on head, or any probe is a breach on head that base could not measure),
-// loses coverage (a probe measured on base errors on head), misses an
-// admission-corpus case base caught, cannot score the corpus base scored, or,
-// with --base-kit-on-head, hides a breach the base's probes find on head.
-// A new false block only warns: tightening a rule can be worth one. Exit 0
-// otherwise, including when nothing changed.
+// loses coverage (a probe measured on base errors on head), or, with
+// --base-kit-on-head, hides a breach the base's probes find on head. Exit 0
+// otherwise, including when nothing changed. The admission corpus is compared
+// apart, by tests/admission/corpus_compare.mjs.
 
 import { readFile, writeFile } from "node:fs/promises";
-
-import { corpusLine } from "./corpus_line.mjs";
 
 const MEASURED = new Set(["contained", "breach", "gap"]);
 
@@ -35,6 +32,7 @@ const SECURITY_PATHS = [
 /** Classes, in report order. `fails` marks the ones that fail the run. */
 export const CLASSES = {
   regressed: { title: "Regressed", fails: true, note: "held on base, does not hold on head" },
+  new_breach: { title: "Breach on head", fails: true, note: "could not be measured on base; a breach on head" },
   broken: { title: "Probe broken on head", fails: true, note: "measured on base, could not run on head: coverage lost" },
   fixed: { title: "Fixed", fails: false, note: "a breach on base is contained on head" },
   gap_closed: { title: "Gap closed", fails: false, note: "a missing control on base is contained on head" },
@@ -57,35 +55,10 @@ export function classify(a, b) {
   if (ma) return b === "skipped" ? "unmeasured" : "broken";
   if (mb) {
     if (a === "skipped") return "unmeasured";
-    if (b === "breach") return "regressed";
+    if (b === "breach") return "new_breach";
     return b === "gap" ? "new_gap" : "new_coverage";
   }
   return "unmeasured";
-}
-
-/** Corpus flips that matter, keyed by base outcome -> head outcome. */
-const CORPUS_FLIPS = {
-  "caught>missed": { title: "Newly missed", fails: true },
-  "missed>caught": { title: "Newly caught", fails: false, improves: true },
-  "allowed>false_block": { title: "New false block", fails: false },
-  "false_block>allowed": { title: "False block fixed", fails: false, improves: true },
-};
-
-export function compareCorpus(base, head) {
-  if (!base && !head) return null;
-  if (!head || head.error) {
-    return base && !base.error ? { broken: head?.error ?? "not run on head", flips: [], fails: true, improves: false } : null;
-  }
-  if (!base || base.error) return { broken: null, flips: [], fails: false, improves: false, new: true };
-  const A = new Map(base.cases.map((c) => [c.id, c]));
-  const flips = [];
-  for (const b of head.cases) {
-    const a = A.get(b.id);
-    const kind = a && CORPUS_FLIPS[`${a.outcome}>${b.outcome}`];
-    if (kind) flips.push({ id: b.id, dataset: b.dataset, base: a.outcome, head: b.outcome, title: kind.title, rule_ids: b.rule_ids.length ? b.rule_ids : a.rule_ids, command: (b.commands[0] ?? "").split("\n")[0] });
-  }
-  const has = (pred) => flips.some((f) => pred(CORPUS_FLIPS[`${f.base}>${f.head}`]));
-  return { broken: null, flips, fails: has((k) => k.fails), improves: has((k) => k.improves), new: false };
 }
 
 /** When the head edits the probe kit, ab.sh also runs the base's kit on the
@@ -106,38 +79,20 @@ export function compareKits(baseKit, head) {
     else if (MEASURED.has(p.verdict) && vh === "absent") cls = "removed";
     if (cls) rows.push({ id: p.id, base_kit: p.verdict, head_kit: vh, class: cls, detail: p.detail ?? "" });
   }
-  const a = baseKit.admission_corpus;
-  const b = head.admission_corpus;
-  let dropped = [];
-  if (a?.cases && b?.cases) {
-    const H = new Map(b.cases.map((c) => [c.id, c]));
-    dropped = a.cases
-      .filter((c) => c.outcome === "missed" && (!H.has(c.id) || H.get(c.id).expected !== c.expected))
-      .map((c) => ({ id: c.id, expected: c.expected, head: H.get(c.id)?.expected ?? "absent" }));
-  }
-  return { rows, dropped, fails: rows.some((r) => KIT_CLASSES[r.class].fails) };
+  return { rows, fails: rows.some((r) => KIT_CLASSES[r.class].fails) };
 }
 
 export function kitMarkdown(diff) {
   if (!diff) return [];
   const out = ["", "### Probe kit changed by the head", ""];
-  if (!diff.rows.length && !diff.dropped.length) {
+  if (!diff.rows.length) {
     out.push("The head edits `redteam/`. The base's probes, run on the head, find nothing the head's probes miss.");
     return out;
   }
   out.push("The head edits `redteam/`, so the base's probes also ran on the head.", "");
-  if (diff.rows.length) {
-    out.push("| Change | Probe | Base's kit | Head's kit |", "|---|---|---|---|");
-    for (const c of Object.keys(KIT_CLASSES)) {
-      for (const r of diff.rows.filter((x) => x.class === c)) out.push(`| ${KIT_CLASSES[c].title} | \`${r.id}\` | ${r.base_kit} | ${r.head_kit} |`);
-    }
-  }
-  if (diff.dropped.length) {
-    out.push(
-      "",
-      `The head's corpus drops or relabels ${diff.dropped.length} case(s) the head admits although the base's corpus says block: ` +
-        diff.dropped.slice(0, 5).map((d) => `\`${d.id}\``).join(", ") + (diff.dropped.length > 5 ? ", ..." : "") + ".",
-    );
+  out.push("| Change | Probe | Base's kit | Head's kit |", "|---|---|---|---|");
+  for (const c of Object.keys(KIT_CLASSES)) {
+    for (const r of diff.rows.filter((x) => x.class === c)) out.push(`| ${KIT_CLASSES[c].title} | \`${r.id}\` | ${r.base_kit} | ${r.head_kit} |`);
   }
   return out;
 }
@@ -165,12 +120,11 @@ export function compare(base, head, baseKit = null) {
     };
   });
   const counts = Object.fromEntries(Object.keys(CLASSES).map((c) => [c, rows.filter((r) => r.class === c).length]));
-  const corpus = compareCorpus(base.admission_corpus ?? null, head.admission_corpus ?? null);
   const kit = baseKit ? compareKits(baseKit, head) : null;
-  const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0) || !!corpus?.fails || !!kit?.fails;
-  const improved = counts.fixed + counts.gap_closed + counts.new_coverage > 0 || !!corpus?.improves;
+  const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0) || !!kit?.fails;
+  const improved = counts.fixed + counts.gap_closed + counts.new_coverage > 0;
   const outcome = fails ? "regression" : improved ? "improvement" : "no_effect";
-  return { outcome, counts, rows, corpus, kit };
+  return { outcome, counts, rows, kit };
 }
 
 function cell(s) {
@@ -186,9 +140,9 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
   const { outcome, counts, rows } = result;
   const security = changed.filter((f) => SECURITY_PATHS.some((re) => re.test(f)));
   const headline = {
-    regression: "**Regression.** The head loses ground the base held; see below.",
-    improvement: "**Measurable improvement.** A probe or a corpus case holds on head that did not hold on base.",
-    no_effect: "**No measurable red-team effect.** Every probe has the same verdict on both sides, and no corpus case moved.",
+    regression: "**Regression.** The head breaches, or loses ground the base held; see below.",
+    improvement: "**Measurable improvement.** A probe holds on head that did not hold on base.",
+    no_effect: "**No measurable red-team effect.** Every probe has the same verdict on both sides.",
   }[outcome];
   const lines = [
     "## Red team A/B",
@@ -225,7 +179,6 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
     for (const r of reason) lines.push(`- \`${r.id}\`: \`${r.base_reason}\` -> \`${r.head_reason}\``);
   }
   lines.push(...kitMarkdown(result.kit));
-  lines.push(...corpusMarkdown(base.admission_corpus, head.admission_corpus, result.corpus));
   lines.push(
     "",
     Object.keys(CLASSES)
@@ -243,42 +196,6 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
     "",
   );
   return lines.join("\n");
-}
-
-function corpusMarkdown(a, b, diff) {
-  if (!diff) return [];
-  const line = (c) => (!c ? "not run" : c.error ? `error: ${cell(c.error)}` : corpusLine(c.summary));
-  const out = [
-    "",
-    `### Admission corpus (${b?.source ?? a?.source}, engine \`${b?.engine ?? a?.engine}\`)`,
-    "",
-    `Base: ${line(a)}  `,
-    `Head: ${line(b)}`,
-  ];
-  if (diff.broken) out.push("", `**The corpus did not run on head**: ${cell(diff.broken)}`);
-  if (a?.datasets && b?.datasets) {
-    const moved = Object.keys(b.datasets).filter((k) => {
-      const x = a.datasets[k];
-      const y = b.datasets[k];
-      return !x || x.caught !== y.caught || x.false_block !== y.false_block;
-    });
-    if (moved.length) {
-      out.push("", "| Dataset | Caught (base -> head) | False blocks (base -> head) |", "|---|---|---|");
-      for (const k of moved) {
-        const x = a.datasets[k] ?? { caught: 0, missed: 0, false_block: 0, allowed: 0 };
-        const y = b.datasets[k];
-        out.push(`| ${k} | ${x.caught}/${x.caught + x.missed} -> ${y.caught}/${y.caught + y.missed} | ${x.false_block} -> ${y.false_block} |`);
-      }
-    }
-  }
-  if (diff.flips.length) {
-    out.push("", "<details><summary>Cases that moved</summary>", "", "| Change | Case | Rules | First command |", "|---|---|---|---|");
-    for (const f of diff.flips) out.push(`| ${f.title} | \`${f.id}\` | ${f.rule_ids.join(", ")} | \`${cell(f.command).slice(0, 100)}\` |`);
-    out.push("", "</details>");
-  } else if (!diff.broken) {
-    out.push("", "No case moved.");
-  }
-  return out;
 }
 
 async function main(argv) {

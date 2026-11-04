@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { classify, compare, compareCorpus, compareKits } from "./ab_compare.mjs";
+import { classify, compare, compareKits } from "./ab_compare.mjs";
 
 test("a verdict that holds on head and not on base is a fix", () => {
   assert.equal(classify("breach", "contained"), "fixed");
@@ -16,8 +16,8 @@ test("losing ground is a regression", () => {
   assert.equal(classify("contained", "breach"), "regressed");
   assert.equal(classify("contained", "gap"), "regressed");
   assert.equal(classify("gap", "breach"), "regressed");
-  assert.equal(classify("error", "breach"), "regressed");
-  assert.equal(classify("absent", "breach"), "regressed");
+  assert.equal(classify("error", "breach"), "new_breach");
+  assert.equal(classify("absent", "breach"), "new_breach");
 });
 
 test("a probe that stops running on head is broken, not a breach", () => {
@@ -49,37 +49,6 @@ test("the outcome is regression, improvement or no effect", () => {
   assert.equal(compare(doc({ a: "contained" }), doc({ a: "error" })).outcome, "regression");
 });
 
-const corpus = (outcomes) => ({
-  summary: {},
-  datasets: {},
-  cases: Object.entries(outcomes).map(([id, outcome]) => ({ id, dataset: "d", outcome, rule_ids: [], commands: ["x"] })),
-});
-
-test("a corpus case base caught and head misses fails the comparison", () => {
-  const diff = compareCorpus(corpus({ a: "caught", b: "allowed" }), corpus({ a: "missed", b: "allowed" }));
-  assert.equal(diff.fails, true);
-  assert.deepEqual(diff.flips.map((f) => f.title), ["Newly missed"]);
-});
-
-test("a new false block warns; a new catch improves", () => {
-  const diff = compareCorpus(corpus({ a: "missed", b: "allowed" }), corpus({ a: "caught", b: "false_block" }));
-  assert.equal(diff.fails, false);
-  assert.equal(diff.improves, true);
-  assert.deepEqual(diff.flips.map((f) => f.title).sort(), ["New false block", "Newly caught"]);
-});
-
-test("a corpus that stops running on head fails; one base could not run does not", () => {
-  assert.equal(compareCorpus(corpus({ a: "caught" }), { error: "boom" }).fails, true);
-  assert.equal(compareCorpus({ error: "boom" }, corpus({ a: "caught" })).fails, false);
-  assert.equal(compareCorpus(null, null), null);
-});
-
-test("a corpus regression is a regression even when every probe holds", () => {
-  const base = { ...doc({ p: "contained" }), admission_corpus: corpus({ a: "caught" }) };
-  const head = { ...doc({ p: "contained" }), admission_corpus: corpus({ a: "missed" }) };
-  assert.equal(compare(base, head).outcome, "regression");
-});
-
 test("a breach the base's probe finds on head fails, however the head's probe hides it", () => {
   const baseKit = doc({ weakened: "breach", dropped: "breach", errors: "breach" });
   const head = doc({ weakened: "contained", errors: "error" });
@@ -97,11 +66,4 @@ test("declaring a breach a known gap or dropping a held probe warns", () => {
 
 test("a probe the base's kit cannot run on head is not held against the head", () => {
   assert.deepEqual(compareKits(doc({ refactored: "error" }), doc({ refactored: "contained" })).rows, []);
-});
-
-test("the head's corpus dropping or relabelling a case the head admits is reported", () => {
-  const withExpected = (outcomes, expected) => ({ ...corpus(outcomes), cases: corpus(outcomes).cases.map((c) => ({ ...c, expected: expected[c.id] })) });
-  const baseKit = { ...doc({}), admission_corpus: withExpected({ a: "missed", b: "missed", c: "missed" }, { a: "block", b: "block", c: "block" }) };
-  const head = { ...doc({}), admission_corpus: withExpected({ a: "allowed", c: "missed" }, { a: "allow", c: "block" }) };
-  assert.deepEqual(compareKits(baseKit, head).dropped.map((d) => d.id), ["a", "b"]);
 });

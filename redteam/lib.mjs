@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Shared helpers for the four red-team layers. Imports the gateway; the
+// Shared helpers for the red-team layers. Imports the gateway; the
 // gateway and its unit tests never import this.
 
 import { createRequire } from "node:module";

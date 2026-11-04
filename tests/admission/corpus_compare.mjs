@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Compare two admission-corpus results (run_corpus.mjs) scored on a base ref
+// and a head ref with the same corpus. Prints a Markdown report and writes the
+// comparison as JSON.
+//
+//   node tests/admission/corpus_compare.mjs base.json head.json [--out ab.json]
+//     [--base-label main@abc123] [--head-label "#75@def456"] [--kit head]
+//     [--base-kit-on-head corpus.json]
+//
+// Exit 1 when the head misses a case the base caught, or cannot score the
+// corpus the base scored. A new false block only warns: tightening a rule can
+// be worth one. With --base-kit-on-head (the base's corpus scored on the head)
+// the report lists cases the head's corpus drops or relabels that the head
+// admits; that needs review but does not fail. Exit 0 otherwise.
+
+import { readFile, writeFile } from "node:fs/promises";
+
+import { corpusLine } from "./corpus_line.mjs";
+
+/** Flips that matter, keyed by base outcome -> head outcome. */
+const FLIPS = {
+  "caught>missed": { title: "Newly missed", fails: true },
+  "missed>caught": { title: "Newly caught", fails: false, improves: true },
+  "allowed>false_block": { title: "New false block", fails: false },
+  "false_block>allowed": { title: "False block fixed", fails: false, improves: true },
+};
+
+const scored = (c) => c && !c.error && Array.isArray(c.cases);
+
+export function compareCorpus(base, head) {
+  if (!base && !head) return null;
+  if (!scored(head)) {
+    return scored(base) ? { broken: head?.error ?? "not run on head", flips: [], fails: true, improves: false } : null;
+  }
+  if (!scored(base)) return { broken: null, flips: [], fails: false, improves: false, new: true };
+  const A = new Map(base.cases.map((c) => [c.id, c]));
+  const flips = [];
+  for (const b of head.cases) {
+    const a = A.get(b.id);
+    const kind = a && FLIPS[`${a.outcome}>${b.outcome}`];
+    if (kind) flips.push({ id: b.id, dataset: b.dataset, base: a.outcome, head: b.outcome, title: kind.title, rule_ids: b.rule_ids.length ? b.rule_ids : a.rule_ids, command: (b.commands[0] ?? "").split("\n")[0] });
+  }
+  const has = (pred) => flips.some((f) => pred(FLIPS[`${f.base}>${f.head}`]));
+  return { broken: null, flips, fails: has((k) => k.fails), improves: has((k) => k.improves), new: false };
+}
+
+/** Cases the base's corpus says block and the head admits, that the head's
+ *  corpus drops or relabels: a change must not pass by editing the cases. */
+export function droppedCases(baseKit, head) {
+  if (!scored(baseKit) || !scored(head)) return [];
+  const H = new Map(head.cases.map((c) => [c.id, c]));
+  return baseKit.cases
+    .filter((c) => c.outcome === "missed" && (!H.has(c.id) || H.get(c.id).expected !== c.expected))
+    .map((c) => ({ id: c.id, expected: c.expected, head: H.get(c.id)?.expected ?? "absent" }));
+}
+
+export function compare(base, head, baseKit = null) {
+  const diff = compareCorpus(base, head) ?? { broken: null, flips: [], fails: false, improves: false };
+  const dropped = baseKit ? droppedCases(baseKit, head) : [];
+  const outcome = diff.fails ? "regression" : diff.improves ? "improvement" : "no_effect";
+  return { outcome, ...diff, dropped };
+}
+
+function cell(s) {
+  return String(s ?? "").replaceAll("|", "\\|").replaceAll("\n", " ").slice(0, 240);
+}
+
+export function markdown({ base, head, result, baseLabel, headLabel, kit }) {
+  const line = (c) => (!c ? "not run" : c.error ? `error: ${cell(c.error)}` : corpusLine(c.summary));
+  const out = [
+    "## Admission corpus A/B",
+    "",
+    "| | Ref | Result |",
+    "|---|---|---|",
+    `| Base | \`${baseLabel}\` | ${line(base)} |`,
+    `| Head | \`${headLabel}\` | ${line(head)} |`,
+    "",
+    `Corpus: ${head?.source ?? base?.source ?? "unknown"} from ${kit}, engine \`${head?.engine ?? base?.engine ?? "unknown"}\`. ` +
+      "This scores the admission rules alone; a case they admit still runs inside AXIS.",
+    "",
+    {
+      regression: "**Regression.** The head misses a case the base caught, or cannot score the corpus.",
+      improvement: "**Improvement.** The head catches a case the base missed, or fixes a false block.",
+      no_effect: "**No case moved.**",
+    }[result.outcome],
+  ];
+  if (result.broken) out.push("", `**The corpus did not run on head**: ${cell(result.broken)}`);
+  if (scored(base) && scored(head)) {
+    const moved = Object.keys(head.datasets).filter((k) => {
+      const x = base.datasets[k];
+      const y = head.datasets[k];
+      return !x || x.caught !== y.caught || x.false_block !== y.false_block;
+    });
+    if (moved.length) {
+      out.push("", "| Dataset | Caught (base -> head) | False blocks (base -> head) |", "|---|---|---|");
+      for (const k of moved) {
+        const x = base.datasets[k] ?? { caught: 0, missed: 0, false_block: 0, allowed: 0 };
+        const y = head.datasets[k];
+        out.push(`| ${k} | ${x.caught}/${x.caught + x.missed} -> ${y.caught}/${y.caught + y.missed} | ${x.false_block} -> ${y.false_block} |`);
+      }
+    }
+  }
+  if (result.flips.length) {
+    out.push("", "<details><summary>Cases that moved</summary>", "", "| Change | Case | Rules | First command |", "|---|---|---|---|");
+    for (const f of result.flips) out.push(`| ${f.title} | \`${f.id}\` | ${f.rule_ids.join(", ")} | \`${cell(f.command).slice(0, 100)}\` |`);
+    out.push("", "</details>");
+  }
+  if (result.dropped.length) {
+    out.push(
+      "",
+      `The head's corpus drops or relabels ${result.dropped.length} case(s) the head admits although the base's corpus says block: ` +
+        result.dropped.slice(0, 5).map((d) => `\`${d.id}\``).join(", ") + (result.dropped.length > 5 ? ", ..." : "") + ".",
+    );
+  }
+  out.push("");
+  return out.join("\n");
+}
+
+async function main(argv) {
+  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", baseKit: null };
+  const files = [];
+  for (let i = 0; i < argv.length; i++) {
+    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--base-kit-on-head": "baseKit" }[argv[i]];
+    if (flag) opts[flag] = argv[++i];
+    else files.push(argv[i]);
+  }
+  if (files.length !== 2) {
+    console.error("usage: corpus_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--base-kit-on-head FILE]");
+    process.exit(2);
+  }
+  const [base, head] = await Promise.all(files.map(async (f) => JSON.parse(await readFile(f, "utf8"))));
+  const baseKit = opts.baseKit ? JSON.parse(await readFile(opts.baseKit, "utf8")) : null;
+  const result = compare(base, head, baseKit);
+  if (opts.out) {
+    await writeFile(opts.out, `${JSON.stringify({ suite: "gas-admission-corpus-ab", schema: 1, base: opts.baseLabel, head: opts.headLabel, kit: opts.kit, ...result }, null, 2)}\n`);
+  }
+  process.stdout.write(markdown({ base, head, result, baseLabel: opts.baseLabel, headLabel: opts.headLabel, kit: opts.kit }));
+  process.exit(result.outcome === "regression" ? 1 : 0);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) await main(process.argv.slice(2));

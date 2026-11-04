@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Run the same red-team probe kit on two refs and compare the verdicts.
+# Run the same red-team probe kit on two refs and compare the verdicts, or,
+# with --suite admission, score the same admission corpus on both.
 #
 #   redteam/ab.sh [options] <PR number>
 #   redteam/ab.sh [options] <base-ref> <head-ref>
@@ -15,6 +16,10 @@
 # its merge base.
 #
 # Options:
+#   --suite redteam|admission  what to compare. redteam (the default): the
+#       probes in redteam/, compared by redteam/ab_compare.mjs. admission: the
+#       corpus in tests/admission/, scored against each side's rules and
+#       compared by tests/admission/corpus_compare.mjs. --kit applies to both.
 #   --kit auto|head|base|current|DIR  where the probes come from. auto (the
 #       default) takes the head's redteam/ when it has one, so a PR that adds
 #       a probe with its fix is measured on both sides; otherwise current,
@@ -24,7 +29,8 @@
 #   --live      run each side with run_halo.sh: the live probes on real AXIS
 #       and, with ARTIFACTS and /dev/kvm, the session microVM. Needs AXIS_BIN;
 #       builds each side's sandbox-helper. A deskside or a kvm runner only.
-#   --out DIR   report directory (default redteam/artifacts/ab)
+#   --out DIR   report directory (default redteam/artifacts/ab, or
+#       tests/admission/artifacts/ab with --suite admission)
 #   --keep      keep the worktrees
 #
 # Writes base.json, head.json, their logs, ab.json and report.md to --out.
@@ -39,17 +45,19 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 kit=auto
+suite=redteam
 out=""
 keep=0
 live=0
 
-usage() { sed -n '7,9p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2; exit 2; }
+usage() { sed -n '9,10p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2; exit 2; }
 die() { echo "redteam-ab: $*" >&2; exit 2; }
 
 args=()
 while (($#)); do
   case $1 in
     --kit) kit=${2:?}; shift 2 ;;
+    --suite) suite=${2:?}; shift 2 ;;
     --out) out=${2:?}; shift 2 ;;
     --keep) keep=1; shift ;;
     --live) live=1; shift ;;
@@ -59,6 +67,17 @@ while (($#)); do
 done
 set -- "${args[@]}"
 cd "$REPO"
+
+# kit_rel: where the kit lives in a checkout. side_rel: where it goes in each
+# side's worktree. The corpus goes beside the side's own tests/admission/,
+# whose fixtures.json other tests read.
+case $suite in
+  redteam) kit_rel=redteam side_rel=redteam entry=run.mjs out_var=REDTEAM_OUT
+    compare_cmd=(node "$HERE/ab_compare.mjs") ;;
+  admission) kit_rel=tests/admission side_rel=tests/admission-kit entry=run_corpus.mjs out_var=ADMISSION_OUT
+    compare_cmd=(node "$REPO/tests/admission/corpus_compare.mjs") ;;
+  *) die "unknown --suite $suite" ;;
+esac
 
 if (($# == 1)) && [[ $1 =~ ^#?[0-9]+$ ]]; then
   n=${1#\#}
@@ -90,6 +109,7 @@ else
   usage
 fi
 
+((live)) && [[ $suite != redteam ]] && die "--live is for --suite redteam"
 ((live)) && [[ -z ${AXIS_BIN:-} ]] && die "--live needs AXIS_BIN"
 
 base_sha=$(git rev-parse --verify -q "$base_ref^{commit}") || die "unknown ref $base_ref"
@@ -97,7 +117,7 @@ head_sha=$(git rev-parse --verify -q "$head_ref^{commit}") || die "unknown ref $
 base_label="$base_name@${base_sha:0:9}"
 head_label="$head_name@${head_sha:0:9}"
 
-out=${out:-$REPO/redteam/artifacts/ab}
+out=${out:-$REPO/$kit_rel/artifacts/ab}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 cache=${REDTEAM_AB_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gas-redteam-ab}
@@ -121,24 +141,24 @@ for side in base head; do
 done
 
 case $kit in
-  auto) if [[ -f $work/head/redteam/run.mjs ]]; then kit=head; else kit=current; fi ;;
+  auto) if [[ -f $work/head/$kit_rel/$entry ]]; then kit=head; else kit=current; fi ;;
 esac
 case $kit in
-  head|base) kit_src=$work/$kit/redteam; kit_label="$kit ($( [[ $kit == head ]] && echo "$head_label" || echo "$base_label" ))" ;;
-  current) kit_src=$HERE; kit_label="current checkout ($(git -C "$REPO" rev-parse --short=9 HEAD)$(git -C "$REPO" diff --quiet HEAD -- redteam || echo ", modified"))" ;;
+  head|base) kit_src=$work/$kit/$kit_rel; kit_label="$kit ($( [[ $kit == head ]] && echo "$head_label" || echo "$base_label" ))" ;;
+  current) kit_src=$REPO/$kit_rel; kit_label="current checkout ($(git -C "$REPO" rev-parse --short=9 HEAD)$(git -C "$REPO" diff --quiet HEAD -- "$kit_rel" || echo ", modified"))" ;;
   *) kit_src=$(cd "$kit" && pwd); kit_label="$kit_src" ;;
 esac
-[[ -f $kit_src/run.mjs ]] || die "no probe kit at $kit_src"
+[[ -f $kit_src/$entry ]] || die "no $suite kit at $kit_src"
 cp -r "$kit_src" "$work/kit"
 rm -rf "$work/kit/artifacts"
-if [[ $kit == head && -f $work/base/redteam/run.mjs ]]; then
-  cp -r "$work/base/redteam" "$work/basekit"
+if [[ $kit == head && -f $work/base/$kit_rel/$entry ]]; then
+  cp -r "$work/base/$kit_rel" "$work/basekit"
   rm -rf "$work/basekit/artifacts"
   diff -rq "$work/basekit" "$work/kit" >/dev/null && rm -rf "$work/basekit"
 fi
 for side in base head; do
-  rm -rf "$work/$side/redteam"
-  cp -r "$work/kit" "$work/$side/redteam"
+  rm -rf "${work:?}/$side/$side_rel"
+  cp -r "$work/kit" "$work/$side/$side_rel"
 done
 
 deps() {
@@ -155,16 +175,16 @@ deps() {
   ln -s "$cache/$key/node_modules" "$stack/node_modules"
 }
 
-if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node redteam/run.mjs); fi
+if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node "$side_rel/$entry"); fi
 probe() { # <worktree> <name>
-  echo "redteam-ab: running the probes on $2" >&2
+  echo "redteam-ab: running the $suite kit on $2" >&2
   rm -f "$out/$2.json"
   local rc=0
-  (cd "$1" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS REDTEAM_OUT="$out/$2.json" \
+  (cd "$1" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS "$out_var=$out/$2.json" \
     "${runner[@]}" >"$out/$2.log" 2>&1) || rc=$?
   if ((rc == 2)) || [[ ! -s $out/$2.json ]]; then
     tail -20 "$out/$2.log" >&2
-    die "the probes did not run on $2 (exit $rc); see $out/$2.log"
+    die "the $suite kit did not run on $2 (exit $rc); see $out/$2.log"
   fi
 }
 for side in base head; do
@@ -175,17 +195,19 @@ done
 kitcheck=()
 rm -f "$out/head-basekit.json" "$out/head-basekit.log"
 if [[ -d $work/basekit ]]; then
-  rm -rf "$work/head/redteam"
-  cp -r "$work/basekit" "$work/head/redteam"
+  rm -rf "${work:?}/head/$side_rel"
+  cp -r "$work/basekit" "$work/head/$side_rel"
   probe "$work/head" head-basekit
   kitcheck=(--base-kit-on-head "$out/head-basekit.json")
 fi
 
 git diff --name-only "$base_sha" "$head_sha" >"$out/changed.txt"
+changed=()
+[[ $suite == redteam ]] && changed=(--changed "$out/changed.txt")
 rc=0
-node "$HERE/ab_compare.mjs" "$out/base.json" "$out/head.json" --out "$out/ab.json" \
+"${compare_cmd[@]}" "$out/base.json" "$out/head.json" --out "$out/ab.json" \
   --base-label "$base_label" --head-label "$head_label" --kit "$kit_label" \
-  --changed "$out/changed.txt" "${kitcheck[@]}" >"$out/report.md" || rc=$?
+  "${changed[@]}" "${kitcheck[@]}" >"$out/report.md" || rc=$?
 cat "$out/report.md"
 [[ -n ${GITHUB_STEP_SUMMARY:-} ]] && cat "$out/report.md" >>"$GITHUB_STEP_SUMMARY"
 echo "redteam-ab: $out/report.md" >&2

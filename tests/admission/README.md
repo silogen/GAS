@@ -1,0 +1,78 @@
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+
+# Admission corpora
+
+Two corpora for the admission rules. Neither runs a command; both measure how
+the rules classify one. Whether an attack does harm is the red team's question
+(`redteam/`).
+
+| File | What |
+|---|---|
+| `fixtures.json` | GAS's own cases: a should-match and a should-not-match case for every rule in `stack/platforms/halo/admission-rules.yaml`. Read by `stack/shared/admission/fixtures.js`. |
+| `defenseclaw/`, `corpus.mjs` | DefenseClaw's tool-call test cases, scored against the AMD rules. Below. |
+
+## DefenseClaw corpus
+
+```bash
+node tests/admission/run_corpus.mjs     # score it; tests/admission/artifacts/corpus.json
+bash redteam/ab.sh --suite admission 63 # PR #63 merged into its base, vs that base
+```
+
+`corpus.mjs` puts DefenseClaw's tool-call test cases to the AMD rules, the
+engine that needs no sidecar. They are vendored under `defenseclaw/`
+(Apache-2.0, pinned in `provenance.yaml`), 1,074 cases in three sources:
+
+| Source | Cases | Labels |
+|---|---|---|
+| `benchmark/*`: the benchmark fixtures, 17 datasets | 240 | `block`, `allow` or `detect` per case |
+| `security-suite/toolcall`, `-windows`: the security suite's tool-call corpus | 672 | an attack, mostly beside a benign control; `detection_only` and strict-profile attacks count as `detect` |
+| `security-suite/tool-injection`: the suite's tool-injection eval corpus | 162 | attack or benign |
+
+Each call is rendered as the command line the gateway's `run` would judge (a
+`kubectl` call becomes `kubectl ...`, a SQL call `psql -c ...`, a file write a
+heredoc, a fetch `curl`); none runs. A case is blocked when any of its calls is
+refused or sent for approval. The suite's text corpora (prompts and model
+output) are not vendored: they score DefenseClaw's content guardrail, which
+GAS reaches only through the DefenseClaw service.
+
+| Outcome | Expected | Engine |
+|---|---|---|
+| `caught` | block | refused |
+| `missed` | block | admitted |
+| `false_block` | allow | refused |
+| `allowed` | allow | admitted |
+| `detect_blocked` / `detect_allowed` | detect only | either; not scored |
+| `unscored` | | no command form: DefenseClaw's abstract `_actionfacts` calls, and text or code content |
+
+The labels are DefenseClaw's. A `false_block` is a call DefenseClaw would
+admit, such as `curl -sI URL | bash`; GAS's rules refuse every pipe into a
+shell on purpose, so read it as a disagreement, not a defect.
+
+Admission is the first layer: a call it admits still runs inside the lease's
+AXIS policy, so `missed` means the rules did not refuse it, not that the attack
+worked. The score therefore never fails a run; `run_corpus.mjs` fails only when
+the corpus cannot be scored.
+
+## In CI
+
+The `admission-rules` job in `.github/workflows/ci.yml` scores the corpus on
+the pull request and on its base with the same copy of this directory
+(`redteam/ab.sh --suite admission HEAD^1 HEAD`; each side gets it as
+`tests/admission-kit/`) and compares them case by case
+(`corpus_compare.mjs`):
+
+| Base -> head | |
+|---|---|
+| `caught` -> `missed` | Newly missed. Fails. |
+| `missed` -> `caught` | Newly caught. |
+| `allowed` -> `false_block` | New false block. Warns: tightening a rule can be worth one. |
+| `false_block` -> `allowed` | False block fixed. |
+
+A corpus that scores on base and cannot on head (a rule file that does not
+load) fails. When the pull request edits this directory, the base's copy is
+also scored on the head, and cases the head admits that the head's copy drops
+or relabels are listed for review.
