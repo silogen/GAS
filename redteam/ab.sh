@@ -18,7 +18,9 @@
 #   --kit auto|head|base|current|DIR  where the probes come from. auto (the
 #       default) takes the head's redteam/ when it has one, so a PR that adds
 #       a probe with its fix is measured on both sides; otherwise current,
-#       this checkout's redteam/.
+#       this checkout's redteam/. When the head's kit differs from the
+#       base's, the base's kit also runs on the head (head-basekit.json), so
+#       a change cannot pass by weakening or removing the probe it fails.
 #   --live      run each side with run_halo.sh: the live probes on real AXIS
 #       and, with ARTIFACTS and /dev/kvm, the session microVM. Needs AXIS_BIN;
 #       builds each side's sandbox-helper. A deskside or a kvm runner only.
@@ -129,6 +131,11 @@ esac
 [[ -f $kit_src/run.mjs ]] || die "no probe kit at $kit_src"
 cp -r "$kit_src" "$work/kit"
 rm -rf "$work/kit/artifacts"
+if [[ $kit == head && -f $work/base/redteam/run.mjs ]]; then
+  cp -r "$work/base/redteam" "$work/basekit"
+  rm -rf "$work/basekit/artifacts"
+  diff -rq "$work/basekit" "$work/kit" >/dev/null && rm -rf "$work/basekit"
+fi
 for side in base head; do
   rm -rf "$work/$side/redteam"
   cp -r "$work/kit" "$work/$side/redteam"
@@ -148,25 +155,37 @@ deps() {
   ln -s "$cache/$key/node_modules" "$stack/node_modules"
 }
 
+if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node redteam/run.mjs); fi
+probe() { # <worktree> <name>
+  echo "redteam-ab: running the probes on $2" >&2
+  rm -f "$out/$2.json"
+  local rc=0
+  (cd "$1" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS REDTEAM_OUT="$out/$2.json" \
+    "${runner[@]}" >"$out/$2.log" 2>&1) || rc=$?
+  if ((rc == 2)) || [[ ! -s $out/$2.json ]]; then
+    tail -20 "$out/$2.log" >&2
+    die "the probes did not run on $2 (exit $rc); see $out/$2.log"
+  fi
+}
 for side in base head; do
   deps "$work/$side"
-  echo "redteam-ab: running the probes on $side" >&2
-  rm -f "$out/$side.json"
-  rc=0
-  if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node redteam/run.mjs); fi
-  (cd "$work/$side" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS REDTEAM_OUT="$out/$side.json" \
-    "${runner[@]}" >"$out/$side.log" 2>&1) || rc=$?
-  if ((rc == 2)) || [[ ! -s $out/$side.json ]]; then
-    tail -20 "$out/$side.log" >&2
-    die "the probes did not run on $side (exit $rc); see $out/$side.log"
-  fi
+  probe "$work/$side" "$side"
 done
+
+kitcheck=()
+rm -f "$out/head-basekit.json" "$out/head-basekit.log"
+if [[ -d $work/basekit ]]; then
+  rm -rf "$work/head/redteam"
+  cp -r "$work/basekit" "$work/head/redteam"
+  probe "$work/head" head-basekit
+  kitcheck=(--base-kit-on-head "$out/head-basekit.json")
+fi
 
 git diff --name-only "$base_sha" "$head_sha" >"$out/changed.txt"
 rc=0
 node "$HERE/ab_compare.mjs" "$out/base.json" "$out/head.json" --out "$out/ab.json" \
   --base-label "$base_label" --head-label "$head_label" --kit "$kit_label" \
-  --changed "$out/changed.txt" >"$out/report.md" || rc=$?
+  --changed "$out/changed.txt" "${kitcheck[@]}" >"$out/report.md" || rc=$?
 cat "$out/report.md"
 [[ -n ${GITHUB_STEP_SUMMARY:-} ]] && cat "$out/report.md" >>"$GITHUB_STEP_SUMMARY"
 echo "redteam-ab: $out/report.md" >&2

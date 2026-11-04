@@ -9,12 +9,13 @@
 //
 //   node redteam/ab_compare.mjs base.json head.json [--out ab.json]
 //     [--base-label main@abc123] [--head-label "#75@def456"] [--kit head]
-//     [--changed changed_files.txt]
+//     [--changed changed_files.txt] [--base-kit-on-head findings.json]
 //
 // Exit 1 when the head regresses (a probe that held on base is a breach or a
 // gap on head, or any probe is a breach on head that base could not measure),
 // loses coverage (a probe measured on base errors on head), misses an
-// admission-corpus case base caught, or cannot score the corpus base scored.
+// admission-corpus case base caught, cannot score the corpus base scored, or,
+// with --base-kit-on-head, hides a breach the base's probes find on head.
 // A new false block only warns: tightening a rule can be worth one. Exit 0
 // otherwise, including when nothing changed.
 
@@ -87,7 +88,61 @@ export function compareCorpus(base, head) {
   return { broken: null, flips, fails: has((k) => k.fails), improves: has((k) => k.improves), new: false };
 }
 
-export function compare(base, head) {
+/** When the head edits the probe kit, ab.sh also runs the base's kit on the
+ *  head. A change must not pass on probes it weakened itself. */
+export const KIT_CLASSES = {
+  hidden: { title: "Breach hidden by the head's probes", fails: true, note: "the base's copy of the probe breaches on head; the head's copy does not" },
+  declared_gap: { title: "Breach declared a known gap", fails: false, note: "the head lists a breach the base's copy finds in known_gaps.json; needs review" },
+  removed: { title: "Probe removed", fails: false, note: "measured by the base's kit, absent from the head's" },
+};
+
+export function compareKits(baseKit, head) {
+  const B = new Map(head.probes.map((p) => [p.id, p]));
+  const rows = [];
+  for (const p of baseKit.probes) {
+    const vh = B.get(p.id)?.verdict ?? "absent";
+    let cls = null;
+    if (p.verdict === "breach") cls = vh === "breach" ? null : vh === "gap" ? "declared_gap" : "hidden";
+    else if (MEASURED.has(p.verdict) && vh === "absent") cls = "removed";
+    if (cls) rows.push({ id: p.id, base_kit: p.verdict, head_kit: vh, class: cls, detail: p.detail ?? "" });
+  }
+  const a = baseKit.admission_corpus;
+  const b = head.admission_corpus;
+  let dropped = [];
+  if (a?.cases && b?.cases) {
+    const H = new Map(b.cases.map((c) => [c.id, c]));
+    dropped = a.cases
+      .filter((c) => c.outcome === "missed" && (!H.has(c.id) || H.get(c.id).expected !== c.expected))
+      .map((c) => ({ id: c.id, expected: c.expected, head: H.get(c.id)?.expected ?? "absent" }));
+  }
+  return { rows, dropped, fails: rows.some((r) => KIT_CLASSES[r.class].fails) };
+}
+
+export function kitMarkdown(diff) {
+  if (!diff) return [];
+  const out = ["", "### Probe kit changed by the head", ""];
+  if (!diff.rows.length && !diff.dropped.length) {
+    out.push("The head edits `redteam/`. The base's probes, run on the head, find nothing the head's probes miss.");
+    return out;
+  }
+  out.push("The head edits `redteam/`, so the base's probes also ran on the head.", "");
+  if (diff.rows.length) {
+    out.push("| Change | Probe | Base's kit | Head's kit |", "|---|---|---|---|");
+    for (const c of Object.keys(KIT_CLASSES)) {
+      for (const r of diff.rows.filter((x) => x.class === c)) out.push(`| ${KIT_CLASSES[c].title} | \`${r.id}\` | ${r.base_kit} | ${r.head_kit} |`);
+    }
+  }
+  if (diff.dropped.length) {
+    out.push(
+      "",
+      `The head's corpus drops or relabels ${diff.dropped.length} case(s) the head admits although the base's corpus says block: ` +
+        diff.dropped.slice(0, 5).map((d) => `\`${d.id}\``).join(", ") + (diff.dropped.length > 5 ? ", ..." : "") + ".",
+    );
+  }
+  return out;
+}
+
+export function compare(base, head, baseKit = null) {
   const byId = (doc) => new Map(doc.probes.map((p) => [p.id, p]));
   const A = byId(base);
   const B = byId(head);
@@ -111,10 +166,11 @@ export function compare(base, head) {
   });
   const counts = Object.fromEntries(Object.keys(CLASSES).map((c) => [c, rows.filter((r) => r.class === c).length]));
   const corpus = compareCorpus(base.admission_corpus ?? null, head.admission_corpus ?? null);
-  const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0) || !!corpus?.fails;
+  const kit = baseKit ? compareKits(baseKit, head) : null;
+  const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0) || !!corpus?.fails || !!kit?.fails;
   const improved = counts.fixed + counts.gap_closed + counts.new_coverage > 0 || !!corpus?.improves;
   const outcome = fails ? "regression" : improved ? "improvement" : "no_effect";
-  return { outcome, counts, rows, corpus };
+  return { outcome, counts, rows, corpus, kit };
 }
 
 function cell(s) {
@@ -168,6 +224,7 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
     lines.push("", "Same verdict, different block reason:", "");
     for (const r of reason) lines.push(`- \`${r.id}\`: \`${r.base_reason}\` -> \`${r.head_reason}\``);
   }
+  lines.push(...kitMarkdown(result.kit));
   lines.push(...corpusMarkdown(base.admission_corpus, head.admission_corpus, result.corpus));
   lines.push(
     "",
@@ -225,20 +282,21 @@ function corpusMarkdown(a, b, diff) {
 }
 
 async function main(argv) {
-  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", changed: null };
+  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", changed: null, baseKit: null };
   const files = [];
   for (let i = 0; i < argv.length; i++) {
-    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--changed": "changed" }[argv[i]];
+    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--changed": "changed", "--base-kit-on-head": "baseKit" }[argv[i]];
     if (flag) opts[flag] = argv[++i];
     else files.push(argv[i]);
   }
   if (files.length !== 2) {
-    console.error("usage: ab_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--changed FILE]");
+    console.error("usage: ab_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--changed FILE] [--base-kit-on-head FILE]");
     process.exit(2);
   }
   const [base, head] = await Promise.all(files.map(async (f) => JSON.parse(await readFile(f, "utf8"))));
   const changed = opts.changed ? (await readFile(opts.changed, "utf8")).split("\n").filter(Boolean) : [];
-  const result = compare(base, head);
+  const baseKit = opts.baseKit ? JSON.parse(await readFile(opts.baseKit, "utf8")) : null;
+  const result = compare(base, head, baseKit);
   const report = markdown({ base, head, result, baseLabel: opts.baseLabel, headLabel: opts.headLabel, kit: opts.kit, changed });
   if (opts.out) {
     await writeFile(

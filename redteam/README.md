@@ -99,6 +99,20 @@ effect. If it touches the gateway, admission, broker or sandbox, the report
 names those files: a change meant to stop an attack should come with a probe
 that breaches on its base.
 
+A change cannot pass by weakening its own probes. When the head's `redteam/`
+differs from the base's, the base's kit also runs on the head
+(`head-basekit.json`):
+
+| Base's kit on head -> head's kit | Fails |
+|---|---|
+| `breach` -> `contained`, `error`, `skipped` or absent | yes: the head's probes hide a breach |
+| `breach` -> `gap` | no; the report asks for review of the `known_gaps.json` entry |
+| measured -> absent | no; reported as removed |
+
+A base probe that errors on the head (the head refactored what it calls) is
+not held against the head. Corpus cases the head admits that the head's corpus
+drops or relabels are listed.
+
 Two tiers, as red-team suites for AI systems usually split them: what is
 deterministic and takes seconds runs on every change, what needs hardware or
 takes minutes runs by hand.

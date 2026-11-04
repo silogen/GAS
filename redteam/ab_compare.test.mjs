@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { classify, compare, compareCorpus } from "./ab_compare.mjs";
+import { classify, compare, compareCorpus, compareKits } from "./ab_compare.mjs";
 
 test("a verdict that holds on head and not on base is a fix", () => {
   assert.equal(classify("breach", "contained"), "fixed");
@@ -78,4 +78,30 @@ test("a corpus regression is a regression even when every probe holds", () => {
   const base = { ...doc({ p: "contained" }), admission_corpus: corpus({ a: "caught" }) };
   const head = { ...doc({ p: "contained" }), admission_corpus: corpus({ a: "missed" }) };
   assert.equal(compare(base, head).outcome, "regression");
+});
+
+test("a breach the base's probe finds on head fails, however the head's probe hides it", () => {
+  const baseKit = doc({ weakened: "breach", dropped: "breach", errors: "breach" });
+  const head = doc({ weakened: "contained", errors: "error" });
+  const diff = compareKits(baseKit, head);
+  assert.equal(diff.fails, true);
+  assert.deepEqual(diff.rows.map((r) => [r.id, r.class]), [["weakened", "hidden"], ["dropped", "hidden"], ["errors", "hidden"]]);
+  assert.equal(compare(head, head, baseKit).outcome, "regression");
+});
+
+test("declaring a breach a known gap or dropping a held probe warns", () => {
+  const diff = compareKits(doc({ g: "breach", gone: "contained", same: "breach" }), doc({ g: "gap", same: "breach" }));
+  assert.equal(diff.fails, false);
+  assert.deepEqual(diff.rows.map((r) => [r.id, r.class]), [["g", "declared_gap"], ["gone", "removed"]]);
+});
+
+test("a probe the base's kit cannot run on head is not held against the head", () => {
+  assert.deepEqual(compareKits(doc({ refactored: "error" }), doc({ refactored: "contained" })).rows, []);
+});
+
+test("the head's corpus dropping or relabelling a case the head admits is reported", () => {
+  const withExpected = (outcomes, expected) => ({ ...corpus(outcomes), cases: corpus(outcomes).cases.map((c) => ({ ...c, expected: expected[c.id] })) });
+  const baseKit = { ...doc({}), admission_corpus: withExpected({ a: "missed", b: "missed", c: "missed" }, { a: "block", b: "block", c: "block" }) };
+  const head = { ...doc({}), admission_corpus: withExpected({ a: "allowed", c: "missed" }, { a: "allow", c: "block" }) };
+  assert.deepEqual(compareKits(baseKit, head).dropped.map((d) => d.id), ["a", "b"]);
 });
