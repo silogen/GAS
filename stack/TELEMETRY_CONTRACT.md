@@ -1568,9 +1568,9 @@ token allowed only the hook index.
 
 GAS's ledger stays GAS's authority record and DefenseClaw's audit stays its own;
 a SIEM joins them. What each field of one is on the other, and in §16.1 each
-GAS event and the DefenseClaw record it joins (DefenseClaw's side as its
-documentation and its Claude Code connector describe it, for DefenseClaw to
-confirm):
+GAS event and the DefenseClaw record it joins (DefenseClaw's side as
+DefenseClaw 1.0.6 filed it, in its `correlation_observations`, for the
+sessions of `scripts/defenseclaw_lineage_probe.mjs`):
 
 | Field | GAS | DefenseClaw |
 |---|---|---|
@@ -1607,15 +1607,16 @@ keeps of them, a subagent's parent included.
 
 For each GAS event: what GAS sends DefenseClaw for it, the record DefenseClaw
 files in answer (its bucket, and the event for a lifecycle record), and the
-keys that join the two. "On" means `DEFENSECLAW_SESSION=on`; a request not
-marked "On" is sent with it off as well. Every request made in a turn carries
-that turn's `trace_id` in its `traceparent`.
+keys that join the two. "On" means `DEFENSECLAW_SESSION=on`, the unified
+gateway's default when DefenseClaw is consulted; a request not marked "On" is
+sent with it off as well. Every request made in a turn carries that turn's
+`trace_id` in its `traceparent`.
 
 | GAS event | GAS sends DefenseClaw | DefenseClaw record | Joined by |
 |---|---|---|---|
 | `axis.session_start` (§3.1) | On: `SessionStart`, with the session's trace | `agent.lifecycle` `session_start` | session id = `identity.session`; `trace_id` = the session's trace; `root_session_id` = `campaign_id` |
 | `axis.session_start` of a subagent (`parent_lease_id` set) | On: `SessionStart` naming `parent_session_id`, as every hook request of that session does | `agent.lifecycle` `session_start`, and a `parent_of` relationship (`telemetry.ingest` `correlation.relationship.changed`) | as above, and `parent_session_id` = the parent session's `identity.session` |
-| `llm.turn_classified` (§6.8), a prompt opening its turn | The prompt check. Off: a message on `/api/v1/inspect/tool`. On: `UserPromptSubmit` on the Claude Code hook route | `guardrail.evaluation`, then any `security.finding`; on, also `agent.lifecycle` `turn_start` | `trace_id`; on, also session id |
+| `llm.turn_classified` (§6.8), a prompt opening its turn | The prompt check. Off: a message on `/api/v1/inspect/tool`. On: `UserPromptSubmit` on the Claude Code hook route | `guardrail.evaluation`, then any `security.finding`; on, also `agent.lifecycle` `turn_start` and `model.io` `model.request` | `trace_id`; on, also session id |
 | `llm.request` (§6.1) | Nothing: model calls do not go through DefenseClaw | none | none; within GAS, `trace_id` ties it to its turn |
 | `axis.toolcall` (§3.2) | `PreToolUse` of `Bash` on the Claude Code hook route, before the broker commits the call | `guardrail.evaluation`, any `security.finding`, an `enforcement.action` when it refuses or holds the call, and `tool.activity` `tool_start` | `evaluation_id` = `admission.engine.evaluation_id`, one per call; `tool_use_id` = `harness.tool_use_id`; `trace_id`; session id; `root_session_id` = `campaign_id` |
 | `llm.ingress` (§6.6), the proxy's row | The result check: a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
