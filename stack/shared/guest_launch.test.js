@@ -64,6 +64,8 @@ function guest(out) {
   return { argv: v.argv ? JSON.parse(v.argv) : null, conv: v.conv || null, launch: v.launch ? JSON.parse(v.launch) : null };
 }
 const after = (argv, flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined);
+// What every guest launch's --settings sets: no deferred tools, as tool_gating.env.sh exports for a host launch.
+const SETTINGS = { ENABLE_TOOL_SEARCH: "false" };
 
 test("axis_product_launch_prep stops on a GAS_HARNESS_TOOLS the host launch does not know", { skip }, () => {
   const bad = gating("axis_product_launch_prep; echo rc=$?", { HARNESS_IN_VM: "0", GAS_HARNESS_TOOLS: "Bash" });
@@ -77,9 +79,11 @@ test("the guest launch with nothing opened is --bare, and records nothing", { sk
   const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal" });
   assert.equal(r.status, 0, r.stderr);
   const g = guest(r.stdout);
-  assert.deepEqual(g.argv.slice(0, 6), ["/harness/bin/claude", "-p", "echo PONG", "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
+  assert.deepEqual(g.argv.slice(0, 4), ["/harness/bin/claude", "-p", "echo PONG", "--bare"]);
+  assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: SETTINGS }, "no deferred tools, as on the host");
+  assert.equal(after(g.argv, "--mcp-config"), "/home/harness/.mcp.json");
   assert.equal(after(g.argv, "--allowedTools"), SERVED);
-  for (const flag of ["--tools", "--append-system-prompt", "--session-id", "--settings", "--permission-prompt-tool"]) {
+  for (const flag of ["--tools", "--append-system-prompt", "--session-id", "--permission-prompt-tool"]) {
     assert.ok(!g.argv.includes(flag), flag);
   }
   assert.equal(g.launch, null);
@@ -106,7 +110,8 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
   assert.ok(!b.argv.includes("--bare"));
   assert.match(after(b.argv, "--system-prompt"), /^CWD: \/home\/harness\nDate: \d{4}-\d{2}-\d{2}$/);
   assert.equal(after(b.argv, "--allowedTools"), SERVED + ",TodoWrite");
-  assert.ok(!b.argv.includes("--permission-prompt-tool") && !b.argv.includes("--settings"));
+  assert.ok(!b.argv.includes("--permission-prompt-tool"));
+  assert.deepEqual(JSON.parse(after(b.argv, "--settings")), { env: SETTINGS }, "no MCP timeout without planning");
   assert.deepEqual(b.launch, { version: 1, tools: ["TodoWrite"] });
 
   const plan = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "planning", GAS_HARNESS_PROMPT: "minimal", HARNESS_CWD: "/work" });
@@ -119,7 +124,7 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
     after(p.argv, "--allowedTools"),
     SERVED + ",TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user",
   );
-  assert.deepEqual(JSON.parse(after(p.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
+  assert.deepEqual(JSON.parse(after(p.argv, "--settings")), { env: { ...SETTINGS, MCP_TOOL_TIMEOUT: "660000" } });
   assert.deepEqual(p.launch.tools, ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
 });
 
@@ -131,10 +136,10 @@ test("planning without the front end: the guest launch is --bare, with the gatew
     assert.equal(g.argv[3], "--bare", JSON.stringify(setting));
     assert.equal(after(g.argv, "--allowedTools"), SERVED + ",mcp__axis__submit_plan,mcp__axis__ask_user");
     assert.ok(!g.argv.includes("--permission-prompt-tool"));
-    assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
+    assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: { ...SETTINGS, MCP_TOOL_TIMEOUT: "660000" } });
   }
   const short = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", GAS_PLANNING: "on", MCP_TOOL_TIMEOUT: "5000" });
-  assert.deepEqual(JSON.parse(after(guest(short.stdout).argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "5000" } });
+  assert.deepEqual(JSON.parse(after(guest(short.stdout).argv, "--settings")), { env: { ...SETTINGS, MCP_TOOL_TIMEOUT: "5000" } });
 });
 
 test("the guest launch stops on an unknown setting, and plans no conversation with GAS_CONVERSATION=off", { skip }, () => {
@@ -285,22 +290,50 @@ test("the guest launch stops on a GAS_HARNESS_PROMPT it does not know", { skip }
   assert.match(r.stderr, /must be minimal, native or gas/);
 });
 
-test("a set GAS_SKILLS=auto finds is recorded as refused in the session VM, and the guest launch goes on without it", { skip }, () => {
-  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, {
-    GAS_HARNESS_TOOLS: "none",
-    GAS_SKILLS_DIR: "/opt/gas/skills",
-    GAS_SKILLS_DIGEST: `sha256:${"a".repeat(64)}`,
-  });
-  assert.equal(r.status, 0, r.stderr);
-  const g = guest(r.stdout);
-  assert.equal(g.launch.skills.state, "refused");
-  assert.equal(g.launch.skills.reason, "session_vm");
-  assert.ok(!g.argv.includes("--append-system-prompt"), "no list in the guest's argv");
+test("the guest launch plans GAS's skill set for /skills, flag by flag, and goes on without a set it cannot list", { skip }, () => {
+  const set = { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", GAS_SKILLS_DIR: "/opt/gas/no-such-set", GAS_SKILLS_DIGEST: `sha256:${"a".repeat(64)}` };
+  for (const mode of ["auto", "on"]) {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { ...set, GAS_SKILLS: mode });
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    const g = guest(r.stdout);
+    assert.deepEqual([g.launch.skills.state, g.launch.skills.reason, g.launch.skills.root], ["absent", "missing", "/skills"], mode);
+    assert.ok(!g.argv.includes("--append-system-prompt"), `${mode}: no list in the guest's argv`);
+    assert.ok(!g.argv.includes("--bare") && after(g.argv, "--tools") === "", `${mode}: flag by flag, as a host launch that looks for a set`);
+  }
+  const standard = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { ...set, SANDBOX_PROFILE: "standard" });
+  assert.equal(standard.status, 0, standard.stderr);
+  assert.equal(guest(standard.stdout).launch.skills.reason, "session_sandbox_not_high_assurance", "a standard profile may be a container, which has no drive");
 });
 
-test("the guest launch stops on GAS_SKILLS=on: the guest image has no skills drive yet", { skip }, () => {
-  const r = gating('axis_guest_claude_argv "echo PONG"; echo rc=$?; echo "argv=${HARNESS_ARGV:-}"', { GAS_SKILLS: "on" });
-  assert.match(r.stdout, /rc=2/);
-  assert.match(r.stdout, /^argv=$/m, "no HARNESS_ARGV");
-  assert.match(r.stderr, /GAS_SKILLS=on is a host launch for now/);
+test("what a launch appends to the system prompt: the memory, then the skills list, a blank line between", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-guest-append-"));
+  try {
+    writeFileSync(join(dir, "memory.md"), "# Project memory\n\nnotes\n");
+    writeFileSync(join(dir, "skills.md"), "# Skills\n\n- fmt: Formats.");
+    const append = (...files) => gating(`axis_append_text ${files.map((f) => (f ? `"${join(dir, f).replace(/\\/g, "/")}"` : '""')).join(" ")}`).stdout;
+    assert.equal(append("memory.md", "skills.md"), "# Project memory\n\nnotes\n\n# Skills\n\n- fmt: Formats.");
+    assert.equal(append("", "skills.md"), "# Skills\n\n- fmt: Formats.");
+    assert.equal(append("memory.md", ""), "# Project memory\n\nnotes");
+    assert.equal(append("", ""), "");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the guest launch stops when HARNESS_ARGV, one string to the gateway, or one argument would pass Linux's 128 KiB", { skip }, () => {
+  const launch = (bytes) =>
+    gating(`big="$(head -c ${bytes} /dev/zero | tr '\\0' x)"; axis_guest_claude_argv "$big"; echo rc=$?; echo "len=\${#HARNESS_ARGV}"`, {
+      GAS_HARNESS_TOOLS: "none",
+      GAS_HARNESS_PROMPT: "minimal",
+    });
+  const fits = launch(64 * 1024);
+  assert.match(fits.stdout, /rc=0/, fits.stderr);
+  for (const [bytes, why] of [
+    [130_800, "each argument fits, the whole string does not"],
+    [140_000, "one argument does not fit"],
+  ]) {
+    const r = launch(bytes);
+    assert.match(r.stdout, /rc=2/, why);
+    assert.match(r.stderr, /bytes as HARNESS_ARGV, its longest argument \d+: past the 131072 bytes Linux allows/, why);
+  }
 });

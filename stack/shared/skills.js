@@ -19,28 +19,43 @@
 //   GAS_SKILLS_DIGEST  what the operator pinned (stack/scripts/skills.mjs digest
 //                      DIR): every file's path, mode and bytes.
 //
+// Where run executes decides where the model is told the set is (root). In
+// the session VM it is /skills, for the harness there (HARNESS_IN_VM=1,
+// axis_guest_claude_argv) and for any launch whose calls run there
+// (SANDBOX_SOCKET): the helper packs the same set, hashed against the same
+// pin, into a read-only drive there (its skills_source and skills_digest), and
+// the gateway refuses a sandbox whose drive is not this launch's set. With
+// run on this host it is GAS_SKILLS_DIR.
+//
 // A launch passes the list only when every check holds; otherwise it launches
-// without it, and the record says why:
-//   reach   the platform grants the folder to every lease (every_lease), and
-//           run executes on this host (no session sandbox, whose image has no
-//           such folder), with the harness on it (HARNESS_IN_VM=1 is the
-//           harness in the session VM, which has none either).
+// without it, and the record says why. In the session VM, a launch that misses
+// the pin (PIN_MISSES: the folder no longer hashes to it, or the helper does
+// not show it) first asks a person through GAS's approver
+// (askToGoWithoutSkills), and stops unless they answer to launch without the
+// skills.
+//   reach   the platform grants root to every lease (every_lease). In the
+//           session VM, SANDBOX_PROFILE is high_assurance (the default with
+//           HARNESS_IN_VM=1), so the sandbox is a microVM, the only kind with
+//           the drive, and the helper at SANDBOX_SOCKET shows the pinned set
+//           (describe).
 //   pin     the files hash to GAS_SKILLS_DIGEST, and the folder is its own real
 //           path.
 //   owner   nothing in the set, and no folder above it, is writable by the user
-//           the launcher runs as. The harness runs as that user, outside the
-//           sandbox, and could otherwise change a skill once it was screened.
+//           the launcher runs as. A harness on this host runs as that user and
+//           could otherwise change a skill once it was screened; the helper
+//           that packs the drive runs as that user too.
 //   files   folders and regular files only (a symlink or a device refuses the
 //           set), UTF-8 with no NUL and no tag characters, within the limits.
 //   screen  DefenseClaw on every file, as on a tool result; on scripts with its
 //           command and path rules counting too, since those files run. A
 //           finding, a confirm, no answer or no consult keeps the set out.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
+import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { consultSummary, createPromptConsult } from "./admit_consult.js";
 import { loadCapabilities } from "./axis_capabilities.js";
 import { policyDir } from "./envelope_policy.js";
@@ -48,6 +63,17 @@ import { WITHHOLD_CLASSES, combineConsults, contentConsult, ingressConfig, scanC
 import { HTML_COMMENT, INVISIBLE } from "./visible_prompt.js";
 
 export const SKILLS_MODES = Object.freeze(["auto", "on", "off"]);
+/** Where the session VM mounts the helper's skills drive (sandbox-protocol GUEST_SKILLS_ROOT). */
+export const SESSION_VM_SKILLS = "/skills";
+/** Why a launch in the session VM misses the pin: the folder is not the pinned set, or the helper does not show it. */
+export const PIN_MISSES = Object.freeze(
+  new Set(["digest_mismatch", "session_vm_unreachable", "session_vm_set_refused", "session_vm_has_no_set", "session_vm_other_set"]),
+);
+/** Whether a person decides before this plan's launch goes on without its skills (askToGoWithoutSkills). */
+export const asksBeforeWithout = (plan) => plan?.root === SESSION_VM_SKILLS && PIN_MISSES.has(plan.reason);
+/** The answer that launches without the skills; any other answer, or none, stops the launch. */
+export const WITHOUT_SKILLS = "Launch without the skills";
+export const STOP_LAUNCH = "Stop the launch";
 export const SKILL_STATES = Object.freeze(["loaded", "withheld", "unscreened", "refused", "absent"]);
 export const MAX_SKILLS = 32;
 export const MAX_FILES = 128;
@@ -275,18 +301,44 @@ function decode(bytes) {
   }
 }
 
+/** What the session VM's helper boots ({ backend, assurance, image }), by its describe request. */
+async function describeSessionVm(socketPath) {
+  return (await controlRequest(socketPath, { operation: "describe" }, { timeoutMs: 5_000 })).helper;
+}
+
+/** Whether the session VM shows the pinned set: null when it does, else the refusal to return. */
+async function sessionVmShows(digest, socketPath, describeVm) {
+  if (!socketPath) return { reason: "session_vm_unreachable", vm: { error: "SANDBOX_SOCKET is not set, so no helper to ask" } };
+  let shown;
+  try {
+    shown = await describeVm(socketPath);
+  } catch (e) {
+    return { reason: "session_vm_unreachable", vm: { error: String(e?.message || e).slice(0, 160) } };
+  }
+  const image = shown?.image ?? {};
+  if (image.skills_refused) return { reason: "session_vm_set_refused", vm: { refused: String(image.skills_refused).slice(0, 300) } };
+  if (!image.skills_digest) return { reason: "session_vm_has_no_set", vm: {} };
+  if (String(image.skills_digest).toLowerCase() !== digest) return { reason: "session_vm_other_set", vm: { digest: String(image.skills_digest).toLowerCase() } };
+  return null;
+}
+
 /**
  * The skill set for one launch: null when GAS_SKILLS is off; otherwise its
  * state, why, what it holds, the screen's verdict, and the list's text when
- * every check held.
+ * every check held. In the session VM, describeVm(SANDBOX_SOCKET) says what
+ * the helper boots.
  */
-export async function planSkills({ env = {}, consult = undefined, platform = process.platform, user = currentUser() } = {}) {
+export async function planSkills({ env = {}, consult = undefined, platform = process.platform, user = currentUser(), describeVm = describeSessionVm } = {}) {
   const cfg = skillsConfig(env);
   if (!cfg) return null;
-  const base = { dir: cfg.dir, pinned: cfg.digest };
+  const harnessInVm = /^(1|true|on|yes)$/i.test(String(env.HARNESS_IN_VM ?? "").trim());
+  const inVm = harnessInVm || Boolean(String(env.SANDBOX_SOCKET ?? "").trim());
+  const root = inVm ? SESSION_VM_SKILLS : cfg.dir;
+  const base = { dir: cfg.dir, pinned: cfg.digest, root };
   if (platform === "win32") return { ...base, state: "refused", reason: "unsupported_platform" };
-  if (String(env.SANDBOX_SOCKET ?? "").trim()) return { ...base, state: "refused", reason: "session_sandbox" };
-  if (/^(1|true|on|yes)$/i.test(String(env.HARNESS_IN_VM ?? "").trim())) return { ...base, state: "refused", reason: "session_vm" };
+  if (inVm && (String(env.SANDBOX_PROFILE ?? "").trim() || (harnessInVm ? "high_assurance" : "standard")) === "standard") {
+    return { ...base, state: "refused", reason: "session_sandbox_not_high_assurance" };
+  }
   let real;
   try {
     real = realpathSync(cfg.dir);
@@ -294,7 +346,7 @@ export async function planSkills({ env = {}, consult = undefined, platform = pro
     return { ...base, state: "absent", reason: "missing" };
   }
   if (real !== cfg.dir) return { ...base, state: "refused", reason: "not_a_real_path" };
-  const reach = skillsReach(cfg.dir, env);
+  const reach = skillsReach(root, env);
   if (!reach.ok) return { ...base, state: "refused", reason: reach.reason };
   const tree = readSkillTree(cfg.dir);
   if (tree.refused) return { ...base, state: "refused", reason: tree.refused };
@@ -326,6 +378,53 @@ export async function planSkills({ env = {}, consult = undefined, platform = pro
   const out = { ...base, digest, skills: skills.map((s) => s.name), files: files.length };
   const screened = await screenSkills(files, { env, consult });
   if (screened.state !== "loaded") return { ...out, ...screened };
-  const text = composeSkillsIndex({ dir: cfg.dir, digest, skills });
+  if (inVm) {
+    const mismatch = await sessionVmShows(digest, String(env.SANDBOX_SOCKET ?? "").trim(), describeVm);
+    if (mismatch) return { ...out, consult: screened.consult, state: "refused", ...mismatch };
+  }
+  const text = composeSkillsIndex({ dir: root, digest, skills });
   return { ...out, state: "loaded", consult: screened.consult, sha256: sha256(text), bytes: Buffer.byteLength(text, "utf8"), text };
+}
+
+/** The question's words for how the launch misses the pin. */
+function pinWhy(plan) {
+  const vm = plan.vm ?? {};
+  if (plan.reason === "digest_mismatch") return `${String(plan.dir).slice(0, 512)} hashes to ${plan.digest}`;
+  if (plan.reason === "session_vm_set_refused") return `the session VM's helper refused it: ${vm.refused}`;
+  if (plan.reason === "session_vm_other_set") return `the session VM's helper has another set, ${vm.digest}`;
+  if (plan.reason === "session_vm_has_no_set") return "the session VM's helper has no skill set";
+  return `the session VM's helper cannot say which set it has: ${vm.error ?? "no answer"}`;
+}
+
+/**
+ * A launch that misses the pin (asksBeforeWithout) asks a person, through
+ * GAS's approver (`client`, an ApprovalClient; null without one), whether to
+ * launch without the skills. { go: true, approver } only for the answer
+ * WITHOUT_SKILLS; otherwise { go: false, why }: another answer, a denial, no
+ * answer in time, or no approver to ask, and the launch stops.
+ */
+export async function askToGoWithoutSkills({ plan, env = {}, client, newId = randomUUID }) {
+  const why = pinWhy(plan);
+  const stop = (what) => ({ go: false, why: `a skill set is configured, but this launch cannot have the pinned set (${why}); ${what}: the launch stops` });
+  if (!client) return stop("there is no approver to ask (APPROVER_GATEWAY_SOCKET)");
+  const approval = {
+    approval_id: newId(),
+    kind: "question",
+    session: String(env.AXIS_SESSION ?? "").trim() || `launch-${process.pid}`,
+    turn: 0,
+    header: "Skill set",
+    question:
+      `A skill set is configured (GAS_SKILLS_DIR), but this launch cannot have the pinned set ${plan.pinned} (${why}). ` +
+      `Answer "${WITHOUT_SKILLS}" to launch without the skills; any other answer stops the launch.`,
+    options: [WITHOUT_SKILLS, STOP_LAUNCH],
+  };
+  let d;
+  try {
+    d = await client.request(approval);
+  } finally {
+    client.close?.();
+  }
+  const answer = d?.decision === "answered" && typeof d.answer === "string" ? d.answer.trim() : null;
+  if (answer && answer.toLowerCase() === WITHOUT_SKILLS.toLowerCase()) return { go: true, approver: d.approver ?? null };
+  return stop(answer ? `${d.approver ?? "the approver"} answered "${answer.slice(0, 80)}"` : `the question was ${d?.decision ?? "not answered"}${d?.reason ? ` (${d.reason})` : ""}`);
 }
