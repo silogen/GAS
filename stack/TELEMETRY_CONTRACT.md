@@ -387,9 +387,10 @@ Observation, not a grant. Emitted when omit-`AXIS_LEASE_ID` start sees at
 least one resumable root for this identity in the ledger (or wallet last-N).
 The start then refuses `resume_unresolved` and names those roots. Empty
 wallet on the same ledger still refuses. A different db, or a different
-user/tenant/workspace, mints. At a session door the start's answer names
-them too (`unbound`), and the user's new work there (`new_work`, this
-start's `AXIS_NEW_WORK`) mints without an offer.
+user/tenant/workspace, mints. Only roots the session could resume are named
+(§3.3.3): never a root whose owner the kernel named as another uid. At a
+session door the start's answer names them too (`unbound`), and the user's new
+work there (`new_work`, this start's `AXIS_NEW_WORK`) mints without an offer.
 
 ```json
 {
@@ -438,6 +439,35 @@ honored and admission refuses `lease_revoked`.
 `reason` is one of: `omitted`, `not_integer`, `out_of_range`,
 `unknown_catalog_row`, `not_minted`, `catalog_require_approval`, `folded`,
 `none_active`.
+
+### 3.3.3 `axis.lineage.principal_mismatch`
+
+A session presented a lease of work that is not its own, and it was refused:
+resuming it (`AXIS_LEASE_ID`, or `resume` at a session door), completing it
+(`AXIS_COMPLETE`), or minting a subagent's lease under it
+(`mint_child_lease.mjs`, which refuses without recording). A lease carries its
+root's owner (§12, Owner). An owner the kernel named (`principal_source=kernel`)
+admits only a session acting as that uid: the uid the session door read, or,
+without a door, the uid the session's own process runs as (`acting_uid`; a
+dev subagent's connector runs as the person). An owner only asserted admits a
+session the kernel named only under the same account name, and any other
+session as before. The start refuses `principal_mismatch` and binds nothing; a
+call it would have made is blocked with that `block_reason`. The resume offer
+(§3.3.2) names only work the session could resume.
+
+```json
+{
+  "event": "axis.lineage.principal_mismatch",
+  "identity": { "session": "cc-…", "user": "bob", "user_source": "kernel", "uid": 1002, "…": "…" },
+  "lease_id": "<presented-lease-id>",
+  "campaign_id": "<its-root>",
+  "owner": { "user": "alice", "uid": 1001, "source": "kernel" },
+  "acting_uid": 1002
+}
+```
+
+`acting_uid` is `null` when the session's uid is unknown (no door, and a
+platform without `getuid`), which no owner the kernel named admits.
 
 ### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
 
@@ -597,6 +627,7 @@ What happened **after** admission.
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§16): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | The policy authority gave no verdict (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
+| `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -1265,7 +1296,9 @@ session door; `identity.uid` on the session's events); an asserted user leaves
 both `NULL`. A child that names no user of its own inherits all three user
 fields from its parent, so every lease under a door-started root carries the
 uid. The authority log fixes all five (§16): a row whose owner was edited is
-`state_mismatch`.
+`state_mismatch`. The owner is enforced: a lease is resumed, completed or
+minted under only by a session its owner admits (§3.3.3), else
+`principal_mismatch`.
 
 TTL, saga compensation, M3, evidence, and attestation are not D3. The two-tree
 poster is D4 (`scripts/two_tree_poster.mjs`): a labelled replay file keys

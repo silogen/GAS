@@ -95,6 +95,29 @@ test("a kernel-named session's root carries its uid through the broker process",
   db.close();
 });
 
+test("through the broker process, that root resumes only for its uid, whoever's process asks", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const owner = identityFor("s-owner");
+  owner.bindKernelUser({ uid: 1001, user: "dev" });
+  assert.equal(commitLineageStart(sink, { identity: owner, env: {} }).minted, true);
+  const root = owner.lineage.lease_id;
+  const present = (session, uid, processUid) => {
+    const id = new SessionIdentity({ AXIS_SESSION: session, AXIS_USER: "dev", AXIS_TENANT: "t1", AXIS_LEASE_ID: root }, { processUid });
+    if (uid !== null) id.bindKernelUser({ uid, user: "dev" });
+    return commitLineageStart(sink, { identity: id, env: {} });
+  };
+  assert.equal(present("s-other", 2002, 990).code, "principal_mismatch", "another uid of the same name");
+  assert.equal(present("s-gateway", null, 990).code, "principal_mismatch", "a session without a door, as the gateway's account");
+  assert.equal(present("s-again", 1001, 990).ok, true, "its uid at a door, the gateway's process");
+  assert.equal(present("s-own", null, 1001).ok, true, "its uid's own process");
+  const db = b.db();
+  const refusals = db.prepare("SELECT data FROM events WHERE event = 'axis.lineage.principal_mismatch' ORDER BY id").all().map((r) => JSON.parse(r.data));
+  assert.deepEqual(refusals.map((r) => r.acting_uid), [2002, 990]);
+  assert.deepEqual(refusals[0].owner, { user: "dev", uid: 1001, source: "kernel" });
+  db.close();
+});
+
 test("a receipt is refused for another session, another lease, an unentitled policy, or a revoked lease", async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();

@@ -27,6 +27,10 @@ export function makeSessionId(envSession) {
   return _makeSessionId(envSession, "cc");
 }
 
+function ownUid() {
+  return typeof process.getuid === "function" ? process.getuid() : null;
+}
+
 /** Resolve the acting user and its provenance for the tool plane.
  *  Env key: AXIS_USER (asserted by launcher); falls back to OS login user. */
 export function resolveUser(env = process.env) {
@@ -37,7 +41,8 @@ export function resolveUser(env = process.env) {
  *  numbers. Pure/in-memory: emitting the actual lifecycle events is the
  *  sqlite_events layer's job, driven by start()/nextSeq()/end() here. */
 export class SessionIdentity {
-  constructor(env = process.env) {
+  /** `processUid` replaces this process's own uid, for tests; nothing in env sets it. */
+  constructor(env = process.env, { processUid = ownUid() } = {}) {
     this.session = makeSessionId(env.AXIS_SESSION);
     // Per-process nonce: keeps apply-once command_ids (run/renew) unique across
     // connector processes that SHARE a session (e.g. multiple governed prompts
@@ -50,6 +55,9 @@ export class SessionIdentity {
     this.userSource = source;
     // The user's uid, only once the kernel has named it (bindKernelUser).
     this.uid = null;
+    // The uid this process runs as, from the kernel: who a session without a
+    // session door acts as (broker.js actingUid). Not on the identity block.
+    this.processUid = Number.isInteger(processUid) && processUid >= 0 ? processUid : null;
     this.tenant = (env.AXIS_TENANT || "").trim() || "client-deskside";
     this.deviceId = (env.AXIS_DEVICE_ID || "").trim() || hostnameSafe();
     this.policySource = (env.AXIS_POLICY_SOURCE || "").trim() || "local-control";

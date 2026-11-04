@@ -26,12 +26,15 @@
 //                         and `unbound` { code, candidates } while it has no
 //                         work-root: beside live work of the user's, a start binds
 //                         none (resume_unresolved) and names that work. The body
-//                         is empty or {"new_work": true}: AXIS_NEW_WORK for this
-//                         start, which the gateway's configuration cannot carry,
-//                         so a new work-root beside the live ones. A start that
-//                         bound none may be asked again with it; a session that
-//                         has its work answers 409 session_has_work. Which root
-//                         to resume is still the configuration's (AXIS_LEASE_ID).
+//                         is empty, {"new_work": true} or {"resume": "<lease>"}.
+//                         new_work is AXIS_NEW_WORK for this start, which the
+//                         gateway's configuration cannot carry: a new work-root
+//                         beside the live ones. resume presents that lease for
+//                         this start, as AXIS_LEASE_ID would, and binds it only if
+//                         the work is the caller's (principal_mismatch otherwise,
+//                         recorded). A start that bound none may be asked again
+//                         with either; a session that has its work answers 409
+//                         session_has_work, unless resume names that work.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Changes nothing.
 //
@@ -46,6 +49,7 @@ import { join } from "node:path";
 import { LAYOUT, layoutMode } from "../shared/gas_layout.js";
 import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
+import { safeLeaseId } from "../shared/state_namespace.js";
 
 const MAX_BODY = 1024;
 
@@ -59,13 +63,15 @@ export const DOOR_REFUSALS = Object.freeze([
 ]);
 
 /**
- * Asks a session door, as this process: POST /session/start (start: true, and
- * newWork for new work) or GET /session. Resolves { status, body }; rejects
- * when the door cannot be reached or does not answer within timeoutMs (a start
- * waits for the session to start, the session microVM's boot included).
+ * Asks a session door, as this process: POST /session/start (start: true, with
+ * newWork for new work or resume for a lease to resume) or GET /session.
+ * Resolves { status, body }; rejects when the door cannot be reached or does
+ * not answer within timeoutMs (a start waits for the session to start, the
+ * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, newWork = false, timeoutMs = 120_000 } = {}) {
-  const ask = start && newWork ? JSON.stringify({ new_work: true }) : "";
+export function askSessionDoor(path, { start = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
+  const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
+  const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
     const req = request(
       {
@@ -97,9 +103,9 @@ export function askSessionDoor(path, { start = false, newWork = false, timeoutMs
   });
 }
 
-/** A start's body: empty, {} or { new_work: boolean }. */
+/** A start's body: empty, {}, { new_work: boolean } or { resume: lease id }, not both. */
 function startAsk(body) {
-  if (body === "") return { newWork: false };
+  if (body === "") return { newWork: false, resume: null };
   let ask;
   try {
     ask = JSON.parse(body);
@@ -107,9 +113,12 @@ function startAsk(body) {
     return { error: "bad_body" };
   }
   if (!ask || typeof ask !== "object" || Array.isArray(ask)) return { error: "bad_body" };
-  if (Object.keys(ask).some((k) => k !== "new_work")) return { error: "unknown_field" };
+  if (Object.keys(ask).some((k) => k !== "new_work" && k !== "resume")) return { error: "unknown_field" };
   if (ask.new_work !== undefined && typeof ask.new_work !== "boolean") return { error: "bad_body" };
-  return { newWork: ask.new_work === true };
+  const resume = ask.resume === undefined ? null : safeLeaseId(typeof ask.resume === "string" ? ask.resume : "");
+  if (ask.resume !== undefined && !resume) return { error: "bad_body" };
+  if (ask.new_work === true && resume) return { error: "conflicting_intent" };
+  return { newWork: ask.new_work === true, resume };
 }
 
 /** The door's settings, or null without GATEWAY_SESSION_DOOR. Throws on a gid that is not one. */
@@ -135,7 +144,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   identity: import("./tool_plane/identity.js").SessionIdentity,
  *   // The session's start (ensureSession), asked again on a later start; resolves
  *   // with its work-root's answer (commitLineageStart), or null without a ledger.
- *   start: (ask: { newWork: boolean, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
+ *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
  *   record?: (refused: object) => void, // a refused start, for the ledger
  *   log?: (...args: unknown[]) => void,
@@ -162,7 +171,7 @@ export function createSessionDoor({
     release = resolve;
   });
   let startedBy = null;
-  let askedNewWork = false;
+  let firstAsk = { newWork: false, resume: null };
   let unbound = null; // why the last start bound no work-root
   let server = null;
   let helperDir = null;
@@ -238,23 +247,25 @@ export function createSessionDoor({
       }
       return reply(403, { error: why });
     }
-    if (ask.newWork && identity.lineageBound) {
+    const sameWork = ask.resume && [identity.lineage.campaign_id, identity.lineage.lease_id].includes(ask.resume);
+    if ((ask.newWork || ask.resume) && identity.lineageBound && !sameWork) {
       return reply(409, { error: "session_has_work", lease_id: identity.lineage.lease_id });
     }
+    const asking = ask.newWork ? ", for new work" : ask.resume ? `, to resume ${ask.resume}` : "";
     const first = !startedBy;
     if (first) {
       identity.bindKernelUser({ uid: peer.uid, user: account.name });
       startedBy = { uid: peer.uid, user: account.name, pid: Number.isInteger(peer.pid) ? peer.pid : null };
-      askedNewWork = ask.newWork;
-      log(`session ${identity.session} started by ${account.name} (uid ${peer.uid}, pid ${startedBy.pid ?? "?"})${ask.newWork ? ", for new work" : ""}`);
+      firstAsk = { newWork: ask.newWork, resume: ask.resume };
+      log(`session ${identity.session} started by ${account.name} (uid ${peer.uid}, pid ${startedBy.pid ?? "?"})${asking}`);
       onBound(startedBy);
       release(startedBy);
-    } else if (ask.newWork) {
-      log(`session ${identity.session}: ${account.name} asked for new work`);
+    } else if (asking && !identity.lineageBound) {
+      log(`session ${identity.session}: ${account.name} asked again${asking}`);
     }
     let started;
     try {
-      started = await start({ newWork: ask.newWork, first });
+      started = await start({ newWork: ask.newWork, resume: ask.resume, first });
     } catch (e) {
       return reply(500, { error: "session_start_failed", detail: String(e?.message || e) });
     }
@@ -272,8 +283,8 @@ export function createSessionDoor({
     bound,
     isBound: () => startedBy !== null,
     startedBy: () => startedBy,
-    /** Whether the start that bound the session asked for new work. */
-    askedNewWork: () => askedNewWork,
+    /** What the start that bound the session asked for: { newWork, resume }. */
+    firstAsk: () => firstAsk,
     async listen() {
       if (!readPeer && process.platform === "linux") {
         if (!String(env.GAS_PEERCRED_BIN || "").trim()) helperDir = mkdtempSync(join(tmpdir(), "gas-peercred-"));

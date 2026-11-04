@@ -55,6 +55,7 @@ import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/a
 import { handleRun } from "./tool_plane/run_handler.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, retireLeaseCone } from "./tool_plane/broker.js";
+import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
@@ -244,10 +245,20 @@ export function createUnifiedGateway({
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
   let lineageStart = null; // the work-root's last answer (commitLineageStart), for the door
 
-  // Bind the session's work-root. newWork is AXIS_NEW_WORK for this start only:
-  // the session door's ask, as the configuration cannot carry it.
-  function startLineage(newWork = false) {
+  // Bind the session's work-root. The session door's ask is for this start
+  // only: newWork is AXIS_NEW_WORK, which the configuration cannot carry, and
+  // resume presents that lease as AXIS_LEASE_ID would. A resume that does not
+  // bind leaves the lineage as it was, so the session can still ask for new work.
+  function startLineage({ newWork = false, resume = null } = {}) {
+    const before = { lease_id: identity.lineage.lease_id, campaign_id: identity.lineage.campaign_id };
+    if (resume && before.lease_id && before.lease_id !== resume) {
+      // The configuration names other work (AXIS_LEASE_ID).
+      lineageStart = { ok: false, minted: false, lookup: false, lease: null, code: LEASE_CODE.conflicting_intent, candidates: null };
+      return lineageStart;
+    }
+    if (resume) identity.lineage.lease_id = resume;
     const s = commitLineageStart(sink, { identity, env: newWork ? { ...env, AXIS_NEW_WORK: "1" } : env });
+    if (resume && !identity.lineageBound) Object.assign(identity.lineage, before);
     lineageStart = s;
     if (s?.ok && typeof identity.rememberWallet === "function") {
       identity.rememberWallet({ lease_id: identity.lineage.lease_id });
@@ -275,7 +286,7 @@ export function createUnifiedGateway({
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         if (door) extra.session_door = { pid: door.startedBy().pid };
         // Bind first, then emit: session_start is the campaign bookend.
-        const s = startLineage(door?.askedNewWork() === true);
+        const s = startLineage(door?.firstAsk());
         if (s && !s.ok) {
           identity.catalogAdmit = { skipped: true, reason: s.code || "unknown_lease", authorities: [] };
         }
@@ -726,9 +737,9 @@ export function createUnifiedGateway({
       env,
       log,
       // A later start that finds no work-root asks again, as a call would, with its own ask.
-      start: async ({ newWork = false, first = false } = {}) => {
+      start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
-        if (!first && !identity.lineageBound) startLineage(newWork);
+        if (!first && !identity.lineageBound) startLineage({ newWork, resume });
         return lineageStart;
       },
       onBound: (who) => infProxy.identity.adoptKernelUser(who),

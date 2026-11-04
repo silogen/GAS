@@ -13,7 +13,9 @@
 // not mint the root. Resume is explicit: presented id is lookup, not mint.
 // Omitted id with a live root this identity can see in the ledger (or wallet
 // last-N) is resume_unresolved.
-// Missing presented id is unknown_lease — never upsert. expected_epoch is
+// Missing presented id is unknown_lease — never upsert. A presented lease of
+// work whose owner the kernel named binds only to a session acting as that uid
+// (principalRefusal); otherwise principal_mismatch, recorded. expected_epoch is
 // last granted, not a GET echo. Gateway-chosen AXIS_HANDLE_ID is ignored.
 // Not in this module: L3 quote.
 //
@@ -91,6 +93,7 @@ function blockedAdmit(env, extra = {}) {
     unknownLease: extra.unknownLease === true,
     resumeUnresolved: extra.resumeUnresolved === true,
     conflictingIntent: extra.conflictingIntent === true,
+    principalMismatch: extra.principalMismatch === true,
     staleEpoch: extra.staleEpoch === true,
     crossLeaseState: extra.crossLeaseState === true,
     ledgerStateMismatch: extra.ledgerStateMismatch === true,
@@ -111,6 +114,51 @@ function startFail(code, extra = {}) {
   };
 }
 
+/**
+ * The uid a session acts as, as the kernel names it: whoever started it at the
+ * session door, else the uid its own process runs as. null when neither is known.
+ */
+export function actingUid(identity) {
+  if (identity?.userSource === "kernel" && Number.isInteger(identity.uid)) return identity.uid;
+  return Number.isInteger(identity?.processUid) ? identity.processUid : null;
+}
+
+/**
+ * Whether this session may take up a lease of this work: resume it, complete
+ * it, or mint under it. A lease carries its root's owner. An owner the kernel
+ * named (principal_source kernel) admits only a session acting as that uid; an
+ * owner only asserted admits a session the kernel named only under the same
+ * account name, and any other session as before. Returns null, or the code.
+ */
+export function principalRefusal(identity, row) {
+  if (!row) return null;
+  if (row.principal_source === "kernel") {
+    const acting = actingUid(identity);
+    return acting !== null && acting === row.principal_uid ? null : LEASE_CODE.principal_mismatch;
+  }
+  if (identity?.userSource === "kernel" && row.principal_user && row.principal_user !== identity.user) {
+    return LEASE_CODE.principal_mismatch;
+  }
+  return null;
+}
+
+function emitPrincipalMismatch(sink, identity, presented, row) {
+  if (typeof sink.insertEvent !== "function") return;
+  sink.insertEvent({
+    event: "axis.lineage.principal_mismatch",
+    time: Date.now() / 1000,
+    identity: identity?.identityBlock?.() ?? null,
+    lease_id: presented,
+    campaign_id: row.campaign_id ?? null,
+    owner: {
+      user: row.principal_user ?? null,
+      uid: row.principal_uid ?? null,
+      source: row.principal_source ?? null,
+    },
+    acting_uid: actingUid(identity),
+  });
+}
+
 function discoverResumable(identity, sink) {
   const auth = sink.leases();
   if (!auth) return [];
@@ -128,6 +176,8 @@ function discoverResumable(identity, sink) {
     const id = c?.lease_id;
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    // Offered only what this session could resume.
+    if (principalRefusal(identity, auth.get(id))) continue;
     out.push({
       lease_id: c.lease_id,
       campaign_id: c.campaign_id,
@@ -146,7 +196,7 @@ function discoverResumable(identity, sink) {
       typeof auth.evaluateExpiry === "function"
         ? auth.evaluateExpiry(id)
         : auth.get(id);
-    if (!isResumable(row)) continue;
+    if (!isResumable(row) || principalRefusal(identity, row)) continue;
     out.push({
       lease_id: row.lease_id,
       campaign_id: row.campaign_id,
@@ -209,7 +259,15 @@ export function commitLineageComplete(sink, { identity, lease_id, command_id } =
   }
   const presented = lease_id || identity?.lineage?.lease_id;
   if (!presented) return startFail(LEASE_CODE.invalid_op);
-  return sink.runInWriteTx(() => completePresented(sink, identity, presented, command_id));
+  return sink.runInWriteTx(() => {
+    const row = sink.leases()?.get(presented) ?? null;
+    const refused = principalRefusal(identity, row);
+    if (refused) {
+      emitPrincipalMismatch(sink, identity, presented, row);
+      return startFail(refused, { lookup: true });
+    }
+    return completePresented(sink, identity, presented, command_id);
+  });
 }
 
 function completePresented(sink, identity, presented, command_id) {
@@ -245,6 +303,12 @@ function lookupPresented(sink, identity, presented, { complete = false } = {}) {
   if (!row) {
     identity.lineage.campaign_id = null;
     return startFail(LEASE_CODE.not_found);
+  }
+  const refused = principalRefusal(identity, row);
+  if (refused) {
+    identity.lineage.campaign_id = null;
+    emitPrincipalMismatch(sink, identity, presented, row);
+    return startFail(refused, { lookup: true });
   }
   if (complete) {
     return completePresented(sink, identity, presented);

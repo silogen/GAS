@@ -10,10 +10,11 @@
 //
 // Env: AUDIT_DB (required), AXIS_PARENT_LEASE_ID (required; the turn/root lease),
 //      AXIS_CAMPAIGN_ID (defaults to parent), AXIS_ENVELOPE (defaults ReadOnly).
-// Prints the new child lease_id on stdout. Exit non-zero on failure.
+// Prints the new child lease_id on stdout. Exit non-zero on failure. Under work
+// whose owner the kernel named, only a process running as that uid mints.
 
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
-import { commitTurnChild } from "../gateway/tool_plane/broker.js";
+import { commitTurnChild, principalRefusal } from "../gateway/tool_plane/broker.js";
 import {
   normalizeEnvelope,
   verifyEnvelopePolicyDigest,
@@ -32,6 +33,16 @@ if (!parent || !dbPath) {
 const sink = new SqliteEventSink({ dbPath });
 if (!sink.ok()) {
   console.error("mint_child_lease: audit sink unavailable");
+  process.exit(1);
+}
+
+const owner = principalRefusal(
+  { processUid: typeof process.getuid === "function" ? process.getuid() : null },
+  sink.leases()?.get(parent) ?? null,
+);
+if (owner) {
+  sink.close();
+  console.error(`mint_child_lease: ${parent} is another account's work (${owner})`);
   process.exit(1);
 }
 

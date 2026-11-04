@@ -7,11 +7,12 @@
 // whoever runs this: the gateway reads this process's uid from the kernel and
 // the session is that account's.
 //
-//   node scripts/session_door.mjs start [--new-work] [--door PATH]   start it, or get it again
-//   node scripts/session_door.mjs show  [--door PATH]                the session, and who the kernel says you are
+//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--door PATH]   start it, or get it again
+//   node scripts/session_door.mjs show  [--door PATH]                                  the session, and who the kernel says you are
 //
 // --new-work starts new work even beside live work of yours in the ledger
-// (AXIS_NEW_WORK, for this start). --door defaults to GATEWAY_SESSION_DOOR.
+// (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
+// (AXIS_LEASE_ID, for this start). --door defaults to GATEWAY_SESSION_DOOR.
 // Prints the gateway's answer as JSON. Exits 0 on success; 1 when the gateway
 // refuses, or the session started without work (the reason on stderr); 2 when
 // the door cannot be reached.
@@ -19,17 +20,29 @@
 import { askSessionDoor } from "../gateway/session_door.js";
 
 const [cmd, ...rest] = process.argv.slice(2);
-const at = rest.indexOf("--door");
-const door = (at >= 0 ? rest[at + 1] : process.env.GATEWAY_SESSION_DOOR || "").trim();
+const valueOf = (flag) => {
+  const at = rest.indexOf(flag);
+  return at >= 0 ? String(rest[at + 1] || "").trim() : null;
+};
+const door = (valueOf("--door") ?? process.env.GATEWAY_SESSION_DOOR ?? "").trim();
 const newWork = rest.includes("--new-work");
-if ((cmd !== "start" && cmd !== "show") || !door || (newWork && cmd !== "start")) {
-  console.error("usage: node session_door.mjs start [--new-work] [--door PATH] | show [--door PATH]  (or set GATEWAY_SESSION_DOOR)");
+const resume = valueOf("--resume");
+if (
+  (cmd !== "start" && cmd !== "show") ||
+  !door ||
+  ((newWork || resume !== null) && cmd !== "start") ||
+  (newWork && resume !== null) ||
+  resume === ""
+) {
+  console.error(
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--door PATH] | show [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
+  );
   process.exit(2);
 }
 
 let answer;
 try {
-  answer = await askSessionDoor(door, { start: cmd === "start", newWork });
+  answer = await askSessionDoor(door, { start: cmd === "start", newWork, resume });
 } catch (e) {
   console.error(`[session-door] ${door}: ${e.message || e}`);
   process.exit(2);
@@ -44,8 +57,10 @@ if (cmd === "start" && unbound) {
   const live = unbound.candidates?.length ? `; your live work: ${unbound.candidates.join(", ")}` : "";
   const next =
     unbound.code === "resume_unresolved"
-      ? "; start new work with --new-work, or name the root to resume as AXIS_LEASE_ID in the gateway's configuration"
-      : "";
+      ? "; start new work with --new-work, or resume yours with --resume LEASE"
+      : unbound.code === "principal_mismatch"
+        ? `; ${resume ?? "that lease"} is another account's work`
+        : "";
   console.error(`[session-door] the session started without work: ${unbound.code}${live}${next}`);
   process.exit(1);
 }

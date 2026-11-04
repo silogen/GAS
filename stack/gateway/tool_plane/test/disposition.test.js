@@ -41,6 +41,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.lease_completing, "lease_completing");
   assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
   assert.equal(BLOCK_REASON.ledger_state_mismatch, "ledger_state_mismatch");
+  assert.equal(BLOCK_REASON.principal_mismatch, "principal_mismatch");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
     "conflicting_intent",
@@ -56,6 +57,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "lease_revoked",
     "ledger_state_mismatch",
     "policy",
+    "principal_mismatch",
     "publish_mismatch",
     "resume_unresolved",
     "stale_epoch",
@@ -221,6 +223,18 @@ test("planAdmission: conflicting_intent beats lease_revoked; lease_expired is no
   });
   assert.equal(onlyExpired.block_reason, BLOCK_REASON.lease_expired);
   assert.notEqual(onlyExpired.block_reason, BLOCK_REASON.lease_revoked);
+});
+
+test("planAdmission: principal_mismatch refuses; conflicting_intent beats it, and it beats the lease's state", () => {
+  const theirs = planAdmission({ sinkOk: true, auditRequired: true, principalMismatch: true });
+  assert.equal(theirs.run, false);
+  assert.equal(theirs.block_reason, BLOCK_REASON.principal_mismatch);
+  assert.equal(theirs.policyAdmission.decision, "refuse");
+  assert.equal(theirs.policyAdmission.reason, "principal_mismatch");
+  const both = planAdmission({ sinkOk: true, auditRequired: true, principalMismatch: true, conflictingIntent: true });
+  assert.equal(both.block_reason, BLOCK_REASON.conflicting_intent);
+  const revoked = planAdmission({ sinkOk: true, auditRequired: true, principalMismatch: true, leaseRevoked: true, resumeUnresolved: true });
+  assert.equal(revoked.block_reason, BLOCK_REASON.principal_mismatch);
 });
 
 test("planAdmission: lease_completed, resume_unresolved; unknown_lease beats resume_unresolved", () => {

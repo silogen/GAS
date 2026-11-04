@@ -255,11 +255,17 @@ Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
 is refused there as standing configuration). So while the ledger holds live
 work of yours, a start binds none: the door's answer names that work
 (`unbound`) and the session runs nothing. Start new work from the door, or
-name the root to resume as `AXIS_LEASE_ID` in `gateway.env`:
+resume one of the roots it named:
 
 ```bash
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
-``` With `DEFENSECLAW_ROUTE=agent-gateway` the gateway passes that uid to
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
+```
+
+Work is its owner's: a root minted for an account the kernel named, and every
+lease under it, is resumed, completed or minted under only by a session acting
+as that uid. Another account's root is refused (`principal_mismatch`) and the
+refusal is recorded (`axis.lineage.principal_mismatch`). With `DEFENSECLAW_ROUTE=agent-gateway` the gateway passes that uid to
 DefenseClaw as `acting_for`; DefenseClaw honours it only on a managed device
 whose signed policy lists `gas` as a trusted connector, and selects that
 person's profile (`DEFENSECLAW_HOOK_SOCKET`, README).

@@ -237,6 +237,20 @@ test("the broker wire carries the kernel's uid, and nothing that is not one", ()
   assert.equal(identityToWire(new SessionIdentity({ AXIS_USER: "alice" })).uid, null);
 });
 
+test("processUid is the uid this process runs as, from the kernel: not in env, not on the block, and the wire's own", () => {
+  const own = typeof process.getuid === "function" ? process.getuid() : null;
+  const id = new SessionIdentity({ AXIS_SESSION: "s-proc", AXIS_USER: "alice", AXIS_PROCESS_UID: "0", PROCESS_UID: "0" });
+  assert.equal(id.processUid, own);
+  assert.equal("processUid" in id.identityBlock(), false);
+  assert.equal(new SessionIdentity({}, { processUid: 1001 }).processUid, 1001);
+  assert.equal(new SessionIdentity({}, { processUid: -1 }).processUid, null);
+  assert.equal(id.forCall().processUid, own, "a call is its session's process");
+  const sent = new SessionIdentity({ AXIS_SESSION: "s-sent" }, { processUid: 990 });
+  assert.equal(identityFromWire(JSON.parse(JSON.stringify(identityToWire(sent)))).processUid, 990);
+  assert.equal(identityFromWire({ ...identityToWire(sent), processUid: undefined }).processUid, null, "never the broker's own");
+  assert.equal(identityFromWire({ ...identityToWire(sent), processUid: "990" }).processUid, null);
+});
+
 test("the inference plane names the same kernel-named user", () => {
   const p = new ProxyIdentity({ LLM_SESSION: "s-door", AXIS_USER: "alice" });
   assert.equal("uid" in p.identityBlock(), false);

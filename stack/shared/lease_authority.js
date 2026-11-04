@@ -81,6 +81,7 @@ export const LEASE_CODE = {
   resume_unresolved: "resume_unresolved",
   conflicting_intent: "conflicting_intent",
   state_mismatch: "state_mismatch",
+  principal_mismatch: "principal_mismatch",
 };
 
 /** Root-only sliding TTL. Override with AXIS_LEASE_TTL_SEC. */

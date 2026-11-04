@@ -64,7 +64,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null } = {}) {
     await fn({
       door, identity, kernel, refused, asks,
       starts: () => starts,
-      ask: (start, newWork = false) => askSessionDoor(door.path, { start, newWork }),
+      ask: (start, newWork = false, resume = null) => askSessionDoor(door.path, { start, newWork, resume }),
     });
   } finally {
     await door.close();
@@ -146,7 +146,7 @@ test("in the user layout the gateway's own account is the person who started it"
   }, { env: { GAS_LAYOUT: "user" }, ownUid: 1001 });
 });
 
-test("a start takes one field, new_work: which root to resume is the gateway's configuration", async () => {
+test("a start takes new_work or resume, not both, and nothing else", async () => {
   await withDoor(async ({ door, kernel, asks }) => {
     kernel.set({ uid: 1001, pid: 7 });
     const post = (body) =>
@@ -163,12 +163,38 @@ test("a start takes one field, new_work: which root to resume is the gateway's c
     assert.deepEqual(await post('{"new_work":"yes"}'), { status: 400, body: { error: "bad_body" } });
     assert.deepEqual(await post("new work"), { status: 400, body: { error: "bad_body" } });
     assert.deepEqual(await post("[]"), { status: 400, body: { error: "bad_body" } });
+    for (const resume of ['""', '"a/b"', "5", "null"]) {
+      assert.deepEqual(await post(`{"resume":${resume}}`), { status: 400, body: { error: "bad_body" } }, resume);
+    }
+    assert.deepEqual(await post('{"new_work":true,"resume":"R1"}'), { status: 400, body: { error: "conflicting_intent" } });
     assert.equal((await post("x".repeat(2048))).status, 413);
     assert.equal(door.isBound(), false);
     assert.equal((await post("{}")).status, 200);
-    assert.deepEqual(asks, [{ newWork: false, first: true }]);
-    assert.equal(door.askedNewWork(), false);
+    assert.deepEqual(asks, [{ newWork: false, resume: null, first: true }]);
+    assert.deepEqual(door.firstAsk(), { newWork: false, resume: null });
   });
+});
+
+test("resume is the start's own ask too: it names a lease of the caller's work; a session that has other work refuses it", async () => {
+  const theirs = { ok: false, code: "principal_mismatch", candidates: null };
+  const onStart = ({ resume }, identity) => {
+    if (identity.lineageBound) return { ok: true, minted: false };
+    if (resume !== "R-mine") return theirs;
+    identity.bindLease({ lease_id: "R-mine", parent_lease_id: null, lease_epoch: 1, campaign_id: "R-mine" });
+    return { ok: true, minted: false, lookup: true };
+  };
+  await withDoor(async ({ door, kernel, asks, ask }) => {
+    kernel.set({ uid: 1001, pid: 11 });
+    let r = await ask(true, false, "R-theirs");
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.unbound, { code: "principal_mismatch", candidates: [] });
+    assert.deepEqual(door.firstAsk(), { newWork: false, resume: "R-theirs" });
+    r = await ask(true, false, "R-mine");
+    assert.equal(r.body.campaign_id, "R-mine");
+    assert.equal((await ask(true, false, "R-mine")).status, 200, "the same work again");
+    assert.deepEqual(await ask(true, false, "R-other"), { status: 409, body: { error: "session_has_work", lease_id: "R-mine" } });
+    assert.deepEqual(asks.map((a) => [a.resume, a.first]), [["R-theirs", true], ["R-mine", false], ["R-mine", false]]);
+  }, { onStart });
 });
 
 test("new work is the start's own ask: a start that bound no work names the live work and binds new work when asked again; a session that has its work refuses it", async () => {
@@ -195,8 +221,8 @@ test("new work is the start's own ask: a start that bound no work names the live
     assert.equal(r.status, 200);
     assert.equal(r.body.lease_id, "R-new");
     assert.equal("unbound" in r.body, false);
-    assert.deepEqual(asks, [{ newWork: false, first: true }, { newWork: true, first: false }]);
-    assert.equal(door.askedNewWork(), false, "the start that bound the session did not ask for it");
+    assert.deepEqual(asks, [{ newWork: false, resume: null, first: true }, { newWork: true, resume: null, first: false }]);
+    assert.deepEqual(door.firstAsk(), { newWork: false, resume: null }, "the start that bound the session did not ask for it");
 
     assert.deepEqual(await ask(true, true), { status: 409, body: { error: "session_has_work", lease_id: "R-new" } });
     assert.equal(asks.length, 2, "a refused ask starts nothing");
@@ -208,8 +234,8 @@ test("new work is the start's own ask: a start that bound no work names the live
     const r = await ask(true, true);
     assert.equal(r.status, 200);
     assert.equal(r.body.lease_id, "R-new");
-    assert.equal(door.askedNewWork(), true, "the start that binds the session can ask for it");
-    assert.deepEqual(asks, [{ newWork: true, first: true }]);
+    assert.deepEqual(door.firstAsk(), { newWork: true, resume: null }, "the start that binds the session can ask for it");
+    assert.deepEqual(asks, [{ newWork: true, resume: null, first: true }]);
   }, { onStart });
 });
 
@@ -428,6 +454,83 @@ test("beside live work of the user's the start binds none and names it; new work
     assert.ok(offers("gw-later") >= 1);
     assert.equal(offers("gw-fresh"), 0, "new work offers nothing to resume");
     db.close();
+  } finally {
+    for (const gw of [...open]) await shut(gw).catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("the person resumes their own work at the door; another account's is refused and recorded, and that start can still ask for new work", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-resume-"));
+  const auditDb = join(dir, "audit.db");
+  const base = {
+    AUDIT_DB: auditDb,
+    GAS_POLICY_AUTHORITY: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  const open = [];
+  const gateway = (session, uid, env = {}) => {
+    const kernel = fakeKernel();
+    kernel.set({ uid, gid: uid, pid: 700 + open.length });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: session, GATEWAY_SESSION_DOOR: doorPath(dir), ...env },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    return gw;
+  };
+  const started = async (session, uid, ask, env) => {
+    const gw = gateway(session, uid, env);
+    await gw.door.listen();
+    return { gw, r: await askSessionDoor(gw.door.path, { start: true, ...ask }) };
+  };
+  const shut = async (gw) => {
+    open.splice(open.indexOf(gw), 1);
+    await gw.close();
+  };
+  try {
+    let { gw, r } = await started("gw-alice-1", 1001, { newWork: true });
+    const root = r.body.lease_id;
+    assert.ok(root);
+    await shut(gw);
+
+    ({ gw, r } = await started("gw-bob", 1002, { resume: root }));
+    assert.equal(r.status, 200);
+    assert.deepEqual([r.body.user, r.body.uid, r.body.lease_id], ["bob", 1002, null]);
+    assert.deepEqual(r.body.unbound, { code: "principal_mismatch", candidates: [] });
+    r = await askSessionDoor(gw.door.path, { start: true, newWork: true });
+    assert.ok(r.body.lease_id && r.body.lease_id !== root, "bob's own new work");
+    await shut(gw);
+
+    ({ gw, r } = await started("gw-alice-2", 1001, { resume: root }));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.campaign_id, root);
+    assert.equal((await gw.runTool("echo hi")).ran, true, "it runs under alice's root");
+    await shut(gw);
+
+    ({ gw, r } = await started("gw-alice-3", 1001, { resume: "another-root" }, { AXIS_LEASE_ID: root }));
+    assert.deepEqual(r.body.unbound, { code: "conflicting_intent", candidates: [] }, "the configuration names other work");
+    await shut(gw);
+
+    const db = new Database(auditDb, { readonly: true });
+    const refusals = db.prepare("SELECT data FROM events WHERE event = 'axis.lineage.principal_mismatch'").all().map((x) => JSON.parse(x.data));
+    db.close();
+    assert.equal(refusals.length, 1);
+    assert.deepEqual(
+      [refusals[0].identity.session, refusals[0].identity.uid, refusals[0].acting_uid, refusals[0].lease_id],
+      ["gw-bob", 1002, 1002, root],
+    );
+    assert.deepEqual(refusals[0].owner, { user: "alice", uid: 1001, source: "kernel" });
   } finally {
     for (const gw of [...open]) await shut(gw).catch(() => {});
     try {
