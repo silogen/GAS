@@ -19,6 +19,7 @@ import {
   routeExec,
   sandboxProfile,
   harnessLaunchFromEnv,
+  sessionSandboxFromEnv,
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
 import { ensureLeaseWorkspace } from "../../../shared/state_namespace.js";
@@ -28,7 +29,7 @@ function stateRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "session-state-"));
 }
 
-function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts } = {}) {
+function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend = "fake", assurance, enforcing = true, receipts, skillsDigest } = {}) {
   const calls = [];
   let n = 0;
   let running = 0;
@@ -40,7 +41,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
     if (failCreate) throw new SandboxError(failCreate, "no microVM");
     const id = `sbx-${++n}`;
     return {
-      handle: { sandbox_id: id },
+      handle: { sandbox_id: id, image: skillsDigest ? { skills_digest: skillsDigest } : {} },
       bindInfo: () => ({ sandbox_id: id, backend, assurance, boot_ms: 1, enforcing, receipts }),
       importPath: async (p) => calls.push(["import", id, p]),
       startHarness: async (spec) => {
@@ -595,6 +596,57 @@ test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP c
   assert.equal(launch.wait, false);
   assert.match(launch.mcpJson, /"type":"http"/);
   assert.doesNotMatch(launch.mcpJson, /"command"/);
+});
+
+test("a launch that listed the skill set refuses a sandbox that does not show that set at /skills", async () => {
+  const digest = `sha256:${"a".repeat(64)}`;
+  const listed = { requireSkills: { digest, root: "/skills" } };
+  for (const [opts, pattern] of [
+    [listed, /\(skills_mismatch\).*the session sandbox has no skill set; the launch listed sha256:a{64} at \/skills/],
+    [{ ...listed, skillsDigest: `sha256:${"b".repeat(64)}` }, /shows skill set sha256:b{64}, not sha256:a{64}, the one the launch screened/],
+    [{ requireSkills: { digest, root: "/opt/gas/skills" }, skillsDigest: digest }, /listed the skill set at \/opt\/gas\/skills, which the session sandbox does not show/],
+  ]) {
+    const root = stateRoot();
+    const { ex, calls } = executor(root, opts);
+    const r = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+    assert.equal(r.code, SANDBOX_REFUSED_CODE);
+    assert.match(r.stderr, pattern);
+    assert.equal(only(calls, "destroy").length, 1, "the sandbox is closed, not kept");
+    assert.equal(only(calls, "exec").length, 0);
+    assert.equal(await ex.warm(), null, "prewarm refuses it too, so no harness starts in it");
+  }
+
+  const inVm = executor(stateRoot(), { ...listed, harnessInVm: true, harnessLaunch: PROBE });
+  await assert.rejects(inVm.ex.warm(), /skills_mismatch/, "with the harness in the VM, the refusal reaches the caller");
+  assert.equal(only(inVm.calls, "start_harness").length, 0, "and no harness starts in a sandbox refused for its skill set");
+
+  const root = stateRoot();
+  const { ex, calls } = executor(root, { ...listed, skillsDigest: digest.toUpperCase().replace("SHA256", "sha256") });
+  const ran = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  assert.equal(ran.code, 0);
+  assert.equal(only(calls, "exec").length, 1);
+
+  const other = stateRoot();
+  const unlisted = executor(other, { skillsDigest: digest });
+  const plain = await unlisted.ex.exec({ command: "true", workspace: ensureLeaseWorkspace(other, "L2"), lease: L2, env: {} });
+  assert.equal(plain.code, 0, "a launch that listed no set does not check the drive");
+});
+
+test("sessionSandboxFromEnv takes the set to require from the launch record, and only when it was listed", () => {
+  const digest = `sha256:${"c".repeat(64)}`;
+  const from = (skills) =>
+    sessionSandboxFromEnv(
+      {
+        SANDBOX_SOCKET: "/run/x.sock",
+        SANDBOX_PROFILE: "high_assurance",
+        ...(skills ? { GAS_HARNESS_LAUNCH: JSON.stringify({ version: 1, tools: [], skills }) } : {}),
+      },
+      { sessionId: "s", stateRoot: stateRoot(), log: () => {} },
+    ).executor.requireSkills;
+  const loaded = { state: "loaded", dir: "/opt/gas/skills", root: "/skills", digest, pinned: digest, sha256: "d".repeat(64), bytes: 10 };
+  assert.deepEqual(from(loaded), { digest, root: "/skills" });
+  assert.equal(from({ ...loaded, state: "withheld", reason: "consult_veto" }), null);
+  assert.equal(from(null), null);
 });
 
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {

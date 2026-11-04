@@ -41,12 +41,19 @@
 // SANDBOX_PROFILE=high_assurance (see sandboxProfile) also refuses a sandbox
 // whose backend is weaker than a microVM or that does not report AXIS
 // enforcing, and never falls back to host AXIS.
+//
+// A launch that listed GAS's skill set at /skills (the launch record,
+// shared/skills.js) refuses a sandbox whose read-only skills drive is not
+// that set (handle image.skills_digest): the model would read files nobody
+// screened for this launch, or find none.
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 import { ulimitPrefix } from "./axis.js";
 import { isProduction } from "../../shared/gas_profile.js";
+import { harnessLaunchFromEnv as launchRecordFromEnv } from "../../shared/harness_launch.js";
+import { SESSION_VM_SKILLS } from "../../shared/skills.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, verifyEnvelopePolicyDigest } from "../../shared/envelope_policy.js";
 import {
@@ -127,6 +134,23 @@ export function sandboxProfile(env, platform = process.platform) {
   return {
     name: "high_assurance", requireAssurance: "high", microvmBackend: "firecracker", hostFallback: false, requested: value,
   };
+}
+
+/**
+ * Why a sandbox cannot serve a launch that listed the skill set `required`
+ * ({ digest, root }), given the set its drive holds (`shown`, the handle's
+ * image.skills_digest); null when it can. The model was told where the set
+ * is, so the sandbox must show exactly that set there.
+ */
+export function skillsMismatch(required, shown) {
+  if (required.root !== SESSION_VM_SKILLS) {
+    return `the launch listed the skill set at ${required.root ?? "no path"}, which the session sandbox does not show`;
+  }
+  if (!shown) return `the session sandbox has no skill set; the launch listed ${required.digest} at ${SESSION_VM_SKILLS}`;
+  if (String(shown).toLowerCase() !== String(required.digest ?? "").toLowerCase()) {
+    return `the session sandbox shows skill set ${shown}, not ${required.digest}, the one the launch screened`;
+  }
+  return null;
 }
 
 /** A lease's limits as the sandbox protocol's CallLimits; null without. */
@@ -232,6 +256,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
     log("SANDBOX_PROFILE=high_assurance without SANDBOX_SOCKET: every run is refused");
   }
   const harnessInVm = envFlagOn(env.HARNESS_IN_VM);
+  const skills = launchRecordFromEnv(env)?.skills;
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
         socketPath: env.SANDBOX_SOCKET,
@@ -243,6 +268,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         microvmBackend: profile.microvmBackend,
         idleCloseMs: idleCloseMsFromEnv(env),
         requireReceipts: isProduction(env),
+        requireSkills: skills?.state === "loaded" ? { digest: skills.digest ?? null, root: skills.root ?? null } : null,
         log,
         onRelease,
         onSyncFailed,
@@ -292,6 +318,9 @@ export class SessionSandboxExecutor {
    *   reach the host; syncError then says why. requireReceipts refuses a helper
    *   that does not redeem receipts with the broker. authorizeHarness(digest)
    *   asks the broker for the harness receipt ({ ok, reason, command_id }).
+   *   requireSkills ({ digest, root }, the skill set the launch listed)
+   *   refuses a sandbox that does not show that set at /skills, before any
+   *   harness starts in it.
    */
   constructor({
     socketPath,
@@ -306,6 +335,7 @@ export class SessionSandboxExecutor {
     microvmBackend = "firecracker",
     idleCloseMs = 0,
     requireReceipts = false,
+    requireSkills = null,
     onRelease = () => {},
     onSyncFailed = () => {},
     harnessInVm = false,
@@ -324,6 +354,7 @@ export class SessionSandboxExecutor {
     this.microvmBackend = microvmBackend;
     this.idleCloseMs = idleCloseMs;
     this.requireReceipts = requireReceipts;
+    this.requireSkills = requireSkills;
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
     this.harnessInVm = harnessInVm;
@@ -759,7 +790,7 @@ export class SessionSandboxExecutor {
         workspaceSource: this.stateRoot,
         emptyWorkspace: true,
       }).then(async (sandbox) => {
-        const checked = await this.#checkAssurance(sandbox);
+        const checked = await this.#checkSandbox(sandbox);
         if (this.harnessInVm) {
           this.log("starting guest harness (uid 10000, no AXIS wrap)");
           // Detach: a wait=true probe inside ensureSession deadlocks on /v1/messages.
@@ -795,10 +826,11 @@ export class SessionSandboxExecutor {
     throw new SandboxError("rejected", `no broker receipt for the harness: ${answer?.reason ?? "no broker to ask"}`);
   }
 
-  async #checkAssurance(sandbox) {
-    if (!this.requireAssurance && !this.requireReceipts) return sandbox;
+  async #checkSandbox(sandbox) {
+    if (!this.requireAssurance && !this.requireReceipts && !this.requireSkills) return sandbox;
     const info = sandbox.bindInfo();
     let refusal = null;
+    let kind = "assurance";
     if (this.requireAssurance && info.assurance !== this.requireAssurance) {
       refusal = `backend ${info.backend} (assurance ${info.assurance ?? "unknown"}) is not ${this.requireAssurance}`;
     } else if (this.requireAssurance === "high" && info.backend !== this.microvmBackend) {
@@ -808,9 +840,12 @@ export class SessionSandboxExecutor {
       refusal = `backend ${info.backend} does not report AXIS enforcing`;
     } else if (this.requireReceipts && info.receipts !== true) {
       refusal = "the helper does not redeem receipts with the broker";
+    } else if (this.requireSkills) {
+      kind = "skills_mismatch";
+      refusal = skillsMismatch(this.requireSkills, sandbox.handle?.image?.skills_digest);
     }
     if (!refusal) return sandbox;
     await sandbox.close().catch(() => {});
-    throw new SandboxError("assurance", refusal);
+    throw new SandboxError(kind, refusal);
   }
 }

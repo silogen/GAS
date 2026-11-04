@@ -902,7 +902,7 @@ EOF
   vjob v-timeout "$VW" "GAS_HARNESS_TOOLS=none GAS_PLANNING=on MCP_TOOL_TIMEOUT=5000 APPROVER_GATEWAY_SOCKET=$AP/gateway.sock AXIS_NEW_WORK=1 AXIS_USER=e2e-vtimeout" \
     "Use the run tool to inspect the workspace, then report." \
     --call mcp__axis__ask_user "{\"question\":\"SLOW-$$: which branch?\",\"options\":[\"release-7\",\"release-8\"]}" --command "echo v-timeout"
-  argv_has v-timeout --settings '{"env": {"MCP_TOOL_TIMEOUT": "5000"}}' \
+  argv_has v-timeout --settings '{"env": {"ENABLE_TOOL_SEARCH": "false", "MCP_TOOL_TIMEOUT": "5000"}}' \
     && pass "v-timeout: the guest argv carries the timeout in --settings" || fail "v-timeout: no 5 s timeout in the guest argv's --settings"
   expect v-timeout "a question answered after 20 s timed out at the 5 s the guest was given" \
     's.results.mcp__axis__ask_user?.[0]?.startsWith("error") && /time/i.test(s.texts.mcp__axis__ask_user[0])'

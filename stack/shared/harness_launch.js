@@ -155,6 +155,7 @@ export function cleanHarnessLaunch(raw) {
       state: SKILL_STATES.includes(s.state) ? s.state : "refused",
       reason: str(s.reason, 160),
       dir: str(s.dir, 512),
+      root: str(s.root, 512),
       pinned: hex(s.pinned, DIGEST),
       digest: hex(s.digest, DIGEST),
       skills: Array.isArray(s.skills) ? s.skills.slice(0, MAX_LIST).map((n) => str(n, 64)).filter(Boolean) : null,
@@ -164,6 +165,8 @@ export function cleanHarnessLaunch(raw) {
       path: str(s.path, 512),
       flagged: Array.isArray(s.flagged) ? s.flagged.slice(0, 8).map((f) => str(f, 512)).filter(Boolean) : null,
       consult: consultBlock(s.consult),
+      vm: s.vm && typeof s.vm === "object" ? compact({ digest: hex(s.vm.digest, DIGEST), refused: str(s.vm.refused, 300), error: str(s.vm.error, 160) }) : null,
+      confirmed_without: s.confirmed_without && typeof s.confirmed_without === "object" ? compact({ approver: str(s.confirmed_without.approver, 64) }) : null,
     });
   }
   const h = raw.harness;
