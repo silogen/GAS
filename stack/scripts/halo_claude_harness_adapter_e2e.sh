@@ -56,7 +56,7 @@ skip() { echo "  SKIP  $*"; skips=$((skips + 1)); }
 note() { echo "  NOTE  $*"; }
 free_port() {
   local p="$1"
-  while ss -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; do p=$((p + 1)); done
+  while ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; do p=$((p + 1)); done
   echo "$p"
 }
 FAKE_PORT="$(free_port "${FAKE_PORT:-18611}")"
