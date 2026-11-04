@@ -4,10 +4,10 @@ Copyright © Advanced Micro Devices, Inc., or its affiliates.
 SPDX-License-Identifier: MIT
 -->
 
-# Planned routes: the registry hop, WebFetch and the service envelope
+# Planned routes: the registry hop, WebFetch, WebSearch and the service envelope
 
-Nothing in this file is built. It designs three routes that bring something
-into a session from outside it, and the change all three depend on: taint
+Nothing in this file is built. It designs four routes that bring something
+into a session from outside it, and the change all four depend on: taint
 that lasts the work, not only the session. Each has its entry under
 [Planned routes](../THREAT_MODEL.md#planned-routes-not-built) in the threat
 model before any of it is built.
@@ -16,6 +16,8 @@ model before any of it is built.
   from registries the catalog names, and hands them to the session sandbox,
   where they are installed with no network.
 - **WebFetch** fetches text pages on the host, from sites the catalog names.
+- **WebSearch** sends a query, from the host, to one search provider the
+  catalog names, and returns titles, snippets and links as text.
 - **The service envelope** runs a long-lived process, such as a dev server or
   an index, inside the session, under a lease of its own.
 
@@ -151,11 +153,13 @@ rewrites a route's record of where something came from.
 - **A page saved to disk** keeps the trust of the site it came from. Under
   the work-level taint above, this needs no file labels: a page that tainted
   the session that fetched it has tainted the work.
+- **Search results saved to disk** keep their outside origin. Every set of
+  results taints the session that asked for it, and so the work.
 - **A service's output** counts as workspace output from `run`: a service
   runs the repository's own code, with no network, and only while its
   session is untainted.
 
-## The rule for all three: state may persist, authority may not, provenance must
+## The rule for every route: state may persist, authority may not, provenance must
 
 - What a route produces is data. It may outlive the call, the lease and the
   session, under the lease directory's usual rules (sync-back, and resume on
@@ -178,8 +182,9 @@ that they are allowed.
 ## What each route takes: green, amber, red
 
 The registry hop is for artifacts, named by identity. WebFetch is for
-information, as text. Each resource is classed by what it is, not by the
-site that serves it.
+information, as text. WebSearch is for finding information: a query goes
+out, and links and snippets come back, as text. Each resource is classed by
+what it is, not by the site that serves it.
 
 - **Green:** a catalog row allows it, and the route takes it.
 - **Amber:** a catalog row sends it to the approver, a separate principal, or
@@ -187,61 +192,74 @@ site that serves it.
 - **Red:** the route refuses it in its own code. No catalog row can allow it;
   otherwise red would only be amber.
 
-| Resource | Registry hop | WebFetch |
-|---|---|---|
-| A package name and version the catalog allows, from a registry it names, hash checked | green | not this route |
-| An entry in the lockfile at the work's pinned commit | green | not this route |
-| Any other package from a registry the catalog names, including a lockfile entry added during the session | amber; refused in a tainted session | not this route |
-| A registry the catalog doesn't name | red: adding one is a catalog change, not an approval | not this route |
-| A documentation page on a site the catalog names | not this route | green |
-| Any other text page: an article, a forum, an issue | not this route | amber |
-| A file by URL: a wheel, an archive, a release asset, a binary | red | red |
-| Any other URL | red | amber or red, by policy |
-| Not HTTPS, an IP address, credentials in the URL, a redirect off the allowlist | red | red |
+| Resource | Registry hop | WebFetch | WebSearch |
+|---|---|---|---|
+| A package name and version the catalog allows, from a registry it names, hash checked | green | not this route | not this route |
+| An entry in the lockfile at the work's pinned commit | green | not this route | not this route |
+| Any other package from a registry the catalog names, including a lockfile entry added during the session | amber; refused in a tainted session | not this route | not this route |
+| A registry the catalog doesn't name | red: adding one is a catalog change, not an approval | not this route | not this route |
+| A documentation page on a site the catalog names | not this route | green | not this route |
+| Any other text page: an article, a forum, an issue | not this route | amber | not this route |
+| A file by URL: a wheel, an archive, a release asset, a binary | red | red | not this route |
+| Any other URL | red | amber or red, by policy | not this route |
+| Not HTTPS, an IP address, credentials in the URL, a redirect off the allowlist | red | red | red: such a result is dropped |
+| A query of up to 400 characters, with no URL in it, to the search provider the catalog names | not this route | not this route | green or amber, by the row; amber in a tainted session, whatever the row says |
+| A search provider the catalog doesn't name | not this route | not this route | red: adding one is a catalog change, not an approval |
+| A longer query, or one with a URL in it | not this route | not this route | red |
+| A result: a title, a snippet and a URL, as text | not this route | not this route | green, and it taints, whatever site it comes from |
+| A provider's own answer or summary, a page's full text, an image | not this route | not this route | red |
 
 - Green needs both a policy that allows the package and a hash that matches.
 - WebFetch's red is also decided by the response: anything that isn't text
   is refused, whatever site served it. Text from a paste site or an issue is
   information, so it is amber, and taint covers what the model does with it
   next.
+- WebSearch's results may come from any site, including those WebFetch
+  sends to the approver: the query goes to the provider, not to them, and
+  what comes back is a snippet, which taints. A result's link is a URL like
+  any other, which WebFetch classes if the model asks for it. A search hit
+  is not a grant.
 - In a tainted session, the hop takes only green entries from the lockfile at
-  the work's pinned commit, and WebFetch only pages under trusted prefixes
-  (below).
+  the work's pinned commit, WebFetch only pages under trusted prefixes, and
+  WebSearch treats every query as amber (both below).
 
 ## How a request is decided: policy grants, DefenseClaw narrows
 
 GAS holds the authority. DefenseClaw can refuse, hold or narrow a request,
 but never grant one. The catalog and the lease answer "may this kind of
-resource be fetched at all?"; the policy authority answers "is this
+resource be fetched at all?"; the policy engines answer "is this
 particular request dangerous?". A route runs only if every step says yes, in
 this order:
 
 1. **The route's own refusals.** Anything red is refused before anyone is
    asked: a URL given to the hop; for WebFetch, a URL that isn't HTTPS, an IP
-   address, or credentials in the URL. No catalog row or approver can
-   overrule these.
+   address, or credentials in the URL; for WebSearch, a query longer than 400
+   characters or with a URL in it. No catalog row or approver can overrule
+   these.
 2. **The lease.** A live lease whose envelope allows the route. Taint narrows
    it here: in a tainted session, the hop takes only green entries from the
-   pinned lockfile, and WebFetch only trusted prefixes.
+   pinned lockfile, WebFetch only trusted prefixes, and WebSearch treats
+   every query as amber.
 3. **The catalog class.** Green goes on. Amber goes to the approver, or is
    refused, as the row says. Anything the catalog doesn't list is refused.
-4. **The consult on the request.** The policy authority judges the specific
-   package or URL, as it judges each `run` (`GAS_POLICY_AUTHORITY` in
-   [`README.md`](./README.md)); where DefenseClaw and the AMD rules both
-   judge, as #70 proposes, the stricter verdict decides. It looks for a name
-   close to a popular package, a known-bad package, or a URL that carries
-   data out: a secret, a key, a customer's name in the path or query. It can
-   refuse the request or hold it for the approver, but never let through
-   what steps 1 to 3 refused. An alert holds the request for the approver,
-   since these routes bring code or outside text in. A consult that can't
-   answer refuses the request, as an unavailable policy authority does for
+4. **The consult on the request.** The policy engines judge the specific
+   package, URL or search query, as they judge each `run`
+   (`GAS_POLICY_ENGINES` in [`README.md`](./README.md)); with DefenseClaw
+   and the AMD rules both judging, the default, the stricter verdict
+   decides. It looks for a name close to a popular package, a known-bad
+   package, or a URL or search query that carries data out: a secret, a key,
+   a customer's name in a URL's path or query string, or in a search's words.
+   It can refuse the request or hold it for the approver, but never let
+   through what steps 1 to 3 refused. An alert holds the request for the
+   approver, since these routes bring code or outside text in. A consult that
+   can't answer refuses the request, as an engine with no answer does for
    `run` (`guard_unavailable`).
 5. **The receipt.** The decision is recorded and the receipt issued before
    anything is fetched.
-6. **The fetch,** from the named registry or site only. Each redirect goes
-   back through steps 1 to 4.
+6. **The fetch,** from the named registry, site or search provider only.
+   Each redirect goes back through steps 1 to 4.
 7. **The check on the result:** for the hop, the hash checks and the
-   screening stage; for WebFetch, the ingress screen.
+   screening stage; for WebFetch and WebSearch, the ingress screen.
 8. **The ledger** records every step's answer on the call's row.
 
 A service's start command is a command like any other `run`: the same lease,
@@ -391,6 +409,136 @@ egress, and the next push waits for the approver. Trusting a site keeps
 developers productive, at the risk of a trusted site serving injected text,
 which the screen and the conditions above limit.
 
+## WebSearch
+
+WebSearch's primary risk is outbound disclosure through its queries, not
+inbound compromise through its results. Screening, taint and the approver
+handle what comes in. Nothing recalls a query once it is sent: a query that
+puts an internal codename next to an error string, or names an API that
+isn't released, has told the provider, even if every result is withheld. So
+most of what follows limits the query.
+
+It exists because developers will search somehow. The model provider's own
+web search runs on its side, where neither the session sandbox nor the
+ingress screen sees the query or the results, so the launch denies the
+harness's own search, and with the harness in the session VM the gateway
+takes it out of every request. Without a governed route, search happens
+anyway: results get pasted into the prompt, where they count as the
+developer's own words, or a search server is added under `GAS_MCP_SERVERS`,
+where only the data rules see the query. WebSearch lets GAS judge each query
+before it leaves, issue a receipt for it, and keep the search visible.
+
+- It is a GAS tool on `/mcp`, like the file tools, but it runs on the host,
+  because the session sandbox has no network interface.
+- It finds; it never fetches. Reading a page is WebFetch's job, under
+  WebFetch's rules.
+- It asks one search provider, which the catalog names, with a credential
+  the gateway holds. The credential never reaches the sandbox or the model.
+  Nothing identifies the developer or the session to the provider: no
+  cookies, no workspace configuration, and one account for the gateway.
+- The model sends a query and nothing else: no URL, no endpoint and no
+  provider option. The gateway asks the provider for plain results.
+
+### What leaves: the query
+
+- The query is free text in the model's words, a wider way out than a URL.
+  It is capped at 400 characters. A query with a URL in it is red: a URL is
+  WebFetch's to class, and a provider that fetched it would carry the query
+  to a site the attacker picked.
+- The consult's data rules run on it, and so does DefenseClaw's LLM judge.
+  The rules catch known secret shapes; a codename, a customer's name or the
+  name of an unreleased API needs the judge. An alert holds the query for
+  the approver.
+- In a tainted session, every query is amber, whatever the row says: held
+  for the approver, unless the row refuses amber queries. What the session
+  read may be steering it, so the approver sees exactly what would leave,
+  secrets masked as in a held command, and approves only that query. A push
+  from a tainted session waits for the approver for the same reason: data
+  leaving. Refusing instead would make search a one-shot: the first search
+  taints the session, and only clearing the taint, which reopens everything
+  else too, would let it search again.
+- Searches the model asks for in one response are judged as the session
+  stood when it asked, since all of them were written before any result was
+  read. The taint lands when the next model request carries the results, as
+  for any tool result.
+- No check on one query sees what the queries say together. Every query
+  from every session goes to one provider, from one AMD account, and
+  together they describe what AMD is working on. That is for the provider's
+  terms to limit, and for AMD to watch in the ledger (open questions).
+
+### What comes in: the results
+
+- Results are text: for each, a title, a snippet and a URL. A provider's own
+  answer or summary, a page's full text and an image are red. Once a
+  provider writes the answer, nothing says which site a sentence came from:
+  its citations are the provider's claim, the screen reads the provider's
+  words rather than a site's, and the record's digests describe text no site
+  wrote.
+- A result whose URL isn't HTTPS, is an IP address or has credentials in it
+  is dropped, and so is one given only as a redirect through the provider.
+  If the catalog row names the sites results may come from, any other result
+  is dropped too, whatever the provider returned.
+- The results go through the ingress screen like any outside content: what
+  it flags is withheld, and the session is tainted, whichever sites they
+  come from, trusted prefixes included. A snippet is the provider's copy of
+  a page, chosen by the provider's ranking, and trust is WebFetch's decision
+  about a page it fetched. Trusting snippets as well would add a second
+  trust model to reason about. Search results taint; WebFetch decides
+  whether a page is trusted.
+- No setting can make search results count as workspace content: the
+  gateway refuses to start with a `GAS_WORKSPACE_TOOLS` that names
+  WebSearch.
+- A result's link carries nothing from the search. WebFetch classes it like
+  any other URL, so in the session the search tainted, it fetches only
+  trusted prefixes. A search hit is not a grant.
+
+### The catalog row
+
+A new egress kind, `search`, in the catalog row the lease comes from:
+
+- the provider, by the HTTPS URL of its API. A provider the catalog doesn't
+  name is red: adding one is a catalog change, not an approval;
+- whether a query from an untainted session is green, or amber, so that
+  every query waits for the approver: a row for open-source work can let
+  queries go, and a row for unreleased work can hold them all. A work whose
+  catalog has no `search` row has no WebSearch;
+- optionally, the sites results may come from;
+- the row's approval, as for any catalog row;
+- lower limits than the defaults, if AMD wants them (below).
+
+A provider can be named only if it answers from its own index and returns
+results to the gateway as data. A provider that fetches a page because a
+query names it would carry the query to that page's site. One that answers
+through its own model, as grounding services do, has the flaw of the model
+provider's own search: a model on its side reads the pages, and GAS sees
+only the answer.
+
+### What is recorded
+
+The receipt and the call's `axis.toolcall` row record the provider; the
+query, with secrets masked as a command's are in `argv_redacted`; its digest
+and length; the class and any approval; the consult's verdicts; and for the
+results, their number, each URL, the digest of their text and the screen's
+verdict. A held or refused query is recorded the same way, so the ledger
+shows what left and what was stopped. Where the provider's terms forbid
+keeping results, the row keeps the digest and not the URLs.
+
+### Limits
+
+One query per call, up to 400 characters; up to 10 results, each with a
+title of up to 200 characters and a snippet of up to 500, 16 KiB in all; 10
+seconds per call; and 20 queries per session. A catalog row can lower these
+but never raise them: a longer query is a wider way out, and more results a
+wider way in.
+
+This is the developer-experience cost: every search taints the session, and
+so the work. After it, WebFetch fetches only trusted prefixes, the registry
+hop takes only green entries from the pinned lockfile, each further search
+and the next push wait for the approver, and later sessions on the work
+start tainted until the approver clears it. That is what reading one page
+from a site that isn't trusted costs. WebSearch is for finding where to
+look, at the start of a task.
+
 ## The service envelope
 
 A service, such as a dev server, a language server or an index, is
@@ -452,9 +600,30 @@ planned.
 ## Open questions
 
 - Which DefenseClaw route carries these requests: a request kind for a
-  package and for a fetch, or tool calls with structured arguments, the way
-  `run` goes today. Until that is settled, the consult takes the same path as
-  `run`.
+  package, a fetch and a search, or tool calls with structured arguments,
+  the way `run` goes today. Until that is settled, the consult takes the
+  same path as `run`.
 - Whether DefenseClaw's rules cover package names (above).
 - Whether DefenseClaw or Cisco AI Defense can screen packages' contents, and
   at what cost.
+- Which search provider. As of November 2026: Bing's search APIs were
+  retired in August 2025, and their successor answers through a model,
+  which rules it out (above). Google's Custom Search JSON API takes no new
+  customers and stops on 1 January 2027, and Google's whole-web search is
+  for partners only. That leaves an independent index, such as Brave's; an
+  AI search API, if it answers from its own index without fetching pages;
+  or, for documentation only, an index of the catalog's sites that AMD runs,
+  or a cloud search service limited to those sites under AMD's account.
+- What the provider learns from the queries, the main risk above: every
+  query, when and how often, from one AMD account. Its terms decide how long
+  it keeps them and what it may do with them; Brave's API, for example,
+  keeps query logs for 90 days unless an enterprise plan turns retention
+  off. An index of the catalog's sites that AMD runs keeps documentation
+  queries inside AMD. Whether AMD gives the rules or the judge a list of
+  names that may not leave (codenames, unreleased products and APIs,
+  customers) is AMD's call, and such a list is sensitive in itself.
+- What the ledger may keep of the results. Some providers' terms forbid
+  storing them without a separate agreement, Brave's among them; the row
+  then keeps digests, not URLs.
+- Whether the screen withholds a flagged result alone, or the whole set.
+  Today it withholds a whole tool result.
