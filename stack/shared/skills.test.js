@@ -4,14 +4,22 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { requestOnce } from "../approver/protocol.js";
+import { startApprover } from "../approver/server.js";
+import { ApprovalClient } from "../gateway/approval_client.js";
 import { digestFile } from "./policy_digest.js";
 import {
+  PIN_MISSES,
   SKILLS_HEADER,
+  STOP_LAUNCH,
+  WITHOUT_SKILLS,
+  askToGoWithoutSkills,
+  asksBeforeWithout,
   composeSkillsIndex,
   planSkills,
   readSkillTree,
@@ -190,9 +198,13 @@ test("planSkills: the set loads only when it is pinned, granted to every lease, 
     assert.deepEqual([(await run({ GAS_SKILLS_DIGEST: DIGEST })).reason], ["digest_mismatch"]);
     assert.equal((await run({}, { user: { uid: process.getuid(), gids: process.getgroups() } })).reason, "writable_by_launcher");
     assert.equal((await run({ AXIS_POLICY_DIR: ungranted })).reason, "not_granted_to_every_lease");
-    assert.equal((await run({ SANDBOX_SOCKET: "/run/gas/sandbox.sock" })).reason, "session_sandbox");
-    assert.equal((await run({ HARNESS_IN_VM: "1" })).reason, "session_vm");
+    const guestHarness = await run({ HARNESS_IN_VM: "1" });
+    assert.deepEqual([guestHarness.reason, guestHarness.root], ["not_granted_to_every_lease", "/skills"], "the harness in the VM is told /skills, which this grant does not cover");
     assert.equal((await run({ HARNESS_IN_VM: "0" })).state, "loaded", "the harness on the host");
+    const vm = { SANDBOX_SOCKET: "/run/gas/sandbox.sock" };
+    assert.equal((await run(vm)).reason, "session_sandbox_not_high_assurance", "standard may be a container, which has no drive");
+    const hostOnly = await run({ ...vm, SANDBOX_PROFILE: "high_assurance" });
+    assert.deepEqual([hostOnly.reason, hostOnly.root], ["not_granted_to_every_lease", "/skills"], "the grant must cover /skills");
     assert.equal((await run({}, { platform: "win32" })).reason, "unsupported_platform");
     assert.equal((await run({ GAS_SKILLS_DIR: join(set, "nope") })).state, "absent");
     assert.equal((await planSkills({ env, consult: null, platform: "linux", user: someoneElse })).state, "unscreened");
@@ -204,5 +216,132 @@ test("planSkills: the set loads only when it is pinned, granted to every lease, 
     assert.equal((await run({ GAS_SKILLS_DIGEST: treeDigest(readSkillTree(set).entries) })).reason, "tag_characters: fmt/SKILL.md");
   } finally {
     for (const d of [set, policy, ungranted]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("planSkills in the session VM: the same checks on the host folder, and the list names /skills", { skip: posixOnly }, async () => {
+  const set = skillSet({ "fmt/SKILL.md": SKILL("fmt", "Formats Python files."), "fmt/scripts/fmt.sh": { text: "#!/bin/sh\nblack .\n", mode: 0o755 } });
+  const policy = policyFolder(`${set}, /skills`);
+  try {
+    const digest = treeDigest(readSkillTree(set).entries);
+    const env = {
+      GAS_SKILLS: "on",
+      GAS_SKILLS_DIR: set,
+      GAS_SKILLS_DIGEST: digest,
+      AXIS_POLICY_DIR: policy,
+      SANDBOX_SOCKET: "/run/gas/sandbox.sock",
+      SANDBOX_PROFILE: "high_assurance",
+    };
+    const asked = [];
+    const shows = (image) => async (socket) => (asked.push(socket), { backend: "firecracker", assurance: "high", image });
+    const plan = (over = {}, { user = { uid: 4242, gids: [] }, describeVm = shows({ skills_digest: digest }) } = {}) =>
+      planSkills({ env: { ...env, ...over }, consult: consultBy(() => verdict("clean")), platform: "linux", user, describeVm });
+    const loaded = await plan();
+    assert.equal(loaded.state, "loaded", loaded.reason);
+    assert.deepEqual([loaded.dir, loaded.root, loaded.digest], [set, "/skills", digest]);
+    assert.ok(loaded.text.startsWith(`${SKILLS_HEADER}/skills, pinned as ${digest.slice(7, 19)}.`));
+    assert.ok(loaded.text.endsWith("- fmt: Formats Python files. (/skills/fmt/SKILL.md)"));
+    assert.ok(!loaded.text.includes(set), "the model is told where its calls find the set, not the host folder");
+    assert.deepEqual(asked, ["/run/gas/sandbox.sock"], "the helper was asked what it boots");
+
+    const changed = await plan({ GAS_SKILLS_DIGEST: DIGEST });
+    assert.equal(changed.reason, "digest_mismatch");
+    assert.ok(asksBeforeWithout(changed), "a folder that is not the pin: a person decides");
+    const onHost = await plan({ GAS_SKILLS_DIGEST: DIGEST, SANDBOX_SOCKET: "" });
+    assert.deepEqual([onHost.reason, asksBeforeWithout(onHost)], ["digest_mismatch", false], "on this host the launch goes on without, as before");
+    const writable = await plan({}, { user: { uid: process.getuid(), gids: process.getgroups() } });
+    assert.deepEqual([writable.reason, asksBeforeWithout(writable)], ["writable_by_launcher", false], "only a missed pin asks");
+
+    // The host checks pass, but the session VM does not show the set: no list, and a person decides.
+    const other = `sha256:${"f".repeat(64)}`;
+    for (const [describeVm, reason, vm] of [
+      [shows({ skills_refused: "skills digest mismatch: expected x, found y" }), "session_vm_set_refused", { refused: "skills digest mismatch: expected x, found y" }],
+      [shows({}), "session_vm_has_no_set", {}],
+      [shows({ skills_digest: other.toUpperCase().replace("SHA256", "sha256") }), "session_vm_other_set", { digest: other }],
+      [async () => { throw new Error("connect ENOENT /run/gas/sandbox.sock"); }, "session_vm_unreachable", { error: "connect ENOENT /run/gas/sandbox.sock" }],
+    ]) {
+      const p = await plan({}, { describeVm });
+      assert.deepEqual([p.state, p.reason, p.vm], ["refused", reason, vm], reason);
+      assert.ok(!("text" in p) && p.consult?.class === "clean", `${reason}: screened, but no list`);
+      assert.ok(PIN_MISSES.has(p.reason) && asksBeforeWithout(p), reason);
+    }
+    assert.deepEqual((await plan({}, { describeVm: shows({ skills_digest: digest.toUpperCase().replace("SHA256", "sha256") }) })).state, "loaded", "either case");
+
+    // The harness in the VM itself: the same list for /skills, its profile high_assurance unless set otherwise.
+    const guest = await plan({ HARNESS_IN_VM: "1", SANDBOX_PROFILE: "" });
+    assert.deepEqual([guest.state, guest.root], ["loaded", "/skills"], guest.reason);
+    assert.ok(guest.text.endsWith("(/skills/fmt/SKILL.md)"));
+    assert.equal((await plan({ HARNESS_IN_VM: "1", SANDBOX_PROFILE: "standard" })).reason, "session_sandbox_not_high_assurance");
+    const nobody = await plan({ HARNESS_IN_VM: "1", SANDBOX_SOCKET: "" });
+    assert.deepEqual([nobody.reason, nobody.vm], ["session_vm_unreachable", { error: "SANDBOX_SOCKET is not set, so no helper to ask" }]);
+    assert.ok(asksBeforeWithout(nobody), "with no helper to ask, a person decides");
+  } finally {
+    for (const d of [set, policy]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("a launch in the session VM that misses the pin asks a person, and only their answer goes on without it", async () => {
+  const plan = { pinned: DIGEST, reason: "session_vm_set_refused", vm: { refused: "symlink: review/passwd" } };
+  const asked = [];
+  const client = (d) => ({ request: async (a) => (asked.push(a), d), close: () => asked.push("closed") });
+
+  const none = await askToGoWithoutSkills({ plan, env: {}, client: null });
+  assert.equal(none.go, false);
+  assert.match(none.why, /the session VM's helper refused it: symlink: review\/passwd\); there is no approver to ask \(APPROVER_GATEWAY_SOCKET\): the launch stops/);
+
+  const go = await askToGoWithoutSkills({ plan, env: { AXIS_SESSION: "s1" }, client: client({ decision: "answered", answer: ` ${WITHOUT_SKILLS.toUpperCase()} `, approver: "bob" }) });
+  assert.deepEqual(go, { go: true, approver: "bob" });
+  const [q, closed] = asked;
+  assert.deepEqual([q.kind, q.session, q.turn, q.header, q.options], ["question", "s1", 0, "Skill set", [WITHOUT_SKILLS, STOP_LAUNCH]]);
+  assert.match(q.question, new RegExp(`^A skill set is configured \\(GAS_SKILLS_DIR\\), but this launch cannot have the pinned set ${DIGEST} \\(the session VM's helper refused it: symlink: review/passwd\\)`));
+  assert.ok(q.question.length <= 2000, "within the approver's limit");
+  assert.equal(closed, "closed");
+
+  const found = `sha256:${"c".repeat(64)}`;
+  await askToGoWithoutSkills({ plan: { pinned: DIGEST, reason: "digest_mismatch", dir: "/opt/gas/skills", digest: found }, env: {}, client: client({}) });
+  assert.match(asked.at(-2).question, new RegExp(`\\(/opt/gas/skills hashes to ${found}\\)`), "a folder changed since it was pinned");
+
+  for (const [d, pattern] of [
+    [{ decision: "answered", answer: STOP_LAUNCH, approver: "bob" }, /bob answered "Stop the launch": the launch stops/],
+    [{ decision: "answered", answer: "yes", approver: "bob" }, /bob answered "yes": the launch stops/],
+    [{ decision: "expired", reason: "timeout" }, /the question was expired \(timeout\): the launch stops/],
+    [{ decision: "unavailable", reason: "approver unreachable" }, /the question was unavailable \(approver unreachable\)/],
+  ]) {
+    const r = await askToGoWithoutSkills({ plan, env: {}, client: client(d) });
+    assert.equal(r.go, false, JSON.stringify(d));
+    assert.match(r.why, pattern);
+  }
+});
+
+test("the question goes through GAS's approver as a question, and the person's answer decides", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "skills-ask-"));
+  const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\gas-skills-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`));
+  const sockets = { gateway: ipc("gw"), admin: ipc("admin") };
+  const approver = await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30 });
+  const admin = (msg) => requestOnce(sockets.admin, { approver: "carol", ...msg });
+  const plan = { pinned: DIGEST, reason: "session_vm_other_set", vm: { digest: `sha256:${"b".repeat(64)}` } };
+  try {
+    for (const [answer, go] of [
+      [WITHOUT_SKILLS, true],
+      [STOP_LAUNCH, false],
+    ]) {
+      const decided = askToGoWithoutSkills({ plan, env: { AXIS_SESSION: "launch-test" }, client: new ApprovalClient({ socketPath: sockets.gateway }).start() });
+      let listed;
+      for (let i = 0; i < 300 && !listed; i += 1) {
+        [listed] = (await admin({ op: "list" })).pending ?? [];
+        if (!listed) await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(listed, "the question reached the approver");
+      assert.deepEqual([listed.kind, listed.session, listed.header, listed.options], ["question", "launch-test", "Skill set", [WITHOUT_SKILLS, STOP_LAUNCH]]);
+      assert.match(listed.question, /the session VM's helper has another set, sha256:b{64}/);
+      assert.deepEqual(await admin({ op: "answer", approval_id: listed.approval_id, answer }), { type: "ok" });
+      const r = await decided;
+      assert.equal(r.go, go, answer);
+      if (go) assert.equal(r.approver, "carol");
+      else assert.match(r.why, /carol answered "Stop the launch"/);
+    }
+  } finally {
+    await approver.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

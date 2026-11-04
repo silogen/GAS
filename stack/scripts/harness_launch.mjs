@@ -46,11 +46,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 
+import { approvalClientFromEnv } from "../gateway/approval_client.js";
+import { isProduction } from "../shared/gas_profile.js";
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
 import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
 import { classifyRelease, harnessVersion, loadReleases, releasesPath } from "../shared/harness_release.js";
 import { isCommitId, pinPath, pinWork, planProjectMemory } from "../shared/project_memory.js";
-import { planSkills, skillsConfig } from "../shared/skills.js";
+import { askToGoWithoutSkills, asksBeforeWithout, planSkills, skillsConfig } from "../shared/skills.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { conversationsDir, harnessConfigDir, readBinding, safeConversationId } from "../shared/work_conversation.js";
 
@@ -210,7 +212,25 @@ async function main(argv) {
     record.prompt = prompt.record;
     if (prompt.text) out.push(`GAS_SYSTEM_PROMPT_FILE=${quote(fileFor("system-prompt.md", prompt.text))}`);
   }
-  const skills = await planSkills({ env });
+  let skills = await planSkills({ env });
+  // In the session VM, a set that misses the pin: a person decides, through
+  // GAS's approver, whether this launch goes on without the skills.
+  if (asksBeforeWithout(skills)) {
+    let client;
+    try {
+      client = approvalClientFromEnv(env, { production: isProduction(env) });
+    } catch (e) {
+      console.error(`[harness-launch] ${e.message}`);
+      return 2;
+    }
+    const asked = await askToGoWithoutSkills({ plan: skills, env, client });
+    if (!asked.go) {
+      console.error(`[harness-launch] ${asked.why}`);
+      return 2;
+    }
+    console.error(`[harness-launch] skills: ${skills.reason}; launching without them, as ${asked.approver ?? "the approver"} answered`);
+    skills = { ...skills, confirmed_without: { approver: asked.approver } };
+  }
   if (skills) {
     const { text, ...kept } = skills;
     record.skills = kept;

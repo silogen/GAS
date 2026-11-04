@@ -73,6 +73,7 @@ test("the record keeps the prompt, the skill set and the harness release by thei
     skills: {
       state: "loaded",
       dir: "/opt/gas/skills",
+      root: "/skills",
       pinned: `sha256:${"b".repeat(64)}`,
       digest: `sha256:${"b".repeat(64)}`,
       skills: ["fmt", "x".repeat(100)],
@@ -86,7 +87,19 @@ test("the record keeps the prompt, the skill set and the harness release by thei
   });
   assert.deepEqual(out.prompt, { mode: "gas", version: 1, sha256: "a".repeat(64), bytes: 1500 });
   assert.equal(out.skills.skills[1].length, 64);
+  assert.deepEqual([out.skills.dir, out.skills.root], ["/opt/gas/skills", "/skills"], "where the set is read, and where calls find it");
   assert.ok(!("text" in out.skills));
+  const without = cleanHarnessLaunch({
+    version: 1,
+    tools: [],
+    skills: {
+      state: "refused",
+      reason: "session_vm_set_refused",
+      vm: { refused: "skills digest mismatch", digest: "nope", extra: "dropped" },
+      confirmed_without: { approver: "carol", answer: "never kept" },
+    },
+  }).skills;
+  assert.deepEqual([without.vm, without.confirmed_without], [{ refused: "skills digest mismatch" }, { approver: "carol" }], "what the helper showed, and who agreed to go on without it");
   assert.deepEqual(out.harness, { name: "claude-code", version: "2.1.283", release: "qualified" });
   const odd = cleanHarnessLaunch({ prompt: { mode: "verbose" }, skills: { state: "sideloaded", pinned: "nope" }, harness: { release: "trusted" } });
   assert.deepEqual([odd.prompt, odd.skills, odd.harness], [{}, { state: "refused" }, {}]);
