@@ -118,6 +118,13 @@ per-call control that does.
   visible to the next call of the same lease by design. Separation between
   leases comes from per-lease directories, inbox delivery that a lease cannot
   forge, and selective revocation, not from per-call isolation.
+- **Taint across sessions.** Taint lasts only the session today: a session
+  resumed on the same work, or a sub-agent, starts untainted, and what a
+  tainted session wrote reaches it as workspace content.
+  [Planned routes](#planned-routes-not-built) carries taint with the work.
+  The registry hop planned there checks where a package comes from, not
+  what its text says, so it does not change what "Steering the next call"
+  says about dependencies.
 - **Shared tool uid.** Leases in one session sandbox share the sandbox's tool
   uid, so calls run one at a time and the per-call process kill is what keeps
   them apart.
@@ -128,6 +135,22 @@ per-call control that does.
   `mcp__axis__run` connector is the only way commands run.
 
 Tool-call isolation complements session isolation; it does not replace it.
+
+## Planned routes (not built)
+
+Designed in [`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md) and listed
+here before any of it is built. None of these is a control yet, so none is in
+the table above; each moves there when it ships.
+
+| Threat | Today | Planned control |
+|---|---|---|
+| Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent, starts untainted and reads them as workspace content. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
+| A package as a way in: a look-alike or known-bad package, a substituted file, or an install script that reaches the network or persists | No route: the session sandbox has no network, so a package can't be fetched for it. | The registry hop admits packages the catalog allows, by name, version and hash, from registries it names. The host resolves and checks every package, wheels only, and the install runs with no network and checks the hashes again. A tainted session gets only what the lockfile at the work's pinned commit pins. |
+| A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | WebFetch admits text from sites the catalog names: GET on the host, the URL judged as data leaving, and the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes. |
+| A long-lived process as a way to persist across calls | The runner kills every tool-uid process after each call, so no dev server or index can stay up. | The service envelope: session-owned, under its own lease and uid, with a receipt and a place in status and the ledger, reachable only from that session's turns, and stopped by taint, revocation, lease expiry or the end of the session. |
+
+The registry hop and WebFetch share one line: neither admits an arbitrary URL
+or a downloaded artifact, and no catalog row can change that.
 
 ## Cost
 
