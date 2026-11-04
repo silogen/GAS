@@ -99,7 +99,9 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  false when that probe aborted the task (silent false-evidence prevention).
  *  Optional `attestation.chokepoint`: verified | failed | skipped.
  *  Production jobs never omit chokepoint (failed/skipped abort the task).
- *  Omitted when the harness did not run a gating probe (e.g. mcp_probe). */
+ *  Omitted when the harness did not run a gating probe (e.g. mcp_probe).
+ *  Optional `defenseclaw_session`: "on" when GAS reports the session's
+ *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -109,6 +111,7 @@ export function buildSessionStart(identity, {
   policy_digest_reason,
   lease_limits_digest,
   platform,
+  defenseclaw_session,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -148,6 +151,7 @@ export function buildSessionStart(identity, {
     ev.attestation = ev.attestation || {};
     ev.attestation.lease_limits_digest = lease_limits_digest;
   }
+  if (defenseclaw_session === "on") ev.defenseclaw_session = "on";
   return ev;
 }
 

@@ -16,6 +16,14 @@
 // The rules are a handful of DefenseClaw's own ids, enough to exercise every
 // action. The corpus expectations for DefenseClaw are checked against the real
 // gateway (see the live suite), not against this.
+//
+// The hook route also takes a stateful session's lifecycle events
+// (shared/admission/session.js): UserPromptSubmit is judged on its prompt,
+// PostToolUse and its kin on the result, which, as DefenseClaw does, can no
+// longer be blocked (action allow, raw_action the judgement). One two-step
+// chain stands in for DefenseClaw's: a download's PreToolUse is held pending
+// until a PostToolUse for the same tool_use_id says it ran, and only then does
+// a later PreToolUse running that file in the same session raise the chain.
 
 import { createServer } from "node:http";
 
@@ -29,7 +37,27 @@ const RULES = [
   { id: "SEC-AWS-KEY", title: "AWS access key id", severity: "CRITICAL", action: "block", re: /\bAKIA[0-9A-Z]{16}\b/ },
 ];
 
+export const FAKE_CHAIN = Object.freeze({
+  id: "chain.download_then_execute_same_artifact",
+  title: "Remote artifact downloaded and later executed",
+  severity: "HIGH",
+  action: "alert",
+});
+const DOWNLOAD = /\b(?:curl\b[^|;&]*\s-o|wget\b[^|;&]*\s-O)\s+(\S+)/;
+const EXECUTE = /(?:^|[;&|]\s*)(?:bash|sh|source)\s+(\S+)/;
+const RESULT_EVENTS = new Set(["PostToolUse", "PostToolUseFailure", "PermissionDenied"]);
+
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
+
+/** What a hook event is judged on: the command, the prompt, or the result. */
+function hookText(body) {
+  const event = body?.hook_event_name;
+  if (event === "UserPromptSubmit") return String(body.prompt ?? "");
+  if (RESULT_EVENTS.has(event)) {
+    return [body.tool_response === undefined ? "" : JSON.stringify(body.tool_response), body.error ?? ""].join("\n");
+  }
+  return String(body?.tool_input?.command ?? "");
+}
 
 export async function startFakeDefenseClaw({
   token = "dc-test-token",
@@ -49,6 +77,46 @@ export async function startFakeDefenseClaw({
   let contentHash = FAKE_CONTENT_HASH;
   let nextContentHash = null;
   const requests = [];
+  // Per session: the downloads proposed and not yet confirmed, by tool_use_id,
+  // and the ones a PostToolUse confirmed.
+  const pending = new Map();
+  const confirmed = new Map();
+  const sessionState = (map, session) => {
+    if (!map.has(session)) map.set(session, map === pending ? new Map() : new Set());
+    return map.get(session);
+  };
+
+  /** The chain's bookkeeping for one hook event; true when this event
+   *  completes the chain. A call DefenseClaw blocks leaves no proposal. */
+  function trackChain(body, blocked) {
+    const session = body?.session_id;
+    if (!session) return false;
+    const event = body.hook_event_name;
+    const command = String(body?.tool_input?.command ?? "");
+    if (event === "SessionEnd") {
+      pending.delete(session);
+      confirmed.delete(session);
+      return false;
+    }
+    if (event === "Stop") {
+      pending.delete(session);
+      return false;
+    }
+    if (event === "PostToolUse") {
+      const artifact = sessionState(pending, session).get(body.tool_use_id);
+      if (artifact) sessionState(confirmed, session).add(artifact);
+    }
+    if (RESULT_EVENTS.has(event)) {
+      sessionState(pending, session).delete(body.tool_use_id);
+      return false;
+    }
+    if (event !== "PreToolUse") return false;
+    const ran = EXECUTE.exec(command)?.[1];
+    if (ran && sessionState(confirmed, session).has(ran)) return true;
+    const downloaded = DOWNLOAD.exec(command)?.[1];
+    if (downloaded && body.tool_use_id && !blocked) sessionState(pending, session).set(body.tool_use_id, downloaded);
+    return false;
+  }
 
   const server = createServer((req, res) => {
     let body = "";
@@ -83,17 +151,20 @@ export async function startFakeDefenseClaw({
         return send(400, { error: "invalid JSON body" });
       }
       requests.push({ url: req.url, body: parsed, headers: req.headers });
-      const command = String((hook ? parsed?.tool_input?.command : (parsed?.args?.command ?? parsed?.content)) ?? "");
+      const command = String((hook ? hookText(parsed) : (parsed?.args?.command ?? parsed?.content)) ?? "");
       if (!hook && command.length > scanCapChars) return send(504, { error: "scan timeout" });
       const hits = RULES.filter((r) => r.re.test(command));
+      if (hook && trackChain(parsed, hits.some((h) => h.action === "block"))) hits.push(FAKE_CHAIN);
       const order = ["allow", "alert", "confirm", "block"];
       const raw = hits.reduce((a, r) => (order.indexOf(r.action) > order.indexOf(a) ? r.action : a), "allow");
       const sevOrder = ["NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL"];
       const severity = hits.reduce((s, r) => (sevOrder.indexOf(r.severity) > sevOrder.indexOf(s) ? r.severity : s), "NONE");
       if (hook) {
         evaluations += 1;
+        // A result arrives after the call ran: DefenseClaw cannot block it.
+        const enforced = gatewayMode !== "observe" && !RESULT_EVENTS.has(parsed?.hook_event_name);
         const answer = {
-          action: gatewayMode === "observe" ? "allow" : raw,
+          action: enforced ? raw : "allow",
           raw_action: raw,
           severity,
           mode: gatewayMode,
@@ -143,6 +214,9 @@ export async function startFakeDefenseClaw({
     hang: () => {
       hanging = true;
     },
+    /** Hook requests by event name, in arrival order. */
+    hookEvents: () =>
+      requests.filter((r) => r.url === "/api/v1/claude-code/hook").map((r) => r.body.hook_event_name),
     setMode: (m) => {
       gatewayMode = m;
     },

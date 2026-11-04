@@ -21,10 +21,13 @@
 //
 //   close() -> Promise    Idempotent.
 //
-//   call    = { tool, command, argvRedacted, cwd, identity, trace, toolUseId }
+//   call    = { tool, command, argvRedacted, cwd, identity, trace, toolUseId, lineage }
 //             `command` is the raw command: an engine has to see what it
 //             judges. It must not echo it back. `toolUseId` is the harness's
-//             id for the call, or null.
+//             id for the call, or null. `lineage` is { campaign_id, lease_id,
+//             parent_session } of the lease the call runs under, with the
+//             session that started a subagent's session (null on a top-level
+//             session), or null: attribution, as the trace is.
 //   Verdict = { decision: admit | refuse | require_approval,
 //               reachable: boolean,
 //               reason: string | null,
@@ -47,7 +50,7 @@ export const ADMISSION_MODES = Object.freeze(["observe", "enforce"]);
 export const SEVERITIES = Object.freeze(["NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 
 /** The call handed to an engine. */
-export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId }) {
+export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId, lineage }) {
   return {
     tool: "run",
     command,
@@ -56,6 +59,7 @@ export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace
     identity: identity ?? null,
     trace: trace ?? null,
     toolUseId: toolUseId ?? null,
+    lineage: lineage ?? null,
   };
 }
 

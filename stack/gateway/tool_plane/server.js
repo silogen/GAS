@@ -53,6 +53,7 @@ import { isProduction } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../../shared/catalog.js";
 import { assertPlatformReady } from "../../shared/gas_profile.js";
+import { sessionEnabled } from "../../shared/admit_consult.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -156,6 +157,9 @@ function bindConversation() {
 
 let admission;
 try {
+  if (sessionEnabled(process.env)) {
+    throw new Error("DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes");
+  }
   assertPlatformReady(process.env);
   admission = connectorAdmission(process.env);
 } catch (e) {

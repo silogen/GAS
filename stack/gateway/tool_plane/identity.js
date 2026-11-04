@@ -40,6 +40,9 @@ export function resolveUser(env = process.env) {
 export class SessionIdentity {
   constructor(env = process.env) {
     this.session = makeSessionId(env.AXIS_SESSION);
+    // A subagent's session: the session whose turn started it, as whoever
+    // spawned it names it (scripts/spawn_subagent_session.sh).
+    this.parentSession = String(env.AXIS_PARENT_SESSION || "").trim() || null;
     // Per-process nonce: keeps apply-once command_ids (run/renew) unique across
     // connector processes that SHARE a session (e.g. multiple governed prompts
     // resuming one work-root per turn). Without it, a fresh process restarts seq
@@ -165,6 +168,14 @@ export class SessionIdentity {
   /** D1 references stamped on every axis.toolcall. */
   lineageFields() {
     return lineageEventFields(this.lineage);
+  }
+
+  /** The session that started this one, once the broker has bound a lease
+   *  minted under another lease (a sub-agent's) and the spawner named that
+   *  session; else null. A session never names itself. */
+  parentSessionId() {
+    const parent = this.parentSession;
+    return parent && parent !== this.session && this.sessionLineage?.parent_lease_id ? parent : null;
   }
 
   /** D1 lease-store row (reserved columns null). */

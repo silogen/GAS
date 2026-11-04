@@ -24,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AmdRulesAdmission } from "./amd_rules.js";
 import { DefenseClawAdmission, ROUTES, tokenInTheClear } from "./defenseclaw.js";
+import { sessionEnabled } from "../admit_consult.js";
 
 export const POLICY_AUTHORITIES = Object.freeze(["defenseclaw", "amd", "none"]);
 export const DEFAULT_AUTHORITY = "defenseclaw";
@@ -110,6 +111,8 @@ function defenseClawFromEnv(env, mode, opts) {
     timeoutMs,
     version: env.DEFENSECLAW_VERSION || null,
     clientName: "deskside-connector",
+    // DEFENSECLAW_SESSION=on: each call's check names its session in the header too.
+    ...(sessionEnabled(env) ? { sessionHeader: true } : {}),
     ...opts,
   });
 }
