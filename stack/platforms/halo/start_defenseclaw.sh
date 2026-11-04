@@ -24,13 +24,15 @@
 # The judge: DC_JUDGE (off | on), DC_JUDGE_MODEL ("openai/<model>"; default
 # the model Lemonade has loaded), DC_JUDGE_BASE_URL (Lemonade's API,
 # http://127.0.0.1:$LEMONADE_PORT/api), DC_JUDGE_HOOK_TIMEOUT (15 s per
-# judge call). With it on, DefenseClaw's defaults apply: every judge, the
-# regex_judge strategy, tool results by rules only. A caller of the gateway
-# must then wait longer than a judge call (DEFENSECLAW_TIMEOUT_MS).
-# DC_JUDGE_PROMPT sets the strategy for prompts alone (regex_only |
-# regex_judge | judge_first): regex_only runs no prompt judge and keeps the
-# tool judge. DC_JUDGE_MAX_PARALLEL (DefenseClaw's 0, no limit) is how many
-# judge calls go to the model at once; with a limit, tool calls go first.
+# judge call). With it on: the regex_judge strategy, tool results by rules
+# only, and prompts by rules only too (DC_JUDGE_PROMPT, regex_only), as
+# DefenseClaw advises for a local model, which answers one call at a time:
+# its three prompt judges would hold each prompt and the tool judge behind
+# them. DC_JUDGE_PROMPT=regex_judge keeps them; judge_first is DefenseClaw's
+# other strategy. DC_JUDGE_MAX_PARALLEL
+# (DefenseClaw's 0, no limit) is how many judge calls go to the model at once;
+# with a limit, tool calls go first. A caller of the gateway must wait longer
+# than a judge call (DEFENSECLAW_TIMEOUT_MS).
 #
 # The gateway logs "hook contract admission failed: agent version not
 # probed" for its LLM guardrail proxy: only `defenseclaw setup` records the
@@ -199,7 +201,7 @@ else
     [ -n "$DC_JUDGE_MODEL" ] || DC_JUDGE_MODEL="$(lemonade_model)"
     [ -n "$DC_JUDGE_MODEL" ] || { echo "DC_JUDGE=on needs DC_JUDGE_MODEL, or a model loaded in Lemonade ($DC_JUDGE_BASE_URL/v1/health)" >&2; exit 2; }
     strategy=regex_judge
-    [ -n "$DC_JUDGE_PROMPT" ] && prompt_yaml="  detection_strategy_prompt: $DC_JUDGE_PROMPT"
+    prompt_yaml="  detection_strategy_prompt: ${DC_JUDGE_PROMPT:-regex_only}"
     judge_yaml="  judge:
     enabled: true
     hook_connectors: [claudecode]
