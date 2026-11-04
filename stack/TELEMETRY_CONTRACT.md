@@ -605,6 +605,13 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.receipt.redeemed`:** the session sandbox redeemed a call's
   pre-exec receipt. `identity.session`, `command_id`, `handle_id`, `lease_id`,
   `lease_epoch`, `policy_digest` (the policy the call runs under).
+- **`axis.harness.intent`:** the broker issued a receipt to start the
+  session's harness in its sandbox, under the lease the session is bound to.
+  `identity`, `command_id`, `handle_id`, `lease_id`, `campaign_id`,
+  `lease_epoch`, `harness_sha256` (the digest of exactly what will start).
+- **`axis.harness.redeemed`:** the helper redeemed that receipt, once, right
+  before starting the harness. `identity.session`, `command_id`, `handle_id`,
+  `lease_id`, `lease_epoch`, `harness_sha256`.
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
