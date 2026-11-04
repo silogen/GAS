@@ -188,11 +188,13 @@ the table above). The rest are not controls yet.
 |---|---|---|
 | Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent, starts untainted and reads them as workspace content. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
 | A package as a way in: a look-alike or known-bad package, a substituted file, or an install script that reaches the network or persists | No route: the session sandbox has no network, so a package can't be fetched for it. | The registry hop admits packages the catalog allows, by name, version and hash, from registries it names. The host resolves and checks every package, wheels only, and the install runs with no network and checks the hashes again. A tainted session gets only what the lockfile at the work's pinned commit pins. |
+| A search as a way out or in: a query that discloses what it names, the main risk, since nothing recalls it once sent; or results that carry instructions | No search route of GAS's own. The model provider's own search runs where neither the session sandbox nor the ingress screen sees the query or the results, so the launch denies the harness's search, and with the harness in the session VM the gateway takes it out of every request. A search server added under `GAS_MCP_SERVERS` gets only the data rules on its queries. | WebSearch sends a query from the host to one search provider the catalog names, which must answer from its own index with results, not with an answer its model wrote. The query is capped, judged as data leaving, recorded, and held for the approver in a tainted session. The results (titles, snippets and links, as text) are screened and always taint, and a link is fetched only through WebFetch. |
 | A long-lived process as a way to persist across calls | The runner kills every tool-uid process after each call, so no dev server or index can stay up. | The service envelope: session-owned, under its own lease and uid, with a receipt and a place in status and the ledger, reachable only from that session's turns, and stopped by taint, revocation, lease expiry or the end of the session. |
 
 The registry hop (planned) and WebFetch (built, above) share one line: neither
 admits an arbitrary URL or a downloaded artifact, and no catalog row can
-change that.
+change that. WebSearch takes no URL at all: a link in its results is fetched
+only through WebFetch.
 
 ## Cost
 
