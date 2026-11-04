@@ -248,6 +248,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
     routerFallback: fallback === "router",
+    ungovernedTools: ungoverned,
     stripUngoverned: ungoverned === "strip",
     stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
     refuseUngoverned: ungoverned === "refuse",

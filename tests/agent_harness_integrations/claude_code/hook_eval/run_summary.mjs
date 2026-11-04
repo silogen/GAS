@@ -38,6 +38,7 @@ const init = stream.find((e) => e.type === "system" && e.subtype === "init") ?? 
 const result = stream.find((e) => e.type === "result") ?? {};
 const requests = jsonl("requests.jsonl");
 const agentTurn = requests.find((r) => (r.offered ?? []).includes("mcp__axis__run"));
+const firstWithTools = requests.find((r) => (r.offered ?? []).length > 0);
 
 let toolcalls = [];
 if (existsSync(join(dir, "audit.db"))) {
@@ -86,6 +87,12 @@ console.log(
     calls,
     bash_ran: existsSync(join(dir, "bash_ran")),
     builtins_offered: (agentTurn?.offered ?? []).filter((t) => !t.startsWith("mcp__")),
+    // A release that defers MCP tools offers run only after a tool search, or
+    // never, or offers it marked defer_loading: a real model then sees no run.
+    run_offered_first_request: (firstWithTools?.offered ?? []).includes("mcp__axis__run"),
+    run_deferred_first_request: Boolean(firstWithTools?.tools?.find((t) => t.name === "mcp__axis__run")?.deferred),
+    builtin_tools: Object.fromEntries((agentTurn?.tools ?? []).filter((t) => !t.name.startsWith("mcp__")).map((t) => [t.name, t.description ?? ""])),
+    user_agent: requests.find((r) => r.user_agent)?.user_agent ?? null,
     system_prompt_chars: agentTurn?.system?.chars ?? null,
     system_prompt_sha: promptSha(agentTurn?.system?.text),
     first_message_sha: promptSha(agentTurn?.system?.first_message),

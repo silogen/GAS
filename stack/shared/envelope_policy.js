@@ -123,17 +123,21 @@ export function selectPolicyForEnvelope(envelope, env = process.env, { defaultPo
  * The policy for the lease making a call. A lease without an envelope (the
  * root, so every call while turn classification is off) runs under ReadOnly
  * like an unknown one; no call falls back to a process-wide AXIS_POLICY.
- * A lease granted AXIS capabilities (lineage.axis) runs under its envelope's
- * policy plus those (shared/axis_capabilities.js), written to
+ * A lease granted AXIS capabilities (lineage.axis), or on a platform whose
+ * capability file grants some to every lease (every_lease), runs under its
+ * envelope's policy plus those (shared/axis_capabilities.js), written to
  * composedPolicyDir; when they cannot be applied (the capability file fails
- * its pin, a name is undefined) the lease gets ReadOnly without them.
+ * its pin, a name is undefined) a lease granted its own gets ReadOnly without
+ * them, and one granted none keeps its envelope's policy.
  * `policy` is null when even ReadOnly fails its pin: refuse the call.
  */
 export function selectPolicyForLease(lineage, env = process.env) {
   const sel = selectPolicyForEnvelope(lineage?.envelope ?? null, env);
-  const names = Array.isArray(lineage?.axis) ? lineage.axis : [];
-  if (names.length === 0 || !sel.verified) return sel;
+  if (!sel.verified) return sel;
+  const own = Array.isArray(lineage?.axis) ? lineage.axis : [];
   const caps = loadCapabilities(policyDir(env), env);
+  const names = caps.ok ? [...own, ...caps.everyLease] : own;
+  if (names.length === 0) return sel;
   if (caps.ok) {
     try {
       const text = composePolicyText(readFileSync(sel.policy, "utf8"), names, caps.defs, {

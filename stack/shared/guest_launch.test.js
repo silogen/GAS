@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 
 import { harnessLaunchFromEnv as guestLaunchFromEnv } from "../gateway/tool_plane/session_sandbox.js";
 import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
+import { GAS_PROMPT_VERSION, gasSystemPrompt } from "./harness_prompt.js";
 import { pinPath, readPin } from "./project_memory.js";
 import { bindHarnessConversation, conversationsDir, harnessConfigDir } from "./work_conversation.js";
 
@@ -73,7 +74,7 @@ test("axis_product_launch_prep stops on a GAS_HARNESS_TOOLS the host launch does
 });
 
 test("the guest launch with nothing opened is --bare, and records nothing", { skip }, () => {
-  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none" });
+  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal" });
   assert.equal(r.status, 0, r.stderr);
   const g = guest(r.stdout);
   assert.deepEqual(g.argv.slice(0, 6), ["/harness/bin/claude", "-p", "echo PONG", "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
@@ -85,18 +86,20 @@ test("the guest launch with nothing opened is --bare, and records nothing", { sk
   assert.equal(g.conv, null);
 });
 
-test("the default guest launch offers the todo list, flag by flag, with its record", { skip }, () => {
+test("the default guest launch offers the todo list and GAS's prompt, flag by flag, with its record", { skip }, () => {
   const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`);
   assert.equal(r.status, 0, r.stderr);
   const g = guest(r.stdout);
   assert.equal(after(g.argv, "--tools"), "TodoWrite");
   assert.ok(!g.argv.includes("--bare"));
   assert.equal(after(g.argv, "--allowedTools"), SERVED + ",TodoWrite");
-  assert.deepEqual(g.launch, { version: 1, tools: ["TodoWrite"] });
+  assert.deepEqual(g.launch.tools, ["TodoWrite"]);
+  assert.equal(g.launch.prompt.mode, "gas");
+  assert.equal(g.launch.prompt.sha256, sha256(after(g.argv, "--system-prompt")));
 });
 
 test("the guest launch offers the todo list, and planning's front end, flag by flag in the guest's own directory", { skip }, () => {
-  const book = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "bookkeeping" });
+  const book = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "bookkeeping", GAS_HARNESS_PROMPT: "minimal" });
   assert.equal(book.status, 0, book.stderr);
   const b = guest(book.stdout);
   assert.deepEqual(b.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
@@ -106,7 +109,7 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
   assert.ok(!b.argv.includes("--permission-prompt-tool") && !b.argv.includes("--settings"));
   assert.deepEqual(b.launch, { version: 1, tools: ["TodoWrite"] });
 
-  const plan = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "planning", HARNESS_CWD: "/work" });
+  const plan = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "planning", GAS_HARNESS_PROMPT: "minimal", HARNESS_CWD: "/work" });
   assert.equal(plan.status, 0, plan.stderr);
   const p = guest(plan.stdout);
   assert.equal(after(p.argv, "--tools"), "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode");
@@ -122,7 +125,7 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
 
 test("planning without the front end: the guest launch is --bare, with the gateway's planning tools and the MCP timeout in --settings", { skip }, () => {
   for (const setting of [{ GAS_PLANNING: "on" }, { GAS_PLAN_FIRST: "on" }]) {
-    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", ...setting });
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", ...setting });
     assert.equal(r.status, 0, r.stderr);
     const g = guest(r.stdout);
     assert.equal(g.argv[3], "--bare", JSON.stringify(setting));
@@ -130,7 +133,7 @@ test("planning without the front end: the guest launch is --bare, with the gatew
     assert.ok(!g.argv.includes("--permission-prompt-tool"));
     assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
   }
-  const short = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_PLANNING: "on", MCP_TOOL_TIMEOUT: "5000" });
+  const short = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", GAS_PLANNING: "on", MCP_TOOL_TIMEOUT: "5000" });
   assert.deepEqual(JSON.parse(after(guest(short.stdout).argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "5000" } });
 });
 
@@ -246,4 +249,58 @@ test("memory in the guest launch: read and screened on the host, passed in the a
     bindHarnessConversation({ env: { GAS_HARNESS_CONVERSATION_ID: g.conv }, auditDb, rootLeaseId: root });
     previous = g.conv;
   }
+});
+
+const localDate = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+test("the guest launch passes GAS's prompt for the guest's own directory, the record citing the text the guest gets", { skip }, () => {
+  for (const tools of ["none", "bookkeeping"]) {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: tools, GAS_HARNESS_PROMPT: "gas", HARNESS_CWD: "/work" });
+    assert.equal(r.status, 0, r.stderr);
+    const g = guest(r.stdout);
+    assert.deepEqual(g.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", tools === "none" ? "" : "TodoWrite"]);
+    assert.ok(!g.argv.includes("--bare"), tools);
+    const text = after(g.argv, "--system-prompt");
+    assert.equal(text, gasSystemPrompt({ cwd: "/work", date: localDate(), runTool: "mcp__axis__run" }), "the guest's directory, not the host's");
+    assert.deepEqual(g.launch.prompt, { mode: "gas", version: GAS_PROMPT_VERSION, sha256: sha256(text), bytes: Buffer.byteLength(text, "utf8") });
+  }
+});
+
+test("the guest launch with the native prompt passes none, so the guest runs Claude Code's own", { skip }, () => {
+  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "native" });
+  assert.equal(r.status, 0, r.stderr);
+  const g = guest(r.stdout);
+  assert.equal(after(g.argv, "--tools"), "");
+  assert.ok(!g.argv.includes("--bare") && !g.argv.includes("--system-prompt"));
+  assert.deepEqual(g.launch, { version: 1, tools: [], prompt: { mode: "native" } });
+});
+
+test("the guest launch stops on a GAS_HARNESS_PROMPT it does not know", { skip }, () => {
+  const r = gating('axis_guest_claude_argv "echo PONG"; echo rc=$?; echo "argv=${HARNESS_ARGV:-}"', { GAS_HARNESS_PROMPT: "claude" });
+  assert.match(r.stdout, /rc=2/);
+  assert.match(r.stdout, /^argv=$/m, "no HARNESS_ARGV");
+  assert.match(r.stderr, /must be minimal, native or gas/);
+});
+
+test("a set GAS_SKILLS=auto finds is recorded as refused in the session VM, and the guest launch goes on without it", { skip }, () => {
+  const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, {
+    GAS_HARNESS_TOOLS: "none",
+    GAS_SKILLS_DIR: "/opt/gas/skills",
+    GAS_SKILLS_DIGEST: `sha256:${"a".repeat(64)}`,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const g = guest(r.stdout);
+  assert.equal(g.launch.skills.state, "refused");
+  assert.equal(g.launch.skills.reason, "session_vm");
+  assert.ok(!g.argv.includes("--append-system-prompt"), "no list in the guest's argv");
+});
+
+test("the guest launch stops on GAS_SKILLS=on: the guest image has no skills drive yet", { skip }, () => {
+  const r = gating('axis_guest_claude_argv "echo PONG"; echo rc=$?; echo "argv=${HARNESS_ARGV:-}"', { GAS_SKILLS: "on" });
+  assert.match(r.stdout, /rc=2/);
+  assert.match(r.stdout, /^argv=$/m, "no HARNESS_ARGV");
+  assert.match(r.stderr, /GAS_SKILLS=on is a host launch for now/);
 });

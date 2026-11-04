@@ -13,6 +13,9 @@
 // GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. On the side
 // it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
+//   1a. release    — place the harness release by the User-Agent; under
+//                    GAS_HARNESS_QUALIFICATION=enforce refuse one that is neither
+//                    pinned nor qualified behind refuse (shared/harness_release.js).
 //   1b. screen     — with GAS_INGRESS=on, screen each new tool result before
 //                    anything is classified or routed (ingress_screen.js).
 //   2. route       — consult the vLLM Semantic Router (consult-only) and escalate
@@ -69,6 +72,7 @@ import {
 import { toolNaming, userText } from "../../shared/harness_profile.js";
 import { assertSessionSeam, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
+import { createReleaseGate, refusalMessage } from "../../shared/harness_release.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { enforceLayout } from "../../shared/gas_layout.js";
 
@@ -284,6 +288,13 @@ export function createInferenceProxy({
     brokerLedgerFromEnv(env, { production: isProduction(env) }) ||
     new SqliteLlmEventSink({ dbPath: cfg.auditDb });
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
+  // Which harness releases may call (shared/harness_release.js): a qualified
+  // one only while this gateway refuses ungoverned tools.
+  const releases = createReleaseGate(env, { production: isProduction(env), refuse: ingressCfg.refuseUngoverned });
+  const governance = {
+    ungoverned_tools: ingressCfg.ungovernedTools,
+    harness_qualification: { mode: releases.mode, digest: releases.digest, reason: releases.reason },
+  };
   const ingress = ingressCfg.enabled
     ? createIngressScreen({
         cfg: ingressCfg,
@@ -375,7 +386,7 @@ export function createInferenceProxy({
 
   async function ensureStarted() {
     if (identity.start()) {
-      theSink.emit(buildLlmSessionStart(identity, sessionTrace));
+      theSink.emit(buildLlmSessionStart(identity, sessionTrace, undefined, governance));
     }
   }
 
@@ -489,6 +500,27 @@ export function createInferenceProxy({
       }
     }
 
+    // The harness release, as the call's User-Agent names it: under
+    // GAS_HARNESS_QUALIFICATION=enforce only the pinned release, or a qualified one
+    // while ungoverned tools are refused, gets a model call.
+    const placed = releases.check(req.headers["user-agent"]);
+    if (!placed.allow) {
+      emitLlmRequest({
+        identity, seq,
+        model: reqInfo.model,
+        requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+        messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+        decision: "refused", result: { status: 403, durationMs: Date.now() - started },
+        routing: null, trace, gpu: null,
+        lineage: requestLineage(),
+        retryOfTurn: retryOf,
+        release: placed.release, refusal: "harness_release",
+      });
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: refusalMessage(placed.release, placed.reason) } }));
+      return;
+    }
+
     // MCP tools the gateway does not serve are taken out of what the model is
     // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
     // servers reach it only through the gateway's own tools. Under strip-all
@@ -534,6 +566,7 @@ export function createInferenceProxy({
         routing: null, trace, gpu: null,
         lineage: requestLineage(),
         toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses, retryOfTurn: retryOf,
+        release: placed.release, refusal: "ungoverned_tool",
       });
       const named = ungovernedUses.length ? ` (${ungovernedUses.slice(0, 5).join(", ")})` : "";
       res.writeHead(403, { "content-type": "application/json" });
@@ -770,6 +803,7 @@ export function createInferenceProxy({
         toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
         namespacesExpanded,
         retryOfTurn: retryOf,
+        release: placed.release,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -894,6 +928,7 @@ export function createInferenceProxy({
       namespacesExpanded,
       retryOfTurn: retryOf,
       providerRefusal,
+      release: placed.release,
     });
   }
 

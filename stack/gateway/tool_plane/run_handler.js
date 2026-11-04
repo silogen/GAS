@@ -53,7 +53,7 @@ import {
 } from "../../shared/publish.js";
 import { describeFindings } from "../../shared/publish_scan.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
-import { harnessLaunchFromEnv, memoryEvidence } from "../../shared/harness_launch.js";
+import { harnessLaunchFromEnv, memoryEvidence, skillsEvidence } from "../../shared/harness_launch.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
 // A refusal on the lease's state names it.
@@ -385,13 +385,15 @@ export async function handleRun({
   shell = null,
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
+  const launch = harnessLaunchFromEnv(env);
   const evidence = citeAdmissionEvidence({
     policyDigest: policyDigest || identity.lineage?.policy_digest || env.EXPECTED_POLICY_DIGEST || null,
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
-    memory: memoryEvidence(harnessLaunchFromEnv(env)),
+    memory: memoryEvidence(launch),
     plan: identity.lineage?.plan_digest ?? null,
+    skills: skillsEvidence(launch),
     ingress: identity.taint?.digests ?? [],
   });
   // A lease without an envelope runs ReadOnly (shared/envelope_policy.js).
