@@ -507,6 +507,10 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   # helper has no harness drive or start_harness, and there is no axis-channel.
   $env:HARNESS_IN_VM = "0"
   $env:GATEWAY_CHANNEL = "0"
+  # Claude Code starts here without --bare or --tools, so it offers built-in
+  # tools, some of which the strict modes take out of the model's list: keep,
+  # unless set.
+  if (-not $env:GAS_UNGOVERNED_TOOLS) { $env:GAS_UNGOVERNED_TOOLS = "keep" }
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
     $env:GAS_POLICY_ENGINES = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"

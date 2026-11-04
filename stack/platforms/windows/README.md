@@ -126,6 +126,14 @@ managed device; enterprise policy may forbid virtualization.
 - **The default classifier is the keyword one** (`LEMON_CLASSIFY_MODE=keyword`),
   as in development on Linux. The `llm` classifier with Qwen3-8B produced no
   usable category here; Linux measured it with Qwen3-Coder-30B.
+- **The development profile, with the model's tools as Claude Code offers
+  them.** `gas.ps1` never sets `GAS_PROFILE=production`, which would refuse to
+  start here anyway (no broker, the keyword classifier), so the production
+  default `GAS_UNGOVERNED_TOOLS=strip-all` does not apply: `gas.ps1` sets
+  `keep` unless you set another value. Claude Code starts without `--bare` or
+  `--tools`, so it offers its remaining built-in tools (with 2.1.121:
+  `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `TaskOutput`,
+  `TodoWrite`), some of which `strip-all` takes out of the model's list.
 - **Slower start.** A VM boots in about 1 s (no snapshots yet); a session's
   first command waits for it.
 - **Not wired yet:** the Claude Code hook (`CLAUDE_HOOK=log`), the credential

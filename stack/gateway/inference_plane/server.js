@@ -490,12 +490,13 @@ export function createInferenceProxy({
     }
 
     // MCP tools the gateway does not serve are taken out of what the model is
-    // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
-    // servers reach it only through the gateway's own tools. Under strip-all
-    // or refuse, the model is offered only what the gateway serves and the
-    // harness's bookkeeping, and nothing that would make the provider fetch,
-    // run or connect for the harness goes upstream. A harness in the session
-    // VM gets completions and nothing else, whatever the mode (stripServerSide).
+    // offered (GAS_UNGOVERNED_TOOLS=strip): outside servers reach it only
+    // through the gateway's own tools. Under strip-all (the production
+    // default) or refuse, the model is offered only what the gateway serves
+    // and the harness's bookkeeping, and nothing that would make the provider
+    // fetch, run or connect for the harness goes upstream. A harness in the
+    // session VM gets completions and nothing else, whatever the mode
+    // (stripServerSide).
     let forwardBuf = bodyBuf;
     let toolsRemoved = [];
     let fieldsRemoved = [];
