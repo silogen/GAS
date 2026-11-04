@@ -86,7 +86,7 @@ skip() { echo "  SKIP  $*"; note "SKIP $*"; }
 step() { echo; echo "== $*"; note "== $*"; }
 free_port() {
   local p="$1"
-  while ss -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; do p=$((p + 1)); done
+  while ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; do p=$((p + 1)); done
   echo "$p"
 }
 # DefenseClaw takes its API port and the next one.
