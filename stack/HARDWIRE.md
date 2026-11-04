@@ -70,6 +70,12 @@ opens its own socket. Stage 1 does not claim to stop that.
   otherwise asks for a thinking display the Azure-hosted frontier refuses),
   and `ENABLE_TOOL_SEARCH=false`, so what the launch offers is listed up
   front, not behind `ToolSearch`.
+- The model the launch names (`MODEL`, else `ANTHROPIC_MODEL`), which the
+  harness in the session VM is told with `--model` and the `ANTHROPIC_*`
+  model variables in `--settings`, as `claude_job.sh` tells it on the host.
+  Claude Code shapes a request for the model it is told, and the gateway
+  only renames it: 2.1.317 left on its default puts its reminders in a
+  `system` role the Azure-hosted Sonnet 4.6 refuses.
 - Interactive `claude` without this prep is out of product.
 
 Probe: `scripts/probe_launcher_settings.sh`.

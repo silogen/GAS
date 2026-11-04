@@ -94,6 +94,25 @@ test("the guest launch with nothing opened is --bare, and records nothing", { sk
   assert.equal(g.conv, null);
 });
 
+test("the guest is told the model the launch names (MODEL, else ANTHROPIC_MODEL), in the argv the harness receipt covers", { skip }, () => {
+  const modelEnv = (m) => Object.fromEntries(["ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"].map((k) => [k, m]));
+  const argv = (env) => {
+    const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { GAS_HARNESS_TOOLS: "none", ...env });
+    assert.equal(r.status, 0, r.stderr);
+    return guest(r.stdout).argv;
+  };
+  const named = argv({ MODEL: "claude-sonnet-4.6", ANTHROPIC_MODEL: "claude-opus-4-8" });
+  assert.equal(after(named, "--model"), "claude-sonnet-4.6");
+  assert.deepEqual(settingsEnv(named), { ...CLAUDE_ENV, ...modelEnv("claude-sonnet-4.6") });
+  const fallback = argv({ ANTHROPIC_MODEL: "claude-opus-4-8" });
+  assert.equal(after(fallback, "--model"), "claude-opus-4-8");
+  assert.deepEqual(settingsEnv(fallback), { ...CLAUDE_ENV, ...modelEnv("claude-opus-4-8") });
+  const unnamed = argv({});
+  assert.ok(!unnamed.includes("--model"), "with none named, Claude Code picks its own");
+  assert.deepEqual(settingsEnv(unnamed), CLAUDE_ENV);
+});
+
 test("the default guest launch offers the todo list, flag by flag, with its record", { skip }, () => {
   const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`);
   assert.equal(r.status, 0, r.stderr);

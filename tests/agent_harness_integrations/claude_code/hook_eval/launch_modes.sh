@@ -152,7 +152,9 @@ run_mode hook_on       settings "${AXIS_ISOLATION[@]}"
 # GAS_HARNESS_TOOLS=bookkeeping (open_tools: its default launch), GAS_PROJECT_MEMORY=on (here with a fixed text
 # in place of the screened CLAUDE.md the launcher reads), both, and
 # GAS_HARNESS_TOOLS=planning's tool list (its prompts go to the unified
-# gateway, which this survey does not run). The model also calls TaskCreate,
+# gateway, which this survey does not run; with no permission prompt tool,
+# Claude Code 2.1.317 withholds plan mode and its questions, so that row
+# offers the todo list alone). The model also calls TaskCreate,
 # then Read on a file outside the work directory.
 # open_mode NAME GAS_HARNESS_TOOLS GAS_PROJECT_MEMORY
 open_mode() {

@@ -242,8 +242,12 @@ axis_product_launch_prep() {
 # launch starts the conversation afresh and the pin goes on with the work.
 # The guest's environment is the gateway's, so what a launch sets in Claude
 # Code's environment (AXIS_CLAUDE_ENV, AXIS_HARNESS_ENV, and planning's MCP
-# tool timeout) comes in Claude Code's own --settings. Exports GAS_HARNESS_LAUNCH and
-# GAS_HARNESS_CONVERSATION_ID for the gateway started after it.
+# tool timeout) comes in Claude Code's own --settings. So does the model the
+# launch names (MODEL, as claude_job.sh, else ANTHROPIC_MODEL), with --model:
+# Claude Code shapes a request for the model it is told, and the gateway only
+# renames it (2.1.317 left on its default sends a system role Sonnet 4.6
+# refuses). Exports GAS_HARNESS_LAUNCH and GAS_HARNESS_CONVERSATION_ID for the
+# gateway started after it.
 #   axis_guest_claude_argv "<prompt>"
 axis_guest_claude_argv() {
   if [ -z "${1:-}" ]; then
@@ -281,9 +285,13 @@ axis_guest_claude_argv() {
   fi
   axis_planning_on && timeout="${MCP_TOOL_TIMEOUT:-660000}"
   HARNESS_ARGV="$(python3 -c 'import json, sys
-prompt, allowed, disallowed, memory, session, timeout = sys.argv[1:7]
-env = dict(kv.split("=", 1) for kv in sys.argv[7].split(",") if kv)
-argv = ["/harness/bin/claude", "-p", prompt, *sys.argv[8:]]
+prompt, allowed, disallowed, memory, session, timeout, model = sys.argv[1:8]
+env = dict(kv.split("=", 1) for kv in sys.argv[8].split(",") if kv)
+argv = ["/harness/bin/claude", "-p", prompt, *sys.argv[9:]]
+if model:
+    argv += ["--model", model]
+    env.update({k: model for k in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                                   "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL")})
 if memory:
     argv += ["--append-system-prompt", memory]
 if session:
@@ -295,6 +303,7 @@ argv += ["--settings", json.dumps({"env": env}),
   "--allowedTools", allowed, "--disallowedTools", disallowed,
   "--permission-mode", "acceptEdits"]
 print(json.dumps(argv, ensure_ascii=False))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "$memory" "$session" "$timeout" \
+    "${MODEL:-${ANTHROPIC_MODEL:-}}" \
     "$(IFS=,; printf '%s' "${AXIS_CLAUDE_ENV[*]}${AXIS_HARNESS_ENV[*]:+,${AXIS_HARNESS_ENV[*]}}")" \
     "${isolation[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
   export HARNESS_ARGV

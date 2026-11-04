@@ -70,8 +70,8 @@
 #                 approver's log, the text beside the ledger
 #   p-deny        plan first: an ExitPlanMode with no plan comes back with how
 #                 to give one; a plan the approver denies: the denial and its
-#                 reason come back to Claude Code, which stays in plan mode
-#                 and keeps the run call from GAS
+#                 reason come back to Claude Code, which stays in plan mode,
+#                 where GAS's permission tool refuses the run call
 #   p-direct      the swap test: no front end (Claude Code offers none of its
 #                 own tools and has no permission tool), only the gateway's
 #                 ask_user and submit_plan, as any harness would call them: the
@@ -711,8 +711,8 @@ ujob p-deny "$W" "$PLAN_FIRST AXIS_NEW_WORK=1 AXIS_USER=e2e-deny" "$FIX_PROMPT" 
 expect p-deny "an ExitPlanMode call with no plan came back with how to give one, and submitted nothing" \
   's.texts.ExitPlanMode?.[0]?.includes("this call carried none") && s.ledger.plans.length === 1'
 expect p-deny "the plan came back denied, with the approver's reason" 's.texts.mcp__axis__submit_plan?.[0]?.includes("e2e: not this plan")'
-expect p-deny "Claude Code stayed in plan mode and kept the run call from GAS ($(call p-deny))" \
-  's.ledger.toolcalls.length === 0 && /plan mode/.test(s.texts.mcp__axis__run?.[0] ?? "")'
+expect p-deny "Claude Code stayed in plan mode, where GAS's permission tool refused the run call, which never reached run ($(call p-deny))" \
+  's.ledger.toolcalls.length === 0 && /stays closed|plan mode/.test(s.texts.mcp__axis__run?.[0] ?? "")'
 expect p-deny "the denial is recorded" 's.ledger.approvals.some((a) => a.event === "decided" && a.kind === "plan" && a.outcome === "denied")'
 
 # The swap test: no front end. Claude Code offers none of its own tools and has
