@@ -45,6 +45,8 @@ import {
   buildTaintEvent,
   buildOutsideToolsEvent,
   buildOutsideCallEvent,
+  buildOutsideStopEvent,
+  buildOutsideEgressEvent,
 } from "./tool_plane/sqlite_events.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
 import { zodShape } from "./mcp_schema.js";
@@ -669,10 +671,17 @@ export function createUnifiedGateway({
   // Outside MCP servers reach the harness only through this gateway
   // (gateway/outside_mcp.js), under the MCP server name the harness gives it
   // (GAS_MCP_SERVER_NAME, default axis). Trusted servers' tools join the
-  // user's side for the screen.
+  // user's side for the screen. Stdio servers run contained, through the
+  // launcher (GAS_MCP_LAUNCHER_SOCKET).
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis";
   const outsideServers = outsideServersFromEnv(env);
+  const outsideEvents = {
+    tools: buildOutsideToolsEvent,
+    call: buildOutsideCallEvent,
+    stop: buildOutsideStopEvent,
+    egress: buildOutsideEgressEvent,
+  };
   const outside = createOutsideMcp({
     servers: outsideServers,
     env,
@@ -683,7 +692,7 @@ export function createUnifiedGateway({
       emitDurable({
         sqliteSink: sink,
         fallbackSink: fallback,
-        event: kind === "call" ? buildOutsideCallEvent(identity, record) : buildOutsideToolsEvent(identity, record),
+        event: outsideEvents[kind](identity, record),
       }),
     log,
   });

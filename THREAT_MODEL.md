@@ -98,6 +98,7 @@ per-call control that does.
 | Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
 | Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc` or agent configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json` and similar files at any depth. |
+| A malicious outside MCP server | A stdio server registered with `GAS_MCP_SERVERS` runs beside the gateway, as its user and outside every sandbox: it can read the ledger, the keys and the workspace, connect anywhere, and leave processes behind when the gateway stops. | The launcher runs each stdio server as its own account, under its own AXIS policy: read-only its install, its runtime and the system directories, writable only its own state folder, nothing of the workspace, the home or GAS's ledger, keys, catalog and sockets. It has no network unless its entry names hosts, and then only those, through AXIS's proxy, with each decision recorded. It gets only the environment its entry lists, and its own cgroup with limits, which the launcher kills when the gateway stops or loses it. Production refuses a stdio entry that cannot be contained ([`stack/shared/outside_containment.js`](./stack/shared/outside_containment.js), [`stack/mcp_launcher/`](./stack/mcp_launcher/launcherd.mjs)). |
 
 ## What tool-call isolation does not cover
 
@@ -110,10 +111,16 @@ per-call control that does.
   repo file or a dependency reaches the model untainted. Information-flow
   control and plan-then-execute designs (CaMeL, FIDES, the design-patterns
   paper below) address this layer more fully.
-- **Outside MCP servers.** Servers registered with `GAS_MCP_SERVERS` are
-  started by the gateway on the host, not inside AXIS or the session sandbox.
-  Their arguments and results are screened and a tainted session may call only
-  trusted ones, but a malicious server's own code is not contained.
+- **Outside MCP servers.** What a server does with the arguments it is sent,
+  and an HTTP server's own code, are outside GAS: the data rules on arguments
+  and the tainted-session rule are the controls on what reaches them. A
+  contained stdio server shares the host's kernel with the gateway, and with
+  hosts named, AXIS's supervisor and proxy run as root beside it. The pinned
+  AXIS does not stop `connect()` to a unix socket: the server's own account
+  keeps it off GAS's and the user's sockets, and the launcher hides the system
+  bus and the container sockets, but any other socket every account may use is
+  reachable. On native Windows a stdio server is not contained; it runs only
+  when its entry says `"contain": false`, outside production.
 - **State inside a lease.** Files a call writes to its lease directory are
   visible to the next call of the same lease by design. Separation between
   leases comes from per-lease directories, inbox delivery that a lease cannot

@@ -57,7 +57,10 @@
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
 #                                          agent: definitions screened, calls checked; a
-#                                          tainted session calls only trusted ones
+#                                          tainted session calls only trusted ones; a stdio
+#                                          one runs contained, through the launcher
+#   GAS_MCP_LAUNCHER_SOCKET / GAS_MCP_LAUNCHER_TOKEN_FILE   the outside MCP launcher
+#                                          (root; platforms/halo/install_mcp_launcher.sh)
 #   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
 #                                          tool the gateway does not serve
 #   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
