@@ -25,9 +25,13 @@
 // What is taken from the answer. `raw_action` is DefenseClaw's judgement before
 // its own observe mode downgraded it to `action: allow`, so the verdict uses
 // it. The rule ids and titles are kept, and the gateway's evaluation id, which
-// joins the record to DefenseClaw's own audit. DefenseClaw's `reason` and each
-// finding's `evidence` are dropped, because they describe the command and the
-// verdict is persisted.
+// joins the record to DefenseClaw's own audit. So are, on the hook route, the
+// agent identity (agt-) and session instance (ais-) DefenseClaw derived for
+// the call (1.0.6 and later), which its audit rows and telemetry carry as
+// defenseclaw.agent.identity.id and defenseclaw.agent.instance_id; only ids of
+// their documented shape are kept. DefenseClaw's `reason` and each finding's
+// `evidence` are dropped, because they describe the command and the verdict
+// is persisted.
 //
 // Which policy judged. The policy digest is the gateway's configuration
 // content hash from /health (`provenance.content_hash`, which a managed
@@ -93,6 +97,14 @@ const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", 
 
 const TRACE_ID_RE = /^(?!0{32}$)[0-9a-f]{32}$/;
 const SPAN_ID_RE = /^(?!0{16}$)[0-9a-f]{16}$/;
+// DefenseClaw's are the prefix and 16 hex digits; a longer digest is kept too.
+const AGENT_ID_RE = /^agt-[0-9a-f]{16,64}$/;
+const INSTANCE_ID_RE = /^ais-[0-9a-f]{16,64}$/;
+
+/** `value` when it is an id of DefenseClaw's shape, else null. */
+function derivedId(value, shape) {
+  return typeof value === "string" && shape.test(value) ? value : null;
+}
 
 /** The traceparent naming GAS's `trace` ({ trace_id, root_span_id? }), or null
  *  when it has no valid trace id. DefenseClaw's spans hang under the turn's
@@ -300,6 +312,8 @@ export class DefenseClawAdmission {
         ruleIds: findings.map((f) => f.id),
         latencyMs: performance.now() - started,
         evaluationId: typeof v.evaluation_id === "string" ? v.evaluation_id : null,
+        agentIdentityId: derivedId(v.agent_identity_id, AGENT_ID_RE),
+        agentInstanceId: derivedId(v.agent_instance_id, INSTANCE_ID_RE),
       },
     };
   }

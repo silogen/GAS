@@ -781,7 +781,7 @@ from exit codes. Do not backfill `admit` onto 1.1 rows.
 | `admission.policy_digest` | string \| null | Digest the verdict was keyed on. Null on admit. D4 refuse stamps the SHA-256 of `cisco-verdict.replay.json`; an admission-engine refusal stamps the digest of the rules it judged by, or, with both engines, `admission.engine.policy_digest`. |
 | `admission.approver` | string \| null | Reserved; enum + test fixture, not a human UI. |
 | `admission.evidence` | array | `{kind, digest}` citations the gate used, on **admit and refuse**. Filled today when the source exists: `policy` (pin / `policy_digest`), `envelope`, `chokepoint`, `harness`, and `ingress` once per tool result that tainted the session (its `llm.ingress` digest, newest 16; §6.6). Unused until a skill store exists: `skill` \| `retrieve` \| `parent_skill` \| `attach` \| `base_model`. Filling a kind does not bump schema, and the kind list is open (`ingress` is additive). Not ground truth. |
-| `admission.engine` | object \| absent | The policy engines' record of the call, absent only with `GAS_POLICY_ENGINES=none`: `name` (the engine that judged, `defenseclaw` \| `amd-rules`, or `defenseclaw+amd-rules` when both did), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does). When both engines judged, `engines` holds each one's own block in the same shape (DefenseClaw's first), the top level is their combination (below), and `version` is null. Additive: no schema bump. |
+| `admission.engine` | object \| absent | The policy engines' record of the call, absent only with `GAS_POLICY_ENGINES=none`: `name` (the engine that judged, `defenseclaw` \| `amd-rules`, or `defenseclaw+amd-rules` when both did), `version`, `policy_digest` (the policy that judged, on every verdict, admit included; `admission.policy_digest` is set only on a refusal or hold), `mode` (`enforce`; `observe` on the Claude Code hook's record), `verdict` (`admit` \| `refuse` \| `require_approval`), `reason`, `reachable`, `severity`, `rule_ids`, `would_block` (whether enforcing the verdict stops the call), `latency_ms`, and `evaluation_id` when the engine names its evaluation (DefenseClaw does); `agent_identity_id` and `agent_instance_id` when it names the agent identity and session instance it derived for the call (DefenseClaw's `agt-…` and `ais-…`, on its hook route from 1.0.6; DefenseClaw's own ids, not GAS's `harness.agent_id` and `harness.conversation_id`). When both engines judged, `engines` holds each one's own block in the same shape (DefenseClaw's first), the top level is their combination (below), and `version` is null. Additive: no schema bump. |
 
 Operator filter (D2.2): `scripts/query_refusals.py` —
 `admission.decision = 'refuse'` vs `outcome = 'command_error'`.
@@ -1681,8 +1681,8 @@ sessions of `scripts/defenseclaw_lineage_probe.mjs`):
 | Field | GAS | DefenseClaw |
 |---|---|---|
 | Session | `identity.session` | session id |
-| Chat | `harness.conversation_id` (`axis.harness.conversation`) | `ais-…` chat id |
-| Agent | `harness.agent_id`, with `harness.client` / `client_version` | `agt-…` agent install |
+| Chat | `harness.conversation_id` (`axis.harness.conversation`); DefenseClaw's own as `admission.engine.agent_instance_id` | `ais-…` chat id |
+| Agent | `harness.agent_id`, with `harness.client` / `client_version`; DefenseClaw's own as `admission.engine.agent_identity_id` | `agt-…` agent install |
 | Turn | `trace_id` (§8) | `trace_id` |
 | Call | `harness.tool_use_id` (`axis.toolcall`, `axis.outside_call`) | `tool_use_id` |
 | Verdict | `admission.engine.evaluation_id` | `evaluation_id` |
@@ -1705,7 +1705,10 @@ the sessions it has seen: it files the subagent's own agent under the parent
 session's agent, one level down, and keeps the subagent's chains and
 correlation under its own session id. A lease id there would name no session
 DefenseClaw knows. DefenseClaw's `agt-…` and `ais-…` are its own: it derives
-them from what it verifies about its caller and from the session id.
+them from what it verifies about its caller and from the session id. From
+1.0.6 its hook answer names both, and GAS keeps them on the call's
+`axis.toolcall` as `admission.engine.agent_identity_id` and
+`agent_instance_id`.
 `scripts/defenseclaw_lineage_probe.mjs` checks what a running DefenseClaw
 keeps of them, a subagent's parent included.
 
@@ -1724,7 +1727,7 @@ sent with it off as well. Every request made in a turn carries that turn's
 | `axis.session_start` of a subagent (`parent_lease_id` set) | On: `SessionStart` naming `parent_session_id`, as every hook request of that session does | `agent.lifecycle` `session_start`, and a `parent_of` relationship (`telemetry.ingest` `correlation.relationship.changed`) | as above, and `parent_session_id` = the parent session's `identity.session` |
 | `llm.turn_classified` (§6.8), a prompt opening its turn | The prompt check. Off: a message on `/api/v1/inspect/tool`. On: `UserPromptSubmit` on the Claude Code hook route | `guardrail.evaluation`, then any `security.finding`; on, also `agent.lifecycle` `turn_start` and `model.io` `model.request` | `trace_id`; on, also session id |
 | `llm.request` (§6.1) | Nothing: model calls do not go through DefenseClaw | none | none; within GAS, `trace_id` ties it to its turn |
-| `axis.toolcall` (§3.2) | `PreToolUse` of `Bash` on the Claude Code hook route, before the broker commits the call | `guardrail.evaluation`, any `security.finding`, an `enforcement.action` when it refuses or holds the call, and `tool.activity` `tool_start` | `evaluation_id` = `admission.engine.evaluation_id`, one per call; `tool_use_id` = `harness.tool_use_id`; `trace_id`; session id; `root_session_id` = `campaign_id` |
+| `axis.toolcall` (§3.2) | `PreToolUse` of `Bash` on the Claude Code hook route, before the broker commits the call | `guardrail.evaluation`, any `security.finding`, an `enforcement.action` when it refuses or holds the call, and `tool.activity` `tool_start` | `evaluation_id` = `admission.engine.evaluation_id`, one per call; `tool_use_id` = `harness.tool_use_id`; `trace_id`; session id; `root_session_id` = `campaign_id`; agent and chat: `defenseclaw.agent.identity.id` = `admission.engine.agent_identity_id`, `defenseclaw.agent.instance_id` = `admission.engine.agent_instance_id` |
 | `llm.ingress` (§6.6), the proxy's row | The result check: a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
 | `llm.ingress` with `screen` `post_run` (on) | The run's report, as its `hook_event`: `PostToolUse`, `PostToolUseFailure` or `PermissionDenied`, with what the call returned. None for a call DefenseClaw refused | `tool.activity` `tool_end`, and a `guardrail.evaluation` of the result | `tool_use_id` = `ingress.tool_use_id`; `trace_id`; session id |
 | `axis.taint` (§3.5), reason `defenseclaw_chain` (on) | Nothing of its own: the chain was found on a run's check or report | the `security.finding` of the `chain.*` rule | through the call it was found on: the `chain.*` rule id in `taint.rule_ids` is also in that call's `axis.toolcall` `admission.engine.rule_ids` or its `post_run` row's `consult.rule_ids`, which join as above |
@@ -1742,9 +1745,16 @@ sent with it off as well. Every request made in a turn carries that turn's
 - `tool_use_id` is the harness's (Claude Code sends one). For a client that
   sends none, GAS gives DefenseClaw an `axis-…` id that the ledger does not
   keep, and the call joins by `evaluation_id` alone.
-- Agent and chat do not join yet. DefenseClaw derives `agt-…` and `ais-…`
-  itself; once its hook response returns them, as it returns `evaluation_id`,
-  GAS records them beside `harness.agent_id` and `harness.conversation_id`.
+- Agent and chat join through the call. DefenseClaw derives `agt-…` and
+  `ais-…` itself, and from 1.0.6 its hook answer returns them, as it returns
+  `evaluation_id`: GAS records them on the call's `axis.toolcall`, on the row
+  that also carries GAS's own `harness.agent_id` and
+  `harness.conversation_id`. Only ids of DefenseClaw's shape (the prefix and
+  hex digits) are kept, and an answer without them, from DefenseClaw before
+  1.0.6, leaves both out. DefenseClaw derives `agt-…` from the caller it verifies,
+  which for every GAS call is GAS's gateway, so every GAS call on a machine
+  names the same one; with its trusted-connector setting it derives it from
+  the person GAS names.
 
 One session's GAS rows, from the ledger or from Splunk's witness copy:
 `node scripts/audit_read.mjs --store sqlite|splunk --session <id>`.

@@ -33,12 +33,14 @@
 //               reason: string | null,
 //               policyDigest: string | null,
 //               engine: { name, version, mode, severity, ruleIds, latencyMs,
-//                         evaluationId? },
+//                         evaluationId?, agentIdentityId?, agentInstanceId? },
 //               engines? }
 //             evaluationId is the engine's own id for the judgement, for an
-//             engine that keeps an audit record of its own. `engines` is each
-//             engine's own verdict, on the verdict of several engines judging
-//             together (combined.js).
+//             engine that keeps an audit record of its own; agentIdentityId
+//             and agentInstanceId are the ids it derived for the agent and its
+//             session instance (DefenseClaw's agt- and ais-), for one that
+//             derives them. `engines` is each engine's own verdict, on the
+//             verdict of several engines judging together (combined.js).
 //
 // A verdict is the engine's judgement, independent of enforcement: an engine
 // running in observe mode still says "refuse" when it would refuse. Whether
@@ -106,8 +108,10 @@ export function validateVerdict(v) {
   if (typeof e.latencyMs !== "number" || !Number.isFinite(e.latencyMs) || e.latencyMs < 0) {
     problems.push("engine.latencyMs must be a finite non-negative number");
   }
-  if (e.evaluationId !== undefined && e.evaluationId !== null && typeof e.evaluationId !== "string") {
-    problems.push("engine.evaluationId must be a string when present");
+  for (const key of ["evaluationId", "agentIdentityId", "agentInstanceId"]) {
+    if (e[key] !== undefined && e[key] !== null && typeof e[key] !== "string") {
+      problems.push(`engine.${key} must be a string when present`);
+    }
   }
   if (v.engines !== undefined && (!Array.isArray(v.engines) || v.engines.some((m) => validateVerdict(m).length))) {
     problems.push("engines must be an array of valid verdicts when present");
@@ -165,6 +169,8 @@ export function engineBlock(verdict, { mode }) {
     would_block: !verdict.reachable || verdict.decision !== "admit",
     latency_ms: Math.round(e.latencyMs * 1000) / 1000,
     ...(e.evaluationId ? { evaluation_id: e.evaluationId } : {}),
+    ...(e.agentIdentityId ? { agent_identity_id: e.agentIdentityId } : {}),
+    ...(e.agentInstanceId ? { agent_instance_id: e.agentInstanceId } : {}),
     ...(verdict.engines ? { engines: verdict.engines.map((v) => engineBlock(v, { mode })) } : {}),
   };
 }
