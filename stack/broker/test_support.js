@@ -23,6 +23,7 @@ export async function startBrokerProcess(t, extraEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-broker-"));
   const env = {
     PATH: process.env.PATH,
+    GAS_LAYOUT: "user",
     BROKER_AUDIT_DB: join(dir, "audit.db"),
     BROKER_GATEWAY_SOCKET: join(dir, "gateway.sock"),
     BROKER_HELPER_SOCKET: join(dir, "helper.sock"),

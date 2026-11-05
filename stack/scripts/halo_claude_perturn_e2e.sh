@@ -10,6 +10,7 @@
 # lease per turn at the classified envelope. Proves: a new user prompt -> a new
 # lease + envelope + signed policy, enforced by real AXIS.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"

@@ -5,9 +5,10 @@
 // Installation-token material lives here, not in the gateway Node env. The
 // grant names a handle; apply issues a short-lived synthetic ticket; git uses
 // that ticket. This process swaps ticket -> current vault secret on the HTTP
-// hop. Returning the secret to the caller is not an API. Same-uid extra
-// process is not Q3 isolation and not "no standing credential" — the App
-// private key is still standing.
+// hop. Returning the secret to the caller is not an API. Under the gateway's
+// uid this is not Q3 isolation; the installed services run it as gas-cred,
+// whose key and memory the gateway's account cannot read. Either way it is not
+// "no standing credential" — the App private key is still standing.
 //
 // Fetch and push share one installation token (contents:write on the read
 // leg is a choice). Ticketed 401 remints once per hop; a second 401 refuses
@@ -17,9 +18,11 @@
 //
 // /ticket, /revoke, and /invalidate-installation-token are unix-socket
 // (mode 0600, or 0660 to the gateway's group when this process has its own
-// uid) only. The git hop is TCP loopback /tls/github.com. A ticket is
-// a bearer for its TTL; redeem reads the current handle secret so remint
-// updates in-flight hops. Exit-revoke is best-effort; TTL is the bound.
+// uid) only. Node cannot see a unix-socket caller's uid, so the socket's
+// owner, group and mode are the whole check. The git hop is TCP loopback
+// /tls/github.com. A ticket is a bearer for its TTL; redeem reads the current
+// handle secret so remint updates in-flight hops. Exit-revoke is best-effort;
+// TTL is the bound.
 //
 // With a broker (GAS_BROKER_PROXY_SOCKET), a ticket is issued for one
 // purpose, and only once the broker says that purpose is backed by live
@@ -412,26 +415,6 @@ function pipeUpstream(req, res, spec) {
   req.pipe(up);
 }
 
-function peerUid(socket) {
-  if (typeof socket?.getPeerCredentials === "function") {
-    try {
-      const cred = socket.getPeerCredentials();
-      if (cred && Number.isInteger(cred.uid)) return cred.uid;
-    } catch {
-      /* no SO_PEERCRED on this platform */
-    }
-  }
-  return null;
-}
-
-function ticketCallerAllowed(socket) {
-  const self = process.getuid?.();
-  if (typeof self !== "number") return true;
-  const peer = peerUid(socket);
-  if (peer == null) return true;
-  return peer === self;
-}
-
 const TICKET_PURPOSES = new Set(["fetch", "push"]);
 
 async function handleTicket(req, res, vault, broker = null) {
@@ -626,10 +609,6 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
     }
   }
   const server = http.createServer((req, res) => {
-    if (!ticketCallerAllowed(req.socket)) {
-      sendJson(res, 403, { ok: false, reason: "peer_uid" });
-      return;
-    }
     const url = String(req.url || "");
     if (
       url === INVALIDATE_INSTALLATION_TOKEN_PATH ||
@@ -662,12 +641,18 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(path, () => {
+      if (process.platform === "win32") {
+        resolve({ server, path });
+        return;
+      }
       try {
-        // Its own uid: open to the gateway's group, nobody else.
+        // Its own uid: open to the gateway's group, nobody else. Giving the
+        // socket that group needs this account to be in it.
         if (Number.isInteger(gid)) chownSync(path, -1, gid);
         chmodSync(path, Number.isInteger(gid) ? 0o660 : 0o600);
-      } catch {
-        /* win32 named pipe */
+      } catch (err) {
+        server.close(() => reject(new Error(`ticket socket ${path}: ${err.code || err.message}`)));
+        return;
       }
       resolve({ server, path });
     });

@@ -23,7 +23,10 @@
 #   AXIS_POLICY_DIR       platforms/halo   dir holding the 3 envelope policies + pins
 #   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   pinned at start; tool
 #                                          calls run under their lease's envelope policy
-#   AUDIT_DB              ./audit.db       shared SQLite ledger
+#   AUDIT_DB              ./audit.db       shared SQLite ledger; with GAS_BROKER_SOCKET the
+#                                          broker writes the ledger and this only places the
+#                                          wallet, state tree and logs beside it
+#   GAS_BROKER_SOCKET     (unset)          the broker's gateway socket (broker/brokerd.mjs)
 #   GATEWAY_LOG           <AUDIT_DB>.log   the gateway's own log lines, for debugging it;
 #                                          also on stderr (redacted, capped at 10 MB + .1;
 #                                          no lease reads it); off: stderr only
@@ -92,6 +95,20 @@
 #   UPSTREAM_TIMEOUT_MS   (Node: 300000)   upstream idle timeout; raise it (0 = none)
 #                                          for a CPU-only local model whose prefill
 #                                          outlasts 5 min (needs optional `undici`)
+#   LEDGER_SIGNER         (unset)          tpm | software: sign ledger checkpoints (production: tpm)
+#   LEDGER_TPM_HANDLE / LEDGER_TPM_AUTH_FILE / LEDGER_TPM_PUBKEY_FILE
+#                                          the key platforms/halo/install_ledger_key.sh made
+#   LEDGER_SIGNING_KEY_FILE                P-256 PEM for LEDGER_SIGNER=software (dev)
+#   LEDGER_WITNESS_URL    (unset)          the witness IT runs (witness/README.md)
+#   LEDGER_WITNESS_PUBKEY_FILE             witness public key; its cosignatures are checked
+#   LEDGER_CHECKPOINT_INTERVAL_MS 60000 / LEDGER_HEARTBEAT_MS 300000
+#   LEDGER_ROLLBACK_OVERRIDE  -            start despite a rollback/fork, or a witness that
+#                                          cannot vouch for the ledger (reason is recorded)
+#   LEDGER_SNAPSHOT_DIR   (unset)          read-only ledger copies for auditors, refreshed
+#                                          after checkpoints (LEDGER_SNAPSHOT_INTERVAL_MS 900000)
+#                                          LEDGER_* apply to whoever writes the ledger: this
+#                                          gateway on its own AUDIT_DB, or with GAS_BROKER_SOCKET
+#                                          the broker (broker/brokerd.mjs), and then not here
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
 #                                          :13400. Set 0 to keep TCP (older Halo e2e).
@@ -102,6 +119,13 @@
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
 #                                          mcp.json Authorization header
+#   GATEWAY_MCP_TOKEN_FILE -               the same token from a file (the service reads
+#                                          its systemd credential mcp-token instead)
+#   GAS_LAYOUT            system           system: refuse to start unless this is the
+#                                          installed services (install_service_accounts.sh),
+#                                          so the desk user cannot change code, policies or
+#                                          the ledger. user: run from this checkout, warned
+#                                          and recorded. Production refuses user.
 #
 # The /mcp tool endpoint is HARDENED (it is a network listener, unlike a stdio
 # pipe): loopback bind + bearer token + Origin validation (DNS-rebinding guard).

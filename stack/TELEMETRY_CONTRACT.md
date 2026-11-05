@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS leases (
   scope           TEXT,   -- reserved
   budget          TEXT,   -- reserved
   depth           TEXT,   -- reserved
-  expiry          TEXT,   -- reserved; EXPIRED is not implemented
-  state           TEXT NOT NULL DEFAULT 'ACTIVE'  -- ACTIVE | DRAINING | REVOKED
+  expiry          TEXT,   -- epoch seconds; the root's slides with each admitted call
+  state           TEXT NOT NULL DEFAULT 'ACTIVE'  -- ACTIVE | DRAINING | REVOKED | COMPLETING | COMPLETED | EXPIRED
 );
 CREATE TABLE IF NOT EXISTS lease_commands (
   command_id  TEXT PRIMARY KEY,  -- apply-once replay log; not on axis.toolcall
@@ -221,7 +221,7 @@ conversation and files, catalog admission) are in §3.5 to §3.13.
 | `attestation.policy_digest` | `sha256:<hex>` \| omitted | **H0.1.** SHA-256 of the policy/gateway file actually loaded. Software compare vs `EXPECTED_POLICY_DIGEST` (**Level 1**). Mismatch aborts even if `chokepoint=verified`. Does not set `verified`. Optional **Level 2**: Halo fTPM extends PCR **16** (not 0–7) and `tpm2_quote`s with a TPM-resident `fixedtpm\|restricted\|sign` key (owner hierarchy on this box). Quote blobs stay on disk, not in this event. The chip does not mint `lease_id`. **Level 3** (EK→AK) is not this increment; see `demos/policy_digest/README.md`. |
 | `attestation.expected_policy_digest` | `sha256:<hex>` \| omitted | Pin the operator agreed. Lives in `platforms/halo/axis-policy-native.digest`, **not** a hash of the live yaml at start (that would accept a swap). Production (`RUN_CC=1`) sets `POLICY_DIGEST_REQUIRED=1`. Missing pin is a skipped abort. Health-check `RUN_CC=0` does not require H0 (13/0). |
 | `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable` / `axis_refused`). |
-| `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). |
+| `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
@@ -778,6 +778,7 @@ What happened **after** admission.
 |-------|---------|
 | `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy engines (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
+| `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
@@ -790,8 +791,8 @@ What happened **after** admission.
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
 
-Precedence: `audit_unavailable` > `guard_unavailable` > `lease_revoked` >
-`cross_lease_state` > `require_approval` > `policy`.
+Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
+`lease_revoked` > `cross_lease_state` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`
@@ -1466,8 +1467,10 @@ lease is bound, so a campaign query includes the bookends.
 
 **Lease row** (`leases` table, same `AUDIT_DB`): `lease_id`, `parent_lease_id`,
 `campaign_id` (root `lease_id`, derived at mint, never updated),
-`lease_epoch`, `state` (`ACTIVE` \| `DRAINING` \| `REVOKED`). Reserved null
-`scope` / `budget` / `depth` / `expiry`. `EXPIRED` is not implemented.
+`lease_epoch`, `state` (`ACTIVE` \| `DRAINING` \| `REVOKED` \| `COMPLETING` \|
+`COMPLETED` \| `EXPIRED`), `expiry` (epoch seconds: the root's is now + TTL,
+slid by each admitted call; a child's is never later than its parent's).
+Reserved null `scope` / `budget` / `depth`.
 (`lease_id`, `lease_epoch`) is the authority snapshot later evidence and hardware
 attestation attach to — not the toolcall. `state` lives on the lease row, not on
 every `axis.toolcall`. The parent chain is the ground truth; `campaign_id` is
@@ -1639,10 +1642,14 @@ lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
 
 ---
 
-## 14. Splunk: a witness copy of the ledger
+## 14. Splunk: a searchable copy of the ledger
+
+Splunk is a copy the desk writes into, so it is not what proves the ledger was
+not rewritten; the witness (§17) is. Splunk rows that match a witnessed
+checkpoint are evidence of what the original rows said.
 
 The SQLite ledger is the record. Splunk's main index (`SPLUNK_INDEX`, default
-`axis`) holds a witness copy of it, written only by the ledger shipper below
+`axis`) holds a copy of it, written only by the ledger shipper below
 through `shared/splunk_hec_sink.js` (the sink interface over Splunk's HTTP Event
 Collector), so no command waits on Splunk. `scripts/audit_read.mjs` reads either
 store with the same query.
@@ -1710,8 +1717,6 @@ token allowed only the hook index.
   provisional and a complete version of one event. Readers deduplicate on
   `event_id` and keep the complete one: a provisional version is superseded by
   any other version of the same event.
-
----
 
 ## 16. GAS and DefenseClaw records, side by side
 
@@ -1801,6 +1806,99 @@ sent with it off as well. Every request made in a turn carries that turn's
 
 One session's GAS rows, from the ledger or from Splunk's witness copy:
 `node scripts/audit_read.mjs --store sqlite|splunk --session <id>`.
+
+---
+
+## 17. Ledger integrity: authority log, checkpoints, witness
+
+Freeze: `LINEAGE_IDENTITY_AUTHORITY_FREEZE.md` §7 (L4 envelope, rungs 1 and 7).
+Operations: `stack/witness/README.md`.
+
+**Authority log** (`authority_log`, `shared/authority_log.js`). One hash-linked
+chain of authority transitions in the frozen L4 envelope: `seq`, `type`
+(`mint` root · `hop` child · `renew` epoch bump, a legacy root's first expiry
+(`op: touch`) or an identity stamp (`op: stamp`) · `revoke` to DRAINING then
+REVOKED · `end` to COMPLETING or COMPLETED (`op: complete`), an idle cone
+joining COMPLETED (`op: join`), or EXPIRED (`op: expire`) · `admission` key
+gate), `lease_id`, `parent_lease_id`, `epoch`, `state`, `spec_id`, `prev_hash`,
+`payload_sha256`, plus `payload` (canonical JSON: campaign_id, envelope,
+policy_digest, egress, axis, cred_ref, principal_*, expiry and `ttl_sec` on
+mint/hop, and a subagent's `subagent_depth` on its hop; grant digests on
+admission), `record` (the exact L4Record bytes) and
+`head` (`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the
+STATE change. The per-call `renew` that fences an admit changes nothing and
+writes nothing here. An admitted call slides its root's expiry (and its own,
+for a child) and is not recorded here either: its `axis.toolcall.intent`
+carries `expiry: {root_lease_id, root, lease, log_seq}`, `log_seq` being the
+last `seq` before it. Publish grants are `admission` records at mint
+(`grant.mint`) and apply (`grant.apply`). `shared/authority_log.vectors.json`
+pins the bytes.
+
+On first open an existing ledger's leases and grants are recorded once as the
+starting snapshot (`op: adopt`, with `legacy_authority_head`, the tip of the
+older `authority_history` chain). A later open whose start marker is gone, or
+whose log is empty under existing leases or grants, is broken, not re-adopted;
+a started ledger that has minted nothing yet is simply empty. `authority_history` is still
+written for its readers; checkpoints cover `authority_log`.
+
+**STATE vs log.** The lease authority replays the log and compares every row
+it acts on (lease and parent: epoch, state, parent, campaign_id, envelope,
+policy_digest, egress, axis, cred_ref, subagent_depth, principal_*, expiry). The expiry it
+expects is the latest of the log's (mint, touch) and the intents' for that
+lease, ordered by `(log seq, event id)`. A row that disagrees refuses
+(`block_reason=ledger_state_mismatch`). A grant row whose fixed columns or apply
+outcome disagree reads as absent, so nothing publishes on it. At open,
+`sink.integrity()` reports every mismatch; production refuses to start on one.
+
+**Checkpoints** (`ledger_checkpoints`, `shared/ledger_checkpoint.js`).
+`authority_log` (record bytes by seq), `events` (stored `data` by id) and
+`device_samples` (stored `data` by id) are RFC 9162 Merkle trees. A checkpoint
+is canonical JSON `{v, kind:"gas.ledger.checkpoint", ledger_id, seq, time,
+reason, prev, logs:{authority:{size,root,head}, events:{size,root},
+device_samples:{size,root}}, key_id, alg:"ecdsa-p256-sha256"}`, signed with the
+TPM key (`LEDGER_SIGNER=tpm`). One per interval when anything changed, a
+heartbeat when idle, and at start, stop and suspend (SIGUSR2). Each goes to the
+witness with a consistency proof from the last one the witness accepted.
+`merkle_tiles` / `merkle_state` cache subtree hashes; a rolling audit re-reads
+rows against them. `ledger_meta.ledger_id` is the id IT enrolls.
+
+**Witness** (`stack/witness/`). Off the desk, hashes only. It accepts a
+checkpoint only from a key IT enrolled for that ledger, and only if every log
+extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
+`revoked_key`, `bad_signature`, `malformed`, `fork`, `prev_mismatch`,
+`rollback`, `inconsistent`, `self_reported`, `silence`.
+
+**Events** (all `axis.ledger.*`, no row content):
+
+| Event | When |
+|-------|------|
+| `axis.ledger.state_mismatch` | A lease or grant row disagrees with the authority log: `lease_id` or `command_id`, `field`, `row_value`, `log_value` |
+| `axis.ledger.integrity` | Start found problems: `problems[]` (row counts vs tree, checkpoint chain, rollback, fork, a witness holding nothing for a ledger it acknowledged; in production also a witness that could not vouch for the ledger) |
+| `axis.ledger.rollback_override` | Started despite those, with `LEDGER_ROLLBACK_OVERRIDE`: `reason`, `problems[]` |
+| `axis.ledger.audit_failed` | The rolling audit found a row that differs from what was checkpointed: `log`, `leaf`, `row_key`, `problem` (also self-reported to the witness; held and resent while the witness is unreachable) |
+| `axis.ledger.witness_refused` | The witness refused a checkpoint: `seq`, `alarm`, `detail`. Submission stops until restart |
+| `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint: `error`. Production then refuses to start unless `LEDGER_ROLLBACK_OVERRIDE` names a reason |
+| `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE`: `seq`. At start, production then refuses as above |
+| `axis.gateway.layout` | A gateway started as a program: `layout` (`system` or `user`), `uid`, `code_root`. `user` is a run the desk user could change (`shared/gas_layout.js`) |
+
+**Who can write it.** Under `GAS_LAYOUT=system` (the default; the installed
+services) the ledger belongs to the broker's account (`gas-broker`, mode 0600
+in a 0700 directory) and the code, Node and policies to root, so a process
+running as the desk user cannot open or change any of it, and the gateway's
+account (`gas`) reaches it only through the broker's gateway socket, whose
+group holds `gas` and the broker alone. Readers get
+`LEDGER_SNAPSHOT_DIR/audit.db`, a consistent copy in rollback-journal mode
+written after a checkpoint at most once per `LEDGER_SNAPSHOT_INTERVAL_MS` and
+after every stop. A ledger moved to a new writer (`promote_ledger.sh`, freeze
+§8.6) leaves a tombstone at its old path; a sink refuses to open it and its
+writer (the broker, or a gateway on its own ledger) refuses to start on it.
+That writer runs the STATE check at open and the checkpoints; a gateway with
+`GAS_BROKER_SOCKET` runs neither, and the broker cannot be asked by a client
+to write an `axis.ledger.*` event.
+
+What this does not cover yet: rows written since the last checkpoint that left
+the desk, a live writer recording false history going forward (writer ≠ signer,
+freeze rung 4), and root on the desk (the witness catches what root rewrites).
 
 ---
 

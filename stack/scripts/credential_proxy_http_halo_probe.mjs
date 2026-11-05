@@ -38,7 +38,7 @@ function fail(msg) {
 
 function spawnProxy(env) {
   const child = spawn(process.execPath, [join(STACK, "scripts/credential_proxy_server.mjs")], {
-    env: { PATH: process.env.PATH, ...env },
+    env: { PATH: process.env.PATH, GAS_LAYOUT: "user", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   return new Promise((resolveReady, reject) => {

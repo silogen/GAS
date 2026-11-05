@@ -41,6 +41,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.lease_completed, "lease_completed");
   assert.equal(BLOCK_REASON.lease_completing, "lease_completing");
   assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
+  assert.equal(BLOCK_REASON.ledger_state_mismatch, "ledger_state_mismatch");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
     "conflicting_intent",
@@ -54,6 +55,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "lease_completing",
     "lease_expired",
     "lease_revoked",
+    "ledger_state_mismatch",
     "policy",
     "publish_content",
     "publish_mismatch",
@@ -88,6 +90,16 @@ test("stripStandingIntentFlags removes AXIS_NEW_WORK and AXIS_COMPLETE", () => {
   assert.equal(env.AXIS_COMPLETE, undefined);
   assert.equal(env.AXIS_LEASE_ID, "L1");
   assert.deepEqual(stripStandingIntentFlags({}), []);
+});
+
+test("ledger_state_mismatch blocks as an infra bail, after audit_unavailable and before lease reasons", () => {
+  const mismatch = planAdmission({ sinkOk: true, auditRequired: true, ledgerStateMismatch: true, leaseRevoked: true, policyWouldDeny: true });
+  assert.equal(mismatch.run, false);
+  assert.equal(mismatch.block_reason, BLOCK_REASON.ledger_state_mismatch);
+  assert.equal(mismatch.policyAdmission.decision, "admit");
+  assert.equal(mismatch.policyAdmission.reason, "ledger_state_mismatch");
+  const down = planAdmission({ sinkOk: false, auditRequired: true, ledgerStateMismatch: true });
+  assert.equal(down.block_reason, BLOCK_REASON.audit_unavailable);
 });
 
 test("auditRequired is opt-in", () => {
