@@ -8,66 +8,11 @@ import { writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deflateRawSync } from "node:zlib";
 
+import { zip } from "./test_fixtures.js";
 import { inspectWheel, parseWheelFilename, wheelScore } from "./wheel.js";
 
 const GUEST = { version: [3, 12, 3], machine: "x86_64", glibc: [2, 39] };
-
-/** A minimal zip (CRC fields left 0: the reader does not check them), optionally zip64. */
-function zip(files, { zip64 = false } = {}) {
-  const parts = [];
-  const central = [];
-  let offset = 0;
-  for (const [name, content, method = 8] of files) {
-    const data = Buffer.from(content);
-    const body = method === 8 ? deflateRawSync(data) : data;
-    const nameBytes = Buffer.from(name);
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(body.length, 18);
-    local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(nameBytes.length, 26);
-    parts.push(local, nameBytes, body);
-    const entry = Buffer.alloc(46);
-    entry.writeUInt32LE(0x02014b50, 0);
-    entry.writeUInt16LE(20, 4);
-    entry.writeUInt16LE(20, 6);
-    entry.writeUInt16LE(method, 10);
-    entry.writeUInt32LE(body.length, 20);
-    entry.writeUInt32LE(data.length, 24);
-    entry.writeUInt16LE(nameBytes.length, 28);
-    entry.writeUInt32LE(offset, 42);
-    central.push(entry, nameBytes);
-    offset += 30 + nameBytes.length + body.length;
-  }
-  const cd = Buffer.concat(central);
-  parts.push(cd);
-  if (zip64) {
-    const record = Buffer.alloc(56);
-    record.writeUInt32LE(0x06064b50, 0);
-    record.writeBigUInt64LE(44n, 4);
-    record.writeBigUInt64LE(BigInt(files.length), 24);
-    record.writeBigUInt64LE(BigInt(files.length), 32);
-    record.writeBigUInt64LE(BigInt(cd.length), 40);
-    record.writeBigUInt64LE(BigInt(offset), 48);
-    const locator = Buffer.alloc(20);
-    locator.writeUInt32LE(0x07064b50, 0);
-    locator.writeBigUInt64LE(BigInt(offset + cd.length), 8);
-    locator.writeUInt32LE(1, 16);
-    parts.push(record, locator);
-  }
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(zip64 ? 0xffff : files.length, 8);
-  end.writeUInt16LE(zip64 ? 0xffff : files.length, 10);
-  end.writeUInt32LE(zip64 ? 0xffffffff : cd.length, 12);
-  end.writeUInt32LE(zip64 ? 0xffffffff : offset, 16);
-  parts.push(end);
-  return Buffer.concat(parts);
-}
 
 test("wheel filenames, scored for the session sandbox's interpreter", () => {
   const score = (f) => wheelScore(parseWheelFilename(f), GUEST);
@@ -76,6 +21,7 @@ test("wheel filenames, scored for the session sandbox's interpreter", () => {
       score("charset_normalizer-3.5.2-py3-none-any.whl"),
   );
   assert.ok(score("cryptography-46.0.0-cp311-abi3-manylinux_2_34_x86_64.whl") > 0);
+  assert.ok(score("torch-2.5.1+rocm6.2-cp312-cp312-linux_x86_64.whl") > 0, "a local version, on the generic Linux tag");
   assert.equal(score("six-1.17.0-py2.py3-none-any.whl"), 11);
   for (const f of [
     "numpy-2.3.0-cp313-cp313-manylinux_2_28_x86_64.whl",
