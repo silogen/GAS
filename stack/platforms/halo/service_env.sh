@@ -68,6 +68,9 @@ gateway_env(){
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
   echo "AXIS_USER=$DESK_USER"
+  echo "GATEWAY_SESSION_DOOR=/run/gas-session/door.sock"
+  echo "GATEWAY_SESSION_DOOR_GID=$(gid_of gas-session)"
+  echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
   # Only places the wallet and state tree: the ledger is the broker's.
   echo "AUDIT_DB=$VAR/audit.db"
   echo "GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock"
