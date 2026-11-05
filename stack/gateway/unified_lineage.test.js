@@ -36,7 +36,7 @@ async function withGateway(fn, { commands = [] } = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "lineage-1",
     AXIS_USER: "alice",
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: api.url,

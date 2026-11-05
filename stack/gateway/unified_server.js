@@ -201,7 +201,7 @@ export function createUnifiedGateway({
   // only asked about each command and text (shared/admission/session.js).
   const dcSession = createDefenseClawSession(env, {
     sessionId: identity.session,
-    pairing: admission.name === "defenseclaw",
+    pairing: admission.name.split(",").includes("defenseclaw"),
     rootOf: () => boundLineage()?.campaign_id ?? null,
     parentOf: () => boundLineage()?.parent_session ?? null,
     sessionTraceOf: () => identity.sessionTrace ?? null,
