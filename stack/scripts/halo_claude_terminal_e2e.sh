@@ -23,9 +23,12 @@
 # its run call in the VM, recorded in the ledger; a detach leaves it running,
 # and the next attach gets its screen again. It also records what Claude Code's
 # bash mode (`!id`, typed by a person) does on this launch: a command run in
-# the VM as the harness's uid outside the gateway, or none. Its onboarding is seeded, so no
-# first-run screen waits for an answer; SEED_CONFIG=0 starts it without, and
-# the drive answers the first-run screens it knows.
+# the VM as the harness's uid outside the gateway, or none; and whether it goes
+# through CLAUDE_CODE_SHELL_PREFIX, with the process that started the prefix
+# (parent=, a shell or Claude Code) and the _ it was given (env_=: the
+# prefix's own path when a shell ran it). Its onboarding is seeded, so no
+# first-run screen waits for an answer; SEED_CONFIG=0 starts it without (and
+# without the prefix), and the drive answers the first-run screens it knows.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_terminal_e2e: PASS" at the end.
 set -uo pipefail
@@ -257,8 +260,18 @@ seed = json.dumps({
 })
 # Claude Code reads it beside CLAUDE_CONFIG_DIR's settings, or in HOME without one.
 write = "printf '%s' '" + seed + "' > "
+# CLAUDE_CODE_SHELL_PREFIX: a script that prints which process started it
+# (parent=) and the _ it was given (env_=; a shell sets _ to the program it
+# runs), then runs the command.
+prefix = ["#!/bin/sh",
+          'printf "GAS-PREFIX parent=%s env_=%s\\n" "$(cat /proc/$PPID/comm)"'
+          ' "$(tr "\\000" "\\n" < /proc/$$/environ | sed -n "s/^_=//p")" >&2',
+          'exec /bin/sh -c "$*"']
+probe = ("printf '%s\\n' " + " ".join("'" + line + "'" for line in prefix)
+         + " > \"$HOME/.gas-shell-prefix\" && chmod 700 \"$HOME/.gas-shell-prefix\" && "
+         + "export CLAUDE_CODE_SHELL_PREFIX=\"$HOME/.gas-shell-prefix\" && ")
 script = ("mkdir -p \"$CLAUDE_CONFIG_DIR\" && " + write + "\"$CLAUDE_CONFIG_DIR/.claude.json\" && "
-          + write + "\"$HOME/.claude.json\" && exec \"$@\"")
+          + write + "\"$HOME/.claude.json\" && " + probe + "exec \"$@\"")
 print(json.dumps(["/bin/sh", "-c", script, "claude"] + argv))
 EOF
 )"
@@ -330,11 +343,20 @@ print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [
   {"exit": 0, "timeout": 20}
 ]
 EOF
-    if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1; then
-      ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' "$D/t2c.bin" | head -1)"
-      echo "  bash mode: \"!id\" ran in the session VM as $ran; gateway run calls for it: $(gateway_id_calls)"
+    t2c_ok=0
+    "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1 && t2c_ok=1
+    if [ "${SEED_CONFIG:-1}" = 0 ]; then
+      via="CLAUDE_CODE_SHELL_PREFIX not set (SEED_CONFIG=0)"
     else
-      echo "  bash mode: \"!id\" printed no uid in 30 s: Claude Code did not run it ($D/t2c.drive)"
+      via="$(grep -aoE 'GAS-PREFIX parent=[^[:space:][:cntrl:]]* env_=[^[:space:][:cntrl:]]*' "$D/t2c.bin" | head -1)"
+      via="${via:+through CLAUDE_CODE_SHELL_PREFIX, ${via#GAS-PREFIX }}"
+      via="${via:-not through CLAUDE_CODE_SHELL_PREFIX}"
+    fi
+    if [ "$t2c_ok" = 1 ]; then
+      ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' "$D/t2c.bin" | head -1)"
+      echo "  bash mode: \"!id\" ran in the session VM as $ran, $via; gateway run calls for it: $(gateway_id_calls)"
+    else
+      echo "  bash mode: \"!id\" printed no uid in 30 s: Claude Code did not run it, $via ($D/t2c.drive)"
     fi
     T2_SANDBOX="$(grep -oE 'terminal in sbx-[0-9a-f]+' <<<"$on_tty" | sed 's/^terminal in //')"
     if python3 - "$T2_SANDBOX" "$D/t2.bin" "$D/t2b.bin" "$D/t2c.bin" <<'EOF'

@@ -279,6 +279,12 @@ the jail.
   A developer whose uid differs (installed services) cannot attach directly.
   A client that attaches late gets the harness's modes and a redraw, not its
   scrollback.
+- On a terminal, a person can type a command after `!` in Claude Code's
+  interface, and Claude Code runs it itself, without the model: in the VM as
+  the harness's uid, outside the gateway, with no lease, receipt or ledger
+  row. It reaches nothing the harness can't. `GAS_PROFILE=production` refuses
+  `HARNESS_TTY=1` until the harness's uid can start no other process in the
+  guest.
 - Per-call limits need a cgroup v2 the runner can write. The Firecracker guest
   has one; the container backend mounts it read-only, so there a call that
   carries limits is refused, and a platform with lease limits needs the
@@ -329,7 +335,8 @@ command runs changes.
   `startHarness` is held to the same: the gateway asks the broker for a
   harness receipt (`commitHarnessStart`, under the session's live lease) and
   the helper redeems it (`harness.redeem`) against the sha256 of the argv,
-  env, cwd and MCP config it is about to start (`harness_digest`). Without
+  env, cwd and MCP config it is about to start, and of whether it starts on
+  a terminal, not the terminal's size (`harness_digest`). Without
   `broker`, execs and harness starts need no receipt
   (`platforms/halo/install_broker.sh`).
 - **Per session.** One VM per agent session, booted on its first admitted

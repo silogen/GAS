@@ -380,6 +380,7 @@ impl Helper {
                 &spec.env,
                 spec.cwd.as_deref(),
                 spec.mcp_json.as_deref(),
+                spec.tty.is_some(),
             );
             let redeem = RedeemHarness {
                 command_id: receipt,

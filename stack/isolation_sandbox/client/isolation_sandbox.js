@@ -19,10 +19,11 @@ export const CONTROL_PROTOCOL_VERSION = 1;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 /** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
- *  as `startHarness` sends them. Each field is length-prefixed, so no two
- *  specs share a digest. The helper computes the same (broker.rs
+ *  as `startHarness` sends them, and whether it runs on a terminal, not the
+ *  terminal's size, which changes while it runs. Each field is length-prefixed,
+ *  so no two specs share a digest. The helper computes the same (broker.rs
  *  `harness_digest`) and the broker matches the two. */
-export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
+export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty } = {}) {
   const fields = ["harness-v1", String(argv.length), ...argv];
   const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   fields.push(String(keys.length));
@@ -31,6 +32,7 @@ export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
     if (part) fields.push("1", String(part));
     else fields.push("0");
   }
+  if (tty) fields.push("tty");
   const hash = createHash("sha256");
   for (const field of fields) {
     const bytes = Buffer.from(field, "utf8");

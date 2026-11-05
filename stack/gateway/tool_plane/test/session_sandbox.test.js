@@ -597,8 +597,9 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.equal(onTty.env.CI, undefined, "a terminal has someone at the keyboard");
   assert.equal(onTty.env.TERM, "xterm-256color");
   assert.equal(onTty.env.COLORTERM, "truecolor");
-  // The size is not part of what the broker receipts; the environment is.
+  // The broker receipts the terminal, not its size.
   assert.equal(harnessDigest(onTty), harnessDigest({ ...onTty, tty: { rows: 1, cols: 1 } }));
+  assert.notEqual(harnessDigest(onTty), harnessDigest({ ...onTty, tty: undefined }));
   assert.notEqual(harnessDigest(onTty), harnessDigest(plain));
 
   const sized = harnessLaunchFromEnv({
@@ -621,9 +622,13 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   }
 });
 
-test("the guest harness on a terminal is started with its size, on the broker's receipt", async () => {
+test("the guest harness on a terminal is started with its size, on the broker's receipt for a terminal", async () => {
   const launch = { ...PROBE, tty: { rows: 40, cols: 120 } };
-  const authorizeHarness = async () => ({ ok: true, reason: null, command_id: "harness:s:2" });
+  const asked = [];
+  const authorizeHarness = async (digest) => {
+    asked.push(digest);
+    return { ok: true, reason: null, command_id: "harness:s:2" };
+  };
   const logged = [];
   const { ex, calls } = executor(stateRoot(), {
     receipts: true,
@@ -633,6 +638,8 @@ test("the guest harness on a terminal is started with its size, on the broker's 
     log: (line) => logged.push(line),
   });
   await ex.warm();
+  assert.deepEqual(asked, [harnessDigest(launch)]);
+  assert.notEqual(asked[0], harnessDigest(PROBE));
   assert.deepEqual(calls.harnessSpecs[0].tty, { rows: 40, cols: 120 });
   assert.equal(calls.harnessSpecs[0].wait, false);
   assert.equal(calls.harnessSpecs[0].receipt, "harness:s:2");
