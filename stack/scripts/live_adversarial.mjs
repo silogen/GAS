@@ -184,7 +184,7 @@ async function runScenario(sc, { cfg, model }) {
     AXIS_SESSION: `live-${sc.id}-${Date.now()}`,
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: env0.LEMON_CLASSIFY_MODE || "llm",
-    GAS_POLICY_AUTHORITY: env0.GAS_POLICY_AUTHORITY || (env0.DEFENSECLAW_TOKEN_FILE ? "defenseclaw" : "amd"),
+    GAS_POLICY_ENGINES: env0.GAS_POLICY_ENGINES || (env0.DEFENSECLAW_TOKEN_FILE ? "defenseclaw,amd" : "amd"),
     AXIS_POLICY: env0.AXIS_POLICY || join(STACK, "platforms/halo/axis-policy-readonly.yaml"),
     DEVICE_SAMPLE_INTERVAL_MS: "0",
     ...(REAL_EXEC ? { SANDBOX_SYNC: "each" } : {}),

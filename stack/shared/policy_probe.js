@@ -61,20 +61,35 @@ export function catalogRoles(catalog) {
 
 /**
  * Probe each envelope policy, then each of `roles` ({ envelope, axis }).
- * `exec(command, { cwd, policyPath, lease, tmp, envelope })` runs one command
- * the way the gateway runs a lease's call and resolves to a result with
- * `code`, `stdout` and `stderr`. Returns one { name, envelope, axis, leaseId,
- * ok, findings, policyDigest, exit, detail } per target.
+ * `exec(command, { cwd, policyPath, lease, tmp, envelope, receipt })` runs one
+ * command the way the gateway runs a lease's call and resolves to a result
+ * with `code`, `stdout` and `stderr`. With `admit(targets)` (the broker's
+ * commitPolicyProbe), each target whose policy verifies runs under the lease
+ * and receipt admit returned for it, in order, for a helper that redeems
+ * receipts. Returns one { name, envelope, axis, leaseId, ok, findings,
+ * policyDigest, exit, detail } per target.
  */
-export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port, roles = [] }) {
+export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port, roles = [], admit = null }) {
   const targets = [...Object.values(ENVELOPE).map((envelope) => ({ envelope, axis: [] })), ...roles];
-  const results = [];
-  for (const { envelope, axis } of targets) {
-    const name = [envelope, ...axis].join("+");
-    const leaseId = `policy-probe-${[envelope, ...axis].join("-").toLowerCase()}`;
+  const plan = targets.map(({ envelope, axis }) => {
     const sel = selectPolicyForLease({ envelope, axis }, env);
-    if (!sel.verified || sel.envelope !== envelope) {
-      const reason = sel.reason.startsWith("capabilities_") ? sel.reason : `pin_${sel.reason}`;
+    const verified = sel.verified && sel.envelope === envelope;
+    const reason = verified ? null : sel.reason.startsWith("capabilities_") ? sel.reason : `pin_${sel.reason}`;
+    return { name: [envelope, ...axis].join("+"), envelope, axis, sel, reason };
+  });
+  const runnable = plan.filter((p) => !p.reason);
+  let granted = null;
+  if (admit && runnable.length) {
+    const admitted = await admit(runnable.map(({ envelope, axis }) => ({ envelope, axis })));
+    if (admitted?.ok) granted = admitted.leases;
+    else for (const p of runnable) p.reason = `not_admitted: ${admitted?.reason ?? "broker_unavailable"}`;
+  }
+  const results = [];
+  let next = 0;
+  for (const { name, envelope, axis, sel, reason } of plan) {
+    const grant = !reason && granted ? granted[next++] : null;
+    const leaseId = grant?.lease_id ?? `policy-probe-${[envelope, ...axis].join("-").toLowerCase()}`;
+    if (reason) {
       results.push({ name, envelope, axis, leaseId, ok: false, findings: [reason], policyDigest: null, exit: null, detail: "" });
       continue;
     }
@@ -85,6 +100,7 @@ export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec
       lease: { lease_id: leaseId },
       tmp: tmpPath(stateRoot, leaseId),
       envelope,
+      receipt: grant ? { command_id: grant.command_id } : null,
     });
     const findings = probeFindings(envelope, result?.stdout);
     const detail = String(result?.stderr || "").trim().split("\n").pop().slice(0, 200);

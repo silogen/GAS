@@ -9,7 +9,7 @@ use sandbox_protocol::{
     ControlResponse, ControlResult, CONTROL_PROTOCOL_VERSION,
 };
 use tokio::{
-    io::BufReader,
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     time::timeout,
 };
@@ -18,6 +18,7 @@ use crate::{Helper, HelperError};
 
 const MAX_CONTROL_REQUEST: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn bind_control_socket(helper: &Helper) -> Result<UnixListener, HelperError> {
     let path = &helper.config().control_socket;
@@ -27,7 +28,13 @@ pub fn bind_control_socket(helper: &Helper) -> Result<UnixListener, HelperError>
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)
         .map_err(|error| HelperError::Config(format!("bind {}: {error}", path.display())))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    let group = helper.config().control_socket_group;
+    if let Some(gid) = group {
+        std::os::unix::fs::chown(path, None, Some(gid))
+            .map_err(|error| HelperError::Config(format!("control socket group {gid}: {error}")))?;
+    }
+    let mode = if group.is_some() { 0o660 } else { 0o600 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .map_err(|error| HelperError::Config(error.to_string()))?;
     Ok(listener)
 }
@@ -60,42 +67,124 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
     // The caller is whoever the kernel says is on the other end of the socket.
     let caller = stream.peer_cred()?.uid();
     let mut stream = BufReader::new(stream);
-    let response = if helper.config().uid_allowed(caller) {
-        match timeout(
-            REQUEST_READ_TIMEOUT,
-            read_json_line(&mut stream, MAX_CONTROL_REQUEST),
-        )
-        .await
-        {
-            Ok(Ok(line)) => match serde_json::from_slice::<ControlRequest>(&line) {
-                Ok(request) => dispatch(helper, caller, request).await,
-                Err(error) => {
-                    ControlResponse::error(ControlErrorKind::InvalidRequest, error.to_string())
-                }
-            },
-            Ok(Err(error)) => {
-                ControlResponse::error(ControlErrorKind::InvalidRequest, error.to_string())
-            }
-            Err(_) => {
-                ControlResponse::error(ControlErrorKind::InvalidRequest, "request read timed out")
-            }
-        }
-    } else {
+    if !helper.config().uid_allowed(caller) {
         tracing::warn!(
             uid = caller,
             "rejected control connection from disallowed uid"
         );
-        ControlResponse::error(ControlErrorKind::Rejected, "caller uid is not allowed")
+        let response =
+            ControlResponse::error(ControlErrorKind::Rejected, "caller uid is not allowed");
+        return write_json_line(&mut stream, &response).await;
+    }
+    let request = match timeout(
+        REQUEST_READ_TIMEOUT,
+        read_json_line(&mut stream, MAX_CONTROL_REQUEST),
+    )
+    .await
+    {
+        Ok(Ok(line)) => {
+            serde_json::from_slice::<ControlRequest>(&line).map_err(|error| error.to_string())
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("request read timed out".to_owned()),
     };
-    write_json_line(&mut stream, &response).await
+    let request = match request {
+        Ok(request) => request,
+        Err(message) => {
+            let response = ControlResponse::error(ControlErrorKind::InvalidRequest, message);
+            return write_json_line(&mut stream, &response).await;
+        }
+    };
+    if let Some(response) = version_error(&request) {
+        return write_json_line(&mut stream, &response).await;
+    }
+    match request.op {
+        ControlOperation::ImportArchive { sandbox_id, dest } => {
+            let limit = helper.config().max_export_bytes;
+            let result = match read_archive(&mut stream, limit).await {
+                Ok(archive) => helper
+                    .import_archive(caller, &sandbox_id, &dest, &archive)
+                    .await
+                    .map(|bytes| ControlResult::ImportedArchive { bytes }),
+                Err(error) => Err(error),
+            };
+            write_json_line(&mut stream, &respond(result)).await
+        }
+        ControlOperation::FetchArchive { sandbox_id, path } => {
+            match helper.fetch_path(caller, &sandbox_id, &path).await {
+                Ok(archive) => {
+                    let header = ControlResponse::ok(ControlResult::Archive {
+                        bytes: archive.len() as u64,
+                    });
+                    write_json_line(&mut stream, &header).await?;
+                    stream.get_mut().write_all(&archive).await
+                }
+                Err(error) => write_json_line(&mut stream, &respond(Err(error))).await,
+            }
+        }
+        op => {
+            let response = dispatch(
+                helper,
+                caller,
+                ControlRequest {
+                    version: request.version,
+                    op,
+                },
+            )
+            .await;
+            write_json_line(&mut stream, &response).await
+        }
+    }
+}
+
+/// The tar after an `import_archive` request line: everything up to the
+/// caller's end of writing, at most `limit` bytes.
+async fn read_archive(
+    stream: &mut BufReader<UnixStream>,
+    limit: u64,
+) -> Result<Vec<u8>, HelperError> {
+    let mut archive = Vec::new();
+    let read = timeout(
+        ARCHIVE_TIMEOUT,
+        stream
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut archive),
+    )
+    .await;
+    match read {
+        Ok(Ok(_)) if archive.len() as u64 > limit => Err(HelperError::Rejected(format!(
+            "import exceeds {limit} bytes"
+        ))),
+        Ok(Ok(_)) => Ok(archive),
+        Ok(Err(error)) => Err(HelperError::InvalidRequest(format!(
+            "import archive: {error}"
+        ))),
+        Err(_) => Err(HelperError::InvalidRequest(
+            "import archive read timed out".into(),
+        )),
+    }
+}
+
+/// The answer to a request in another protocol version, if it is one.
+fn version_error(request: &ControlRequest) -> Option<ControlResponse> {
+    (request.version != CONTROL_PROTOCOL_VERSION).then(|| {
+        ControlResponse::error(
+            ControlErrorKind::UnsupportedVersion,
+            format!("expected version {CONTROL_PROTOCOL_VERSION}"),
+        )
+    })
+}
+
+fn respond(result: Result<ControlResult, HelperError>) -> ControlResponse {
+    match result {
+        Ok(body) => ControlResponse::ok(body),
+        Err(error) => ControlResponse::error(error.kind(), error.to_string()),
+    }
 }
 
 pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> ControlResponse {
-    if request.version != CONTROL_PROTOCOL_VERSION {
-        return ControlResponse::error(
-            ControlErrorKind::UnsupportedVersion,
-            format!("expected version {CONTROL_PROTOCOL_VERSION}"),
-        );
+    if let Some(response) = version_error(&request) {
+        return response;
     }
     let result = match request.op {
         ControlOperation::Create { spec } => helper
@@ -126,6 +215,9 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             .sync_back(caller, &sandbox_id, keep, path)
             .await
             .map(|export| ControlResult::Synced { export }),
+        ControlOperation::ImportArchive { .. } | ControlOperation::FetchArchive { .. } => Err(
+            HelperError::InvalidRequest("archive operations stream over the control socket".into()),
+        ),
         ControlOperation::Destroy { sandbox_id } => helper
             .destroy(caller, &sandbox_id)
             .await
@@ -134,8 +226,5 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             handles: helper.list(caller).await,
         }),
     };
-    match result {
-        Ok(body) => ControlResponse::ok(body),
-        Err(error) => ControlResponse::error(error.kind(), error.to_string()),
-    }
+    respond(result)
 }

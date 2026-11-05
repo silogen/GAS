@@ -23,7 +23,10 @@
 #   AXIS_POLICY_DIR       platforms/halo   dir holding the 3 envelope policies + pins
 #   AXIS_POLICY           <policy_dir>/axis-policy-readonly.yaml   pinned at start; tool
 #                                          calls run under their lease's envelope policy
-#   AUDIT_DB              ./audit.db       shared SQLite ledger
+#   AUDIT_DB              ./audit.db       shared SQLite ledger; with GAS_BROKER_SOCKET the
+#                                          broker writes the ledger and this only places the
+#                                          wallet, state tree and logs beside it
+#   GAS_BROKER_SOCKET     (unset)          the broker's gateway socket (broker/brokerd.mjs)
 #   GATEWAY_LOG           <AUDIT_DB>.log   the gateway's own log lines, for debugging it;
 #                                          also on stderr (redacted, capped at 10 MB + .1;
 #                                          no lease reads it); off: stderr only
@@ -36,35 +39,49 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
-#                                          GAS_POLICY_AUTHORITY=none, GAS_INGRESS=off and
+#                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off and
 #                                          GAS_LEASE_LIMITS=off; require catalog pin +
 #                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
 #   GAS_LEASE_LIMITS      on               each lease runs in its own cgroup with its
 #                                          envelope's limits (platforms/halo/lease-limits.yaml);
 #                                          the gateway refuses to start where it cannot make
 #                                          them. off: no limits (dev only)
-#   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
+#   GAS_POLICY_ENGINES    defenseclaw,amd  which engines judge each command, the strictest
+#                                          verdict deciding: defenseclaw, amd, both, or none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
+#   DEFENSECLAW_SESSION   on with consult  on: also report the session to DefenseClaw (start,
+#                                          turns, each run's outcome, end), so its chains and
+#                                          correlation can fire and its judge has the user's
+#                                          request; needs DEFENSECLAW_CONSULT=enforce, and is on
+#                                          by default with it; off: per-command checks only
 #   GAS_INGRESS           off (production on)  on: screen each tool result before the
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, session_info, submit_plan,
-#                                          ask_user, permission) and the harness's
-#                                          TodoWrite, AskUserQuestion, EnterPlanMode,
-#                                          ExitPlanMode: results trusted as the user's side
+#   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, delegate, session_info,
+#                                          submit_plan, ask_user, permission) and the
+#                                          harness's TodoWrite, AskUserQuestion,
+#                                          EnterPlanMode, ExitPlanMode: results trusted
+#                                          as the user's side
 #   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;
 #                                          a plan approved through the approver mints the
 #                                          turn's execution lease, bound to its digest
 #   GAS_PLAN_FIRST        off              on: also start every turn ReadOnly, whatever
 #                                          it was classified as (implies GAS_PLANNING)
 #   GAS_PLANS_DIR         <AUDIT_DB>.plans  where plans are kept under their digests
+#   GAS_DELEGATE          off              on: serve delegate, a governed subagent per call on a
+#                                          lease minted under the turn (gateway/subagent.js)
+#   GAS_DELEGATE_HARNESS  scripts/subagent_claude.sh   what a subagent runs in; prints its answer
+#   GAS_DELEGATE_TIMEOUT_MS  600000        a subagent is stopped and revoked after this
 #   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
 #                                          agent: definitions screened, calls checked; a
-#                                          tainted session calls only trusted ones
+#                                          tainted session calls only trusted ones; a stdio
+#                                          one runs contained, through the launcher
+#   GAS_MCP_LAUNCHER_SOCKET / GAS_MCP_LAUNCHER_TOKEN_FILE   the outside MCP launcher
+#                                          (root; platforms/halo/install_mcp_launcher.sh)
 #   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
 #                                          tool the gateway does not serve.
 #                                          strip-all: only the gateway's tools and the
@@ -86,6 +103,20 @@
 #   UPSTREAM_TIMEOUT_MS   (Node: 300000)   upstream idle timeout; raise it (0 = none)
 #                                          for a CPU-only local model whose prefill
 #                                          outlasts 5 min (needs optional `undici`)
+#   LEDGER_SIGNER         (unset)          tpm | software: sign ledger checkpoints (production: tpm)
+#   LEDGER_TPM_HANDLE / LEDGER_TPM_AUTH_FILE / LEDGER_TPM_PUBKEY_FILE
+#                                          the key platforms/halo/install_ledger_key.sh made
+#   LEDGER_SIGNING_KEY_FILE                P-256 PEM for LEDGER_SIGNER=software (dev)
+#   LEDGER_WITNESS_URL    (unset)          the witness IT runs (witness/README.md)
+#   LEDGER_WITNESS_PUBKEY_FILE             witness public key; its cosignatures are checked
+#   LEDGER_CHECKPOINT_INTERVAL_MS 60000 / LEDGER_HEARTBEAT_MS 300000
+#   LEDGER_ROLLBACK_OVERRIDE  -            start despite a rollback/fork, or a witness that
+#                                          cannot vouch for the ledger (reason is recorded)
+#   LEDGER_SNAPSHOT_DIR   (unset)          read-only ledger copies for auditors, refreshed
+#                                          after checkpoints (LEDGER_SNAPSHOT_INTERVAL_MS 900000)
+#                                          LEDGER_* apply to whoever writes the ledger: this
+#                                          gateway on its own AUDIT_DB, or with GAS_BROKER_SOCKET
+#                                          the broker (broker/brokerd.mjs), and then not here
 #   GATEWAY_BIND          127.0.0.1        bind host (loopback-only by default)
 #   GATEWAY_CHANNEL       1 (with HARNESS_IN_VM)  unix HTTP + SCM_RIGHTS mint, no TCP
 #                                          :13400. Set 0 to keep TCP (older Halo e2e).
@@ -96,6 +127,13 @@
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
 #                                          mcp.json Authorization header
+#   GATEWAY_MCP_TOKEN_FILE -               the same token from a file (the service reads
+#                                          its systemd credential mcp-token instead)
+#   GAS_LAYOUT            system           system: refuse to start unless this is the
+#                                          installed services (install_service_accounts.sh),
+#                                          so the desk user cannot change code, policies or
+#                                          the ledger. user: run from this checkout, warned
+#                                          and recorded. Production refuses user.
 #
 # The /mcp tool endpoint is HARDENED (it is a network listener, unlike a stdio
 # pipe): loopback bind + bearer token + Origin validation (DNS-rebinding guard).

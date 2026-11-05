@@ -10,7 +10,8 @@ import { createHash } from "node:crypto";
 // admission.decision      = pre-exec policy object (admit | refuse | require_approval)
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
-//                           policy | audit_unavailable | guard_unavailable |
+//                           policy | audit_unavailable | ledger_state_mismatch |
+//                           guard_unavailable |
 //                           conflicting_intent | lease_revoked | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
 //                           resume_unresolved |
@@ -26,13 +27,16 @@ import { createHash } from "node:crypto";
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > guard_unavailable > conflicting_intent >
+//   audit_unavailable > ledger_state_mismatch > guard_unavailable > conflicting_intent >
 //   lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
+// ledger_state_mismatch is the same class: the lease row this call would act
+// on disagrees with the authority log (authority_log.js), so nothing it says
+// about revoked, epoch or envelope can be believed.
 //
 // Never emit decision=deny. Never emit decision=error (1.1 mixed field).
 // Skill load/promote (E8, not emitted) reuses admission.decision and
@@ -68,6 +72,7 @@ import { createHash } from "node:crypto";
 export const BLOCK_REASON = {
   policy: "policy",
   audit_unavailable: "audit_unavailable",
+  ledger_state_mismatch: "ledger_state_mismatch",
   guard_unavailable: "guard_unavailable",
   conflicting_intent: "conflicting_intent",
   lease_revoked: "lease_revoked",
@@ -84,6 +89,7 @@ export const BLOCK_REASON = {
   writer_lease_stale_epoch: "writer_lease_stale_epoch",
   egress_refused: "egress_refused",
   publish_mismatch: "publish_mismatch",
+  publish_content: "publish_content",
   export_escape: "export_escape",
   export_symlink: "export_symlink",
   export_too_many: "export_too_many",
@@ -303,6 +309,7 @@ function infraAdmission(reason, evidence = []) {
  *   conflictingIntent?: boolean,
  *   staleEpoch?: boolean,
  *   crossLeaseState?: boolean,
+ *   ledgerStateMismatch?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
  *   evidence?: Array<{kind: string, digest: string|null}>,
@@ -323,6 +330,7 @@ export function planAdmission({
   conflictingIntent = false,
   staleEpoch = false,
   crossLeaseState = false,
+  ledgerStateMismatch = false,
   policyDigest = null,
   approver = null,
   evidence = [],
@@ -336,6 +344,15 @@ export function planAdmission({
       outcome: "not_run",
       block_reason: BLOCK_REASON.audit_unavailable,
       policyAdmission: infraAdmission("audit_unavailable", evidence),
+    };
+  }
+  if (ledgerStateMismatch) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.ledger_state_mismatch,
+      policyAdmission: infraAdmission("ledger_state_mismatch", evidence),
     };
   }
   if (guardUnavailable) {

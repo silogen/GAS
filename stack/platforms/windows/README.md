@@ -103,6 +103,11 @@ managed device; enterprise policy may forbid virtualization.
   its pipes are yours. The agent's commands, in the VM, cannot reach them.
 - **Catalog file effects are off.** The file applier needs Linux `openat2`;
   on Windows those requests are refused with `file_effects_linux_only`.
+- **Outside stdio MCP servers are not contained.** On Linux each one in
+  `GAS_MCP_SERVERS` runs as its own account under AXIS; here there is no host
+  AXIS, so the gateway does not start one unless its entry says
+  `"contain": false`, and then it runs as you, beside the gateway, recorded as
+  uncontained. HTTP servers work as on Linux.
 - **The corporate proxy blocks the host tools.** On the AMD network, Zscaler
   cuts off the download of `gas-windows-host-<tag>.tar.gz` (unsigned `.exe`
   files) just before the end; `install` then reports a sha256 mismatch. Until

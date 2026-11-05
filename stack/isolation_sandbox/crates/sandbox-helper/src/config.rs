@@ -15,6 +15,10 @@ pub(crate) const SOCKET_PATH_MAX: usize = 107;
 #[serde(deny_unknown_fields)]
 pub struct HelperConfig {
     pub control_socket: PathBuf,
+    /// Group the control socket is opened to (0660), for a caller with
+    /// another uid; the helper must be a member. Unset: 0600, this uid only.
+    #[serde(default)]
+    pub control_socket_group: Option<u32>,
     /// Per-sandbox private directories (0700). Swept on startup.
     pub state_dir: PathBuf,
     /// Exports land in fresh subdirectories here, never in the source tree.

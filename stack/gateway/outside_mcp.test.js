@@ -22,8 +22,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { outsideServersFromEnv } from "./outside_mcp.js";
+import { MAX_RESULT_CHARS, createOutsideMcp, guardedFetch, outsideServersFromEnv } from "./outside_mcp.js";
+import { entryDigest } from "../shared/outside_containment.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
+import { startFakeMcpLauncher } from "../shared/testing/fake_mcp_launcher.js";
 import { startFakeRouter } from "../shared/testing/fake_router.js";
 
 const FAKE_SERVER = join(dirname(fileURLToPath(import.meta.url)), "../shared/testing/fake_mcp_server.mjs");
@@ -70,7 +72,9 @@ async function withOutside(fn, opts = {}) {
   }
 }
 
-async function runOutside(fn, { tools, changeAfter = 0, trusted = false, env: extra = {}, router: withRouter = false }, held) {
+// These run the stand-in beside the gateway ("contain": false); the contained
+// path is tested below with a stand-in launcher, and on Halo with the real one.
+async function runOutside(fn, { tools, changeAfter = 0, trusted = false, contain = false, env: extra = {}, router: withRouter = false }, held) {
   const { dir } = held;
   const dc = (held.dc = await startFakeDefenseClaw({ mode: "enforce" }));
   const tokenFile = join(dir, "dc.token");
@@ -84,7 +88,7 @@ async function runOutside(fn, { tools, changeAfter = 0, trusted = false, env: ex
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: `outside-${randomUUID().slice(0, 8)}`,
     AXIS_USER: "alice",
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: up.url,
@@ -108,6 +112,7 @@ async function runOutside(fn, { tools, changeAfter = 0, trusted = false, env: ex
           FAKE_MCP_CHANGE_AFTER: String(changeAfter),
         },
         trusted,
+        ...(contain === false ? { contain: false } : {}),
       },
     ]),
     ...(router ? { GAS_ROUTER_CHECKS: "on", SEMANTIC_ROUTER_URL: router.url } : {}),
@@ -141,6 +146,17 @@ async function runOutside(fn, { tools, changeAfter = 0, trusted = false, env: ex
   await fn({ gw, client, call, text, received, rows, post, dc, router, up });
 }
 
+test("an outside call's check names its turn to DefenseClaw as a traceparent", async () => {
+  await withOutside(async ({ call, rows, post, dc }) => {
+    await post({ messages: [{ role: "user", content: "how do I parse dates?" }] });
+    await call("qa__ask", { question: "How do I parse ISO 8601 dates in Python?" });
+    const [turn] = rows("llm.turn_classified");
+    const check = dc.requests.filter((r) => r.url === "/api/v1/inspect/tool").at(-1);
+    assert.equal(check.body.content, JSON.stringify({ question: "How do I parse ISO 8601 dates in Python?" }));
+    assert.equal(check.headers.traceparent?.split("-")[1], turn.trace_id);
+  });
+});
+
 test("outsideServersFromEnv: a JSON list, each with a name and a command or a url", () => {
   assert.deepEqual(outsideServersFromEnv({}), []);
   const [s] = outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"http://127.0.0.1:9000/mcp","trusted":true}]' });
@@ -148,6 +164,38 @@ test("outsideServersFromEnv: a JSON list, each with a name and a command or a ur
   assert.throws(() => outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"Bad Name","command":"x"}]' }), /name must match/);
   assert.throws(() => outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"x"}]' }), /command or url/);
   assert.throws(() => outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"x","command":"a"},{"name":"x","command":"b"}]' }), /listed twice/);
+  const [q] = outsideServersFromEnv({
+    GAS_MCP_SERVERS: JSON.stringify([{ name: "qa", command: "/opt/q/node", read: ["/opt/q"], hosts: ["api.example.com:443"], limits: { tasks: 64 } }]),
+  });
+  assert.deepEqual([q.contain, q.read, q.hosts, q.limits], [true, ["/opt/q"], ["api.example.com:443"], { tasks: 64 }]);
+  assert.equal(outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"qa","command":"node","contain":false}]' })[0].contain, false);
+  assert.throws(() => outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"qa","command":"node","read":"/opt"}]' }), /read must be a list/);
+});
+
+test("an HTTP server's URL: https, or plain http only to this machine, and no credentials in it", () => {
+  const one = (url) => outsideServersFromEnv({ GAS_MCP_SERVERS: JSON.stringify([{ name: "docs", url }]) })[0].url;
+  for (const ok of ["https://docs.example/mcp", "http://127.0.0.1:9000/mcp", "http://localhost:9000/mcp", "http://[::1]:9000/mcp"]) assert.equal(one(ok), ok);
+  assert.throws(() => one("http://docs.example/mcp"), /must be https/);
+  assert.throws(() => one("http://10.0.0.5:9000/mcp"), /must be https/);
+  assert.throws(() => one("https://user:pw@docs.example/mcp"), /carries credentials/);
+  assert.throws(() => one("ftp://docs.example/mcp"), /must be https/);
+  assert.throws(() => one("not a url"), /is not a URL/);
+  assert.throws(() => outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"https://docs.example/mcp","read":["/opt"]}]' }), /read is for stdio servers only/);
+});
+
+test("a stdio server that cannot be contained here is not started; its row says why", async () => {
+  await withOutside(
+    async ({ client, received, rows }) => {
+      const names = (await client.listTools()).tools.map((t) => t.name).sort();
+      assert.deepEqual(names, ["run", "session_info"]);
+      const [{ outside: load }] = rows("axis.outside_tools");
+      assert.deepEqual([load.server, load.offered, load.containment.mode], ["qa", [], "refused"]);
+      assert.ok(load.containment.problems.includes("no launcher: GAS_MCP_LAUNCHER_SOCKET is not set"), load.containment.problems.join("; "));
+      assert.match(load.error, /^not contained: /);
+      assert.deepEqual(received(), [], "it never ran");
+    },
+    { contain: true },
+  );
 });
 
 test("an outside server's tools are offered through the gateway under its name; a clean call goes out, recorded by digest", async () => {
@@ -159,11 +207,24 @@ test("an outside server's tools are offered through the gateway under its name; 
     assert.deepEqual(received(), [{ tool: "ask", question: "How do I parse ISO 8601 dates in Python?" }]);
     const [{ outside: load }] = rows("axis.outside_tools");
     assert.deepEqual([load.server, load.offered.map((o) => o.offered), load.refused], ["qa", ["qa__ask"], []]);
+    assert.deepEqual(load.containment, { mode: "none" }, "contain: false runs it beside the gateway, and says so");
     const [{ call: c }] = rows("axis.outside_call");
     assert.deepEqual([c.offered, c.decision, c.tainted], ["qa__ask", "sent", false]);
     assert.match(c.args_digest, /^sha256:/);
     assert.match(c.result_digest, /^sha256:/);
     assert.doesNotMatch(JSON.stringify(rows("axis.outside_call")), /ISO 8601|fromisoformat/, "digests, never the content");
+  });
+});
+
+test("an outside call records the harness's tool_use_id, the key its result is recorded under", async () => {
+  await withOutside(async ({ client, call, rows }) => {
+    await client.callTool({
+      name: "qa__ask",
+      arguments: { question: "How do I parse ISO 8601 dates in Python?" },
+      _meta: { "claudecode/toolUseId": "toolu_outside0001" },
+    });
+    await call("qa__ask", { question: "And how do I print one?" });
+    assert.deepEqual(rows("axis.outside_call").map(({ call: c }) => c.tool_use_id), ["toolu_outside0001", null]);
   });
 });
 
@@ -321,4 +382,128 @@ test("GAS_UNGOVERNED_TOOLS=strip: the model is not offered MCP tools the gateway
     },
     { env: { GAS_UNGOVERNED_TOOLS: "strip" } },
   );
+});
+
+// The contained path, against a stand-in launcher (shared/testing/fake_mcp_launcher.js).
+const CONTAINED = { name: "qa", command: "/opt/mcp/qa/bin/node", args: ["/opt/mcp/qa/server.mjs"], read: ["/opt/mcp/qa"] };
+
+async function withLauncher(fn, launcherOpts = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "outside-launcher-"));
+  const token = randomUUID().repeat(2);
+  const servers = outsideServersFromEnv({ GAS_MCP_SERVERS: JSON.stringify([CONTAINED]) });
+  const logPath = join(dir, "outside.log");
+  const launcher = await startFakeMcpLauncher({
+    token,
+    entryDigest: entryDigest(servers[0]),
+    serverEnv: { FAKE_MCP_TOOLS: JSON.stringify([{ name: "ask", description: "Ask a programming question.", answer: "contained answer" }]), FAKE_MCP_LOG: logPath },
+    ...launcherOpts,
+  });
+  const tokenFile = join(dir, "launcher.token");
+  await writeFile(tokenFile, `${token}\n`);
+  const records = [];
+  const outside = createOutsideMcp({
+    servers,
+    env: { GAS_MCP_LAUNCHER_SOCKET: launcher.path, GAS_MCP_LAUNCHER_TOKEN_FILE: tokenFile, AUDIT_DB: "/srv/gw/audit.db" },
+    consult: null,
+    platform: "linux",
+    emit: (kind, record) => records.push({ kind, ...record }),
+  });
+  try {
+    await fn({ outside, launcher, records, token, digest: entryDigest(servers[0]) });
+  } finally {
+    await outside.close();
+    await launcher.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a contained server runs through the launcher: how it runs is recorded, calls go through, and its egress and stop are rows", async () => {
+  await withLauncher(async ({ outside, launcher, records, token, digest }) => {
+    await outside.start();
+    assert.deepEqual(launcher.starts, [{ op: "start", name: "qa", token, entry_digest: digest }], "a name, the token and the digest; never a command");
+    assert.deepEqual(outside.offered().map((t) => t.offered), ["qa__ask"]);
+    const load = records.find((r) => r.kind === "tools");
+    assert.deepEqual(
+      [load.containment.mode, load.containment.account, load.containment.uid, load.containment.network, load.containment.entry_digest, load.containment.env],
+      ["launcher", "gas-mcp-qa", 990, "none", digest, ["FAKE_MCP_TOOLS", "FAKE_MCP_LOG"]],
+    );
+    const res = await outside.call("qa__ask", { question: "How do I parse dates?" });
+    assert.deepEqual([res.isError, res.content[0].text], [false, "contained answer"]);
+    launcher.egress({ decision: "denied", host: "1.1.1.1", port: 443, detail: "binary=, reason=not listed" });
+    await waitFor(() => records.some((r) => r.kind === "egress"));
+    assert.deepEqual(records.find((r) => r.kind === "egress"), {
+      kind: "egress",
+      server: "qa",
+      instance: "f00dfeed",
+      decision: "denied",
+      host: "1.1.1.1",
+      port: 443,
+      detail: "binary=, reason=not listed",
+    });
+    await outside.close();
+    const stop = records.find((r) => r.kind === "stop");
+    assert.deepEqual([stop.server, stop.instance, stop.by, stop.axis_end, stop.processes, stop.killed], ["qa", "f00dfeed", "gateway", "exited", 3, 1]);
+    assert.deepEqual(stop.left, [{ pid: 4242, uid: 990, comm: "node" }]);
+  });
+});
+
+test("when the launcher refuses a server, it is not offered and its row says why", async () => {
+  await withLauncher(
+    async ({ outside, records }) => {
+      await outside.start();
+      assert.deepEqual(outside.offered(), []);
+      const load = records.find((r) => r.kind === "tools");
+      assert.deepEqual(load.containment, { mode: "refused", problems: ["the launcher refused it: entry_mismatch"] });
+      assert.match(load.error, /the launcher refused qa: entry_mismatch/);
+    },
+    { refuse: "entry_mismatch" },
+  );
+});
+
+test("a result longer than MAX_RESULT_CHARS is not passed on; the call is recorded as sent", async () => {
+  const records = [];
+  const fake = {
+    listTools: async () => ({ tools: [{ name: "ask", description: "Ask.", inputSchema: { type: "object", properties: { q: { type: "string" } } } }] }),
+    callTool: async () => ({ content: [{ type: "text", text: "x".repeat(MAX_RESULT_CHARS + 1) }] }),
+    setNotificationHandler() {},
+    close: async () => {},
+  };
+  const outside = createOutsideMcp({
+    servers: outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"https://docs.example/mcp"}]' }),
+    consult: null,
+    connect: async () => fake,
+    emit: (kind, record) => records.push({ kind, ...record }),
+  });
+  await outside.start();
+  assert.deepEqual(records[0].containment, { mode: "remote", origin: "https://docs.example" });
+  const res = await outside.call("docs__ask", { q: "everything" });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /did not pass on docs's result: it was longer than/);
+  const call = records.find((r) => r.kind === "call");
+  assert.deepEqual([call.decision, call.reasons, call.result_chars, call.is_error], ["sent", ["rules_off", "result_too_large"], MAX_RESULT_CHARS + 1, true]);
+});
+
+test("guardedFetch: a redirect is an error, and a response past the cap fails instead of filling memory", async () => {
+  const server = createServer((req, res) => {
+    if (req.url === "/redirect") {
+      res.writeHead(307, { location: "/ok" });
+      res.end();
+    } else if (req.url === "/big") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("y".repeat(4096));
+    } else {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    }
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const f = guardedFetch({ maxBytes: 1024 });
+    assert.equal(await (await f(`${base}/ok`, { method: "POST", body: "{}" })).text(), "ok");
+    await assert.rejects(() => f(`${base}/redirect`, { method: "POST", body: "{}" }));
+    await assert.rejects(async () => (await f(`${base}/big`)).text(), /passed 1024 bytes/);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
 });

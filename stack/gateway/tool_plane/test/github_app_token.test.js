@@ -489,7 +489,7 @@ test("scrubStandingGithubEnv drops PAT before App config is read", () => {
 
 test("credential_proxy_server refuses env PEM at start and does not print it", async () => {
   const child = spawn(process.execPath, [SERVER], {
-    env: { PATH: process.env.PATH, GITHUB_APP_PRIVATE_KEY: "pem_must_not_start" },
+    env: { PATH: process.env.PATH, GAS_LAYOUT: "user", GITHUB_APP_PRIVATE_KEY: "pem_must_not_start" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "";
@@ -510,7 +510,7 @@ test("credential_proxy_server refuses env PEM at start and does not print it", a
 
 test("credential_proxy_server refuses PAT-only at start and does not print it", async () => {
   const child = spawn(process.execPath, [SERVER], {
-    env: { PATH: process.env.PATH, GITHUB_PAT: "ghp_must_not_start" },
+    env: { PATH: process.env.PATH, GAS_LAYOUT: "user", GITHUB_PAT: "ghp_must_not_start" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "";
@@ -527,6 +527,34 @@ test("credential_proxy_server refuses PAT-only at start and does not print it", 
   assert.equal(out.includes("ghp_must_not_start"), false);
   assert.equal(err.includes("ghp_must_not_start"), false);
   assert.match(err, /github_app_config/);
+});
+
+function runServer(env) {
+  const child = spawn(process.execPath, [SERVER], { env: { PATH: process.env.PATH, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (c) => {
+    out += c;
+  });
+  child.stderr.on("data", (c) => {
+    err += c;
+  });
+  return new Promise((resolve) => child.on("close", (code) => resolve({ code, out, err })));
+}
+
+test("credential_proxy_server refuses to run as the gateway's uid", { skip: typeof process.getuid !== "function" }, async () => {
+  const { code, out, err } = await runServer({ GAS_LAYOUT: "user", GATEWAY_UID: String(process.getuid()) });
+  assert.equal(code, 2);
+  assert.equal(/PROXY_READY/.test(out), false);
+  assert.match(err, /refusing to run as the gateway's uid/);
+});
+
+test("credential_proxy_server from a checkout refuses the system layout and names the fix", async () => {
+  const { code, out, err } = await runServer({});
+  assert.equal(code, 2);
+  assert.equal(/PROXY_READY/.test(out), false);
+  assert.match(err, /\[credential-proxy\] refusing to start unprotected/);
+  assert.match(err, /GAS_LAYOUT=user/);
 });
 
 test("catalog github dest requires repository_id with repo/remote/ref", () => {

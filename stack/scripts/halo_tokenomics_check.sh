@@ -10,6 +10,7 @@
 # tokenomics experiment measures. Not the full 50-task A/B (that is long); this
 # drives real calls for ~2 minutes then stops and checks telemetry.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
