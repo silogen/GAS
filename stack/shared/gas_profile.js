@@ -93,6 +93,7 @@ function ledgerReasons(env) {
     if (!existsSync(String(env.LEDGER_TPM_PUBKEY_FILE || ""))) reasons.push("LEDGER_TPM_PUBKEY_FILE missing");
   }
   if (!/^https?:\/\/.+/.test(String(env.LEDGER_WITNESS_URL || "").trim())) reasons.push("LEDGER_WITNESS_URL unset");
+  if (!existsSync(String(env.LEDGER_WITNESS_PUBKEY_FILE || ""))) reasons.push("LEDGER_WITNESS_PUBKEY_FILE missing");
   return reasons;
 }
 

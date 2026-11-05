@@ -317,12 +317,15 @@ export class LedgerCheckpointer {
   /**
    * Check the ledger against its own tiles and checkpoints, then against the
    * witness. With enforce, a rollback, fork or rewrite throws (production
-   * refuses to start) unless rollbackOverride names a reason, which is recorded.
+   * refuses to start) unless rollbackOverride names a reason, which is recorded;
+   * so does a witness that cannot vouch for the ledger (unreachable, or an
+   * answer the pinned witness key did not cosign).
    */
   async start({ enforce = false, rollbackOverride = "" } = {}) {
     const problems = this.#checkLocal();
-    const witnessProblems = await this.#syncWitness();
-    const all = [...problems, ...witnessProblems];
+    const witness = await this.#syncWitness();
+    const all = [...problems, ...witness.problems];
+    if (enforce && witness.unverified) all.push(witness.unverified);
     if (all.length) {
       this.#emit("axis.ledger.integrity", { ledger_id: this.#ledgerId, problems: all });
       this.#log(`ledger integrity: ${all.join("; ")}`);
@@ -374,20 +377,32 @@ export class LedgerCheckpointer {
     return problems;
   }
 
+  /**
+   * What the witness's latest checkpoint shows against this ledger, and
+   * `unverified`: why the witness could not vouch for it (null when it could).
+   */
   async #syncWitness() {
-    if (!this.#witness) return [];
+    if (!this.#witness) return { problems: [], unverified: null };
     let latest;
     try {
       latest = await this.#witness.latest(this.#ledgerId);
     } catch (e) {
       this.#lastError = e.message || String(e);
-      this.#emit("axis.ledger.witness_unreachable", { ledger_id: this.#ledgerId, error: this.#lastError });
-      this.#log(`witness: ${this.#lastError}`);
-      return [];
+      if (e.alarm !== "not_enrolled") {
+        this.#emit("axis.ledger.witness_unreachable", { ledger_id: this.#ledgerId, error: this.#lastError });
+        this.#log(`witness: ${this.#lastError}`);
+        return { problems: [], unverified: `witness unreachable: ${this.#lastError}` };
+      }
+      latest = null;
     }
     if (!latest) {
+      const acknowledged = this.#witnessed;
       this.#witnessed = null;
-      return [];
+      // Nothing held is normal until IT enrolls the ledger, not after it acknowledged a checkpoint.
+      const problems = acknowledged
+        ? [`the witness holds no checkpoint for this ledger, but acknowledged checkpoint ${acknowledged.seq}`]
+        : [];
+      return { problems, unverified: null };
     }
     const trusted =
       checkpointHash(latest.body) === latest.body_hash &&
@@ -396,7 +411,7 @@ export class LedgerCheckpointer {
       this.#lastError = "witness answer is not cosigned by the pinned witness key";
       this.#emit("axis.ledger.witness_untrusted", { ledger_id: this.#ledgerId, seq: latest.seq });
       this.#log(`witness: ${this.#lastError}`);
-      return [];
+      return { problems: [], unverified: this.#lastError };
     }
     const problems = [];
     const local = this.#stmts.at.get(latest.seq);
@@ -422,7 +437,7 @@ export class LedgerCheckpointer {
     }
     this.#witnessed = { seq: latest.seq, body_hash: latest.body_hash, logs: latest.body.logs };
     if (problems.length === 0) this.#stmts.witnessedUpTo.run(this.#now(), latest.seq);
-    return problems;
+    return { problems, unverified: null };
   }
 
   /** One checkpoint (if due) and a witness round. Serialized. */

@@ -7,7 +7,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -369,6 +370,36 @@ test("in production the broker refuses to start without TPM-signed checkpoints a
     /production refused: .*LEDGER_SIGNER must be tpm/,
   );
   assert.equal(existsSync(join(dir, "audit.db")), false, "refused before the ledger is opened");
+});
+
+test("in production the broker opens no socket while the witness cannot vouch for its ledger", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-witness-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { publicKeyPem } = writeSoftwareKey(join(dir, "desk.key"));
+  writeFileSync(join(dir, "ledger-key.pub.pem"), publicKeyPem);
+  writeFileSync(join(dir, "ledger-key.auth"), "unused: nothing is signed before the witness answers");
+  writeFileSync(join(dir, "witness-key.pub.pem"), publicKeyPem);
+  const closed = net.createServer();
+  await new Promise((r) => closed.listen(0, "127.0.0.1", r));
+  const { port } = closed.address();
+  await new Promise((r) => closed.close(r));
+  const sockets = { gatewaySocket: join(dir, "gateway.sock"), helperSocket: join(dir, "helper.sock"), proxySocket: join(dir, "proxy.sock") };
+  await assert.rejects(
+    startBrokerHere({
+      dbPath: join(dir, "audit.db"),
+      ...sockets,
+      env: {
+        GAS_PROFILE: "production",
+        LEDGER_SIGNER: "tpm",
+        LEDGER_TPM_AUTH_FILE: join(dir, "ledger-key.auth"),
+        LEDGER_TPM_PUBKEY_FILE: join(dir, "ledger-key.pub.pem"),
+        LEDGER_WITNESS_URL: `http://127.0.0.1:${port}`,
+        LEDGER_WITNESS_PUBKEY_FILE: join(dir, "witness-key.pub.pem"),
+      },
+    }),
+    /broker: ledger integrity: witness unreachable/,
+  );
+  for (const path of Object.values(sockets)) assert.equal(existsSync(path), false, path);
 });
 
 test("the broker checkpoints the ledger it writes, from start to stop", { skip: process.platform === "win32" }, async (t) => {

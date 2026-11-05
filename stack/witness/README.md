@@ -95,9 +95,12 @@ export LEDGER_SIGNER=tpm LEDGER_TPM_HANDLE=0x81010021 \
   LEDGER_WITNESS_URL=http://<witness host>:13470 LEDGER_WITNESS_PUBKEY_FILE=<witness-key.pub.pem>
 ```
 
-`GAS_PROFILE=production` refuses to start without the TPM signer and a witness
-URL, refuses a ledger whose STATE disagrees with its authority log, and
-refuses a ledger older than what the witness holds (`LEDGER_ROLLBACK_OVERRIDE=<reason>`
+`GAS_PROFILE=production` refuses to start without the TPM signer, a witness
+URL and the witness's key (`LEDGER_WITNESS_PUBKEY_FILE`), refuses a ledger
+whose STATE disagrees with its authority log, refuses a ledger older than what
+the witness holds, and refuses to start while the witness cannot vouch for the
+ledger: it does not answer, its answer is not cosigned by that key, or it holds
+nothing for a ledger it has acknowledged (`LEDGER_ROLLBACK_OVERRIDE=<reason>`
 starts it anyway and records the reason). A gateway that reaches the ledger
 through the broker (`GAS_BROKER_SOCKET`) checkpoints nothing and ignores
 `LEDGER_*`. Before a laptop sleeps, `kill -USR2 <writer pid>` writes a

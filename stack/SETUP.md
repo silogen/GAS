@@ -186,9 +186,10 @@ never the desk. Steps, alarms and the Halo test are in
 `node scripts/ledger_checkpoint.mjs id` prints the ledger id; IT enrolls both
 with `witness/witness-admin.mjs enroll`; then start the writer with
 `LEDGER_SIGNER=tpm`, `LEDGER_TPM_HANDLE`, `LEDGER_TPM_AUTH_FILE`,
-`LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and, to check the witness's
-cosignatures, `LEDGER_WITNESS_PUBKEY_FILE`. The installed services put these
-in `/etc/gas/broker.env`.
+`LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and `LEDGER_WITNESS_PUBKEY_FILE`,
+the witness's key that its cosignatures are checked against (production
+requires it, and refuses to start while the witness cannot vouch for the
+ledger). The installed services put these in `/etc/gas/broker.env`.
 
 **Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
 unless it runs as the installed services: its own system account, code and
