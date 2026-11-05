@@ -46,9 +46,9 @@ tool cannot change it.
 |---|---|---|---|
 | `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
 | `sandbox-helper` | host, as the desk user | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says |
-| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 without AXIS, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
+| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
-| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241 | parse HTTP, sit with the ledger |
+| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e) | parse HTTP, sit with the ledger |
 
 ## What a sandbox costs
 
@@ -157,6 +157,28 @@ rootless podman.
   list. Lease directories stay `10001:0700`, so uid 10000 cannot `open()`
   leftovers (DAC). Sibling AXIS commands still cannot name the leftover path
   (M1). Guest root can still see guest copies; that is the VM-vs-host cut.
+- **The harness's profile.** The runner starts every uid-10000 process
+  (`startHarness`, detached or waited for) under a guest-kernel profile it
+  applies in the child before exec (`crates/sandbox-runner/src/harness_profile.rs`).
+  The child drops to uid 10000 with groups cleared, `no_new_privs` set and every
+  capability dropped, as tools do, then:
+  - Landlock: it may execute only `/harness`, the ELF loader and `axis-channel`,
+    and write only `/home/harness` and `/tmp`, which `sandbox-attach` and
+    `sandbox-init` mount `noexec`, so nothing it writes runs, through the
+    loader or `dlopen` either; TCP may only connect to guest-proxy's port, and
+    nothing binds; signals and abstract unix sockets reach only its own
+    processes. Reads stay with DAC.
+  - seccomp: no new process (threads only), no ptrace, `process_vm_readv` or
+    `process_vm_writev`, `process_madvise`, `pidfd_getfd`, `kcmp`, bpf,
+    `perf_event_open`, keyrings, mounts, namespaces, io_uring, userfaultfd,
+    kexec or modules; sockets only `AF_UNIX`, `AF_INET` and `AF_INET6`; a memfd
+    only with `MFD_NOEXEC_SEAL`.
+
+  `startHarness` refuses any other program up front, and refuses to start at
+  all (`harness_profile_unavailable`) where the kernel has no Landlock ABI 6 or
+  no seccomp filters. Claude Code 2.1.317 runs nothing besides itself and starts
+  no process. 2.1.121's start-up checks (`git`, `npm`, an IDE check through
+  `ps`, its own `rg`) are refused.
 - **Per-call policy.** A call may carry AXIS policy text. The runner writes it
   to `/run/axis-call-policy/call-<sha256>.yaml`. It creates that directory
   0755 before any tool runs and checks before every write that it still owns it

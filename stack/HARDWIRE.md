@@ -43,7 +43,7 @@ is nothing to allow, and QUIC and ECH are moot.
 **Method.** Assume-compromise: inject the hostile call programmatically; do
 not prompt Claude into misbehaving. Every deny has a paired invalid-negative.
 `scripts/halo_harness_ab.sh` runs the same injected attacks
-(`harness_attack_probe.py`) from the harness's own process with the harness
+(`axis-channel harness-probe attack`) from the harness's own process with the harness
 on the host and in the session VM: the host arm is the invalid-negative of
 the VM arm. A third arm runs them on the host under the Stage 2 wrap's rules
 (below).
@@ -143,6 +143,15 @@ run code, search or fetch for the harness, with the gateway's key.
 root. Lease directories stay 10001:0700 — do not `chown` `/work/session`
 for the harness. `sandbox-attach` keeps that DAC. Harness home / the binary
 tree live on **`/home/harness`** (tmpfs) and **`/harness`** (read-only `vdd`).
+
+**The harness's profile.** The runner starts uid 10000 under Landlock and
+seccomp of its own (`sandbox-runner/src/harness_profile.rs`), not AXIS. It
+executes only `/harness`, the loader and `axis-channel`; writes only
+`/home/harness` and `/tmp`, both `noexec`; connects over TCP only to
+guest-proxy's port; cannot ptrace, read another process's memory, use bpf,
+perf, keyrings, mounts, namespaces, io_uring or vsock; and starts no process,
+so nothing of it outlives a turn. Without Landlock ABI 6 and seccomp filters
+the runner starts no harness.
 
 **Leftovers (narrowed).** Sibling AXIS commands cannot name the leftover
 path (M1 + lease cwd). uid 10000 cannot `open()` those files (DAC). M1 does
