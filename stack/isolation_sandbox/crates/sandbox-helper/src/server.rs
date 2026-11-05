@@ -99,6 +99,9 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
         return write_json_line(&mut stream, &response).await;
     }
     match request.op {
+        ControlOperation::AttachTerminal { sandbox_id, size } => {
+            return attach_terminal(helper, caller, sandbox_id.as_deref(), size, stream).await;
+        }
         ControlOperation::ImportArchive { sandbox_id, dest } => {
             let limit = helper.config().max_export_bytes;
             let result = match read_archive(&mut stream, limit).await {
@@ -121,9 +124,6 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
                 }
                 Err(error) => write_json_line(&mut stream, &respond(Err(error))).await,
             }
-        }
-        ControlOperation::AttachTerminal { sandbox_id, size } => {
-            attach_terminal(helper, caller, sandbox_id.as_deref(), size, stream).await
         }
         op => {
             let response = dispatch(

@@ -4,11 +4,11 @@
 
 //! Client <-> `sandbox-helper` control protocol: one JSON line request and one
 //! JSON line response per Unix socket connection. The helper identifies the
-//! caller by kernel peer credentials, never by a field in the request.
+//! caller by kernel peer credentials, never by a field in the request. The
+//! one exception is [`ControlOperation::AttachTerminal`]: after its `ok`
+//! response the connection carries terminal frames ([`crate::terminal`]).
 //! `import_archive` and `fetch_archive` also carry a tar: after the request
-//! line until the caller closes its side, or after the response line. After
-//! [`ControlOperation::AttachTerminal`]'s `ok` response, the connection
-//! carries terminal frames ([`crate::terminal`]).
+//! line until the caller closes its side, or after the response line.
 
 use std::collections::BTreeMap;
 

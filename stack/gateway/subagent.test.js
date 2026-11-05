@@ -51,6 +51,15 @@ test("a subagent's gateway presents its lease at its level and deadline, without
   assert.deepEqual([env.GAS_DELEGATE, env.GAS_SUBAGENT_ROOT_SESSION, env.AXIS_NEW_WORK, env.PATH], ["on", "parent", undefined, "/bin"]);
 });
 
+test("a subagent's gateway never starts its harness on the parent's terminal", () => {
+  const env = subagentGatewayEnv(
+    { HARNESS_TTY: "1", HARNESS_TTY_ROWS: "50", HARNESS_TTY_COLS: "200", HARNESS_TERM: "screen", PATH: "/bin" },
+    { session: "s.sub-1", parentSession: "s", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "s" },
+  );
+  assert.deepEqual([env.HARNESS_TTY, env.HARNESS_TTY_ROWS, env.HARNESS_TTY_COLS, env.HARNESS_TERM], [undefined, undefined, undefined, undefined]);
+  assert.equal(env.PATH, "/bin");
+});
+
 test("a subagent's gateway has no session door: the door is the parent session's", () => {
   const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
   const env = subagentGatewayEnv({ GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_SESSION_DOOR_GID: "1500", AXIS_USER: "test" }, args);
@@ -64,15 +73,6 @@ test("a subagent's gateway leaves the ledger's checkpoints to the parent's", () 
   const env = subagentGatewayEnv({ LEDGER_SIGNER: "software", AUDIT_DB: "/l/audit.db" }, args);
   assert.equal(env.LEDGER_CHECKPOINTS, "off", "a second checkpointer on the parent's ledger would fork the witnessed chain");
   assert.equal(env.AUDIT_DB, "/l/audit.db", "the same ledger");
-});
-
-test("a subagent's gateway never starts its harness on the parent's terminal", () => {
-  const env = subagentGatewayEnv(
-    { HARNESS_TTY: "1", HARNESS_TTY_ROWS: "50", HARNESS_TTY_COLS: "200", HARNESS_TERM: "screen", PATH: "/bin" },
-    { session: "s.sub-1", parentSession: "s", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "s" },
-  );
-  assert.deepEqual([env.HARNESS_TTY, env.HARNESS_TTY_ROWS, env.HARNESS_TTY_COLS, env.HARNESS_TERM], [undefined, undefined, undefined, undefined]);
-  assert.equal(env.PATH, "/bin");
 });
 
 test("a result names what the subagent changed and how to take it, and says when the files did not come", () => {
