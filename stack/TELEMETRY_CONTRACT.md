@@ -1049,9 +1049,12 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.stream` | boolean | SSE response |
 | `request.messages` | integer | message count |
 | `request.prompt_chars` | integer | flattened prompt length (not the text) |
-| `request.tools_removed` | string[] \| absent | MCP tools the gateway does not serve, taken out of the tool list the model was offered (`GAS_UNGOVERNED_TOOLS=strip`) |
+| `request.tools_removed` | string[] \| absent | Tools taken out of the tool list the model was offered: under `GAS_UNGOVERNED_TOOLS=strip`, other MCP servers' tools; under `strip-all` or `refuse`, every tool the gateway does not serve apart from the harness's bookkeeping, provider-defined ones included (its name, or its type when it has none) |
 | `request.server_side_removed` | string[] \| absent | With the harness in the session VM (`HARNESS_IN_VM=1`): what was taken out before the request went upstream because it makes the provider act for the harness. `mcp_servers`, `container`, `web_search_options`, and the `type` of each tool that is not a plain one (`custom`, `function`) |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; `result.status` is `404`) |
+| `request.fields_removed` | string[] \| absent | `mcp_servers` and `container`, taken out of the request (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): they would have the provider connect to remote MCP servers or run code for the harness |
+| `request.betas_removed` | string[] \| absent | `anthropic-beta` values not sent to the frontier (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): those for provider-side tools, and any not in `GAS_FRONTIER_BETAS` when it is set |
+| `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered; `result.status` is 403, and every later model call in the session is refused too) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
@@ -1064,7 +1067,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `harness.client` / `harness.client_version` | string \| null | MCP client name/version once the unified daemon has seen `initialize`. Join key. |
 | `harness.agent_id` / `harness.conversation_id` | string \| null | The harness install and conversation, as on `axis.toolcall` (§4) |
 | `campaign_id`, `lease_id` | string \| omitted | Derived join keys once a lease is bound (§10). On the unified daemon the turn child is minted at classify, before this event, so `lease_id` is **this turn's** child (same lease as the turn's device samples and `axis.toolcall`). `campaign_id` is that lease's root. **Omitted** when unbound (standalone proxy). Observational; the lease graph is the source. |
-| `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off |
+| `routing.tier` | string | `local` \| `frontier`: where the call actually ran. Always set, router on or off, except on a `refused` call, which ran nowhere and has `routing: null` |
 | `routing.enabled` | boolean | semantic router configured |
 | `routing.reachable` | boolean | router answered; `false` when off, on error or timeout, or with no prompt text |
 | `routing.selected_model` | string \| null | model the router recommended; kept when the call stayed local anyway |
@@ -1643,7 +1646,7 @@ does not bump schema. Lease lifecycle is §12.
 |---------|------------------|--------|
 | `axis.toolcall` | did AXIS run? | `allow` \| `block` |
 | `axis.toolcall.admission.decision` | pre-exec policy object | `admit` \| `refuse` \| `require_approval` |
-| `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` \| `block` |
+| `llm.request` | HTTP / proxy disposition | `allow` \| `unknown` \| `block` \| `refused` |
 
 ---
 

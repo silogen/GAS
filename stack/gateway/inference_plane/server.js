@@ -9,7 +9,9 @@
 // agent host (Claude Code / gaia) points its ANTHROPIC_BASE_URL / LEMONADE_BASE_URL
 // at this proxy instead of directly at Lemonade. Every request is forwarded
 // byte-for-byte to the upstream, except a tool result the ingress screen
-// withholds (GAS_INGRESS=on), which is replaced by a notice. On the side it:
+// withholds (GAS_INGRESS=on), which is replaced by a notice, and what
+// GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. On the side
+// it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
 //   1b. screen     — with GAS_INGRESS=on, screen each new tool result before
 //                    anything is classified or routed (ingress_screen.js).
@@ -57,7 +59,16 @@ import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./tr
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
-import { ingressConfig, ingressDigest, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
+import {
+  governBetas,
+  ingressConfig,
+  ingressDigest,
+  offerOnlyServedTools,
+  stripProviderFields,
+  stripServerSide,
+  stripUngovernedTools,
+  ungovernedToolUses,
+} from "../../shared/ingress.js";
 import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
@@ -210,15 +221,27 @@ export function createInferenceProxy({
 
   const STRIP_REQ = new Set(["host", "content-length", "accept-encoding", "connection"]);
   const STRIP_RES = new Set(["content-length", "content-encoding", "transfer-encoding", "connection"]);
+  // The harness's headers the frontier gets while the gateway governs the
+  // model path. Credentials and routing come only from the gateway
+  // (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS).
+  const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"]);
 
-  function forwardReqHeaders(req) {
+  function forwardReqHeaders(req, only = null) {
     const h = {};
     for (const [k, v] of Object.entries(req.headers)) {
-      if (!STRIP_REQ.has(k.toLowerCase())) h[k] = v;
+      const key = k.toLowerCase();
+      if (only ? only.has(key) : !STRIP_REQ.has(key)) h[k] = v;
     }
     h["accept-encoding"] = "identity";
     return h;
   }
+
+  // D0 on every request (GAS_UNGOVERNED_TOOLS=strip-all|refuse): each call to a
+  // tool the model was not offered is recorded once; under refuse the first
+  // one stops the session's model calls.
+  const ungovernedSeen = new Set();
+  let ungovernedRefused = false;
+  const clipName = (n) => String(n).slice(0, 128);
 
   async function ensureStarted() {
     if (identity.start()) {
@@ -297,11 +320,59 @@ export function createInferenceProxy({
 
     // MCP tools the gateway does not serve are taken out of what the model is
     // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
-    // servers reach it only through the gateway's own tools.
+    // servers reach it only through the gateway's own tools. Under strip-all
+    // or refuse, the model is offered only what the gateway serves and the
+    // harness's bookkeeping, and nothing that would make the provider fetch,
+    // run or connect for the harness goes upstream. A harness in the session
+    // VM gets completions and nothing else, whatever the mode (stripServerSide).
     let forwardBuf = bodyBuf;
-    const toolsRemoved = ingressCfg.stripUngoverned && reqBody ? stripUngovernedTools(reqBody, ingressCfg.mcpServerName) : [];
+    let toolsRemoved = [];
+    let fieldsRemoved = [];
+    if (reqBody && ingressCfg.stripAll) {
+      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName);
+      fieldsRemoved = stripProviderFields(reqBody);
+    } else if (reqBody && ingressCfg.stripUngoverned) {
+      toolsRemoved = stripUngovernedTools(reqBody, ingressCfg.mcpServerName);
+    }
     const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
-    if (toolsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+    if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+
+    // A call in the history to a tool the model was not offered means a tool
+    // other than the governed ones is open: D0 has failed, mid-job.
+    const ungovernedUses = [];
+    if (reqBody && ingressCfg.stripAll) {
+      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName)) {
+        const key = use.id || `name:${use.name}`;
+        if (ungovernedSeen.has(key)) continue;
+        ungovernedSeen.add(key);
+        ungovernedUses.push(clipName(use.name));
+      }
+    }
+    if (ingressCfg.refuseUngoverned && (ungovernedUses.length || ungovernedRefused)) {
+      ungovernedRefused = true;
+      emitLlmRequest({
+        identity, seq,
+        model: reqInfo.model,
+        requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+        messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+        decision: "refused", result: { status: 403, durationMs: Date.now() - started },
+        routing: null, trace, gpu: null,
+        lineage: requestLineage(),
+        toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses,
+      });
+      const named = ungovernedUses.length ? ` (${ungovernedUses.slice(0, 5).join(", ")})` : "";
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "permission_error",
+            message: `GAS refused this model call: the session called a tool it was not offered${named}. Only the gateway's tools may run (D0), so this session's model calls stop here.`,
+          },
+        }),
+      );
+      return;
+    }
 
     // Tool results are screened before the turn is classified or the request
     // routed: a result that taints narrows the session first, and a withheld
@@ -385,9 +456,16 @@ export function createInferenceProxy({
     // GPU consumption is only meaningful for LOCAL inference (frontier is cloud).
     const gpuStart = escalate ? null : sampleGpu();
 
-    const fwdHeaders = forwardReqHeaders(req);
+    const fwdHeaders = forwardReqHeaders(req, escalate && ingressCfg.stripAll ? FRONTIER_REQ : null);
     let fwdBody = forwardBuf.length ? forwardBuf : undefined;
+    let betasRemoved = [];
     if (escalate) {
+      if (ingressCfg.stripAll && fwdHeaders["anthropic-beta"] !== undefined) {
+        const betas = governBetas(fwdHeaders["anthropic-beta"], ingressCfg.frontierBetas);
+        betasRemoved = betas.removed;
+        if (betas.value) fwdHeaders["anthropic-beta"] = betas.value;
+        else delete fwdHeaders["anthropic-beta"];
+      }
       fwdHeaders[cfg.frontierAuthHeader] = cfg.frontierAuthKey;
       for (const [k, v] of Object.entries(cfg.frontierExtraHeaders)) fwdHeaders[k] = v;
       try {
@@ -438,8 +516,7 @@ export function createInferenceProxy({
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
         lineage: requestLineage(),
-        toolsRemoved,
-        serverSideRemoved,
+        toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, ungovernedToolUses: ungovernedUses,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -508,8 +585,7 @@ export function createInferenceProxy({
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),
-      toolsRemoved,
-      serverSideRemoved,
+      toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, ungovernedToolUses: ungovernedUses,
     });
   }
 
