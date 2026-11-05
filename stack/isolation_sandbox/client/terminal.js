@@ -84,15 +84,34 @@ function decode(kind, payload) {
   }
 }
 
+/** A frame FrameReader decoded, as bytes again, for a relay that reads what it passes on. */
+export function encodeDecoded(frame) {
+  switch (frame.kind) {
+    case "data":
+      return encodeFrame(FRAME.DATA, frame.bytes);
+    case "resize":
+      return resizeFrame(frame);
+    case "exit": {
+      const code = Buffer.alloc(4);
+      code.writeInt32BE(frame.code, 0);
+      return encodeFrame(FRAME.EXIT, code);
+    }
+    case "report":
+      return encodeFrame(FRAME.REPORT, Buffer.from(JSON.stringify(frame.report)));
+    default:
+      throw new SandboxError("protocol", `unknown terminal frame ${frame.kind}`);
+  }
+}
+
 /**
- * Attaches to the terminal of the harness in `sandboxId`, or in the
- * caller's only sandbox with one. Resolves once the helper answers, with
- * { socket, sandboxId, pid, frames }: `frames` came with the answer, and
- * the rest arrive on `socket`. Rejects with the helper's refusal.
+ * The answer that opens a terminal on `socket`: one JSON line, then frames.
+ * Resolves { socket, reader, sandboxId, pid, frames }: `frames` came with the
+ * answer, and the rest arrive on `socket`, for `reader`. Rejects with the
+ * refusal. `initial` is what was already read from `socket`; `who` names the
+ * other end in errors.
  */
-export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), timeoutMs = 15_000 } = {}) {
+export function readAnswer(socket, { initial = Buffer.alloc(0), timeoutMs = 15_000, who = "helper" } = {}) {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
     let answer = Buffer.alloc(0);
     let settled = false;
     const fail = (error) => {
@@ -102,19 +121,19 @@ export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), t
       socket.destroy();
       reject(error);
     };
-    const timer = setTimeout(() => fail(new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)), timeoutMs);
+    const timer = setTimeout(() => fail(new SandboxError("timeout", `${who} did not answer in ${timeoutMs} ms`)), timeoutMs);
     const onData = (chunk) => {
       answer = Buffer.concat([answer, chunk]);
       const newline = answer.indexOf(0x0a);
       if (newline === -1) {
-        if (answer.length > MAX_ANSWER_BYTES) fail(new SandboxError("protocol", "helper answer too large"));
+        if (answer.length > MAX_ANSWER_BYTES) fail(new SandboxError("protocol", `${who} answer too large`));
         return;
       }
       let response;
       try {
         response = JSON.parse(answer.subarray(0, newline).toString("utf8"));
       } catch (e) {
-        fail(new SandboxError("protocol", `bad helper answer: ${e.message}`));
+        fail(new SandboxError("protocol", `bad ${who} answer: ${e.message}`));
         return;
       }
       if (response.status !== "ok") {
@@ -124,21 +143,31 @@ export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), t
       settled = true;
       clearTimeout(timer);
       socket.off("data", onData);
-      socket.off("error", fail);
       socket.off("end", onEnd);
       const reader = new FrameReader();
       const body = response.body ?? {};
       resolve({ socket, reader, sandboxId: body.sandbox_id, pid: body.pid, frames: reader.push(answer.subarray(newline + 1)) });
     };
-    const onEnd = () => fail(new SandboxError("protocol", "helper closed the connection without an answer"));
-    socket.on("connect", () => {
-      const op = { operation: "attach_terminal", size, ...(sandboxId ? { sandbox_id: sandboxId } : {}) };
-      socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
-    });
+    const onEnd = () => fail(new SandboxError("protocol", `${who} closed the connection without an answer`));
     socket.on("data", onData);
     socket.on("error", (e) => fail(new SandboxError("unavailable", e.message)));
     socket.on("end", onEnd);
+    if (initial.length) onData(initial);
   });
+}
+
+/**
+ * Attaches to the terminal of the harness in `sandboxId`, or in the
+ * caller's only sandbox with one, on the helper's control socket. Resolves
+ * as readAnswer does; rejects with the helper's refusal.
+ */
+export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), timeoutMs = 15_000 } = {}) {
+  const socket = net.createConnection(socketPath);
+  socket.on("connect", () => {
+    const op = { operation: "attach_terminal", size, ...(sandboxId ? { sandbox_id: sandboxId } : {}) };
+    socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+  });
+  return readAnswer(socket, { timeoutMs });
 }
 
 /**

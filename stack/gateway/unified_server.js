@@ -51,6 +51,7 @@ import {
   buildSubagentEvent,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createDoorTerminal } from "./door_terminal.js";
 import {
   SUBAGENT_LEASE_GRACE_SEC,
   delegationConfig,
@@ -909,6 +910,17 @@ export function createUnifiedGateway({
         return lineageStart;
       },
       onBound: (who) => infProxy.identity.adoptKernelUser(who),
+      // The harness's terminal reaches its person only through the door,
+      // each attach checked by the broker against the work's lease.
+      terminal: sandboxing.executor?.harnessLaunch?.tty
+        ? createDoorTerminal({
+            sink,
+            identity,
+            terminalSandbox: () => sandboxing.executor.terminalSandbox(),
+            socketPath: sandboxing.executor.socketPath,
+            log,
+          })
+        : null,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
     });

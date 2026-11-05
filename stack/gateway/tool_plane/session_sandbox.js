@@ -474,6 +474,13 @@ export class SessionSandboxExecutor {
     }
   }
 
+  /** The sandbox whose harness runs on a terminal, once it has started; null
+   *  when the harness runs without one. */
+  async terminalSandbox() {
+    if (this.closing || !this.harnessInVm || !this.harnessLaunch?.tty) return null;
+    return (await this.#sandbox())?.handle?.sandbox_id ?? null;
+  }
+
   /** Boots the session sandbox ahead of its first call. Returns its
    *  bindInfo, or null if it could not start (the first call then retries
    *  and fails closed as usual). */
