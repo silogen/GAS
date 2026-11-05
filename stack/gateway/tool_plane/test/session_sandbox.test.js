@@ -609,6 +609,8 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.equal(plain.tty, undefined);
   assert.equal(plain.env.CI, "1");
   assert.equal(plain.env.TERM, undefined);
+  assert.equal(plain.claudeJson, undefined, "a -p run shows no first-run screen");
+  assert.equal(plain.env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL, undefined);
 
   const onTty = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1" });
   assert.deepEqual(onTty.tty, { rows: 40, cols: 120 });
@@ -616,9 +618,23 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.equal(onTty.env.CI, undefined, "a terminal has someone at the keyboard");
   assert.equal(onTty.env.TERM, "xterm-256color");
   assert.equal(onTty.env.COLORTERM, "truecolor");
-  // The broker receipts the terminal, not its size.
+  assert.equal(onTty.env.CLAUDE_CODE_AUTO_CONNECT_IDE, "false");
+  assert.equal(onTty.env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL, "1");
+  // Claude Code's interface opens at its prompt: no onboarding, key, trust or MCP screen.
+  assert.deepEqual(JSON.parse(onTty.claudeJson), {
+    hasCompletedOnboarding: true,
+    theme: "dark",
+    customApiKeyResponses: { approved: [onTty.env.ANTHROPIC_API_KEY.slice(-20)], rejected: [] },
+    projects: { "/home/harness": { hasTrustDialogAccepted: true } },
+  });
+  const withMcp = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", GATEWAY_MCP_TOKEN: "tok", HARNESS_CWD: "/home/harness/w" });
+  assert.deepEqual(JSON.parse(withMcp.claudeJson).projects, {
+    "/home/harness/w": { hasTrustDialogAccepted: true, enabledMcpjsonServers: ["axis"] },
+  });
+  // The broker receipts the terminal, not its size, and the first-run state.
   assert.equal(harnessDigest(onTty), harnessDigest({ ...onTty, tty: { rows: 1, cols: 1 } }));
   assert.notEqual(harnessDigest(onTty), harnessDigest({ ...onTty, tty: undefined }));
+  assert.notEqual(harnessDigest(onTty), harnessDigest({ ...onTty, claudeJson: undefined }));
   assert.notEqual(harnessDigest(onTty), harnessDigest(plain));
 
   const sized = harnessLaunchFromEnv({
@@ -636,13 +652,24 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
     const argv = JSON.stringify(["/harness/bin/claude", print, "hi"]);
     assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, HARNESS_TTY: "1" }), /must not be a -p run/);
   }
+  for (const flags of [
+    ["--permission-mode", "bypassPermissions"],
+    ["--permission-mode=bypassPermissions"],
+    ["--dangerously-skip-permissions"],
+    ["--allow-dangerously-skip-permissions"],
+  ]) {
+    const argv = JSON.stringify(["/harness/bin/claude", ...flags]);
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, HARNESS_TTY: "1" }), /never runs in bypassPermissions/, flags.join(" "));
+  }
+  const chosen = JSON.stringify(["/harness/bin/claude", "--permission-mode", "plan"]);
+  assert.deepEqual(harnessLaunchFromEnv({ HARNESS_ARGV: chosen, HARNESS_TTY: "1" }).argv.slice(-2), ["--permission-mode", "plan"]);
   for (const [name, value] of [["HARNESS_TTY_ROWS", "0"], ["HARNESS_TTY_COLS", "1001"], ["HARNESS_TTY_ROWS", "4.5"]]) {
     assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", [name]: value }), /from 1 to 1000/);
   }
 });
 
-test("the guest harness on a terminal is started with its size, on the broker's receipt for a terminal", async () => {
-  const launch = { ...PROBE, tty: { rows: 40, cols: 120 } };
+test("the guest harness on a terminal is started with its size and first-run state, on the broker's receipt for both", async () => {
+  const launch = { ...PROBE, tty: { rows: 40, cols: 120 }, claudeJson: '{"hasCompletedOnboarding":true}' };
   const asked = [];
   const authorizeHarness = async (digest) => {
     asked.push(digest);
@@ -660,6 +687,7 @@ test("the guest harness on a terminal is started with its size, on the broker's 
   assert.deepEqual(asked, [harnessDigest(launch)]);
   assert.notEqual(asked[0], harnessDigest(PROBE));
   assert.deepEqual(calls.harnessSpecs[0].tty, { rows: 40, cols: 120 });
+  assert.equal(calls.harnessSpecs[0].claudeJson, launch.claudeJson);
   assert.equal(calls.harnessSpecs[0].wait, false);
   assert.equal(calls.harnessSpecs[0].receipt, "harness:s:2");
   assert.ok(logged.some((l) => /pid 9 on a 40x120 terminal in sbx-1: attach with node scripts\/gas_terminal\.mjs attach/.test(l)), logged.join("\n"));

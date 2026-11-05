@@ -116,7 +116,9 @@ pub const HARNESS_ENV_ALLOW: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_BASE_URL",
     "CI",
+    "CLAUDE_CODE_AUTO_CONNECT_IDE",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
     "CLAUDE_CONFIG_DIR",
     "COLORTERM",
@@ -735,6 +737,7 @@ async fn dispatch(
             wait,
             timeout_ms,
             mcp_json,
+            claude_json,
             tty,
             ..
         } => Reply::Frame(match run_harness(
@@ -746,6 +749,7 @@ async fn dispatch(
                 wait,
                 timeout_ms,
                 mcp_json: mcp_json.as_deref(),
+                claude_json: claude_json.as_deref(),
                 tty: tty.map(|size| (size, token, request_id.clone())),
             },
             harness_pid,
@@ -1466,6 +1470,66 @@ fn write_mcp_json(cwd: &Path, json: &str, owner: Option<ToolUser>) -> Result<(),
     Ok(())
 }
 
+const MAX_CLAUDE_JSON_BYTES: usize = 16 * 1024;
+/// What a launch may seed in Claude Code's global config: its first-run state.
+/// Not `mcpServers`, hooks or anything else that names a program.
+const CLAUDE_JSON_KEYS: &[&str] = &["customApiKeyResponses", "hasCompletedOnboarding", "projects", "theme"];
+/// And for a directory, under `projects`.
+const CLAUDE_JSON_PROJECT_KEYS: &[&str] = &["enabledMcpjsonServers", "hasTrustDialogAccepted"];
+
+/// Claude Code's first-run state as `$CLAUDE_CONFIG_DIR/.claude.json`, when
+/// that file does not exist yet: a later start in the same sandbox finds
+/// Claude Code's own and leaves it. The directory is made real (the harness
+/// may have left a symlink there) and the file is created, never opened.
+fn write_claude_json(config: &RunnerConfig, env: &BTreeMap<String, String>, json: &str) -> Result<(), RunnerError> {
+    let invalid = |why: String| RunnerError::InvalidRequest(format!("claude_json: {why}"));
+    if json.len() > MAX_CLAUDE_JSON_BYTES {
+        return Err(invalid(format!("more than {MAX_CLAUDE_JSON_BYTES} bytes")));
+    }
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|error| invalid(error.to_string()))?;
+    let object = value.as_object().ok_or_else(|| invalid("not an object".into()))?;
+    for (key, field) in object {
+        if !CLAUDE_JSON_KEYS.contains(&key.as_str()) {
+            return Err(invalid(format!("{key} is not first-run state")));
+        }
+        if key == "projects" {
+            let projects = field.as_object().ok_or_else(|| invalid("projects is not an object".into()))?;
+            for project in projects.values() {
+                let keys = project.as_object().ok_or_else(|| invalid("a project is not an object".into()))?;
+                if let Some(other) = keys.keys().find(|k| !CLAUDE_JSON_PROJECT_KEYS.contains(&k.as_str())) {
+                    return Err(invalid(format!("projects.*.{other} is not first-run state")));
+                }
+            }
+        }
+    }
+    let dir = env
+        .get("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("needs CLAUDE_CONFIG_DIR".into()))?;
+    let relative = dir
+        .strip_prefix(&config.harness_home)
+        .ok()
+        .and_then(relative_normal)
+        .ok_or_else(|| invalid(format!("CLAUDE_CONFIG_DIR must be under {}", config.harness_home.display())))?;
+    let io_error = |error: io::Error| RunnerError::Io(format!("write .claude.json: {error}"));
+    let dir = ensure_real_dir(&config.harness_home, &relative, config.harness_user).map_err(io_error)?;
+    let path = dir.join(".claude.json");
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    };
+    io::Write::write_all(&mut file, json.as_bytes()).map_err(io_error)?;
+    chown_tool(&path, config.harness_user).map_err(io_error)?;
+    Ok(())
+}
+
 /// The harness program itself: the uid, the capabilities and the rest come
 /// from its profile, applied in the child before exec.
 fn harness_command(argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
@@ -1486,6 +1550,7 @@ struct HarnessStart<'a> {
     wait: bool,
     timeout_ms: u64,
     mcp_json: Option<&'a str>,
+    claude_json: Option<&'a str>,
     /// On a pty: its size, the token its terminal says hello with, and the
     /// request the terminal answers.
     tty: Option<(sandbox_protocol::TtySize, &'a str, String)>,
@@ -1503,6 +1568,7 @@ async fn run_harness(
         wait,
         timeout_ms,
         mcp_json,
+        claude_json,
         tty,
     } = start;
     validate_harness_argv(&argv, config)?;
@@ -1530,6 +1596,9 @@ async fn run_harness(
         if let Some(json) = mcp_json {
             write_mcp_json(&cwd, json, config.harness_user)?;
         }
+        if let Some(json) = claude_json {
+            write_claude_json(config, &env, json)?;
+        }
         let spec = harness_command(argv, cwd, env);
         let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref()).await?;
         Ok(HarnessOutcome {
@@ -1555,6 +1624,9 @@ async fn run_harness(
         }
         if let Some(json) = mcp_json {
             write_mcp_json(&cwd, json, config.harness_user)?;
+        }
+        if let Some(json) = claude_json {
+            write_claude_json(config, &env, json)?;
         }
         let spec = harness_command(argv, cwd, env);
         let pid = if let Some((size, token, request_id)) = tty {
@@ -2421,6 +2493,53 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn claude_json_seeds_first_run_state_once_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("sbx-runner-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let cfg = RunnerConfig {
+            harness_home: home.clone(),
+            ..config()
+        };
+        let env = BTreeMap::from([("CLAUDE_CONFIG_DIR".to_owned(), home.join(".claude").display().to_string())]);
+        let seed = r#"{"hasCompletedOnboarding":true,"theme":"dark","customApiKeyResponses":{"approved":["sk-ant-guest-proxy"],"rejected":[]},"projects":{"/home/harness":{"hasTrustDialogAccepted":true,"enabledMcpjsonServers":["axis"]}}}"#;
+
+        // A directory the harness left as a symlink is replaced, not followed.
+        std::os::unix::fs::symlink(&outside, home.join(".claude")).unwrap();
+        write_claude_json(&cfg, &env, seed).unwrap();
+        let path = home.join(".claude/.claude.json");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), seed);
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert!(!outside.join(".claude.json").exists());
+
+        // A later start finds Claude Code's own state, and leaves it.
+        std::fs::write(&path, "{\"own\":1}").unwrap();
+        write_claude_json(&cfg, &env, seed).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"own\":1}");
+
+        for bad in [
+            r#"{"mcpServers":{"x":{"type":"stdio","command":"sh"}}}"#,
+            r#"{"projects":{"/home/harness":{"mcpServers":{}}}}"#,
+            r#"{"hooks":{}}"#,
+            r#"{"projects":[]}"#,
+            "[]",
+            "not json",
+        ] {
+            assert!(write_claude_json(&cfg, &env, bad).is_err(), "{bad}");
+        }
+        for dir in ["/etc".to_owned(), format!("{}/../outside", home.display())] {
+            let elsewhere = BTreeMap::from([("CLAUDE_CONFIG_DIR".to_owned(), dir.clone())]);
+            assert!(write_claude_json(&cfg, &elsewhere, seed).is_err(), "{dir}");
+        }
+        assert!(write_claude_json(&cfg, &BTreeMap::new(), seed).is_err());
+        assert!(!outside.join(".claude.json").exists());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

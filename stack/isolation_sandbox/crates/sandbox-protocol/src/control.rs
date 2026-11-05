@@ -91,6 +91,12 @@ pub struct HarnessSpec {
     /// Written to `<cwd>/.mcp.json` as the harness user (HTTP MCP, no stdio child).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_json: Option<String>,
+    /// Claude Code's first-run state, written to `$CLAUDE_CONFIG_DIR/.claude.json`
+    /// as the harness user when that file does not exist yet, so its own
+    /// interface opens at its prompt: onboarding done, the guest key and the
+    /// working directory accepted. Only those keys (the runner refuses others).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_json: Option<String>,
     /// The broker's harness receipt. A helper configured with a broker
     /// redeems it before it starts anything, and refuses without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,11 +388,13 @@ mod tests {
     #[test]
     fn a_terminal_is_asked_for_by_size_and_attached_by_the_owner() {
         let start = r#"{"version":1,"op":{"operation":"start_harness","spec":{
-            "sandbox_id":"sbx-1","argv":["/harness/bin/claude"],"tty":{"rows":40,"cols":120}}}}"#;
+            "sandbox_id":"sbx-1","argv":["/harness/bin/claude"],"tty":{"rows":40,"cols":120},
+            "claude_json":"{\"theme\":\"dark\"}"}}}"#;
         let ControlOperation::StartHarness { spec } = serde_json::from_str::<ControlRequest>(start).unwrap().op else {
             panic!("expected start_harness");
         };
         assert_eq!(spec.tty, Some(TtySize { rows: 40, cols: 120 }));
+        assert_eq!(spec.claude_json.as_deref(), Some(r#"{"theme":"dark"}"#));
 
         let attach = r#"{"version":1,"op":{"operation":"attach_terminal","size":{"rows":24,"cols":80}}}"#;
         let ControlOperation::AttachTerminal { sandbox_id, size } =

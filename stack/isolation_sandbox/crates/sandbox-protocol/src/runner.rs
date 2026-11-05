@@ -154,6 +154,9 @@ pub enum RunnerRequest {
         timeout_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mcp_json: Option<String>,
+        /// Claude Code's first-run state (`HarnessSpec::claude_json`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_json: Option<String>,
         /// Detached only: start the harness on a pty of this size, its
         /// controlling terminal, relayed on `TERMINAL_VSOCK_PORT`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,11 +346,13 @@ mod tests {
             wait: true,
             timeout_ms: 15_000,
             mcp_json: None,
+            claude_json: None,
             tty: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("start_harness"), "{json}");
         assert!(!json.contains("tty"), "{json}");
+        assert!(!json.contains("claude_json"), "{json}");
         assert_eq!(
             serde_json::from_str::<RunnerRequest>(&json).unwrap(),
             request
@@ -356,12 +361,14 @@ mod tests {
         assert_ne!(GUEST_HARNESS_UID, GUEST_TOOL_UID);
 
         let on_a_tty = r#"{"operation":"start_harness","version":1,"request_id":"r2",
-            "argv":["/harness/bin/claude"],"cwd":"/home/harness","env":{},"tty":{"rows":40,"cols":120}}"#;
-        let RunnerRequest::StartHarness { tty, wait, .. } = serde_json::from_str(on_a_tty).unwrap() else {
+            "argv":["/harness/bin/claude"],"cwd":"/home/harness","env":{},"tty":{"rows":40,"cols":120},
+            "claude_json":"{\"hasCompletedOnboarding\":true}"}"#;
+        let RunnerRequest::StartHarness { tty, wait, claude_json, .. } = serde_json::from_str(on_a_tty).unwrap() else {
             panic!("expected start_harness");
         };
         assert_eq!(tty, Some(TtySize { rows: 40, cols: 120 }));
         assert!(!wait);
+        assert_eq!(claude_json.as_deref(), Some(r#"{"hasCompletedOnboarding":true}"#));
     }
 
     #[test]

@@ -175,8 +175,10 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
     assert.equal(helper.requests[1].op.operation, "start_harness");
     assert.equal(helper.requests[1].op.spec.wait, true);
     assert.equal("receipt" in helper.requests[1].op.spec, false);
-    await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:r" });
+    assert.equal("claude_json" in helper.requests[1].op.spec, false);
+    await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:r", claudeJson: '{"theme":"dark"}' });
     assert.equal(helper.requests[2].op.spec.receipt, "harness:s1:r");
+    assert.equal(helper.requests[2].op.spec.claude_json, '{"theme":"dark"}');
     await sandbox.close();
   } finally {
     helper.close();
@@ -184,7 +186,7 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
 });
 
 // The same vectors as broker.rs harness_digest_matches_the_client.
-test("harnessDigest binds argv, env, cwd, MCP config and a terminal, field by field", () => {
+test("harnessDigest binds argv, env, cwd, MCP config, a terminal and first-run state, field by field", () => {
   const full = {
     argv: ["/harness/bin/claude", "-p", "hi"],
     env: { HOME: "/home/harness", ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
@@ -206,6 +208,10 @@ test("harnessDigest binds argv, env, cwd, MCP config and a terminal, field by fi
   const onTty = "sha256:b88bd377f497a53567aed8140af062ce5199a5e38cdd2c73cda79c87343cb31c";
   assert.equal(harnessDigest({ ...interactive, tty: { rows: 40, cols: 120 } }), onTty);
   assert.equal(harnessDigest({ ...interactive, tty: { rows: 1, cols: 1 } }), onTty, "the terminal, not its size");
+  assert.equal(
+    harnessDigest({ ...interactive, tty: { rows: 40, cols: 120 }, claudeJson: '{"hasCompletedOnboarding":true}' }),
+    "sha256:91bc5b2535128d70debd8be91c280d694b5eea4ae3e8a8c802f77428a474b3d9",
+  );
 });
 
 test("helper errors surface with their kind", async () => {

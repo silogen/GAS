@@ -115,3 +115,25 @@ print(json.dumps(["/harness/bin/claude", "-p", prompt,
   "--permission-mode", "acceptEdits"]))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
   export HARNESS_ARGV
 }
+
+# HARNESS_ARGV for HARNESS_IN_VM=1 with HARNESS_TTY=1: the same claude and
+# tool lists without a prompt, so it starts Claude Code's own interface, in
+# the permission mode the developer names (default: default), never
+# bypassPermissions. --strict-mcp-config: the gateway's server, from
+# --mcp-config, is its only one, and it does not take the .mcp.json the runner
+# writes in its working directory for a project's, to approve.
+#   axis_guest_claude_tty_argv [<permission mode>]
+axis_guest_claude_tty_argv() {
+  local mode="${1:-default}"
+  if [ "$mode" = "bypassPermissions" ]; then
+    echo "[gating] FAIL: the harness's own interface never runs in bypassPermissions" >&2
+    return 2
+  fi
+  HARNESS_ARGV="$(python3 -c 'import json, sys
+mode, allowed, disallowed = sys.argv[1:4]
+print(json.dumps(["/harness/bin/claude",
+  "--bare", "--mcp-config", "/home/harness/.mcp.json", "--strict-mcp-config",
+  "--allowedTools", allowed, "--disallowedTools", disallowed,
+  "--permission-mode", mode]))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+  export HARNESS_ARGV
+}
