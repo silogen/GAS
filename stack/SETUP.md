@@ -71,19 +71,24 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 `node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
 `SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
 to the main index. Nothing in this repository runs it: the orchestrator runs it
-after each session, or a timer does.
+after each session, or a timer does. With the broker (`GAS_BROKER_SOCKET`), the
+ledger is the broker's `/var/lib/gas-broker/audit.db`, which only the
+`gas-broker` user can read: run the shipper as that user, with `AUDIT_DB` set
+to it.
 
-**Policy authority.** `GAS_POLICY_AUTHORITY` picks who decides policy, and the
-connector enforces that authority's verdict. DefenseClaw is the default
-(below). `GAS_POLICY_AUTHORITY=amd` runs the AMD rules instead, in process,
-with no DefenseClaw. Switching means restarting the connector.
-Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
+**Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
+command, and the connector enforces the stricter verdict. The default,
+`defenseclaw,amd`, asks DefenseClaw (below) and the AMD rules, in process. The
+two parse commands differently, so each refuses commands the other admits
+(`tests/admission/fixtures.json` records which). `GAS_POLICY_ENGINES=amd`
+runs the AMD rules alone, with no DefenseClaw. Switching means restarting the
+connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** It is the connector's default engine: without
+**DefenseClaw.** It is one of the connector's default engines: without
 `DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
 `$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
-first or name `GAS_POLICY_AUTHORITY=amd`. The authority, the Claude Code hook and the
+first or name `GAS_POLICY_ENGINES=amd`. The engines, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
@@ -104,7 +109,7 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 - its own `HOME`, and never `defenseclaw setup`, which patches
   `~/.claude/settings.json`.
 
-Check it with real AXIS: `GAS_POLICY_AUTHORITY=defenseclaw bash scripts/admission_demo.sh`.
+Check it with real AXIS: `GAS_POLICY_ENGINES=defenseclaw,amd bash scripts/admission_demo.sh`.
 
 What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
 partition and scorer, and on one third-party benchmark (Halo, October 2026):
@@ -167,6 +172,80 @@ is a refusal, not a rewrite. Fetch and push use
 key still sits in the Node heap after load; a mode-600 file is a reduction,
 not elimination. After this path is live, revoke any standing PAT in GitHub,
 CI, and this box — deleting the injection site does not revoke the credential.
+From a checkout, `GAS_LAYOUT=user node scripts/credential_proxy_server.mjs`
+runs the proxy as the desk user, so everything running as that user can read
+the key. The installed services run it as its own account (below).
+
+**Ledger checkpoints and the witness.** Required by `GAS_PROFILE=production`,
+off otherwise. The ledger's writer (the broker; a gateway on its own ledger in
+a checkout) signs checkpoints of its authority log, events and device samples
+with a TPM key and sends them to a witness that runs on a host IT controls,
+never the desk. Steps, alarms and the Halo test are in
+[`witness/README.md`](./witness/README.md). In short:
+`sudo bash platforms/halo/install_ledger_key.sh $USER` makes the key;
+`node scripts/ledger_checkpoint.mjs id` prints the ledger id; IT enrolls both
+with `witness/witness-admin.mjs enroll`; then start the writer with
+`LEDGER_SIGNER=tpm`, `LEDGER_TPM_HANDLE`, `LEDGER_TPM_AUTH_FILE`,
+`LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and `LEDGER_WITNESS_PUBKEY_FILE`,
+the witness's key that its cosignatures are checked against (production
+requires it, and refuses to start while the witness cannot vouch for the
+ledger). The installed services put these in `/etc/gas/broker.env`.
+
+**Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
+unless it runs as the installed services: its own system account, code and
+Node owned by root in `/opt/gas`, keys in `/etc/gas`, its wallet and state
+tree in `/var/lib/gas` that only that account can open, and tool commands in
+the session microVM. The ledger is the broker's (`broker/brokerd.mjs`, account
+`gas-broker`), in `/var/lib/gas-broker`: it alone writes it, checks it against
+its authority log, and signs the checkpoints with the TPM key. Then nothing
+running as the desk user (Claude Code, the agent's commands, a bad package)
+can change GAS code, policies, keys or the ledger, and the gateway's account
+cannot write the ledger except through the broker. Root still can; the
+witness catches that. Running from a checkout is the opt-out,
+`GAS_LAYOUT=user`: the gateway warns at every start and records
+`axis.gateway.layout` in the ledger. The repo's scripts set it; production
+refuses it. To install, after `npm ci`, the microVM build and the ledger key:
+
+```bash
+sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
+  --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --env AXIS_SELECTOR_MODEL=<the selector model> \
+  [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
+  [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
+bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
+```
+
+The gateway runs `GAS_PROFILE=production`, as the broker does, so the
+installer first asks the gateway's production check about the settings it
+would write and refuses, changing nothing, with what that check names:
+DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
+`--profile dev` installs the gateway with the development
+defaults instead, for a test install. A service that does not get ready fails
+the install, after its status and log.
+
+The header of `install_service_accounts.sh` lists the accounts, paths and units.
+Each socket a service serves has a group of its own, holding that service and
+its one client (`gas-helper-socket`, `gas-broker-gateway`, `gas-broker-helper`,
+`gas-broker-proxy`, `gas-ticket-socket`): Node cannot see a unix-socket
+caller's uid, so the group is the whole check, and the broker refuses to start
+on a socket group with more in it. The sandbox helper and its Firecracker VMMs
+run as `gas-sandbox`, which cannot open the ledger or the gateway's state
+tree: the gateway packs and applies lease directories itself
+(`SANDBOX_TREE_BIN`), and the helper redeems each exec's run receipt with the
+broker, the start gate's policy probe calls included. With a GitHub App, the credential proxy runs as `gas-cred`. Its key
+moves to `/etc/gas/github-app.pem`, which neither the desk user nor the
+gateway's account can read, only the gateway can open its ticket socket, and
+the broker checks each ticket's purpose. The proxy refuses to start as the
+gateway's account, with a key or socket directory another account could
+change, or with anyone but the gateway in the ticket socket's group. Without
+an App, `sudo bash /opt/gas/stack/platforms/halo/probe_credential_proxy.sh`
+checks the same separation with a made-up token and a pretend GitHub.
+`--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6), and so does
+an install over one whose gateway still had the ledger: the ledger goes to
+the broker, the wallet and state tree to the gateway, and the old path is left
+with a tombstone that nothing reopens. Auditors in the `gas-audit` group read
+`/var/lib/gas-audit/audit.db`, a snapshot the broker refreshes after
+checkpoints, never the live ledger.
 
 ## Notes
 

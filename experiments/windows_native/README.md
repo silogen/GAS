@@ -201,7 +201,7 @@ the release's `checksums.txt`), configured as
 `stack/platforms/halo/start_defenseclaw.sh` does: Claude Code connector, the
 AMD rule pack, action mode, approval held at HIGH, `regex_only`, API on
 127.0.0.1, its own `DEFENSECLAW_HOME` and `HOME`, and never
-`defenseclaw setup`. The gateway runs with `GAS_POLICY_AUTHORITY=defenseclaw`,
+`defenseclaw setup`. The gateway runs with `GAS_POLICY_ENGINES=defenseclaw,amd`,
 `DEFENSECLAW_CONSULT=enforce` (fail closed) and `GAS_INGRESS=on`; every
 command runs in the session microVM.
 
@@ -319,7 +319,7 @@ inside the sandbox need host AXIS, which waits on MXC.
 | Approver service | works | named pipes, as the desk user (`gas.cmd approve`) |
 | Catalog file effects (`openat2` applier) | off | Linux-only; refused as `file_effects_linux_only` |
 | Claude Code hook | not run live | unit tests pass; it is installed by `claude_job.sh` (bash) |
-| DefenseClaw | works | 1.0.2 Windows release: policy authority, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
+| DefenseClaw | works | 1.0.2 Windows release: policy engine, turn consult and ingress screen; see [above](#with-main-merged-and-defenseclaw) |
 | Semantic router | not tried | |
 | Lemonade | works | Vulkan on the 780M |
 | Gateway unit tests | 847 of 880 pass, 19 skipped | 11 delete an open SQLite file (EBUSY), 1 needs symlink privilege, 2 need `python3` |

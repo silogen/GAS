@@ -26,6 +26,7 @@ export async function startBrokerProcess(t, extraEnv = {}) {
     process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`);
   const env = {
     PATH: process.env.PATH,
+    GAS_LAYOUT: "user",
     BROKER_AUDIT_DB: join(dir, "audit.db"),
     BROKER_GATEWAY_SOCKET: sock("gateway"),
     BROKER_HELPER_SOCKET: sock("helper"),

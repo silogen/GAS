@@ -78,6 +78,33 @@ test("a turn lease starts with the previous turn's files; inbox, tmp and links s
   }
 });
 
+test("a subagent's session keeps its own head: it starts from the work's, and the work's head stays the parent's", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("T1", root);
+    const parent = t.seeder();
+    await parent.ensure(t.call("T1"));
+    t.write("T1", "notes.txt", "the parent's\n");
+    // A subagent's lease under the parent's turn, and two turns of its own under it.
+    t.mint("S", "T1");
+    t.mint("S1", "S");
+    t.mint("S2", "S");
+    const sub = createWorkspaceSeeder({ sink: t.sink, stateRoot: t.stateRoot, record: (_who, seed) => t.records.push(seed), headKey: "S" });
+    assert.equal((await sub.ensure(t.call("S1"))).source_lease_id, "T1");
+    assert.equal(t.read("S1", "notes.txt"), "the parent's\n");
+    t.write("S1", "notes.txt", "the subagent's\n");
+    sub.retired("S1");
+    t.sink.applyLeaseCommand({ command_id: "revoke:S1", op: LEASE_OP.revoke, lease_id: "S1" });
+    assert.equal((await sub.ensure(t.call("S2"))).source_lease_id, "S1");
+    assert.equal(t.read("S2", "notes.txt"), "the subagent's\n");
+    assert.equal(readHead(t.stateRoot, "S"), "S2");
+    assert.equal(readHead(t.stateRoot, root), "T1", "the parent's next turn starts from its own files");
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test("a seed copies, never links: revoking or deleting one lease's directory leaves the other", async () => {
   const t = await setup();
   try {
