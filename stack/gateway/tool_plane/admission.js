@@ -5,9 +5,9 @@
 // The admission engine both gateway servers (unified_server.js and the
 // standalone server.js) ask about each `run` call before the broker commits it.
 // It is the one gate that reads what a command does: the AMD rules
-// (shared/admission/amd_rules.js) or DefenseClaw (shared/admission/
-// defenseclaw.js), whichever GAS_POLICY_AUTHORITY names; DefenseClaw by
-// default.
+// (shared/admission/amd_rules.js) and DefenseClaw (shared/admission/
+// defenseclaw.js), whichever GAS_POLICY_ENGINES names; both by default, the
+// strictest verdict deciding (shared/admission/combined.js).
 
 import { resolve } from "node:path";
 
@@ -28,13 +28,15 @@ export function admissionCwd(stateRoot, identity) {
 /**
  * The configured engine. Throws on a setting that cannot be used, so a bad
  * setting stops the server at startup rather than surprising a call.
- * @returns {{ label: string, judge: (call: { command: string, identity: object, trace: object|null, cwd?: string|null, toolUseId?: string|null }) => Promise<object> }}
- *   judge resolves to handleRun's admission inputs: {} without an engine.
+ * @returns {{ label: string, name: string, judge: (call: { command: string, identity: object, trace: object|null, cwd?: string|null, toolUseId?: string|null }) => Promise<object> }}
+ *   name is the policy authority; judge resolves to handleRun's admission
+ *   inputs: {} without an engine.
  */
 export function connectorAdmission(env = process.env) {
   const { name, engine, mode } = admissionFromEnv(env);
   return {
     label: engine ? `${name}/${mode}` : "none",
+    name,
     judge: async ({ command, identity, trace, cwd = null, toolUseId = null }) => {
       if (!engine) return {};
       return judgeCall(
@@ -47,6 +49,13 @@ export function connectorAdmission(env = process.env) {
           identity: identity.identityBlock(),
           trace,
           toolUseId,
+          lineage: identity.lineage?.lease_id
+            ? {
+                campaign_id: identity.lineage.campaign_id ?? null,
+                lease_id: identity.lineage.lease_id,
+                parent_session: identity.parentSessionId?.() ?? null,
+              }
+            : null,
         }),
       );
     },

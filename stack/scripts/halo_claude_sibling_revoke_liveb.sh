@@ -19,6 +19,7 @@
 #
 # SNAPSHOT_TEMPLATE defaults false: Halo's runner still speaks RunnerHello.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"

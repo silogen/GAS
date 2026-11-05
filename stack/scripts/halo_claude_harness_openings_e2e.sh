@@ -608,7 +608,7 @@ for (;;) {
     let decision = null;
     if (a.kind === "plan") {
       const { approval } = await requestOnce(admin, { op: "show", approval_id: a.approval_id });
-      decision = approval.plan.includes("APPROVE-") ? { op: "approve" } : { op: "deny", reason: "e2e: not this plan" };
+      decision = approval.plan.includes("APPROVE-") ? { op: "approve", plan_digest: approval.plan_digest } : { op: "deny", reason: "e2e: not this plan" };
     } else if (a.kind === "question") {
       const { approval } = await requestOnce(admin, { op: "show", approval_id: a.approval_id });
       if (String(approval?.question ?? "").includes("SLOW-") && Date.now() - seen.get(a.approval_id) < 20_000) continue;

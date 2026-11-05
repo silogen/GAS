@@ -77,7 +77,7 @@ export function loadHookConfig(env = process.env, { access = defaultAccess } = {
     problems.push(
       `CLAUDE_HOOK=${cfg.mode} is not one of ${CLAUDE_HOOK_MODES.join(", ")}. The hook only logs: ` +
         `Claude Code runs the tool anyway when a hook fails, so it cannot gate anything. The ` +
-        `connector's GAS_POLICY_AUTHORITY is the gate.`,
+        `connector's GAS_POLICY_ENGINES are the gate.`,
     );
   }
   if (cfg.mode === "log") {

@@ -107,6 +107,8 @@ cp "$STACK/TELEMETRY_CONTRACT.md" "$PKG/"
 commit="$(git -C "$STACK" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 [ -n "$(git -C "$STACK" status --porcelain 2>/dev/null)" ] && commit="$commit-dirty"
 ( source "$STACK/platforms/halo/versions.env"
+  # The AXIS commit actually built, not the branch name AXIS_REF may hold.
+  built="$(cut -d' ' -f2 "${HALO_TOOLS:-$HOME/halo-toolchain}/bin/.axis-ref" 2>/dev/null)" && [ -n "$built" ] && AXIS_REF="$built"
   COMMIT="$commit" python3 - "$PKG" <<'PY'
 import datetime, hashlib, json, os, sys
 pkg = sys.argv[1]

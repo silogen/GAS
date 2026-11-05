@@ -9,7 +9,8 @@
 // the repository's settings, hooks and MCP files with it. This reads committed
 // text only:
 //
-//   commit   GAS_PROJECT_MEMORY_REF when set. Otherwise the commit the work
+//   commit   GAS_PROJECT_MEMORY_REF when set, a full commit id: a ref could
+//            move between launches. Otherwise the commit the work
 //            started from, pinned beside the work's conversation (outside every
 //            lease) the first time the work launches, so a commit the agent
 //            makes during the work never becomes memory. A work that already
@@ -198,17 +199,23 @@ export function writePin(path, { commit, repository }) {
   renameSync(tmp, path);
 }
 
+/** A full commit id as git prints it, SHA-1 or SHA-256. */
+export function isCommitId(value) {
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(String(value ?? ""));
+}
+
 /**
- * Which commit the memory comes from: GAS_PROJECT_MEMORY_REF; else the work's
- * pin, the first of `pins` that exists (`path`); else HEAD for a new work, to
- * be pinned.
+ * Which commit the memory comes from: GAS_PROJECT_MEMORY_REF, a full commit id
+ * that exists (a ref is refused: whoever can move it would pick the memory
+ * that does not taint); else the work's pin, the first of `pins` that exists
+ * (`path`); else HEAD for a new work, to be pinned.
  * @returns {{ commit: string, pinned_by: "env"|"work"|"work_start", path?: string } | { reason: string }}
  */
 export function memoryCommit(repo, { env = {}, pins = [], existingWork = false } = {}) {
   const ref = String(env.GAS_PROJECT_MEMORY_REF ?? "").trim();
   if (ref) {
-    const commit = repo.commitOf(ref);
-    return commit ? { commit, pinned_by: "env" } : { reason: "ref_not_found" };
+    if (!isCommitId(ref)) return { reason: "ref_not_a_commit_id" };
+    return repo.commitOf(ref) === ref ? { commit: ref, pinned_by: "env" } : { reason: "ref_not_found" };
   }
   for (const path of pins) {
     if (!path || !existsSync(path)) continue;

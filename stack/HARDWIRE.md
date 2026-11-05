@@ -157,7 +157,9 @@ needs that qualifier. Not claimed: guest root / a compromised guest kernel
 cannot see guest copies. Phase C must not pass on M1 alone.
 
 **Read-only harness drive.** Owner: `isolation_sandbox` helper (same seat as
-workspace/token drives). Firecracker `harness.ext4` is `is_read_only: true`;
+workspace/token drives). It packs the tree once per helper start into
+`<state_dir>/sbx-harness/harness.ext4`; every VMM jail gets that one image
+`--ro-bind`, like the rootfs. Firecracker `harness.ext4` is `is_read_only: true`;
 the guest mounts `/dev/vdd` `ro` at `/harness`. Claude is not baked into
 rootfs. Rebuild the rootfs to pick up uid 10000, `/harness`, and
 `axis-channel` (`messages-probe`, `connect-probe`, `guest-proxy`). If that

@@ -41,11 +41,20 @@ import {
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  buildLlmCompaction,
   buildLlmIngress,
   buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
-import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
+import {
+  extractRequest,
+  extractResponseJson,
+  firstMessageText,
+  historyOf,
+  isCompactionRequest,
+  isNewUserTurn,
+  parseAnthropicSSE,
+} from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
@@ -53,6 +62,7 @@ import { createIngressScreen } from "./ingress_screen.js";
 import {
   governBetas,
   ingressConfig,
+  ingressDigest,
   offerOnlyServedTools,
   stripProviderFields,
   stripServerSide,
@@ -60,8 +70,10 @@ import {
   systemTexts,
   ungovernedToolUses,
 } from "../../shared/ingress.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
+import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
 
 await applyUpstreamTimeout();
 
@@ -88,6 +100,7 @@ function parseJsonEnv(v) {
  *   onIngressClassified?: ((record: object) => void)|null,
  *   onSystemPrompt?: ((session: string, turn: number, texts: string[]) => void|Promise<void>)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
+ *   onNewTurn?: ((session: string, turn: number, trace: object) => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
@@ -102,10 +115,12 @@ export function createInferenceProxy({
   onIngressClassified = null,
   onSystemPrompt = null,
   onAuditedRequest = null,
+  onNewTurn = null,
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
 } = {}) {
+  assertSessionSeam(env);
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
@@ -184,9 +199,10 @@ export function createInferenceProxy({
         env,
         onIngress,
         onCheck: onIngressCheck,
-        emit: (record, { identity: who, trace, lineage }) => theSink.emit(buildLlmIngress(who, trace, record, lineage)),
-        emitClassified: (record, { identity: who, trace, lineage }) => {
-          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage));
+        emit: (record, { identity: who, trace, lineage, requestSeq }) =>
+          theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
+        emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq));
           onIngressClassified?.(record);
         },
       })
@@ -236,6 +252,28 @@ export function createInferenceProxy({
     }
   }
 
+  // Claude Code compacts a long conversation in two requests: one asks the
+  // model for a summary (isCompactionRequest); the next starts a new history
+  // whose only user message is that summary. Neither is a user prompt, so
+  // neither opens a turn: classifying the summary would let text the model
+  // wrote from what it read choose the next envelope. Any other new history
+  // (a /clear, then a prompt) opens one as before.
+  let compactionAsked = false;
+  let lastHistory = null;
+  function compactionStep(body) {
+    const history = historyOf(body);
+    const before = lastHistory;
+    const asked = compactionAsked;
+    lastHistory = history;
+    compactionAsked = isCompactionRequest(body);
+    if (compactionAsked) return { phase: "requested", messages: history.messages };
+    const replaced = Boolean(before) && (history.messages < before.messages || history.head !== before.head);
+    if (asked && replaced && history.lastUser === 0) {
+      return { phase: "continued", messages: history.messages, messages_before: before.messages };
+    }
+    return null;
+  }
+
   async function handle(req, res) {
     const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
     const url = req.url || "/";
@@ -272,8 +310,16 @@ export function createInferenceProxy({
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
-    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody));
+    const compaction = reqBody ? compactionStep(reqBody) : null;
+    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
+    if (newTurn && typeof onNewTurn === "function") {
+      try {
+        await onNewTurn(identity.session, trace.turn ?? 0, trace);
+      } catch (e) {
+        console.error("[lemon-proxy] new turn hook failed:", e.message || e);
+      }
+    }
 
     // MCP tools the gateway does not serve are taken out of what the model is
     // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
@@ -351,7 +397,7 @@ export function createInferenceProxy({
     // request here.
     if (ingress && reqBody) {
       try {
-        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage() });
+        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
         if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
       } catch (e) {
         console.error("[lemon-proxy] ingress screen failed:", e.message || e);
@@ -361,6 +407,28 @@ export function createInferenceProxy({
       }
     }
 
+    // The summary is screened as the content it is, where classifying it as
+    // a prompt used to read it.
+    if (compaction) {
+      if (compaction.phase === "continued") {
+        const text = firstMessageText(reqBody);
+        compaction.summary = { digest: ingressDigest(text), chars: text.length };
+        if (ingress) {
+          try {
+            const screened = await ingress.screenSummary(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
+            if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+            compaction.summary = { digest: screened.ingress.digest, chars: screened.ingress.chars, withheld: screened.changed };
+          } catch (e) {
+            console.error("[lemon-proxy] compaction summary screen failed:", e.message || e);
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "ingress screen failed; request not forwarded" } }));
+            return;
+          }
+        }
+      }
+      theSink.emit(buildLlmCompaction(identity, trace, compaction, requestLineage(), seq));
+    }
+
     // On a new turn, classify the prompt into ONE envelope. Write the proposal to
     // the ledger (audit) AND hand it to onTurnClassified (the unified gateway's
     // in-memory seam). Classify the LAST user message, not the full prompt (whose
@@ -368,7 +436,7 @@ export function createInferenceProxy({
     if (cfg.classifyEnabled && newTurn) {
       try {
         const classifyText = reqInfo.lastUserText || reqInfo.promptText;
-        const cls = await classifyTurn(classifyText, env);
+        const cls = await classifyTurn(classifyText, env, { trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
           await onTurnClassified(identity.session, trace.turn ?? 0, cls);
@@ -479,7 +547,7 @@ export function createInferenceProxy({
 
     const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
     let raw;
-    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null };
+    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
 
     if (translate && upstream.ok) {
       const oaiRaw = await upstream.text().catch(() => "");
@@ -530,6 +598,7 @@ export function createInferenceProxy({
         status: upstream.status, durationMs,
         promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
         completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
+        toolUseIds: parsed.toolUseIds,
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),
@@ -613,6 +682,7 @@ export function createInferenceProxy({
     cfg,
     identity,
     traceState,
+    sessionTrace,
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),
@@ -636,6 +706,18 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
+  try {
+    enforceLayout({ env: process.env, component: "lemonade-proxy", userOnly: true });
+  } catch (e) {
+    console.error(e.message || e);
+    process.exit(2);
+  }
+  if (sessionEnabled(process.env)) {
+    process.stderr.write(
+      "[lemonade-proxy] DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes\n",
+    );
+    process.exit(2);
+  }
   const _default = createInferenceProxy();
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {

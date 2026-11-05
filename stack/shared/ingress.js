@@ -58,8 +58,11 @@ export const CLAUDE_CODE_LEGACY_TOOL_NAMES = Object.freeze({
  *  answers are GAS's or the user's words. */
 export const PLANNING_TOOLS = Object.freeze(["submit_plan", "ask_user", "permission"]);
 
+// A subagent's answer is screened like a run result; a subagent that read
+// content that taints it taints the delegating session itself.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
+  "mcp__axis__delegate",
   "mcp__axis__session_info",
   ...PLANNING_TOOLS.map((t) => `mcp__axis__${t}`),
   ...HARNESS_BOOKKEEPING_TOOLS,

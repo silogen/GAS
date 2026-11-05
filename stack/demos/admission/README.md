@@ -6,8 +6,8 @@ SPDX-License-Identifier: MIT
 
 # Admission engine and the ledger's copy in Splunk
 
-AXIS contains what a command can touch; the admission engine decides whether
-it runs at all. With `GAS_POLICY_AUTHORITY=amd`, the connector asks the AMD
+AXIS contains what a command can touch; the admission engines decide whether
+it runs at all. With `GAS_POLICY_ENGINES=amd`, the connector asks the AMD
 rules about each call before the broker commits it: a refused call gets no
 receipt and never reaches AXIS.
 
@@ -22,7 +22,7 @@ events, and a query answered by either store returns the same thing.
    refused it, and the ledger records `decision=block`, `block_reason=policy`,
    `admission.decision=refuse` with `admission.engine.rule_ids`.
 2. **Admit.** An ordinary command runs (`decision=allow`), and its record
-   names the same authority and policy digest (`admission.engine.name`,
+   names the same engines and policy digest (`admission.engine.name`,
    `admission.engine.policy_digest`).
 3. **Splunk** (when configured). The ledger is shipped, and for each session
    `audit_read.mjs` returns the same events from Splunk as from SQLite.
@@ -60,10 +60,12 @@ Real AXIS, from `stack/`:
 AXIS_POLICY=platforms/halo/axis-policy-native.yaml bash scripts/admission_demo.sh ./artifacts/admission
 ```
 
-`GAS_POLICY_AUTHORITY=defenseclaw` runs the same checks with DefenseClaw judging
+`GAS_POLICY_ENGINES=defenseclaw` runs the same checks with DefenseClaw judging
 (`platforms/halo/start_defenseclaw.sh`, started and stopped by the script),
 and also checks the record names DefenseClaw's evaluation and policy digest.
-Its AMD rule pack uses the AMD rules' ids.
+Its AMD rule pack uses the AMD rules' ids. `GAS_POLICY_ENGINES=defenseclaw,amd`,
+the connector's default, runs both engines and checks the same, with each
+engine's verdict in `admission.engine.engines`.
 
 With a Splunk set up as [SETUP.md](../../SETUP.md) describes, add the shipper's
 settings (`SPLUNK_HEC_URL`, `SPLUNK_HEC_TOKEN_FILE`, `SPLUNK_HEC_ACK`) and the

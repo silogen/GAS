@@ -7,6 +7,9 @@
 # stack/platforms/windows/artifacts.json. A change to what they are built
 # from (the sandbox protocol, the runner, the guest, the Go helper) leaves the
 # pinned release speaking the old protocol, so it must come with a new pin.
+# sandbox-protocol's control.rs is not one of them: it is the Linux
+# sandbox-helper's control socket, which the guest runner does not use and
+# the Go helper implements on its own.
 #
 #   windows-release-pin.sh <base-ref>     # e.g. origin/main
 #
@@ -22,7 +25,8 @@ built_from="$(printf '%s\n' "$changed" | grep -E \
   -e '^stack/isolation_sandbox/crates/sandbox-(protocol|runner)/' \
   -e '^stack/isolation_sandbox/guest/' \
   -e '^experiments/windows_native/ovmm/.*\.(go|mod|sum)$' \
-  | grep -vE '_test\.go$' || true)"
+  | grep -vE -e '_test\.go$' \
+    -e '^stack/isolation_sandbox/crates/sandbox-protocol/src/control\.rs$' || true)"
 
 if [ -z "$built_from" ]; then
   echo "no change to what the Windows release is built from"

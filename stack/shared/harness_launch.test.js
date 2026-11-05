@@ -326,6 +326,36 @@ test("harness_launch.mjs: through a stdio connector, memory needs the named comm
   assert.ok(dc.seen.length >= 2 && dc.seen.every((b) => b.tool === "message" && b.direction === "prompt"));
 });
 
+test("harness_launch.mjs: GAS_PROJECT_MEMORY_REF must be a full commit id that names a commit, or the plan stops before any memory is read", async (t) => {
+  const repo = repoWith({ "CLAUDE.md": "# Notes\n" });
+  const dc = await standInDefenseClaw(() => ({ action: "allow", severity: "NONE" }));
+  const work = mkdtempSync(join(tmpdir(), "gas-launch-"));
+  t.after(async () => {
+    await dc.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  });
+  writeFileSync(join(work, "token"), "tok");
+  const settings = {
+    GAS_PROJECT_MEMORY: "on",
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: join(work, "token"),
+    AUDIT_DB: join(work, "audit.db"),
+  };
+  const ref = await plan(["--workdir", repo, "--out", join(work, "ref")], { ...settings, GAS_PROJECT_MEMORY_REF: "HEAD" });
+  assert.equal(ref.status, 2);
+  assert.match(ref.stderr, /GAS_PROJECT_MEMORY_REF must be a full commit id, not "HEAD"/);
+  assert.equal(ref.stdout, "");
+  const missing = await plan(["--workdir", repo, "--out", join(work, "missing")], { ...settings, GAS_PROJECT_MEMORY_REF: "0".repeat(40) });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /names no commit/);
+  assert.equal(missing.stdout, "");
+  assert.equal(dc.seen.length, 0, "no memory was screened");
+  const off = await plan(["--workdir", repo, "--out", join(work, "off")], { ...settings, GAS_PROJECT_MEMORY: "off", GAS_PROJECT_MEMORY_REF: "HEAD" });
+  assert.equal(off.status, 0, "with memory off, the setting is not read");
+});
+
 test("the stdio connector refuses to start on a record of memory nobody named, and starts on one from the named commit", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "gas-connector-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));

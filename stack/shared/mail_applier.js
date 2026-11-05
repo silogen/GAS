@@ -66,7 +66,6 @@
 
 import http from "node:http";
 import net from "node:net";
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -88,18 +87,18 @@ import {
   utimesSync,
   writeSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 import { assertCatalog, normalizeEgress } from "./catalog.js";
 import { MAIL_APPLY_STATUS, MAIL_SEND_DESCRIPTOR } from "./effect_grant.js";
+import { PEERCRED_SRC, compilePeercred, readPeerCred } from "./peercred.js";
 export { mailSlotOnLease } from "./catalog.js";
+export { PEERCRED_SRC };
 
 export const MAIL_TICKET_TTL_MS = 60 * 1000;
 export const MAIL_HOLD_MS = 30 * 1000;
 export const MAIL_SMTP_TIMEOUT_MS = 10_000;
 export const MAIL_STATES = MAIL_APPLY_STATUS;
-export const PEERCRED_SRC = join(dirname(fileURLToPath(import.meta.url)), "peercred.c");
 const TMPFS_MAGIC = 0x01021994;
 const RAMFS_MAGIC = 0x858458f6;
 
@@ -433,54 +432,6 @@ function writeHoldExclusive(path, row) {
     throw e;
   }
   closeSync(fd);
-}
-
-function compilePeercred(outPath) {
-  // Same hardening as the file applier's helper.
-  execFileSync(
-    "cc",
-    [
-      "-O2",
-      "-std=c11",
-      "-U_FORTIFY_SOURCE",
-      "-D_FORTIFY_SOURCE=2",
-      "-fstack-protector-strong",
-      "-fPIE",
-      "-pie",
-      "-Wl,-z,relro,-z,now",
-      "-o",
-      String(outPath),
-      PEERCRED_SRC,
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-  try {
-    chmodSync(outPath, 0o700);
-  } catch {
-    /* */
-  }
-  return String(outPath);
-}
-
-function readPeerCred(socket, bin) {
-  if (process.platform !== "linux" || !bin) return { skipped: true, uid: null, pid: null };
-  const fd = Number.isInteger(socket?._handle?.fd) ? socket._handle.fd : socket?.fd;
-  if (!Number.isInteger(fd) || fd < 0) return null;
-  try {
-    const out = execFileSync(bin, {
-      encoding: "utf8",
-      stdio: [fd, "pipe", "pipe"],
-      timeout: 2000,
-    });
-    const [uid, gid, pid] = String(out || "")
-      .trim()
-      .split(/\s+/)
-      .map((n) => Number(n));
-    if (!Number.isInteger(uid) || !Number.isInteger(pid)) return null;
-    return { uid, gid, pid };
-  } catch {
-    return null;
-  }
 }
 
 /** A peer that could not be read (no SO_PEERCRED off Linux) does not match. */
