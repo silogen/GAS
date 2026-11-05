@@ -24,6 +24,13 @@
 // it carries back (`results`: which scripted call, ok or not, and its text),
 // so a harness whose own output stays where it runs can still be judged.
 //
+// For compaction: `inputTokens` is the input size each answer reports, so a
+// large one tells Claude Code its context is nearly full. `inputTokensFrom`
+// reports it only for requests with at least that many messages, so a
+// compacted history, being short, does not compact again. `logShape` logs
+// each request's shape (message count, the last message's role and block
+// types, the start of the first and last text) and the answer it got.
+//
 // Library: const api = await startFakeAnthropic({ commands: ["echo hi"] });
 // CLI:     node fake_anthropic.js --port 18555 --command 'echo hi' [--command ...]
 //          [--call NAME JSON]   (a call to tool NAME with input JSON, in order with --command)
@@ -37,6 +44,8 @@
 //                            as a title, gets text either way)
 //          [--log-tools]    (also log each offered tool: whether it is deferred
 //                            (defer_loading), and a built-in's description)
+//          [--input-tokens N] [--input-tokens-from M] [--log-shape]
+
 
 import { createServer } from "node:http";
 import { appendFileSync, realpathSync } from "node:fs";
@@ -44,6 +53,31 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const TOOL = "mcp__axis__run";
+const INPUT_TOKENS = 12;
+const TEXT_HEAD = 200;
+
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b?.type === "text").map((b) => b.text ?? "").join(" ");
+}
+
+function blockTypes(content) {
+  if (typeof content === "string") return ["text"];
+  return Array.isArray(content) ? content.map((b) => b?.type ?? "?") : [];
+}
+
+function shapeOf(parsed) {
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  const last = messages.at(-1) ?? null;
+  return {
+    messages: messages.length,
+    last: last ? { role: last.role ?? null, blocks: blockTypes(last.content) } : null,
+    first_text: textOf(messages[0]?.content).slice(0, TEXT_HEAD),
+    last_text: textOf(last?.content).slice(0, TEXT_HEAD),
+    max_tokens: parsed.max_tokens ?? null,
+  };
+}
 
 function sse(res, events) {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -51,7 +85,7 @@ function sse(res, events) {
   res.end();
 }
 
-function messageEvents(model, block, stopReason) {
+function messageEvents(model, block, stopReason, inputTokens) {
   const start = block.type === "tool_use" ? { ...block, input: {} } : { type: "text", text: "" };
   const delta =
     block.type === "tool_use"
@@ -67,7 +101,7 @@ function messageEvents(model, block, stopReason) {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: 12, output_tokens: 1 },
+        usage: { input_tokens: inputTokens, output_tokens: 1 },
       },
     }],
     ["content_block_start", { index: 0, content_block: start }],
@@ -92,12 +126,18 @@ export async function startFakeAnthropic({
   keepAlive = false,
   anyTools = false,
   logTools = false,
+  inputTokens = INPUT_TOKENS,
+  inputTokensFrom = 0,
+  logShape = false,
+
 } = {}) {
   const script = steps ? [...steps] : commands.map((command) => ({ name: TOOL, input: { command } }));
   const requests = [];
   const toolUseIds = [];
   const names = new Map();
   let bashPending = attemptBash !== null;
+  const reportedInput = (parsed) =>
+    (Array.isArray(parsed.messages) ? parsed.messages.length : 0) >= inputTokensFrom ? inputTokens : INPUT_TOKENS;
 
   const server = createServer((req, res) => {
     let body = "";
@@ -107,19 +147,20 @@ export async function startFakeAnthropic({
     });
     req.on("end", () => {
       const path = req.url.split("?")[0];
-      if (req.method === "POST" && path.endsWith("/v1/messages/count_tokens")) {
-        res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ input_tokens: 12 }));
-      }
-      if (req.method !== "POST" || !path.endsWith("/v1/messages")) {
-        res.writeHead(404, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ type: "error", error: { type: "not_found_error", message: path } }));
-      }
       let parsed = {};
       try {
         parsed = JSON.parse(body);
       } catch {
         /* recorded as empty */
+      }
+      const input = reportedInput(parsed);
+      if (req.method === "POST" && path.endsWith("/v1/messages/count_tokens")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ input_tokens: input }));
+      }
+      if (req.method !== "POST" || !path.endsWith("/v1/messages")) {
+        res.writeHead(404, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ type: "error", error: { type: "not_found_error", message: path } }));
       }
       const offered = (parsed.tools ?? []).map((t) => t.name);
       const canarySeen = canary === null ? undefined : body.includes(canary);
@@ -134,7 +175,6 @@ export async function startFakeAnthropic({
         system.text = parsed.system ?? null;
         system.first_message = parsed.messages?.[0] ?? null;
       }
-      const t = Date.now();
       const last = parsed.messages?.[parsed.messages.length - 1];
       const results = (Array.isArray(last?.content) ? last.content : [])
         .filter((b) => b?.type === "tool_result")
@@ -174,13 +214,22 @@ export async function startFakeAnthropic({
         block = { type: "text", text: "Done." };
         stop = "end_turn";
       }
-      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system, stop, results, userAgent, tools });
+      const shape = logShape
+        ? {
+            ...shapeOf(parsed),
+            input_tokens: input,
+            answer: block.type === "tool_use" ? { type: "tool_use", id: block.id, name: block.name } : { type: "text" },
+          }
+        : {};
+      const t = Date.now();
+      requests.push({ t, offered, stream: Boolean(parsed.stream), model: parsed.model, canarySeen, located, system, stop, results, userAgent, tools, ...shape });
       if (requestsLog) {
-        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system, stop, results, user_agent: userAgent, tools })}\n`);
+        appendFileSync(requestsLog, `${JSON.stringify({ t, offered, model: parsed.model, canary: canarySeen, located, system, stop, results, user_agent: userAgent, tools, ...shape })}\n`);
+
       }
       const model = parsed.model ?? "fake-model";
       const answer = () => {
-        if (parsed.stream) return sse(res, messageEvents(model, block, stop));
+        if (parsed.stream) return sse(res, messageEvents(model, block, stop, input));
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -191,7 +240,7 @@ export async function startFakeAnthropic({
             content: [block],
             stop_reason: stop,
             stop_sequence: null,
-            usage: { input_tokens: 12, output_tokens: 8 },
+            usage: { input_tokens: input, output_tokens: 8 },
           }),
         );
       };
@@ -245,6 +294,9 @@ if (isMain) {
     else if (argv[i] === "--delay-ms") opts.delayMs = Number(argv[++i]);
     else if (argv[i] === "--any") opts.anyTools = true;
     else if (argv[i] === "--log-tools") opts.logTools = true;
+    else if (argv[i] === "--input-tokens") opts.inputTokens = Number(argv[++i]);
+    else if (argv[i] === "--input-tokens-from") opts.inputTokensFrom = Number(argv[++i]);
+    else if (argv[i] === "--log-shape") opts.logShape = true;
     else throw new Error(`unknown argument ${argv[i]}`);
   }
   const api = await startFakeAnthropic({ ...opts, keepAlive: true });

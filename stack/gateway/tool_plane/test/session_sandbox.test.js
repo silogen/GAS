@@ -101,6 +101,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const L2 = { lease_id: "L2", campaign_id: "L1", lease_epoch: 3 };
 const L3 = { lease_id: "L3" };
 
+test("SANDBOX_TREE_BIN keeps the state tree's file work on the gateway's side", async () => {
+  const seen = [];
+  const fake = fakeFactory();
+  const create = async (opts) => {
+    seen.push(opts.treeBin ?? null);
+    return fake.create(opts);
+  };
+  for (const treeBin of ["/opt/gas/bin/sandbox-helper", null]) {
+    const root = stateRoot();
+    const { ex } = executor(root, { treeBin }, { create, calls: fake.calls });
+    await ex.exec({ command: "ls", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, policyPath: "/p/readonly.yaml", env: {} });
+  }
+  assert.deepEqual(seen, ["/opt/gas/bin/sandbox-helper", null]);
+  const env = { SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", SANDBOX_TREE_BIN: " /opt/gas/bin/sandbox-helper " };
+  const { executor: fromEnv } = sessionSandboxFromEnv(env, { sessionId: "s", stateRoot: stateRoot(), log: () => {} });
+  assert.equal(fromEnv.treeBin, "/opt/gas/bin/sandbox-helper");
+});
+
 test("one sandbox per session; each lease imported once and run in its own dir under its own policy", async () => {
   const root = stateRoot();
   const { ex, calls } = executor(root);

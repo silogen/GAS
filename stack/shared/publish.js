@@ -25,9 +25,12 @@
 // the slot and do not land; replay of those rows is not "Everything up-to-date".
 // (GATEWAY_APPROVER / grant.approval). apply presents a handle and a
 // synthetic ticket. Dest pin is misuse control (wrong GitHub repo), not an
-// exfil control: frozen bytes are hashed, not inspected. Fetch and push share
-// one installation token, so the read leg carries contents:write. Q3 isolation
-// (unreachable stamper credential) is not this hop.
+// exfil control: it only hashes the frozen bytes. The publish scan
+// (publish_scan.js) reads them, at export and again before the grant, and
+// refuses known credential shapes and secret files; an encoded secret still
+// gets through. Fetch and push share one installation token, so the read leg
+// carries contents:write. Q3 isolation (unreachable stamper credential) is not
+// this hop.
 
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -50,10 +53,13 @@ import { APPLY_STATUS, EFFECT_TYPE, GITHUB_CREDENTIAL_HANDLE, grantExpired } fro
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "./credential_proxy.js";
 import { ENVELOPE } from "./envelope_policy.js";
 import { gitRemoteForCatalogRepo, publishRepoAgrees } from "./github_app_token.js";
+import { scanPublish } from "./publish_scan.js";
 import { ENVELOPE_CODE, resolveInWorkspace } from "./state_namespace.js";
 
 const SAFE_DEST = /^[A-Za-z0-9._/@:+~-]+$/;
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
+const TRAILER_KEY = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
+const TRAILER_VALUE = /^[A-Za-z0-9._:@/+=-]{1,200}$/;
 /** Wire old-id when dest does not exist. SHA-1 zeros; SHA-256 dest uses 64 zeros. */
 export const ZERO_OID = "0".repeat(40);
 const WRITE_ENVELOPES = new Set([ENVELOPE.ExecuteLocal, ENVELOPE.WriteCapable]);
@@ -218,8 +224,12 @@ export function relExportPath(workspace, relPath) {
   return { ok: true, reason: null, abs: named.path, rel: posixRel };
 }
 
+function sha256Of(bytes) {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
 export function hashFile(abs) {
-  return `sha256:${createHash("sha256").update(readFileNoFollow(abs)).digest("hex")}`;
+  return sha256Of(readFileNoFollow(abs));
 }
 
 function gitProcessEnv(extraEnv = {}) {
@@ -307,42 +317,75 @@ export function nameExportPaths({ workspace, paths, skipped = [] }) {
   return { ok: true, reason: null, named };
 }
 
-/** Copy-at-freeze: hash writer bytes, copy, confirm dest matches. No git commit. */
-export function copyExportPaths({ workspace, paths, repoDir, skipped = [] }) {
+/** Read every named writer file once and scan those bytes. Nothing is copied
+ *  or recorded, so a refused export leaves no intent behind. */
+export function readExportFiles({ workspace, paths, skipped = [] }) {
   const named = nameExportPaths({ workspace, paths, skipped });
-  if (!named.ok) return { ok: false, reason: named.reason, copied: [] };
+  if (!named.ok) return { ok: false, reason: named.reason, files: [], scan: null };
+  const files = named.named.map((n) => ({ path: n.path, bytes: readFileNoFollow(n.abs) }));
+  const scan = scanPublish(files);
+  if (scan.findings_total > 0) return { ok: false, reason: "publish_content", files: [], scan };
+  return { ok: true, reason: null, files, scan };
+}
+
+/** Copy-at-freeze of the bytes readExportFiles read: hash, copy, confirm dest
+ *  matches. The workspace is not read again. No git commit. */
+export function writeExportFiles({ repoDir, files }) {
   const copied = [];
-  for (const n of named.named) {
-    const bytes = readFileNoFollow(n.abs);
-    const hash = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-    const dest = join(repoDir, n.path.split(posix.sep).join(sep));
+  for (const { path, bytes } of files || []) {
+    const hash = sha256Of(bytes);
+    const dest = join(repoDir, path.split(posix.sep).join(sep));
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, bytes);
     if (hashFile(dest) !== hash) return { ok: false, reason: "copy_mismatch", copied };
-    copied.push({ path: n.path, hash });
+    copied.push({ path, hash });
   }
+  if (!copied.length) return { ok: false, reason: "no_paths", copied };
   return { ok: true, reason: null, copied };
 }
 
-export function verifyFrozenManifest(repoDir, manifest) {
-  // Gateway copy vs freeze hashes (what was taken). Does not re-read the writer.
+/** readExportFiles, then writeExportFiles. A scan finding copies nothing. */
+export function copyExportPaths({ workspace, paths, repoDir, skipped = [] }) {
+  const read = readExportFiles({ workspace, paths, skipped });
+  if (!read.ok) return { ok: false, reason: read.reason, copied: [], scan: read.scan };
+  return { ...writeExportFiles({ repoDir, files: read.files }), scan: read.scan };
+}
+
+/** Gateway copy vs freeze hashes (what was taken). Does not re-read the writer. */
+function readFrozenManifest(repoDir, manifest) {
   if (!repoDir || !Array.isArray(manifest) || manifest.length === 0) {
-    return { ok: false, reason: "no_manifest" };
+    return { ok: false, reason: "no_manifest", files: [] };
   }
+  const files = [];
   for (const item of manifest) {
     const rel = String(item?.path || "");
     const want = String(item?.hash || "");
-    if (!rel || !want) return { ok: false, reason: "bad_manifest" };
-    const abs = join(repoDir, rel.split(posix.sep).join(sep));
-    let got;
+    if (!rel || !want) return { ok: false, reason: "bad_manifest", files: [] };
+    let bytes;
     try {
-      got = hashFile(abs);
+      bytes = readFileNoFollow(join(repoDir, rel.split(posix.sep).join(sep)));
     } catch {
-      return { ok: false, reason: "missing_frozen" };
+      return { ok: false, reason: "missing_frozen", files: [] };
     }
-    if (got !== want) return { ok: false, reason: "hash_mismatch" };
+    if (sha256Of(bytes) !== want) return { ok: false, reason: "hash_mismatch", files: [] };
+    files.push({ path: rel, bytes });
   }
-  return { ok: true, reason: null };
+  return { ok: true, reason: null, files };
+}
+
+export function verifyFrozenManifest(repoDir, manifest) {
+  const read = readFrozenManifest(repoDir, manifest);
+  return { ok: read.ok, reason: read.reason };
+}
+
+/** verifyFrozenManifest, then the publish scan over the bytes it verified:
+ *  those are the bytes the publish commit is built from. */
+export function scanFrozenManifest(repoDir, manifest) {
+  const read = readFrozenManifest(repoDir, manifest);
+  if (!read.ok) return { ok: false, reason: read.reason, scan: null };
+  const scan = scanPublish(read.files);
+  if (scan.findings_total > 0) return { ok: false, reason: "publish_content", scan };
+  return { ok: true, reason: null, scan };
 }
 
 const DEST_TIP_REF = "refs/gas-dest/tip";
@@ -370,9 +413,20 @@ export function destParentAfterFetch(repoDir, fetchResult, { tipRef = DEST_TIP_R
   }
 }
 
+/** `publish <command_id>`, then a trailer per entry, so the commit on the dest
+ *  names the ledger rows that authorized it. A value that is not a plain
+ *  id is dropped rather than escaped. */
+export function publishCommitMessage(command_id, trailers = null) {
+  const subject = `publish ${command_id || ""}`.trim();
+  const lines = Object.entries(trailers || {})
+    .filter(([key, value]) => TRAILER_KEY.test(key) && value != null && TRAILER_VALUE.test(String(value)))
+    .map(([key, value]) => `${key}: ${value}`);
+  return lines.length ? `${subject}\n\n${lines.join("\n")}` : subject;
+}
+
 /** Build the publish commit from freeze hashes + those bytes, via a private
  *  index. Does not `git add` the shared working tree. */
-export function commitManifest(repoDir, { command_id, paths, parent = null } = {}) {
+export function commitManifest(repoDir, { command_id, paths, parent = null, trailers = null } = {}) {
   const items = (paths || [])
     .map((p) => (typeof p === "string" ? { path: p, hash: null } : { path: p?.path, hash: p?.hash || null }))
     .filter((p) => p.path);
@@ -414,7 +468,7 @@ export function commitManifest(repoDir, { command_id, paths, parent = null } = {
       git(repoDir, ["update-index", "--add", "--cacheinfo", `100644,${blob},${named.rel}`], idx);
     }
     const tree = git(repoDir, ["write-tree"], idx).trim();
-    const msg = `publish ${command_id || ""}`.trim();
+    const msg = publishCommitMessage(command_id, trailers);
     const args = parentSha
       ? ["commit-tree", tree, "-p", parentSha, "-m", msg]
       : ["commit-tree", tree, "-m", msg];
@@ -440,6 +494,7 @@ export async function buildPublishCommit({
   command_id,
   paths,
   fetchDest,
+  trailers = null,
 } = {}) {
   if (!repoDir || !dest?.ok || typeof fetchDest !== "function") {
     return { ok: false, reason: "dest_fetch", sha: null, parent: null, precondition: null };
@@ -460,6 +515,7 @@ export async function buildPublishCommit({
     command_id,
     paths,
     parent: parented.parent,
+    trailers,
   });
   if (!built.ok) {
     return {

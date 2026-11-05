@@ -24,6 +24,7 @@
 #
 # Prints compare_runs.mjs's JSON verdict and exits non-zero on any difference.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../../../../stack" && pwd)"
@@ -88,7 +89,7 @@ sleep 0.5
 run() { # MODE
   local mode="$1" d="$OUT/$1"
   rm -rf "$d"; mkdir -p "$d/work" "$d/home"
-  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"offlog-session","AXIS_USER":"tester","GAS_POLICY_AUTHORITY":"amd"}}}}' \
+  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"offlog-session","AXIS_USER":"tester","GAS_POLICY_ENGINES":"amd"}}}}' \
     "$STACK/gateway/tool_plane/server.js" "$AXIS_BIN" "$AXIS_POLICY" "$d/audit.db" > "$d/mcp.json"
   local args=()
   for c in "${COMMANDS[@]}"; do args+=(--command "$c"); done

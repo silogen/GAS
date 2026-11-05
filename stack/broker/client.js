@@ -171,7 +171,7 @@ export class BrokerRemote {
     return r?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable, command_id: null };
   }
 
-  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, plan_digest = null, env = {} } = {}) {
+  commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, plan_digest = null, subagent = false, ttl_sec = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {
         identity: identityToWire(identity),
@@ -183,13 +183,15 @@ export class BrokerRemote {
         catalog,
         category,
         plan_digest,
+        subagent: subagent === true,
+        ttl_sec,
         env: gatewayEnv(env),
       },
     });
     return r?.result ?? { minted: false, held: true, lease: null, reason: LEASE_CODE.store_unavailable };
   }
 
-  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null } = {}) {
+  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null } = {}) {
     const leaseIds = {};
     if (typeof leaseIdFor === "function") {
       for (const d of decisions) {
@@ -197,7 +199,9 @@ export class BrokerRemote {
         if (id) leaseIds[d.label] = id;
       }
     }
-    const r = this.#write("commitCatalogChildren", { args: { parent_lease_id, decisions, leaseIds, maxEnvelope } });
+    const r = this.#write("commitCatalogChildren", {
+      args: { parent_lease_id, decisions, leaseIds, maxEnvelope, presented_lease_id },
+    });
     if (Array.isArray(r?.result)) return r.result;
     return capMintToEnvelope(decisions, maxEnvelope).map((d) =>
       d?.mint ? { ...d, lease_id: null, reason: d.reason || LEASE_CODE.store_unavailable } : { ...d, lease_id: null },
@@ -207,6 +211,10 @@ export class BrokerRemote {
   retireLeaseCone(lease_id) {
     const r = this.#write("retireLeaseCone", { lease_id });
     return Array.isArray(r?.result) ? r.result : [];
+  }
+
+  commitPolicyProbe({ session, targets = [] } = {}) {
+    return this.#write("commitPolicyProbe", { args: { session, targets } })?.result ?? { ok: false, reason: "store_unavailable" };
   }
 
   commitPublishGrant(grant) {

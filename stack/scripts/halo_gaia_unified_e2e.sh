@@ -8,6 +8,7 @@
 # SECOND, non-Claude MCP host is governed by the unified gateway end-to-end:
 # gaia.MCPClient -> bridge (stdio) -> unified gateway (/mcp) -> real AXIS -> audit DB.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"

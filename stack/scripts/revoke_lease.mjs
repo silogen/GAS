@@ -3,12 +3,17 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Apply revoke(lease_id) on an existing AUDIT_DB. Used by d4_live_axis.sh
-// after two real mcp_probe / AXIS runs. Does not talk to Claude. Does not
-// set ATTESTATION_CHOKEPOINT=verified.
+// Revoke a lease and every descendant (retireLeaseCone) on an existing
+// AUDIT_DB. Used by d4_live_axis.sh after two real mcp_probe / AXIS runs.
+// Does not talk to Claude. Does not set ATTESTATION_CHOKEPOINT=verified.
+// With GAS_BROKER_SOCKET set, the broker process revokes them in its own
+// ledger and <audit.db> is not opened, as for the gateway.
 
+import { brokerLedgerFromEnv } from "../broker/client.js";
+import { retireLeaseCone } from "../gateway/tool_plane/broker.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
-import { LEASE_OP, LEASE_STATE } from "../shared/lease_authority.js";
+import { isProduction } from "../shared/gas_profile.js";
+import { LEASE_STATE } from "../shared/lease_authority.js";
 
 const dbPath = process.argv[2];
 const leaseId = process.argv[3];
@@ -17,25 +22,21 @@ if (!dbPath || !leaseId) {
   process.exit(2);
 }
 
-const sink = new SqliteEventSink({ dbPath });
+const sink =
+  brokerLedgerFromEnv(process.env, { production: isProduction(process.env) }) ?? new SqliteEventSink({ dbPath });
+const ledger = sink.health().target;
 if (!sink.ok()) {
-  console.error(`[revoke] FATAL: cannot open ${dbPath}`);
+  console.error(`[revoke] FATAL: cannot open ${ledger}`);
   process.exit(1);
 }
 
-const command_id = `revoke:${leaseId}:${Date.now()}`;
-const result = sink.applyLeaseCommand({
-  command_id,
-  op: LEASE_OP.revoke,
-  lease_id: leaseId,
-});
+const revoked = retireLeaseCone(sink, leaseId);
+const state = sink.leases()?.get(leaseId)?.state ?? null;
 sink.close();
 
-if (!result.ok || result.lease?.state !== LEASE_STATE.DRAINING) {
-  console.error(
-    `[revoke] FATAL: revoke(${leaseId}) failed code=${result.code} state=${result.lease?.state || "none"}`,
-  );
+if (!revoked.includes(leaseId) || state !== LEASE_STATE.DRAINING) {
+  console.error(`[revoke] FATAL: revoke(${leaseId}) failed state=${state || "none"} ledger=${ledger}`);
   process.exit(1);
 }
 
-console.log(`[revoke] OK ${leaseId} -> ${result.lease.state} command_id=${command_id}`);
+console.log(`[revoke] OK ${leaseId} -> ${state} leases_revoked=${revoked.length} ledger=${ledger}`);

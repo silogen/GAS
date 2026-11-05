@@ -486,6 +486,8 @@ function Start-Approver {
 
 function Set-GatewayEnv([string]$data, [string]$session) {
   Get-ChildItem Env: | Where-Object { $_.Name -like "ANTHROPIC_*" } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+  # The system layout (protected service accounts) is Linux only.
+  $env:GAS_LAYOUT = "user"
   $env:GATEWAY_PORT = "$Port"
   $env:GATEWAY_BIND = "127.0.0.1"
   $env:AXIS_POLICY_DIR = Join-Path $Stack "platforms\halo"
@@ -507,9 +509,9 @@ function Set-GatewayEnv([string]$data, [string]$session) {
   $env:GATEWAY_CHANNEL = "0"
   $env:APPROVER_GATEWAY_SOCKET = $ApproverPipe
   if ($NoDefenseClaw) {
-    $env:GAS_POLICY_AUTHORITY = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
+    $env:GAS_POLICY_ENGINES = "amd"; $env:DEFENSECLAW_CONSULT = "off"; $env:GAS_INGRESS = "off"
   } else {
-    $env:GAS_POLICY_AUTHORITY = "defenseclaw"
+    $env:GAS_POLICY_ENGINES = "defenseclaw,amd"
     $env:DEFENSECLAW_URL = "http://127.0.0.1:$DcPort"
     $env:DEFENSECLAW_TOKEN_FILE = Join-Path $Dc "home\token"
     $env:DEFENSECLAW_CONSULT = "enforce"; $env:DEFENSECLAW_CONSULT_FAIL = "closed"; $env:GAS_INGRESS = "on"

@@ -2,9 +2,9 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 #
 # SPDX-License-Identifier: MIT
-# An admission engine with real AXIS, and the ledger's copy in Splunk
-# (demos/admission/README.md). GAS_POLICY_AUTHORITY=amd (default here) runs
-# the connector's AMD rules; GAS_POLICY_AUTHORITY=defenseclaw starts
+# The admission engines with real AXIS, and the ledger's copy in Splunk
+# (demos/admission/README.md). GAS_POLICY_ENGINES=amd (default here) runs
+# the connector's AMD rules; defenseclaw, or both as defenseclaw,amd, starts
 # DefenseClaw with the AMD rule pack (platforms/halo/start_defenseclaw.sh),
 # whose rules carry the same ids:
 #   refuse   a download piped into a shell is refused before the broker issues
@@ -21,6 +21,7 @@
 # Usage: AXIS_POLICY=... bash scripts/admission_demo.sh [workdir]
 # Not part of run_integration.sh, so Halo RUN_CC=0 stays 13/0.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/.." && pwd)"
 command -v node >/dev/null 2>&1 || { echo "[admission] FATAL: node not on PATH" >&2; exit 2; }
@@ -37,25 +38,32 @@ log(){ echo "[admission] $*"; }
 pass=0; fail=0
 check(){ if eval "$2"; then log "PASS: $1"; pass=$((pass+1)); else log "FAIL: $1"; fail=$((fail+1)); fi; }
 
-ENGINE="${GAS_POLICY_AUTHORITY:-amd}"
-case "$ENGINE" in
-  amd) ;;
-  defenseclaw)
-    dc="$(bash "$STACK/platforms/halo/start_defenseclaw.sh" 2>&1)"
-    DEFENSECLAW_URL="$(sed -n 's/^DEFENSECLAW_URL=//p' <<<"$dc")"
-    DEFENSECLAW_TOKEN_FILE="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
-    [ -n "$DEFENSECLAW_URL" ] || { echo "[admission] FATAL: DefenseClaw did not start:"; echo "$dc"; exit 2; } >&2
-    export DEFENSECLAW_URL DEFENSECLAW_TOKEN_FILE
-    grep -q "already running" <<<"$dc" \
-      || trap 'bash "$STACK/platforms/halo/start_defenseclaw.sh" --stop >/dev/null' EXIT ;;
-  *) echo "[admission] FATAL: GAS_POLICY_AUTHORITY=$ENGINE is not amd or defenseclaw" >&2; exit 2 ;;
+ENGINES="${GAS_POLICY_ENGINES:-amd}"
+case "$ENGINES" in
+  amd) NAME=amd-rules ;;
+  defenseclaw) NAME=defenseclaw ;;
+  defenseclaw,amd|amd,defenseclaw) NAME=defenseclaw+amd-rules ;;
+  *) echo "[admission] FATAL: GAS_POLICY_ENGINES=$ENGINES is not amd, defenseclaw or defenseclaw,amd" >&2; exit 2 ;;
 esac
-log "authority: $ENGINE"
+if [ "$NAME" != amd-rules ]; then
+  dc="$(bash "$STACK/platforms/halo/start_defenseclaw.sh" 2>&1)"
+  DEFENSECLAW_URL="$(sed -n 's/^DEFENSECLAW_URL=//p' <<<"$dc")"
+  DEFENSECLAW_TOKEN_FILE="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
+  [ -n "$DEFENSECLAW_URL" ] || { echo "[admission] FATAL: DefenseClaw did not start:"; echo "$dc"; exit 2; } >&2
+  export DEFENSECLAW_URL DEFENSECLAW_TOKEN_FILE
+  grep -q "already running" <<<"$dc" \
+    || trap 'bash "$STACK/platforms/halo/start_defenseclaw.sh" --stop >/dev/null' EXIT
+fi
+log "engines: $ENGINES"
 
 stamp="$$-$(date +%s)"
 probe() { # SESSION COMMAND OUT
-  env -u ADMISSION_ENGINE -u ADMISSION_MODE GAS_POLICY_AUTHORITY="$ENGINE" AXIS_SESSION="$1" \
-  AXIS_BIN="$AXIS_BIN" AXIS_POLICY="$AXIS_POLICY" AUDIT_DB="$AUDIT_DB" \
+  # Each probe is its own work, in its own workspace: in a shared one, the
+  # second session finds the first's root in the ledger and is refused until
+  # it names it (resume_unresolved). The connector ignores AXIS_NEW_WORK.
+  mkdir -p "$DIR/ws-$1"
+  env -u GAS_POLICY_AUTHORITY -u ADMISSION_ENGINE -u ADMISSION_MODE GAS_POLICY_ENGINES="$ENGINES" AXIS_SESSION="$1" \
+  AXIS_WORKSPACE="$DIR/ws-$1" AXIS_BIN="$AXIS_BIN" AXIS_POLICY="$AXIS_POLICY" AUDIT_DB="$AUDIT_DB" \
   AXIS_TENANT="${AXIS_TENANT:-client-deskside}" AXIS_USER="${AXIS_USER:-${USER:-amd}}" \
     node "$STACK/mcp_probe.mjs" "$STACK/gateway/tool_plane/server.js" "$2" > "$3" 2> "$3.err" || true
 }
@@ -70,7 +78,7 @@ check "the refused command never ran (no marker)" "[ ! -e '$MARKER' ]"
 check "the agent was told which rule refused it" "grep -q 'AMD-EXEC-PIPE' '$DIR/refuse.out'"
 check "the ledger recorded decision=block, block_reason=policy, admission refuse" \
   "db_has '\"axis.toolcall\"' '\"decision\":\"block\"' '\"block_reason\":\"policy\"' '\"decision\":\"refuse\"' '\"rule_ids\":[\"AMD-EXEC-PIPE\"]'"
-if [ "$ENGINE" = defenseclaw ]; then
+if [ "$NAME" != amd-rules ]; then
   check "the ledger names DefenseClaw, its evaluation and its policy digest" \
     "db_has '\"axis.toolcall\"' '\"name\":\"defenseclaw\"' '\"evaluation_id\":\"' '\"policy_digest\":\"sha256:'"
 fi
@@ -78,8 +86,7 @@ fi
 log "=== admit: runs, under the same policy ==="
 probe "$ADMIT" "echo ADMIT_RAN" "$DIR/admit.out"
 check "an ordinary command ran" "grep -q 'ADMIT_RAN' '$DIR/admit.out'"
-NAME=$ENGINE; [ "$ENGINE" = amd ] && NAME=amd-rules
-check "the ledger names the authority and its policy digest on the admit" \
+check "the ledger names the engines and their policy digest on the admit" \
   "db_has '\"axis.toolcall\"' '\"decision\":\"allow\"' '\"name\":\"$NAME\"' '\"verdict\":\"admit\"' '\"policy_digest\":\"sha256:'"
 
 if [ -n "${SPLUNK_HEC_URL:-}" ] && [ -n "${SPLUNK_SEARCH_URL:-}" ]; then
