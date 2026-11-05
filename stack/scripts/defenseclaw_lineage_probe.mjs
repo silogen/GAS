@@ -127,7 +127,7 @@ function armEnv(mode, { url, tokenFile }, dir, session, upstream) {
     AXIS_SESSION: session,
     AXIS_USER: process.env.USER || process.env.USERNAME || "probe",
     AXIS_POLICY,
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: url,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
     DEFENSECLAW_CONSULT: "enforce",

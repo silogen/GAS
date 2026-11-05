@@ -75,7 +75,7 @@ env -u GAS_PROFILE -u SANDBOX_SOCKET -u APPROVER_GATEWAY_SOCKET -u AXIS_LEASE_ID
   AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" \
   GATEWAY_MCP_TOKEN="$TOKEN" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$PORT" \
   LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
-  GAS_POLICY_AUTHORITY=amd GAS_INGRESS=on DEFENSECLAW_CONSULT=off \
+  GAS_POLICY_ENGINES=amd GAS_INGRESS=on DEFENSECLAW_CONSULT=off \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 30); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.5; done
