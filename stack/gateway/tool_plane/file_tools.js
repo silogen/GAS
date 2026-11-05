@@ -27,8 +27,11 @@
 // call can reach.
 //
 // What comes back is text only. A file with a NUL byte is refused as binary,
-// so no image reaches the model past the ingress screen, which reads text;
-// it reads a read result without the line numbers (inference_plane/ingress_screen.js).
+// so no image reaches the model past the ingress screen, which reads text.
+// write and edit return their change as a unified diff, which the program
+// makes with difflib and cuts like the rest of its output. The screen reads a
+// read result without the line numbers, and a diff without the marks in front
+// of its lines (inference_plane/ingress_screen.js).
 //
 // Arguments stay within what DefenseClaw parses whole (4 KiB for a path or
 // pattern, 64 KiB for any other string); a larger call is refused here, before
@@ -74,6 +77,7 @@ export const PYTHON = "/usr/bin/python3";
 // limit, so a long result is cut rather than tainting the session unscanned.
 export const FILE_TOOL_SCRIPT = String.raw`
 import base64
+import difflib
 import errno
 import json
 import os
@@ -89,6 +93,10 @@ LIST_MAX = 500
 VISIT_MAX = 200000
 GREP_FILE_BYTES = 8 << 20
 HEAD_BYTES = 8192
+DIFF_BYTES = 8 << 20
+DIFF_LINES = 20000
+DIFF_CONTEXT = 3
+HUNK = re.compile(r"@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@")
 CWD = os.getcwd()
 
 
@@ -185,19 +193,91 @@ def op_read(a):
     return text
 
 
+def held(path, name):
+    if not os.path.isfile(path):
+        return "%s is not a regular file" % name
+    try:
+        with open(path, "rb") as f:
+            return f.read(DIFF_BYTES + 1)
+    except OSError:
+        return "%s could not be read" % name
+
+
+def lines_of(data):
+    lines = data.split(b"\n")
+    last = lines.pop()
+    return [line + b"\n" for line in lines] + ([last] if last else [])
+
+
+def trimmed(a, b):
+    most = min(len(a), len(b))
+    head = 0
+    while head < most and a[head] == b[head]:
+        head += 1
+    tail = 0
+    while tail < most - head and a[-1 - tail] == b[-1 - tail]:
+        tail += 1
+    start = max(head - DIFF_CONTEXT, 0)
+    cut = max(tail - DIFF_CONTEXT, 0)
+    return start, a[start:len(a) - cut], b[start:len(b) - cut]
+
+
+def diff_lines(name, before, after, created):
+    start, a, b = trimmed(lines_of(before), lines_of(after))
+    if max(len(a), len(b)) > DIFF_LINES:
+        yield "[no diff: the change spans more than %d lines]" % DIFF_LINES
+        return
+    old = "/dev/null" if created else name
+    for raw in difflib.diff_bytes(difflib.unified_diff, a, b, encode(old), encode(name), n=DIFF_CONTEXT):
+        line = raw.decode("utf-8", "replace")
+        ended = line.endswith("\n")
+        if ended:
+            line = line[:-1]
+        if line.endswith("\r"):
+            line = line[:-1]
+        hunk = HUNK.match(line)
+        if hunk:
+            line = "@@ -%d%s +%d%s @@" % (int(hunk.group(1)) + start, hunk.group(2) or "", int(hunk.group(3)) + start, hunk.group(4) or "")
+        if len(line) > LINE_CHARS:
+            line = line[:LINE_CHARS] + " [line truncated]"
+        yield line
+        if not ended:
+            yield "\\ No newline at end of file"
+
+
+def changed(summary, name, before, after, created=False):
+    out = Lines()
+    out.add(summary)
+    if not isinstance(before, bytes):
+        out.add("[no diff: %s]" % before)
+    elif b"\0" in before:
+        out.add("[no diff: %s was not a text file]" % name)
+    elif max(len(before), len(after)) > DIFF_BYTES:
+        out.add("[no diff: more than %d MiB to compare]" % (DIFF_BYTES >> 20))
+    elif before == after and not created:
+        out.add("[no change: %s already held this content]" % name)
+    else:
+        for line in diff_lines(name, before, after, created):
+            if not out.add(line):
+                return out.text() + "[diff truncated: read the file to see the rest]\n"
+    return out.text()
+
+
 def op_write(a):
     path = target(a["file_path"])
     name = shown(path)
     if os.path.isdir(path):
         raise Refused("%s is a directory" % name)
     existed = os.path.lexists(path)
+    before = held(path, name) if existed else b""
     parent = os.path.dirname(path)
     if not os.path.isdir(parent):
         os.makedirs(parent)
     data = encode(a["content"])
     with open(path, "wb") as f:
         f.write(data)
-    return "%s %s (%d bytes).\n" % ("Replaced" if existed else "Created", name, len(data))
+    summary = "%s %s (%d bytes)." % ("Replaced" if existed else "Created", name, len(data))
+    return changed(summary, name, before, data, created=not existed)
 
 
 def op_edit(a):
@@ -224,9 +304,10 @@ def op_edit(a):
     if found > 1 and not a.get("replace_all"):
         raise Refused("old_string occurs %d times in %s: add context to make it unique, or set replace_all" % (found, name))
     done = found if a.get("replace_all") else 1
+    after = encode(text.replace(old, new, done))
     with open(path, "wb") as f:
-        f.write(encode(text.replace(old, new, done)))
-    return "Edited %s: %d replacement%s.\n" % (name, done, "" if done == 1 else "s")
+        f.write(after)
+    return changed("Edited %s: %d replacement%s." % (name, done, "" if done == 1 else "s"), name, data, after)
 
 
 def expand(pattern):
@@ -491,7 +572,7 @@ export function fileToolDefinitions(roleHelp = "") {
       name: "write",
       native: "Write",
       description:
-        `Write a text file whole, creating it and its directories if needed. content is at most 64 KiB. A ReadOnly turn cannot write. ${UNDER_LEASE}`,
+        `Write a text file whole, creating it and its directories if needed. content is at most 64 KiB. Returns the change as a unified diff. A ReadOnly turn cannot write. ${UNDER_LEASE}`,
       shape: {
         file_path: pathArg("The file to write"),
         content: z.string().describe("The file's entire new content."),
@@ -502,7 +583,7 @@ export function fileToolDefinitions(roleHelp = "") {
       name: "edit",
       native: "Edit",
       description:
-        `Replace old_string with new_string in a text file. old_string must occur exactly once unless replace_all is set. A ReadOnly turn cannot edit. ${UNDER_LEASE}`,
+        `Replace old_string with new_string in a text file. old_string must occur exactly once unless replace_all is set. Returns the change as a unified diff. A ReadOnly turn cannot edit. ${UNDER_LEASE}`,
       shape: {
         file_path: pathArg("The file to edit"),
         old_string: z.string().describe("The exact text to replace."),

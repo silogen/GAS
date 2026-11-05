@@ -79,6 +79,9 @@ const write = (ws, rel, data) => {
   writeFileSync(join(ws, rel), data);
 };
 
+/** What the program prints for `lines`, each ended by a newline. */
+const printed = (...lines) => lines.map((l) => `${l}\n`).join("");
+
 test("GAS_FILE_TOOLS is on unless off, and nothing else is accepted", () => {
   assert.equal(fileToolsOn({}), true);
   assert.equal(fileToolsOn({ GAS_FILE_TOOLS: " on " }), true);
@@ -248,33 +251,101 @@ test("write: the whole file, its directories made; edit: one exact replacement u
   withWorkspace((ws) => {
     assert.deepEqual(call(ws, "write", { file_path: "pkg/sub/mod.py", content: "x = 'é'\n" }), {
       code: 0,
-      out: "Created pkg/sub/mod.py (9 bytes).\n",
+      out: printed("Created pkg/sub/mod.py (9 bytes).", "--- /dev/null", "+++ pkg/sub/mod.py", "@@ -0,0 +1 @@", "+x = 'é'"),
       err: "",
     });
     assert.equal(readFileSync(join(ws, "pkg/sub/mod.py"), "utf8"), "x = 'é'\n");
-    assert.equal(call(ws, "write", { file_path: "pkg/sub/mod.py", content: "y = 1" }).out, "Replaced pkg/sub/mod.py (5 bytes).\n");
+    assert.equal(
+      call(ws, "write", { file_path: "pkg/sub/mod.py", content: "y = 1" }).out,
+      printed("Replaced pkg/sub/mod.py (5 bytes).", "--- pkg/sub/mod.py", "+++ pkg/sub/mod.py", "@@ -1 +1 @@", "-x = 'é'", "+y = 1", "\\ No newline at end of file"),
+    );
     assert.equal(readFileSync(join(ws, "pkg/sub/mod.py"), "utf8"), "y = 1");
     assert.equal(call(ws, "write", { file_path: "pkg", content: "x" }).err, "pkg is a directory\n");
 
     write(ws, "a.py", "def f():\n    return 1\n\ndef g():\n    return 1\n");
-    assert.equal(call(ws, "edit", { file_path: "a.py", old_string: "def f():\n    return 1", new_string: "def f():\n    return 2" }).out, "Edited a.py: 1 replacement.\n");
+    assert.equal(
+      call(ws, "edit", { file_path: "a.py", old_string: "def f():\n    return 1", new_string: "def f():\n    return 2" }).out,
+      printed("Edited a.py: 1 replacement.", "--- a.py", "+++ a.py", "@@ -1,5 +1,5 @@", " def f():", "-    return 1", "+    return 2", " ", " def g():", "     return 1"),
+    );
     assert.equal(readFileSync(join(ws, "a.py"), "utf8"), "def f():\n    return 2\n\ndef g():\n    return 1\n");
     assert.deepEqual(call(ws, "edit", { file_path: "a.py", old_string: "return", new_string: "yield" }), {
       code: 1,
       out: "",
       err: "old_string occurs 2 times in a.py: add context to make it unique, or set replace_all\n",
     });
-    assert.equal(call(ws, "edit", { file_path: "a.py", old_string: "return", new_string: "yield", replace_all: true }).out, "Edited a.py: 2 replacements.\n");
+    assert.match(call(ws, "edit", { file_path: "a.py", old_string: "return", new_string: "yield", replace_all: true }).out, /^Edited a\.py: 2 replacements\.\n/);
     assert.equal(call(ws, "edit", { file_path: "a.py", old_string: "missing", new_string: "x" }).err, "old_string does not occur in a.py\n");
 
     write(ws, "crlf.txt", "a\r\nb\r\n");
-    assert.equal(call(ws, "edit", { file_path: "crlf.txt", old_string: "a\nb", new_string: "x\ny" }).code, 0);
+    assert.equal(
+      call(ws, "edit", { file_path: "crlf.txt", old_string: "a\nb", new_string: "x\ny" }).out,
+      printed("Edited crlf.txt: 1 replacement.", "--- crlf.txt", "+++ crlf.txt", "@@ -1,2 +1,2 @@", "-a", "-b", "+x", "+y"),
+      "the diff shows lines without their CR, as read does",
+    );
     assert.equal(readFileSync(join(ws, "crlf.txt"), "utf8"), "x\r\ny\r\n");
     write(ws, "latin1.txt", Buffer.from("caf\xe9\nold\n", "latin1"));
-    assert.equal(call(ws, "edit", { file_path: "latin1.txt", old_string: "old", new_string: "new" }).code, 0);
+    assert.equal(
+      call(ws, "edit", { file_path: "latin1.txt", old_string: "old", new_string: "new" }).out,
+      printed("Edited latin1.txt: 1 replacement.", "--- latin1.txt", "+++ latin1.txt", "@@ -1,2 +1,2 @@", " caf\ufffd", "-old", "+new"),
+    );
     assert.deepEqual(readFileSync(join(ws, "latin1.txt")), Buffer.from("caf\xe9\nnew\n", "latin1"), "bytes that are not UTF-8 survive");
     write(ws, "blob.bin", Buffer.from("old\u0000old"));
     assert.equal(call(ws, "edit", { file_path: "blob.bin", old_string: "old", new_string: "new" }).err, "blob.bin is not a text file: edit changes text only\n");
+  });
+});
+
+test("write and edit return their change as a unified diff: numbered where it is in the file, three lines of context, a missing final newline marked", runs, () => {
+  withWorkspace((ws) => {
+    const hundred = Array.from({ length: 100 }, (_, i) => `line ${i + 1}\n`).join("");
+    write(ws, "long.txt", hundred);
+    assert.equal(
+      call(ws, "edit", { file_path: "long.txt", old_string: "line 50\n", new_string: "line fifty\n" }).out,
+      printed("Edited long.txt: 1 replacement.", "--- long.txt", "+++ long.txt", "@@ -47,7 +47,7 @@", " line 47", " line 48", " line 49", "-line 50", "+line fifty", " line 51", " line 52", " line 53"),
+    );
+    write(ws, "far.txt", hundred.replace("line 10\n", "TODO 10\n").replace("line 90\n", "TODO 90\n"));
+    const far = call(ws, "edit", { file_path: "far.txt", old_string: "TODO", new_string: "DONE", replace_all: true }).out;
+    assert.deepEqual(far.split("\n").filter((l) => l.startsWith("@@")), ["@@ -7,7 +7,7 @@", "@@ -87,7 +87,7 @@"], far);
+
+    write(ws, "tail.py", "x = 0\ny = 1");
+    assert.equal(
+      call(ws, "edit", { file_path: "tail.py", old_string: "y = 1", new_string: "y = 2" }).out,
+      printed("Edited tail.py: 1 replacement.", "--- tail.py", "+++ tail.py", "@@ -1,2 +1,2 @@", " x = 0", "-y = 1", "\\ No newline at end of file", "+y = 2", "\\ No newline at end of file"),
+    );
+
+    // Lines that repeat would otherwise lead difflib to show the whole file as
+    // replaced; the lines that did not change are set aside first.
+    write(ws, "same.txt", `${"x\n".repeat(15000)}target\n${"x\n".repeat(15000)}`);
+    assert.equal(
+      call(ws, "edit", { file_path: "same.txt", old_string: "target", new_string: "done" }).out,
+      printed("Edited same.txt: 1 replacement.", "--- same.txt", "+++ same.txt", "@@ -14998,7 +14998,7 @@", " x", " x", " x", "-target", "+done", " x", " x", " x"),
+    );
+  });
+});
+
+test("a diff is cut like the rest of the output, and where there is none to show the result says why", runs, () => {
+  withWorkspace((ws) => {
+    write(ws, "big.txt", `${"a".repeat(49)}\n`.repeat(5000));
+    const big = call(ws, "write", { file_path: "big.txt", content: "short\n" });
+    assert.equal(big.code, 0);
+    assert.ok(big.out.startsWith(printed("Replaced big.txt (6 bytes).", "--- big.txt", "+++ big.txt", "@@ -1,5000 +1 @@", `-${"a".repeat(49)}`)), big.out.slice(0, 120));
+    assert.ok(big.out.endsWith(printed(`-${"a".repeat(49)}`, "[diff truncated: read the file to see the rest]")), big.out.slice(-120));
+    assert.ok(big.out.length < 100_100, `${big.out.length} characters: cut at 100,000, below the ingress screen's scan limit`);
+    assert.equal(readFileSync(join(ws, "big.txt"), "utf8"), "short\n", "the write is whole, however much of its diff is shown");
+    assert.equal(call(ws, "write", { file_path: "wide.txt", content: `${"w".repeat(3000)}\n` }).out.split("\n")[4], `+${"w".repeat(1999)} [line truncated]`);
+
+    write(ws, "kept.txt", "kept\n");
+    assert.equal(call(ws, "write", { file_path: "kept.txt", content: "kept\n" }).out, printed("Replaced kept.txt (5 bytes).", "[no change: kept.txt already held this content]"));
+    assert.equal(call(ws, "write", { file_path: "empty.txt", content: "" }).out, printed("Created empty.txt (0 bytes)."));
+    write(ws, "logo.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    assert.equal(call(ws, "write", { file_path: "logo.png", content: "not an image\n" }).out, printed("Replaced logo.png (13 bytes).", "[no diff: logo.png was not a text file]"));
+    assert.equal(call(ws, "write", { file_path: "/dev/null", content: "x" }).out, printed("Replaced /dev/null (1 bytes).", "[no diff: /dev/null is not a regular file]"));
+    write(ws, "huge.log", Buffer.alloc(9 << 20, "x\n"));
+    assert.equal(call(ws, "write", { file_path: "huge.log", content: "rotated\n" }).out, printed("Replaced huge.log (8 bytes).", "[no diff: more than 8 MiB to compare]"));
+    write(ws, "rows.csv", "1\n".repeat(20001));
+    assert.equal(
+      call(ws, "write", { file_path: "rows.csv", content: "2\n".repeat(20001) }).out,
+      printed("Replaced rows.csv (40002 bytes).", "[no diff: the change spans more than 20000 lines]"),
+    );
   });
 });
 
@@ -337,7 +408,7 @@ test("nothing the model sends runs as shell: a hostile name and content are writ
 
 test("modules planted in the workspace or named by PYTHON* never load into the program", runs, () => {
   withWorkspace((ws, root) => {
-    for (const mod of ["json", "zlib", "base64", "re", "errno", "os", "sitecustomize", "usercustomize"]) {
+    for (const mod of ["json", "zlib", "base64", "re", "errno", "os", "difflib", "sitecustomize", "usercustomize"]) {
       write(ws, `${mod}.py`, `open(${JSON.stringify(join(root, `PWNED_${mod}`))}, "w").write("x")\n`);
     }
     write(ws, "startup.py", `open(${JSON.stringify(join(root, "PWNED_startup"))}, "w").write("x")\n`);
