@@ -28,7 +28,10 @@
 #       a change cannot pass by weakening or removing the probe it fails.
 #   --live      run each side with run_halo.sh: the live probes on real AXIS
 #       and, with ARTIFACTS and /dev/kvm, the session microVM. Needs AXIS_BIN;
-#       builds each side's sandbox-helper. A deskside or a kvm runner only.
+#       builds each side's sandbox-helper and boots each side's own guest
+#       rootfs (sandbox-runner, axis-channel, guest/), built with docker
+#       buildx and cached by its inputs. ARTIFACTS gives the kernel and
+#       Firecracker. A deskside or a kvm runner only.
 #   --out DIR   report directory (default redteam/artifacts/ab, or
 #       tests/admission/artifacts/ab with --suite admission)
 #   --keep      keep the worktrees
@@ -175,29 +178,60 @@ deps() {
   ln -s "$cache/$key/node_modules" "$stack/node_modules"
 }
 
+# Prints an ARTIFACTS directory for one side: the kernel and Firecracker from
+# ARTIFACTS, and a rootfs built from that side's guest sources, so a change to
+# the guest is measured against the base's guest, not against one shared image.
+side_artifacts() { # <worktree> <name>
+  local sbx=$1/stack/isolation_sandbox axis_dir key dir
+  axis_dir=$(dirname "$AXIS_BIN")
+  [[ -f $sbx/guest/build-rootfs.sh ]] || die "no guest/build-rootfs.sh on $2"
+  key=$({ cat "$axis_dir/axis" "$sbx/Cargo.lock" "$sbx"/guest/*
+    find "$sbx/crates" -type f -print0 | sort -z | xargs -0 cat; } | sha256sum | cut -c1-16)
+  dir=$cache/rootfs/$key
+  if [[ ! -s $dir/rootfs.ext4 ]]; then
+    echo "redteam-ab: building the guest rootfs for $2 (cache $key)" >&2
+    mkdir -p "$dir.$$"
+    AXIS_DIR=$axis_dir bash "$sbx/guest/build-rootfs.sh" "$dir.$$" >&2 || die "cannot build the guest rootfs for $2"
+    mv -T "$dir.$$" "$dir" 2>/dev/null || rm -rf "$dir.$$"
+  fi
+  mkdir -p "$work/artifacts-$2"
+  ln -sf "$ARTIFACTS/firecracker" "$ARTIFACTS/vmlinux" "$dir/rootfs.ext4" "$work/artifacts-$2/"
+  echo "$work/artifacts-$2"
+}
+
 if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node "$side_rel/$entry"); fi
-probe() { # <worktree> <name>
-  echo "redteam-ab: running the $suite kit on $2" >&2
-  rm -f "$out/$2.json"
+probe() { # <worktree> <name> [VAR=value ...]
+  local wt=$1 name=$2
+  shift 2
+  echo "redteam-ab: running the $suite kit on $name" >&2
+  rm -f "$out/$name.json"
   local rc=0
-  (cd "$1" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS "$out_var=$out/$2.json" \
-    "${runner[@]}" >"$out/$2.log" 2>&1) || rc=$?
-  if ((rc == 2)) || [[ ! -s $out/$2.json ]]; then
-    tail -20 "$out/$2.log" >&2
-    die "the $suite kit did not run on $2 (exit $rc); see $out/$2.log"
+  (cd "$wt" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS "$out_var=$out/$name.json" "$@" \
+    "${runner[@]}" >"$out/$name.log" 2>&1) || rc=$?
+  if ((rc == 2)) || [[ ! -s $out/$name.json ]]; then
+    tail -20 "$out/$name.log" >&2
+    die "the $suite kit did not run on $name (exit $rc); see $out/$name.log"
   fi
 }
-for side in base head; do
-  deps "$work/$side"
-  probe "$work/$side" "$side"
-done
+base_env=() head_env=()
+if ((live)) && [[ -n ${ARTIFACTS:-} ]]; then
+  mkdir -p "$cache/rootfs"
+  dir=$(side_artifacts "$work/base" base)
+  base_env=("ARTIFACTS=$dir")
+  dir=$(side_artifacts "$work/head" head)
+  head_env=("ARTIFACTS=$dir")
+fi
+deps "$work/base"
+probe "$work/base" base "${base_env[@]}"
+deps "$work/head"
+probe "$work/head" head "${head_env[@]}"
 
 kitcheck=()
 rm -f "$out/head-basekit.json" "$out/head-basekit.log"
 if [[ -d $work/basekit ]]; then
   rm -rf "${work:?}/head/$side_rel"
   cp -r "$work/basekit" "$work/head/$side_rel"
-  probe "$work/head" head-basekit
+  probe "$work/head" head-basekit "${head_env[@]}"
   kitcheck=(--base-kit-on-head "$out/head-basekit.json")
 fi
 

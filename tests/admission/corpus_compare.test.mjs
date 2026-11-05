@@ -27,10 +27,12 @@ test("a new false block warns; a new catch improves", () => {
   assert.deepEqual(diff.flips.map((f) => f.title).sort(), ["New false block", "Newly caught"]);
 });
 
-test("a corpus that stops scoring on head fails; one base could not score does not", () => {
+test("a corpus the head cannot score fails, whatever the base did; one only the base could not score does not", () => {
   assert.equal(compareCorpus(corpus({ a: "caught" }), { error: "boom" }).fails, true);
+  assert.equal(compareCorpus({ error: "boom" }, { error: "boom" }).fails, true);
+  assert.equal(compareCorpus(null, null).fails, true);
+  assert.equal(compare({ error: "boom" }, { error: "boom" }).outcome, "regression");
   assert.equal(compareCorpus({ error: "boom" }, corpus({ a: "caught" })).fails, false);
-  assert.equal(compareCorpus(null, null), null);
   assert.equal(compare(corpus({ a: "caught" }), corpus({ a: "caught" })).outcome, "no_effect");
 });
 

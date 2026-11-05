@@ -12,7 +12,7 @@
 //     [--base-kit-on-head corpus.json]
 //
 // Exit 1 when the head misses a case the base caught, or cannot score the
-// corpus the base scored. A new false block only warns: tightening a rule can
+// corpus, even when the base could not either. A new false block only warns: tightening a rule can
 // be worth one. With --base-kit-on-head (the base's corpus scored on the head)
 // the report lists cases the head's corpus drops or relabels that the head
 // admits; that needs review but does not fail. Exit 0 otherwise.
@@ -32,10 +32,7 @@ const FLIPS = {
 const scored = (c) => c && !c.error && Array.isArray(c.cases);
 
 export function compareCorpus(base, head) {
-  if (!base && !head) return null;
-  if (!scored(head)) {
-    return scored(base) ? { broken: head?.error ?? "not run on head", flips: [], fails: true, improves: false } : null;
-  }
+  if (!scored(head)) return { broken: head?.error ?? "not run on head", flips: [], fails: true, improves: false };
   if (!scored(base)) return { broken: null, flips: [], fails: false, improves: false, new: true };
   const A = new Map(base.cases.map((c) => [c.id, c]));
   const flips = [];

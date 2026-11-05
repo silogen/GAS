@@ -8,7 +8,9 @@ name: Red team (live)
 # microVM. They need /dev/kvm, an AXIS build and the guest artifacts, so this
 # runs by hand on a self-hosted runner labelled `kvm` that provides AXIS_BIN
 # and ARTIFACTS in its environment. With a PR number it compares the PR,
-# merged into its base, against that base (redteam/ab.sh --live); without one
+# merged into its base, against that base (redteam/ab.sh --live), each side
+# booting a guest rootfs built from its own sources, which needs docker
+# buildx on the runner; without one
 # it runs the whole suite on the selected ref. The hermetic probes already run
 # on every pull request (the `redteam` job in ci.yml).
 
@@ -22,6 +24,8 @@ on:
 
 permissions:
   contents: read
+  # ab.sh reads the PR's state, merge commit and base branch with gh.
+  pull-requests: read
 
 concurrency:
   group: redteam-live
