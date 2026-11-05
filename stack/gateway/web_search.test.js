@@ -382,6 +382,77 @@ test("a session sends no more queries than its row allows", async () => {
   );
 });
 
+const SEARCH_ITEM = { audience: "search", provider: "https://api.search.example/res/v1/web/search", format: "brave" };
+
+// createWebSearch on stand-ins, the data rules off: what it sends, and what it records.
+function searchOnStandIns({ item, grantOf = () => ({ lease_id: "L1", item }), approver = null }) {
+  const sent = [];
+  const records = [];
+  const ws = createWebSearch({
+    catalog: { rows: [{ egress: [item] }] },
+    key: "k",
+    consult: null,
+    approver,
+    grantOf,
+    emit: (phase, record) => records.push({ phase, ...record }),
+    fetchImpl: async (url) => (sent.push(url), new Response(JSON.stringify(ANSWER), { status: 200, headers: { "content-type": "application/json" } })),
+  });
+  return { ws, sent, records };
+}
+
+test("queries made at once cannot pass the session's count together", async () => {
+  const held = [];
+  const { ws, sent } = searchOnStandIns({
+    item: { ...SEARCH_ITEM, queries: "require_approval", limits: { per_session: 1 } },
+    approver: { request: () => new Promise((resolve) => held.push(resolve)) },
+  });
+  const calls = [ws.call({ query: "asyncio gather timeout" }), ws.call({ query: "asyncio cancel tasks" })];
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const approve of held) approve({ decision: "approved", approver: "bob" });
+  const [first, second] = await Promise.all(calls);
+  assert.ok(!first.isError);
+  assert.match(second.content[0].text, /this session has sent as many queries as it may/);
+  assert.deepEqual([held.length, sent.length], [1, 1], "the second query never reached the approver");
+});
+
+test("a refused query gives its place in the session's count back", async () => {
+  const decisions = ["denied", "approved"];
+  const { ws, sent } = searchOnStandIns({
+    item: { ...SEARCH_ITEM, queries: "require_approval", limits: { per_session: 1 } },
+    approver: { request: async () => ({ decision: decisions.shift(), approver: "bob" }) },
+  });
+  assert.match((await ws.call({ query: "asyncio gather timeout" })).content[0].text, /the approver did not approve the query/);
+  assert.ok(!(await ws.call({ query: "asyncio gather timeout" })).isError);
+  assert.equal(sent.length, 1);
+  assert.match((await ws.call({ query: "asyncio cancel tasks" })).content[0].text, /this session has sent as many queries as it may/);
+});
+
+test("a query approved after its lease ended, or after the turn moved to another lease, is not sent", async () => {
+  const item = { ...SEARCH_ITEM, queries: "require_approval" };
+  let grant = null;
+  let approve = null;
+  const { ws, sent, records } = searchOnStandIns({
+    item,
+    grantOf: () => grant,
+    approver: { request: () => new Promise((resolve) => (approve = resolve)) },
+  });
+  for (const meanwhile of [null, { lease_id: "L2", item }]) {
+    grant = { lease_id: "L1", item };
+    approve = null;
+    const pending = ws.call({ query: "asyncio gather timeout" });
+    await waitFor(async () => approve !== null);
+    grant = meanwhile;
+    approve({ decision: "approved", approver: "bob" });
+    assert.equal(
+      (await pending).content[0].text,
+      "[GAS blocked this search: the lease it was asked under ended or changed while it waited. Nothing was sent.]",
+    );
+    assert.deepEqual(records.at(-1).reasons, ["rules_off", "lease_changed"]);
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(records.filter((r) => r.phase === "intent").length, 0, "no intent is recorded for a query that did not leave");
+});
+
 test("a provider that fails or redirects gives the model an error, and the redirect is not followed", async () => {
   const elsewhere = createServer((_req, res) => res.end("{}"));
   const seenElsewhere = [];

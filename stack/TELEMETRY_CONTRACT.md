@@ -759,8 +759,10 @@ characters, redacted as a command is, §4 `command`), `query_digest`,
 `failed`), `reasons` (`no_search`, `empty`, `too_long`, `control_chars`,
 `url`, `credential`, `session_limit`, `data_rule`, `rules_unreachable`, `no_approver`,
 `not_approved` refuse it, the last two after what held it: `confirm`, `row`,
-`tainted`; `rules_unavailable`, `rules_off` are recorded on a query that went
-out), `rule_ids` (DefenseClaw's data rules that matched), `consult` (`class`,
+`tainted`; `lease_changed` refuses one whose lease ended, or whose turn moved
+to another lease, while it was checked or held; `rules_unavailable`,
+`rules_off` are recorded on a query that went out), `rule_ids` (DefenseClaw's
+data rules that matched), `consult` (`class`,
 `policy_digest`), `approval` once it was held (`approval_id`, `held_for`,
 `decision`, `approver`), and, once sent, `results`, `urls` (the results'
 links), `result_digest`, `result_chars`, `dropped` (results not passed on,

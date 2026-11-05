@@ -10,10 +10,13 @@
 //
 //   lease     the turn's lease, or one of its catalog children, carries a
 //             `search` egress item (shared/web_search.js). None: no search.
+//             The same lease must still hold the same item once the checks
+//             and the approver have answered, or nothing is sent.
 //   red       an empty query, one longer than the row allows, one with a URL,
 //             a control character or a credential of a shape GAS knows in it,
 //             and one past the session's count are refused here; no setting
-//             lifts these.
+//             lifts these. A query takes its place in the count here, and a
+//             refusal gives it back.
 //   checks    the data rules on the query (shared/ingress.js outboundConsult):
 //             a match, or no answer, refuses it; a confirm holds it.
 //   approver  a row whose queries need approval, a confirm, or a tainted
@@ -51,7 +54,13 @@ const REFUSALS = {
   rules_unreachable: "the data check did not answer",
   no_approver: "the query needs the approver, and there is none",
   not_approved: "the approver did not approve the query",
+  lease_changed: "the lease it was asked under ended or changed while it waited",
 };
+
+/** The same lease, still active, holding the same search item. */
+function sameGrant(asked, now) {
+  return Boolean(now) && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
+}
 
 /** True when a row of `catalog` names a search provider. */
 export function catalogNamesSearch(catalog) {
@@ -156,27 +165,16 @@ export function createWebSearch({
     const red = queryRefusal(text, limits);
     if (red) return refuse(record, red);
     if (sent >= limits.per_session) return refuse(record, "session_limit");
-    const rules = await rulesVerdict(text, trace);
-    if (rules) {
-      record.rule_ids = rules.rule_ids ?? [];
-      record.consult = { class: rules.class, policy_digest: rules.policy_digest ?? null };
-      if (WITHHOLD_CLASSES.has(rules.class)) return refuse(record, "data_rule");
-      if (rules.class === "unreachable") return refuse(record, "rules_unreachable");
-      if (rules.class === "unavailable") record.reasons.push("rules_unavailable");
-    } else {
-      record.reasons.push("rules_off");
-    }
-    const holds = [
-      ...(rules?.class === "confirm" ? ["confirm"] : []),
-      ...(grant.item.queries === "require_approval" ? ["row"] : []),
-      ...(record.tainted ? ["tainted"] : []),
-    ];
-    if (holds.length) {
-      if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
-      record.approval = await askApprover(record, holds);
-      if (record.approval.decision !== "approved") return refuse(record, "not_approved");
-    }
+    // Counted before the first await, so calls made meanwhile see it.
     sent += 1;
+    let leaves = false;
+    try {
+      const refused = await admit(record, text, grant, trace);
+      if (refused) return refused;
+      leaves = true;
+    } finally {
+      if (!leaves) sent -= 1;
+    }
     emit("intent", { ...record, decision: "admitted" });
     const req = providerRequest(grant.item, text, providerKey, limits);
     const started = performance.now();
@@ -210,6 +208,34 @@ export function createWebSearch({
       emit("result", { ...record, decision: "failed", reason, latency_ms: latency() });
       return { isError: true, content: [{ type: "text", text: `[the search provider failed: ${reason}]` }] };
     }
+  }
+
+  // The checks after the red rules: the data rules, then the approver when
+  // something holds the query. Either may take a while, so the lease is asked
+  // again after them. Returns the refusal, or null when the query may leave.
+  async function admit(record, text, grant, trace) {
+    const rules = await rulesVerdict(text, trace);
+    if (rules) {
+      record.rule_ids = rules.rule_ids ?? [];
+      record.consult = { class: rules.class, policy_digest: rules.policy_digest ?? null };
+      if (WITHHOLD_CLASSES.has(rules.class)) return refuse(record, "data_rule");
+      if (rules.class === "unreachable") return refuse(record, "rules_unreachable");
+      if (rules.class === "unavailable") record.reasons.push("rules_unavailable");
+    } else {
+      record.reasons.push("rules_off");
+    }
+    const holds = [
+      ...(rules?.class === "confirm" ? ["confirm"] : []),
+      ...(grant.item.queries === "require_approval" ? ["row"] : []),
+      ...(record.tainted ? ["tainted"] : []),
+    ];
+    if (holds.length) {
+      if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
+      record.approval = await askApprover(record, holds);
+      if (record.approval.decision !== "approved") return refuse(record, "not_approved");
+    }
+    if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
+    return null;
   }
 
   return { offered: named && Boolean(providerKey), call };
