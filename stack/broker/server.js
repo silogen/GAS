@@ -189,6 +189,7 @@ export async function startBroker({
           parent_lease_id: parent,
           decisions,
           maxEnvelope: str(args.maxEnvelope),
+          presented_lease_id: str(args.presented_lease_id),
           leaseIdFor: ids ? (label) => str(ids[label]) : null,
         }),
       };

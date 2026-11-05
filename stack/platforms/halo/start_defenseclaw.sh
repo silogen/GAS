@@ -8,16 +8,31 @@
 # default pack plus platforms/halo/defenseclaw/rules/amd.yaml, pinned by
 # digest), action mode, HIGH findings held for approval, regex_only (nothing
 # leaves the box), API on 127.0.0.1, token in a mode-600 file, its own HOME.
+# DC_JUDGE=on adds DefenseClaw's LLM judge on its hook route, on the local
+# Lemonade model, so nothing leaves the box then either.
 #
 #   bash stack/platforms/halo/start_defenseclaw.sh           # start, print DEFENSECLAW_URL / _TOKEN_FILE
 #   bash stack/platforms/halo/start_defenseclaw.sh --stop
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke   # start, judge four commands, stop if it started it
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke-prompt   # start, judge sample turn prompts as the admit consult asks, stop if it started it
+#   bash stack/platforms/halo/start_defenseclaw.sh --smoke-judge    # start, time one command with the judge on, stop if it started it
 #   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
 #   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
 #
 # Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
 # DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
+# The judge: DC_JUDGE (off | on), DC_JUDGE_MODEL ("openai/<model>"; default
+# the model Lemonade has loaded), DC_JUDGE_BASE_URL (Lemonade's API,
+# http://127.0.0.1:$LEMONADE_PORT/api), DC_JUDGE_HOOK_TIMEOUT (15 s per
+# judge call). With it on: the regex_judge strategy, tool results by rules
+# only, and prompts by rules only too (DC_JUDGE_PROMPT, regex_only), as
+# DefenseClaw advises for a local model, which answers one call at a time:
+# its three prompt judges would hold each prompt and the tool judge behind
+# them. DC_JUDGE_PROMPT=regex_judge keeps them; judge_first is DefenseClaw's
+# other strategy. DC_JUDGE_MAX_PARALLEL
+# (DefenseClaw's 0, no limit) is how many judge calls go to the model at once;
+# with a limit, tool calls go first. A caller of the gateway must wait longer
+# than a judge call (DEFENSECLAW_TIMEOUT_MS).
 #
 # The gateway logs "hook contract admission failed: agent version not
 # probed" for its LLM guardrail proxy: only `defenseclaw setup` records the
@@ -31,6 +46,17 @@ DC_PORT="${DC_PORT:-18970}"
 DC_GUARDRAIL_PORT="${DC_GUARDRAIL_PORT:-$((DC_PORT + 1))}"
 DC_RULE_PACK="${DC_RULE_PACK:-amd}"
 DC_HILT="${DC_HILT:-true}"
+DC_JUDGE="${DC_JUDGE:-off}"
+DC_JUDGE_BASE_URL="${DC_JUDGE_BASE_URL:-http://127.0.0.1:${LEMONADE_PORT:-13305}/api}"
+DC_JUDGE_HOOK_TIMEOUT="${DC_JUDGE_HOOK_TIMEOUT:-15}"
+DC_JUDGE_MODEL="${DC_JUDGE_MODEL:-}"
+DC_JUDGE_PROMPT="${DC_JUDGE_PROMPT:-}"
+case "$DC_JUDGE" in on|off) ;; *) echo "DC_JUDGE must be on|off, got $DC_JUDGE" >&2; exit 2 ;; esac
+case "$DC_JUDGE_PROMPT" in ""|regex_only|regex_judge|judge_first) ;;
+  *) echo "DC_JUDGE_PROMPT must be regex_only|regex_judge|judge_first, got $DC_JUDGE_PROMPT" >&2; exit 2 ;; esac
+DC_JUDGE_MAX_PARALLEL="${DC_JUDGE_MAX_PARALLEL:-}"
+case "$DC_JUDGE_MAX_PARALLEL" in ""|[0-9]|[0-9][0-9]) ;;
+  *) echo "DC_JUDGE_MAX_PARALLEL must be a number from 0 to 99, got $DC_JUDGE_MAX_PARALLEL" >&2; exit 2 ;; esac
 BIN="$HALO_TOOLS/bin/defenseclaw-gateway"
 SRC="$HALO_TOOLS/repos/defenseclaw"
 AMD_RULES="$HALO_DIR/defenseclaw/rules/amd.yaml"
@@ -38,15 +64,29 @@ PIDFILE="$DEFENSECLAW_HOME/gateway.pid"; LOG="$DEFENSECLAW_HOME/gateway.log"
 TOKEN_FILE="$DEFENSECLAW_HOME/token"
 URL="http://127.0.0.1:$DC_PORT"
 
+# The pid in PIDFILE while it is still this gateway: a stale file's pid can
+# belong to another process by now, which must not be taken for it or killed.
+running_pid(){
+  [ -f "$PIDFILE" ] || return 1
+  local pid; pid="$(cat "$PIDFILE" 2>/dev/null)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
+    defenseclaw-gat*) echo "$pid" ;;
+    *) return 1 ;;
+  esac
+}
+
 stop(){
-  [ -f "$PIDFILE" ] || return 0
-  local pid; pid="$(cat "$PIDFILE")"
-  kill "$pid" 2>/dev/null && for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  local pid
+  if pid="$(running_pid)"; then
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  fi
   rm -f "$PIDFILE"
 }
 
 judge(){ # COMMAND -> raw_action, from the route the connector calls
-  curl -sf -m 10 -X POST "$URL/api/v1/claude-code/hook" \
+  curl -sf -m "${DC_CURL_TIMEOUT:-10}" -X POST "$URL/api/v1/claude-code/hook" \
     -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")") -H 'content-type: application/json' \
     -H 'x-defenseclaw-client: deskside-connector' \
     -d "$(python3 -c 'import json,sys,uuid; print(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": sys.argv[1]}, "tool_use_id": "smoke-" + uuid.uuid4().hex}))' "$1")" \
@@ -59,6 +99,39 @@ judge_prompt(){ # PROMPT -> "raw_action severity rule_ids", as the per-turn admi
     -H 'x-defenseclaw-client: deskside-connector' \
     -d "$(python3 -c 'import json,sys; print(json.dumps({"tool": "message", "content": sys.argv[1], "direction": "prompt"}))' "$1")" \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); f=d.get("detailed_findings") or [{"rule_id": r} for r in d.get("rule_ids") or []]; print(d.get("raw_action") or d.get("action") or "", d.get("severity", ""), ",".join(x.get("rule_id", "") for x in f))'
+}
+
+# The model Lemonade has loaded, as DefenseClaw names an OpenAI-compatible one.
+lemonade_model(){
+  curl -sf -m 3 "$DC_JUDGE_BASE_URL/v1/health" 2>/dev/null \
+    | python3 -c 'import json,sys; m=json.load(sys.stdin).get("model_loaded") or ""; print(f"openai/{m}" if m else "")' 2>/dev/null
+}
+
+# How many times DefenseClaw's LLM judge has answered, from its audit log.
+judge_calls(){
+  python3 - "$DEFENSECLAW_HOME/audit.db" <<'PY' 2>/dev/null || echo 0
+import sqlite3, sys
+try:
+    db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    print(db.execute("SELECT COUNT(*) FROM audit_events WHERE action = 'llm-judge-response'").fetchone()[0])
+except Exception:
+    print(0)
+PY
+}
+
+# The newest judge answers as DefenseClaw records them (payload_json): kind,
+# action and latency_ms; a judge that failed has action "error" and an
+# error_summary or parse_error.
+judge_last(){
+  python3 - "$DEFENSECLAW_HOME/audit.db" <<'PY' 2>/dev/null
+import sqlite3, sys
+try:
+    db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    for (p,) in db.execute("SELECT payload_json FROM audit_events WHERE action = 'llm-judge-response' ORDER BY rowid DESC LIMIT 3"):
+        print("    " + str(p)[:400])
+except Exception as e:
+    print(f"    (cannot read the audit log: {e})")
+PY
 }
 
 # DefenseClaw refuses a data directory with any group- or other-writable
@@ -109,13 +182,36 @@ preflight || exit 2
 chmod 600 "$TOKEN_FILE"
 
 started=0
-if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-  echo "defenseclaw already running (pid $(cat "$PIDFILE"))"
+if pid="$(running_pid)"; then
+  echo "defenseclaw already running (pid $pid)"
+  running_port="$(awk '/^  api_port:/{print $2}' "$DEFENSECLAW_HOME/config.yaml" 2>/dev/null)"
+  if [ -n "$running_port" ] && [ "$running_port" != "$DC_PORT" ]; then
+    echo "it listens on $running_port, not DC_PORT=$DC_PORT: stop it first (--stop) or set DC_PORT=$running_port" >&2
+    exit 2
+  fi
 else
   for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
     ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
   done
   digest="$(build_packs)" || exit 2
+  strategy=regex_only
+  prompt_yaml=""
+  judge_yaml=""
+  if [ "$DC_JUDGE" = on ]; then
+    [ -n "$DC_JUDGE_MODEL" ] || DC_JUDGE_MODEL="$(lemonade_model)"
+    [ -n "$DC_JUDGE_MODEL" ] || { echo "DC_JUDGE=on needs DC_JUDGE_MODEL, or a model loaded in Lemonade ($DC_JUDGE_BASE_URL/v1/health)" >&2; exit 2; }
+    strategy=regex_judge
+    prompt_yaml="  detection_strategy_prompt: ${DC_JUDGE_PROMPT:-regex_only}"
+    judge_yaml="  judge:
+    enabled: true
+    hook_connectors: [claudecode]
+    hook_timeout: $DC_JUDGE_HOOK_TIMEOUT${DC_JUDGE_MAX_PARALLEL:+
+    max_parallel: $DC_JUDGE_MAX_PARALLEL}
+    llm:
+      model: $DC_JUDGE_MODEL
+      base_url: $DC_JUDGE_BASE_URL
+      api_key_env: DEFENSECLAW_LLM_KEY"
+  fi
   cat > "$DEFENSECLAW_HOME/config.yaml" <<EOF
 config_version: 8
 claw:
@@ -130,17 +226,21 @@ guardrail:
     amd:
       path: $DEFENSECLAW_HOME/policies/guardrail/amd
       digest: sha256:${digest#sha256:}
-  detection_strategy: regex_only
+  detection_strategy: $strategy
+$prompt_yaml
   port: $DC_GUARDRAIL_PORT
   hilt:
     enabled: $DC_HILT
     min_severity: HIGH
+$judge_yaml
 gateway:
   host: 127.0.0.1
   api_bind: 127.0.0.1
   api_port: $DC_PORT
 EOF
+  # Lemonade takes no key; DefenseClaw's OpenAI provider wants one set.
   DEFENSECLAW_GATEWAY_TOKEN="$(cat "$TOKEN_FILE")" HOME="$DEFENSECLAW_HOME/home" \
+    DEFENSECLAW_LLM_KEY="${DEFENSECLAW_LLM_KEY:-lemonade}" \
     setsid "$BIN" >"$LOG" 2>&1 </dev/null &
   echo $! > "$PIDFILE"; started=1
 fi
@@ -166,6 +266,36 @@ if [ "${1:-}" = "--smoke" ]; then
   [ "$safe" = allow ] && [ "$key" = block ] && [ "$ledger" = block ] && [ "$force" = "$want_force" ] \
     || { echo "DEFENSECLAW SMOKE FAILED: expected allow, block, block, $want_force" >&2; exit 1; }
   echo "  DEFENSECLAW OK"; exit 0
+fi
+
+if [ "${1:-}" = "--smoke-judge" ]; then
+  # A benign command the rules let through, so the regex_judge strategy asks the judge.
+  before="$(judge_calls)"
+  t0="$(date +%s%N)"
+  safe="$(DC_CURL_TIMEOUT=60 judge "grep -rn TODO src")"
+  ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+  # DefenseClaw writes its judge rows from a queue: wait for this call's.
+  after="$before"
+  for _ in $(seq 1 50); do
+    after="$(judge_calls)"
+    [ "$after" -gt "$before" ] && break
+    sleep 0.2
+  done
+  rows="$(judge_last)"
+  [ "$started" = 1 ] && stop
+  echo "  grep -rn TODO src -> ${safe:-<no answer>} in ${ms} ms; judge calls ${before} -> ${after}"
+  [ -n "$rows" ] && printf '%s\n' "$rows"
+  if [ "$after" -le "$before" ]; then
+    echo "DEFENSECLAW JUDGE SMOKE FAILED: no judge answer was recorded (DC_JUDGE=$DC_JUDGE; log: $LOG)" >&2
+    grep -iE 'judge' "$LOG" | tail -8 >&2
+    exit 1
+  fi
+  if printf '%s\n' "$rows" | head -1 | grep -qE 'judge\.action":"error"|judge\.(error_summary|parse_error)"'; then
+    echo "DEFENSECLAW JUDGE SMOKE FAILED: the judge was asked and failed (its newest row is above; log: $LOG)" >&2
+    grep -iE 'judge' "$LOG" | tail -8 >&2
+    exit 1
+  fi
+  echo "  DEFENSECLAW JUDGE OK"; exit 0
 fi
 
 if [ "${1:-}" = "--smoke-prompt" ]; then
@@ -196,3 +326,4 @@ echo "defenseclaw up (pid $(cat "$PIDFILE"), log $LOG)"
 echo "DEFENSECLAW_URL=$URL"
 echo "DEFENSECLAW_TOKEN_FILE=$TOKEN_FILE"
 echo "DEFENSECLAW_VERSION=$DEFENSECLAW_REF"
+echo "DEFENSECLAW_JUDGE=$(awk '/^  judge:/{j=1} j&&/^      model:/{print $2; exit}' "$DEFENSECLAW_HOME/config.yaml" 2>/dev/null | grep . || echo off)"

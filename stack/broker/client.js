@@ -188,7 +188,7 @@ export class BrokerRemote {
     return r?.result ?? { minted: false, held: true, lease: null, reason: LEASE_CODE.store_unavailable };
   }
 
-  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null } = {}) {
+  commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null } = {}) {
     const leaseIds = {};
     if (typeof leaseIdFor === "function") {
       for (const d of decisions) {
@@ -196,7 +196,9 @@ export class BrokerRemote {
         if (id) leaseIds[d.label] = id;
       }
     }
-    const r = this.#write("commitCatalogChildren", { args: { parent_lease_id, decisions, leaseIds, maxEnvelope } });
+    const r = this.#write("commitCatalogChildren", {
+      args: { parent_lease_id, decisions, leaseIds, maxEnvelope, presented_lease_id },
+    });
     if (Array.isArray(r?.result)) return r.result;
     return capMintToEnvelope(decisions, maxEnvelope).map((d) =>
       d?.mint ? { ...d, lease_id: null, reason: d.reason || LEASE_CODE.store_unavailable } : { ...d, lease_id: null },
