@@ -97,20 +97,7 @@ function payloadOf(cmd) {
     principal_workspace: cmd.principal_workspace ?? null,
     // Only when present, so a mint without capabilities replays as before.
     ...(axisPayload(cmd.axis) ? { axis: axisPayload(cmd.axis) } : {}),
-    ...(subagentDepthOf(cmd) ? { subagent_depth: subagentDepthOf(cmd) } : {}),
-    ...(ttlOf(cmd) ? { ttl_sec: ttlOf(cmd) } : {}),
   };
-}
-
-/** A subagent's lease carries how deep it delegates (1 below a top-level
- *  turn); any other lease null. */
-function subagentDepthOf(cmd) {
-  return Number.isInteger(cmd.subagent_depth) && cmd.subagent_depth > 0 ? cmd.subagent_depth : null;
-}
-
-/** A mint's own TTL in seconds, which can only shorten the authority's. */
-function ttlOf(cmd) {
-  return Number.isInteger(cmd.ttl_sec) && cmd.ttl_sec > 0 ? cmd.ttl_sec : null;
 }
 
 function parseEgress(raw) {
@@ -171,7 +158,6 @@ function snapshot(row) {
     principal_user: row.principal_user ?? null,
     principal_tenant: row.principal_tenant ?? null,
     principal_workspace: row.principal_workspace ?? null,
-    subagent_depth: row.subagent_depth ?? null,
   };
 }
 
@@ -302,8 +288,7 @@ export function migrateLeaseAuthority(db) {
       policy_digest    TEXT,
       egress           TEXT,
       axis             TEXT,
-      cred_ref         TEXT,
-      subagent_depth   INTEGER
+      cred_ref         TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -346,10 +331,6 @@ export function migrateLeaseAuthority(db) {
   }
   if (!cols.includes("cred_ref")) {
     db.exec("ALTER TABLE leases ADD COLUMN cred_ref TEXT");
-  }
-  // How deep a subagent's lease delegates; null on every other lease.
-  if (!cols.includes("subagent_depth")) {
-    db.exec("ALTER TABLE leases ADD COLUMN subagent_depth INTEGER");
   }
   const after = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   for (const col of ["principal_user", "principal_tenant", "principal_workspace"]) {
@@ -519,18 +500,18 @@ export class LeaseAuthority {
     this.#getLease = db.prepare(
       `SELECT lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry,
               envelope, policy_digest, egress, axis, cred_ref,
-              principal_user, principal_tenant, principal_workspace, subagent_depth
+              principal_user, principal_tenant, principal_workspace
        FROM leases WHERE lease_id = ?`,
     );
     this.#insertLease = db.prepare(`
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace, subagent_depth
+        principal_user, principal_tenant, principal_workspace
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace, @subagent_depth
+        @principal_user, @principal_tenant, @principal_workspace
       )
     `);
     this.#updateLease = db.prepare(`
@@ -790,28 +771,6 @@ export class LeaseAuthority {
       .map((r) => r.lease_id);
   }
 
-  /** How many subagent leases of the work rooted at `campaign_id` are ACTIVE
-   *  and not past their expiry (one whose gateway died ends there). */
-  liveSubagents(campaign_id) {
-    if (!campaign_id) return 0;
-    return this.#db
-      .prepare(
-        "SELECT COUNT(*) AS n FROM leases WHERE campaign_id = ? AND subagent_depth IS NOT NULL AND state = ? AND (expiry IS NULL OR CAST(expiry AS REAL) > ?)",
-      )
-      .get(campaign_id, LEASE_STATE.ACTIVE, this.#now()).n;
-  }
-
-  /** How many subagent leases minted directly under `lease_id` are ACTIVE and
-   *  not past their expiry. */
-  liveSubagentChildren(lease_id) {
-    if (!lease_id) return 0;
-    return this.#db
-      .prepare(
-        "SELECT COUNT(*) AS n FROM leases WHERE parent_lease_id = ? AND subagent_depth IS NOT NULL AND state = ? AND (expiry IS NULL OR CAST(expiry AS REAL) > ?)",
-      )
-      .get(lease_id, LEASE_STATE.ACTIVE, this.#now()).n;
-  }
-
   apply(cmd) {
     if (!this.#db) return fail(LEASE_CODE.store_unavailable);
     try {
@@ -944,7 +903,7 @@ export class LeaseAuthority {
       campaign_id = root_id;
     }
     const created_at = this.#now();
-    const own = created_at + Math.min(ttlOf(cmd) ?? this.#ttlSec, this.#ttlSec);
+    const own = created_at + this.#ttlSec;
     const parentExp = parent ? this.#effectiveExpiry(parent) : null;
     const expiry = parentExp == null ? own : Math.min(own, parentExp);
     this.#insertLease.run({
@@ -964,7 +923,6 @@ export class LeaseAuthority {
       principal_tenant: cmd.principal_tenant ?? parent?.principal_tenant ?? null,
       principal_workspace:
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
-      subagent_depth: subagentDepthOf(cmd),
     });
     return okResult(this.get(lease_id));
   }

@@ -172,7 +172,7 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
   assert.deepEqual(
     [...ingressConfig({}).workspaceTools],
-    ["mcp__axis__run", "mcp__axis__delegate", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+    ["mcp__axis__run", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
   );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
