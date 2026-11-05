@@ -21,6 +21,7 @@ use std::{
 use sandbox_protocol::{
     read_json_line, ImageRef, RunnerTemplateReady, GUEST_HARNESS_GID, GUEST_HARNESS_UID,
     GUEST_TOOL_GID, GUEST_TOOL_UID, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
+    TERMINAL_VSOCK_PORT,
 };
 use serde_json::json;
 use tokio::{
@@ -81,6 +82,9 @@ pub struct LaunchRequest<'a> {
 pub struct Launched {
     pub process: Child,
     pub stream: UnixStream,
+    /// The terminal port a harness on a `tty` is relayed on; `None` where
+    /// the backend has none (a container, the snapshot template).
+    pub terminal: Option<UnixListener>,
 }
 
 pub enum Backend {
@@ -307,14 +311,17 @@ async fn launch_firecracker(
     config: &FirecrackerConfig,
     request: &LaunchRequest<'_>,
 ) -> Result<Launched, HelperError> {
-    boot_firecracker(
+    let terminal = terminal_listener(&SocketDir::open(request.dir)?)?;
+    let mut launched = boot_firecracker(
         config,
         request.dir,
         request.sandbox_id,
         &vm_config(config, false),
         request,
     )
-    .await
+    .await?;
+    launched.terminal = Some(terminal);
+    Ok(launched)
 }
 
 async fn boot_firecracker(
@@ -358,6 +365,7 @@ async fn restore_firecracker(
     if let Some(http) = request.harness_http_unix {
         crate::harness_forward::start(&sockets, http)?;
     }
+    let terminal = terminal_listener(&sockets)?;
     let template_dir = template.snapshot.parent().unwrap_or(Path::new("/"));
     let mut process = firecracker_command(config, dir, request.sandbox_id, Some(template_dir))?
         .spawn()
@@ -394,7 +402,9 @@ async fn restore_firecracker(
         .boot_timeout
         .saturating_sub(started.elapsed())
         .max(Duration::from_secs(1));
-    accept_runner(listener, &listener_path, process, remaining, dir).await
+    let mut launched = accept_runner(listener, &listener_path, process, remaining, dir).await?;
+    launched.terminal = Some(terminal);
+    Ok(launched)
 }
 
 /// Boots the template VM, waits for its runner to finish the AXIS probe, and
@@ -427,6 +437,7 @@ async fn build_template(
     let Launched {
         mut process,
         stream,
+        ..
     } = boot_firecracker(
         config,
         dir,
@@ -530,6 +541,13 @@ fn runner_listener(
 ) -> Result<(UnixListener, PathBuf), HelperError> {
     let name = format!("{VSOCK_SOCKET}_{RUNNER_VSOCK_PORT}");
     Ok((bind_private(sockets, &name)?, dir.join(name)))
+}
+
+/// The terminal port, for a harness started on a `tty`. Unlike the runner's
+/// channel it stays open, since any guest process can dial it until the
+/// runner does; the terminal admits only the runner's hello.
+fn terminal_listener(sockets: &SocketDir) -> Result<UnixListener, HelperError> {
+    bind_private(sockets, &format!("{VSOCK_SOCKET}_{TERMINAL_VSOCK_PORT}"))
 }
 
 /// Runs Firecracker in the sandbox dir. Jailed (the default), bubblewrap first gives
@@ -865,7 +883,10 @@ async fn launch_local(
     let token_path = dir.join("token");
     write_private(&token_path, request.token.as_bytes())?;
     let listener_path = dir.join("runner.sock");
-    let listener = bind_private(&SocketDir::open(dir)?, "runner.sock")?;
+    let sockets = SocketDir::open(dir)?;
+    let listener = bind_private(&sockets, "runner.sock")?;
+    // The runner dials the sibling of its own socket for a terminal.
+    let terminal = bind_private(&sockets, "terminal.sock")?;
     let console = console_log(dir)?;
     let mut command = Command::new(&config.runner_bin);
     command
@@ -891,7 +912,9 @@ async fn launch_local(
     let process = command
         .spawn()
         .map_err(|error| HelperError::Unavailable(format!("spawn runner: {error}")))?;
-    accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await
+    let mut launched = accept_runner(listener, &listener_path, process, request.boot_timeout, dir).await?;
+    launched.terminal = Some(terminal);
+    Ok(launched)
 }
 
 /// Accepts exactly one connection, then removes the listener so nothing else
@@ -917,7 +940,11 @@ pub(crate) async fn accept_runner(
     drop(listener);
     let _ = fs::remove_file(listener_path);
     match accepted {
-        Ok(Ok(stream)) => Ok(Launched { process, stream }),
+        Ok(Ok(stream)) => Ok(Launched {
+            process,
+            stream,
+            terminal: None,
+        }),
         Ok(Err(error)) => {
             let _ = process.kill().await;
             Err(error)

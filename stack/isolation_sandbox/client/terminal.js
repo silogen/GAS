@@ -1,0 +1,178 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The client's end of a harness's terminal (sandbox-protocol's terminal.rs).
+// attach_terminal on the helper's control socket; after its ok line the
+// connection carries frames: a kind byte, a big-endian u32 length and the
+// payload. Keys (DATA) and sizes (RESIZE) go to the helper; the harness's
+// output (DATA, as the helper's filter passed it), its exit (EXIT) and what
+// passed through the terminal (REPORT) come back, and then the end.
+
+import net from "node:net";
+
+import { CONTROL_PROTOCOL_VERSION, SandboxError } from "./isolation_sandbox.js";
+
+export const FRAME = Object.freeze({ DATA: 1, RESIZE: 2, EXIT: 3, REPORT: 4 });
+export const MAX_FRAME = 64 * 1024;
+export const MAX_TTY_SIDE = 1000;
+const MAX_ANSWER_BYTES = 64 * 1024;
+
+/** `rows` and `cols` as a terminal size, each 1..MAX_TTY_SIDE; else 24x80. */
+export function terminalSize(rows, cols) {
+  const side = (n, dflt) => (Number.isInteger(n) && n >= 1 && n <= MAX_TTY_SIDE ? n : dflt);
+  return { rows: side(rows, 24), cols: side(cols, 80) };
+}
+
+export function encodeFrame(kind, payload = Buffer.alloc(0)) {
+  const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  if (body.length > MAX_FRAME) throw new RangeError(`a terminal frame carries at most ${MAX_FRAME} bytes`);
+  const header = Buffer.alloc(5);
+  header.writeUInt8(kind, 0);
+  header.writeUInt32BE(body.length, 1);
+  return Buffer.concat([header, body]);
+}
+
+/** Keys as DATA frames, split to MAX_FRAME. */
+export function keyFrames(bytes) {
+  const frames = [];
+  for (let at = 0; at < bytes.length; at += MAX_FRAME) frames.push(encodeFrame(FRAME.DATA, bytes.subarray(at, at + MAX_FRAME)));
+  return frames;
+}
+
+export function resizeFrame({ rows, cols }) {
+  const size = Buffer.alloc(4);
+  size.writeUInt16BE(rows, 0);
+  size.writeUInt16BE(cols, 2);
+  return encodeFrame(FRAME.RESIZE, size);
+}
+
+/** Frames out of chunks as they arrive: push() returns those now whole. */
+export class FrameReader {
+  #pending = Buffer.alloc(0);
+
+  push(chunk) {
+    this.#pending = this.#pending.length ? Buffer.concat([this.#pending, chunk]) : chunk;
+    const frames = [];
+    while (this.#pending.length >= 5) {
+      const kind = this.#pending.readUInt8(0);
+      const len = this.#pending.readUInt32BE(1);
+      if (len > MAX_FRAME) throw new SandboxError("protocol", `terminal frame of ${len} bytes`);
+      if (this.#pending.length < 5 + len) break;
+      const payload = this.#pending.subarray(5, 5 + len);
+      this.#pending = this.#pending.subarray(5 + len);
+      frames.push(decode(kind, payload));
+    }
+    return frames;
+  }
+}
+
+function decode(kind, payload) {
+  switch (kind) {
+    case FRAME.DATA:
+      return { kind: "data", bytes: Buffer.from(payload) };
+    case FRAME.EXIT:
+      if (payload.length !== 4) throw new SandboxError("protocol", "exit frame needs 4 bytes");
+      return { kind: "exit", code: payload.readInt32BE(0) };
+    case FRAME.REPORT:
+      return { kind: "report", report: JSON.parse(payload.toString("utf8")) };
+    case FRAME.RESIZE:
+      if (payload.length !== 4) throw new SandboxError("protocol", "resize frame needs 4 bytes");
+      return { kind: "resize", rows: payload.readUInt16BE(0), cols: payload.readUInt16BE(2) };
+    default:
+      throw new SandboxError("protocol", `unknown terminal frame kind ${kind}`);
+  }
+}
+
+/**
+ * Attaches to the terminal of the harness in `sandboxId`, or in the
+ * caller's only sandbox with one. Resolves once the helper answers, with
+ * { socket, sandboxId, pid, frames }: `frames` came with the answer, and
+ * the rest arrive on `socket`. Rejects with the helper's refusal.
+ */
+export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), timeoutMs = 15_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    let answer = Buffer.alloc(0);
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      reject(error);
+    };
+    const timer = setTimeout(() => fail(new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)), timeoutMs);
+    const onData = (chunk) => {
+      answer = Buffer.concat([answer, chunk]);
+      const newline = answer.indexOf(0x0a);
+      if (newline === -1) {
+        if (answer.length > MAX_ANSWER_BYTES) fail(new SandboxError("protocol", "helper answer too large"));
+        return;
+      }
+      let response;
+      try {
+        response = JSON.parse(answer.subarray(0, newline).toString("utf8"));
+      } catch (e) {
+        fail(new SandboxError("protocol", `bad helper answer: ${e.message}`));
+        return;
+      }
+      if (response.status !== "ok") {
+        fail(new SandboxError(response.error?.kind || "unknown", response.error?.message || ""));
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", fail);
+      socket.off("end", onEnd);
+      const reader = new FrameReader();
+      const body = response.body ?? {};
+      resolve({ socket, reader, sandboxId: body.sandbox_id, pid: body.pid, frames: reader.push(answer.subarray(newline + 1)) });
+    };
+    const onEnd = () => fail(new SandboxError("protocol", "helper closed the connection without an answer"));
+    socket.on("connect", () => {
+      const op = { operation: "attach_terminal", size, ...(sandboxId ? { sandbox_id: sandboxId } : {}) };
+      socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+    });
+    socket.on("data", onData);
+    socket.on("error", (e) => fail(new SandboxError("unavailable", e.message)));
+    socket.on("end", onEnd);
+  });
+}
+
+/**
+ * The DEC private modes output leaves set, read the way the helper's filter
+ * passes them (`CSI ? Pm h` and `l`), so the client can undo them when it
+ * leaves. Sequences split across chunks are carried over.
+ */
+export class ModeTracker {
+  #carry = "";
+  modes = new Map();
+
+  push(bytes) {
+    const text = this.#carry + bytes.toString("latin1");
+    const re = /\x1b\[\?([\d;]+)([hl])/g;
+    let m;
+    let end = 0;
+    while ((m = re.exec(text))) {
+      for (const mode of m[1].split(";")) if (mode) this.modes.set(Number(mode), m[2] === "h");
+      end = re.lastIndex;
+    }
+    // A sequence cut off at the end of this chunk.
+    const tail = text.slice(Math.max(end, text.length - 32));
+    const open = tail.lastIndexOf("\x1b");
+    this.#carry = open >= 0 && !/[hl]/.test(tail.slice(open + 1)) ? tail.slice(open) : "";
+  }
+
+  /** What returns the terminal to its usual state: each mode left changed,
+   *  undone. The cursor (25) and autowrap (7) are on by default, the rest off. */
+  restore() {
+    let out = "\x1b[0m";
+    for (const [mode, set] of [...this.modes].sort((a, b) => b[0] - a[0])) {
+      const usual = mode === 25 || mode === 7;
+      if (set !== usual) out += `\x1b[?${mode}${usual ? "h" : "l"}`;
+    }
+    return out;
+  }
+}

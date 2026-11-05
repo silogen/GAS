@@ -21,8 +21,8 @@ use std::{
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
-    RunnerRequest, RunnerResponse, SandboxHandle, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
-    GUEST_HARNESS_UID, RUNNER_PROTOCOL_VERSION,
+    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
+    GUEST_HARNESS_UID, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -40,6 +40,7 @@ use crate::{
         extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
         swap_in_archive,
     },
+    terminal::{Attach, Terminal},
     HelperError,
 };
 
@@ -71,6 +72,9 @@ struct Session {
     harness_alive: AtomicBool,
     /// Held across a whole sync-back or import, which touch the host tree.
     host_tree: Mutex<()>,
+    /// Where a harness started on a `tty` is relayed; `None` on a backend
+    /// without a terminal port.
+    terminal: Option<Arc<Terminal>>,
 }
 
 pub struct Helper {
@@ -178,6 +182,7 @@ impl Helper {
         if let Some(pid) = launched.process.id() {
             let _ = write_private(&dir.join("pid"), format!("{pid}\n").as_bytes());
         }
+        let terminal_port = launched.terminal;
         let mut process = launched.process;
         let mut stream = BufReader::new(launched.stream);
         let remaining = Duration::from_millis(self.config.boot_timeout_ms)
@@ -246,6 +251,7 @@ impl Helper {
             ran_exec: AtomicBool::new(false),
             harness_alive: AtomicBool::new(false),
             host_tree: Mutex::new(()),
+            terminal: terminal_port.map(|port| Terminal::listen(&token, port)),
         });
         self.sessions.lock().await.insert(sandbox_id, session);
         tracing::info!(sandbox = %handle.sandbox_id, session = %handle.session_id, boot_ms, "sandbox ready");
@@ -360,6 +366,10 @@ impl Helper {
         if spec.argv.is_empty() {
             return Err(HelperError::InvalidRequest("harness argv is empty".into()));
         }
+        let terminal = match spec.tty {
+            Some(size) => Some(terminal_for(&session, spec.wait, size)?),
+            None => None,
+        };
         let cwd = guest_harness_cwd(spec.cwd.as_deref())?;
         if let Some(broker) = &self.config.broker {
             let receipt = spec.receipt.as_deref().ok_or_else(|| {
@@ -381,6 +391,9 @@ impl Helper {
         let mut channel = session.channel.lock().await;
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
         let request_id = next_request_id(&mut channel);
+        if let Some(terminal) = &terminal {
+            terminal.expect(&request_id)?;
+        }
         let request = RunnerRequest::StartHarness {
             version: RUNNER_PROTOCOL_VERSION,
             request_id: request_id.clone(),
@@ -390,6 +403,7 @@ impl Helper {
             wait: spec.wait,
             timeout_ms: spec.timeout_ms,
             mcp_json: spec.mcp_json,
+            tty: spec.tty,
         };
         let deadline = if spec.wait {
             Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE
@@ -398,10 +412,77 @@ impl Helper {
         };
         let response = match round_trip(&mut channel, &request, deadline).await {
             Ok(response) => response,
-            Err(error) => return Err(self.channel_failed(&session, channel, error).await),
+            Err(error) => {
+                if let Some(terminal) = &terminal {
+                    terminal.cancel(&request_id);
+                }
+                return Err(self.channel_failed(&session, channel, error).await);
+            }
         };
         drop(channel);
         session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let started = self.harness_started(&session, &request_id, response).await;
+        if let Some(terminal) = &terminal {
+            match &started {
+                Ok(result) => terminal.started(result.pid),
+                Err(_) => terminal.cancel(&request_id),
+            }
+        }
+        started
+    }
+
+    /// Attaches the caller to the terminal of the harness in `sandbox_id`,
+    /// or, without one, in the caller's only sandbox with such a harness.
+    pub(crate) async fn attach_terminal(
+        &self,
+        caller: u32,
+        sandbox_id: Option<&str>,
+        size: TtySize,
+    ) -> Result<(String, Attach), HelperError> {
+        if !size.is_valid() {
+            return Err(HelperError::InvalidRequest(format!(
+                "a terminal has 1..={MAX_TTY_SIDE} rows and columns"
+            )));
+        }
+        let session = if let Some(id) = sandbox_id {
+            self.owned(caller, id).await?
+        } else {
+            let mut mine: Vec<Arc<Session>> = self
+                .sessions
+                .lock()
+                .await
+                .values()
+                .filter(|s| s.handle.owner_uid == caller && s.terminal.as_ref().is_some_and(|t| t.in_use()))
+                .cloned()
+                .collect();
+            match mine.len() {
+                1 => mine.remove(0),
+                0 => {
+                    return Err(HelperError::NotFound(
+                        "no sandbox of yours has a harness on a terminal".into(),
+                    ))
+                }
+                n => {
+                    return Err(HelperError::InvalidRequest(format!(
+                        "{n} of your sandboxes have a harness on a terminal; name one"
+                    )))
+                }
+            }
+        };
+        let terminal = session.terminal.clone().ok_or_else(|| {
+            HelperError::Rejected(format!("the {} backend has no terminal", session.handle.backend))
+        })?;
+        let attach = terminal.attach(size).await?;
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        Ok((session.handle.sandbox_id.clone(), attach))
+    }
+
+    async fn harness_started(
+        &self,
+        session: &Arc<Session>,
+        request_id: &str,
+        response: RunnerResponse,
+    ) -> Result<HarnessResult, HelperError> {
         match response {
             RunnerResponse::HarnessStarted {
                 request_id: got,
@@ -448,7 +529,7 @@ impl Helper {
                 _ => Err(HelperError::Unavailable(error.message)),
             },
             other => Err(self
-                .poison(&session, format!("unexpected harness response {other:?}"))
+                .poison(session, format!("unexpected harness response {other:?}"))
                 .await),
         }
     }
@@ -981,6 +1062,27 @@ fn workspace_source(session: &Session) -> Result<PathBuf, HelperError> {
         .as_deref()
         .map(PathBuf::from)
         .ok_or_else(|| HelperError::InvalidRequest("sandbox has no workspace_source".into()))
+}
+
+/// Where a harness on a `tty` is relayed: it is detached, its size is one a
+/// terminal has, and the sandbox's backend has a terminal port.
+fn terminal_for(session: &Session, wait: bool, size: TtySize) -> Result<Arc<Terminal>, HelperError> {
+    if wait {
+        return Err(HelperError::InvalidRequest(
+            "a harness on a terminal is detached: wait must be false".into(),
+        ));
+    }
+    if !size.is_valid() {
+        return Err(HelperError::InvalidRequest(format!(
+            "tty must have 1..={MAX_TTY_SIDE} rows and columns"
+        )));
+    }
+    session.terminal.clone().ok_or_else(|| {
+        HelperError::Rejected(format!(
+            "the {} backend has no terminal for a harness",
+            session.handle.backend
+        ))
+    })
 }
 
 /// The exec cwd for the runner: the workspace, an absolute guest path (the

@@ -584,6 +584,61 @@ test("HARNESS_IN_VM names its harness: no HARNESS_ARGV is refused, not replaced 
   assert.equal(probe.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:13400");
 });
 
+test("HARNESS_TTY starts the harness's own interface on a terminal, detached, and says who it's for", () => {
+  const CLAUDE = JSON.stringify(["/harness/bin/claude", "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
+  const plain = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE });
+  assert.equal(plain.tty, undefined);
+  assert.equal(plain.env.CI, "1");
+  assert.equal(plain.env.TERM, undefined);
+
+  const onTty = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1" });
+  assert.deepEqual(onTty.tty, { rows: 40, cols: 120 });
+  assert.equal(onTty.wait, false);
+  assert.equal(onTty.env.CI, undefined, "a terminal has someone at the keyboard");
+  assert.equal(onTty.env.TERM, "xterm-256color");
+  assert.equal(onTty.env.COLORTERM, "truecolor");
+  // The size is not part of what the broker receipts; the environment is.
+  assert.equal(harnessDigest(onTty), harnessDigest({ ...onTty, tty: { rows: 1, cols: 1 } }));
+  assert.notEqual(harnessDigest(onTty), harnessDigest(plain));
+
+  const sized = harnessLaunchFromEnv({
+    HARNESS_ARGV: CLAUDE,
+    HARNESS_TTY: "on",
+    HARNESS_TTY_ROWS: "50",
+    HARNESS_TTY_COLS: "200",
+    HARNESS_TERM: "screen-256color",
+  });
+  assert.deepEqual(sized.tty, { rows: 50, cols: 200 });
+  assert.equal(sized.env.TERM, "screen-256color");
+
+  assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", HARNESS_WAIT: "1" }), /unset HARNESS_WAIT/);
+  for (const print of ["-p", "--print"]) {
+    const argv = JSON.stringify(["/harness/bin/claude", print, "hi"]);
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, HARNESS_TTY: "1" }), /must not be a -p run/);
+  }
+  for (const [name, value] of [["HARNESS_TTY_ROWS", "0"], ["HARNESS_TTY_COLS", "1001"], ["HARNESS_TTY_ROWS", "4.5"]]) {
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", [name]: value }), /from 1 to 1000/);
+  }
+});
+
+test("the guest harness on a terminal is started with its size, on the broker's receipt", async () => {
+  const launch = { ...PROBE, tty: { rows: 40, cols: 120 } };
+  const authorizeHarness = async () => ({ ok: true, reason: null, command_id: "harness:s:2" });
+  const logged = [];
+  const { ex, calls } = executor(stateRoot(), {
+    receipts: true,
+    harnessInVm: true,
+    harnessLaunch: launch,
+    authorizeHarness,
+    log: (line) => logged.push(line),
+  });
+  await ex.warm();
+  assert.deepEqual(calls.harnessSpecs[0].tty, { rows: 40, cols: 120 });
+  assert.equal(calls.harnessSpecs[0].wait, false);
+  assert.equal(calls.harnessSpecs[0].receipt, "harness:s:2");
+  assert.ok(logged.some((l) => /pid 9 on a 40x120 terminal in sbx-1: attach with node scripts\/gas_terminal\.mjs attach/.test(l)), logged.join("\n"));
+});
+
 test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP child", () => {
   const launch = harnessLaunchFromEnv({
     HARNESS_ARGV: JSON.stringify(["/harness/bin/claude", "-p", "hi"]),

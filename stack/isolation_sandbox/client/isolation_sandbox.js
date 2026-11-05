@@ -182,8 +182,10 @@ export class SessionSandbox {
    *  `wait: true` runs a probe to completion; default detaches the long-lived harness.
    *  `receipt` is the broker's command_id for this start (harnessDigest of the
    *  same argv, env, cwd and mcpJson); a helper configured with a broker
-   *  redeems it, and refuses the start without one. */
-  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, receipt } = {}) {
+   *  redeems it, and refuses the start without one. `tty` ({ rows, cols })
+   *  starts a detached harness on a pty, which the sandbox's owner reaches
+   *  with attachTerminal (terminal.js). */
+  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, receipt, tty } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new SandboxError("invalid_request", "startHarness needs argv");
@@ -201,6 +203,7 @@ export class SessionSandbox {
           ...(cwd ? { cwd } : {}),
           ...(mcpJson ? { mcp_json: mcpJson } : {}),
           ...(receipt ? { receipt } : {}),
+          ...(tty ? { tty: { rows: tty.rows, cols: tty.cols } } : {}),
         },
       },
       { timeoutMs: (wait ? timeoutMs : 15_000) + 15_000 },

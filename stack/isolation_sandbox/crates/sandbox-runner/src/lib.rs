@@ -85,6 +85,7 @@ const AXIS_TMPDIR_NAME: &str = ".axis-tmp";
 const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 mod pack;
+mod terminal;
 
 /// Variables a request may set. Anything else is refused, so loader and
 /// interpreter hooks (`LD_*`, `GCONV_PATH`, `BASH_ENV`, ...) can never reach
@@ -116,6 +117,7 @@ pub const HARNESS_ENV_ALLOW: &[&str] = &[
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
     "CLAUDE_CONFIG_DIR",
+    "COLORTERM",
     "COLUMNS",
     "DISABLE_AUTOUPDATER",
     "HOME",
@@ -545,6 +547,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     validate_token(&token)?;
+    // A harness's terminal says hello with the same token.
+    let terminal_token = token.clone();
     let mut stream = BufReader::new(stream);
     write_frame(
         &mut stream,
@@ -605,7 +609,7 @@ where
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request, &mut harness_pid).await
+            dispatch(config, request, &mut harness_pid, &terminal_token).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -651,6 +655,7 @@ async fn dispatch(
     config: &RunnerConfig,
     request: RunnerRequest,
     harness_pid: &mut Option<i32>,
+    token: &str,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
     if request_id.is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
@@ -728,15 +733,19 @@ async fn dispatch(
             wait,
             timeout_ms,
             mcp_json,
+            tty,
             ..
         } => Reply::Frame(match run_harness(
             config,
-            argv,
-            &cwd,
-            env,
-            wait,
-            timeout_ms,
-            mcp_json.as_deref(),
+            HarnessStart {
+                argv,
+                cwd: &cwd,
+                env,
+                wait,
+                timeout_ms,
+                mcp_json: mcp_json.as_deref(),
+                tty: tty.map(|size| (size, token, request_id.clone())),
+            },
             harness_pid,
         )
         .await
@@ -1468,23 +1477,52 @@ fn harness_command(config: &RunnerConfig, argv: Vec<String>, cwd: PathBuf, env: 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_harness(
-    config: &RunnerConfig,
+/// What a `start_harness` asks for.
+struct HarnessStart<'a> {
     argv: Vec<String>,
-    cwd: &str,
+    cwd: &'a str,
     env: BTreeMap<String, String>,
     wait: bool,
     timeout_ms: u64,
-    mcp_json: Option<&str>,
+    mcp_json: Option<&'a str>,
+    /// On a pty: its size, the token its terminal says hello with, and the
+    /// request the terminal answers.
+    tty: Option<(sandbox_protocol::TtySize, &'a str, String)>,
+}
+
+async fn run_harness(
+    config: &RunnerConfig,
+    start: HarnessStart<'_>,
     harness_pid: &mut Option<i32>,
 ) -> Result<HarnessOutcome, RunnerError> {
+    let HarnessStart {
+        argv,
+        cwd,
+        env,
+        wait,
+        timeout_ms,
+        mcp_json,
+        tty,
+    } = start;
     validate_harness_argv(&argv, config)?;
     let cwd = PathBuf::from(cwd);
     validate_harness_cwd(&cwd, config)?;
     validate_environment(&env, &harness_env_allow())?;
     validate_harness_base_url(&env)?;
     validate_harness_path_env(&env, &config.workspace_path)?;
+    if let Some((size, ..)) = &tty {
+        if wait {
+            return Err(RunnerError::InvalidRequest(
+                "a harness on a terminal is detached: wait must be false".into(),
+            ));
+        }
+        if !size.is_valid() {
+            return Err(RunnerError::InvalidRequest(format!(
+                "tty must have 1..={} rows and columns",
+                sandbox_protocol::MAX_TTY_SIDE
+            )));
+        }
+    }
     if wait {
         let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
         if let Some(json) = mcp_json {
@@ -1516,8 +1554,12 @@ async fn run_harness(
         if let Some(json) = mcp_json {
             write_mcp_json(&cwd, json, config.harness_user)?;
         }
-        let spec = harness_command(config, argv, cwd.clone(), env);
-        let pid = spawn_detached_harness(config, &spec)?;
+        let pid = if let Some((size, token, request_id)) = tty {
+            terminal::start(config, argv, cwd, env, size, token, &request_id).await?
+        } else {
+            let spec = harness_command(config, argv, cwd, env);
+            spawn_detached_harness(config, &spec)?
+        };
         *harness_pid = Some(pid);
         Ok(HarnessOutcome {
             pid,

@@ -72,7 +72,8 @@ export function subagentTimeout(cfg, now = Date.now()) {
 }
 
 // The parent session's own: its identity and lease, its launcher's task and
-// conversation, its listener and token, and the outside MCP servers it runs.
+// conversation, its listener and token, the outside MCP servers it runs, and
+// the terminal its developer attaches to.
 const PARENT_ONLY = [
   "AXIS_SESSION",
   "AXIS_PARENT_SESSION",
@@ -90,6 +91,10 @@ const PARENT_ONLY = [
   "GATEWAY_PORT",
   "GATEWAY_MCP_TOKEN",
   "GAS_MCP_SERVERS",
+  "HARNESS_TTY",
+  "HARNESS_TTY_ROWS",
+  "HARNESS_TTY_COLS",
+  "HARNESS_TERM",
 ];
 
 /** The env of a subagent's gateway: the parent's, without that session's own

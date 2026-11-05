@@ -51,6 +51,15 @@ test("a subagent's gateway presents its lease at its level and deadline, without
   assert.deepEqual([env.GAS_DELEGATE, env.GAS_SUBAGENT_ROOT_SESSION, env.AXIS_NEW_WORK, env.PATH], ["on", "parent", undefined, "/bin"]);
 });
 
+test("a subagent's gateway never starts its harness on the parent's terminal", () => {
+  const env = subagentGatewayEnv(
+    { HARNESS_TTY: "1", HARNESS_TTY_ROWS: "50", HARNESS_TTY_COLS: "200", HARNESS_TERM: "screen", PATH: "/bin" },
+    { session: "s.sub-1", parentSession: "s", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "s" },
+  );
+  assert.deepEqual([env.HARNESS_TTY, env.HARNESS_TTY_ROWS, env.HARNESS_TTY_COLS, env.HARNESS_TERM], [undefined, undefined, undefined, undefined]);
+  assert.equal(env.PATH, "/bin");
+});
+
 test("a result names what the subagent changed and how to take it, and says when the files did not come", () => {
   const none = { added: [], modified: [], deleted: [] };
   assert.equal(describeChanges(null, null), "It changed no files.");
