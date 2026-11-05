@@ -131,6 +131,17 @@ test("flag on: the download is confirmed by its report, running it raises the ch
   });
 });
 
+test("flag on, with both engines judging (the default): each run is still reported, so the chain fires", async () => {
+  await withGateway({ session: "on", env: { GAS_POLICY_ENGINES: undefined } }, async ({ gw, dc }) => {
+    await gw.runTool(DOWNLOAD);
+    const second = await gw.runTool(EXECUTE);
+    assert.equal(second.event.admission.engine.name, "defenseclaw+amd-rules");
+    assert.deepEqual(dc.hookEvents(), ["SessionStart", "PreToolUse", "PostToolUse", "PreToolUse", "PostToolUse"]);
+    assert.ok(second.event.admission.engine.rule_ids.includes(FAKE_CHAIN.id));
+    assert.deepEqual([...gw.identity.taint.reasons], ["defenseclaw_chain"]);
+  });
+});
+
 test("flag on: in a turn wider than a tainted session may hold, the call that completes the chain is refused", async () => {
   const env = { LEMON_CLASSIFY: "on", LEMON_CLASSIFY_MODE: "keyword", GATEWAY_APPROVER: "ops" };
   await withGateway({ session: "on", env }, async ({ gw }) => {
