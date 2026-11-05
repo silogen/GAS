@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -253,6 +254,74 @@ test("the door is the gateway's own socket: 0600, or 0660 under GATEWAY_SESSION_
     assert.equal(st.mode & 0o777, 0o660);
     assert.equal(st.gid, gid);
   }, { env: { GATEWAY_SESSION_DOOR_GID: String(gid) } });
+});
+
+/** A door at `path` for a session of its own, as a second gateway with the same env opens one. */
+function doorAt(path) {
+  return createSessionDoor({
+    config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
+    identity: new SessionIdentity({ AXIS_SESSION: `s-${randomUUID().slice(0, 8)}` }),
+    start: async () => {},
+    readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
+    lookupAccount,
+    ownUid: 990,
+  });
+}
+
+/** A socket at `path` that no one listens on, as a gateway that died leaves its door. */
+async function leftBehind(path) {
+  const server = createNetServer();
+  await new Promise((r) => server.listen(`${path}.gone`, r));
+  linkSync(`${path}.gone`, path);
+  await new Promise((r) => server.close(r));
+}
+
+test("a second door on a live door's path is refused, and the first still answers after it closes", { skip: process.platform === "win32" }, async () => {
+  await withDoor(async ({ door, ask }) => {
+    const second = doorAt(door.path);
+    await assert.rejects(second.listen(), /a session door is live at .*: another gateway has that session/);
+    await second.close();
+    assert.equal((await ask(false)).status, 200);
+  });
+});
+
+test("a door its gateway left behind is replaced; a path that holds anything else is refused and left as it is", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-path-"));
+  try {
+    const path = join(dir, "door.sock");
+    await leftBehind(path);
+    const door = doorAt(path);
+    await door.listen();
+    assert.equal((await askSessionDoor(path)).status, 200);
+    await door.close();
+    assert.equal(existsSync(path), false, "closing it removes its own socket");
+
+    writeFileSync(path, "notes\n");
+    const refused = doorAt(path);
+    await assert.rejects(refused.listen(), /is not a socket/);
+    await refused.close();
+    assert.equal(readFileSync(path, "utf8"), "notes\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closing a door leaves the path alone once another door has it", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-path-"));
+  try {
+    const path = join(dir, "door.sock");
+    const first = doorAt(path);
+    await first.listen();
+    unlinkSync(path);
+    const second = doorAt(path);
+    await second.listen();
+    await first.close();
+    assert.equal((await askSessionDoor(path)).status, 200, "the second door still answers");
+    await second.close();
+    assert.equal(existsSync(path), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const runs = (cmd, args) => {
