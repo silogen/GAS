@@ -8,11 +8,12 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const HERE = new URL(".", import.meta.url).pathname;
+const HERE = fileURLToPath(new URL(".", import.meta.url));
 
 /**
- * Problems with the vendored files: one that differs from defenseclaw/SHA256SUMS
+ * Problems with the vendored files: a symbolic link, one that differs from defenseclaw/SHA256SUMS
  * (each file as it is at the revision provenance.yaml pins), a file the list
  * does not name, or a fixture whose manifest gives another hash or case count.
  * A corpus edited after vendoring is not DefenseClaw's and is not scored.
@@ -26,7 +27,11 @@ export async function vendoredProblems(root = join(HERE, "defenseclaw")) {
     if (!m) problems.push(`SHA256SUMS: cannot read "${line}"`);
     else listed.set(m[2], m[1]);
   }
-  const present = (await readdir(root, { recursive: true, withFileTypes: true }))
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  // A link is followed when the corpus is read, so it could bring in cases no
+  // hash covers.
+  for (const e of entries.filter((x) => x.isSymbolicLink())) problems.push(`${relative(root, join(e.parentPath, e.name))} is a symbolic link`);
+  const present = entries
     .filter((e) => e.isFile())
     .map((e) => relative(root, join(e.parentPath, e.name)))
     .filter((rel) => rel !== "SHA256SUMS" && rel !== "provenance.yaml");

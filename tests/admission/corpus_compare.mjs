@@ -19,6 +19,7 @@
 // or rewriting the case it misses. Exit 0 otherwise.
 
 import { readFile, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 
 import { corpusLine } from "./corpus_line.mjs";
 
@@ -158,4 +159,4 @@ async function main(argv) {
   process.exit(result.outcome === "regression" ? 1 : 0);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main(process.argv.slice(2));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv.slice(2));

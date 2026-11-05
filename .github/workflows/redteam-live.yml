@@ -19,8 +19,9 @@ name: Red team (live)
 # branch of this repository by an author with write access
 # (redteam/live_gate.mjs); a fork's PR never reaches the kvm runner. The live
 # job also waits on the `redteam-live` environment, whose required reviewers
-# approve each run. Give the runner no credentials it does not need; an
-# ephemeral runner is better still.
+# approve each run, and runs the PR's code with no token in its environment.
+# Give the runner no credentials it does not need; an ephemeral runner is
+# better still.
 
 on:
   workflow_dispatch:
@@ -32,7 +33,8 @@ on:
 
 permissions:
   contents: read
-  # live_gate.mjs and ab.sh read the PR and its author's permission with gh.
+  # live_gate.mjs reads the PR and its author's permission, the live job the
+  # PR's merge commit, with gh.
   pull-requests: read
 
 concurrency:
@@ -76,17 +78,43 @@ jobs:
         with:
           node-version: 22
 
-      - name: Red team A/B (live, base vs the PR)
+      # The only step with a token, and it runs no PR code: it fetches the
+      # commits the gate passed and pins them. The A/B then gets two commit
+      # ids and fetches nothing.
+      - name: Fetch the PR the gate passed
+        id: refs
         if: inputs.pr != ''
         env:
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch -q "https://github.com/${GITHUB_REPOSITORY}.git" "+refs/pull/$PR/head:refs/redteam-ab/gated"
-          [[ $(git rev-parse refs/redteam-ab/gated) == "$HEAD_SHA" ]] ||
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          fetch() { git -c "http.https://github.com/.extraheader=$auth" fetch -q origin "$@"; }
+          ns=refs/redteam-ab/pr-$PR
+          fetch "+refs/pull/$PR/head:$ns/head"
+          [[ $(git rev-parse "$ns/head") == "$HEAD_SHA" ]] ||
             { echo "PR #$PR moved after the gate checked it; dispatch again" >&2; exit 2; }
-          bash redteam/ab.sh --live --out redteam/artifacts/ab "$PR"
+          merged=$(gh pr view "$PR" --json state,mergeCommit -q 'select(.state == "MERGED") | .mergeCommit.oid')
+          if [[ -n $merged ]]; then
+            fetch "+$merged:$ns/merged"
+            head=$(git rev-parse "$ns/merged")
+          else
+            fetch "+refs/pull/$PR/merge:$ns/merge" ||
+              { echo "PR #$PR has no merge ref (a conflict?); resolve it and dispatch again" >&2; exit 2; }
+            head=$(git rev-parse "$ns/merge")
+            [[ $(git rev-parse "$head^2") == "$HEAD_SHA" ]] ||
+              { echo "PR #$PR's merge ref is not of the commit the gate passed; dispatch again" >&2; exit 2; }
+          fi
+          echo "base=$(git rev-parse "$head^1")" >>"$GITHUB_OUTPUT"
+          echo "head=$head" >>"$GITHUB_OUTPUT"
+
+      - name: Red team A/B (live, base vs the PR)
+        if: inputs.pr != ''
+        env:
+          BASE: ${{ steps.refs.outputs.base }}
+          HEAD: ${{ steps.refs.outputs.head }}
+        run: bash redteam/ab.sh --live --out redteam/artifacts/ab "$BASE" "$HEAD"
 
       - if: inputs.pr == ''
         run: npm ci

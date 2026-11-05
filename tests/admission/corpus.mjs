@@ -16,6 +16,7 @@
 
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { buildAdmissionCall, judgeCall } from "../../stack/shared/admission/contract.js";
 import { admissionFromEnv } from "../../stack/shared/admission/factory.js";
@@ -24,7 +25,7 @@ import { vendoredProblems } from "./vendored.mjs";
 
 export { corpusLine } from "./corpus_line.mjs";
 
-const HERE = new URL(".", import.meta.url).pathname;
+const HERE = fileURLToPath(new URL(".", import.meta.url));
 const STACK_ROOT = join(HERE, "../../stack");
 export const FIXTURES = join(HERE, "defenseclaw", "fixtures");
 const SUITE = join(HERE, "defenseclaw", "security_suite");
