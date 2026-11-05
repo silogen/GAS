@@ -7,18 +7,23 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 
 import { RemoteLedger, verifyBrokerSocket } from "./client.js";
 import { identityToWire } from "./identity_wire.js";
+import { startBroker as startBrokerHere } from "./server.js";
 import { startBrokerProcess } from "./test_support.js";
+import { writeSoftwareKey } from "../shared/ledger_signer.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
   commitCatalogChildren,
   commitHarnessStart,
   commitLineageStart,
+  commitPolicyProbe,
   commitPublishExport,
   commitPublishGrant,
   commitRunAdmit,
@@ -404,6 +409,79 @@ test("the broker mints from its own catalog; the gateway's proposal can only nar
   assert.deepEqual([child.envelope, child.egress, child.axis], [ENVELOPE.ExecuteLocal, [], []]);
   assert.deepEqual([admin.mint, admin.reason], [false, "unknown_catalog_row"]);
   assert.deepEqual([ship.mint, ship.reason], [false, "catalog_require_approval"]);
+});
+
+test("the start gate's probe calls redeem through the broker process, once each", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const probe = commitPolicyProbe(sink, { session: "policy-probe-s", targets: [{ envelope: ENVELOPE.ReadOnly, axis: [] }] });
+  assert.equal(probe.ok, true, probe.reason);
+  const [lease] = probe.leases;
+  const redeem = { op: "receipt.redeem", command_id: lease.command_id, session: "policy-probe-s", lease_id: lease.lease_id, policy_sha256: READONLY };
+  assert.equal((await b.helper(redeem)).ok, true);
+  assert.equal((await b.helper(redeem)).ok, false);
+  assert.deepEqual(retireLeaseCone(sink, probe.root_lease_id).sort(), [probe.root_lease_id, lease.lease_id].sort());
+});
+
+test("in production the broker refuses to start without TPM-signed checkpoints and a witness", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-prod-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await assert.rejects(
+    startBrokerHere({ dbPath: join(dir, "audit.db"), gatewaySocket: join(dir, "gateway.sock"), env: { GAS_PROFILE: "production" } }),
+    /production refused: .*LEDGER_SIGNER must be tpm/,
+  );
+  assert.equal(existsSync(join(dir, "audit.db")), false, "refused before the ledger is opened");
+});
+
+test("in production the broker opens no socket while the witness cannot vouch for its ledger", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-witness-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { publicKeyPem } = writeSoftwareKey(join(dir, "desk.key"));
+  writeFileSync(join(dir, "ledger-key.pub.pem"), publicKeyPem);
+  writeFileSync(join(dir, "ledger-key.auth"), "unused: nothing is signed before the witness answers");
+  writeFileSync(join(dir, "witness-key.pub.pem"), publicKeyPem);
+  const closed = net.createServer();
+  await new Promise((r) => closed.listen(0, "127.0.0.1", r));
+  const { port } = closed.address();
+  await new Promise((r) => closed.close(r));
+  const sockets = { gatewaySocket: join(dir, "gateway.sock"), helperSocket: join(dir, "helper.sock"), proxySocket: join(dir, "proxy.sock") };
+  await assert.rejects(
+    startBrokerHere({
+      dbPath: join(dir, "audit.db"),
+      ...sockets,
+      env: {
+        GAS_PROFILE: "production",
+        LEDGER_SIGNER: "tpm",
+        LEDGER_TPM_AUTH_FILE: join(dir, "ledger-key.auth"),
+        LEDGER_TPM_PUBKEY_FILE: join(dir, "ledger-key.pub.pem"),
+        LEDGER_WITNESS_URL: `http://127.0.0.1:${port}`,
+        LEDGER_WITNESS_PUBKEY_FILE: join(dir, "witness-key.pub.pem"),
+      },
+    }),
+    /broker: ledger integrity: witness unreachable/,
+  );
+  for (const path of Object.values(sockets)) assert.equal(existsSync(path), false, path);
+});
+
+test("the broker checkpoints the ledger it writes, from start to stop", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-cp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "desk.key");
+  writeSoftwareKey(keyFile);
+  const broker = await startBrokerHere({
+    dbPath: join(dir, "audit.db"),
+    gatewaySocket: join(dir, "gateway.sock"),
+    env: { LEDGER_SIGNER: "software", LEDGER_SIGNING_KEY_FILE: keyFile },
+  });
+  assert.ok(broker.checkpointer);
+  await broker.close();
+  const db = new Database(join(dir, "audit.db"), { readonly: true });
+  const reasons = db
+    .prepare("SELECT body FROM ledger_checkpoints ORDER BY seq")
+    .all()
+    .map((r) => JSON.parse(r.body).reason);
+  db.close();
+  assert.deepEqual([reasons[0], reasons.at(-1)], ["start", "stop"]);
 });
 
 test("verifyBrokerSocket wants the broker's uid on the socket and its directory", { skip: process.platform === "win32" }, async (t) => {

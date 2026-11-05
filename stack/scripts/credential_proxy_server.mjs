@@ -15,11 +15,16 @@
 //   CREDENTIAL_TICKET_GID    group of the ticket socket (the gateway's), mode 0660
 //   GAS_BROKER_PROXY_SOCKET, GAS_BROKER_UID
 //                            the broker checks every ticket's purpose (required in production)
+//   CREDENTIAL_PROXY_PORT    the git hop's loopback port (default: any free one)
+// GAS_LAYOUT=system (the default) also refuses a key, catalog, code or socket
+// directory another account could change, and a ticket group with anyone in
+// it but the gateway's account (shared/gas_layout.js).
 
 import { GITHUB_CREDENTIAL_HANDLE } from "../shared/effect_grant.js";
 import { startCredentialProxy } from "../shared/credential_proxy.js";
-import { defaultCatalogPath, githubCatalogDest } from "../shared/catalog.js";
+import { defaultCatalogPath, githubCatalogDest, loadCatalogFile } from "../shared/catalog.js";
 import { isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
+import { credentialProxyLayoutProblems, enforceLayout } from "../shared/gas_layout.js";
 import { GithubAppMinter, readGithubAppConfig, scrubStandingGithubEnv } from "../shared/github_app_token.js";
 import { brokerCheckerFromEnv } from "../broker/client.js";
 
@@ -35,6 +40,17 @@ try {
 } catch (e) {
   console.error(`credential proxy: ${e.message}`);
   process.exit(1);
+}
+
+try {
+  enforceLayout({
+    component: "credential-proxy",
+    checks: credentialProxyLayoutProblems,
+    exposes: "change GAS code and read the GitHub App key",
+  });
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
 }
 
 scrubStandingGithubEnv(process.env);
@@ -74,13 +90,21 @@ if (!minted.ok) {
 }
 
 const ticketGid = String(process.env.CREDENTIAL_TICKET_GID || "").trim();
-const proxy = await startCredentialProxy({
-  secret: minted.token,
-  handle: GITHUB_CREDENTIAL_HANDLE,
-  minter,
-  broker,
-  ticketSockPath: String(process.env.CREDENTIAL_TICKET_SOCK || "").trim() || null,
-  ticketSockGid: ticketGid === "" ? null : Number(ticketGid),
-});
+const port = String(process.env.CREDENTIAL_PROXY_PORT || "").trim();
+let proxy;
+try {
+  proxy = await startCredentialProxy({
+    secret: minted.token,
+    handle: GITHUB_CREDENTIAL_HANDLE,
+    minter,
+    broker,
+    port: port === "" ? 0 : Number(port),
+    ticketSockPath: String(process.env.CREDENTIAL_TICKET_SOCK || "").trim() || null,
+    ticketSockGid: ticketGid === "" ? null : Number(ticketGid),
+  });
+} catch (e) {
+  console.error(`credential proxy: ${e.message}`);
+  process.exit(1);
+}
 console.log(`PROXY_READY ${proxy.url}`);
 console.log(`TICKET_SOCK ${proxy.ticketSock}`);

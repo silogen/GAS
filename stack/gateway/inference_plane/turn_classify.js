@@ -102,14 +102,15 @@ function scoresDigest(jev) {
 /**
  * Classify one user turn's prompt into a single envelope proposal.
  * `catalog` is the gateway's startup copy; null fails closed. Omitted, the
- * file at AXIS_CATALOG is read on every call.
+ * file at AXIS_CATALOG is read on every call. trace and lineage are the
+ * turn's, for the DefenseClaw consult on the prompt.
  * @returns {Promise<{envelope, category, approval, egress, scores_digest, source}>}
  *   Fail-closed to ReadOnly on any error.
  */
 export async function classifyTurn(
   promptText,
   env = process.env,
-  { consult = undefined, identity = null, catalog: gatewayCatalog = undefined } = {},
+  { consult = undefined, identity = null, catalog: gatewayCatalog = undefined, trace = null, lineage = null } = {},
 ) {
   const failClosed = {
     envelope: "ReadOnly",
@@ -131,8 +132,8 @@ export async function classifyTurn(
         ? loadCatalogFile(String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath())
         : assertCatalog(gatewayCatalog);
     const mode = classifyMode(env);
-    const askConsult = consult === undefined ? createPromptConsult(env) : consult;
-    const consulted = askConsult ? askConsult({ text: prompt, identity }) : Promise.resolve(null);
+    const askConsult = consult === undefined ? createPromptConsult(env, { role: "prompt" }) : consult;
+    const consulted = askConsult ? askConsult({ text: prompt, identity, trace, lineage }) : Promise.resolve(null);
     let jev;
     if (mode === "keyword") {
       jev = keywordScores(catalog, state);

@@ -40,6 +40,7 @@ import {
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
+import { sessionHarness } from "../../shared/agent_id.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
@@ -51,6 +52,7 @@ import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
 import { catalogSessionView } from "../../shared/run_authority.js";
 import { catalogRoleHelp } from "../../shared/catalog.js";
+import { sessionEnabled } from "../../shared/admit_consult.js";
 import { commitLineageStart } from "./broker.js";
 import { mintTurnChild } from "./turn_lease.js";
 import {
@@ -63,6 +65,14 @@ import {
   tmpPath,
 } from "../../shared/state_namespace.js";
 import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
+
+try {
+  enforceLayout({ env: process.env, component: "axis-mcp", userOnly: true });
+} catch (e) {
+  console.error(e.message || e);
+  process.exit(2);
+}
 
 const standingIntent = stripStandingIntentFlags(process.env);
 
@@ -73,6 +83,8 @@ const cfg = {
 const stateRoot = stateRootFromAuditDb(cfg.auditDb);
 
 const identity = new SessionIdentity(process.env);
+// The agent and conversation every row of this session names (shared/agent_id.js).
+const sessionIds = sessionHarness({ env: process.env, auditDb: process.env.AUDIT_DB, user: identity.user });
 // Reads the per-turn trace the inference proxy writes to the shared statefile so
 // tool calls carry the same trace_id as the turn's LLM calls.
 const traceReader = new TraceReader(identity.session, process.env);
@@ -126,6 +138,7 @@ const seeder = createWorkspaceSeeder({
   executor: sandboxing.executor,
   record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
   log,
+  headKey: identity.presentedLeaseId,
 });
 
 // The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)
@@ -148,6 +161,9 @@ function bindConversation() {
 
 let admission;
 try {
+  if (sessionEnabled(process.env)) {
+    throw new Error("DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes");
+  }
   assertPlatformReady(process.env);
   admission = connectorAdmission(process.env);
 } catch (e) {
@@ -225,10 +241,11 @@ async function ensureSessionStarted() {
 
 // Per-turn child leases. The inference proxy proposes an envelope per user turn
 // (an `llm.turn_classified` ledger row); on a new turn the broker mints a child
-// lease under the durable work-root carrying that envelope, and the acting lease
-// switches to it so the turn's tool calls run under the envelope's policy.
+// lease carrying that envelope under the lease the session presented (a
+// subagent's own) or else the durable work-root, and the acting lease switches
+// to it so the turn's tool calls run under the envelope's policy.
 // Inert when no proxy writes classifications (latestTurnEnvelope → null): the
-// session keeps acting under the root, preserving legacy behaviour.
+// session keeps acting under the lease it started on, preserving legacy behaviour.
 let lastTurn = -1;
 let turnLeaseId = null;
 
@@ -289,8 +306,9 @@ server.tool(
       }
       if (s?.ok) bindConversation();
     }
-    // New user turn → mint a child under the work-root at the turn's envelope and
-    // switch the acting lease to it, before any lease-scoped work is computed.
+    // New user turn → mint the turn's child lease (under the work-root, or a
+    // subagent's own lease) and switch the acting lease to it, before any
+    // lease-scoped work is computed.
     maybeMintTurnChild(trace);
     const turnLease = turnLeaseId;
     const call = identity.forCall();
@@ -341,7 +359,7 @@ server.tool(
       env: process.env,
       stateRoot,
       ...(await admission.judge({ command, identity: call, trace, cwd: admissionCwd(stateRoot, call), toolUseId })),
-      harness: { client: server.server.getClientVersion?.() ?? null, toolUseId },
+      harness: { client: server.server.getClientVersion?.() ?? null, toolUseId, ...sessionIds },
       approver: process.env.GATEWAY_APPROVER || null,
       syncLease: sandboxing.executor
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
