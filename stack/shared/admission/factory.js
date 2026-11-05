@@ -2,77 +2,117 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The connector's policy authority, from GAS_POLICY_AUTHORITY and that
-// authority's own settings, at startup. Exactly one authority judges every
-// call and its verdict is enforced; the other is not loaded, not asked and not
-// recorded. A setting that cannot be used stops the connector, rather than
-// turning into a per-call surprise. The default is DefenseClaw, so a machine
-// without it does not start until it is set up or another authority is named.
+// The connector's policy check, from GAS_POLICY_ENGINES and each engine's own
+// settings, at startup. Every engine it names judges every call and the
+// strictest verdict is enforced (combined.js); an engine it does not name is
+// not loaded, not asked and not recorded. A setting that cannot be used stops
+// the connector, rather than turning into a per-call surprise. The default
+// names both engines, so a machine without DefenseClaw does not start until it
+// is set up or the AMD rules are named alone.
 //
-//   defenseclaw  (default) Cisco DefenseClaw decides. DEFENSECLAW_URL,
-//                DEFENSECLAW_TOKEN_FILE (required), DEFENSECLAW_TIMEOUT_MS,
-//                DEFENSECLAW_VERSION, DEFENSECLAW_ROUTE
-//   amd          the AMD rules decide, in process. ADMISSION_RULES (default
-//                platforms/halo/admission-rules.yaml)
-//   none         no policy check: only the lease and AXIS stop a call. For
-//                tests that exercise the planes without a policy.
+//   GAS_POLICY_ENGINES  a comma-separated list of
+//     defenseclaw  Cisco DefenseClaw. DEFENSECLAW_URL, DEFENSECLAW_TOKEN_FILE
+//                  (required), DEFENSECLAW_TIMEOUT_MS, DEFENSECLAW_VERSION,
+//                  DEFENSECLAW_ROUTE
+//     amd          the AMD rules, in process. ADMISSION_RULES (default
+//                  platforms/halo/admission-rules.yaml), and AXIS_POLICY as a
+//                  file, whose deny list the credential rule reads
+//   or none, alone: no policy check, so only the lease and AXIS stop a call.
+//   For tests that exercise the planes without a policy. Default
+//   defenseclaw,amd. The engines are recorded in that order, however the
+//   setting lists them.
 //
-// ADMISSION_ENGINE and ADMISSION_MODE, which this replaced, stop the connector
-// when set, so an old configuration cannot silently change meaning.
+// GAS_POLICY_AUTHORITY, which named a single engine, and ADMISSION_ENGINE and
+// ADMISSION_MODE before it, stop the connector when set, so an old
+// configuration cannot silently change meaning.
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AmdRulesAdmission } from "./amd_rules.js";
+import { CombinedAdmission } from "./combined.js";
 import { DefenseClawAdmission, ROUTES, tokenInTheClear } from "./defenseclaw.js";
+import { sessionEnabled } from "../admit_consult.js";
 
-export const POLICY_AUTHORITIES = Object.freeze(["defenseclaw", "amd", "none"]);
-export const DEFAULT_AUTHORITY = "defenseclaw";
-const REPLACED = Object.freeze(["ADMISSION_ENGINE", "ADMISSION_MODE"]);
+export const POLICY_ENGINES = Object.freeze(["defenseclaw", "amd"]);
+export const DEFAULT_ENGINES = Object.freeze(["defenseclaw", "amd"]);
+const REPLACED = Object.freeze(["GAS_POLICY_AUTHORITY", "ADMISSION_ENGINE", "ADMISSION_MODE"]);
 export const DEFAULT_RULES = fileURLToPath(new URL("../../platforms/halo/admission-rules.yaml", import.meta.url));
 
 /** True if an AXIS_POLICY value names a file rather than a built-in policy. */
 const looksLikePath = (v) => v.includes("/") || /\.ya?ml$/i.test(v);
 
 /**
- * @returns {{ name: string, engine: object|null, mode: "enforce" }}
- *   name is the authority; engine is null only for GAS_POLICY_AUTHORITY=none
+ * The engines GAS_POLICY_ENGINES names, in the order they are recorded, and
+ * what is wrong with its value. `names` is empty for none.
+ * @returns {{ names: string[], problems: string[] }}
+ */
+export function policyEngines(env = process.env) {
+  const raw = String(env.GAS_POLICY_ENGINES ?? "").trim();
+  if (!raw) return { names: [...DEFAULT_ENGINES], problems: [] };
+  const listed = raw.split(",").map((n) => n.trim());
+  if (listed.includes("none")) {
+    return { names: [], problems: listed.length > 1 ? [`GAS_POLICY_ENGINES=${raw}: none cannot be listed with an engine`] : [] };
+  }
+  const problems = listed
+    .filter((n) => !POLICY_ENGINES.includes(n))
+    .map((n) => `GAS_POLICY_ENGINES=${raw}: ${n ? `${n} is` : "an empty entry is"} not one of ${POLICY_ENGINES.join(", ")}, none`);
+  if (new Set(listed).size !== listed.length) problems.push(`GAS_POLICY_ENGINES=${raw} names an engine twice`);
+  return { names: POLICY_ENGINES.filter((n) => listed.includes(n)), problems };
+}
+
+/**
+ * @returns {{ name: string, engines: string[], engine: object|null, mode: "enforce" }}
+ *   name is the engines joined with "," ("none" for none), engines the
+ *   engines' names; engine is null only for GAS_POLICY_ENGINES=none
  * @throws {Error} naming every setting that cannot be used
  */
 export function admissionFromEnv(env = process.env, opts = {}) {
-  const name = (env.GAS_POLICY_AUTHORITY || DEFAULT_AUTHORITY).trim();
   const mode = "enforce";
-  const problems = REPLACED.filter((k) => env[k] !== undefined).map(
-    (k) => `${k} is no longer read: GAS_POLICY_AUTHORITY (${POLICY_AUTHORITIES.join(", ")}) names the authority, and its verdict is always enforced`,
+  const { names, problems } = policyEngines(env);
+  problems.unshift(
+    ...REPLACED.filter((k) => env[k] !== undefined).map(
+      (k) =>
+        `${k} is no longer read: GAS_POLICY_ENGINES (${POLICY_ENGINES.join(", ")}, both as ${DEFAULT_ENGINES.join(",")}, ` +
+        "or none) names the engines that check each call, and every verdict is enforced",
+    ),
   );
-  if (!POLICY_AUTHORITIES.includes(name)) {
-    problems.push(`GAS_POLICY_AUTHORITY=${name} is not one of ${POLICY_AUTHORITIES.join(", ")}`);
-  }
   if (problems.length) throw new Error(`invalid admission configuration:\n  - ${problems.join("\n  - ")}`);
-  if (name === "none") return { name, engine: null, mode };
-  if (name === "defenseclaw") {
+  if (!names.length) return { name: "none", engines: [], engine: null, mode };
+
+  const engines = [];
+  const failures = [];
+  for (const name of names) {
     try {
-      return { name, engine: defenseClawFromEnv(env, mode, opts), mode };
+      engines.push(name === "defenseclaw" ? defenseClawFromEnv(env, mode, opts) : amdRulesFromEnv(env, mode, opts));
     } catch (e) {
-      if (env.GAS_POLICY_AUTHORITY) throw e;
-      throw new Error(
-        `${e.message}\nGAS_POLICY_AUTHORITY defaults to defenseclaw: start it with platforms/halo/start_defenseclaw.sh, ` +
-          "or name the AMD rules (GAS_POLICY_AUTHORITY=amd)",
-      );
+      failures.push(e.message);
     }
   }
+  if (failures.length) {
+    throw new Error(
+      failures.join("\n") +
+        (String(env.GAS_POLICY_ENGINES ?? "").trim()
+          ? ""
+          : `\nGAS_POLICY_ENGINES defaults to ${DEFAULT_ENGINES.join(",")}: start DefenseClaw with ` +
+            "platforms/halo/start_defenseclaw.sh, or name the AMD rules alone (GAS_POLICY_ENGINES=amd)"),
+    );
+  }
+  const engine = engines.length === 1 ? engines[0] : new CombinedAdmission({ engines, mode });
+  return { name: names.join(","), engines: names, engine, mode };
+}
 
+function amdRulesFromEnv(env, mode, opts) {
   const rulesPath = env.ADMISSION_RULES || DEFAULT_RULES;
   const axisPolicy = env.AXIS_POLICY || "";
   try {
-    const engine = AmdRulesAdmission.fromFiles({
+    return AmdRulesAdmission.fromFiles({
       rulesPath,
       axisPolicyPath: looksLikePath(axisPolicy) ? axisPolicy : null,
       mode,
       ...opts,
     });
-    return { name, engine, mode };
   } catch (e) {
-    throw new Error(`GAS_POLICY_AUTHORITY=amd could not load ${rulesPath}: ${e.message || e}`);
+    throw new Error(`GAS_POLICY_ENGINES names amd, whose rules could not load from ${rulesPath}: ${e.message || e}`);
   }
 }
 
@@ -92,7 +132,7 @@ function defenseClawFromEnv(env, mode, opts) {
   let token = "";
   const tokenFile = env.DEFENSECLAW_TOKEN_FILE || "";
   if (!tokenFile) {
-    problems.push("GAS_POLICY_AUTHORITY=defenseclaw needs DEFENSECLAW_TOKEN_FILE, the gateway token's file");
+    problems.push("GAS_POLICY_ENGINES names defenseclaw, which needs DEFENSECLAW_TOKEN_FILE, the gateway token's file");
   } else {
     try {
       token = readFileSync(tokenFile, "utf8").trim();
@@ -110,6 +150,8 @@ function defenseClawFromEnv(env, mode, opts) {
     timeoutMs,
     version: env.DEFENSECLAW_VERSION || null,
     clientName: "deskside-connector",
+    // DEFENSECLAW_SESSION=on: each call's check names its session in the header too.
+    ...(sessionEnabled(env) ? { sessionHeader: true } : {}),
     ...opts,
   });
 }

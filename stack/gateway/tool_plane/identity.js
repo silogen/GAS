@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { makeSessionId as _makeSessionId, resolveUser as _resolveUser, hostnameSafe } from "../../shared/identity_utils.js";
 import { leaseRecordFromLineage, lineageEventFields, resolveLineage } from "../../shared/lineage.js";
+import { newTraceId } from "./trace.js";
 import {
   listCandidates as walletListCandidates,
   remember as walletRemember,
@@ -39,6 +40,9 @@ export function resolveUser(env = process.env) {
 export class SessionIdentity {
   constructor(env = process.env) {
     this.session = makeSessionId(env.AXIS_SESSION);
+    // A subagent's session: the session whose turn started it, as whoever
+    // spawned it names it (scripts/spawn_subagent_session.sh).
+    this.parentSession = String(env.AXIS_PARENT_SESSION || "").trim() || null;
     // Per-process nonce: keeps apply-once command_ids (run/renew) unique across
     // connector processes that SHARE a session (e.g. multiple governed prompts
     // resuming one work-root per turn). Without it, a fresh process restarts seq
@@ -65,12 +69,18 @@ export class SessionIdentity {
       workspace: this.workspace,
     });
     this.lineage = resolveLineage(env, { user: this.user });
+    // The lease AXIS_LEASE_ID presents, which the start binds: a subagent's own
+    // lease, or the work-root a session resumes. Its turns are minted under it.
+    this.presentedLeaseId = this.lineage.lease_id;
     this.walletHit = this.walletCandidates().length > 0;
     this.lineageBound = false;
     this.leaseCreatedAt = Date.now() / 1000;
     this.started = false;
     this.ended = false;
     this.seq = 0;
+    // Rows that are not about one turn's call are root spans of this trace
+    // (otel.js); the unified gateway replaces it with its inference plane's.
+    this.sessionTrace = { trace_id: newTraceId() };
     this.catalogAdmit = null;
     this.harness = null;
     this.campaignMismatchKeys = new Set();
@@ -158,6 +168,14 @@ export class SessionIdentity {
   /** D1 references stamped on every axis.toolcall. */
   lineageFields() {
     return lineageEventFields(this.lineage);
+  }
+
+  /** The session that started this one, once the broker has bound a lease
+   *  minted under another lease (a sub-agent's) and the spawner named that
+   *  session; else null. A session never names itself. */
+  parentSessionId() {
+    const parent = this.parentSession;
+    return parent && parent !== this.session && this.sessionLineage?.parent_lease_id ? parent : null;
   }
 
   /** D1 lease-store row (reserved columns null). */

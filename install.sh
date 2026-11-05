@@ -10,7 +10,7 @@
 #                                    and the device sampler service
 #   ./install.sh --no-router         skip the semantic router (and its embedding models)
 #   ./install.sh --no-defenseclaw    skip DefenseClaw; the connector, whose default policy
-#                                    authority it is, then needs GAS_POLICY_AUTHORITY=amd (none for tests)
+#                                    engines include it, then needs GAS_POLICY_ENGINES=amd (none for tests)
 #   ./install.sh --no-microvm        skip the session microVM (kernel and rootfs builds)
 #   ./install.sh --no-service        skip the device sampler user service (systemd --user)
 #   ./install.sh --core              skip all four

@@ -56,7 +56,7 @@ async function withApprover(fn, { timeoutS = 30, env: extraEnv = {} } = {}) {
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     ...extraEnv,
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
@@ -109,7 +109,7 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
 });
 
 const AMD_RULES = {
-  GAS_POLICY_AUTHORITY: "amd",
+  GAS_POLICY_ENGINES: "amd",
   AXIS_POLICY: fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url)),
 };
 

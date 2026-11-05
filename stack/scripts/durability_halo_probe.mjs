@@ -172,7 +172,7 @@ async function main() {
       AXIS_STATE_ROOT: join(work, name),
       AXIS_WORKSPACE: join(run, name),
       AXIS_USER: "probe",
-      GAS_POLICY_AUTHORITY: "none",
+      GAS_POLICY_ENGINES: "none",
       LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",
