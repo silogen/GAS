@@ -518,7 +518,9 @@ async fn prepare_drives(
 
 /// Builds the shared harness image and, when configured, the snapshot
 /// template. Both live at fixed paths under `state_dir`, so a candidate that
-/// fails removes them: `auto` may then try another Firecracker candidate.
+/// fails clears them: `auto` may then try another Firecracker candidate. A
+/// failed template moves to `sbx-template-failed-<n>`, keeping its
+/// `console.log`; the next helper start sweeps it like any `sbx-` dir.
 async fn build_candidate_state(
     fc: &mut FirecrackerConfig,
     state_dir: &Path,
@@ -535,12 +537,31 @@ async fn build_candidate_state(
         }
     }
     .await;
-    if built.is_err() {
-        for name in [HARNESS_DIR, TEMPLATE_DIR] {
-            let _ = fs::remove_dir_all(state_dir.join(name));
-        }
+    let Err(error) = built else {
+        return built;
+    };
+    let _ = fs::remove_dir_all(state_dir.join(HARNESS_DIR));
+    let template = state_dir.join(TEMPLATE_DIR);
+    if !template.exists() {
+        return Err(error);
     }
-    built
+    let Some(kept) = (1..=64)
+        .map(|n| state_dir.join(format!("{TEMPLATE_DIR}-failed-{n}")))
+        .find(|path| !path.exists())
+    else {
+        let _ = fs::remove_dir_all(&template);
+        return Err(error);
+    };
+    if fs::rename(&template, &kept).is_err() {
+        let _ = fs::remove_dir_all(&template);
+        return Err(error);
+    }
+    Err(match error {
+        HelperError::Config(message) => {
+            HelperError::Config(format!("{message} (moved to {})", kept.display()))
+        }
+        other => other,
+    })
 }
 
 /// Packs the harness tree once per helper start. Every VM reads the same
@@ -1274,6 +1295,9 @@ mod tests {
         assert!(error.to_string().contains("snapshot template"), "{error}");
         assert!(!state.join(HARNESS_DIR).exists());
         assert!(!state.join(TEMPLATE_DIR).exists());
+        let kept = state.join(format!("{TEMPLATE_DIR}-failed-1"));
+        assert!(kept.join("console.log").is_file(), "the failed boot's log is kept");
+        assert!(error.to_string().contains(&*kept.to_string_lossy()), "{error}");
 
         let mut second = fc_config();
         second.harness_source = Some(root.join("tree"));
