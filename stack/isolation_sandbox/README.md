@@ -225,8 +225,13 @@ rootless podman.
   alternate screen, bracketed paste, synchronized output, focus and mouse
   reporting). Every other sequence is dropped whole and counted, never
   rewritten: every OSC, DCS, APC, PM and SOS string, every query, C1 controls
-  raw or as UTF-8, invalid UTF-8. A sequence split across reads is judged as
-  one, and only whole units go on.
+  raw or as UTF-8, invalid UTF-8, and any sequence carrying a number over 9999
+  (no screen needs one, and emulators have mishandled huge counts). A sequence
+  split across reads is judged as one, and only whole units go on.
+  - What the filter passes still draws anything, a fake "detached" screen
+    included. So the client (`scripts/gas_terminal.mjs`) owns the window
+    title while attached ("GAS: <sandbox> (Ctrl-] detaches)"), which the
+    harness cannot set, and gives the old title back when it leaves.
   - Any guest process can dial the terminal port. A connection is the
     terminal only if its hello carries the runner's one-time token, compared
     in constant time, and the request id of the start waiting for it; any

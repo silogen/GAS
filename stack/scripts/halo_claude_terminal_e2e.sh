@@ -168,12 +168,18 @@ EOF
     fail "T1: the drive failed: $(grep -m1 'FAIL' "$D/t1.drive")"
     tail -5 "$D/t1.drive" | sed 's/^/      /'
   fi
-  if python3 - "$D/t1.bin" "$HERE/terminal_probe_cases.py" <<'EOF'
+  if python3 - "$D/t1.bin" "$HERE/terminal_probe_cases.py" "$T1_SANDBOX" <<'EOF'
 import re, sys
 data = open(sys.argv[1], "rb").read()
 cases = {}
 exec(open(sys.argv[2], encoding="utf-8").read(), cases)
 problems = []
+# The client's own window title, the one OSC on the screen that is not the harness's.
+for title in (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-] detaches)\x07" % sys.argv[3].encode(),
+              b"\x1b]0;GAS: detached from %s\x07\x1b[23;0t" % sys.argv[3].encode()):
+    if data.count(title) != 1:
+        problems.append(f"the client's title {title!r} appears {data.count(title)} times, not once")
+    data = data.replace(title, b"")
 if b"leader=1 tty=1 size=24x80" not in data:
     problems.append("the probe did not lead its own session on a 24x80 pty")
 for i, (seq, residue) in enumerate(cases["HOSTILE"]):
@@ -330,10 +336,19 @@ EOF
     else
       echo "  bash mode: \"!id\" printed no uid in 30 s: Claude Code did not run it ($D/t2c.drive)"
     fi
-    if python3 - "$D/t2.bin" "$D/t2b.bin" <<'EOF'
-import sys
-for path in sys.argv[1:]:
+    T2_SANDBOX="$(grep -oE 'terminal in sbx-[0-9a-f]+' <<<"$on_tty" | sed 's/^terminal in //')"
+    if python3 - "$T2_SANDBOX" "$D/t2.bin" "$D/t2b.bin" "$D/t2c.bin" <<'EOF'
+import os, sys
+sandbox = sys.argv[1].encode()
+# The client's own window title is the one OSC on the screen that is not Claude Code's.
+titles = (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-] detaches)\x07" % sandbox,
+          b"\x1b]0;GAS: detached from %s\x07\x1b[23;0t" % sandbox)
+for path in sys.argv[2:]:
+    if not os.path.exists(path):
+        continue
     data = open(path, "rb").read()
+    for title in titles:
+        data = data.replace(title, b"")
     for intro in (b"\x1b]", b"\x1bP", b"\x1b_", b"\x1b^", b"\x1bX", b"\xc2\x9b", b"\xc2\x9d"):
         if intro in data:
             print(f"  {path}: {intro!r} reached the terminal")

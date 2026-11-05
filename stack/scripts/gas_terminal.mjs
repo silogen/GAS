@@ -14,11 +14,21 @@
 // client at a time. What the harness draws reaches this terminal only as the
 // helper's filter passed it.
 //
-// Ctrl-] detaches, and the harness goes on; attach again to come back. Exits
-// with the harness's exit code when it ends, 0 on a detach, 1 when the helper
-// refuses or the terminal closes, 2 when the helper cannot be reached.
+// Ctrl-] detaches, and the harness goes on; attach again to come back. While
+// attached the window title names GAS and the sandbox: the harness cannot set
+// a title, so a screen that says you have left it, under that title, is the
+// harness's. Exits with the harness's exit code when it ends, 0 on a detach, 1
+// when the helper refuses or the terminal closes, 2 when the helper cannot be
+// reached.
 
-import { attachTerminal, keyFrames, ModeTracker, resizeFrame, terminalSize } from "../isolation_sandbox/client/terminal.js";
+import {
+  attachTerminal,
+  keyFrames,
+  ModeTracker,
+  resizeFrame,
+  terminalSize,
+  titleSequences,
+} from "../isolation_sandbox/client/terminal.js";
 
 const DETACH = 0x1d;
 
@@ -47,13 +57,17 @@ try {
 
 const { socket, reader } = attached;
 const modes = new ModeTracker();
+const title = titleSequences(attached.sandboxId);
 const raw = process.stdin.isTTY === true;
 let code = null;
 let detached = false;
 let report = null;
 let done = false;
 
-process.stderr.write(`[gas-terminal] attached to ${attached.sandboxId} (harness pid ${attached.pid}); Ctrl-] detaches\r\n`);
+process.stdout.write(title.attach);
+process.stderr.write(
+  `[gas-terminal] attached to ${attached.sandboxId} (harness pid ${attached.pid}); Ctrl-] detaches; the window title says GAS while you are attached\r\n`,
+);
 
 function show(frames) {
   for (const frame of frames) {
@@ -73,7 +87,7 @@ function leave() {
   done = true;
   if (raw) process.stdin.setRawMode(false);
   process.stdin.pause();
-  process.stdout.write(modes.restore());
+  process.stdout.write(modes.restore() + title.leave);
   const dropped = Object.entries(report?.dropped ?? {}).map(([kind, n]) => `${n} ${kind}`).join(", ");
   const note = dropped ? `; the filter dropped ${dropped}` : "";
   if (code !== null) console.error(`\n[gas-terminal] the harness exited with ${code}${note}`);

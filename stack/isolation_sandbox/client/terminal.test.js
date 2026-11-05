@@ -20,6 +20,7 @@ import {
   keyFrames,
   resizeFrame,
   terminalSize,
+  titleSequences,
 } from "./terminal.js";
 
 const report = { bytes_out: 9, bytes_in: 3, dropped: { osc: 1 } };
@@ -150,6 +151,15 @@ test("a refusal reaches the caller with the helper's kind and reason", async () 
   } finally {
     helper.close();
   }
+});
+
+test("the window title names GAS while attached, and the old one comes back on leaving", () => {
+  const title = titleSequences("sbx-1a2b");
+  assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07");
+  assert.equal(title.leave, "\x1b]0;GAS: detached from sbx-1a2b\x07\x1b[23;0t");
+  // A sandbox id from the helper never brings a sequence of its own.
+  const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
+  assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
 });
 
 test("the modes output leaves changed are undone on leaving, even when a sequence is cut", () => {

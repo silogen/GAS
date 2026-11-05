@@ -28,6 +28,9 @@ const SUB: u8 = 0x1a;
 const BEL: u8 = 0x07;
 /// The longest control sequence passed on; a longer one is dropped.
 const MAX_SEQUENCE: usize = 128;
+/// The largest number a passed sequence may carry. A screen is at most 1000
+/// by 1000, so no TUI needs more, and emulators have mishandled huge counts.
+const MAX_PARAMETER: u32 = 9999;
 const MAX_ESCAPE: usize = 16;
 /// After this many bytes of an unterminated control string, what follows is
 /// read as text again.
@@ -370,11 +373,24 @@ fn numbers(params: &[u8]) -> Option<Vec<u16>> {
         .collect()
 }
 
+/// Whether a run of digits in `params` is a number past `MAX_PARAMETER`.
+fn number_too_large(params: &[u8]) -> bool {
+    params
+        .split(|b| !b.is_ascii_digit())
+        .any(|digits| digits.iter().try_fold(0_u32, |n, d| {
+            let n = n * 10 + u32::from(d - b'0');
+            (n <= MAX_PARAMETER).then_some(n)
+        }).is_none())
+}
+
 /// `body` is a CSI without its `ESC [`: parameters, intermediates, final.
 fn csi_verdict(body: &[u8]) -> Verdict {
     let Some((&last, rest)) = body.split_last() else {
         return Verdict::Drop;
     };
+    if number_too_large(rest) {
+        return Verdict::Drop;
+    }
     let split = rest.iter().position(|b| (0x20..=0x2f).contains(b)).unwrap_or(rest.len());
     let (params, intermediates) = rest.split_at(split);
     let (private, params) = match params.first() {
@@ -444,6 +460,7 @@ mod tests {
         b"\x1b[?25l\x1b[?25h\x1b[?1049h\x1b[?1049l\x1b[?2004h\x1b[?2026h\x1b[?2026l\x1b[?1004h\x1b[?1000;1006h\x1b[?1h\x1b[?7l",
         b"\x1b7\x1b8\x1b=\x1b>\x1bM\x1bD\x1bE\x1bH\x1b(B\x1b(0\x1b)B",
         b"\x08\x07",
+        b"\x1b[9999A\x1b[0009B\x1b[1000;1000H\x1b[38:2::255:255:255m",
     ];
 
     #[test]
@@ -473,6 +490,7 @@ mod tests {
         (b"\x1b[21t\x1b[14t\x1b[18t\x1b[8;100;100tx", b"x", "csi_query"),
         (b"\x1b[>q\x1b[?u\x1b[?2026$p\x1b[4$p\x1b[xx", b"x", "csi_query"),
         (b"a\x1b[99999999bz", b"az", "csi"),
+        (b"a\x1b[99999999Lb\x1b[10000Ac\x1b[1;65536Hd\x1b[38;2;99999;0;0me", b"abcde", "csi"),
         (b"\x1b[5i\x1b[4ix", b"x", "csi"),
         (b"\x1b[?1005h\x1b[?5h\x1b[?69h\x1b[?2004;1005h\x1b[20hx", b"x", "csi"),
         (b"\x1b[>4;1m\x1b[>1u\x1b[<u\x1b[=1;1ux", b"x", "csi"),

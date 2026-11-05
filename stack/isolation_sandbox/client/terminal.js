@@ -142,6 +142,21 @@ export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), t
 }
 
 /**
+ * What the client writes to the developer's window title while attached, and
+ * when it leaves. The harness cannot set a title (the helper's filter drops
+ * it), so a title naming GAS is this client's, whatever the screen shows. The
+ * title in use is pushed on the terminal's title stack and popped on leaving;
+ * a terminal with no stack is left saying the client detached.
+ */
+export function titleSequences(sandboxId) {
+  const id = String(sandboxId ?? "").replace(/[^\w.-]/g, "");
+  return {
+    attach: `\x1b[22;0t\x1b]0;GAS: ${id} (Ctrl-] detaches)\x07`,
+    leave: `\x1b]0;GAS: detached from ${id}\x07\x1b[23;0t`,
+  };
+}
+
+/**
  * The DEC private modes output leaves set, read the way the helper's filter
  * passes them (`CSI ? Pm h` and `l`), so the client can undo them when it
  * leaves. Sequences split across chunks are carried over.
