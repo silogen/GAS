@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import {
   harnessVersion,
   identifyHarness,
   loadReleases,
+  readOnce,
   refusalMessage,
   releaseDecision,
   releaseDefinitions,
@@ -120,6 +121,44 @@ test("the releases file is used only against its pin when one is required, and n
     assert.equal(loadReleases(join(unpinned.dir, "nope.json")).reason, "releases_missing");
   } finally {
     rmSync(unpinned.dir, { recursive: true, force: true });
+  }
+});
+
+test("each file is read once: a releases file or record replaced after it was read is not what is parsed", () => {
+  const { dir, file } = releasesFolder({ qualified: [{ version: "2.1.200", record: "q/200.json" }], records: { "q/200.json": PASSED("2.1.200") } });
+  try {
+    const reads = [];
+    // Reads as loadReleases does, then replaces the file on disk at once.
+    const swapping = (path) => {
+      const got = readOnce(path);
+      reads.push(path);
+      const replacement =
+        path === file ? { version: 1, harnesses: { "claude-code": { pinned: "9.9.9", qualified: [] } } } : { ...PASSED("2.1.200"), result: "fail" };
+      writeFileSync(path, JSON.stringify(replacement));
+      return got;
+    };
+    const loaded = loadReleases(file, { required: true, read: swapping });
+    assert.equal(loaded.ok, true, loaded.reason);
+    const h = loaded.harnesses.get("claude-code");
+    assert.deepEqual([h.pinned, h.qualified.map((q) => q.version)], ["2.1.121", ["2.1.200"]], "the pinned bytes, not their replacement");
+    assert.deepEqual(reads, [file, join(dir, "q/200.json")], "each file read once");
+    assert.equal(loadReleases(file, { required: true }).reason, "releases_mismatch", "the replacement itself fails the pin");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a releases file or record that is a link is not followed", { skip: process.platform === "win32" && "O_NOFOLLOW is POSIX" }, () => {
+  const { dir, file } = releasesFolder({ qualified: [{ version: "2.1.200", record: "q/200.json" }], records: { "q/200.json": PASSED("2.1.200") } });
+  try {
+    renameSync(join(dir, "q/200.json"), join(dir, "q/real.json"));
+    symlinkSync("real.json", join(dir, "q/200.json"));
+    assert.deepEqual(loadReleases(file, { required: true }).dropped, ["claude-code@2.1.200"], "a record that is a link is dropped");
+    renameSync(file, join(dir, "real-releases.json"));
+    symlinkSync("real-releases.json", file);
+    assert.equal(loadReleases(file, { required: true }).reason, "releases_unreadable");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

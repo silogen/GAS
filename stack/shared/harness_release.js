@@ -24,11 +24,11 @@
 // User-Agent is the harness's own word: this catches a release nobody
 // qualified, not a harness that lies about itself, which is what refuse is for.
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { digestFile, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
+import { digestBytes, pinnedDigest, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 /** Per harness: its version as its CLI prints it, and its model calls' User-Agent. */
 export const HARNESS_ADAPTERS = Object.freeze({
@@ -102,10 +102,10 @@ export function releaseDefinitions(doc) {
   return out;
 }
 
-/** A qualification record says it passed, for this harness at this release. */
-function recordPasses(file, name, version) {
+/** A qualification record's bytes say it passed, for this harness at this release. */
+function recordPasses(bytes, name, version) {
   try {
-    const r = JSON.parse(readFileSync(file, "utf8"));
+    const r = JSON.parse(bytes.toString("utf8"));
     return r?.harness === name && r?.release === version && r?.result === "pass";
   } catch {
     return false;
@@ -113,15 +113,40 @@ function recordPasses(file, name, version) {
 }
 
 /**
+ * A file read once, through one descriptor, so the bytes checked against a pin
+ * are the bytes parsed: { bytes }, { missing }, or { error }. A link at the
+ * path is refused where the platform can (O_NOFOLLOW); only a regular file is read.
+ */
+export function readOnce(path) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    return e.code === "ENOENT" ? { missing: true } : { error: e.code || String(e.message) };
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return { error: "not a regular file" };
+    return { bytes: readFileSync(fd) };
+  } catch (e) {
+    return { error: e.code || String(e.message) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * The releases at `path`, checked against their pin (releases.digest beside
  * it; required when `required`), each qualified entry against its record's
- * digest. An entry whose record is missing, changed or did not pass is
+ * digest. Each file is read once (`read`), and what is parsed is what was
+ * checked. An entry whose record is missing, changed or did not pass is
  * dropped. { ok, reason, harnesses, digest, dropped }.
  */
-export function loadReleases(path, { required = false } = {}) {
+export function loadReleases(path, { required = false, read = readOnce } = {}) {
   const none = { harnesses: new Map(), dropped: [] };
-  if (!existsSync(path)) return { ok: false, reason: "releases_missing", digest: null, ...none };
-  const digest = digestFile(path);
+  const file = read(path);
+  if (file.missing) return { ok: false, reason: "releases_missing", digest: null, ...none };
+  if (!file.bytes) return { ok: false, reason: "releases_unreadable", error: file.error, digest: null, ...none };
+  const digest = digestBytes(file.bytes);
   const pin = productionAbortIfDigestMismatch({
     actualDigest: digest,
     expectedDigest: pinnedDigest(path.replace(/\.json$/, ".digest")),
@@ -130,15 +155,15 @@ export function loadReleases(path, { required = false } = {}) {
   if (pin.abort) return { ok: false, reason: `releases_${pin.reason}`, digest, ...none };
   let harnesses;
   try {
-    harnesses = releaseDefinitions(JSON.parse(readFileSync(path, "utf8")));
+    harnesses = releaseDefinitions(JSON.parse(file.bytes.toString("utf8")));
   } catch (e) {
     return { ok: false, reason: "releases_invalid", error: e.message, digest, ...none };
   }
   const dropped = [];
   for (const [name, h] of harnesses) {
     h.qualified = h.qualified.filter((q) => {
-      const file = join(dirname(path), q.record);
-      const ok = existsSync(file) && digestFile(file) === q.sha256 && recordPasses(file, name, q.version);
+      const record = read(join(dirname(path), q.record));
+      const ok = Boolean(record.bytes) && digestBytes(record.bytes) === q.sha256 && recordPasses(record.bytes, name, q.version);
       if (!ok) dropped.push(`${name}@${q.version}`);
       return ok;
     });
