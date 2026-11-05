@@ -109,7 +109,7 @@ async function withGateway(name, extraEnv, fn, { leaseCgroups = cgroups } = {}) 
     AXIS_WORKSPACE: dir,
     AXIS_SESSION: `lease-policy-${name}`,
     AXIS_USER: env.USER || "probe",
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_POLICY: NATIVE,
     LEMON_CLASSIFY: "off",
   });
@@ -543,7 +543,7 @@ async function startGateway(name, extraEnv) {
     AUDIT_DB: join(dir, "audit.db"),
     AXIS_WORKSPACE: dir,
     AXIS_SESSION: `lease-policy-${name}`,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     LEMON_CLASSIFY: "off",
     AXIS_POLICY: NATIVE,
     GATEWAY_PORT: "0",

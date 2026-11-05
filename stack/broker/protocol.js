@@ -26,6 +26,7 @@ export const GATEWAY_OPS = new Set([
   "commitTurnChild",
   "commitCatalogChildren",
   "retireLeaseCone",
+  "commitPolicyProbe",
   "commitPublishGrant",
   "consumePublishGrant",
   "commitPublishExport",
@@ -45,6 +46,14 @@ export const BROKER_EVENTS = new Set([
   "axis.harness.intent",
   "axis.harness.redeemed",
   "axis.ticket.checked",
+  "axis.policy_probe.admitted",
+  "axis.ledger.audit_failed",
+  "axis.ledger.integrity",
+  "axis.ledger.rollback_override",
+  "axis.ledger.state_mismatch",
+  "axis.ledger.witness_refused",
+  "axis.ledger.witness_unreachable",
+  "axis.ledger.witness_untrusted",
 ]);
 
 /** Calls onMessage(obj) per JSON line. A line that is too long or not JSON closes the socket. */

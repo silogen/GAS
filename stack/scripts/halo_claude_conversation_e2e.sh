@@ -68,7 +68,7 @@ job() {
     const [out, server, axisBin, policy, auditDb, work, session, ...extra] = process.argv.slice(1);
     const env = { AXIS_BIN: axisBin, AXIS_POLICY: policy, AUDIT_DB: auditDb, AXIS_SESSION: session,
       AXIS_USER: "probe", AXIS_TENANT: "t", AXIS_WORKSPACE: work, AXIS_STATE_ROOT: process.env.AXIS_STATE_ROOT,
-      GAS_POLICY_AUTHORITY: "none" };
+      GAS_POLICY_ENGINES: "none" };
     for (const kv of extra) { const i = kv.indexOf("="); env[kv.slice(0, i)] = kv.slice(i + 1); }
     require("fs").writeFileSync(out, JSON.stringify({ mcpServers: { axis: { command: "node", args: [server], env } } }));
   ' "$D/$name.mcp.json" "$ROOTDIR/gateway/tool_plane/server.js" "$AXIS_BIN" \

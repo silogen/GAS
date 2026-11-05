@@ -28,6 +28,7 @@
 #
 # Env: AXIS_BIN, AXIS_POLICY, LEMONADE_PORT, LEMON_MODEL, RUN_CC
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ART="$HERE/artifacts"; mkdir -p "$ART"
@@ -246,7 +247,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && [ "${LEMON_UP:-0}" -eq 1 ] && command -v claude >
   cat > "$ART/.mcp.gating.json" <<EOF
 { "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
   "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
-    "AUDIT_DB": "$GATING_AUDIT", "AXIS_SESSION": "cc-itest-gating",
+    "AUDIT_DB": "$GATING_AUDIT", "AXIS_SESSION": "cc-itest-gating", "GAS_LAYOUT": "user",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
 EOF
   # Abort evidence lands on the functional AUDIT_DB / AXIS_SESSION, not the throwaway gating DB.
@@ -279,7 +280,7 @@ EOF
       cat > "$ART/.mcp.json" <<EOF
 { "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
   "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
-    "AUDIT_DB": "$AUDIT_DB", "AXIS_SESSION": "$AXIS_SESSION",
+    "AUDIT_DB": "$AUDIT_DB", "AXIS_SESSION": "$AXIS_SESSION", "GAS_LAYOUT": "user",
     "GATING_ATTESTED": "1",
     "ATTESTATION_CHOKEPOINT": "verified",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }

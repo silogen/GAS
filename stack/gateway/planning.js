@@ -88,7 +88,7 @@ export function planMessage(r) {
     case "vetoed":
       return `DefenseClaw vetoed this turn's request, and a veto cannot be approved. The plan is recorded (${r.plan_digest}); the turn keeps its lease.`;
     case "stale":
-      return "The plan was approved after the turn or its lease had changed; nothing changed. Submit it again if it still stands.";
+      return "The plan was approved after the turn or its lease had changed, or after more content tainted the session; nothing changed. Submit it again if it still stands.";
     case "mint_failed":
       return "The plan was approved, but no execution lease could be minted; the turn keeps its lease.";
     default:

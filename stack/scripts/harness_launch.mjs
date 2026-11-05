@@ -38,7 +38,8 @@
 // --mcp-config.
 //
 // Memory through a stdio connector needs GAS_PROJECT_MEMORY_REF (the
-// connector has no taint cap); without it the plan stops, exit 2.
+// connector has no taint cap); without it the plan stops, exit 2. So does a
+// GAS_PROJECT_MEMORY_REF that is not a full commit id, or names no commit.
 
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,7 +49,7 @@ import Database from "better-sqlite3";
 import { HARNESS_LAUNCH_VERSION, harnessTools, projectMemoryMode } from "../shared/harness_launch.js";
 import { gasSystemPrompt, planPrompt } from "../shared/harness_prompt.js";
 import { classifyRelease, harnessVersion, loadReleases, releasesPath } from "../shared/harness_release.js";
-import { pinPath, planProjectMemory } from "../shared/project_memory.js";
+import { isCommitId, pinPath, planProjectMemory } from "../shared/project_memory.js";
 import { planSkills, skillsConfig } from "../shared/skills.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 import { conversationsDir, harnessConfigDir, readBinding, safeConversationId } from "../shared/work_conversation.js";
@@ -167,6 +168,17 @@ async function main(argv) {
     );
     return 2;
   }
+  // Memory from the commit GAS_PROJECT_MEMORY_REF names does not taint, so
+  // that commit cannot be one a ref picks at each launch: whoever can move
+  // the ref would choose the memory.
+  const memoryRef = String(env.GAS_PROJECT_MEMORY_REF ?? "").trim();
+  if (memoryMode === "on" && memoryRef && !isCommitId(memoryRef)) {
+    console.error(
+      `[harness-launch] GAS_PROJECT_MEMORY_REF must be a full commit id, not ${JSON.stringify(memoryRef)}: ` +
+        "a ref can move between launches, and the memory would move with it. Name the commit (git rev-parse).",
+    );
+    return 2;
+  }
 
   let outDir = null;
   const fileFor = (name, text) => {
@@ -185,6 +197,10 @@ async function main(argv) {
   if (memoryMode === "on") {
     const auditDb = env.AUDIT_DB || "./audit.db";
     memory = await planProjectMemory({ env, workdir, ...pins(env, auditDb) });
+    if (memory.reason === "ref_not_found") {
+      console.error(`[harness-launch] GAS_PROJECT_MEMORY_REF names no commit in ${workdir}: ${memoryRef}`);
+      return 2;
+    }
     const { text, ...kept } = memory;
     record.project_memory = kept;
     out.push(`GAS_PROJECT_MEMORY_STATE=${quote(memory.state)}`);

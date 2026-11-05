@@ -24,6 +24,7 @@
 #   LEMON_UPSTREAM=http://127.0.0.1:13305  LEMON_MODEL=<loaded Lemonade model>
 #   FRONTIER_MODEL=claude-sonnet-4.6  OUT=./out-<utc>  PORT=13480
 set -euo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../../stack" && pwd)"

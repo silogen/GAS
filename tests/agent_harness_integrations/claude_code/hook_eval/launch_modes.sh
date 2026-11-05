@@ -28,6 +28,7 @@
 #
 # Prints one JSON line per mode; the artifacts of each run stay in OUTDIR/<mode>.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../../../../stack" && pwd)"
@@ -96,7 +97,7 @@ run_mode() {
     printf '{"hooks":%s}' "$(hooks_block mcp__axis__run "$d/our_hook.jsonl" async)" > "$d/plugin/hooks/hooks.json"
     set -- "$@" --plugin-dir "$d/plugin"
   fi
-  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"modes-%s"}}}}' \
+  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"modes-%s"}}}}' \
     "$STACK/gateway/tool_plane/server.js" "$OUT/axis" "$STACK/platforms/halo/axis-policy-native.yaml" \
     "$d/audit.db" "$name" > "$d/mcp.json"
 

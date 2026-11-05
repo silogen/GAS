@@ -14,6 +14,7 @@
 # Identities default to neutral names; AXIS_USER, AXIS_TENANT, AXIS_DEVICE_ID
 # override them. See README.md here for the scenarios and the package layout.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../.." && pwd)"

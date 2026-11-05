@@ -1,0 +1,406 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// Desk checkpointer against a real witness over HTTP: the tampering cases the
+// witness exists for, each with the honest case beside it.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+
+import { SqliteSink } from "./sqlite_sink.js";
+import { LEASE_OP } from "./lease_authority.js";
+import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
+import { WitnessClient, auditLedger, checkpointBytes, startLedgerChecks } from "./ledger_checkpoint.js";
+import { writeTombstone } from "./ledger_tombstone.js";
+import { WitnessStore } from "../witness/store.js";
+import { checkSilence, enroll } from "../witness/core.js";
+import { createWitness } from "../witness/witnessd.mjs";
+
+const CLI = fileURLToPath(new URL("../scripts/ledger_checkpoint.mjs", import.meta.url));
+const run = promisify(execFile);
+
+async function withWorld(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-cp-"));
+  const store = new WitnessStore(join(dir, "witness"));
+  store.initKey();
+  const witness = createWitness({ store, maxSilenceS: 900 });
+  const server = createServer(witness.handle);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const keyFile = join(dir, "desk.key");
+  const { publicKeyPem } = writeSoftwareKey(keyFile);
+  const sinks = [];
+  const world = {
+    dir,
+    store,
+    url,
+    publicKeyPem,
+    witnessPub: readFileSync(join(dir, "witness", "witness-key.pub.pem"), "utf8"),
+    signer: new SoftwareSigner({ keyFile }),
+    dbPath: join(dir, "audit.db"),
+    openDesk(opts = {}) {
+      const sink = new SqliteSink({ dbPath: opts.dbPath || world.dbPath });
+      sinks.push(sink);
+      const events = [];
+      const cp = sink.createCheckpointer({
+        signer: opts.signer || world.signer,
+        witness: opts.witness || new WitnessClient({ url }),
+        witnessPublicKeyPem: opts.witnessPublicKeyPem ?? world.witnessPub,
+        intervalMs: 0,
+        heartbeatMs: opts.heartbeatMs ?? 300_000,
+        snapshotDir: opts.snapshotDir ?? null,
+        snapshotIntervalMs: opts.snapshotIntervalMs,
+        now: opts.now,
+        emit: (name, fields) => {
+          events.push({ name, ...fields });
+          sink.emit({ event: name, time: Date.now() / 1000, ...fields });
+        },
+      });
+      return { sink, cp, events };
+    },
+    enrollDesk(ledgerId, pem = world.publicKeyPem) {
+      return enroll(store, { ledgerId, publicKeyPem: pem, desk: "test-desk", by: "it-test" });
+    },
+    closeAll() {
+      for (const s of sinks.splice(0)) s.close();
+    },
+  };
+  try {
+    await fn(world);
+  } finally {
+    world.closeAll();
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function work(sink, n = 3, tag = "w") {
+  for (let i = 0; i < n; i += 1) sink.emit({ event: "axis.toolcall", time: Date.now() / 1000, note: `${tag}-${i}` });
+}
+
+test("the writer's start checks: a moved ledger and, in production, an edited one are refused", async () => {
+  await withWorld(async (world) => {
+    const movedPath = join(world.dir, "moved.db");
+    writeTombstone(movedPath, { moved_to: "/var/lib/gas-broker/audit.db", at: 1, by: "test" });
+    const moved = new SqliteSink({ dbPath: movedPath });
+    try {
+      assert.throws(() => startLedgerChecks({ sink: moved }), /moved to \/var\/lib\/gas-broker\/audit\.db/);
+    } finally {
+      moved.close();
+    }
+
+    const first = new SqliteSink({ dbPath: world.dbPath });
+    first.applyLeaseCommand({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R" });
+    first.close();
+    const db = new Database(world.dbPath);
+    db.prepare("UPDATE leases SET envelope = 'WriteCapable' WHERE lease_id = 'R'").run();
+    db.close();
+    const env = { LEDGER_SIGNER: "software", LEDGER_SIGNING_KEY_FILE: join(world.dir, "desk.key") };
+    const edited = new SqliteSink({ dbPath: world.dbPath });
+    try {
+      assert.throws(() => startLedgerChecks({ sink: edited, env, production: true }), /ledger integrity: R envelope/);
+      const logged = [];
+      const dev = startLedgerChecks({ sink: edited, env, log: (m) => logged.push(m) });
+      assert.ok(logged.includes("integrity: R envelope"));
+      await dev.ready;
+      assert.equal((await dev.checkpointer.stop("stop")).reason, "stop");
+    } finally {
+      edited.close();
+    }
+  });
+});
+
+test("checkpoints are witnessed, cosigned, and pending ones drain after IT enrolls", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    sink.applyLeaseCommand({ command_id: "mint:L1", op: LEASE_OP.mint, lease_id: "L1" });
+    work(sink);
+    await cp.start({ enforce: true });
+    assert.equal(cp.health().last_error, "not_enrolled");
+    assert.equal(cp.health().witnessed_seq, 0);
+
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 2, "after-enroll");
+    await cp.tick("manual");
+    const h = cp.health();
+    assert.equal(h.refused, null);
+    assert.equal(h.witnessed_seq, h.last_seq);
+    assert.ok(h.last_seq >= 2);
+    const latest = w.store.latest(cp.ledgerId);
+    assert.equal(latest.seq, h.last_seq);
+    assert.equal(latest.body.logs.authority.size, 1);
+    const reader = new Database(w.dbPath, { readonly: true });
+    try {
+      assert.equal(auditLedger(reader, latest.body.logs).ok, true);
+    } finally {
+      reader.close();
+    }
+  });
+});
+
+test("idle ticks skip until the heartbeat is due", async () => {
+  await withWorld(async (w) => {
+    let t = 1_000_000;
+    const { sink, cp } = w.openDesk({ now: () => t, heartbeatMs: 300_000 });
+    w.enrollDesk(cp.ledgerId);
+    work(sink);
+    await cp.start();
+    const before = cp.health().last_seq;
+    t += 10;
+    assert.equal(await cp.tick("interval"), null);
+    t += 400;
+    const hb = await cp.tick("interval");
+    assert.equal(hb.reason, "heartbeat");
+    assert.equal(cp.health().witnessed_seq, before + 1);
+  });
+});
+
+test("a rewritten row whose tiles are rebuilt to match is refused as inconsistent", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 6);
+    await cp.start();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("UPDATE events SET data = replace(data, 'w-2', 'w-X') WHERE id = (SELECT MIN(id) + 2 FROM events)").run();
+    ledger.prepare("DELETE FROM merkle_tiles WHERE log = 'events'").run();
+    ledger.prepare("DELETE FROM merkle_state WHERE log = 'events'").run();
+    ledger.close();
+    work(sink, 1, "next");
+    await cp.tick("manual");
+    assert.equal(cp.health().refused?.alarm, "inconsistent");
+    assert.ok(w.store.alarms({ ledgerId: cp.ledgerId }).some((a) => a.alarm === "inconsistent"));
+  });
+});
+
+test("a row edited in place without touching tiles is found by the audit and self-reported", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp, events } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 5);
+    await cp.start();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("UPDATE events SET data = replace(data, 'w-1', 'w-Y') WHERE id = (SELECT MIN(id) + 1 FROM events)").run();
+    ledger.close();
+    await cp.tick("manual");
+    assert.ok(cp.health().audit_problems.some((p) => p.log === "events" && /checkpointed/.test(p.problem)));
+    assert.ok(events.some((e) => e.name === "axis.ledger.audit_failed"));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(w.store.alarms({ ledgerId: cp.ledgerId }).some((a) => a.alarm === "self_reported"));
+  });
+});
+
+test("a desk started while the witness is down keeps its witnessed base and sends held self-reports once it is back", async () => {
+  await withWorld(async (w) => {
+    let desk = w.openDesk();
+    w.enrollDesk(desk.cp.ledgerId);
+    work(desk.sink, 5);
+    await desk.cp.start();
+    await desk.cp.stop("stop");
+    const witnessed = desk.cp.health().witnessed_seq;
+    w.closeAll();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("UPDATE events SET data = replace(data, 'w-1', 'w-Y') WHERE id = (SELECT MIN(id) + 1 FROM events)").run();
+    ledger.close();
+
+    let down = true;
+    const fetchImpl = (...args) => (down ? Promise.reject(new TypeError("fetch failed")) : globalThis.fetch(...args));
+    desk = w.openDesk({ witness: new WitnessClient({ url: w.url, fetchImpl }) });
+    await desk.cp.start();
+    await new Promise((r) => setTimeout(r, 50));
+    const reports = () => w.store.alarms({ ledgerId: desk.cp.ledgerId }).filter((a) => a.alarm === "self_reported").length;
+    assert.equal(desk.cp.health().witnessed_seq, witnessed);
+    assert.ok(desk.cp.health().audit_problems.length > 0);
+    assert.equal(reports(), 0);
+
+    down = false;
+    await desk.cp.tick("manual");
+    assert.equal(reports(), 1);
+    assert.equal(desk.cp.health().witnessed_seq, desk.cp.health().last_seq);
+  });
+});
+
+test("readers get a snapshot: written at start, at most once per interval, and at stop", async () => {
+  await withWorld(async (w) => {
+    const snapshots = join(w.dir, "snapshots");
+    mkdirSync(snapshots);
+    const { sink, cp } = w.openDesk({ snapshotDir: snapshots });
+    w.enrollDesk(cp.ledgerId);
+    work(sink, 3);
+    await cp.start();
+    const read = () => {
+      const db = new Database(join(snapshots, "audit.db"), { readonly: true, fileMustExist: true });
+      try {
+        return {
+          journal: db.pragma("journal_mode", { simple: true }),
+          seq: db.prepare("SELECT MAX(seq) AS s FROM ledger_checkpoints").get().s,
+          id: db.prepare("SELECT value FROM ledger_meta WHERE key = 'ledger_id'").get().value,
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const first = read();
+    assert.equal(first.journal, "delete");
+    assert.equal(first.id, cp.ledgerId);
+    assert.equal(first.seq, cp.health().last_seq);
+
+    work(sink, 2, "more");
+    await cp.tick("manual");
+    assert.equal(read().seq, first.seq);
+
+    const res = await run(process.execPath, [CLI, "verify"], {
+      env: {
+        ...process.env,
+        AUDIT_DB: join(snapshots, "audit.db"),
+        LEDGER_WITNESS_URL: w.url,
+        LEDGER_WITNESS_PUBKEY_FILE: join(w.dir, "witness", "witness-key.pub.pem"),
+      },
+    }).catch((e) => e);
+    assert.equal(res.code ?? 0, 0, `${res.stdout}${res.stderr}`);
+    const verified = JSON.parse(res.stdout);
+    assert.equal(verified.snapshot, true);
+    assert.equal(verified.witness.ahead_by, 1);
+    assert.equal(verified.witness.last_checkpoint_cosigned, true);
+
+    await cp.stop("stop");
+    assert.equal(read().seq, cp.health().last_seq);
+    assert.deepEqual(readdirSync(snapshots), ["audit.db"]);
+  });
+});
+
+test("a restored older copy refuses to start, and the witness sees the fork", async () => {
+  await withWorld(async (w) => {
+    let desk = w.openDesk();
+    w.enrollDesk(desk.cp.ledgerId);
+    work(desk.sink, 3);
+    await desk.cp.start();
+    w.closeAll();
+    copyFileSync(w.dbPath, join(w.dir, "old.db"));
+
+    desk = w.openDesk();
+    work(desk.sink, 3, "later");
+    await desk.cp.start();
+    const witnessed = desk.cp.health().witnessed_seq;
+    w.closeAll();
+    copyFileSync(join(w.dir, "old.db"), w.dbPath);
+
+    const restored = w.openDesk();
+    await assert.rejects(restored.cp.start({ enforce: true }), /rollback/);
+    w.closeAll();
+
+    const overridden = w.openDesk();
+    const res = await overridden.cp.start({ enforce: true, rollbackOverride: "restored from backup by ops" });
+    assert.equal(res.ok, false);
+    assert.ok(overridden.events.some((e) => e.name === "axis.ledger.rollback_override"));
+    assert.ok(overridden.cp.health().last_seq <= witnessed);
+    assert.equal(overridden.cp.health().refused?.alarm, "fork");
+  });
+});
+
+test("in production a witness that cannot vouch for the ledger stops the start, unless an override says why", async () => {
+  await withWorld(async (w) => {
+    const refused = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:13470");
+    };
+    const down = { latest: refused, submit: refused, selfReport: refused };
+
+    let desk = w.openDesk({ witness: down });
+    work(desk.sink);
+    await assert.rejects(desk.cp.start({ enforce: true }), /ledger integrity: witness unreachable: connect ECONNREFUSED/);
+    w.closeAll();
+
+    desk = w.openDesk({ witness: down });
+    assert.equal((await desk.cp.start()).ok, true, "outside production it starts, and says the witness was unreachable");
+    assert.ok(desk.events.some((e) => e.name === "axis.ledger.witness_unreachable"));
+    w.closeAll();
+
+    desk = w.openDesk({ witness: down });
+    const res = await desk.cp.start({ enforce: true, rollbackOverride: "witness host down for maintenance" });
+    assert.equal(res.ok, false);
+    const override = desk.events.find((e) => e.name === "axis.ledger.rollback_override");
+    assert.equal(override.reason, "witness host down for maintenance");
+    assert.match(override.problems.join("; "), /witness unreachable/);
+    w.closeAll();
+
+    desk = w.openDesk();
+    w.enrollDesk(desk.cp.ledgerId);
+    await desk.cp.start({ enforce: true });
+    assert.ok(desk.cp.health().witnessed_seq > 0);
+    w.closeAll();
+
+    const other = new WitnessStore(join(w.dir, "other-witness"));
+    other.initKey();
+    desk = w.openDesk({ witnessPublicKeyPem: readFileSync(join(w.dir, "other-witness", "witness-key.pub.pem"), "utf8") });
+    await assert.rejects(desk.cp.start({ enforce: true }), /not cosigned by the pinned witness key/);
+    w.closeAll();
+
+    desk = w.openDesk({ witness: { ...down, latest: async () => null } });
+    await assert.rejects(desk.cp.start({ enforce: true }), /holds no checkpoint for this ledger, but acknowledged checkpoint \d+/);
+  });
+});
+
+test("deleted witnessed rows are found at start", async () => {
+  await withWorld(async (w) => {
+    let desk = w.openDesk();
+    w.enrollDesk(desk.cp.ledgerId);
+    work(desk.sink, 4);
+    await desk.cp.start();
+    w.closeAll();
+    const ledger = new Database(w.dbPath);
+    ledger.prepare("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id DESC LIMIT 2)").run();
+    ledger.close();
+    desk = w.openDesk();
+    await assert.rejects(desk.cp.start({ enforce: true }), /rows up to id/);
+  });
+});
+
+test("a key IT did not enroll is refused; a forked checkpoint number is an alarm", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink);
+    await cp.start();
+    const latest = w.store.latest(cp.ledgerId);
+
+    const otherKey = join(w.dir, "other.key");
+    writeSoftwareKey(otherKey);
+    const other = new SoftwareSigner({ keyFile: otherKey });
+    const client = new WitnessClient({ url: w.url });
+    const stranger = { ...latest.body, seq: latest.seq + 1, prev: latest.body_hash, key_id: other.keyId };
+    const r1 = await client.submit({ checkpoint: stranger, signature: await other.sign(checkpointBytes(stranger)), proofs: { from_seq: latest.seq, logs: {} } });
+    assert.equal(r1.json.alarm, "unknown_key");
+
+    const forked = { ...latest.body, time: latest.body.time + 1, reason: "forged" };
+    const r2 = await client.submit({ checkpoint: forked, signature: await w.signer.sign(checkpointBytes(forked)), proofs: { from_seq: latest.seq - 1, logs: {} } });
+    assert.equal(r2.status, 409);
+    assert.equal(r2.json.alarm, "fork");
+    const kinds = w.store.alarms({ ledgerId: cp.ledgerId }).map((a) => a.alarm);
+    assert.ok(kinds.includes("unknown_key") && kinds.includes("fork"));
+  });
+});
+
+test("silence is an alarm unless the last checkpoint was a stop", async () => {
+  await withWorld(async (w) => {
+    const { sink, cp } = w.openDesk();
+    w.enrollDesk(cp.ledgerId);
+    work(sink);
+    await cp.start();
+    const last = w.store.latest(cp.ledgerId);
+    const quiet = checkSilence(w.store, { now: last.received_at + 1000, maxSilenceS: 900 });
+    assert.deepEqual(quiet.map((a) => a.alarm), ["silence"]);
+    await cp.stop("stop");
+    const stopped = w.store.latest(cp.ledgerId);
+    assert.equal(stopped.body.reason, "stop");
+    assert.deepEqual(checkSilence(w.store, { now: stopped.received_at + 10_000, maxSilenceS: 900 }), []);
+  });
+});

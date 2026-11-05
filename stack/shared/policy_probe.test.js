@@ -130,6 +130,39 @@ test("each envelope + capabilities a catalog row grants is probed under its comp
   });
 });
 
+test("with the broker, each probe call runs under the lease and receipt it admitted", async () => {
+  await withStateRoot(async (stateRoot) => {
+    const axis = fakeAxis();
+    const asked = [];
+    const admit = async (targets) => {
+      asked.push(targets);
+      return {
+        ok: true,
+        root_lease_id: "policy-probe-R",
+        leases: targets.map((t, i) => ({ ...t, lease_id: `policy-probe-R-${i}`, command_id: `probe:s:${i}` })),
+      };
+    };
+    const results = await probeEnvelopePolicies({ env: {}, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1, admit });
+    assert.deepEqual(asked.map((targets) => targets.map((t) => t.envelope)), [Object.values(ENVELOPE)]);
+    assert.deepEqual(
+      axis.calls.map((c) => [c.lease.lease_id, c.receipt.command_id]),
+      [0, 1, 2].map((i) => [`policy-probe-R-${i}`, `probe:s:${i}`]),
+    );
+    assert.ok(axis.calls.every((c) => c.cwd.includes(c.lease.lease_id)));
+    assert.ok(results.every((r) => r.ok));
+  });
+});
+
+test("a probe the broker does not admit fails every target and runs nothing", async () => {
+  await withStateRoot(async (stateRoot) => {
+    const axis = fakeAxis();
+    const admit = async () => ({ ok: false, reason: "invalid_session" });
+    const results = await probeEnvelopePolicies({ env: {}, stateRoot, exec: axis.exec, outside: "/tmp/x", port: 1, admit });
+    assert.equal(axis.calls.length, 0);
+    assert.ok(results.every((r) => !r.ok && r.findings[0] === "not_admitted: invalid_session"));
+  });
+});
+
 test("a policy that fails its pin is not run", async () => {
   await withStateRoot(async (stateRoot) => {
     const dir = await mkdtemp(join(tmpdir(), "policy-probe-pins-"));

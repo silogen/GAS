@@ -45,7 +45,7 @@ tool cannot change it.
 | Component | Runs | Does | Does not |
 |---|---|---|---|
 | `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
-| `sandbox-helper` | host, as the desk user | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says |
+| `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
 | `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 without AXIS, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
 | `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241 | parse HTTP, sit with the ledger |
@@ -201,7 +201,9 @@ rootless podman.
   result. A sync-back that fails leaves the host tree as it was.
 - **Ownership.** A sandbox belongs to the uid that created it. Any other uid gets
   `not_found`. The workspace source must be below `workspace_roots` and owned by
-  the caller.
+  the caller. With `import_archive` and `fetch_archive` the helper never opens
+  the caller's files at all: the caller packs and applies them itself with
+  `sandbox-helper tree pack|unpack`, run as the caller.
 - **No leaks.** Idle sandboxes are destroyed after `idle_timeout_ms`. On startup the
   helper kills VMs left over from a previous run and deletes their state.
 
@@ -220,10 +222,11 @@ measurable: launch 150 ms cold and 59 ms from a snapshot, the same as without
 the jail.
 
 **Known limits.**
-- The VMM jail is not Firecracker's jailer: seen from the host, Firecracker
-  still runs as the desk user's uid. Once the helper runs as a root service,
-  switch to the jailer for a dedicated uid per VM. Firecracker's default
-  seccomp filters stay on in both cases.
+- The VMM jail is not Firecracker's jailer: seen from the host, every
+  Firecracker runs as the helper's uid (`gas-sandbox` in the installed
+  services), so the VMMs share one account. A uid per VM needs the jailer,
+  which needs root. Firecracker's default seccomp filters stay on in both
+  cases.
 - Results are still self-reported by the VM. They are marked
   `reported_by: "sandbox"`.
 - The guest policy keeps `compatibility: best_effort`. Fail-closed behaviour comes
@@ -290,6 +293,13 @@ command runs changes.
   `run` with an empty workspace (`empty_workspace`). Its workspace source is
   the state root (`<AUDIT_DB>.state/`), which the helper's `workspace_roots`
   must include. Other sessions' lease directories never enter the VM.
+- **Helper under its own account** (`SANDBOX_TREE_BIN`, the helper binary;
+  the installed services set it). The helper is never told the state root
+  and cannot open it. The gateway packs a lease directory itself
+  (`sandbox-helper tree pack`) and sends the tar (`import_archive`). At
+  sync-back it fetches the VM's tar (`fetch_archive`) and applies it with
+  `sandbox-helper tree unpack`: the same filter and two renames, run as the
+  gateway.
 - **Per lease inside it.** A lease's first call imports its host directory
   (`<AUDIT_DB>.state/<lease_id>/`) into `/work/session/<lease_id>/`. Every
   call of that lease runs with that directory as `cwd`, so it is the lease's

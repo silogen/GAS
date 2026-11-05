@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 // Resolve a user turn's proposed envelope from the ledger seam, mint the turn's
-// child lease under the work-root, and switch the acting lease to it. Extracted
-// from server.js so the per-turn flow is testable without the MCP transport.
+// child lease under the lease the session presented (a subagent's own) or else
+// the work-root, and switch the acting lease to it. Extracted from server.js so
+// the per-turn flow is testable without the MCP transport.
 
 import { commitTurnChild } from "./broker.js";
 import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_policy.js";
@@ -41,8 +42,11 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
 
   // The broker decides the EFFECTIVE envelope (downgrades WriteCapable w/o approver
   // to ReadOnly) and computes the verified policy digest. We trust its result.
+  // Under a subagent's own lease its turns are never wider than that lease, and
+  // revoking the lease it was spawned under ends them too.
   const res = commitTurnChild(sink, {
     identity,
+    parent_lease_id: identity.presentedLeaseId ?? null,
     envelope: normalizeEnvelope(cls.envelope),
     approval: cls.approval,
     approver,

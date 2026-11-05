@@ -11,11 +11,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -38,6 +40,12 @@ async function waitFor(pred, ms = 3000) {
     if (Date.now() > end) throw new Error("timed out waiting");
     await new Promise((r) => setTimeout(r, 10));
   }
+}
+
+/** What the person at gas-approve does to approve a plan: show it whole, then approve it by its digest. */
+async function approvePlan(admin, approval_id) {
+  const { approval } = await admin({ op: "show", approval_id });
+  return admin({ op: "approve", approval_id, plan_digest: approval.plan_digest });
 }
 
 async function withPlanning(fn, { env: extra = {}, approver: on = true, timeoutS = 30 } = {}) {
@@ -149,11 +157,17 @@ test("plan first: the turn plans ReadOnly; the approved plan mints its execution
       const submitted = gw.submitPlan({ plan: text, needs: "WriteCapable" });
       await waitFor(() => approver.pending.size === 1);
       const [listed] = (await admin({ op: "list" })).pending;
-      assert.deepEqual([listed.kind, listed.plan_digest, listed.needs, listed.plan_clipped], ["plan", digestOf(text), "WriteCapable", true]);
+      assert.deepEqual([listed.kind, listed.plan_digest, listed.needs, listed.plan_clipped], ["plan", undefined, "WriteCapable", true]);
       assert.ok(listed.plan.length < text.length);
-      assert.equal((await admin({ op: "show", approval_id: listed.approval_id })).approval.plan, text, "shown whole");
+      for (const plan_digest of [undefined, digestOf(listed.plan), digestOf("another plan")]) {
+        const refused = await admin({ op: "approve", approval_id: listed.approval_id, plan_digest });
+        assert.match(refused.error, /approved by the digest of its whole text, which show gives/, String(plan_digest));
+      }
+      assert.equal(approver.pending.size, 1, "a plan nobody was shown whole is still pending");
+      const shown = (await admin({ op: "show", approval_id: listed.approval_id })).approval;
+      assert.deepEqual([shown.plan, shown.plan_digest], [text, digestOf(text)], "shown whole, with its digest");
       assert.match((await admin({ op: "answer", approval_id: listed.approval_id, answer: "ok" })).error, /only a question is answered/);
-      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id }), { type: "ok" });
+      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id, plan_digest: shown.plan_digest }), { type: "ok" });
 
       const r = await submitted;
       assert.deepEqual([r.outcome, r.envelope, r.approver, r.plan_digest], ["approved", "WriteCapable", "bob", digestOf(text)]);
@@ -237,7 +251,7 @@ test("an approval that lands after the turn or its lease changed is stale and mi
       await waitFor(() => approver.pending.size === 1);
       const [id] = approver.pending.keys();
       await gw.classifyRequest(newTurn("investigate the logs"));
-      await admin({ op: "approve", approval_id: id });
+      await approvePlan(admin, id);
       assert.equal((await late).outcome, "stale");
       assert.equal(query("SELECT COUNT(*) n FROM leases WHERE plan_digest IS NOT NULL")[0].n, 0);
 
@@ -246,9 +260,9 @@ test("an approval that lands after the turn or its lease changed is stale and mi
       const b = gw.submitPlan({ plan: "plan b", needs: "WriteCapable" });
       await waitFor(() => approver.pending.size === 2);
       const [idA, idB] = approver.pending.keys();
-      await admin({ op: "approve", approval_id: idA });
+      await approvePlan(admin, idA);
       assert.equal((await a).outcome, "approved");
-      await admin({ op: "approve", approval_id: idB });
+      await approvePlan(admin, idB);
       assert.equal((await b).outcome, "stale", "a second plan does not replace the lease the first one minted");
       const after = await gw.runTool("echo after");
       assert.equal(after.event.envelope, "ExecuteLocal");
@@ -266,6 +280,41 @@ test("the approver refuses a plan whose digest is not its text's, and one too lo
     assert.match((await ask({ plan: long, plan_digest: digestOf(long) })).error, /whole plan/);
     assert.equal((await ask({ plan: "shown text", plan_digest: digestOf("shown text") })).type, "queued");
   });
+});
+
+test("gas-approve: a plan is listed without its digest, shown with it, and approved only by it", async () => {
+  await withPlanning(
+    async ({ gw, approver, sockets }) => {
+      await gw.classifyRequest(newTurn(WRITE_TURN));
+      const text = "1. Patch src/app.py\n2. Run the tests";
+      const submitted = gw.submitPlan({ plan: text, needs: "WriteCapable" });
+      await waitFor(() => approver.pending.size === 1);
+      const [id] = approver.pending.keys();
+      const cli = (...args) =>
+        new Promise((resolve) => {
+          const child = spawn(process.execPath, [fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url)), ...args], {
+            env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin },
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (c) => (stdout += c));
+          child.stderr.on("data", (c) => (stderr += c));
+          child.on("close", (status) => resolve({ status, stdout, stderr }));
+        });
+      const listed = await cli("list");
+      assert.match(listed.stdout, new RegExp(`read it whole, with the digest approving it takes: gas-approve show ${id}`));
+      assert.doesNotMatch(listed.stdout, /sha256:/);
+      const refused = await cli("approve", id);
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, /approved by the digest of its whole text/);
+      const shown = await cli("show", id);
+      assert.ok(shown.stdout.includes(`approve this plan with: gas-approve approve ${id} ${digestOf(text)}`), shown.stdout);
+      const approved = await cli("approve", id, digestOf(text));
+      assert.equal(approved.status, 0, approved.stderr);
+      assert.equal((await submitted).outcome, "approved");
+    },
+    { env: { GAS_PLAN_FIRST: "on" } },
+  );
 });
 
 test("a question goes to a person and comes back as their answer; the ledger keeps digests only", async () => {
@@ -307,7 +356,7 @@ test("Claude Code's prompts through the gateway: its plan approval mints the lea
       await waitFor(() => approver.pending.size === 1);
       const [p] = (await admin({ op: "list" })).pending;
       assert.deepEqual([p.kind, p.needs, p.plan], ["plan", "WriteCapable", plan], "ExitPlanMode's plan needs what the request was classified as");
-      await admin({ op: "approve", approval_id: p.approval_id });
+      await approvePlan(admin, p.approval_id);
       assert.deepEqual(await exit, { behavior: "allow", updatedInput: { plan } });
       assert.equal(rows("axis.plan")[0].plan.via, "ExitPlanMode");
       const go = await gw.runTool("echo go");

@@ -103,49 +103,49 @@ test("the corpus scores as the fixtures say: known misses are the obfuscated rea
 
 // --- settings ----------------------------------------------------------------
 
-test("GAS_POLICY_AUTHORITY=none, named, is no policy check at all", () => {
-  assert.equal(admissionFromEnv({ GAS_POLICY_AUTHORITY: "none", AXIS_POLICY }).engine, null);
+test("GAS_POLICY_ENGINES=none, named, is no policy check at all", () => {
+  assert.equal(admissionFromEnv({ GAS_POLICY_ENGINES: "none", AXIS_POLICY }).engine, null);
 });
 
-test("the default authority is DefenseClaw, and without its token the connector does not start", () => {
+test("the default engines include DefenseClaw, and without its token the connector does not start", () => {
   assert.throws(
-    () => admissionFromEnv({}),
-    (e) => /DEFENSECLAW_TOKEN_FILE/.test(e.message) && /defaults to defenseclaw/.test(e.message) && /GAS_POLICY_AUTHORITY=amd/.test(e.message),
+    () => admissionFromEnv({ AXIS_POLICY }),
+    (e) => /DEFENSECLAW_TOKEN_FILE/.test(e.message) && /defaults to defenseclaw,amd/.test(e.message) && /GAS_POLICY_ENGINES=amd/.test(e.message),
   );
-  assert.throws(() => admissionFromEnv({ DEFENSECLAW_TOKEN_FILE: "/no/token" }), /cannot be read: ENOENT/);
+  assert.throws(() => admissionFromEnv({ DEFENSECLAW_TOKEN_FILE: "/no/token", AXIS_POLICY }), /cannot be read: ENOENT/);
   assert.throws(
-    () => admissionFromEnv({ GAS_POLICY_AUTHORITY: "defenseclaw" }),
+    () => admissionFromEnv({ GAS_POLICY_ENGINES: "defenseclaw" }),
     (e) => /DEFENSECLAW_TOKEN_FILE/.test(e.message) && !/defaults to/.test(e.message),
-    "a named authority's error does not talk about the default",
+    "a named engine's error does not talk about the default",
   );
 });
 
-test("every authority's verdict is enforced; there is no observe mode", () => {
-  assert.equal(admissionFromEnv({ GAS_POLICY_AUTHORITY: "none" }).mode, "enforce");
-  assert.equal(admissionFromEnv({ GAS_POLICY_AUTHORITY: "amd", AXIS_POLICY }).mode, "enforce");
+test("every engine's verdict is enforced; there is no observe mode", () => {
+  assert.equal(admissionFromEnv({ GAS_POLICY_ENGINES: "none" }).mode, "enforce");
+  assert.equal(admissionFromEnv({ GAS_POLICY_ENGINES: "amd", AXIS_POLICY }).mode, "enforce");
 });
 
 test("ADMISSION_ENGINE and ADMISSION_MODE, set to anything, stop the connector", () => {
   for (const env of [{ ADMISSION_ENGINE: "amd" }, { ADMISSION_ENGINE: "" }, { ADMISSION_MODE: "observe" }, { ADMISSION_MODE: "enforce" }]) {
     assert.throws(
-      () => admissionFromEnv({ GAS_POLICY_AUTHORITY: "amd", AXIS_POLICY, ...env }),
-      (e) => new RegExp(`${Object.keys(env)[0]} is no longer read: GAS_POLICY_AUTHORITY`).test(e.message),
+      () => admissionFromEnv({ GAS_POLICY_ENGINES: "amd", AXIS_POLICY, ...env }),
+      (e) => new RegExp(`${Object.keys(env)[0]} is no longer read: GAS_POLICY_ENGINES`).test(e.message),
       JSON.stringify(env),
     );
   }
 });
 
-test("GAS_POLICY_AUTHORITY=amd with a built-in AXIS policy name refuses to start", () => {
-  assert.throws(() => admissionFromEnv({ GAS_POLICY_AUTHORITY: "amd", AXIS_POLICY: "coding-agent" }), /AXIS_POLICY/);
+test("GAS_POLICY_ENGINES=amd with a built-in AXIS policy name refuses to start", () => {
+  assert.throws(() => admissionFromEnv({ GAS_POLICY_ENGINES: "amd", AXIS_POLICY: "coding-agent" }), /AXIS_POLICY/);
 });
 
-test("the settings name the authorities the connector can run", () => {
-  assert.throws(() => admissionFromEnv({ GAS_POLICY_AUTHORITY: "cisco" }), /not one of defenseclaw, amd, none/);
+test("the settings name the engines the connector can run", () => {
+  assert.throws(() => admissionFromEnv({ GAS_POLICY_ENGINES: "cisco" }), /cisco is not one of defenseclaw, amd, none/);
   assert.throws(
-    () => admissionFromEnv({ GAS_POLICY_AUTHORITY: "amd", ADMISSION_RULES: "/no/rules.yaml", AXIS_POLICY }),
-    /could not load \/no\/rules.yaml/,
+    () => admissionFromEnv({ GAS_POLICY_ENGINES: "amd", ADMISSION_RULES: "/no/rules.yaml", AXIS_POLICY }),
+    /could not load from \/no\/rules.yaml/,
   );
-  const { name, engine: e, mode } = admissionFromEnv({ GAS_POLICY_AUTHORITY: "amd", AXIS_POLICY });
+  const { name, engine: e, mode } = admissionFromEnv({ GAS_POLICY_ENGINES: "amd", AXIS_POLICY });
   assert.equal(name, "amd");
   assert.equal(e.health().target, RULES);
   assert.equal(mode, "enforce");

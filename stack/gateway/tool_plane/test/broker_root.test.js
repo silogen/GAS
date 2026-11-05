@@ -12,9 +12,10 @@ import Database from "better-sqlite3";
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { handleRun } from "../run_handler.js";
-import { SqliteEventSink, buildSessionStart } from "../sqlite_events.js";
+import { SqliteEventSink, buildSessionEnd, buildSessionStart } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { commitLineageStart } from "../broker.js";
+import { mintTurnChild } from "../turn_lease.js";
 
 function identity(session, extra = {}) {
   return new SessionIdentity({
@@ -37,6 +38,27 @@ const okExec = async () => ({
 
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+test("a root minted for a kernel-named user records its uid; an asserted user's records none", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-root-kernel-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    const door = identity("sess-door", { AXIS_NEW_WORK: "1" });
+    door.bindKernelUser({ uid: 1001, user: "alice" });
+    const asserted = identity("sess-env");
+    assert.equal(commitLineageStart(sink, { identity: door, env: { AXIS_NEW_WORK: "1" } }).minted, true);
+    assert.equal(commitLineageStart(sink, { identity: asserted, env: { AXIS_NEW_WORK: "1" } }).minted, true);
+    sink.close();
+    const db = new Database(dbPath, { readonly: true });
+    const row = (id) => db.prepare("SELECT principal_user, principal_uid, principal_source FROM leases WHERE lease_id = ?").get(id);
+    assert.deepEqual({ ...row(door.lineage.lease_id) }, { principal_user: "alice", principal_uid: 1001, principal_source: "kernel" });
+    assert.deepEqual({ ...row(asserted.lineage.lease_id) }, { principal_user: "alice", principal_uid: null, principal_source: null });
+    db.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("omit lease_id: broker allocates a UUID v4 root", async () => {
   const dir = await mkdtemp(join(tmpdir(), "broker-root-mint-"));
@@ -313,6 +335,56 @@ test("session_start after bind materializes derived campaign_id on the event row
     sink.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session on a delegated lease names on its bookends the lease it was minted under, from the lease row", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-session-parent-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-TURN", op: LEASE_OP.mint, lease_id: "L-TURN", parent_lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-SUB", op: LEASE_OP.mint, lease_id: "L-SUB", parent_lease_id: "L-TURN" });
+    // A subagent session presents its lease; the parent it names is a claim.
+    const sub = identity("sess-sub", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir, AXIS_LEASE_ID: "L-SUB", AXIS_PARENT_LEASE_ID: "L-OTHER" });
+    assert.equal(commitLineageStart(sink, { identity: sub }).ok, true);
+    const start = buildSessionStart(sub, { platform: null });
+    assert.deepEqual([start.lease_id, start.parent_lease_id, start.campaign_id], ["L-SUB", "L-TURN", "L-ROOT"]);
+    assert.equal(buildSessionEnd(sub).parent_lease_id, "L-TURN");
+    const root = identity("sess-root", { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir, AXIS_LEASE_ID: "L-ROOT" });
+    assert.equal(commitLineageStart(sink, { identity: root }).ok, true);
+    assert.equal(buildSessionStart(root, { platform: null }).parent_lease_id, null);
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
+});
+
+test("a session's end row names the lease its start did, after a turn's lease rebinds the session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-session-end-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    sink.applyLeaseCommand({ command_id: "mint:L-ROOT", op: LEASE_OP.mint, lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-TURN", op: LEASE_OP.mint, lease_id: "L-TURN", parent_lease_id: "L-ROOT" });
+    sink.applyLeaseCommand({ command_id: "mint:L-SUB", op: LEASE_OP.mint, lease_id: "L-SUB", parent_lease_id: "L-TURN" });
+    const env = { AUDIT_DB: dbPath, AXIS_WORKSPACE: dir };
+    const classified = () => ({ envelope: "ReadOnly", approval: "allow", egress: [], category: "Investigation" });
+    for (const [session, lease, parent] of [["sess-root-turns", "L-ROOT", null], ["sess-sub-turns", "L-SUB", "L-TURN"]]) {
+      const id = identity(session, { ...env, AXIS_LEASE_ID: lease });
+      assert.equal(commitLineageStart(sink, { identity: id }).ok, true);
+      const start = buildSessionStart(id, { platform: null });
+      assert.equal(mintTurnChild({ sink, identity: id, turn: 1, env, envelopeSource: classified }).minted, true);
+      assert.notEqual(id.lineage.lease_id, lease, "the session acts on its turn's lease");
+      assert.equal(commitLineageStart(sink, { identity: id }).ok, true, "a later start returns the acting lease");
+      const end = buildSessionEnd(id);
+      assert.deepEqual([end.lease_id, end.parent_lease_id, end.campaign_id], [lease, parent, "L-ROOT"], session);
+      assert.deepEqual([start.lease_id, start.parent_lease_id], [end.lease_id, end.parent_lease_id], session);
+    }
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 

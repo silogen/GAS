@@ -1,0 +1,47 @@
+{
+  "comment": "L4Record bytes and heads (authority_log.js encodeRecord / recordHead). A verifier in any language must reproduce record_hex and head from the other fields.",
+  "vectors": [
+    {
+      "seq": 1,
+      "type": "mint",
+      "lease_id": "L101",
+      "parent_lease_id": null,
+      "epoch": 1,
+      "state": "ACTIVE",
+      "spec_id": null,
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "payload_sha256": "e03590283c2e2fcfb86229f69fb4d4282b36976e2bd6c91653ddd01b421ce9bb",
+      "payload": "{\"campaign_id\":\"L101\",\"code\":\"ok\",\"command_id\":\"mint:L101\",\"cred_ref\":null,\"egress\":null,\"envelope\":null,\"op\":\"mint\",\"policy_digest\":null}",
+      "record_hex": "4741534c3476310a0000000000000001000000046d696e74000000044c313031000100000000000000010100000006414354495645000000000000000000000000000000000000000000000000000000000000000000e03590283c2e2fcfb86229f69fb4d4282b36976e2bd6c91653ddd01b421ce9bb",
+      "head": "73b355fde42bace8231cbd6e26f4139c0139808ce88368157e5be4ce456d6996"
+    },
+    {
+      "seq": 2,
+      "type": "hop",
+      "lease_id": "L102",
+      "parent_lease_id": "L101",
+      "epoch": 1,
+      "state": "ACTIVE",
+      "spec_id": null,
+      "prev_hash": "73b355fde42bace8231cbd6e26f4139c0139808ce88368157e5be4ce456d6996",
+      "payload_sha256": "a19d93d858e4be008b10f9d18560c23621af464893b3922049b73ba998817299",
+      "payload": "{\"campaign_id\":\"L101\",\"code\":\"ok\",\"command_id\":\"mint:L102\",\"cred_ref\":null,\"egress\":null,\"envelope\":\"ExecuteLocal\",\"op\":\"mint\",\"policy_digest\":\"sha256:abababababababababababababababababababababababababababababababab\"}",
+      "record_hex": "4741534c3476310a000000000000000200000003686f70000000044c31303201000000044c31303101000000000000000101000000064143544956450073b355fde42bace8231cbd6e26f4139c0139808ce88368157e5be4ce456d6996a19d93d858e4be008b10f9d18560c23621af464893b3922049b73ba998817299",
+      "head": "aab6005edb6b410f847d9ad2a71a3df61537df38c706b20140fae82a8c2ff3fa"
+    },
+    {
+      "seq": 3,
+      "type": "revoke",
+      "lease_id": "L102",
+      "parent_lease_id": "L101",
+      "epoch": 1,
+      "state": "DRAINING",
+      "spec_id": null,
+      "prev_hash": "aab6005edb6b410f847d9ad2a71a3df61537df38c706b20140fae82a8c2ff3fa",
+      "payload_sha256": "c71cf3f75e646341bf8f2e4151fabaee8918dbe12efdde5909b7f05ff9307bd1",
+      "payload": "{\"campaign_id\":\"L101\",\"code\":\"ok\",\"command_id\":\"revoke:L102\",\"op\":\"revoke\"}",
+      "record_hex": "4741534c3476310a0000000000000003000000067265766f6b65000000044c31303201000000044c3130310100000000000000010100000008445241494e494e4700aab6005edb6b410f847d9ad2a71a3df61537df38c706b20140fae82a8c2ff3fac71cf3f75e646341bf8f2e4151fabaee8918dbe12efdde5909b7f05ff9307bd1",
+      "head": "f3390ef56b404bd74594fea933e171d08741431518c9123ec33a6d56c2babb5b"
+    }
+  ]
+}
