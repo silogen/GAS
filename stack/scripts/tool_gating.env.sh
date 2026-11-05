@@ -49,6 +49,15 @@ if [ "${GAS_FILE_TOOLS:-on}" != off ]; then
   unset _t
 fi
 
+# GAS_WEBSEARCH_KEY_FILE set: the gateway serves web_search wherever a catalog
+# row names a search provider (gateway/web_search.js); WebSearch stays disallowed.
+if [ -n "${GAS_WEBSEARCH_KEY_FILE:-}" ]; then
+  case ",$AXIS_ALLOWED_TOOLS," in
+    *,mcp__axis__web_search,*) ;;
+    *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_search" ;;
+  esac
+fi
+
 # Disallow every built-in that can touch the machine or spawn a subagent that
 # would bypass the connector, by its name and by each legacy name Claude Code
 # maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js). Claude Code

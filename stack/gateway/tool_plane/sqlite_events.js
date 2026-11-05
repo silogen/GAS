@@ -597,6 +597,14 @@ export function buildFetchEvent(identity, phase, record) {
   return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
 }
 
+/** axis.search.intent, written before a query leaves, and axis.search, how
+ *  the call ended, refused ones included (gateway/web_search.js). The query
+ *  redacted as a command is, with its digest; the results' links and the
+ *  digest of their text, never the text. */
+export function buildSearchEvent(identity, phase, record) {
+  return outsideEvent(phase === "intent" ? "axis.search.intent" : "axis.search", identity, "search", record);
+}
+
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
 
 /** axis.subagent.{start,end,refused}, on the delegating session at its turn's

@@ -88,7 +88,7 @@ import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "approve", "deny", "answer", "stop"]);
-const KINDS = new Set(["turn", "command", "web_fetch", "plan", "question", "packages"]);
+const KINDS = new Set(["turn", "command", "web_fetch", "search", "plan", "question", "packages"]);
 const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine"]);
 const MAX_PACKAGES = 500;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -510,6 +510,15 @@ export async function startApprover({
       ...(kind === "web_fetch"
         ? {
             url: str(a.url, FETCH_LIMITS.url_chars),
+            rule_ids: strs(a.rule_ids),
+            reason: str(a.reason, 200),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
+      ...(kind === "search"
+        ? {
+            query: str(a.query, 512),
+            provider: str(a.provider, 256),
             rule_ids: strs(a.rule_ids),
             reason: str(a.reason, 200),
             lease_id: str(a.lease_id, 64),

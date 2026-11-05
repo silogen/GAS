@@ -6,13 +6,15 @@ SPDX-License-Identifier: MIT
 
 # Planned routes: the registry hop, WebFetch, WebSearch and the service envelope
 
-WebFetch is built ([`gateway/web_fetch.js`](./gateway/web_fetch.js));
-the registry hop, WebSearch and the service envelope are not. It designs
-four routes that bring something into a session from outside it, and the
-change all four depend on: taint that lasts the work, not only the session.
-Each has its entry under
-[Planned routes](../THREAT_MODEL.md#planned-routes-not-built) in the threat
-model before any of it is built.
+WebFetch and WebSearch are built ([`gateway/web_fetch.js`](./gateway/web_fetch.js),
+[`gateway/web_search.js`](./gateway/web_search.js)); the registry hop and the
+service envelope are not. It designs four routes that bring something into a
+session from outside it, and the change all four depend on: taint that lasts
+the work, not only the session. Each has its entry in the threat model:
+WebFetch and WebSearch under
+[Threats and controls](../THREAT_MODEL.md#threats-and-controls), the others
+under [Planned routes](../THREAT_MODEL.md#planned-routes-not-built) before
+any of them is built.
 
 - **The registry hop** fetches packages on the host, by name and version,
   from registries the catalog names, and hands them to the session sandbox,
@@ -207,7 +209,7 @@ what it is, not by the site that serves it.
 | Not HTTPS, an IP address, credentials in the URL, a redirect off the allowlist | red | red | red: such a result is dropped |
 | A query of up to 400 characters, with no URL in it, to the search provider the catalog names | not this route | not this route | green or amber, by the row; amber in a tainted session, whatever the row says |
 | A search provider the catalog doesn't name | not this route | not this route | red: adding one is a catalog change, not an approval |
-| A longer query, or one with a URL in it | not this route | not this route | red |
+| A longer query, or one with a URL or a credential of a shape GAS knows in it | not this route | not this route | red |
 | A result: a title, a snippet and a URL, as text | not this route | not this route | green, and it taints, whatever site it comes from |
 | A provider's own answer or summary, a page's full text, an image | not this route | not this route | red |
 
@@ -236,8 +238,8 @@ this order:
 1. **The route's own refusals.** Anything red is refused before anyone is
    asked: a URL given to the hop; for WebFetch, a URL that isn't HTTPS, an IP
    address, or credentials in the URL; for WebSearch, a query longer than 400
-   characters or with a URL in it. No catalog row or approver can overrule
-   these.
+   characters, or with a URL or a credential of a shape GAS knows in it. No
+   catalog row or approver can overrule these.
 2. **The lease.** A live lease whose envelope allows the route. Taint narrows
    it here: in a tainted session, the hop takes only green entries from the
    pinned lockfile, WebFetch only trusted prefixes, and WebSearch treats
@@ -498,7 +500,8 @@ before it leaves, issue a receipt for it, and keep the search visible.
 - The query is free text in the model's words, a wider way out than a URL.
   It is capped at 400 characters. A query with a URL in it is red: a URL is
   WebFetch's to class, and a provider that fetched it would carry the query
-  to a site the attacker picked.
+  to a site the attacker picked. So is a query with a credential of a shape
+  GAS knows in it: it never leaves, whatever the data rules answer.
 - The consult's data rules run on it, and so does DefenseClaw's LLM judge.
   The rules catch known secret shapes; a codename, a customer's name or the
   name of an unreleased API needs the judge. An alert holds the query for
@@ -592,6 +595,43 @@ and the next push wait for the approver, and later sessions on the work
 start tainted until the approver clears it. That is what reading one page
 from a site that isn't trusted costs. WebSearch is for finding where to
 look, at the start of a task.
+
+### As built
+
+[`gateway/web_search.js`](./gateway/web_search.js) and
+[`shared/web_search.js`](./shared/web_search.js), where the design left room:
+
+- The tool is `web_search` on the gateway's `/mcp`. It is offered where a
+  catalog row names a provider and `GAS_WEBSEARCH_KEY_FILE` holds the key,
+  and Claude Code's launch then allows it. The model provider's own search
+  stays off the model path.
+- The catalog item is `{"audience": "search", "provider", "format",
+  "queries"}`, with optional `sites` and `limits`. `queries` is the green or
+  amber setting, `allow` or `require_approval`; the row's own `approval`
+  still decides whether its turn is held.
+- The check on the query is DefenseClaw's data rules on the inspect route,
+  as for an outside call's arguments; the LLM judge counts wherever
+  DefenseClaw runs it there. The policy engines that judge `run` are not
+  asked: they judge commands. A confirm holds the query for the approver.
+- The receipt is `axis.search.intent`, written before the query leaves, by
+  the broker when `GAS_BROKER_SOCKET` is set.
+- The approver gets a request of kind `search`, and `gas-approve list` shows
+  the query, redacted. Approving it approves that query and clears no taint.
+- A tainted session keeps its search item: `exceedsTaintCap` doesn't count
+  it, so the session's search turn is neither narrowed nor held, and each
+  query is held instead.
+- A query with a credential of a shape GAS knows in it (AWS, GitHub,
+  Anthropic, OpenAI and Slack keys, PEM private keys:
+  [`shared/credential_shapes.js`](./shared/credential_shapes.js)) is red,
+  refused before DefenseClaw is asked. On Halo, DefenseClaw's rules judged
+  a query carrying AWS's documented example key clean, so the check on what
+  leaves no longer rests on them alone.
+- Besides the design's rules on links, a link longer than 2,048 characters
+  is dropped: it carries text past the snippet's cap.
+- The first format is Brave's web search API; the stand-in provider in the
+  tests speaks it.
+- Not yet: WebFetch, so a result's link can't be read in the session, and a
+  live provider, which needs AMD's contract and key.
 
 ## The service envelope
 
