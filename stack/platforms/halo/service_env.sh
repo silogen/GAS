@@ -20,6 +20,16 @@ broker_owned(){
   esac
 }
 
+# --profile chooses GAS_PROFILE. A later --env line would override it, and
+# productionGuard would then treat the file as non-production and skip every
+# check. The installer refuses --env GAS_PROFILE=... for the same reason.
+reserved_env(){
+  case "${1%%=*}" in
+    GAS_PROFILE) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
 broker_env(){
@@ -46,6 +56,7 @@ broker_env(){
   echo "LEDGER_WITNESS_PUBKEY_FILE=$ETC/witness-key.pub.pem"
   echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+    reserved_env "$kv" && continue
     if broker_owned "$kv"; then echo "$kv"; fi
   done
 }
@@ -85,7 +96,10 @@ gateway_env(){
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
   [ "${PERSON:-0}" = 0 ] || echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"
-  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do echo "$kv"; done
+  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+    reserved_env "$kv" && continue
+    echo "$kv"
+  done
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

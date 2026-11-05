@@ -53,25 +53,10 @@ else say "Rust present"; fi
 cargo --version
 
 # --- AXIS (public, build from source) -------------------------------------
-if [ ! -d "$HALO_TOOLS/repos/axis/.git" ]; then
-  say "cloning $AXIS_REPO"
-  git clone --filter=blob:none "$AXIS_REPO" "$HALO_TOOLS/repos/axis"
-fi
-# Always (re)pin to AXIS_REF, even on reruns or when AXIS_REF is overridden, so the
-# working tree matches the pinned commit rather than whatever it happened to be on.
-( cd "$HALO_TOOLS/repos/axis" \
-  && git remote set-url origin "$AXIS_REPO" \
-  && { git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null || git fetch --filter=blob:none origin "$AXIS_REF"; } \
-  && git checkout --detach "$AXIS_REF" )
-# bin/.axis-ref records what the binaries were built from, so a build from
-# another repo or ref is rebuilt rather than kept.
-if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)" != "$AXIS_REPO $AXIS_REF" ]; then
-  say "building AXIS (cargo build --release; a few minutes)"
-  ( cd "$HALO_TOOLS/repos/axis" && cargo build --release -p axis-cli -p axis-daemon -p axis-sandbox --bins )
-  cp "$HALO_TOOLS/repos/axis/target/release/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$HALO_TOOLS/bin/"
-  chmod 755 "$HALO_TOOLS/bin/"*
-  echo "$AXIS_REPO $AXIS_REF" > "$HALO_TOOLS/bin/.axis-ref"
-else say "AXIS present ($($HALO_TOOLS/bin/axis --version 2>/dev/null))"; fi
+# axis_build.sh checks out AXIS_REF and rebuilds when bin/.axis-ref names
+# another repo or commit; it refuses a checkout with local changes.
+. "$HALO_DIR/axis_build.sh"
+axis_build || exit 1
 
 # --- axis-channel (SCM_RIGHTS mint + LD_PRELOAD) ---------------------------
 say "building axis-channel"
