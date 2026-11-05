@@ -6,8 +6,7 @@
 // the verdict envelope of DefenseClaw 0.8.x, including observe mode's
 // downgrade (action=allow, raw_action=block, would_block=true), its auth and
 // CSRF header requirements, and ways to fail; POST /api/v1/claude-code/hook
-// with 1.x's PreToolUse answer (rule_ids, findings, evaluation_id, and from
-// 1.0.6 the agent_identity_id and agent_instance_id it derived); and
+// with 1.x's PreToolUse answer (rule_ids, findings, evaluation_id); and
 // GET /health with the provenance block.
 //
 // It is deliberately worse than the real gateway in one respect: it echoes the
@@ -26,7 +25,6 @@
 // until a PostToolUse for the same tool_use_id says it ran, and only then does
 // a later PreToolUse running that file in the same session raise the chain.
 
-import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 
 const RULES = [
@@ -50,13 +48,6 @@ const EXECUTE = /(?:^|[;&|]\s*)(?:bash|sh|source)\s+(\S+)/;
 const RESULT_EVENTS = new Set(["PostToolUse", "PostToolUseFailure", "PermissionDenied"]);
 
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
-
-/** The agent identity the fake derives for every caller, and the instance id
- *  of a session under it: "agt-" and "ais-" with 16 hex digits, as
- *  DefenseClaw's are. */
-export const FAKE_AGENT_IDENTITY = "agt-3f9c0a1b2c3d4e5f";
-export const fakeInstanceId = (session) =>
-  `ais-${createHash("sha256").update(`${FAKE_AGENT_IDENTITY}\0${session}`).digest("hex").slice(0, 16)}`;
 
 /** What a hook event is judged on: the command, the prompt, or the result. */
 function hookText(body) {
@@ -179,10 +170,7 @@ export async function startFakeDefenseClaw({
           mode: gatewayMode,
           would_block: raw === "block",
           evaluation_id: `eval-${evaluations}`,
-          agent_identity_id: FAKE_AGENT_IDENTITY,
         };
-        // A hook with no session has no instance, and the field is omitted.
-        if (parsed?.session_id) answer.agent_instance_id = fakeInstanceId(parsed.session_id);
         if (hits.length) {
           answer.rule_ids = hits.map((h) => h.id);
           answer.findings = hits.map((h) => `${h.id}:${h.title}`);
