@@ -53,31 +53,10 @@ else say "Rust present"; fi
 cargo --version
 
 # --- AXIS (public, build from source) -------------------------------------
-if [ ! -d "$HALO_TOOLS/repos/axis/.git" ]; then
-  say "cloning $AXIS_REPO"
-  git clone --filter=blob:none "$AXIS_REPO" "$HALO_TOOLS/repos/axis"
-fi
-# Check out AXIS_REF on every run. A full SHA already present needs no fetch;
-# anything else (a branch such as main, a tag) is fetched, so reruns pick up new
-# commits. --tags keeps new release tags resolvable for install.sh --check.
-( cd "$HALO_TOOLS/repos/axis" \
-  && git remote set-url origin "$AXIS_REPO" \
-  && if [[ "$AXIS_REF" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${AXIS_REF}^{commit}" 2>/dev/null; then
-       git checkout --detach "$AXIS_REF"
-     else
-       git fetch --filter=blob:none --tags origin "$AXIS_REF" && git checkout --detach FETCH_HEAD
-     fi )
-AXIS_COMMIT="$(git -C "$HALO_TOOLS/repos/axis" rev-parse HEAD)"
-say "AXIS $AXIS_REF -> ${AXIS_COMMIT:0:12}"
-# bin/.axis-ref records the repo and commit the binaries were built from, so a
-# build from another repo or commit is rebuilt rather than kept.
-if [ ! -x "$HALO_TOOLS/bin/axis" ] || [ "$(cat "$HALO_TOOLS/bin/.axis-ref" 2>/dev/null)" != "$AXIS_REPO $AXIS_COMMIT" ]; then
-  say "building AXIS (cargo build --release; a few minutes)"
-  ( cd "$HALO_TOOLS/repos/axis" && cargo build --release -p axis-cli -p axis-daemon -p axis-sandbox --bins )
-  cp "$HALO_TOOLS/repos/axis/target/release/"{axis,axisd,axis-seccomp-launcher,axis-netns-helper} "$HALO_TOOLS/bin/"
-  chmod 755 "$HALO_TOOLS/bin/"*
-  echo "$AXIS_REPO $AXIS_COMMIT" > "$HALO_TOOLS/bin/.axis-ref"
-else say "AXIS present ($($HALO_TOOLS/bin/axis --version 2>/dev/null))"; fi
+# axis_build.sh checks out AXIS_REF and rebuilds when bin/.axis-ref names
+# another repo or commit; it refuses a checkout with local changes.
+. "$HALO_DIR/axis_build.sh"
+axis_build || exit 1
 
 # --- axis-channel (SCM_RIGHTS mint + LD_PRELOAD) ---------------------------
 say "building axis-channel"
