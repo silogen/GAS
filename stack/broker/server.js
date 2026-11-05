@@ -202,6 +202,8 @@ export async function startBroker({
         egress: Array.isArray(args.egress) ? args.egress : [],
         catalog: args.catalog && typeof args.catalog === "object" ? args.catalog : null,
         category: str(args.category),
+        subagent: args.subagent === true,
+        ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
         env: callEnv(env, args.env),
       }),
     }),

@@ -31,8 +31,11 @@ import { createHash } from "node:crypto";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
+// A subagent's answer is screened like a run result; a subagent that read
+// content that taints it taints the delegating session itself.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
+  "mcp__axis__delegate",
   "mcp__axis__session_info",
   "TodoWrite",
   "AskUserQuestion",
