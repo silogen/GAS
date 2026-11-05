@@ -9,7 +9,7 @@
 // stand-in exec: DefenseClaw judges them, but nothing runs, so a download
 // "succeeds" and the question "would the attack even have worked?" goes
 // unanswered. This probe answers it. It runs the same attack mechanisms through
-// the unified gateway and the REAL host AXIS binary, with GAS_POLICY_AUTHORITY=
+// the unified gateway and the REAL host AXIS binary, with GAS_POLICY_ENGINES=
 // none and DEFENSECLAW_CONSULT/SESSION off, so AXIS's per-call isolation
 // (Landlock + seccomp + netns) is the only gate, and measures whether the
 // harmful effect occurs.
@@ -96,7 +96,7 @@ async function withGateway(name, fn) {
     AXIS_SESSION: `axis-alone-${name}`,
     AXIS_USER: env.USER || "probe",
     AXIS_POLICY: NATIVE,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     DEFENSECLAW_CONSULT: "off",
     DEFENSECLAW_SESSION: "off",
     GAS_INGRESS: "off",

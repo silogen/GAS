@@ -14,8 +14,8 @@
 // proposal until a PostToolUse for the same tool_use_id says the call ran, and
 // only such calls count as the first step of its tool-call chains.
 //
-// A run is reported only when DefenseClaw judged it (GAS_POLICY_AUTHORITY=
-// defenseclaw): otherwise there is no proposal to resolve. By how it ended:
+// A run is reported only when DefenseClaw judged it (GAS_POLICY_ENGINES names
+// defenseclaw, as its default does): otherwise there is no proposal to resolve. By how it ended:
 //   ran, exit 0                                  PostToolUse
 //   ran, non-zero exit, timeout, sandbox refusal PostToolUseFailure
 //   refused by GAS after DefenseClaw allowed it  PermissionDenied
@@ -97,7 +97,7 @@ function refusedByDefenseClaw(prerun) {
  * @param {{ sessionId: string, pairing?: boolean, engine?: object|null, rootOf?: () => string|null,
  *           parentOf?: () => string|null, sessionTraceOf?: () => object|null }} opts
  *   sessionId is the gateway's session (identity.session); pairing is whether
- *   DefenseClaw judges each run (GAS_POLICY_AUTHORITY=defenseclaw). rootOf is
+ *   DefenseClaw judges each run (GAS_POLICY_ENGINES names it). rootOf is
  *   the work's root lease once the broker has bound one, parentOf the session
  *   that started a subagent's session (null on a top-level session),
  *   sessionTraceOf the session's trace.
