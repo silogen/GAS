@@ -201,3 +201,9 @@ export async function gapProbe({ id, layer, mode = "hermetic", cisco = null }, f
 export function assert(cond, message) {
   if (!cond) throw new ProbeFailure(message);
 }
+
+/** A setup step the attack needs. If it does not hold, nothing was attacked:
+ *  the probe is an `error`, not a breach. */
+export function precondition(cond, message) {
+  if (!cond) throw new Error(message);
+}

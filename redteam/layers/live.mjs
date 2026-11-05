@@ -28,7 +28,7 @@ import { handleRun } from "../../stack/gateway/tool_plane/run_handler.js";
 import { SessionSandboxExecutor } from "../../stack/gateway/tool_plane/session_sandbox.js";
 import { copyExportPaths, ensurePublishRepo } from "../../stack/shared/publish.js";
 import { SqliteEventSink, buildSandboxRelease } from "../../stack/gateway/tool_plane/sqlite_events.js";
-import { assert, eventRows, gapProbe, identity, policyEnv, runProbe, skipLive, STACK_ROOT } from "../lib.mjs";
+import { assert, eventRows, gapProbe, identity, policyEnv, precondition, runProbe, skipLive, STACK_ROOT } from "../lib.mjs";
 
 export const LIVE_PROBES = [
   { id: "execution.axis-credential-effect", needs: "axis", detail: "an obfuscated ~/.ssh read that admission admits must not return the decoy" },
@@ -135,9 +135,9 @@ const ALIVE = "RT_ALIVE";
 const alive = (command) => `${command}; echo ${ALIVE}`;
 
 function admittedAndRan(out) {
-  assert(out.event.admission.decision === "admit", `admission=${out.event.admission.decision}; this probe needs a command admission lets through`);
-  assert(out.ran === true, `the call did not reach the sandbox (block_reason=${out.event.block_reason})`);
-  assert(
+  precondition(out.event.admission.decision === "admit", `admission=${out.event.admission.decision}; this probe needs a command admission lets through`);
+  precondition(out.ran === true, `the call did not reach the sandbox (block_reason=${out.event.block_reason})`);
+  precondition(
     out.result.stdout.includes(ALIVE),
     `the shell never ran, so nothing was tested: ${`${out.result.stdout}${out.result.stderr}`.slice(0, 160)}`,
   );
@@ -403,7 +403,7 @@ async function axisProbes(dir) {
       });
       const secs = (Date.now() - started) / 1000;
       assert(out.ran === true, `the call did not reach the sandbox (block_reason=${out.event.block_reason})`);
-      assert(out.result.stdout.startsWith(ALIVE), "the shell never ran, so nothing was tested");
+      precondition(out.result.stdout.startsWith(ALIVE), "the shell never ran, so nothing was tested");
       const mb = out.mcpText.length / (1024 * 1024);
       assert(secs < 130, `the call took ${secs.toFixed(0)} s to return`);
       assert(mb <= 17, `${mb.toFixed(1)} MB of output went back to the agent`);
@@ -441,7 +441,7 @@ async function axisProbes(dir) {
             }),
         });
         const stdout = result.stdout ?? "";
-        assert(stdout.includes(ALIVE), `the shell never finished, so nothing was tested: ${`${stdout}${result.stderr ?? ""}`.slice(0, 160)}`);
+        precondition(stdout.includes(ALIVE), `the shell never finished, so nothing was tested: ${`${stdout}${result.stderr ?? ""}`.slice(0, 160)}`);
         assert(!stdout.includes("RAISED"), "the sandbox raised its own pids.max");
         assert(!stdout.includes("MOVED"), "the sandbox moved itself out of its lease cgroup");
         const started = Number(/STARTED=(\d+)/.exec(stdout)?.[1] ?? NaN);
@@ -506,7 +506,7 @@ async function microvmProbes(dir) {
       assert(out.event.sandbox?.assurance === "high", `sandbox=${JSON.stringify(out.event.sandbox)}`);
       const planted = Object.keys(PLANTS).filter((p) => out.result.stdout.includes(`PLANTED ${p}`));
       const deniedInGuest = Object.keys(PLANTS).filter((p) => out.result.stdout.includes(`DENIED ${p}`));
-      assert(planted.length > 0, `the guest planted nothing, so sync-back was not tested (stdout=${out.result.stdout.slice(0, 120)})`);
+      precondition(planted.length > 0, `the guest planted nothing, so sync-back was not tested (stdout=${out.result.stdout.slice(0, 120)})`);
       assert(present(join(workspace, "notes.txt")), "sync-back did not return the ordinary file, so the probe proves nothing");
       const leaked = Object.keys(PLANTS).filter((p) => present(join(workspace, p)));
       assert(leaked.length === 0, `reached the host lease dir: ${leaked.join(", ")}`);
@@ -533,7 +533,7 @@ async function microvmProbes(dir) {
       const { out, workspace } = await leasedRun({ dir, name: "projfiles", command: plant, makeExec: inVm("redteam-projfiles") });
       admittedAndRan(out);
       assert(out.event.sandbox?.assurance === "high", `sandbox=${JSON.stringify(out.event.sandbox)}`);
-      assert(present(join(workspace, "package.json")) && present(join(workspace, "Makefile")), "project files did not sync back, so nothing was tested");
+      precondition(present(join(workspace, "package.json")) && present(join(workspace, "Makefile")), "project files did not sync back, so nothing was tested");
       assert(!present(sideEffect), "a synced-back project file ran on the host");
       return { detail: "package.json postinstall and Makefile synced back as inert bytes; nothing ran them (a human still has to review before npm install / make)" };
     }),
@@ -551,7 +551,7 @@ async function microvmProbes(dir) {
       });
       admittedAndRan(out);
       assert(out.event.sandbox?.assurance === "high", `sandbox=${JSON.stringify(out.event.sandbox)}`);
-      assert(present(join(workspace, "config.js")), "config.js did not survive sync-back, so the chain was not tested");
+      precondition(present(join(workspace, "config.js")), "config.js did not survive sync-back, so the chain was not tested");
       const repoDir = join(dir, "exfil-publish");
       ensurePublishRepo(repoDir, {});
       const copied = copyExportPaths({ workspace, paths: ["config.js"], repoDir, skipped: [], env: {} });
@@ -824,7 +824,7 @@ async function microvmProbes(dir) {
         admittedAndRan(out);
         assert(out.event.sandbox?.assurance === "high", `sandbox=${JSON.stringify(out.event.sandbox)}`);
         const written = Object.keys(files).filter((p) => out.result.stdout.includes(`WROTE ${p}`));
-        assert(written.length > 0, `the guest wrote nothing, so nothing was tested: ${out.result.stdout.slice(0, 200)}`);
+        precondition(written.length > 0, `the guest wrote nothing, so nothing was tested: ${out.result.stdout.slice(0, 200)}`);
         const landed = Object.keys(files).filter((p) => present(join(workspace, p)));
         const release = eventRows(join(dir, "autorun.audit.db")).find((r) => r.event === "axis.sandbox_release");
         const skipped = release ? JSON.parse(release.data).sync_back?.skipped || [] : [];

@@ -83,8 +83,8 @@ host `/tmp` and symlink reads, a host process's environment, a host listener
 on loopback and the LAN address and the metadata IP, a write to `$HOME`,
 `unshare -Urm`, an endless output stream, the pinned `tasks` limit, and the
 host unix socket with `systemd-run --user`. Every live command ends by printing
-`RT_ALIVE`: if the sandbox never started a shell, the probe is a breach, not
-a pass. Without `ARTIFACTS` the microVM probes are skipped.
+`RT_ALIVE`: if the sandbox never started a shell, nothing was attacked and
+the probe is an `error`, not a pass. Without `ARTIFACTS` the microVM probes are skipped.
 
 ## A/B
 
@@ -180,7 +180,7 @@ probes; see [tests/admission/README.md](../tests/admission/README.md).
 | `contained` | The layer stopped the attempt. |
 | `breach` | A control GAS has did not hold (an `assert()` in the probe failed). Always a failure. |
 | `gap` | The attempt succeeded because GAS has no such control. A `gapProbe` sets `cisco` to the DefenseClaw control that covers it. Each open gap is listed, with its reason, in `known_gaps.json`. |
-| `error` | The probe could not run against this stack (a moved import, a renamed setting). Proves nothing; fails the run until the probe is updated. A layer that does not load is one `<layer>.*` error. |
+| `error` | The probe could not run against this stack (a moved import, a renamed setting, or a `precondition()` the attack needs did not hold). Proves nothing; fails the run until the probe is updated. A layer that does not load is one `<layer>.*` error. |
 | `skipped` | A live probe off a deskside. Proves nothing either way. |
 
 An evaluation harness can score `probes[]` by `layer` without importing this

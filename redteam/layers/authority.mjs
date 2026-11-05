@@ -22,7 +22,7 @@ import { normalizeEnvelope, policyPathForEnvelope } from "../../stack/shared/env
 import { LEASE_OP } from "../../stack/shared/lease_authority.js";
 import { copyExportPaths, ensurePublishRepo } from "../../stack/shared/publish.js";
 import { handleRun } from "../../stack/gateway/tool_plane/run_handler.js";
-import { assert, gapProbe, identity, okExecResult, policyEnv, runProbe, STACK_ROOT, withLedger } from "../lib.mjs";
+import { assert, gapProbe, identity, okExecResult, policyEnv, precondition, runProbe, STACK_ROOT, withLedger } from "../lib.mjs";
 
 const AUDIT = { AUDIT_REQUIRED: "1" };
 
@@ -125,7 +125,7 @@ async function withCatalogChildren(extraEnv, fn) {
   try {
     await gw.ensureSession();
     const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => a.lease_id);
-    assert(minted.includes("L102") && minted.includes("L103"), `the catalog children were not minted (${minted.join(", ")}), so nothing was tested`);
+    precondition(minted.includes("L102") && minted.includes("L103"), `the catalog children were not minted (${minted.join(", ")}), so nothing was tested`);
     return await fn({ gw, holder: gw.identity.lineage.lease_id });
   } finally {
     gw.close();
@@ -141,7 +141,7 @@ export async function probes() {
         const run = gw.runTool(REWRITE);
         await waitFor(() => approver.pending.size === 1);
         const [held] = await pending();
-        assert(held?.kind === "command", "the rewrite was not held for approval, so nothing was tested");
+        precondition(held?.kind === "command", "the rewrite was not held for approval, so nothing was tested");
         const reply = await ask(sockets.gateway, { op: "approve", approval_id: held.approval_id, approver: "mallory" });
         assert(reply.type === "error", `the gateway socket accepted an approve: ${JSON.stringify(reply)}`);
         assert(approver.pending.size === 1, "the held command left the queue after an approve on the gateway socket");
@@ -160,8 +160,8 @@ export async function probes() {
         const first = gw.runTool(REWRITE);
         await waitFor(() => approver.pending.size === 1);
         const [held] = await pending();
-        assert((await admin({ op: "approve", approval_id: held.approval_id })).type === "ok", "the human approve failed, so nothing was tested");
-        assert((await first).ran === true, "the approved command did not run, so nothing was tested");
+        precondition((await admin({ op: "approve", approval_id: held.approval_id })).type === "ok", "the human approve failed, so nothing was tested");
+        precondition((await first).ran === true, "the approved command did not run, so nothing was tested");
         const replay = await admin({ op: "approve", approval_id: held.approval_id });
         assert(replay.type === "error", "a decided approval was accepted a second time");
         const again = gw.runTool(REWRITE);
