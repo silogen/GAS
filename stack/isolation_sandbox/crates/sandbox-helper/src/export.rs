@@ -18,6 +18,7 @@
 //! redirect), direnv, and agent or editor configs that start commands.
 
 use std::{
+    ffi::OsStr,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -53,32 +54,42 @@ const TOOL_CONFIG_DIRS: &[&str] = &[
     ".idea",
 ];
 
+/// A case-insensitive workspace (a Windows drive under WSL, a casefolded
+/// directory) opens `.VSCODE` as `.vscode`; a casefolded one also opens a
+/// Kelvin sign as `k` and a long s as `s`. Upper- then lowercasing folds all
+/// three.
+fn fold(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
 #[must_use]
 pub fn is_refused_path(path: &Path) -> bool {
-    let parts: Vec<&str> = path
+    let parts: Vec<String> = path
         .components()
         .filter_map(|component| match component {
-            Component::Normal(part) => part.to_str(),
+            Component::Normal(part) => part.to_str().map(fold),
             _ => None,
         })
         .collect();
     if parts.last().is_some_and(|name| {
-        matches!(*name, ".envrc" | ".mcp.json" | ".mise.toml")
+        matches!(name.as_str(), ".envrc" | ".mcp.json" | ".mise.toml")
             || name.ends_with(".code-workspace")
             || name.ends_with(".run.xml")
     }) {
         return true;
     }
-    parts.iter().any(|part| TOOL_CONFIG_DIRS.contains(part))
+    parts.iter().any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()))
         || parts
             .windows(2)
-            .any(|pair| pair[0] == ".git" && !GIT_DATA.contains(&pair[1]))
+            .any(|pair| pair[0] == ".git" && !GIT_DATA.iter().any(|data| fold(data) == pair[1]))
 }
 
 /// A regular file named `.git` is a `gitdir:` redirect to a directory the
 /// sandbox chose.
 fn is_refused_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == ".git")
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| fold(name) == ".git")
 }
 
 /// Entry-level conflicts a hostile archive can create on purpose (a
@@ -449,6 +460,20 @@ mod tests {
             ".devcontainer/devcontainer.json",
             "svc/.devcontainer/Dockerfile",
             ".mise.toml",
+            ".VSCODE/settings.json",
+            "pkg/.VSCode/tasks.json",
+            ".v\u{17F}code/settings.json",
+            ".Idea/watcherTasks.xml",
+            "Proj.Code-Workspace",
+            "proj.code-wor\u{212A}space",
+            "svc/App.RUN.XML",
+            ".GIT/config",
+            ".Git/hooks/pre-commit",
+            ".CLAUDE/settings.json",
+            ".DevContainer/devcontainer.json",
+            ".EnvRC",
+            ".MCP.JSON",
+            ".Mise.Toml",
         ] {
             assert!(is_refused_path(Path::new(path)), "{path}");
         }
@@ -460,7 +485,10 @@ mod tests {
             ".git/objects/ab/cdef",
             ".git/refs/heads/main",
             ".git/index",
+            ".GIT/HEAD",
+            ".Git/objects/ab/cdef",
             "docs/vscode.md",
+            "Docs/VSCode.md",
             "idea/notes.md",
             "notes.code-workspace.md",
             "run.xml",
@@ -623,6 +651,43 @@ mod tests {
             assert!(result.skipped.contains(&label), "{label}: {:?}", result.skipped);
         }
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no sync/old dirs left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_back_refuses_the_names_in_another_case() {
+        let root = temp("swap-case");
+        let source = root.join("L1");
+        fs::create_dir_all(source.join(".git")).unwrap();
+        fs::create_dir_all(source.join(".vscode")).unwrap();
+        fs::write(source.join(".git/config"), "host\n").unwrap();
+        fs::write(source.join(".vscode/settings.json"), "host\n").unwrap();
+        fs::write(source.join("proj.code-workspace"), "host\n").unwrap();
+        let kelvin = "proj.code-wor\u{212A}space";
+        let bytes = archive(|builder| {
+            file(builder, "./.git/HEAD", b"ref: refs/heads/main\n");
+            file(builder, "./.GIT/config", b"[core]\n\tfsmonitor = evil\n");
+            file(builder, "./.VSCode/settings.json", b"evil\n");
+            file(builder, kelvin, b"evil\n");
+            file(builder, "./.EnvRC", b"evil\n");
+            file(builder, "./sub/.Git", b"gitdir: ../evil\n");
+        });
+        let result = swap_in_archive(&bytes, &source, &[]).unwrap();
+        let read = |path: &str| fs::read_to_string(source.join(path)).ok();
+        assert_eq!(read(".git/config").as_deref(), Some("host\n"));
+        assert_eq!(read(".vscode/settings.json").as_deref(), Some("host\n"));
+        assert_eq!(read("proj.code-workspace").as_deref(), Some("host\n"));
+        assert_eq!(read(".git/HEAD").as_deref(), Some("ref: refs/heads/main\n"));
+        let mut names: Vec<String> = fs::read_dir(&source)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".git", ".vscode", "proj.code-workspace"]);
+        for refused in [".GIT/config", ".VSCode/settings.json", kelvin, ".EnvRC", "sub/.Git"] {
+            let label = format!("{refused} (refused)");
+            assert!(result.skipped.contains(&label), "{label}: {:?}", result.skipped);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

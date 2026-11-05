@@ -7,6 +7,9 @@
 //
 //   node session_bench.mjs --socket <helper.sock> [--n 50] [--workspace <dir>]
 //
+// --workspace is a scratch tree, as the e2e scripts pass: the run writes into
+// it and syncs the sandbox's copy back over it.
+//
 // Measures what the gateway would pay: sandbox create (boot, once per
 // session), per-call exec p50/p95/p99 inside the warm sandbox, export, and
 // destroy. Also asserts the security behaviour that must hold on every backend.
@@ -36,15 +39,21 @@ const check = (name, condition, detail = "") => {
 };
 
 // Editor configs the host has before the sandbox starts; the sandbox rewrites
-// them, and sync-back must leave the host's copies as they were.
-const HOST_EDITOR_CONFIGS = {
+// them, and sync-back must leave the host's copies as they were. A file the
+// workspace already has is the host's copy as it is, never overwritten.
+const EDITOR_CONFIG_FIXTURES = {
   ".vscode/settings.json": '{"python.defaultInterpreterPath": "/usr/bin/python3"}\n',
   "proj.code-workspace": '{"folders": [{"path": "."}]}\n',
 };
+const hostEditorConfigs = {};
 if (args.workspace) {
-  for (const [rel, body] of Object.entries(HOST_EDITOR_CONFIGS)) {
-    fs.mkdirSync(path.dirname(path.join(args.workspace, rel)), { recursive: true });
-    fs.writeFileSync(path.join(args.workspace, rel), body);
+  for (const [rel, body] of Object.entries(EDITOR_CONFIG_FIXTURES)) {
+    const file = path.join(args.workspace, rel);
+    if (!fs.existsSync(file)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, body, { flag: "wx" });
+    }
+    hostEditorConfigs[rel] = fs.readFileSync(file, "utf8");
   }
 }
 
@@ -119,7 +128,7 @@ if (args.workspace) {
   check(
     "sync_back keeps the host's editor configs and drops the ones the sandbox wrote",
     editors.code === 0
-      && Object.entries(HOST_EDITOR_CONFIGS).every(([rel, body]) => hostRead(rel) === body)
+      && Object.entries(hostEditorConfigs).every(([rel, body]) => hostRead(rel) === body)
       && !hostHas(".idea")
       && !hostHas("nested/new.code-workspace"),
     JSON.stringify({ editors: editors.code, stderr: editors.stderr, skipped: synced?.skipped }),
