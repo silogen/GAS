@@ -179,7 +179,7 @@ function secretFile(io, path, uid, what, out) {
   const st = io.lstat(real);
   if (!st) return out.add(`${what}: ${real} is missing`);
   if (st.uid !== 0 && st.uid !== uid) out.add(`${what}: ${real} is owned by uid ${st.uid}`);
-  if (st.mode & 0o027) out.add(`${what}: ${real} is open to others or group-writable (${octal(st.mode)})`);
+  if (st.mode & 0o077) out.add(`${what}: ${real} is open to group or others (${octal(st.mode)})`);
 }
 
 /** The ledger at `db`, its WAL and its directory belong to this account alone. */
