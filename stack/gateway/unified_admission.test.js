@@ -112,6 +112,8 @@ test("unified gateway: with no GAS_POLICY_ENGINES, DefenseClaw and the AMD rules
       assert.equal(e.mode, "enforce");
       assert.deepEqual(e.rule_ids, ["CMD-PIPE-CURL", "AMD-EXEC-PIPE"]);
       assert.deepEqual(e.engines.map((m) => [m.name, m.verdict]), [["defenseclaw", "refuse"], ["amd-rules", "refuse"]]);
+      assert.equal(e.agent_identity_id, FAKE_AGENT_IDENTITY, "DefenseClaw's agent id on the combined block, where §16.1 joins it");
+      assert.match(e.agent_instance_id, /^ais-[0-9a-f]{16}$/);
       assert.equal(dc.requests.length, 1);
       const { cwd } = dc.requests[0].body;
       assert.ok(isAbsolute(cwd) && statSync(cwd).isDirectory(), `DefenseClaw was asked with cwd ${cwd}`);

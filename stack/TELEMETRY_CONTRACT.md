@@ -802,9 +802,9 @@ once and enforces the stricter verdict: either engine's refusal refuses the
 call, either's hold holds it, and the call is admitted only when both admit
 it. An engine with no answer refuses the call (`guard_unavailable`) unless the
 other refused it. The combined block's `rule_ids` are both engines', in
-order; its `severity` is the higher; `evaluation_id` is DefenseClaw's; and
-its `policy_digest` is the SHA-256 of both engines' digests, null when either
-cannot name its policy. `none`, for tests, leaves the broker and AXIS as the
+order; its `severity` is the higher; `evaluation_id`, `agent_identity_id`
+and `agent_instance_id` are DefenseClaw's; and its `policy_digest` is the
+SHA-256 of both engines' digests, null when either cannot name its policy. `none`, for tests, leaves the broker and AXIS as the
 gates and records no `admission.engine`. Whatever the engines, the lease
 checks and their precedence above are the connector's own.
 `GAS_POLICY_AUTHORITY`, which named a single engine, stops the connector when
