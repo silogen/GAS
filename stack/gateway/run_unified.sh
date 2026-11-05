@@ -72,7 +72,15 @@
 #   GAS_MCP_LAUNCHER_SOCKET / GAS_MCP_LAUNCHER_TOKEN_FILE   the outside MCP launcher
 #                                          (root; platforms/halo/install_mcp_launcher.sh)
 #   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
-#                                          tool the gateway does not serve
+#                                          tool the gateway does not serve.
+#                                          strip-all: only the gateway's tools and the
+#                                          harness's bookkeeping; no provider-side tool
+#                                          or field, and only safe headers to the
+#                                          frontier. refuse: also stop the session's
+#                                          model calls at the first call to a tool not
+#                                          offered (D0)
+#   GAS_FRONTIER_BETAS    (unset)          under strip-all or refuse: only these
+#                                          anthropic-beta values to the frontier
 #   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
 #   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
 #                                          platforms/halo/install_approver.sh). Unset: held
