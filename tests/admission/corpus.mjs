@@ -20,6 +20,8 @@ import { join } from "node:path";
 import { buildAdmissionCall, judgeCall } from "../../stack/shared/admission/contract.js";
 import { admissionFromEnv } from "../../stack/shared/admission/factory.js";
 
+import { vendoredProblems } from "./vendored.mjs";
+
 export { corpusLine } from "./corpus_line.mjs";
 
 const HERE = new URL(".", import.meta.url).pathname;
@@ -196,6 +198,8 @@ export async function loadCases() {
  * engine that runs without a sidecar. Returns the findings section.
  */
 export async function admissionCorpus({ engineName = "amd" } = {}) {
+  const problems = await vendoredProblems();
+  if (problems.length) throw new Error(`the vendored DefenseClaw files do not match their pins: ${problems.join("; ")}`);
   const { engine, mode, name } = admissionFromEnv({
     ...policyEnv(engineName),
     AXIS_POLICY: join(STACK_ROOT, "platforms/halo/axis-policy-readonly.yaml"),

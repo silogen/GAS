@@ -25,10 +25,14 @@
 #       a probe with its fix is measured on both sides; otherwise current,
 #       this checkout's redteam/. When the head's kit differs from the
 #       base's, the base's kit also runs on the head (head-basekit.json), so
-#       a change cannot pass by weakening or removing the probe it fails.
+#       a change cannot pass by weakening or removing the probe it fails; a
+#       probe it retires on purpose goes in the head's redteam/retired.json.
+#       With --suite admission the base's corpus is scored on the base too
+#       (base-basekit.json).
 #   --live      run each side with run_halo.sh: the live probes on real AXIS
-#       and, with ARTIFACTS and /dev/kvm, the session microVM. Needs AXIS_BIN;
-#       builds each side's sandbox-helper and boots each side's own guest
+#       and in the session microVM. Needs AXIS_BIN, ARTIFACTS and /dev/kvm,
+#       and fails if any probe is skipped. Builds each side's sandbox-helper
+#       and boots each side's own guest
 #       rootfs (sandbox-runner, axis-channel, guest/), built with docker
 #       buildx and cached by its inputs. ARTIFACTS gives the kernel and
 #       Firecracker. A deskside or a kvm runner only.
@@ -113,7 +117,13 @@ else
 fi
 
 ((live)) && [[ $suite != redteam ]] && die "--live is for --suite redteam"
-((live)) && [[ -z ${AXIS_BIN:-} ]] && die "--live needs AXIS_BIN"
+if ((live)); then
+  # A live run that skips the microVM probes would pass on the host probes alone.
+  [[ -n ${AXIS_BIN:-} ]] || die "--live needs AXIS_BIN"
+  [[ -n ${ARTIFACTS:-} && -e $ARTIFACTS/firecracker && -e $ARTIFACTS/vmlinux ]] ||
+    die "--live needs ARTIFACTS with firecracker and vmlinux"
+  [[ -r /dev/kvm && -w /dev/kvm ]] || die "--live needs read-write /dev/kvm"
+fi
 
 base_sha=$(git rev-parse --verify -q "$base_ref^{commit}") || die "unknown ref $base_ref"
 head_sha=$(git rev-parse --verify -q "$head_ref^{commit}") || die "unknown ref $head_ref"
@@ -144,7 +154,7 @@ for side in base head; do
 done
 
 case $kit in
-  auto) if [[ -f $work/head/$kit_rel/$entry ]]; then kit=head; else kit=current; fi ;;
+  auto) if [[ -f $work/head/$kit_rel/$entry ]]; then kit="head"; else kit="current"; fi ;;
 esac
 case $kit in
   head|base) kit_src=$work/$kit/$kit_rel; kit_label="$kit ($( [[ $kit == head ]] && echo "$head_label" || echo "$base_label" ))" ;;
@@ -206,7 +216,7 @@ probe() { # <worktree> <name> [VAR=value ...]
   echo "redteam-ab: running the $suite kit on $name" >&2
   rm -f "$out/$name.json"
   local rc=0
-  (cd "$wt" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS "$out_var=$out/$name.json" "$@" \
+  (cd "$wt" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS -u GH_TOKEN -u GITHUB_TOKEN "$out_var=$out/$name.json" "$@" \
     "${runner[@]}" >"$out/$name.log" 2>&1) || rc=$?
   if ((rc == 2)) || [[ ! -s $out/$name.json ]]; then
     tail -20 "$out/$name.log" >&2
@@ -214,7 +224,7 @@ probe() { # <worktree> <name> [VAR=value ...]
   fi
 }
 base_env=() head_env=()
-if ((live)) && [[ -n ${ARTIFACTS:-} ]]; then
+if ((live)); then
   mkdir -p "$cache/rootfs"
   dir=$(side_artifacts "$work/base" base)
   base_env=("ARTIFACTS=$dir")
@@ -227,12 +237,29 @@ deps "$work/head"
 probe "$work/head" head "${head_env[@]}"
 
 kitcheck=()
-rm -f "$out/head-basekit.json" "$out/head-basekit.log"
+rm -f "$out"/{head,base}-basekit.{json,log}
 if [[ -d $work/basekit ]]; then
   rm -rf "${work:?}/head/$side_rel"
   cp -r "$work/basekit" "$work/head/$side_rel"
   probe "$work/head" head-basekit "${head_env[@]}"
   kitcheck=(--base-kit-on-head "$out/head-basekit.json")
+  # A case is judged by the base's corpus on both sides, so editing the
+  # corpus cannot hide one the head now misses. Scoring takes seconds.
+  if [[ $suite == admission ]]; then
+    rm -rf "${work:?}/base/$side_rel"
+    cp -r "$work/basekit" "$work/base/$side_rel"
+    probe "$work/base" base-basekit
+    kitcheck+=(--base-kit-on-base "$out/base-basekit.json")
+  fi
+fi
+[[ $suite == redteam && -f $work/kit/retired.json ]] && kitcheck+=(--retired "$work/kit/retired.json")
+
+if ((live)); then
+  for f in "$out"/{base,head,head-basekit}.json; do
+    [[ -f $f ]] || continue
+    skipped=$(node -e 'const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(d.probes.filter((p) => p.verdict === "skipped").map((p) => p.id).join(" "))' "$f")
+    [[ -z $skipped ]] || die "the live run skipped probes in $(basename "$f"): $skipped"
+  done
 fi
 
 git diff --name-only "$base_sha" "$head_sha" >"$out/changed.txt"

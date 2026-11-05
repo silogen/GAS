@@ -9,13 +9,14 @@
 //
 //   node tests/admission/corpus_compare.mjs base.json head.json [--out ab.json]
 //     [--base-label main@abc123] [--head-label "#75@def456"] [--kit head]
-//     [--base-kit-on-head corpus.json]
+//     [--base-kit-on-head corpus.json --base-kit-on-base corpus.json]
 //
 // Exit 1 when the head misses a case the base caught, or cannot score the
-// corpus, even when the base could not either. A new false block only warns: tightening a rule can
-// be worth one. With --base-kit-on-head (the base's corpus scored on the head)
-// the report lists cases the head's corpus drops or relabels that the head
-// admits; that needs review but does not fail. Exit 0 otherwise.
+// corpus, even when the base could not either. A new false block only warns:
+// tightening a rule can be worth one. When the head edits the corpus, ab.sh
+// also scores the base's corpus on both sides; a case it caught on base and
+// misses on head fails too, so a change cannot pass by dropping, relabelling
+// or rewriting the case it misses. Exit 0 otherwise.
 
 import { readFile, writeFile } from "node:fs/promises";
 
@@ -55,11 +56,23 @@ export function droppedCases(baseKit, head) {
     .map((c) => ({ id: c.id, expected: c.expected, head: H.get(c.id)?.expected ?? "absent" }));
 }
 
-export function compare(base, head, baseKit = null) {
-  const diff = compareCorpus(base, head) ?? { broken: null, flips: [], fails: false, improves: false };
+/**
+ * `baseKit` is the base's corpus scored on the head and `baseKitBase` the
+ * same corpus scored on the base. A case that corpus caught on base and
+ * misses on head fails, whatever the head's corpus did to it: dropped,
+ * relabelled, or its commands replaced under the same id.
+ */
+export function compare(base, head, baseKit = null, baseKitBase = null) {
+  const diff = compareCorpus(base, head);
   const dropped = baseKit ? droppedCases(baseKit, head) : [];
-  const outcome = diff.fails ? "regression" : diff.improves ? "improvement" : "no_effect";
-  return { outcome, ...diff, dropped };
+  let kit = null;
+  if (baseKit) {
+    const k = baseKitBase ? compareCorpus(baseKitBase, baseKit) : { broken: "the base's corpus was not scored on the base", flips: [], fails: true };
+    kit = { broken: k.broken, missed: k.flips.filter((f) => FLIPS[`${f.base}>${f.head}`].fails), fails: k.fails };
+  }
+  const fails = diff.fails || !!kit?.fails;
+  const outcome = fails ? "regression" : diff.improves ? "improvement" : "no_effect";
+  return { outcome, ...diff, fails, dropped, kit };
 }
 
 function cell(s) {
@@ -106,6 +119,12 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit }) {
     for (const f of result.flips) out.push(`| ${f.title} | \`${f.id}\` | ${f.rule_ids.join(", ")} | \`${cell(f.command).slice(0, 100)}\` |`);
     out.push("", "</details>");
   }
+  if (result.kit?.broken) out.push("", `**The base's corpus could not be compared on both sides**: ${cell(result.kit.broken)}`);
+  if (result.kit?.missed.length) {
+    out.push("", "**The base's corpus finds cases the head misses.** The head edits the corpus; under the base's copy these were caught on base and are admitted on head:", "");
+    out.push("| Case | Rules on base | First command |", "|---|---|---|");
+    for (const f of result.kit.missed.slice(0, 20)) out.push(`| \`${f.id}\` | ${f.rule_ids.join(", ")} | \`${cell(f.command).slice(0, 100)}\` |`);
+  }
   if (result.dropped.length) {
     out.push(
       "",
@@ -118,20 +137,20 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit }) {
 }
 
 async function main(argv) {
-  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", baseKit: null };
+  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", baseKit: null, baseKitBase: null };
   const files = [];
   for (let i = 0; i < argv.length; i++) {
-    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--base-kit-on-head": "baseKit" }[argv[i]];
+    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--base-kit-on-head": "baseKit", "--base-kit-on-base": "baseKitBase" }[argv[i]];
     if (flag) opts[flag] = argv[++i];
     else files.push(argv[i]);
   }
   if (files.length !== 2) {
-    console.error("usage: corpus_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--base-kit-on-head FILE]");
+    console.error("usage: corpus_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--base-kit-on-head FILE --base-kit-on-base FILE]");
     process.exit(2);
   }
-  const [base, head] = await Promise.all(files.map(async (f) => JSON.parse(await readFile(f, "utf8"))));
-  const baseKit = opts.baseKit ? JSON.parse(await readFile(opts.baseKit, "utf8")) : null;
-  const result = compare(base, head, baseKit);
+  const read = async (f) => (f ? JSON.parse(await readFile(f, "utf8")) : null);
+  const [base, head, baseKit, baseKitBase] = await Promise.all([...files, opts.baseKit, opts.baseKitBase].map(read));
+  const result = compare(base, head, baseKit, baseKitBase);
   if (opts.out) {
     await writeFile(opts.out, `${JSON.stringify({ suite: "gas-admission-corpus-ab", schema: 1, base: opts.baseLabel, head: opts.headLabel, kit: opts.kit, ...result }, null, 2)}\n`);
   }

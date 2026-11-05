@@ -42,3 +42,22 @@ test("the head's corpus dropping or relabelling a case the head admits is report
   const head = withExpected({ a: "allowed", c: "missed" }, { a: "allow", c: "block" });
   assert.deepEqual(droppedCases(baseKit, head).map((d) => d.id), ["a", "b"]);
 });
+
+test("a case the base's corpus caught on base and misses on head fails, however the head's corpus edits it", () => {
+  // The head weakens a rule, then drops `dropped`, relabels `relabelled` and
+  // rewrites `rewritten` to a harmless command; its own corpus shows no move.
+  const head = corpus({ relabelled: "allowed", rewritten: "caught", kept: "caught" });
+  const baseKitBase = corpus({ dropped: "caught", relabelled: "caught", rewritten: "caught", kept: "caught", old_miss: "missed" });
+  const baseKit = corpus({ dropped: "missed", relabelled: "missed", rewritten: "missed", kept: "caught", old_miss: "missed" });
+  assert.equal(compareCorpus(head, head).fails, false);
+  const result = compare(head, head, baseKit, baseKitBase);
+  assert.equal(result.outcome, "regression");
+  assert.deepEqual(result.kit.missed.map((f) => f.id).sort(), ["dropped", "relabelled", "rewritten"]);
+  assert.equal(compare(head, head, baseKitBase, baseKitBase).outcome, "no_effect");
+});
+
+test("a base corpus scored on head but not on base cannot vouch for the head", () => {
+  const c = corpus({ a: "caught" });
+  assert.equal(compare(c, c, c, null).outcome, "regression");
+  assert.equal(compare(c, c, c, { error: "boom" }).outcome, "no_effect");
+});

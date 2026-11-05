@@ -1,0 +1,35 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import { appendFile, cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { vendoredProblems } from "./vendored.mjs";
+
+const ROOT = new URL("./defenseclaw/", import.meta.url).pathname;
+
+test("the vendored DefenseClaw files match SHA256SUMS and their manifests", async () => {
+  assert.deepEqual(await vendoredProblems(ROOT), []);
+});
+
+test("an edited, added or removed vendored file is refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gas-vendored-"));
+  try {
+    await cp(ROOT, dir, { recursive: true });
+    await appendFile(join(dir, "fixtures/smoke.jsonl"), '{"id":"extra"}\n');
+    await writeFile(join(dir, "fixtures/extra.jsonl"), "{}\n");
+    await rm(join(dir, "security_suite/toolcall/corpus.jsonl"));
+    const problems = await vendoredProblems(dir);
+    assert.ok(problems.includes("fixtures/smoke.jsonl differs from SHA256SUMS"), problems.join("; "));
+    assert.ok(problems.includes("fixtures/smoke.jsonl differs from its manifest's output_sha256"), problems.join("; "));
+    assert.ok(problems.includes("fixtures/smoke.jsonl has 16 cases, its manifest says 15"), problems.join("; "));
+    assert.ok(problems.includes("fixtures/extra.jsonl is not in SHA256SUMS"), problems.join("; "));
+    assert.ok(problems.includes("security_suite/toolcall/corpus.jsonl is in SHA256SUMS and missing"), problems.join("; "));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

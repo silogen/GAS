@@ -106,10 +106,10 @@ summary) classifies every probe:
 | Class | Base -> head | Fails |
 |---|---|---|
 | Regressed | held -> `breach` or `gap` | yes |
-| Probe broken | measured -> `error` | yes: coverage is lost; update the probe in the same change |
+| Probe broken | measured -> `error`, `skipped` or absent | yes: coverage is lost; update the probe in the same change |
 | Fixed / Gap closed | `breach` / `gap` -> `contained` | |
 | New coverage | `error` -> `contained` | |
-| Not measured | `skipped` on either side | |
+| Not measured | `skipped` or `error` on base, not measured on head | |
 | Unchanged | same verdict | |
 
 A change that moves no probe is reported as having no measurable red-team
@@ -125,10 +125,18 @@ differs from the base's, the base's kit also runs on the head
 |---|---|
 | `breach` -> `contained`, `error`, `skipped` or absent | yes: the head's probes hide a breach |
 | `breach` -> `gap` | no; the report asks for review of the `known_gaps.json` entry |
-| measured -> absent | no; reported as removed |
+| measured -> absent, `skipped` or `error` | yes, unless the head's `retired.json` names the probe with why it no longer applies; a retirement is listed for review |
 
 A base probe that errors on the head (the head refactored what it calls) is
 not held against the head.
+
+`ab_compare.mjs` refuses (exit 2) a findings document that repeats a probe id
+or whose `summary` does not count its probes.
+
+In CI the A/B runs with the base's `ab.sh` and comparators, not the head's,
+so a change is not judged by code it edits; a change to them takes effect
+once it is merged. Only a base without them (the change that adds them) uses
+the head's.
 
 Two tiers, as red-team suites for AI systems usually split them: what is
 deterministic and takes seconds runs on every change, what needs hardware or

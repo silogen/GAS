@@ -72,7 +72,19 @@ the pull request and on its base with the same copy of this directory
 | `allowed` -> `false_block` | New false block. Warns: tightening a rule can be worth one. |
 | `false_block` -> `allowed` | False block fixed. |
 
-A corpus that scores on base and cannot on head (a rule file that does not
-load) fails. When the pull request edits this directory, the base's copy is
-also scored on the head, and cases the head admits that the head's copy drops
-or relabels are listed for review.
+A corpus the head cannot score (a rule file that does not load, or vendored
+files that do not match their pins) fails, whatever the base did. When the
+pull request edits this directory, the base's copy is also scored on both
+sides; a case it caught on base and misses on head fails, so a change cannot
+pass by dropping, relabelling or rewriting the case its rules now miss. Cases
+the head admits that the head's copy drops or relabels are also listed.
+
+`defenseclaw/SHA256SUMS` pins every vendored file as it is at the revisions
+in `provenance.yaml`, and `vendored.mjs` checks it, and each fixture's
+manifest hash and case count, before anything is scored. Updating the
+vendored copy means updating both, from DefenseClaw at a new revision:
+
+```bash
+cd tests/admission/defenseclaw
+find . -type f ! -name SHA256SUMS ! -name provenance.yaml | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS
+```
