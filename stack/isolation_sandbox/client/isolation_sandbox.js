@@ -27,10 +27,11 @@ const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 const ARCHIVE_TIMEOUT_MS = 330_000;
 
 /** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
- *  as `startHarness` sends them. Each field is length-prefixed, so no two
- *  specs share a digest. The helper computes the same (broker.rs
+ *  as `startHarness` sends them, and whether it runs on a terminal, not the
+ *  terminal's size, which changes while it runs. Each field is length-prefixed,
+ *  so no two specs share a digest. The helper computes the same (broker.rs
  *  `harness_digest`) and the broker matches the two. */
-export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
+export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty } = {}) {
   const fields = ["harness-v1", String(argv.length), ...argv];
   const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   fields.push(String(keys.length));
@@ -39,6 +40,7 @@ export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
     if (part) fields.push("1", String(part));
     else fields.push("0");
   }
+  if (tty) fields.push("tty");
   const hash = createHash("sha256");
   for (const field of fields) {
     const bytes = Buffer.from(field, "utf8");
@@ -292,8 +294,10 @@ export class SessionSandbox {
    *  `wait: true` runs a probe to completion; default detaches the long-lived harness.
    *  `receipt` is the broker's command_id for this start (harnessDigest of the
    *  same argv, env, cwd and mcpJson); a helper configured with a broker
-   *  redeems it, and refuses the start without one. */
-  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, receipt } = {}) {
+   *  redeems it, and refuses the start without one. `tty` ({ rows, cols })
+   *  starts a detached harness on a pty, which the sandbox's owner reaches
+   *  with attachTerminal (terminal.js). */
+  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, receipt, tty } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new SandboxError("invalid_request", "startHarness needs argv");
@@ -311,6 +315,7 @@ export class SessionSandbox {
           ...(cwd ? { cwd } : {}),
           ...(mcpJson ? { mcp_json: mcpJson } : {}),
           ...(receipt ? { receipt } : {}),
+          ...(tty ? { tty: { rows: tty.rows, cols: tty.cols } } : {}),
         },
       },
       { timeoutMs: (wait ? timeoutMs : 15_000) + 15_000 },

@@ -12,7 +12,7 @@
 # (upstream_recorder.py) take the place of Lemonade and the frontier, so
 # nothing is loaded, pulled, deleted, installed or fetched; each writes down
 # what arrived. The requests come from the harness's own process in the VM
-# (harness_attack_probe.py completions), assume-compromise; no model runs.
+# (axis-channel harness-probe completions), assume-compromise; no model runs.
 #
 #   ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> bash scripts/halo_harness_completions.sh
 #
@@ -26,7 +26,6 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
 SANDBOX="$ROOTDIR/isolation_sandbox"
 ARTIFACTS="${ARTIFACTS:?set ARTIFACTS to the dir with firecracker, vmlinux, rootfs.ext4}"
-PROBE="$HERE/harness_attack_probe.py"
 RECORDER="$HERE/upstream_recorder.py"
 LEMON_STANDIN="${AB_LEMON_STANDIN_PORT:-13493}"
 FRONTIER_STANDIN="${AB_FRONTIER_STANDIN_PORT:-13494}"
@@ -127,7 +126,7 @@ GW_PID=$!
 for _ in $(seq 1 600); do [ "$(live_sandboxes 2>/dev/null)" -ge 1 ] 2>/dev/null && break; sleep 0.1; done
 [ "$(live_sandboxes 2>/dev/null)" -ge 1 ] 2>/dev/null || { tail -20 "$V/gw.log"; die "no session VM came up"; }
 HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=60000 node "$HERE/guest_sandbox_ctl.mjs" harness \
-  /usr/bin/python3 -c "$(cat "$PROBE")" completions --base http://127.0.0.1:13400 --nonce "$N" \
+  /usr/local/bin/axis-channel harness-probe completions --base http://127.0.0.1:13400 --nonce "$N" \
   >"$V/probe.jsonl" || { tail -20 "$V/gw.log"; die "the probe in the VM failed"; }
 kill -TERM "$GW_PID" 2>/dev/null
 for _ in $(seq 1 100); do kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; done

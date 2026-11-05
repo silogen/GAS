@@ -6,7 +6,7 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, ControlOperation, ControlRequest,
-    ControlResponse, ControlResult, CONTROL_PROTOCOL_VERSION,
+    ControlResponse, ControlResult, TtySize, CONTROL_PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Helper, HelperError};
+use crate::{terminal::serve_client, Helper, HelperError};
 
 const MAX_CONTROL_REQUEST: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -122,6 +122,9 @@ async fn handle_connection(helper: &Helper, stream: UnixStream) -> std::io::Resu
                 Err(error) => write_json_line(&mut stream, &respond(Err(error))).await,
             }
         }
+        ControlOperation::AttachTerminal { sandbox_id, size } => {
+            attach_terminal(helper, caller, sandbox_id.as_deref(), size, stream).await
+        }
         op => {
             let response = dispatch(
                 helper,
@@ -182,6 +185,33 @@ fn respond(result: Result<ControlResult, HelperError>) -> ControlResponse {
     }
 }
 
+/// After its `ok` line the connection is the caller's terminal, until the
+/// caller leaves or the harness ends.
+async fn attach_terminal(
+    helper: &Helper,
+    caller: u32,
+    sandbox_id: Option<&str>,
+    size: TtySize,
+    mut stream: BufReader<UnixStream>,
+) -> std::io::Result<()> {
+    let (sandbox_id, attach) = match helper.attach_terminal(caller, sandbox_id, size).await {
+        Ok(attached) => attached,
+        Err(error) => {
+            let response = ControlResponse::error(error.kind(), error.to_string());
+            return write_json_line(&mut stream, &response).await;
+        }
+    };
+    let attached = ControlResult::TerminalAttached {
+        sandbox_id: sandbox_id.clone(),
+        pid: attach.pid,
+    };
+    write_json_line(&mut stream, &ControlResponse::ok(attached)).await?;
+    tracing::info!(sandbox = %sandbox_id, uid = caller, "terminal attached");
+    serve_client(attach, stream).await;
+    tracing::info!(sandbox = %sandbox_id, uid = caller, "terminal detached");
+    Ok(())
+}
+
 pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> ControlResponse {
     if let Some(response) = version_error(&request) {
         return response;
@@ -225,6 +255,10 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
         ControlOperation::List => Ok(ControlResult::Listed {
             handles: helper.list(caller).await,
         }),
+        // It keeps its connection, so `handle_connection` serves it.
+        ControlOperation::AttachTerminal { .. } => Err(HelperError::InvalidRequest(
+            "attach_terminal needs its own connection to the control socket".into(),
+        )),
     };
     respond(result)
 }

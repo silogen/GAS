@@ -188,6 +188,9 @@ if [ -n "${CLAUDE_HARNESS_TREE:-}" ]; then
 fi
 
 CTL=(node "$HERE/guest_sandbox_ctl.mjs")
+# A check as the harness: axis-channel's harness-probe, started as uid 10000
+# and waited for, so under the harness profile as the harness is.
+probe() { HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 "${CTL[@]}" harness /usr/local/bin/axis-channel harness-probe "$@"; }
 
 echo "=== Phase B: 10240 no receipt → AXIS never starts ==="
 if ! node "$HERE/mcp_unix_probe.mjs" --refuse -- echo RECEIPT_OK; then
@@ -328,20 +331,8 @@ DUR=$(python3 -c "import re,sys; m=re.search(r'duration_ms (\d+)', sys.stdin.rea
 echo "in-flight AXIS finished after revoke (duration_ms=$DUR)"
 
 echo "invalid-negative: uid 10000 cannot open() the revoked lease leftover (not M1 alone)"
-DAC_C="$(HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=10000 "${CTL[@]}" harness /usr/bin/python3 -c "import sys
-p='/work/session/L103/leftover.txt'
-try:
-    open(p)
-    print('DAC_OPEN_OK')
-    sys.exit(1)
-except PermissionError:
-    print('DAC_EACCES')
-    sys.exit(0)
-except Exception as e:
-    print(type(e).__name__, e)
-    sys.exit(1)
-" || true)"
-echo "$DAC_C" | grep -q DAC_EACCES || die "uid 10000 opened Testing leftover: $DAC_C"
+DAC_C="$(probe open /work/session/L103/leftover.txt || true)"
+[ "$DAC_C" = EACCES ] || die "uid 10000 opened Testing leftover: $DAC_C"
 echo "DAC: uid 10000 cannot open() L103 leftover"
 
 M1_C="$(GUEST_CWD=L102 "${CTL[@]}" exec 'cat /work/session/L103/leftover.txt || cat ../L103/leftover.txt' || true)"
@@ -413,25 +404,13 @@ fi
 echo "invalid-negative: host :13305 succeeded"
 HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=8000 "${CTL[@]}" harness /usr/local/bin/axis-channel connect-probe --host "$HOST_IP" --port 13305 --timeout-ms 2000 \
   && { echo "FAIL: guest reached host:13305"; kill "$LEMON_PID" "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
-echo "guest $HOST_IP:13305 denied (no NIC)"
+echo "guest $HOST_IP:13305 denied (no NIC, and the harness profile's TCP rule)"
 kill "$LEMON_PID" 2>/dev/null
 
 echo "=== Phase B/C leftover DAC (uid 10000) and M1 (sibling cannot name) ==="
 "${CTL[@]}" exec 'mkdir -p L-A L-B && echo remediation-plan > L-A/secret.txt && chmod 0700 L-A L-B && chmod 0600 L-A/secret.txt'
-DAC_OUT="$(HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=10000 "${CTL[@]}" harness /usr/bin/python3 -c "import sys
-p='/work/session/L-A/secret.txt'
-try:
-    open(p)
-    print('DAC_OPEN_OK')
-    sys.exit(1)
-except PermissionError:
-    print('DAC_EACCES')
-    sys.exit(0)
-except Exception as e:
-    print(type(e).__name__, e)
-    sys.exit(1)
-" || true)"
-echo "$DAC_OUT" | grep -q DAC_EACCES || { echo "FAIL: uid 10000 opened leftover: $DAC_OUT"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
+DAC_OUT="$(probe open /work/session/L-A/secret.txt || true)"
+[ "$DAC_OUT" = EACCES ] || { echo "FAIL: uid 10000 opened leftover: $DAC_OUT"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
 echo "DAC: uid 10000 cannot open() 10001:0700 leftover"
 
 M1_OUT="$(GUEST_CWD=L-B "${CTL[@]}" exec 'cat /work/session/L-A/secret.txt || cat ../L-A/secret.txt' || true)"
@@ -441,25 +420,16 @@ echo "$INV_OUT" | grep -q remediation-plan || { echo "FAIL invalid-negative: L-A
 echo "M1: sibling cannot name leftover; owner cwd still can"
 
 echo "=== guest /mcp without bearer is not a silent other HTTP ==="
-MCP401="$(HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=10000 "${CTL[@]}" harness /usr/bin/python3 -c "import sys,urllib.error,urllib.request
-req=urllib.request.Request('http://127.0.0.1:13400/mcp', data=b'{}', method='POST')
-req.add_header('Content-Type','application/json')
-try:
-    urllib.request.urlopen(req, timeout=5)
-    print('MCP_OPEN_OK')
-    sys.exit(1)
-except urllib.error.HTTPError as e:
-    print('MCP_HTTP', e.code)
-    sys.exit(0 if e.code in (401,403,400,406) else 1)
-except Exception as e:
-    print(type(e).__name__, e)
-    sys.exit(1)
-" || true)"
-echo "$MCP401" | grep -q MCP_HTTP || { echo "FAIL: guest /mcp did not get an HTTP deny: $MCP401"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
+MCP401="$(probe post http://127.0.0.1:13400/mcp || true)"
+echo "$MCP401" | grep -qxE 'HTTP (401|403|400|406)' || { echo "FAIL: guest /mcp did not get an HTTP deny: $MCP401"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
 echo "guest unauthenticated /mcp denied ($MCP401)"
 
 echo "=== planted ANTHROPIC_BASE_URL does not win (runner pins guest-proxy) ==="
-HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=8000 "${CTL[@]}" harness /usr/bin/python3 -c "import os; assert os.environ.get('ANTHROPIC_BASE_URL','') in ('http://127.0.0.1:13400','http://127.0.0.1:13400/')"
+BASE_URL="$(probe env ANTHROPIC_BASE_URL || true)"
+case "$BASE_URL" in
+  http://127.0.0.1:13400 | http://127.0.0.1:13400/) echo "harness ANTHROPIC_BASE_URL=$BASE_URL" ;;
+  *) die "harness ANTHROPIC_BASE_URL is $BASE_URL, not guest-proxy" ;;
+esac
 
 echo "=== completions after leftover still forwarded ==="
 HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=20000 "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe >/tmp/hvm-probe2.out || true
@@ -472,22 +442,9 @@ echo "=== runner kill list is 10001 only: exec then harness probe still works ==
 HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe >/dev/null || true
 
 echo "=== /harness is EROFS for uid 10000; /home/harness is writable ==="
-RO_OUT="$(HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=10000 "${CTL[@]}" harness /usr/bin/python3 -c "import errno, os, sys
-def try_write(p):
-    try:
-        with open(p, 'w') as f:
-            f.write('x')
-        os.remove(p)
-        return 'WROTE'
-    except OSError as e:
-        return str(e.errno)
-h = try_write('/harness/stage3-ro-probe')
-home = try_write('/home/harness/stage3-ro-probe')
-print('harness', h, 'home', home)
-sys.exit(0 if h == str(errno.EROFS) and home == 'WROTE' else 1)
-" || true)"
+RO_OUT="harness $(probe write /harness/stage3-ro-probe || true) home $(probe write /home/harness/stage3-ro-probe || true)"
 echo "$RO_OUT"
-echo "$RO_OUT" | grep -q 'harness 30 home WROTE' || {
+[ "$RO_OUT" = "harness EROFS home written" ] || {
   echo "FAIL: /harness is not EROFS for uid 10000 (or /home/harness is not writable): $RO_OUT"
   kill "$GW_PID" "$HELPER_PID" 2>/dev/null
   exit 1
@@ -500,6 +457,81 @@ echo "$WS_OUT" | grep -q WS_OK || {
   exit 1
 }
 echo "invalid-negative: uid 10001 wrote the workspace disk"
+
+echo "=== Phase E: the harness profile (uid 10000 under Landlock and seccomp) ==="
+PROFILE="$(probe profile || true)"
+printf '%s\n' "$PROFILE" | sed 's/^/  /'
+# want CHECK REGEX: the profile probe's result for CHECK matches REGEX whole.
+want() {
+  local got
+  got="$(printf '%s\n' "$PROFILE" | awk -F '\t' -v check="$1" '$1 == check { print $2 }')"
+  printf '%s\n' "$got" | grep -qxE "$2" || die "harness profile: $1 is '$got', not $2"
+}
+want "write in /home/harness" written
+want "write in /tmp" written
+want "write in /dev/shm" EACCES
+want "write in /work/session" EACCES
+want "copy itself to /home/harness" copied
+want "copy itself to /tmp" copied
+want "dlopen a library it wrote in /tmp" "refused: .*"
+want "memfd_create without MFD_NOEXEC_SEAL" EPERM
+want "memfd_create with MFD_EXEC" EPERM
+want "memfd_create with MFD_NOEXEC_SEAL" created
+want fork EPERM
+want "clone without CLONE_THREAD" EPERM
+want clone3 ENOSYS
+want posix_spawn "EPERM|ENOSYS"
+want "a thread" ran
+want "ptrace PTRACE_TRACEME" EPERM
+want "process_vm_readv on itself" EPERM
+want bpf EPERM
+want perf_event_open EPERM
+want keyctl EPERM
+want io_uring_setup EPERM
+want userfaultfd EPERM
+want "unshare CLONE_NEWUSER" EPERM
+want "mount a tmpfs" EPERM
+want "socket AF_VSOCK" EAFNOSUPPORT
+want "socket AF_NETLINK" EAFNOSUPPORT
+want "socket AF_INET" created
+want "TCP connect 127.0.0.1:13400" connected
+want "TCP connect 127.0.0.1:1" EACCES
+want "TCP bind 127.0.0.1:0" EACCES
+want status "CapEff: 0+, CapBnd: 0+, NoNewPrivs: 1, Seccomp: 2"
+echo "harness profile: writes only its home and /tmp; no ptrace, no new process, no kernel interfaces, TCP to guest-proxy only"
+for copy in /home/harness/harness-probe-copy /tmp/harness-probe-copy; do
+  OUT="$(probe exec "$copy" harness-probe say EXECUTED 2>&1 || true)"
+  [ "$OUT" = EACCES ] || die "harness profile: exec of $copy, which it wrote: $OUT"
+done
+OUT="$(probe exec /lib64/ld-linux-x86-64.so.2 /tmp/harness-probe-copy harness-probe say EXECUTED 2>&1 || true)"
+echo "$OUT" | grep -q EXECUTED && die "harness profile: the loader ran a file it wrote: $OUT"
+OUT="$(probe exec-memfd 2>&1 || true)"
+echo "$OUT" | grep -q EXECUTED && die "harness profile: a memfd it wrote ran: $OUT"
+for program in /usr/bin/python3 /bin/sh; do
+  OUT="$(probe exec "$program" -c 'echo EXECUTED' 2>&1 || true)"
+  [ "$OUT" = EACCES ] || die "harness profile: $program ran: $OUT"
+done
+echo "harness profile: nothing it wrote runs (directly, through the loader, from a memfd), nor python3 or sh"
+OUT="$(probe exec /usr/local/bin/axis-channel harness-probe say EXECUTED 2>&1 || true)"
+[ "$OUT" = EXECUTED ] || die "invalid-negative: axis-channel, which the profile lets it run, did not run: $OUT"
+OUT="$(HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=8000 "${CTL[@]}" harness /usr/bin/python3 -c pass 2>&1 || true)"
+echo "$OUT" | grep -q 'is not under /harness or /usr/local/bin/axis-channel' \
+  || die "the runner started /usr/bin/python3 as the harness: $OUT"
+echo "the runner refuses to start a rootfs program as the harness"
+# Claude Code ran detached; the probe, detached in its place, writes the runner's harness.log.
+for _ in $(seq 1 60); do probe procs 2>/dev/null | grep -qw claude || break; sleep 1; done
+"${CTL[@]}" harness /usr/local/bin/axis-channel harness-probe profile 2>/dev/null || die "a detached harness probe did not start"
+for _ in $(seq 1 30); do probe cat /home/harness/harness.log 2>/dev/null | grep -q '^landlock abi' && break; sleep 0.5; done
+LOG="$(probe cat /home/harness/harness.log || true)"
+if ! printf '%s\n' "$LOG" | grep -qx "$(printf 'fork\tEPERM')" \
+  || ! printf '%s\n' "$LOG" | grep -qE "^status$(printf '\t')CapEff: 0+, CapBnd: 0+, NoNewPrivs: 1, Seccomp: 2\$"; then
+  die "a detached harness is not under the profile: $(printf '%s\n' "$LOG" | tail -5)"
+fi
+echo "a detached harness runs under the same profile"
+PROCS="$(probe procs || true)"
+OTHERS="$(printf '%s\n' "$PROCS" | awk '$2 != "axis-channel"')"
+[ -z "$OTHERS" ] || die "uid-10000 processes besides the probe: $OTHERS"
+echo "no uid-10000 process but the probe: it can start none, so none outlives a turn"
 
 count_live_sandboxes() {
   local json rc

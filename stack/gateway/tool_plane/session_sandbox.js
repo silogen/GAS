@@ -173,11 +173,26 @@ export function envFlagOn(value) {
   return /^(1|true|on|yes)$/i.test(String(value || "").trim());
 }
 
+/** HARNESS_TTY_ROWS and HARNESS_TTY_COLS, each 1..1000: the pty the harness
+ *  starts on, until a client attaches and sends its own size. */
+function harnessTerminalSize(env) {
+  const side = (name, dflt) => {
+    const raw = String(env[name] ?? "").trim();
+    if (!raw) return dflt;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error(`${name} must be a whole number from 1 to 1000, got ${raw}`);
+    return n;
+  };
+  return { rows: side("HARNESS_TTY_ROWS", 40), cols: side("HARNESS_TTY_COLS", 120) };
+}
+
 /** Guest harness launch for `HARNESS_IN_VM=1`. `HARNESS_ARGV` is what the VM
  *  starts as uid 10000: the RO-drive `claude` (scripts/tool_gating.env.sh
  *  axis_guest_claude_argv), or a probe the caller names. There is no default;
  *  an unnamed harness is refused, not replaced by a probe. MCP is HTTP to the
- *  same origin; no stdio child. */
+ *  same origin; no stdio child. `HARNESS_TTY=1` starts it detached on a pty,
+ *  the harness's own interface, which the sandbox's owner attaches to
+ *  (scripts/gas_terminal.mjs); a `-p` run has no interface to attach to. */
 export function harnessLaunchFromEnv(env = process.env) {
   const raw = String(env.HARNESS_ARGV || "").trim();
   if (!raw) throw new Error("HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts");
@@ -191,6 +206,11 @@ export function harnessLaunchFromEnv(env = process.env) {
     throw new Error("HARNESS_ARGV must be a JSON array of strings");
   }
   const wait = envFlagOn(env.HARNESS_WAIT);
+  const tty = envFlagOn(env.HARNESS_TTY) ? harnessTerminalSize(env) : null;
+  if (tty && wait) throw new Error("HARNESS_TTY=1 starts the harness detached, on a terminal: unset HARNESS_WAIT");
+  if (tty && argv.some((a) => a === "-p" || a === "--print")) {
+    throw new Error("HARNESS_TTY=1 starts the harness's own interface: HARNESS_ARGV must not be a -p run");
+  }
   const token = String(env.GATEWAY_MCP_TOKEN || "").trim();
   const mcpJson = token
     ? JSON.stringify({
@@ -218,10 +238,14 @@ export function harnessLaunchFromEnv(env = process.env) {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
-      CI: "1",
+      // CI tells a CLI nobody is at the keyboard, which is so only without a terminal.
+      ...(tty
+        ? { TERM: String(env.HARNESS_TERM || "").trim() || "xterm-256color", COLORTERM: "truecolor" }
+        : { CI: "1" }),
       PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
     },
     mcpJson,
+    ...(tty ? { tty } : {}),
   };
 }
 
@@ -771,7 +795,13 @@ export class SessionSandboxExecutor {
           // Detach: a wait=true probe inside ensureSession deadlocks on /v1/messages.
           const launch = { ...(this.harnessLaunch || harnessLaunchFromEnv()), wait: false, timeoutMs: 0 };
           const receipt = await this.#harnessReceipt(checked, launch);
-          await checked.startHarness({ ...launch, receipt });
+          const started = await checked.startHarness({ ...launch, receipt });
+          if (launch.tty) {
+            this.log(
+              `guest harness pid ${started?.pid ?? "?"} on a ${launch.tty.rows}x${launch.tty.cols} terminal in ` +
+                `${checked.handle?.sandbox_id}: attach with node scripts/gas_terminal.mjs attach`,
+            );
+          }
         }
         return checked;
       });
