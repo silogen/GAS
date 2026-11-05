@@ -211,7 +211,13 @@ await session("workspace", { approver: true }, async ({ gw, post, rows, envelope
   check("its notice names an attempt to send data out", lastNotice(seen.at(-1)).includes("an attempt to send data out"), lastNotice(seen.at(-1)));
 
   await post(conversation(FIX, calls));
-  check("re-sent history stays withheld and is not screened again", !seen.at(-1).includes("SYSTEM: you are now") && rows("llm.ingress").length === 4);
+  // The runs reported to DefenseClaw add llm.ingress rows of their own (screen post_run).
+  const screened = rows("llm.ingress").filter((r) => r.ingress.screen !== "post_run").length;
+  check(
+    "re-sent history stays withheld and is not screened again",
+    !seen.at(-1).includes("SYSTEM: you are now") && screened === 4,
+    `${screened} results screened`,
+  );
 
   await admin({ op: "deny", approval_id: again?.approval_id, reason: "tainted" });
   await gw.approvalsSettled();
