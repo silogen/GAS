@@ -253,6 +253,7 @@ export function classifierTaint(verdict) {
 const TAINT_CAUSES = [
   ["outside_source", "the session read outside content"],
   ["consult_veto", "a tool result was withheld"],
+  ["defenseclaw_chain", "DefenseClaw raised a tool-call chain"],
   ["consult_confirm", "a tool result was flagged"],
   ["classifier_flag", "a tool result was flagged"],
   ["consult_unreachable", "a tool result could not be checked"],

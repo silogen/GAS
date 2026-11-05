@@ -739,7 +739,7 @@ export function createUnifiedGateway({
     };
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
     if (taint.length) taintSession(identity.session, currentTurn, record);
-    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest }) } : out;
+    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest, consult }) } : out;
   }
 
   // Single place the turn envelope is recorded in memory for the tool plane.

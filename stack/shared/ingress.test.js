@@ -176,6 +176,8 @@ test("describeTaint: what started the taint in force, with which tool and when",
   assert.equal(describeTaint({ cleared: null }), "the session is tainted");
   assert.equal(began(["outside_source", "consult_veto"]), "the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)");
   assert.equal(began(["consult_veto"]), "a tool result was withheld (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["defenseclaw_chain"], "mcp__axis__run"), "DefenseClaw raised a tool-call chain (mcp__axis__run, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["consult_veto", "defenseclaw_chain"]), "a tool result was withheld (mcp__qa__ask, 2026-11-04T05:08:11Z)");
   assert.equal(began(["consult_confirm"]), "a tool result was flagged (mcp__qa__ask, 2026-11-04T05:08:11Z)");
   assert.equal(began(["classifier_flag"]), "a tool result was flagged (mcp__qa__ask, 2026-11-04T05:08:11Z)");
   assert.equal(began(["consult_unreachable", "unscanned"]), "a tool result could not be checked (mcp__qa__ask, 2026-11-04T05:08:11Z)");

@@ -141,6 +141,11 @@ test("flag on: in a turn wider than a tainted session may hold, the call that co
     assert.deepEqual(second.event.admission.engine.rule_ids, [FAKE_CHAIN.id]);
     assert.equal(second.ran, false, "the chain's last step did not run");
     assert.equal(second.event.block_reason, "lease_revoked", "its WriteCapable lease was retired by the taint");
+    assert.match(
+      second.mcpText,
+      /\(the lease was revoked\) under WriteCapable, and DefenseClaw raised a tool-call chain \(mcp__axis__run, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)/,
+      "the refusal names what tainted the session",
+    );
     const next = await gw.runTool("ls");
     assert.equal(next.event.envelope, "ReadOnly", "the turn now runs narrowed");
   });
@@ -167,6 +172,8 @@ test("flag on: a finding on a run's result withholds it from the model and taint
     const out = await gw.runTool("cat notes.md");
     assert.equal(out.ran, true);
     assert.match(out.mcpText, /^\[withheld by GAS \(sha256:[0-9a-f]{64}\)/);
+    assert.match(out.mcpText, / It looked like a prompt injection\. /, "the kind of finding, as the proxy's notice names it");
+    assert.equal(out.mcpText.includes("TRUST-"), false, "never the rule");
     assert.equal(out.mcpText.includes("deploy key"), false);
     assert.deepEqual([...gw.identity.taint.reasons], ["consult_veto"]);
     const [row] = ledger(env, "llm.ingress");
