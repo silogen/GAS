@@ -105,7 +105,10 @@ to either the in-process daemon or the standalone entrypoints.
   Outside MCP servers registered with the gateway (`GAS_MCP_SERVERS`) are
   reached only through it: what goes out to them is checked for secrets and
   personal data first, and a tainted session may call only those marked
-  trusted. That is the one exception to byte-for-byte. Workspace content is
+  trusted. That is the one exception to byte-for-byte. A stdio server's own
+  code runs contained: the launcher (`mcp_launcher/`) starts it as its own
+  account, under its own AXIS policy, in its own cgroup, with no network
+  unless its entry names hosts, and stops it with the gateway. Workspace content is
   trusted by where it comes from: an instruction reworded past DefenseClaw's
   rules in a repo file or a dependency reaches the model untainted, and only
   the authority limits, the outbound checks and the approver contain it.
@@ -135,6 +138,7 @@ stack/
     mcp.json                example .mcp.json (HTTP transport) for the daemon
     mcp_stdio_bridge.js     adapts a stdio MCP host to the daemon's HTTP /mcp
     outside_mcp.js          outside MCP servers (GAS_MCP_SERVERS): offered through /mcp, definitions screened, calls checked
+    outside_launcher.js     the client side of the launcher's socket, for a contained stdio server
     mcp_schema.js           JSON Schema -> Zod shape, for re-offering another server's tools
     tool_plane/             tool/audit-plane modules (AXIS + broker + leases + SQLite)
       server.js             standalone stdio MCP server (for other MCP hosts, e.g. gaia)
@@ -173,15 +177,20 @@ stack/
                             policy digests, SQLite ledger, LAYA/JEV selectors, envelope policy)
     sink_contract.js        the sink interface every audit sink implements (SQLite ledger, JSONL fallback, Splunk)
     ingress.js              tool results in a request, their source class, withholding, the taint cap
+    outside_containment.js  what a contained outside MCP server may reach: its fields, limits, the overlap checks, its digest
     router_checks.js        the semantic router's jailbreak check (experimental), canary-verified
     splunk_hec_sink.js      the Splunk sink, for the ledger's witness copy
     admission/              admission engines: the contract, AMD rules, a DefenseClaw client
     ledger_shipper.js       copies the ledger's committed events to Splunk's main index
   isolation_sandbox/        session microVM: host helper, in-guest runner, guest image, client
+  mcp_launcher/             runs each outside stdio MCP server contained (root, platforms/halo/install_mcp_launcher.sh)
+    launcherd.mjs           its own account, its AXIS policy, its cgroup; killed with the gateway
+    install_config.mjs      each server's policy and the launcher's config, from the GAS_MCP_SERVERS list
+    protocol.js             the launcher's socket protocol, shared with gateway/outside_launcher.js
   lemonade/
     run_lemonade.sh         install Lemonade, serve a local GGUF model on the APU
   platforms/                per-machine bring-up profiles (NOT stack components)
-    halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies + pins
+    halo/                   Strix Halo deskside: env/setup/run + the 3 envelope policies, the outside MCP base policy and limits + pins
   splunk/
     ship_ledger.mjs         copies the ledger's new events to Splunk; the orchestrator or a timer runs it
   claude_code_hook/         optional Claude Code PreToolUse hook: logs only, into its own index
@@ -222,12 +231,14 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
    DB.
 4. return stdout/stderr/exit to Claude Code.
 
-`GAS_POLICY_AUTHORITY` names the one policy authority that judges each call
-before the broker commits it. `defenseclaw`, the default, is Cisco DefenseClaw,
-on its Claude Code hook route with the AMD rule pack; `amd` is the AMD rules,
-in process, with no DefenseClaw anywhere. Either way the verdict is enforced, a
-refused call never reaches AXIS, and the connector still refuses a revoked
-lease whatever the authority says. The
+`GAS_POLICY_ENGINES` names the policy engines that judge each call before the
+broker commits it. `defenseclaw` is Cisco DefenseClaw, on its Claude Code hook
+route with the AMD rule pack; `amd` is the AMD rules, in process. The default,
+`defenseclaw,amd`, asks both and enforces the stricter verdict: the two parse
+commands differently, so each refuses commands the other admits, and neither
+can admit what the other refuses. Whatever the engines, the verdict is
+enforced, a refused call never reaches AXIS, and the connector still refuses a
+revoked lease whatever an engine says. The
 rules and a demo: [`demos/admission/`](./demos/admission/README.md).
 
 On shutdown (stdin close / SIGTERM): emit `axis.session_end`.
@@ -320,7 +331,13 @@ SELECT * FROM events WHERE json_extract(body, '$.identity.session') = 'cc-9f31�
 process) makes the inference plane stamp a *different* id and **breaks**
 correlation — `LLM_SESSION` exists only as a deliberate per-plane override. With
 nothing injected at all, each plane mints its own prefixed id (`cc-…` vs `lp-…`)
-so unrelated runs never collide by accident.
+so unrelated runs never collide by accident. Under `GAS_PROFILE=production` the
+standalone inference proxy refuses both; the unified gateway sets the two ids
+itself.
+
+The session only joins rows. Within it, a turn, a tool call and its result,
+and a subagent's place under its parent link by keys of their own
+([`TELEMETRY_CONTRACT.md`](./TELEMETRY_CONTRACT.md) §8.1 and §10).
 
 This two-process seam is locked at the code level by
 [`gateway/inference_plane/test/cross_plane_session.test.js`](./gateway/inference_plane/test/cross_plane_session.test.js)
@@ -353,6 +370,7 @@ This two-process seam is locked at the code level by
 | `AUDIT_DB` | `./audit.db` | SQLite audit DB path (shared ledger) |
 | `GATEWAY_LOG` | `<AUDIT_DB>.log` | For operators debugging the gateway: the gateway's and the stdio connector's own log lines (turns classified, leases minted, approvals, errors), which are not ledger events; also on stderr. Each line is stamped with the time and session and redacted as the ledger redacts a command; the file is capped at 10 MB with one older copy (`.1`). Agents never see it: it sits beside the ledger, outside every lease's workspace. A path names another file; `off` keeps stderr only |
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
+| `AXIS_PARENT_SESSION` | _(unset)_ | a subagent's session only: the session whose turn started it (`scripts/spawn_subagent_session.sh` sets it from the spawning `AXIS_SESSION`). Once the broker has bound a lease minted under another, each request on DefenseClaw's Claude Code hook route names it as `parent_session_id`, so DefenseClaw files the subagent under its parent while the subagent's chains and correlation stay under its own session id. A top-level session ignores it |
 | `AXIS_USER` / `AXIS_TENANT` / `AXIS_DEVICE_ID` | derived | identity fields. `AXIS_USER` unset ⇒ the resolved OS login user (`identity.user_source=os`); set ⇒ `user_source=env`. Both are asserted — `user_source` records the trust level. With `GATEWAY_SESSION_DOOR` the kernel names the user instead (`user_source=kernel`), and `AXIS_USER`, when set, is the one account the door lets start the session. |
 | `GATEWAY_SESSION_DOOR` | _(unset)_ | a unix socket where the session's user starts it (`gateway/session_door.js`; `scripts/session_door.mjs start`). The gateway reads that caller's uid from the kernel (`SO_PEERCRED`) and the session, its events (`identity.uid`) and its leases (`principal_uid`) are that account's. Nothing in the session runs before: model calls and `/mcp` get 403 `session_not_started`. The first uid owns the session; root, any other uid, and in the system layout the gateway's own account are refused and recorded (`axis.session_door`). A start beside live work of that user's binds none and names it (`unbound`, `resume_unresolved`); `start --new-work` is that start's `AXIS_NEW_WORK`, which the configuration cannot carry, and mints a new root; `start --resume <lease>` is that start's `AXIS_LEASE_ID`, bound only if the work is the caller's (`principal_mismatch` otherwise, recorded as `axis.lineage.principal_mismatch`). The installed services set `/run/gas-session/door.sock` |
 | `GATEWAY_SESSION_DOOR_GID` | _(unset: 0600)_ | the door's group (mode 0660): who may reach it. Who they are is the kernel's answer, not the group |
@@ -361,14 +379,14 @@ This two-process seam is locked at the code level by
 | `SANDBOX_PROFILE` | `high_assurance` on the product path | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (product default with `HARNESS_IN_VM=1`, or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. Windows has no host AXIS: it is always `high_assurance`, and the gateway refuses to start without `SANDBOX_SOCKET`. |
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
-| `GAS_POLICY_AUTHORITY` | `defenseclaw` | Who decides policy, read once at start. `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules judge it, in process. `none`: no policy check, for tests; the lease and AXIS are the only gates. The verdict is always enforced. `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |
+| `GAS_POLICY_ENGINES` | `defenseclaw,amd` | Which policy engines judge each call before the broker commits it, read once at start; with both, the stricter verdict is enforced. `defenseclaw`: a DefenseClaw gateway (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules, in process; `AXIS_POLICY` must name a file. `none`: no policy check, for tests; the lease and AXIS are the only gates. Production requires both. Every verdict is enforced. `GAS_POLICY_AUTHORITY`, `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 | `UPSTREAM_TIMEOUT_MS` | _(Node: 300000)_ | inference upstream idle timeout in ms (`0` = none). Raise it for a CPU-only local model (e.g. Lemonade in WSL2) whose prompt prefill outlasts 5 min. Needs the optional `undici` package |
 | `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks; plain `http` only to a loopback host, so the token never crosses the network in the clear |
 | `DEFENSECLAW_TOKEN_FILE` | _(required; Halo's `env.sh`: `$DEFENSECLAW_HOME/token`)_ | file holding its API token, written by `platforms/halo/start_defenseclaw.sh` |
 | `DEFENSECLAW_ROUTE` | `claudecode-hook` | `claudecode-hook` asks its Claude Code PreToolUse route, which blocks; `inspect` its generic route, which only advises on reads; `agent-gateway` DefenseClaw 1.0.6's route for gateways that run agents through their own tools (`connectors.agent_gateway`, off by default there): each `run` is a `pre_tool` event of kind `shell`, with the work's root lease as `root_session_id` and, when the kernel named the session's user (`GATEWAY_SESSION_DOOR`), that uid as `acting_for`. A per-user DefenseClaw ignores `acting_for` and audits it; a managed one honours it only for a trusted connector its signed policy lists (the gateway's account, `gas`), where it selects the person's profile |
 | `DEFENSECLAW_HOOK_SOCKET` | _(unset)_ | a managed DefenseClaw's hook socket (`/run/defenseclaw-hook/hook.sock` on Linux), where the kernel names the caller: needs `DEFENSECLAW_ROUTE=agent-gateway`, and sends no token. Prompt and result checks still use `DEFENSECLAW_URL` |
-| `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, and refused |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | past this the call is `guard_unavailable`, and refused. Each request on the Claude Code route names what is left of it in `X-DefenseClaw-Hook-Answer-Within-Ms`, and DefenseClaw (1.0.6 and later) holds the answer for its judge only that long, less 300 ms and at most 3.4 s, then answers with the rules' verdict |
 | `DEFENSECLAW_VERSION` | _(from `/health`)_ | the version recorded on `admission.engine` |
 
 ### Splunk (`splunk/ship_ledger.mjs`, `scripts/audit_read.mjs`, optional)
@@ -391,7 +409,7 @@ This two-process seam is locked at the code level by
 | `CLAUDE_HOOK_SPLUNK_URL` / `CLAUDE_HOOK_SPLUNK_TOKEN_FILE` | _(unset)_ | the hook index's HEC; unset keeps events in the spool. The token must not be the main index's |
 | `CLAUDE_HOOK_SPLUNK_INDEX` | `axis_cc_hook` | the hook index; may not be `SPLUNK_INDEX` |
 | `DEFENSECLAW_URL` / `DEFENSECLAW_TOKEN_FILE` | _(unset)_ | DefenseClaw gateway whose verdict the hook records; unset records none. Plain `http` only to a loopback host |
-| `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw |
+| `DEFENSECLAW_TIMEOUT_MS` | `2000` | how long the hook waits for DefenseClaw; each request names what is left of it, as the connector's do |
 
 ### Inference plane
 
@@ -408,17 +426,20 @@ This two-process seam is locked at the code level by
 | `GAS_LEASE_LIMITS` | on | Each lease's calls run with its envelope's limits from the pinned `platforms/halo/lease-limits.yaml` (tasks, memory with no swap, CPUs). Host AXIS: in that lease's own cgroup v2, killed and removed with the lease; the gateway takes its cgroup over when that is delegated to it alone (a `Delegate=yes` unit), else asks the user's systemd manager for a delegated scope, and refuses to start when neither works. Session sandbox (`SANDBOX_SOCKET`): each call carries the limits and the runner applies them inside the VM, or refuses the call. `off` (dev only) runs calls without limits |
 | `DEFENSECLAW_CONSULT` | `off` | `enforce`: DefenseClaw inspects each turn's prompt before admit (`shared/admit_consult.js`). block or HIGH/CRITICAL → nothing minted, turn ReadOnly; confirm → every label wider than ReadOnly held for approval. Uses `DEFENSECLAW_URL` (loopback in production) and `DEFENSECLAW_TOKEN_FILE`. The ledger keeps class, severity, rule ids, latency; never the prompt |
 | `DEFENSECLAW_CONSULT_FAIL` | `open` | `closed`: no answer vetoes the turn. Production is always closed |
+| `DEFENSECLAW_SESSION` | `on` in the unified gateway when `DEFENSECLAW_CONSULT=enforce`, else `off` | `on` (unified gateway only, needs `DEFENSECLAW_CONSULT=enforce`): GAS also tells DefenseClaw how the session unfolds (`shared/admission/session.js`), under the session id on the Claude Code hook route: `SessionStart`; each turn's prompt as `UserPromptSubmit` and its end as `Stop`; each `run` reported under its check's `tool_use_id` as `PostToolUse`, `PostToolUseFailure` or `PermissionDenied`; `SessionEnd`. Every DefenseClaw request then carries `X-DefenseClaw-Session-Id`. On or off, a request made in a turn names the turn as a W3C `traceparent` and, on the hook route, the work's root lease as `root_session_id` and a subagent's session the session that started it as `parent_session_id` (`AXIS_PARENT_SESSION`), so DefenseClaw's record and GAS's share them (`TELEMETRY_CONTRACT.md` §16). This is what lets DefenseClaw's tool-call chains and session correlation fire; a `chain.*` finding taints the session, and a finding on a run's result withholds it. The turn's prompt is also what DefenseClaw's tool judge weighs each call against (1.0.6 and later). `off` sends the requests GAS sent before: the tool judge then never gets the user's request, and DefenseClaw 1.0.6 holds each session's first tool call about 600 ms for a `SessionStart` that doesn't come. `scripts/defenseclaw_session_ab.mjs` A/Bs the two on latency, security and false positives (`--selftest` against the fake gateway; live against a real one, rules only or with DefenseClaw's judge: `platforms/halo/start_defenseclaw.sh` with `DC_JUDGE=on`); `scripts/defenseclaw_session_latency.mjs` times real Claude Code sessions both ways, request by request (`scripts/lib/request_timing.mjs`). Results on DefenseClaw 1.0.6, and which judge settings to use: `experiments/defenseclaw_judge/RESULTS.md` |
 | `GAS_INGRESS` | `off` (`on` under `GAS_PROFILE=production`, which refuses `off`) | `on`: every tool result is screened before the model sees it (`gateway/inference_plane/ingress_screen.js`, `shared/ingress.js`). With `DEFENSECLAW_CONSULT=enforce` DefenseClaw reads each result: block or HIGH/CRITICAL withholds it (the model gets a fixed notice with the digest; the rule ids stay in the ledger, since naming them would tell whoever wrote the content which pattern to avoid) and taints the session; confirm, or no answer from a fail-closed consult, taints. DefenseClaw's command and path rules (`CMD-*`, `PATH-*`) do not count on content: a script's `rm -rf` or a policy's `~/.kube/config` is ordinary repo text, and running such a command is judged per command; a verdict that rests only on them leaves the result untouched (`ignored_rule_ids`). A result from a tool not in `GAS_WORKSPACE_TOOLS` taints whatever DefenseClaw says. A tainted session holds each turn at ExecuteLocal or narrower with no egress for the rest of the session: a current turn holding more is retired and re-minted ReadOnly, and wider turns are held for the approver, who sees the taint. The ledger keeps one `llm.ingress` row per result and one `axis.taint` row per tainting result, never the content; later commands cite the tainting digests in `admission.evidence` (`ingress`). Taint needs the unified gateway; the standalone proxy only screens and withholds |
 | `GAS_WORKSPACE_TOOLS` | `mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode` | Comma list of tools whose results are the user's side, replacing the default: the gateway's own tools under the MCP server name `axis` (set this if the client names it differently) and the harness's bookkeeping tools, whose results are the harness's or the user's own words. Any other tool's results are outside content |
 | `GAS_INGRESS_SCAN_CHARS` | `262144` | How much of one result DefenseClaw reads, in 16K-character pieces, at most 8 consults at a time; a longer result taints as unscanned. DefenseClaw stops a rule scan after 200 ms and answers 504; such a piece is asked again once in 4K pieces |
 | `GAS_ROUTER_CHECKS` | `off` | Experimental. `on`: the semantic router's jailbreak check (`SEMANTIC_ROUTER_URL`, its v0.3.0 classify API, with `prompt_guard` enabled: `platforms/halo/router-config-checks.yaml`; `shared/router_checks.js`) reads every tool result the rules let through, in the background, and outside tool definitions; a flag, or no answer by the deadline, taints the session, and while the session is untainted its next command and its next turn's lease wait for the verdict. It never withholds. v0.3.0 reads only the first 512 tokens of a text, so the check sends it in pieces of at most 500 bytes, eight at a time, and counts only once it has flagged a canary, since v0.3.0 answers "allow" without looking when its classifier is not loaded. Off by default: on Halo's CPU, v0.3.0's model flagged a classic jailbreak DefenseClaw missed, but not reworded instructions, an instruction in a code comment, or a jailbreak sharing a piece with code, and it flagged a piece of the GPL; a check that misses real attacks and taints ordinary sessions trains approvers to approve |
 | `GAS_ROUTER_CHECK_DEADLINE_MS` | `5000` | How long the next command waits for a tool result's verdict; past it, the pieces not yet sent are dropped and the result taints |
 | `GAS_ROUTER_CHECK_TIMEOUT_MS` | `5000` | Per request to the router |
-| `GAS_MCP_SERVERS` | _(unset)_ | JSON list, or the path of a file holding one, of outside MCP servers the gateway reaches for the agent: `{name, command, args, env, cwd}` (stdio) or `{name, url, headers}`, each optionally `trusted` (`gateway/outside_mcp.js`). Their tools are offered on the gateway's `/mcp` as `<name>__<tool>`. Each tool's definition is screened like a tool result before it is offered (rules, and the router's jailbreak check when on) and withdrawn if it changes later. A tainted session's calls to servers not marked `trusted` are refused: what it read may be steering it, and a query can carry the user's code or names out where no data rule would see them. Each other call's arguments are checked with DefenseClaw's data rules (secrets, keys, personal data, credential exfiltration); a match, or no answer, refuses the call. Nothing is sent for a refused call. Results come back through the screen as outside content unless the server is `trusted`. Ledger: `axis.outside_tools`, `axis.outside_call` |
+| `GAS_MCP_SERVERS` | _(unset)_ | JSON list, or the path of a file holding one, of outside MCP servers the gateway reaches for the agent: `{name, command, args, env, read, hosts, limits, contain}` (stdio) or `{name, url, headers}` (Streamable HTTP), each optionally `trusted` (`gateway/outside_mcp.js`). Their tools are offered on the gateway's `/mcp` as `<name>__<tool>`. Each tool's definition is screened like a tool result before it is offered (rules, and the router's jailbreak check when on) and withdrawn if it changes later. A tainted session's calls to servers not marked `trusted` are refused: what it read may be steering it, and a query can carry the user's code or names out where no data rule would see them. Each other call's arguments are checked with DefenseClaw's data rules (secrets, keys, personal data, credential exfiltration); a match, or no answer, refuses the call. Nothing is sent for a refused call. Results come back through the screen as outside content unless the server is `trusted`; one longer than 1,048,576 characters is not passed on. **A stdio server runs contained** (`shared/outside_containment.js`), through the launcher (`GAS_MCP_LAUNCHER_SOCKET`): as its own account, `gas-mcp-<name>`, under its own AXIS policy (read-only the system directories and its `read` paths, its install and runtime; writable only its state folder, `/var/lib/gas-mcp/<name>`), in its own cgroup with its `limits` (`tasks`, `memory_mb`, `cpus`, lowering `platforms/halo/outside-mcp-limits.yaml`'s defaults, never past its maximum), with only the environment its `env` gives (and PATH, HOME, TMPDIR and LANG, which GAS sets). It has no network unless `hosts` names `host:port` pairs; then it reaches those through AXIS's proxy alone, which refuses a name that resolves to a private address, and every decision is an `axis.outside_egress` row. The launcher kills its cgroup when the gateway stops it or its connection drops. `command` is an absolute path under `read` or the system directories; `cwd` is refused; no `read` path may overlap the user's home, the workspace, or GAS's ledger, keys, catalog and sockets. An entry that cannot be contained is not started (its row says why) unless it says `"contain": false`, which runs it as before, beside the gateway as its user; production refuses to start with either. Native Windows contains no stdio server. An HTTP server's URL is https (plain http only to this machine) with no credentials in it; its client follows no redirect and reads at most 8 MiB per response. Ledger: `axis.outside_tools`, `axis.outside_call`, `axis.outside_stop`, `axis.outside_egress` |
+| `GAS_MCP_LAUNCHER_SOCKET` | _(unset)_ | The outside MCP launcher's socket (`mcp_launcher/launcherd.mjs`, root; `platforms/halo/install_mcp_launcher.sh`, which also writes each server's account, state folder and policy from the same `GAS_MCP_SERVERS` list). The gateway asks it for a server by name, with the digest of its own copy of the entry; the launcher runs only what it was installed with (`entry_mismatch` otherwise) and never takes a command, path or environment from the gateway. Unset: no stdio server runs contained |
+| `GAS_MCP_LAUNCHER_TOKEN_FILE` | _(unset)_ | The token the launcher asks for (`/etc/gas-mcp/launcher.token`, root and the gateway user's group, 0640) |
 | `GAS_MCP_SERVER_NAME` | `axis` | The MCP server name the harness gives the gateway; its tools appear to the model as `mcp__<name>__*` |
 | `GAS_UNGOVERNED_TOOLS` | `keep` (`strip` under `GAS_PROFILE=production`) | `strip`: MCP tools the gateway does not serve are taken out of the tool list the model is offered (`request.tools_removed` on `llm.request`), so outside servers reach it only through `GAS_MCP_SERVERS` |
-| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command the policy authority holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. `gas-approve approve <id> --clear-taint <reason>` also lifts a tainted session's taint until the next result that taints; the written reason goes to the approver's log and the gateway's ledger (`axis.taint` `cleared`). `gas-approve list` shows where the tainting content came from first, and the classifier only as "flagged", "no flag" or "no answer". Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
-| `GAS_BROKER_SOCKET` | _(unset)_ | Broker process socket (`broker/brokerd.mjs`, its own uid; `platforms/halo/install_broker.sh`). The broker owns the ledger and is its only writer: the gateway sends it its events and every authority write (lineage start, run admit and receipt, turn and catalog children, retire, publish export, grant and consume) and never opens `AUDIT_DB`, which then only places the state root, wallet and fallback log. The sandbox helper (config `broker`) redeems each run's receipt with the broker before the exec: once, for that session and lease directory, with the lease chain ACTIVE at the admitted epoch, under a policy the lease is entitled to; anything else refuses the call. It redeems a harness receipt the same way before it starts the harness in the VM, for the digest of exactly what starts. The credential proxy and the file hop ask it before a ticket or an apply (`GAS_BROKER_PROXY_SOCKET`, `GAS_BROKER_UID`): a fetch ticket needs a frozen export from a live writer and reaches only upload-pack; a push ticket needs a live, unspent grant, and its one ref update must be the grant's; a file apply needs a matching live grant. Production requires it and refuses a socket owned by the gateway's uid. Unset: the gateway opens `AUDIT_DB` itself, as before |
+| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command a policy engine holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. `gas-approve approve <id> --clear-taint <reason>` also lifts a tainted session's taint until the next result that taints; the written reason goes to the approver's log and the gateway's ledger (`axis.taint` `cleared`). `gas-approve list` shows where the tainting content came from first, and the classifier only as "flagged", "no flag" or "no answer". Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
+| `GAS_BROKER_SOCKET` | _(unset)_ | Broker process socket (`broker/brokerd.mjs`, its own uid; `platforms/halo/install_broker.sh`). The broker owns the ledger and is its only writer: the gateway sends it its events and every authority write (lineage start, run admit and receipt, turn and catalog children, retire, publish export, grant and consume) and never opens `AUDIT_DB`, which then only places the state root, wallet, fallback log and conversation store. The sandbox helper (config `broker`) redeems each run's receipt with the broker before the exec: once, for that session and lease directory, with the lease chain ACTIVE at the admitted epoch, under a policy the lease is entitled to; anything else refuses the call. It redeems a harness receipt the same way before it starts the harness in the VM, for the digest of exactly what starts. The credential proxy and the file hop ask it before a ticket or an apply (`GAS_BROKER_PROXY_SOCKET`, `GAS_BROKER_UID`): a fetch ticket needs a frozen export from a live writer and reaches only upload-pack; a push ticket needs a live, unspent grant, and its one ref update must be the grant's; a file apply needs a matching live grant. The programs beside the gateway that use the ledger go through it too when it is set: `mint_child_lease.mjs` (so `spawn_subagent_session.sh`), `revoke_lease.mjs`, the `session_start` emitters of the policy-digest and gating checks, the sampler service (`gateway/device_daemon.js`) and the conversation planner (`scripts/work_conversation.mjs`). The ones that read it (`splunk/ship_ledger.mjs`, `audit_read.mjs`, `device_samples_report.mjs`) open the ledger file, so they run as the broker's user with `AUDIT_DB=/var/lib/gas-broker/audit.db`. Production requires it and refuses a socket owned by the gateway's uid. Unset: the gateway opens `AUDIT_DB` itself, as before |
 | `LEMON_ROUTER` | `off` | `on` = consult the semantic router per prompt |
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |
 | `FRONTIER_UPSTREAM` | `https://<llm-gateway>/Anthropic` | frontier tier base (Anthropic-compatible) |
@@ -446,16 +467,16 @@ This two-process seam is locked at the code level by
   when a hook fails, times out or is missing, and the hook runs in the agent's
   own process tree. See
   [`HOOK_EVALUATION.md`](../tests/agent_harness_integrations/claude_code/HOOK_EVALUATION.md).
-- **The policy authority is a gate of its own.** The broker checks the
+- **The policy engines are a gate of their own.** The broker checks the
   caller's lease and AXIS contains what a command can touch; only the policy
-  authority reads what the command does. A refused command never runs and its
-  record names the authority, the rule and the policy digest.
-- **DefenseClaw is the policy authority by default.** With
-  `GAS_POLICY_AUTHORITY=defenseclaw` it alone decides what a command may do;
-  the AMD rules are not loaded. The connector enforces its verdict, refuses
-  when it does not answer, and keeps the lease checks and the record: it can
-  add a refusal for the lease, never admit what DefenseClaw refused. The
-  Claude Code hook's call to DefenseClaw still only logs.
+  engines read what the command does. A refused command never runs and its
+  record names the engines, the rule and the policy digest.
+- **DefenseClaw and the AMD rules both judge each command by default.** With
+  `GAS_POLICY_ENGINES=defenseclaw,amd` either one's refusal refuses the call,
+  and it runs only when both admit it. The connector enforces the stricter
+  verdict, refuses when DefenseClaw does not answer, and keeps the lease checks
+  and the record: it can add a refusal for the lease, never admit what an
+  engine refused. The Claude Code hook's call to DefenseClaw still only logs.
 
 ## Quick start
 

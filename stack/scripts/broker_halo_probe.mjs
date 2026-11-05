@@ -218,7 +218,7 @@ async function main() {
       AXIS_WORKSPACE: run,
       AXIS_SESSION: "broker-probe",
       AXIS_USER: "probe",
-      GAS_POLICY_AUTHORITY: "none",
+      GAS_POLICY_ENGINES: "none",
       LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",

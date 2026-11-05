@@ -129,6 +129,34 @@ test("a run call is a Claude Code PreToolUse of Bash, under the harness's tool_u
   });
 });
 
+test("a call names its turn as a traceparent and, on the hook route, its work and a subagent's parent session", async () => {
+  await withGateway(async (dc, engine) => {
+    const trace = { trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", root_span_id: "00f067aa0ba902b7", turn: 2 };
+    const lineage = { campaign_id: "root-lease", lease_id: "turn-lease", parent_session: "parent-session" };
+    await engine.evaluate(callFor("ls", { trace, lineage }));
+    const [{ body, headers }] = dc.requests;
+    assert.equal(headers.traceparent, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    assert.equal(body.root_session_id, "root-lease");
+    assert.equal(body.session_id, "admission-fixture", "under its own session");
+    assert.equal(body.parent_session_id, "parent-session");
+
+    const inspect = new DefenseClawAdmission({
+      url: dc.url, token: dc.token, connector: "claudecode", clientName: "cc-hook", route: "inspect",
+    });
+    await inspect.evaluate(callFor("ls", { trace, lineage }));
+    assert.equal(dc.requests[1].headers.traceparent, headers.traceparent);
+    assert.equal(dc.requests[1].body.root_session_id, undefined, "the inspect route takes no lineage");
+    assert.equal(dc.requests[1].body.parent_session_id, undefined);
+
+    await engine.evaluate(callFor("ls"));
+    assert.equal(dc.requests[2].headers.traceparent, undefined, "a call outside a trace names none");
+    assert.equal(dc.requests[2].body.root_session_id, undefined);
+
+    await engine.evaluate(callFor("ls", { lineage: { ...lineage, parent_session: "admission-fixture" } }));
+    assert.equal(dc.requests[3].body.parent_session_id, undefined, "a session is not its own parent");
+  });
+});
+
 test("the inspect route asks the generic endpoint, with the session and DefenseClaw's CSRF marker", async () => {
   await withGateway(async (dc) => {
     const engine = new DefenseClawAdmission({
@@ -143,6 +171,37 @@ test("the inspect route asks the generic endpoint, with the session and DefenseC
     assert.equal(v.decision, "refuse");
   });
   assert.throws(() => new DefenseClawAdmission({ route: "openclaw" }), /route must be/);
+});
+
+test("a request on the hook route names how long GAS still waits for its answer; one on the inspect route doesn't", async () => {
+  await withGateway(async (dc, engine) => {
+    await engine.evaluate(callFor("ls"));
+    await engine.evaluatePrompt({ text: "summarize README.md" });
+    const [hook, prompt] = dc.requests;
+    assert.equal(hook.url, "/api/v1/claude-code/hook");
+    const within = Number(hook.headers["x-defenseclaw-hook-answer-within-ms"]);
+    assert.ok(Number.isInteger(within) && within > 0 && within <= TIMEOUT_MS, `${within} ms of ${TIMEOUT_MS}`);
+    assert.equal(prompt.url, "/api/v1/inspect/tool");
+    assert.equal(prompt.headers["x-defenseclaw-hook-answer-within-ms"], undefined);
+  });
+});
+
+test("the wait a hook request names is what is left of the timeout after reading /health", async () => {
+  const named = [];
+  const json = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json" } });
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith("/health")) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return json({ provenance: { content_hash: FAKE_CONTENT_HASH, binary_version: "1.0.7" } });
+    }
+    named.push(Number(init.headers["x-defenseclaw-hook-answer-within-ms"]));
+    return json({ action: "allow", raw_action: "allow", severity: "NONE" });
+  };
+  const engine = new DefenseClawAdmission({ token: "t", timeoutMs: 1000, fetchImpl });
+  await engine.evaluate(callFor("ls"));
+  await engine.evaluate(callFor("ls"));
+  assert.ok(named[0] > 0 && named[0] <= 860, `${named[0]} ms named after a 150 ms /health read`);
+  assert.ok(named[1] > named[0], "the next call reuses the policy read after the last verdict, so more is left");
 });
 
 test("a verdict names the policy that judged it and DefenseClaw's own evaluation", async () => {
@@ -215,12 +274,12 @@ test("without a token nothing is sent", async () => {
   assert.match(v.reason, /no DefenseClaw gateway token/);
 });
 
-test("GAS_POLICY_AUTHORITY=defenseclaw needs a readable token file and known settings", () => {
+test("GAS_POLICY_ENGINES=defenseclaw needs a readable token file and known settings", () => {
   const dir = mkdtempSync(join(tmpdir(), "dc-factory-"));
   try {
     const tokenFile = join(dir, "token");
     writeFileSync(tokenFile, "secret-token\n", { mode: 0o600 });
-    const dc = (env) => admissionFromEnv({ GAS_POLICY_AUTHORITY: "defenseclaw", ...env });
+    const dc = (env) => admissionFromEnv({ GAS_POLICY_ENGINES: "defenseclaw", ...env });
     assert.throws(() => dc({}), /needs DEFENSECLAW_TOKEN_FILE/);
     assert.throws(() => dc({ DEFENSECLAW_TOKEN_FILE: join(dir, "missing") }), /cannot be read: ENOENT/);
     writeFileSync(join(dir, "empty"), "");
@@ -257,7 +316,8 @@ const KERNEL = { session: "admission-fixture", user: "alice", user_source: "kern
 test("the agent-gateway route sends GAS's run as a pre_tool shell event, within the route's closed contract", async () => {
   await withGateway(async (dc) => {
     const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token, route: "agent-gateway" });
-    const v = await engine.evaluate(callFor("cat ~/.ssh/id_rsa", { toolUseId: "toolu_01abc", root: "root-lease-1" }));
+    const lineage = { campaign_id: "root-lease-1", lease_id: "turn-lease-1", parent_session: null };
+    const v = await engine.evaluate(callFor("cat ~/.ssh/id_rsa", { toolUseId: "toolu_01abc", lineage }));
     const [{ url, body, headers }] = dc.requests;
     assert.equal(url, "/api/v1/agent-gateway/hook");
     assert.deepEqual(body, {
@@ -292,9 +352,8 @@ test("acting_for names only a uid the kernel named; a user GAS only asserts is n
   assert.equal(actingFor(null), null);
   await withGateway(async (dc) => {
     const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token });
-    await engine.evaluate(callFor("ls", { identity: KERNEL, root: "root-lease-1" }));
+    await engine.evaluate(callFor("ls", { identity: KERNEL }));
     assert.equal(dc.requests[0].body.acting_for, undefined, "only the agent-gateway route takes a principal");
-    assert.equal(dc.requests[0].body.root_session_id, undefined);
   });
 });
 

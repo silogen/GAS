@@ -71,19 +71,24 @@ With those, `node scripts/audit_read.mjs --store splunk` reads it, and
 `node splunk/ship_ledger.mjs`, with `AUDIT_DB`, `SPLUNK_HEC_URL`,
 `SPLUNK_HEC_TOKEN_FILE` and `SPLUNK_HEC_ACK=1`, copies the ledger's new events
 to the main index. Nothing in this repository runs it: the orchestrator runs it
-after each session, or a timer does.
+after each session, or a timer does. With the broker (`GAS_BROKER_SOCKET`), the
+ledger is the broker's `/var/lib/gas-broker/audit.db`, which only the
+`gas-broker` user can read: run the shipper as that user, with `AUDIT_DB` set
+to it.
 
-**Policy authority.** `GAS_POLICY_AUTHORITY` picks who decides policy, and the
-connector enforces that authority's verdict. DefenseClaw is the default
-(below). `GAS_POLICY_AUTHORITY=amd` runs the AMD rules instead, in process,
-with no DefenseClaw. Switching means restarting the connector.
-Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
+**Policy engines.** `GAS_POLICY_ENGINES` picks the engines that judge each
+command, and the connector enforces the stricter verdict. The default,
+`defenseclaw,amd`, asks DefenseClaw (below) and the AMD rules, in process. The
+two parse commands differently, so each refuses commands the other admits
+(`tests/admission/fixtures.json` records which). `GAS_POLICY_ENGINES=amd`
+runs the AMD rules alone, with no DefenseClaw. Switching means restarting the
+connector. Check it with real AXIS: `bash scripts/admission_demo.sh ./artifacts/admission`
 ([`demos/admission/`](./demos/admission/README.md)).
 
-**DefenseClaw.** It is the connector's default engine: without
+**DefenseClaw.** It is one of the connector's default engines: without
 `DEFENSECLAW_TOKEN_FILE` (Halo's `env.sh` points it at
 `$DEFENSECLAW_HOME/token`) the connector does not start, so start DefenseClaw
-first or name `GAS_POLICY_AUTHORITY=amd`. The authority, the Claude Code hook and the
+first or name `GAS_POLICY_ENGINES=amd`. The engines, the Claude Code hook and the
 DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
@@ -104,7 +109,7 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 - its own `HOME`, and never `defenseclaw setup`, which patches
   `~/.claude/settings.json`.
 
-Check it with real AXIS: `GAS_POLICY_AUTHORITY=defenseclaw bash scripts/admission_demo.sh`.
+Check it with real AXIS: `GAS_POLICY_ENGINES=defenseclaw,amd bash scripts/admission_demo.sh`.
 
 What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
 partition and scorer, and on one third-party benchmark (Halo, October 2026):

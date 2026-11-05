@@ -5,7 +5,8 @@
 
 # install_service.sh — run the node device sampler as a systemd user service,
 # so device_samples and runtime health are recorded while no agent session
-# runs. No sudo. Writes into the same AUDIT_DB as the gateway (env.sh).
+# runs. No sudo. Writes into the same ledger as the gateway: AUDIT_DB (env.sh),
+# or the broker's with GAS_BROKER_SOCKET in the overrides below.
 #
 #   bash stack/platforms/halo/install_service.sh            install, enable, start
 #   bash stack/platforms/halo/install_service.sh --remove   stop, disable, remove the unit

@@ -176,8 +176,8 @@ For `LEMON_ROUTER=on`, start the router first:
 
 **DefenseClaw.** `bash stack/platforms/halo/start_defenseclaw.sh` prints
 `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`. With
-`GAS_POLICY_AUTHORITY=defenseclaw` (the default) it judges each `run` call, with the AMD rule
-pack, and the connector enforces its verdict; with `CLAUDE_HOOK=log` the
+`GAS_POLICY_ENGINES=defenseclaw,amd` (the default) it judges each `run` call, with the AMD rule
+pack, beside the AMD rules in process, and the connector enforces the stricter verdict; with `CLAUDE_HOOK=log` the
 Claude Code hook records its verdict next to each tool call (see the
 [Claude Code test's README](./tests/agent_harness_integrations/claude_code/README.md#optional-the-pretooluse-hook)).
 DefenseClaw refuses a data directory with a group- or other-writable parent,

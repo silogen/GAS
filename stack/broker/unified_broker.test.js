@@ -15,6 +15,8 @@ import { join } from "node:path";
 
 import { startBrokerProcess } from "./test_support.js";
 import { createUnifiedGateway } from "../gateway/unified_server.js";
+import { SessionIdentity } from "../gateway/tool_plane/identity.js";
+import { commitLineageStart, commitTurnChild, retireLeaseCone } from "../gateway/tool_plane/broker.js";
 import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 
 const ok = { code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 };
@@ -40,7 +42,7 @@ test("the unified gateway admits through the broker process and never opens the 
   const env = {
     GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
     AUDIT_DB: join(dir, "gateway", "audit.db"),
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-broker",
@@ -85,4 +87,65 @@ test("the unified gateway admits through the broker process and never opens the 
   const handle = db.prepare("SELECT lease_id, session FROM handles WHERE command_id = ?").get(run.receipt.command_id);
   assert.deepEqual(handle, { lease_id: child, session: "gw-broker" });
   db.close();
+});
+
+test("a subagent's gateway mints its turns under its own lease: never wider, and revoked with its parent turn", async (t) => {
+  const broker = await startBrokerProcess(t);
+  const dir = await mkdtemp(join(tmpdir(), "unified-broker-sub-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const replay = join(dir, "testing.json");
+  await writeFile(
+    replay,
+    JSON.stringify({
+      replay: true,
+      threshold: 0.7,
+      questions: {
+        Investigation: { noul: 0.1 },
+        Testing: { noul: 0.95 },
+        Remediation: { noul: 0.1 },
+        Research: { noul: 0.1 },
+      },
+    }),
+  );
+  const sink = broker.ledger();
+  const parent = new SessionIdentity({ AXIS_SESSION: "gw-parent", AXIS_USER: "alice" });
+  assert.equal(commitLineageStart(sink, { identity: parent, env: {} }).ok, true);
+  const root = parent.lineage.lease_id;
+  const turn = commitTurnChild(sink, { identity: parent, envelope: "ReadOnly", approval: "allow", env: {} }).lease.lease_id;
+  const subagent = commitTurnChild(sink, { identity: parent, envelope: "ReadOnly", parent_lease_id: turn, env: {} }).lease.lease_id;
+
+  const env = {
+    GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+    AUDIT_DB: join(dir, "gateway", "audit.db"),
+    GAS_POLICY_ENGINES: "none",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "gw-subagent",
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: subagent,
+    AXIS_PARENT_LEASE_ID: turn,
+    AXIS_CAMPAIGN_ID: root,
+    AXIS_ENVELOPE: "ReadOnly",
+    LEMON_CLASSIFY: "on",
+    AXIS_JEV_REPLAY: replay,
+  };
+  const gw = createUnifiedGateway({ env, exec: async () => ok });
+  t.after(() => gw.close());
+
+  const asked = await gw.classifyRequest({ messages: [{ role: "user", content: "run the tests" }] });
+  assert.equal(asked.envelope, "ExecuteLocal");
+  const own = gw.identity.lineage.lease_id;
+  const run = await gw.runTool("npm test");
+  assert.equal(run.ran, true);
+  assert.equal(run.event.lease_id, own);
+  assert.equal(run.event.policy_digest, verifyEnvelopePolicyDigest("ReadOnly", env).actual);
+  const db = broker.db();
+  const row = db.prepare("SELECT parent_lease_id, envelope FROM leases WHERE lease_id = ?").get(own);
+  db.close();
+  assert.deepEqual({ ...row }, { parent_lease_id: subagent, envelope: "ReadOnly" });
+
+  assert.ok(retireLeaseCone(sink, turn).includes(own));
+  const after = await gw.runTool("npm test");
+  assert.equal(after.ran, false);
+  assert.equal(after.event.admission.reason, "lease_revoked");
 });
