@@ -10,6 +10,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isNamedHuman } from "./effect_grant.js";
+import { parseSpecifiers, parseVersion } from "./registry/pep440.js";
+import { isValidName, normalizeName } from "./registry/requirements.js";
 
 /** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
 function parseRepositoryId(value) {
@@ -105,6 +107,146 @@ export function normalizeSqlParams(raw) {
   });
 }
 
+const REGISTRY_FIELDS = new Set([
+  "audience",
+  "scopes",
+  "slot",
+  "ecosystem",
+  "index",
+  "file_hosts",
+  "installer",
+  "allow",
+  "amber",
+  "allow_pth",
+  "limits",
+]);
+const REGISTRY_LIMITS = Object.freeze({ max_bytes: 64 * 1024 * 1024, timeout_ms: 60_000 });
+const REGISTRY_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?$/;
+
+function registryHost(value, slot) {
+  const host = String(value || "").trim().toLowerCase();
+  if (!REGISTRY_HOST.test(host) || /^[0-9.]+(:\d+)?$/.test(host)) {
+    throw new Error(`catalog registry hosts are DNS names, not addresses (${slot})`);
+  }
+  return host;
+}
+
+function registryIndex(value, slot) {
+  let url;
+  try {
+    url = new URL(String(value || "").trim());
+  } catch {
+    throw new Error(`catalog registry index must be an https URL (${slot})`);
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new Error(`catalog registry index must be an https URL, without credentials, query or fragment (${slot})`);
+  }
+  registryHost(url.host, slot);
+  return url.href.endsWith("/") ? url.href : `${url.href}/`;
+}
+
+/** The hop's installer is pinned here and nowhere else: never taken from registry metadata. */
+function registryInstaller(value, slot) {
+  const fields = Object.keys(value && typeof value === "object" ? value : {});
+  const version = String(value?.version || "").trim();
+  const sha256 = String(value?.sha256 || "").trim().toLowerCase();
+  if (
+    value?.name !== "pip" ||
+    !parseVersion(version) ||
+    !/^[0-9a-f]{64}$/.test(sha256) ||
+    fields.some((k) => !["name", "version", "sha256"].includes(k))
+  ) {
+    throw new Error(`catalog registry installer must pin pip by exact version and sha256 (${slot})`);
+  }
+  return { name: "pip", version, sha256 };
+}
+
+function registryNames(value, slot, field) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error(`catalog registry ${field} must be a list (${slot})`);
+  for (const n of value) {
+    if (!isValidName(n)) throw new Error(`catalog registry ${field} names something that is not a package (${slot})`);
+  }
+  return [...new Set(value.map(normalizeName))];
+}
+
+function registryAllow(value, slot) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) throw new Error(`catalog registry allow must be a list (${slot})`);
+  const seen = new Set();
+  return value.map((entry) => {
+    const named = typeof entry === "string";
+    const name = named ? entry.trim() : String(entry?.name || "").trim();
+    const versions = named ? "" : String(entry?.versions ?? "").trim();
+    if (!isValidName(name)) throw new Error(`catalog registry allow names something that is not a package (${slot})`);
+    if (!named && Object.keys(entry || {}).some((k) => !["name", "key", "versions"].includes(k))) {
+      throw new Error(`catalog registry allow entries have a name and versions only (${slot})`);
+    }
+    try {
+      parseSpecifiers(versions);
+    } catch (e) {
+      throw new Error(`catalog registry allow ${name}: ${e.message} (${slot})`);
+    }
+    const key = normalizeName(name);
+    if (seen.has(key)) throw new Error(`catalog registry allow names ${name} twice (${slot})`);
+    seen.add(key);
+    return { name, key, versions };
+  });
+}
+
+function registryLimit(value, fallback, what, slot) {
+  if (value == null) return fallback;
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`catalog registry ${what} must be a positive integer (${slot})`);
+  return value;
+}
+
+function registryLimits(value, slot) {
+  if (value == null) return { ...REGISTRY_LIMITS, packages: {} };
+  const only = (obj, keys, what) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj) || Object.keys(obj).some((k) => !keys.includes(k))) {
+      throw new Error(`catalog registry ${what} has ${keys.join(", ")} only (${slot})`);
+    }
+  };
+  only(value, ["max_bytes", "timeout_ms", "packages"], "limits");
+  const max_bytes = registryLimit(value.max_bytes, REGISTRY_LIMITS.max_bytes, "limits.max_bytes", slot);
+  const timeout_ms = registryLimit(value.timeout_ms, REGISTRY_LIMITS.timeout_ms, "limits.timeout_ms", slot);
+  const packages = {};
+  for (const [name, limit] of Object.entries(value.packages ?? {})) {
+    if (!isValidName(name)) throw new Error(`catalog registry limits name something that is not a package (${slot})`);
+    only(limit, ["max_bytes", "timeout_ms"], `limits.packages.${name}`);
+    packages[normalizeName(name)] = {
+      max_bytes: registryLimit(limit.max_bytes, max_bytes, `limits.packages.${name}.max_bytes`, slot),
+      timeout_ms: registryLimit(limit.timeout_ms, timeout_ms, `limits.packages.${name}.timeout_ms`, slot),
+    };
+  }
+  return { max_bytes, timeout_ms, packages };
+}
+
+function normalizeRegistry(item, scopes) {
+  const slot = String(item?.slot || "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(slot)) throw new Error("catalog registry slot required");
+  const unknown = Object.keys(item).find((k) => !REGISTRY_FIELDS.has(k));
+  if (unknown) throw new Error(`catalog registry ${unknown} is not a registry field (${slot})`);
+  if (item.ecosystem !== "pypi") throw new Error(`catalog registry ecosystem must be pypi (${slot})`);
+  const index = registryIndex(item.index, slot);
+  if (item.file_hosts != null && !Array.isArray(item.file_hosts)) throw new Error(`catalog registry file_hosts must be a list (${slot})`);
+  const amber = item.amber ?? "approver";
+  if (amber !== "approver" && amber !== "refuse") throw new Error(`catalog registry amber is approver or refuse (${slot})`);
+  return {
+    audience: "registry",
+    scopes,
+    slot,
+    ecosystem: "pypi",
+    index,
+    file_hosts: [...new Set([new URL(index).host, ...(item.file_hosts ?? []).map((h) => registryHost(h, slot))])],
+    installer: registryInstaller(item.installer, slot),
+    allow: registryAllow(item.allow, slot),
+    amber,
+    allow_pth: registryNames(item.allow_pth, slot, "allow_pth"),
+    limits: registryLimits(item.limits, slot),
+  };
+}
+
 /** Authored remote audiences. Empty = no egress (default). Jev never sees this. */
 export function normalizeEgress(raw) {
   if (raw == null || raw === "" || raw === "none") return [];
@@ -119,6 +261,7 @@ export function normalizeEgress(raw) {
       if (audience === "file") throw new Error("catalog file egress needs slot and dest_root");
       if (audience === "sql") throw new Error("catalog sql egress needs slot, dest_root, and statement");
       if (audience === "mail") throw new Error("catalog mail egress needs slot, from, and to");
+      if (audience === "registry") throw new Error("catalog registry egress needs slot, index, and installer");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -181,6 +324,10 @@ export function normalizeEgress(raw) {
         throw new Error(`catalog mail to must be a named mailbox (${slot})`);
       }
       out.push({ audience, scopes, slot, from, to });
+      continue;
+    }
+    if (audience === "registry") {
+      out.push(normalizeRegistry(item, scopes));
       continue;
     }
     const dest = audience === "github" ? githubDestFields(item) : {};
