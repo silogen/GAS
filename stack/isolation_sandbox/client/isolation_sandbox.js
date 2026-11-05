@@ -11,12 +11,20 @@
 //
 // The helper identifies this process by its kernel uid; nothing here is an
 // identity claim. Lease and admission decisions stay in the gateway.
+//
+// With `treeBin` (the helper binary, run as this process's own account), the
+// helper never opens this process's files: importPath packs the directory
+// here and sends the tar, and syncBack fetches the sandbox's tar and applies
+// it here, with the helper's own filter and two-rename swap.
 
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import net from "node:net";
 
 export const CONTROL_PROTOCOL_VERSION = 1;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
+const ARCHIVE_TIMEOUT_MS = 330_000;
 
 /** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
  *  as `startHarness` sends them, and whether it runs on a terminal, not the
@@ -50,8 +58,10 @@ export class SandboxError extends Error {
   }
 }
 
-/** Sends one control request and resolves with the response `body`. */
-export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal } = {}) {
+/** Sends one control request and resolves with the response `body`. A
+ *  `payload` (the tar of import_archive) follows the request line, and this
+ *  side then ends its writing. */
+export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal, payload = null } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     const chunks = [];
@@ -86,6 +96,7 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal } = 
     }
     socket.on("connect", () => {
       socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+      if (payload) socket.end(payload);
     });
     socket.on("data", (chunk) => {
       size += chunk.length;
@@ -114,6 +125,103 @@ export function controlRequest(socketPath, op, { timeoutMs = 60_000, signal } = 
   });
 }
 
+/** Sends fetch_archive and resolves with the tar after the response line. */
+export function controlArchive(socketPath, op, { timeoutMs = ARCHIVE_TIMEOUT_MS, maxBytes = MAX_ARCHIVE_BYTES } = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    let buffered = Buffer.alloc(0);
+    let header = null;
+    let parts = [];
+    let received = 0;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new SandboxError("timeout", `helper did not answer in ${timeoutMs} ms`)),
+      timeoutMs,
+    );
+    const take = (chunk) => {
+      parts.push(chunk);
+      received += chunk.length;
+      if (received >= header.bytes) finish(resolve, Buffer.concat(parts).subarray(0, header.bytes));
+    };
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
+    });
+    socket.on("data", (chunk) => {
+      if (header) return take(chunk);
+      buffered = Buffer.concat([buffered, chunk]);
+      const newline = buffered.indexOf(0x0a);
+      if (newline === -1) {
+        if (buffered.length > MAX_RESPONSE_BYTES) finish(reject, new SandboxError("protocol", "helper response too large"));
+        return;
+      }
+      let response;
+      try {
+        response = JSON.parse(buffered.subarray(0, newline).toString("utf8"));
+      } catch (e) {
+        finish(reject, new SandboxError("protocol", `bad helper response: ${e.message}`));
+        return;
+      }
+      if (response.status !== "ok") {
+        finish(reject, new SandboxError(response.error?.kind || "unknown", response.error?.message || ""));
+        return;
+      }
+      const bytes = response.body?.kind === "archive" ? response.body.bytes : NaN;
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxBytes) {
+        finish(reject, new SandboxError("protocol", `bad archive header ${JSON.stringify(response.body)}`));
+        return;
+      }
+      header = { bytes };
+      parts = [];
+      take(buffered.subarray(newline + 1));
+    });
+    socket.on("error", (e) => finish(reject, new SandboxError("unavailable", e.message)));
+    socket.on("end", () => finish(reject, new SandboxError("protocol", "helper closed the connection before the archive ended")));
+  });
+}
+
+/** Runs `<treeBin> tree <args>` as this process's own account, with `input`
+ *  on its stdin. A failure carries the helper's error kind. */
+export function runTree(treeBin, args, { input = null, timeoutMs = ARCHIVE_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(treeBin, ["tree", ...args], { stdio: ["pipe", "pipe", "pipe"], env: {} });
+    const out = [];
+    const err = [];
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout.on("data", (c) => out.push(c));
+    child.stderr.on("data", (c) => err.push(c));
+    child.stdin.on("error", () => {});
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      reject(new SandboxError("unavailable", `${treeBin}: ${e.message}`));
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      const stdout = Buffer.concat(out);
+      const stderr = Buffer.concat(err).toString("utf8").trim();
+      if (code === 0) {
+        resolve({ stdout, stderr });
+        return;
+      }
+      let error = null;
+      try {
+        error = JSON.parse(stderr);
+      } catch {
+        /* not the helper's JSON */
+      }
+      const kind = error?.kind || (signal ? "timeout" : "internal");
+      reject(new SandboxError(kind, error?.message || stderr || `exit ${code ?? signal}`));
+    });
+    child.stdin.end(input || undefined);
+  });
+}
+
 /** Same filter as gateway/tool_plane/axis.js's stripAxisLogs: AXIS logs its own
  *  tracing and banners to the tool's stdout/stderr. */
 export function stripAxisLogs(text) {
@@ -133,9 +241,11 @@ export function stripAxisLogs(text) {
 }
 
 export class SessionSandbox {
-  constructor(socketPath, handle) {
+  /** `tree`: { bin, root } when this process keeps the workspace source itself. */
+  constructor(socketPath, handle, { tree = null } = {}) {
     this.socketPath = socketPath;
     this.handle = handle;
+    this.tree = tree;
     this.closed = false;
   }
 
@@ -246,10 +356,19 @@ export class SessionSandbox {
 
   /** Copies `<workspaceSource>/<path>` (a directory) into the sandbox. */
   async importPath(path) {
+    if (this.tree) {
+      const { stdout, stderr } = await runTree(this.tree.bin, ["pack", this.tree.root, path]);
+      await controlRequest(
+        this.socketPath,
+        { operation: "import_archive", sandbox_id: this.handle.sandbox_id, dest: path },
+        { timeoutMs: ARCHIVE_TIMEOUT_MS, payload: stdout },
+      );
+      return JSON.parse(stderr);
+    }
     const body = await controlRequest(
       this.socketPath,
       { operation: "import", sandbox_id: this.handle.sandbox_id, path },
-      { timeoutMs: 330_000 },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
     );
     return body.import;
   }
@@ -258,10 +377,21 @@ export class SessionSandbox {
    *  same directory of the sandbox; `keep` entries directly below it stay as
    *  they are on the host. */
   async syncBack({ keep = [], path } = {}) {
+    if (this.tree) {
+      if (!path) throw new SandboxError("invalid_request", "sync_back of a kept tree needs a path");
+      const archive = await controlArchive(this.socketPath, {
+        operation: "fetch_archive",
+        sandbox_id: this.handle.sandbox_id,
+        path,
+      });
+      const keepArgs = keep.flatMap((name) => ["--keep", name]);
+      const { stdout } = await runTree(this.tree.bin, ["unpack", this.tree.root, path, ...keepArgs], { input: archive });
+      return JSON.parse(stdout.toString("utf8"));
+    }
     const body = await controlRequest(
       this.socketPath,
       { operation: "sync_back", sandbox_id: this.handle.sandbox_id, keep, ...(path ? { path } : {}) },
-      { timeoutMs: 330_000 },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
     );
     return body.export;
   }
@@ -291,19 +421,26 @@ export class SessionSandbox {
 
 /** Boots a sandbox for `sessionId`. `lease` uses the gateway's lineage fields.
  *  With `emptyWorkspace`, nothing is copied at boot: `workspaceSource` is only
- *  where `importPath` reads and `syncBack` writes. */
+ *  where `importPath` reads and `syncBack` writes. With `treeBin`, that is
+ *  done here and the helper is never told the path. */
 export async function createSessionSandbox({
   socketPath,
   sessionId,
   lease,
   workspaceSource,
   emptyWorkspace = false,
+  treeBin = null,
   timeoutMs = 60_000,
 }) {
+  if (treeBin && !(emptyWorkspace && workspaceSource)) {
+    throw new SandboxError("invalid_request", "treeBin needs emptyWorkspace and a workspaceSource");
+  }
   const spec = { session_id: sessionId };
   if (lease) spec.lease = lease;
-  if (workspaceSource) spec.workspace_source = workspaceSource;
+  if (workspaceSource && !treeBin) spec.workspace_source = workspaceSource;
   if (emptyWorkspace) spec.empty_workspace = true;
   const body = await controlRequest(socketPath, { operation: "create", spec }, { timeoutMs });
-  return new SessionSandbox(socketPath, body.handle);
+  return new SessionSandbox(socketPath, body.handle, {
+    tree: treeBin ? { bin: treeBin, root: workspaceSource } : null,
+  });
 }

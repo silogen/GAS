@@ -100,7 +100,9 @@ const PARENT_ONLY = [
 /** The env of a subagent's gateway: the parent's, without that session's own
  *  fields, presenting the minted lease, at its level and with its deadline,
  *  and naming the delegating session as its parent (DefenseClaw's
- *  parent_session_id). The parent's sampler keeps sampling the node. */
+ *  parent_session_id). The parent's sampler keeps sampling the node, and the
+ *  parent's checkpointer keeps checkpointing the ledger: a second one on the
+ *  same ledger would fork the chain the witness holds. */
 export function subagentGatewayEnv(env, { session, parentSession, lease, parentLease, envelope, token, depth, deadline, rootSession }) {
   const out = { ...env };
   for (const key of PARENT_ONLY) delete out[key];
@@ -116,6 +118,7 @@ export function subagentGatewayEnv(env, { session, parentSession, lease, parentL
     GAS_DELEGATE_DEADLINE: String(deadline),
     GAS_SUBAGENT_ROOT_SESSION: rootSession,
     DEVICE_SAMPLE_INTERVAL_MS: "0",
+    LEDGER_CHECKPOINTS: "off",
   };
 }
 

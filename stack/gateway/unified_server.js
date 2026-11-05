@@ -24,7 +24,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,6 +83,8 @@ import {
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
 import { assertPlatformReady, assertProductionReady, verifyCatalogPin, isProduction } from "../shared/gas_profile.js";
+import { enforceLayout } from "../shared/gas_layout.js";
+import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
@@ -119,6 +121,20 @@ import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 // Held catalog labels an approver can release. unknown_catalog_row is not one.
 const APPROVABLE = new Set(["catalog_require_approval", "consult_confirm"]);
 
+/** GATEWAY_MCP_TOKEN, else GATEWAY_MCP_TOKEN_FILE, else the service's
+ *  credential (systemd LoadCredential=mcp-token). Empty means mint one. */
+function pinnedMcpToken(env) {
+  const direct = String(env.GATEWAY_MCP_TOKEN || "").trim();
+  if (direct) return direct;
+  const named = String(env.GATEWAY_MCP_TOKEN_FILE || "").trim();
+  const credential = env.CREDENTIALS_DIRECTORY ? join(env.CREDENTIALS_DIRECTORY, "mcp-token") : "";
+  const file = named || (credential && existsSync(credential) ? credential : "");
+  if (!file) return "";
+  const token = readFileSync(file, "utf8").trim();
+  if (!token) throw new Error(`/mcp bearer token file ${file} is empty`);
+  return token;
+}
+
 function approvedDecisions(decisions) {
   return decisions.map((d) => {
     if (!APPROVABLE.has(d.reason)) return d;
@@ -147,17 +163,19 @@ export function createUnifiedGateway({
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
   applySessionDefault(env);
   assertProductionReady(env);
+  const pinnedToken = pinnedMcpToken(env);
   const cfg = {
     axisBin: env.AXIS_BIN || "axis",
     auditDb: env.AUDIT_DB || "./audit.db",
     port: Number(env.GATEWAY_PORT || 13400),
     // Hardening for the MCP-over-HTTP tool endpoint (it is a local network
     // listener, unlike a stdio pipe): bind loopback-only, require a bearer token,
-    // and validate Origin against DNS-rebinding. GATEWAY_MCP_TOKEN pins the token
-    // (else one is minted and logged). GATEWAY_BIND overrides the bind host.
+    // and validate Origin against DNS-rebinding. GATEWAY_MCP_TOKEN or its file
+    // pins the token (else one is minted and logged). GATEWAY_BIND overrides the
+    // bind host.
     bindHost: String(env.GATEWAY_BIND || "127.0.0.1").trim(),
-    mcpToken: String(env.GATEWAY_MCP_TOKEN || "").trim() || randomUUID(),
-    mcpTokenMinted: !String(env.GATEWAY_MCP_TOKEN || "").trim(),
+    mcpToken: pinnedToken || randomUUID(),
+    mcpTokenMinted: !pinnedToken,
   };
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
@@ -182,6 +200,10 @@ export function createUnifiedGateway({
   // opens it; AUDIT_DB then only places the state root, wallet and fallback.
   const sink =
     brokerLedgerFromEnv(env, { production: isProduction(env) }) ?? new SqliteEventSink({ dbPath: cfg.auditDb });
+  if (sink.moved?.()) {
+    sink.close();
+    throw new Error(sink.health().lastError);
+  }
   const fallback = new JsonlFallbackSink({ filePath: defaultFallbackPath(cfg.auditDb) });
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
@@ -227,6 +249,21 @@ export function createUnifiedGateway({
       "ignored standing intent flags (unsupported in connector config):",
       standingIntent.join(","),
     );
+  }
+  // A brokered gateway never opens the ledger; the broker, its only writer,
+  // runs these checks and its checkpoints.
+  let ledger = { checkpointer: null, ready: Promise.resolve(null) };
+  if (!sink.brokerRemote) {
+    ledger = startLedgerChecks({
+      sink,
+      env,
+      log: (m) => log(`ledger: ${m}`),
+      emit: (event, fields) =>
+        sink.emit({ event, time: Date.now() / 1000, identity: identity.identityBlock?.() ?? null, ...fields }),
+      production: isProduction(env),
+    });
+  } else if (String(env.LEDGER_SIGNER || "").trim()) {
+    log("ledger: LEDGER_SIGNER is set but the broker checkpoints this ledger; ignored here");
   }
   let gatewayCatalog = null;
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
@@ -1562,11 +1599,14 @@ export function createUnifiedGateway({
       if (sessionStart) await dcSession.end();
       await dcSession.close();
     }
+    await ledger.ready.catch(() => {});
+    await ledger.checkpointer?.stop("stop");
     sink.close();
   }
 
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    ledgerReady: ledger.ready, checkpointer: ledger.checkpointer,
     delegate: delegateTask,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
@@ -1684,7 +1724,16 @@ if (invokedAsMain()) {
     );
     process.exit(1);
   }
-  const gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups });
+  let layout;
+  let gw;
+  try {
+    layout = enforceLayout({ env: process.env, component: "gateway" });
+    gw = createUnifiedGateway({ env: process.env, leaseCgroups: limits.cgroups });
+  } catch (e) {
+    console.error(e.message || e);
+    process.exit(2);
+  }
+  gw.sink.emit({ event: "axis.gateway.layout", time: Date.now() / 1000, ...layout });
   let channelChild = null;
   const shutdown = () => {
     try { channelChild?.kill("SIGTERM"); } catch { /* best-effort */ }
@@ -1692,60 +1741,82 @@ if (invokedAsMain()) {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-
-  if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
-    const dir = resolveChannelDir(process.env);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    chmodSync(dir, 0o700);
-    const cookieFile = join(dir, "cookie");
-    writeFileSync(cookieFile, randomBytes(32).toString("hex"), { mode: 0o600 });
-    chmodSync(cookieFile, 0o600);
-    const httpSock = join(dir, "http.sock");
-    const mintSock = join(dir, "mint.sock");
-    const wrapPid = join(dir, "wrap.pid");
-    for (const p of [httpSock, mintSock]) {
-      try { unlinkSync(p); } catch { /* absent */ }
-    }
-    const bin = findAxisChannelBin(process.env);
-    const preload = findChannelPreload(process.env, bin);
-    gw.httpServer.listen(httpSock, () => {
-      channelChild = spawn(bin, [
-        "serve",
-        "--http-sock", httpSock,
-        "--mint-sock", mintSock,
-        "--cookie-file", cookieFile,
-        "--wrap-pid-file", wrapPid,
-      ], { stdio: "inherit" });
-      channelChild.on("exit", (code) => {
-        if (code) console.error(`[gateway] axis-channel serve exited ${code}`);
-      });
-      console.error(`[gateway] channel (no TCP) http=${httpSock} mint=${mintSock} admission=${gw.cfg.admission}`);
-      console.error(`[gateway] AXIS_CHANNEL_DIR=${dir}`);
-      console.error(`[gateway] AXIS_CHANNEL_SOCK=${mintSock}`);
-      console.error(`[gateway] AXIS_CHANNEL_COOKIE_FILE=${cookieFile}`);
-      console.error(`[gateway] AXIS_CHANNEL_PRELOAD=${preload}`);
-      console.error(`[gateway] AXIS_CHANNEL_BIN=${bin}`);
-      console.error(`[gateway] helper harness_http_unix=${httpSock}`);
-      if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
-      if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
-      else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
-      if (harnessInVmEnabled(process.env)) {
-        gw.ensureSession().then(async () => {
-          await gw.bindLeaseChannels(dir);
-          console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
-        }).catch((e) => {
-          console.error("[gateway] FAIL: guest harness session:", e.message || e);
-          process.exit(2);
-        });
-      }
-    });
-  } else {
-    gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
-      console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission}`);
-      if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
-      // Only print a MINTED token (an operator-pinned GATEWAY_MCP_TOKEN is a secret).
-      if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
-      else console.error("[gateway] /mcp bearer token: using GATEWAY_MCP_TOKEN from env");
+  // systemd sleep hook / operator: `kill -USR2 <pid>` writes a suspend checkpoint
+  // so the witness reads the silence that follows as expected.
+  if (process.platform !== "win32") {
+    process.on("SIGUSR2", () => {
+      gw.checkpointer?.tick("suspend").catch((e) => console.error(`[gateway] ledger suspend: ${e.message || e}`));
     });
   }
+
+  const logWitness = () => {
+    const h = gw.checkpointer?.health();
+    if (h) console.error(`[gateway] ledger ${h.ledger_id} key ${h.key_id} checkpoint ${h.last_seq} witnessed ${h.witnessed_seq}`);
+  };
+
+  const listen = () => {
+    if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
+      const dir = resolveChannelDir(process.env);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      const cookieFile = join(dir, "cookie");
+      writeFileSync(cookieFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+      chmodSync(cookieFile, 0o600);
+      const httpSock = join(dir, "http.sock");
+      const mintSock = join(dir, "mint.sock");
+      const wrapPid = join(dir, "wrap.pid");
+      for (const p of [httpSock, mintSock]) {
+        try { unlinkSync(p); } catch { /* absent */ }
+      }
+      const bin = findAxisChannelBin(process.env);
+      const preload = findChannelPreload(process.env, bin);
+      gw.httpServer.listen(httpSock, () => {
+        channelChild = spawn(bin, [
+          "serve",
+          "--http-sock", httpSock,
+          "--mint-sock", mintSock,
+          "--cookie-file", cookieFile,
+          "--wrap-pid-file", wrapPid,
+        ], { stdio: "inherit" });
+        channelChild.on("exit", (code) => {
+          if (code) console.error(`[gateway] axis-channel serve exited ${code}`);
+        });
+        console.error(`[gateway] channel (no TCP) http=${httpSock} mint=${mintSock} admission=${gw.cfg.admission} layout=${layout.layout}`);
+        console.error(`[gateway] AXIS_CHANNEL_DIR=${dir}`);
+        console.error(`[gateway] AXIS_CHANNEL_SOCK=${mintSock}`);
+        console.error(`[gateway] AXIS_CHANNEL_COOKIE_FILE=${cookieFile}`);
+        console.error(`[gateway] AXIS_CHANNEL_PRELOAD=${preload}`);
+        console.error(`[gateway] AXIS_CHANNEL_BIN=${bin}`);
+        console.error(`[gateway] helper harness_http_unix=${httpSock}`);
+        if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
+        if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
+        else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        logWitness();
+        if (harnessInVmEnabled(process.env)) {
+          gw.ensureSession().then(async () => {
+            await gw.bindLeaseChannels(dir);
+            console.error("[gateway] HARNESS_IN_VM: session prewarmed, guest harness start requested");
+          }).catch((e) => {
+            console.error("[gateway] FAIL: guest harness session:", e.message || e);
+            process.exit(2);
+          });
+        }
+      });
+    } else {
+      gw.httpServer.listen(gw.cfg.port, gw.cfg.bindHost, () => {
+        console.error(`[gateway] unified daemon on ${gw.cfg.bindHost}:${gw.cfg.port} (inference + /mcp), audit_db=${gw.cfg.auditDb} admission=${gw.cfg.admission} layout=${layout.layout}`);
+        if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
+        if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
+        else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");
+        logWitness();
+      });
+    }
+  };
+  // Serve only once the ledger has been checked against its witness. In
+  // production a rollback, fork or rewrite found at start is fatal.
+  gw.ledgerReady.then(listen, (e) => {
+    console.error(`[gateway] ${e.message || e}`);
+    if (isProduction(process.env)) process.exit(1);
+    listen();
+  });
 }

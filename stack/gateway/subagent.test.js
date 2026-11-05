@@ -60,6 +60,13 @@ test("a subagent's gateway never starts its harness on the parent's terminal", (
   assert.equal(env.PATH, "/bin");
 });
 
+test("a subagent's gateway leaves the ledger's checkpoints to the parent's", () => {
+  const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
+  const env = subagentGatewayEnv({ LEDGER_SIGNER: "software", AUDIT_DB: "/l/audit.db" }, args);
+  assert.equal(env.LEDGER_CHECKPOINTS, "off", "a second checkpointer on the parent's ledger would fork the witnessed chain");
+  assert.equal(env.AUDIT_DB, "/l/audit.db", "the same ledger");
+});
+
 test("a result names what the subagent changed and how to take it, and says when the files did not come", () => {
   const none = { added: [], modified: [], deleted: [] };
   assert.equal(describeChanges(null, null), "It changed no files.");

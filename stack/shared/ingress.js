@@ -31,15 +31,17 @@ import { createHash } from "node:crypto";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
+/** The harness's bookkeeping: the harness's or the user's own words, with no
+ *  effect outside the harness. */
+export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
+
 // A subagent's answer is screened like a run result; a subagent that read
 // content that taints it taints the delegating session itself.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
   "mcp__axis__delegate",
   "mcp__axis__session_info",
-  "TodoWrite",
-  "AskUserQuestion",
-  "ExitPlanMode",
+  ...HARNESS_BOOKKEEPING_TOOLS,
 ]);
 
 /** Consult classes that keep a result from the model. */
@@ -101,7 +103,7 @@ export function combineConsults(verdicts) {
 
 export const INGRESS_MODES = Object.freeze(["off", "on"]);
 export const ROUTER_CHECK_MODES = Object.freeze(["off", "on"]);
-export const UNGOVERNED_TOOL_MODES = Object.freeze(["keep", "strip"]);
+export const UNGOVERNED_TOOL_MODES = Object.freeze(["keep", "strip", "strip-all", "refuse"]);
 
 const DEFAULT_SCAN_CHARS = 262144;
 const DEFAULT_ROUTER_CHECK_DEADLINE_MS = 5000;
@@ -118,10 +120,16 @@ const positiveInt = (value, fallback) => {
  * the rest taints), GAS_ROUTER_CHECKS (off|on: the semantic router's jailbreak
  * check on tool results and outside tool definitions; experimental, off unless
  * set, in production too), GAS_ROUTER_CHECK_DEADLINE_MS (how long the next
- * command waits for a tool result's verdict; past it, the result taints) and
- * GAS_UNGOVERNED_TOOLS (keep|strip: MCP tools the gateway does not serve, in
- * the tool list the model is offered; strip by default in production) under
- * the MCP server name the harness gives the gateway (GAS_MCP_SERVER_NAME).
+ * command waits for a tool result's verdict; past it, the result taints),
+ * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip by default in
+ * production: strip takes other MCP servers' tools out of the tool list the
+ * model is offered; strip-all offers the model only what the gateway serves
+ * and keeps provider-side tools, fields, betas and the harness's other headers
+ * off the model path; refuse also stops the session's model calls at a call
+ * to a tool it was not offered) under the MCP server name the harness gives
+ * the gateway (GAS_MCP_SERVER_NAME), and GAS_FRONTIER_BETAS (comma list: the
+ * only anthropic-beta values a frontier call carries under strip-all or
+ * refuse).
  */
 export function ingressConfig(env = {}, { production = false } = {}) {
   const mode = String(env.GAS_INGRESS ?? "").trim() || (production ? "on" : "off");
@@ -129,11 +137,16 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   const routerChecks = String(env.GAS_ROUTER_CHECKS ?? "").trim() || "off";
   if (!ROUTER_CHECK_MODES.includes(routerChecks)) throw new Error(`GAS_ROUTER_CHECKS must be off|on, got ${routerChecks}`);
   const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip" : "keep");
-  if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip, got ${ungoverned}`);
-  const listed = String(env.GAS_WORKSPACE_TOOLS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) {
+    throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip|strip-all|refuse, got ${ungoverned}`);
+  }
+  const list = (value) =>
+    String(value ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const listed = list(env.GAS_WORKSPACE_TOOLS);
+  const betas = list(env.GAS_FRONTIER_BETAS);
   return {
     enabled: mode === "on",
     workspaceTools: new Set(listed.length ? listed : DEFAULT_WORKSPACE_TOOLS),
@@ -141,8 +154,19 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
     stripUngoverned: ungoverned === "strip",
+    stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
+    refuseUngoverned: ungoverned === "refuse",
+    frontierBetas: betas.length ? new Set(betas) : null,
     mcpServerName: String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis",
   };
+}
+
+/** True for a tool the model may be offered: the gateway's own
+ *  (mcp__<server>__*, outside servers' tools among them) and the harness's
+ *  bookkeeping. */
+export function servedTool(name, serverName = "axis") {
+  const n = String(name ?? "");
+  return n.startsWith(`mcp__${serverName}__`) || HARNESS_BOOKKEEPING_TOOLS.includes(n);
 }
 
 /** Remove, in place, the MCP tools in a request's tool list that the gateway
@@ -176,6 +200,81 @@ export function stripServerSide(body) {
     }
   }
   return removed;
+}
+
+// Tools the provider defines carry a versioned type (web_search_20260318,
+// code_execution_20250825, bash_20250124). The server ones run on the
+// provider's infrastructure, where neither the sandbox nor the ingress screen
+// sees what they fetch, run or send.
+const providerDefined = (t) => typeof t?.type === "string" && t.type !== "custom" && t.type !== "function";
+
+/** Remove, in place, every tool in a request's tool list the gateway does not
+ *  serve, in Anthropic and OpenAI shapes: another MCP server's tools, the
+ *  harness's own tools other than its bookkeeping, and every provider-defined
+ *  tool (GAS_UNGOVERNED_TOOLS=strip-all|refuse). Returns the names removed. */
+export function offerOnlyServedTools(body, serverName = "axis") {
+  if (!Array.isArray(body?.tools)) return [];
+  const nameOf = (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? "");
+  const kept = [];
+  const removed = [];
+  for (const t of body.tools) {
+    if (!providerDefined(t) && servedTool(nameOf(t), serverName)) kept.push(t);
+    else removed.push(nameOf(t));
+  }
+  if (removed.length) body.tools = kept;
+  return removed;
+}
+
+/** Request fields that make the provider act for the harness: remote MCP
+ *  servers it connects to, and the container code execution and skills run in. */
+export const PROVIDER_ACTION_FIELDS = Object.freeze(["mcp_servers", "container"]);
+
+/** Remove, in place, the fields that make the provider act for the harness.
+ *  Returns their names. */
+export function stripProviderFields(body) {
+  if (!body || typeof body !== "object") return [];
+  const removed = PROVIDER_ACTION_FIELDS.filter((f) => Object.hasOwn(body, f));
+  for (const f of removed) delete body[f];
+  return removed;
+}
+
+// anthropic-beta values that switch on provider-side tools: the MCP connector,
+// code execution, web fetch, the Files API, skills and the advisor.
+const PROVIDER_BETA_PREFIXES = Object.freeze(["mcp-client-", "code-execution-", "web-fetch-", "files-api-", "skills-", "advisor-tool-"]);
+
+/** The anthropic-beta values to send on: none that switch on provider-side
+ *  tools and, when `allowed` is set, only the ones in it. */
+export function governBetas(header, allowed = null) {
+  const values = (Array.isArray(header) ? header.join(",") : String(header ?? ""))
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const kept = [];
+  const removed = [];
+  for (const v of values) {
+    if (PROVIDER_BETA_PREFIXES.some((p) => v.startsWith(p)) || (allowed && !allowed.has(v))) removed.push(v);
+    else kept.push(v);
+  }
+  return { value: kept.join(","), removed };
+}
+
+/** Calls in a request's history to tools the model was not offered: a client
+ *  tool the gateway does not serve, or anything the provider ran itself
+ *  (server_tool_use, mcp_tool_use). The D0 check, per request: such a call
+ *  means a tool other than the governed ones is open. */
+export function ungovernedToolUses(body, serverName = "axis") {
+  const out = [];
+  for (const m of Array.isArray(body?.messages) ? body.messages : []) {
+    if (m?.role !== "assistant") continue;
+    for (const b of Array.isArray(m.content) ? m.content : []) {
+      if (b?.type === "tool_use" && !servedTool(b.name, serverName)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
+      if (b?.type === "server_tool_use" || b?.type === "mcp_tool_use") out.push({ id: b.id ?? null, name: String(b.name ?? b.type) });
+    }
+    for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
+      if (!servedTool(c?.function?.name, serverName)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
+    }
+  }
+  return out;
 }
 
 export function ingressDigest(text) {

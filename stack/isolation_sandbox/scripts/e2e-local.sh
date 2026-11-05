@@ -89,3 +89,4 @@ if ! node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --work
   find "$work/state" -name console.log -exec tail -40 {} \; >&2 || true
   exit 1
 fi
+node "$HERE/archive_check.mjs" --socket "$work/helper.sock" --tree-bin "$BIN/sandbox-helper"

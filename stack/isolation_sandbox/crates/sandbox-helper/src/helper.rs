@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Session registry and the four operations. Ownership is the kernel uid of
+//! Session registry and its operations. Ownership is the kernel uid of
 //! the caller that created a sandbox; a different uid gets `not_found`.
 
 use std::{
@@ -37,8 +37,8 @@ use crate::{
     broker::{harness_digest, policy_digest, Redeem, RedeemHarness},
     config::HelperConfig,
     export::{
-        extract_untrusted, fresh_export_dir, is_refused_path, pack_tree, relative_normal,
-        swap_in_archive,
+        check_archive, extract_untrusted, fresh_export_dir, is_refused_path, pack_tree,
+        relative_normal, swap_in_archive,
     },
     terminal::{Attach, Terminal},
     HelperError,
@@ -576,11 +576,7 @@ impl Helper {
         }
         let relative = path
             .as_deref()
-            .map(|path| {
-                relative_normal(Path::new(path))
-                    .filter(|relative| !relative.as_os_str().is_empty() && !is_refused_path(relative))
-                    .ok_or_else(|| HelperError::InvalidRequest(format!("invalid sync_back path {path:?}")))
-            })
+            .map(|path| sandbox_relative("sync_back", path))
             .transpose()?;
         if let Some(relative) = &relative {
             target = real_dir_below(&target, relative)?;
@@ -618,9 +614,7 @@ impl Helper {
         path: &str,
     ) -> Result<ImportResult, HelperError> {
         let session = self.owned(caller, sandbox_id).await?;
-        let relative = relative_normal(Path::new(path))
-            .filter(|relative| !relative.as_os_str().is_empty() && !is_refused_path(relative))
-            .ok_or_else(|| HelperError::InvalidRequest(format!("invalid import path {path:?}")))?;
+        let relative = sandbox_relative("import", path)?;
         let source = workspace_source(&session)?.join(&relative);
         let limit = self.config.max_export_bytes;
         let _host_tree = session.host_tree.lock().await;
@@ -628,6 +622,70 @@ impl Helper {
         let (archive, result) = tokio::task::spawn_blocking(move || pack_tree(&source, limit))
             .await
             .map_err(|error| HelperError::Internal(error.to_string()))??;
+        self.send_import(&session, sandbox_id, &relative, &archive, started)
+            .await?;
+        Ok(result)
+    }
+
+    /// `import` from a tar the caller packed from its own tree (see
+    /// `ControlOperation::ImportArchive`). Returns the bytes forwarded.
+    pub async fn import_archive(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        dest: &str,
+        archive: &[u8],
+    ) -> Result<u64, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let relative = sandbox_relative("import", dest)?;
+        self.send_import(&session, sandbox_id, &relative, archive, Instant::now())
+            .await?;
+        Ok(archive.len() as u64)
+    }
+
+    /// The sandbox's `path` directory as a tar, for a caller that syncs it
+    /// back into its own tree (see `ControlOperation::FetchArchive`).
+    pub async fn fetch_path(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let relative = sandbox_relative("sync_back", path)?;
+        let path = Some(relative.to_string_lossy().into_owned());
+        let mut attempt = 1;
+        loop {
+            let archive = self.fetch_archive(&session, path.clone(), true).await?;
+            // The caller extracts this itself, so the corrupt transfer sync_back
+            // retries is caught here, before it leaves the helper.
+            let (archive, checked) = tokio::task::spawn_blocking(move || {
+                let checked = check_archive(&archive);
+                (archive, checked)
+            })
+            .await
+            .map_err(|error| HelperError::Internal(error.to_string()))?;
+            match checked {
+                Ok(()) => return Ok(archive),
+                Err(error) if attempt < SYNC_BACK_ATTEMPTS => {
+                    let stale = self.drain_stale(&session).await;
+                    tracing::warn!(sandbox = %sandbox_id, attempt, stale, %error, "fetch_archive archive does not read; re-exporting");
+                    attempt += 1;
+                }
+                Err(error) => return Err(HelperError::Internal(format!("extract: {error}"))),
+            }
+        }
+    }
+
+    /// `started`: when this import began, so its log splits packing from sending.
+    async fn send_import(
+        &self,
+        session: &Arc<Session>,
+        sandbox_id: &str,
+        relative: &Path,
+        archive: &[u8],
+        started: Instant,
+    ) -> Result<(), HelperError> {
         let mut channel = session.channel.lock().await;
         let request_id = next_request_id(&mut channel);
         let request = RunnerRequest::Import {
@@ -644,7 +702,7 @@ impl Helper {
         let mut written = packed;
         let sent = timeout(deadline, async {
             write_json_line(&mut channel.stream, &request).await?;
-            channel.stream.get_mut().write_all(&archive).await?;
+            channel.stream.get_mut().write_all(archive).await?;
             written = started.elapsed();
             read_json_line(&mut channel.stream, MAX_RUNNER_FRAME).await
         })
@@ -660,14 +718,14 @@ impl Helper {
         let Ok(Ok(line)) = sent else {
             channel.broken = true;
             let error = HelperError::Unavailable("import stream failed".into());
-            return Err(self.channel_failed(&session, channel, error).await);
+            return Err(self.channel_failed(session, channel, error).await);
         };
         let response = match serde_json::from_slice::<RunnerResponse>(&line) {
             Ok(response) => response,
             Err(error) => {
                 channel.broken = true;
                 let error = HelperError::Unavailable(format!("runner response: {error}"));
-                return Err(self.channel_failed(&session, channel, error).await);
+                return Err(self.channel_failed(session, channel, error).await);
             }
         };
         drop(channel);
@@ -675,10 +733,10 @@ impl Helper {
         match response {
             RunnerResponse::Imported {
                 request_id: got, ..
-            } if got == request_id => Ok(result),
+            } if got == request_id => Ok(()),
             RunnerResponse::Error { error, .. } => Err(HelperError::Unavailable(error.message)),
             other => Err(self
-                .poison(&session, format!("unexpected import response {other:?}"))
+                .poison(session, format!("unexpected import response {other:?}"))
                 .await),
         }
     }
@@ -1127,8 +1185,16 @@ fn receipt_lease(cwd: Option<&str>) -> Result<&str, HelperError> {
     Ok(cwd)
 }
 
+/// A non-empty relative path that export does not refuse (`what`: the
+/// operation, for the error).
+pub(crate) fn sandbox_relative(what: &str, path: &str) -> Result<PathBuf, HelperError> {
+    relative_normal(Path::new(path))
+        .filter(|relative| !relative.as_os_str().is_empty() && !is_refused_path(relative))
+        .ok_or_else(|| HelperError::InvalidRequest(format!("invalid {what} path {path:?}")))
+}
+
 /// `base/relative`, which must be a directory not reached through a symlink.
-fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> {
+pub(crate) fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> {
     let target = base.join(relative);
     let invalid = || HelperError::InvalidRequest(format!("{} is not a directory of the workspace source", relative.display()));
     let real_base = std::fs::canonicalize(base).map_err(|_| invalid())?;
@@ -1139,7 +1205,7 @@ fn real_dir_below(base: &Path, relative: &Path) -> Result<PathBuf, HelperError> 
     Ok(target)
 }
 
-fn validate_top_level(name: &str) -> Result<(), HelperError> {
+pub(crate) fn validate_top_level(name: &str) -> Result<(), HelperError> {
     let ok = relative_normal(Path::new(name))
         .is_some_and(|path| path.components().count() == 1 && !is_refused_path(&path));
     if ok {

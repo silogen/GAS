@@ -4,20 +4,26 @@
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
-use sandbox_helper::{server, Helper, HelperConfig};
+use sandbox_helper::{server, tree, Helper, HelperConfig};
 use tokio::signal::unix::{signal, SignalKind};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.first().map(String::as_str) == Some("tree") {
+        return tree::main(&words[1..]);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_writer(std::io::stderr)
         .init();
-    let mut args = std::env::args().skip(1);
+    let mut args = words.into_iter();
     let (Some("--config"), Some(config_path)) = (args.next().as_deref(), args.next()) else {
-        eprintln!("usage: sandbox-helper --config <helper.json>");
+        eprintln!(
+            "usage: sandbox-helper --config <helper.json> | sandbox-helper tree pack|unpack ..."
+        );
         return ExitCode::from(2);
     };
     let config_path = PathBuf::from(config_path);

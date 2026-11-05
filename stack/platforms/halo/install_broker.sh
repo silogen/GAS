@@ -21,6 +21,9 @@
 # The broker reads the envelope policies and pins from AXIS_POLICY_DIR (default
 # the stack's platforms/halo) and the default policy from AXIS_POLICY: the
 # same files the gateway uses, or its receipts' policies will not match.
+# It runs from this checkout, which the desk user can change (GAS_LAYOUT=user),
+# so not as GAS_PROFILE=production; install_service_accounts.sh installs the
+# protected layout, broker included.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -69,7 +72,7 @@ Environment=BROKER_HELPER_GID=$(gid_of "$HELPER_GROUP")
 Environment=BROKER_PROXY_GID=$(gid_of "$PROXY_GROUP")
 Environment=BROKER_RECEIPT_TTL_S=${BROKER_RECEIPT_TTL_S:-900}
 Environment=GATEWAY_UID=$(id -u "$GW_USER")
-Environment=GAS_PROFILE=production
+Environment=GAS_LAYOUT=user
 Environment=AXIS_POLICY_DIR=$POLICY_DIR
 Environment=AXIS_POLICY=$DEFAULT_POLICY
 ExecStart=$NODE $STACK/broker/brokerd.mjs

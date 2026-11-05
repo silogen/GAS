@@ -9,6 +9,7 @@
 # each turn in memory and mints the per-turn child lease in the same process.
 # Proves the unified architecture end-to-end with the same per-turn claims.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"

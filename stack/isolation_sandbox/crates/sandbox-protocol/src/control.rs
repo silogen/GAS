@@ -7,6 +7,8 @@
 //! caller by kernel peer credentials, never by a field in the request. The
 //! one exception is [`ControlOperation::AttachTerminal`]: after its `ok`
 //! response the connection carries terminal frames ([`crate::terminal`]).
+//! `import_archive` and `fetch_archive` also carry a tar: after the request
+//! line until the caller closes its side, or after the response line.
 
 use std::collections::BTreeMap;
 
@@ -134,6 +136,18 @@ pub enum ControlOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
+    /// `Import` for a caller that keeps its own tree: the directory comes as
+    /// a tar after the request line, and the helper never reads host paths.
+    ImportArchive {
+        sandbox_id: String,
+        dest: String,
+    },
+    /// The sandbox's `path` directory as a tar: an `archive` response line,
+    /// then its `bytes` of tar, for a caller that syncs back its own tree.
+    FetchArchive {
+        sandbox_id: String,
+        path: String,
+    },
     Destroy {
         sandbox_id: String,
     },
@@ -251,6 +265,8 @@ pub enum ControlResult {
     Exported { export: ExportResult },
     Imported { import: ImportResult },
     Synced { export: ExportResult },
+    ImportedArchive { bytes: u64 },
+    Archive { bytes: u64 },
     Destroyed,
     HarnessStarted { result: HarnessResult },
     Listed { handles: Vec<SandboxHandle> },
@@ -391,6 +407,25 @@ mod tests {
         let encoded = serde_json::to_string(&attached).unwrap();
         assert!(encoded.contains(r#""kind":"terminal_attached""#), "{encoded}");
         assert_eq!(serde_json::from_str::<ControlResponse>(&encoded).unwrap(), attached);
+    }
+
+    #[test]
+    fn archive_operations_name_only_sandbox_paths() {
+        let import = r#"{"version":1,"op":{"operation":"import_archive","sandbox_id":"sbx-1","dest":"L1/inbox"}}"#;
+        let ControlOperation::ImportArchive { dest, .. } =
+            serde_json::from_str::<ControlRequest>(import).unwrap().op
+        else {
+            panic!("expected import_archive");
+        };
+        assert_eq!(dest, "L1/inbox");
+        let fetch =
+            r#"{"version":1,"op":{"operation":"fetch_archive","sandbox_id":"sbx-1","path":"L1"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<ControlRequest>(fetch).unwrap().op,
+            ControlOperation::FetchArchive { .. }
+        ));
+        let with_host_path = r#"{"version":1,"op":{"operation":"import_archive","sandbox_id":"sbx-1","dest":"L1","path":"/etc"}}"#;
+        assert!(serde_json::from_str::<ControlRequest>(with_host_path).is_err());
     }
 
     #[test]
