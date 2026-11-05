@@ -132,7 +132,7 @@ changing its id, and so does an install over one whose gateway still held it.
 ## Protocol
 
 `POST /v1/checkpoints` body: `{ checkpoint, signature, proofs: { from_seq, logs: { authority, events, device_samples } } }`.
-`checkpoint` is the canonical JSON of TELEMETRY_CONTRACT.md §16; `signature`
+`checkpoint` is the canonical JSON of TELEMETRY_CONTRACT.md §17; `signature`
 is ECDSA P-256 / SHA-256, DER, base64, over those exact bytes; each proof is a
 list of hex SHA-256 from the sizes of checkpoint `from_seq`. Answers: `200
 { ok, witnessed }`, where `witnessed` is the Ed25519 cosignature over

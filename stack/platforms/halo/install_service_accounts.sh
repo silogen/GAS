@@ -372,7 +372,7 @@ chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
     echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$ETC/defenseclaw.token"
   else
-    echo "GAS_POLICY_AUTHORITY=amd"
+    echo "GAS_POLICY_ENGINES=amd"
   fi
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
   [ ! -s "$ETC/catalog.json" ] || echo "AXIS_CATALOG=$ETC/catalog.json"

@@ -738,7 +738,7 @@ What happened **after** admission.
 |-------|---------|
 | `policy` | Pre-exec admission refused (`admission.decision=refuse` or `require_approval`): the policy engines (`admission.engine`), or the synthetic path `AXIS_ADMISSION_REFUSE=1`. |
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
-| `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§16): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
+| `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
@@ -1602,7 +1602,7 @@ lease workspace. `evidence[]` stays `[]`. Schema stays 1.2. Demo:
 ## 14. Splunk: a searchable copy of the ledger
 
 Splunk is a copy the desk writes into, so it is not what proves the ledger was
-not rewritten; the witness (§16) is. Splunk rows that match a witnessed
+not rewritten; the witness (§17) is. Splunk rows that match a witnessed
 checkpoint are evidence of what the original rows said.
 
 The SQLite ledger is the record. Splunk's main index (`SPLUNK_INDEX`, default
@@ -1675,7 +1675,88 @@ token allowed only the hook index.
   `event_id` and keep the complete one: a provisional version is superseded by
   any other version of the same event.
 
-## 16. Ledger integrity: authority log, checkpoints, witness
+## 16. GAS and DefenseClaw records, side by side
+
+GAS's ledger stays GAS's authority record and DefenseClaw's audit stays its own;
+a SIEM joins them. What each field of one is on the other, and in §16.1 each
+GAS event and the DefenseClaw record it joins (DefenseClaw's side as
+DefenseClaw 1.0.6 filed it, in its `correlation_observations`, for the
+sessions of `scripts/defenseclaw_lineage_probe.mjs`):
+
+| Field | GAS | DefenseClaw |
+|---|---|---|
+| Session | `identity.session` | session id |
+| Chat | `harness.conversation_id` (`axis.harness.conversation`) | `ais-…` chat id |
+| Agent | `harness.agent_id`, with `harness.client` / `client_version` | `agt-…` agent install |
+| Turn | `trace_id` (§8) | `trace_id` |
+| Call | `harness.tool_use_id` (`axis.toolcall`, `axis.outside_call`) | `tool_use_id` |
+| Verdict | `admission.engine.evaluation_id` | `evaluation_id` |
+| User | `identity.user` with `identity.user_source` (asserted today) | principal, assurance `verified` or `claimed` |
+| Lineage | `campaign_id`, `lease_id`, `parent_lease_id` (session rows), `trace_id`, `request_seq` | root, parent and child agent and session ids; `root_session_id` is `campaign_id`, a subagent's `parent_session_id` the `identity.session` of the session whose turn its `parent_lease_id` is |
+| Lifecycle | session start and end, turn (`llm.turn_classified`), model call, tool call, result (`llm.ingress`), compaction (`llm.compaction`), approvals | session start, each prompt, pre-tool, post-tool, sub-agent start and stop, stop |
+| Policy | lease, envelope, AXIS `policy_digest` | effective policy digest, profile, rule ids |
+| Decision | `admission.decision`, `decision`, `outcome`, `result.exit` | action (allow, ask, block), severity, findings |
+
+So that both records carry the same session, turn, call and work, GAS names
+them in what it sends DefenseClaw (`shared/admission/defenseclaw.js`): the
+session as `session_id`, the call as `tool_use_id`, the turn as a W3C
+`traceparent` on each request made in one (the session's trace on
+`SessionStart` and `SessionEnd`; DefenseClaw puts a loopback caller's trace
+id on its audit rows), and on the Claude Code hook route the work's root
+lease as `root_session_id` and, for a subagent's session, the session that
+started it as `parent_session_id` (`AXIS_PARENT_SESSION`, which
+`scripts/spawn_subagent_session.sh` sets). DefenseClaw resolves that against
+the sessions it has seen: it files the subagent's own agent under the parent
+session's agent, one level down, and keeps the subagent's chains and
+correlation under its own session id. A lease id there would name no session
+DefenseClaw knows. DefenseClaw's `agt-…` and `ais-…` are its own: it derives
+them from what it verifies about its caller and from the session id.
+`scripts/defenseclaw_lineage_probe.mjs` checks what a running DefenseClaw
+keeps of them, a subagent's parent included.
+
+### 16.1 Each GAS event and the DefenseClaw record it joins
+
+For each GAS event: what GAS sends DefenseClaw for it, the record DefenseClaw
+files in answer (its bucket, and the event for a lifecycle record), and the
+keys that join the two. "On" means `DEFENSECLAW_SESSION=on`, the unified
+gateway's default when DefenseClaw is consulted; a request not marked "On" is
+sent with it off as well. Every request made in a turn carries that turn's
+`trace_id` in its `traceparent`.
+
+| GAS event | GAS sends DefenseClaw | DefenseClaw record | Joined by |
+|---|---|---|---|
+| `axis.session_start` (§3.1) | On: `SessionStart`, with the session's trace | `agent.lifecycle` `session_start` | session id = `identity.session`; `trace_id` = the session's trace; `root_session_id` = `campaign_id` |
+| `axis.session_start` of a subagent (`parent_lease_id` set) | On: `SessionStart` naming `parent_session_id`, as every hook request of that session does | `agent.lifecycle` `session_start`, and a `parent_of` relationship (`telemetry.ingest` `correlation.relationship.changed`) | as above, and `parent_session_id` = the parent session's `identity.session` |
+| `llm.turn_classified` (§6.8), a prompt opening its turn | The prompt check. Off: a message on `/api/v1/inspect/tool`. On: `UserPromptSubmit` on the Claude Code hook route | `guardrail.evaluation`, then any `security.finding`; on, also `agent.lifecycle` `turn_start` and `model.io` `model.request` | `trace_id`; on, also session id |
+| `llm.request` (§6.1) | Nothing: model calls do not go through DefenseClaw | none | none; within GAS, `trace_id` ties it to its turn |
+| `axis.toolcall` (§3.2) | `PreToolUse` of `Bash` on the Claude Code hook route, before the broker commits the call | `guardrail.evaluation`, any `security.finding`, an `enforcement.action` when it refuses or holds the call, and `tool.activity` `tool_start` | `evaluation_id` = `admission.engine.evaluation_id`, one per call; `tool_use_id` = `harness.tool_use_id`; `trace_id`; session id; `root_session_id` = `campaign_id` |
+| `llm.ingress` (§6.6), the proxy's row | The result check: a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
+| `llm.ingress` with `screen` `post_run` (on) | The run's report, as its `hook_event`: `PostToolUse`, `PostToolUseFailure` or `PermissionDenied`, with what the call returned. None for a call DefenseClaw refused | `tool.activity` `tool_end`, and a `guardrail.evaluation` of the result | `tool_use_id` = `ingress.tool_use_id`; `trace_id`; session id |
+| `axis.taint` (§3.5), reason `defenseclaw_chain` (on) | Nothing of its own: the chain was found on a run's check or report | the `security.finding` of the `chain.*` rule | through the call it was found on: the `chain.*` rule id in `taint.rule_ids` is also in that call's `axis.toolcall` `admission.engine.rule_ids` or its `post_run` row's `consult.rule_ids`, which join as above |
+| `axis.outside_tools` (§3.6), `axis.outside_call` (§3.7) | Each outside tool's definition, and each outside call's arguments, as a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
+| `axis.approval.*` (§3.12) | Nothing | for a command DefenseClaw held (`confirm`), that call's `enforcement.action`; for a turn the catalog held, none | a held command's `seq` names its `axis.toolcall` in the same session, which joins by `evaluation_id` and `tool_use_id` |
+| A turn's end (no ledger row of its own) | On: `Stop`, once the next prompt has opened a new turn, or at the session's end | `agent.lifecycle` `turn_end` | the ended turn's `trace_id`; session id |
+| `axis.session_end` (§3.3) | On: `SessionEnd`, with the session's trace | `agent.lifecycle` `session_end` | session id; `trace_id` = the session's trace |
+| `llm.compaction` (§6.9), `axis.harness.conversation` (§3.8) | Nothing | none from GAS | none |
+
+- Off, a prompt, result or outside-tool check names no session DefenseClaw
+  reads: the inspect route takes it only from `X-DefenseClaw-Session-Id`,
+  which GAS sends when on. Those checks join on `trace_id`.
+- A call DefenseClaw refused is not reported, so its `axis.toolcall` joins only
+  the `PreToolUse` evaluation.
+- `tool_use_id` is the harness's (Claude Code sends one). For a client that
+  sends none, GAS gives DefenseClaw an `axis-…` id that the ledger does not
+  keep, and the call joins by `evaluation_id` alone.
+- Agent and chat do not join yet. DefenseClaw derives `agt-…` and `ais-…`
+  itself; once its hook response returns them, as it returns `evaluation_id`,
+  GAS records them beside `harness.agent_id` and `harness.conversation_id`.
+
+One session's GAS rows, from the ledger or from Splunk's witness copy:
+`node scripts/audit_read.mjs --store sqlite|splunk --session <id>`.
+
+---
+
+## 17. Ledger integrity: authority log, checkpoints, witness
 
 Freeze: `LINEAGE_IDENTITY_AUTHORITY_FREEZE.md` §7 (L4 envelope, rungs 1 and 7).
 Operations: `stack/witness/README.md`.
@@ -1764,87 +1845,6 @@ to write an `axis.ledger.*` event.
 What this does not cover yet: rows written since the last checkpoint that left
 the desk, a live writer recording false history going forward (writer ≠ signer,
 freeze rung 4), and root on the desk (the witness catches what root rewrites).
-
----
-
-## 16. GAS and DefenseClaw records, side by side
-
-GAS's ledger stays GAS's authority record and DefenseClaw's audit stays its own;
-a SIEM joins them. What each field of one is on the other, and in §16.1 each
-GAS event and the DefenseClaw record it joins (DefenseClaw's side as
-DefenseClaw 1.0.6 filed it, in its `correlation_observations`, for the
-sessions of `scripts/defenseclaw_lineage_probe.mjs`):
-
-| Field | GAS | DefenseClaw |
-|---|---|---|
-| Session | `identity.session` | session id |
-| Chat | `harness.conversation_id` (`axis.harness.conversation`) | `ais-…` chat id |
-| Agent | `harness.agent_id`, with `harness.client` / `client_version` | `agt-…` agent install |
-| Turn | `trace_id` (§8) | `trace_id` |
-| Call | `harness.tool_use_id` (`axis.toolcall`, `axis.outside_call`) | `tool_use_id` |
-| Verdict | `admission.engine.evaluation_id` | `evaluation_id` |
-| User | `identity.user` with `identity.user_source` (asserted today) | principal, assurance `verified` or `claimed` |
-| Lineage | `campaign_id`, `lease_id`, `parent_lease_id` (session rows), `trace_id`, `request_seq` | root, parent and child agent and session ids; `root_session_id` is `campaign_id`, a subagent's `parent_session_id` the `identity.session` of the session whose turn its `parent_lease_id` is |
-| Lifecycle | session start and end, turn (`llm.turn_classified`), model call, tool call, result (`llm.ingress`), compaction (`llm.compaction`), approvals | session start, each prompt, pre-tool, post-tool, sub-agent start and stop, stop |
-| Policy | lease, envelope, AXIS `policy_digest` | effective policy digest, profile, rule ids |
-| Decision | `admission.decision`, `decision`, `outcome`, `result.exit` | action (allow, ask, block), severity, findings |
-
-So that both records carry the same session, turn, call and work, GAS names
-them in what it sends DefenseClaw (`shared/admission/defenseclaw.js`): the
-session as `session_id`, the call as `tool_use_id`, the turn as a W3C
-`traceparent` on each request made in one (the session's trace on
-`SessionStart` and `SessionEnd`; DefenseClaw puts a loopback caller's trace
-id on its audit rows), and on the Claude Code hook route the work's root
-lease as `root_session_id` and, for a subagent's session, the session that
-started it as `parent_session_id` (`AXIS_PARENT_SESSION`, which
-`scripts/spawn_subagent_session.sh` sets). DefenseClaw resolves that against
-the sessions it has seen: it files the subagent's own agent under the parent
-session's agent, one level down, and keeps the subagent's chains and
-correlation under its own session id. A lease id there would name no session
-DefenseClaw knows. DefenseClaw's `agt-…` and `ais-…` are its own: it derives
-them from what it verifies about its caller and from the session id.
-`scripts/defenseclaw_lineage_probe.mjs` checks what a running DefenseClaw
-keeps of them, a subagent's parent included.
-
-### 16.1 Each GAS event and the DefenseClaw record it joins
-
-For each GAS event: what GAS sends DefenseClaw for it, the record DefenseClaw
-files in answer (its bucket, and the event for a lifecycle record), and the
-keys that join the two. "On" means `DEFENSECLAW_SESSION=on`, the unified
-gateway's default when DefenseClaw is consulted; a request not marked "On" is
-sent with it off as well. Every request made in a turn carries that turn's
-`trace_id` in its `traceparent`.
-
-| GAS event | GAS sends DefenseClaw | DefenseClaw record | Joined by |
-|---|---|---|---|
-| `axis.session_start` (§3.1) | On: `SessionStart`, with the session's trace | `agent.lifecycle` `session_start` | session id = `identity.session`; `trace_id` = the session's trace; `root_session_id` = `campaign_id` |
-| `axis.session_start` of a subagent (`parent_lease_id` set) | On: `SessionStart` naming `parent_session_id`, as every hook request of that session does | `agent.lifecycle` `session_start`, and a `parent_of` relationship (`telemetry.ingest` `correlation.relationship.changed`) | as above, and `parent_session_id` = the parent session's `identity.session` |
-| `llm.turn_classified` (§6.8), a prompt opening its turn | The prompt check. Off: a message on `/api/v1/inspect/tool`. On: `UserPromptSubmit` on the Claude Code hook route | `guardrail.evaluation`, then any `security.finding`; on, also `agent.lifecycle` `turn_start` and `model.io` `model.request` | `trace_id`; on, also session id |
-| `llm.request` (§6.1) | Nothing: model calls do not go through DefenseClaw | none | none; within GAS, `trace_id` ties it to its turn |
-| `axis.toolcall` (§3.2) | `PreToolUse` of `Bash` on the Claude Code hook route, before the broker commits the call | `guardrail.evaluation`, any `security.finding`, an `enforcement.action` when it refuses or holds the call, and `tool.activity` `tool_start` | `evaluation_id` = `admission.engine.evaluation_id`, one per call; `tool_use_id` = `harness.tool_use_id`; `trace_id`; session id; `root_session_id` = `campaign_id` |
-| `llm.ingress` (§6.6), the proxy's row | The result check: a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
-| `llm.ingress` with `screen` `post_run` (on) | The run's report, as its `hook_event`: `PostToolUse`, `PostToolUseFailure` or `PermissionDenied`, with what the call returned. None for a call DefenseClaw refused | `tool.activity` `tool_end`, and a `guardrail.evaluation` of the result | `tool_use_id` = `ingress.tool_use_id`; `trace_id`; session id |
-| `axis.taint` (§3.5), reason `defenseclaw_chain` (on) | Nothing of its own: the chain was found on a run's check or report | the `security.finding` of the `chain.*` rule | through the call it was found on: the `chain.*` rule id in `taint.rule_ids` is also in that call's `axis.toolcall` `admission.engine.rule_ids` or its `post_run` row's `consult.rule_ids`, which join as above |
-| `axis.outside_tools` (§3.6), `axis.outside_call` (§3.7) | Each outside tool's definition, and each outside call's arguments, as a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
-| `axis.approval.*` (§3.12) | Nothing | for a command DefenseClaw held (`confirm`), that call's `enforcement.action`; for a turn the catalog held, none | a held command's `seq` names its `axis.toolcall` in the same session, which joins by `evaluation_id` and `tool_use_id` |
-| A turn's end (no ledger row of its own) | On: `Stop`, once the next prompt has opened a new turn, or at the session's end | `agent.lifecycle` `turn_end` | the ended turn's `trace_id`; session id |
-| `axis.session_end` (§3.3) | On: `SessionEnd`, with the session's trace | `agent.lifecycle` `session_end` | session id; `trace_id` = the session's trace |
-| `llm.compaction` (§6.9), `axis.harness.conversation` (§3.8) | Nothing | none from GAS | none |
-
-- Off, a prompt, result or outside-tool check names no session DefenseClaw
-  reads: the inspect route takes it only from `X-DefenseClaw-Session-Id`,
-  which GAS sends when on. Those checks join on `trace_id`.
-- A call DefenseClaw refused is not reported, so its `axis.toolcall` joins only
-  the `PreToolUse` evaluation.
-- `tool_use_id` is the harness's (Claude Code sends one). For a client that
-  sends none, GAS gives DefenseClaw an `axis-…` id that the ledger does not
-  keep, and the call joins by `evaluation_id` alone.
-- Agent and chat do not join yet. DefenseClaw derives `agt-…` and `ais-…`
-  itself; once its hook response returns them, as it returns `evaluation_id`,
-  GAS records them beside `harness.agent_id` and `harness.conversation_id`.
-
-One session's GAS rows, from the ledger or from Splunk's witness copy:
-`node scripts/audit_read.mjs --store sqlite|splunk --session <id>`.
 
 ---
 
