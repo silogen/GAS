@@ -375,8 +375,8 @@ export function createUnifiedGateway({
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildApprovalEvent(identity, kind, approval) });
   }
 
-  // A held turn acts ReadOnly while the approver decides. Approved and still
-  // the current turn: its ReadOnly child is retired and the requested envelope
+  // A held turn acts ReadOnly while the approver decides. Approved and not
+  // stale (staleDecision): its ReadOnly child is retired and the requested envelope
   // minted, with the held catalog labels. Anything else is recorded and the
   // turn stays ReadOnly. A consult veto is not approvable.
   function requestTurnApproval(turn, heldLeaseId) {
@@ -409,10 +409,9 @@ export function createUnifiedGateway({
     let outcome = d.decision;
     let leaseId = null;
     if (d.decision === "approved") {
-      if (currentTurn !== approval.turn || identity.turnLeaseId !== approval.held_lease_id) {
+      if (staleDecision(approval)) {
         outcome = "stale";
       } else {
-        clearTaint(approval, d);
         retire(identity.turnLeaseId);
         seeder.retired(identity.turnLeaseId);
         identity.turnLeaseId = null;
@@ -428,6 +427,7 @@ export function createUnifiedGateway({
         if (r.minted && !r.held) {
           identity.turnLeaseId = r.lease.lease_id;
           leaseId = r.lease.lease_id;
+          clearTaint(approval, d);
           admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
         } else {
@@ -495,7 +495,8 @@ export function createUnifiedGateway({
 
   // A plan the agent submits (gateway/planning.js), whatever the harness: kept
   // under its digest, recorded, and sent to the approver. Approved while its
-  // turn and that turn's lease still stand, it is what mints the turn's
+  // turn, that turn's lease and the taint it was sent with still stand
+  // (staleDecision), it is what mints the turn's
   // execution lease: the envelope the plan asks for, the plan's digest on the
   // row, the turn's catalog leases again under it. Anything else leaves the
   // turn's lease as it was. The ledger gets the digest, never the text.
@@ -547,8 +548,7 @@ export function createUnifiedGateway({
 
   function applyPlanDecision(approval, d) {
     if (d.decision !== "approved") return { outcome: PLAN_DECISIONS.has(d.decision) ? d.decision : "denied" };
-    if (currentTurn !== approval.turn || (identity.turnLeaseId ?? null) !== approval.held_lease_id) return { outcome: "stale" };
-    clearTaint(approval, d);
+    if (staleDecision(approval)) return { outcome: "stale" };
     if (identity.turnLeaseId) {
       retire(identity.turnLeaseId);
       seeder.retired(identity.turnLeaseId);
@@ -568,6 +568,7 @@ export function createUnifiedGateway({
     const r = mintTurnChild({ sink, identity, turn: approval.turn, env, envelopeSource: () => execution, approver: d.approver, catalog: gatewayCatalog });
     if (!r.minted || r.held) return { outcome: "mint_failed" };
     identity.turnLeaseId = r.lease.lease_id;
+    clearTaint(approval, d);
     // The turn's lease is this one now: the next call must not mint over it.
     lastMintedTurn = approval.turn;
     if (cls?.decisions) admitTurnCatalog(cls, cls.decisions, r, { approved: true });
@@ -666,6 +667,7 @@ export function createUnifiedGateway({
     if (!t) return null;
     return {
       taint_id: t.taint_id,
+      generation: t.generation,
       since_turn: t.since_turn,
       reasons: [...t.reasons],
       tools: [...t.tools],
@@ -693,9 +695,22 @@ export function createUnifiedGateway({
     if (e) e.classifier = record.classifier?.verdict ?? null;
   }
 
+  // A decision answers what its approver was shown: the turn, the turn's lease
+  // and the session's taint as they stood when it was asked. A lease within
+  // the cap is not narrowed when more taint arrives, so the lease alone does
+  // not show it; the taint's generation does.
+  function staleDecision(approval) {
+    return (
+      currentTurn !== approval.turn ||
+      (identity.turnLeaseId ?? null) !== approval.held_lease_id ||
+      (identity.taint?.generation ?? 0) !== (approval.taint?.generation ?? 0)
+    );
+  }
+
   // An approved decision may also clear the session's taint, with a written
   // reason. The clear lasts until the next result that taints; it is recorded
-  // like a taint, with who cleared it and why.
+  // like a taint, with who cleared it and why. Only once the lease the
+  // decision approved is minted: one that mints nothing leaves the cap on.
   function clearTaint(approval, d) {
     const reason = typeof d.clear_taint?.reason === "string" ? d.clear_taint.reason.trim() : "";
     if (!d.clear_taint || !reason || !isTainted()) return;
@@ -738,6 +753,7 @@ export function createUnifiedGateway({
     if (!identity.taint) {
       identity.taint = {
         taint_id: randomUUID(),
+        generation: 0,
         since_turn: turn,
         reasons: new Set(),
         tools: new Set(),
@@ -748,6 +764,7 @@ export function createUnifiedGateway({
       };
     }
     const t = identity.taint;
+    t.generation = (t.generation ?? 0) + 1;
     const retainted = t.cleared;
     t.cleared = null;
     for (const reason of ingress.taint) t.reasons.add(reason);

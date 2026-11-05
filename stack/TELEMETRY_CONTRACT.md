@@ -477,8 +477,9 @@ memory's `digest`. The standalone inference proxy and the stdio connector
 have no cap and write no `axis.taint`; the stdio connector refuses to start
 on a launch record of memory nobody named, and the launcher does not plan
 one (`scripts/harness_launch.mjs`).
-`taint` carries the session's taint so far (`taint_id`, `since_turn`,
-`reasons`, `tools`, `rule_ids`, the newest 16 `digests`, and `evidence`: per
+`taint` carries the session's taint so far (`taint_id`, `generation`, how many
+results have tainted the session, `since_turn`, `reasons`, `tools`,
+`rule_ids`, the newest 16 `digests`, and `evidence`: per
 tainting result, newest 8, its `tool`, `source_class`, `digest`, `reasons` and
 the background classifier's verdict, `flagged` \| `no_flag` \| `no_answer`, or
 `null` when it did not run), the result that caused this row (`turn`, `tool`,
@@ -490,7 +491,12 @@ whose `axis.approval.pending` row carries the same taint summary.
 
 An approver who approves a held turn with `clear_taint` (`gas-approve approve
 <id> --clear-taint <reason>`) lifts the taint until the next result that
-taints: that row has `cleared` (`by`, `reason`, `turn`, `approval_id`, `at`).
+taints: that row has `cleared` (`by`, `reason`, `turn`, `approval_id`, `at`),
+and is written only once the lease the approval grants is minted. An approval
+of a held turn or a plan is `stale`, and neither clears nor mints, when a
+result has tainted the session since its `axis.approval.pending` row (a newer
+`generation`): the approver decided on a taint that is no longer the
+session's.
 The next tainting result's row has `retainted_after`, the clear it ended, and
 `cleared` back to `null`. Carries the §10 lineage fields of the lease acting
 when the row was written. Never the content.
@@ -554,7 +560,7 @@ carries `approval_id`, `kind`, `turn`, `requested_at`, and:
 
 | `kind` | pending | decided |
 |--------|---------|---------|
-| `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
+| `plan` | `plan_digest`, `needs`, `via`, `held_lease_id` (the turn's lease when it came), `taint` | `decision`, `outcome` (`approved`, `denied`, `expired`, `unavailable`, `stale` when the turn or its lease had changed, or the session's taint had a newer `generation` than the one the approver was shown, `mint_failed`), `approver`, `reason`, `latency_ms`, `plan_digest`, and when approved the execution lease's `lease_id` and `envelope` |
 | `question` | `via` (`ask_user` \| `AskUserQuestion`), `question_digest`, `options` (how many) | `decision` (`answered`, `denied`, `expired`, `unavailable`), `approver`, `reason`, `answer_digest`, `latency_ms` |
 
 An approved plan's lease row has the plan's digest (`leases.plan_digest`,
