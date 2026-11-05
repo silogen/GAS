@@ -306,7 +306,7 @@ test("the gateway runs nothing until the session's user is bound, then records t
   const auditDb = join(dir, "audit.db");
   const env = {
     AUDIT_DB: auditDb,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     GAS_LAYOUT: "user",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
@@ -386,7 +386,7 @@ test("beside live work of the user's the start binds none and names it; new work
   const auditDb = join(dir, "audit.db");
   const base = {
     AUDIT_DB: auditDb,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     GAS_LAYOUT: "user",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
@@ -469,7 +469,7 @@ test("the person resumes their own work at the door; another account's is refuse
   const auditDb = join(dir, "audit.db");
   const base = {
     AUDIT_DB: auditDb,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     GAS_LAYOUT: "user",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),

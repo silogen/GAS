@@ -397,7 +397,7 @@ test("over a managed DefenseClaw's hook socket the kernel names the caller, so n
 });
 
 test("DEFENSECLAW_HOOK_SOCKET needs the agent-gateway route, and no token file", () => {
-  const dc = (env) => admissionFromEnv({ GAS_POLICY_AUTHORITY: "defenseclaw", ...env });
+  const dc = (env) => admissionFromEnv({ GAS_POLICY_ENGINES: "defenseclaw", ...env });
   const hook = "/run/defenseclaw-hook/hook.sock";
   assert.throws(() => dc({ DEFENSECLAW_HOOK_SOCKET: hook }), /needs DEFENSECLAW_ROUTE=agent-gateway, not claudecode-hook/);
   const { engine } = dc({ DEFENSECLAW_HOOK_SOCKET: hook, DEFENSECLAW_ROUTE: "agent-gateway" });

@@ -1610,7 +1610,7 @@ are set only when the kernel named the user (`principal_source=kernel`, the
 session door; `identity.uid` on the session's events); an asserted user leaves
 both `NULL`. A child that names no user of its own inherits all three user
 fields from its parent, so every lease under a door-started root carries the
-uid. The authority log fixes all five (§16): a row whose owner was edited is
+uid. The authority log fixes all five (§17): a row whose owner was edited is
 `state_mismatch`. The owner is enforced: a lease is resumed, completed or
 minted under only by a session its owner admits (§3.3.3), else
 `principal_mismatch`.

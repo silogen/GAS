@@ -59,7 +59,7 @@ const env = {
   HOME: process.env.HOME,
   AUDIT_DB: join(dir, "audit.db"),
   GAS_LAYOUT: "user",
-  GAS_POLICY_AUTHORITY: "defenseclaw",
+  GAS_POLICY_ENGINES: "defenseclaw",
   DEFENSECLAW_ROUTE: "agent-gateway",
   DEFENSECLAW_URL: url,
   DEFENSECLAW_TOKEN_FILE: tokenFile,
