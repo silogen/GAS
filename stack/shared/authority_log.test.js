@@ -290,6 +290,47 @@ test("an expiry, an AXIS grant or an owner edited outside the broker is refused"
   });
 });
 
+test("a subagent's depth is in the log, and an edit to it outside the broker is refused", async () => {
+  await withDb((db) => {
+    const store = new LeaseAuthority(db);
+    mint(store, "R");
+    mint(store, "S", "R", { subagent_depth: 1 });
+    mint(store, "T", "R");
+    const payloads = Object.fromEntries(logRows(db).map((r) => [r.lease_id, JSON.parse(r.payload)]));
+    assert.equal(payloads.S.subagent_depth, 1);
+    assert.equal("subagent_depth" in payloads.T, false, "a lease that is no subagent's records none, as before");
+    assert.equal(store.integrityReport().ok, true);
+    db.prepare("UPDATE leases SET subagent_depth = NULL WHERE lease_id = 'S'").run();
+    db.prepare("UPDATE leases SET subagent_depth = 2 WHERE lease_id = 'T'").run();
+    for (const id of ["S", "T"]) {
+      const r = store.apply({ command_id: `r:${id}`, op: LEASE_OP.renew, lease_id: id, expected_epoch: 1 });
+      assert.equal(r.code, LEASE_CODE.state_mismatch, id);
+    }
+    assert.deepEqual(
+      store.integrityReport().mismatches.map((m) => [m.lease_id, m.field]),
+      [
+        ["S", "subagent_depth"],
+        ["T", "subagent_depth"],
+      ],
+    );
+  });
+});
+
+test("first open adopts a subagent's depth with its lease", async () => {
+  await withDb((db) => {
+    migrateLeaseAuthority(db);
+    db.prepare("INSERT INTO leases (lease_id, campaign_id, lease_epoch, created_at, state) VALUES ('R', 'R', 1, 1, 'ACTIVE')").run();
+    db.prepare(
+      "INSERT INTO leases (lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, subagent_depth) VALUES ('S', 'R', 'R', 1, 2, 'ACTIVE', 1)",
+    ).run();
+    const store = new LeaseAuthority(db);
+    const adopted = Object.fromEntries(logRows(db).map((r) => [r.lease_id, JSON.parse(r.payload)]));
+    assert.equal(adopted.S.subagent_depth, 1);
+    assert.equal("subagent_depth" in adopted.R, false);
+    assert.equal(store.integrityReport().ok, true);
+  });
+});
+
 test("a root's expiry nulled outside the broker is not touched into a fresh TTL", async () => {
   await withDb((db) => {
     let now = 1_000;

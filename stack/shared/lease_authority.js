@@ -1089,6 +1089,8 @@ export class LeaseAuthority {
       payload.egress = raw.egress ?? null;
       payload.axis = raw.axis ?? null;
       payload.cred_ref = raw.cred_ref ?? null;
+      // Only on a subagent's lease, so every other record's bytes are as before.
+      if (raw.subagent_depth != null) payload.subagent_depth = raw.subagent_depth;
       payload.principal_user = raw.principal_user ?? null;
       payload.principal_tenant = raw.principal_tenant ?? null;
       payload.principal_workspace = raw.principal_workspace ?? null;
