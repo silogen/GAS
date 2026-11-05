@@ -94,6 +94,53 @@ test("an --env setting the broker enforces reaches broker.env too; the gateway's
   assert.equal(policy.gateway.AXIS_POLICY, "/etc/gas/policy.yaml");
 });
 
+test("--env cannot set GAS_PROFILE; only --profile chooses it", { skip }, () => {
+  for (const extra of [["GAS_PROFILE=dev"], ["GAS_PROFILE="], ["GAS_PROFILE=production"]]) {
+    const { broker, gateway } = generated({ extra });
+    assert.equal(gateway.GAS_PROFILE, "production", extra.join());
+    assert.equal(broker.GAS_PROFILE, "production", extra.join());
+  }
+  const mixed = generated({ extra: ["GAS_PROFILE=dev", "GAS_HARNESS_TOOLS=none"] });
+  assert.equal(mixed.gateway.GAS_PROFILE, "production");
+  assert.equal(mixed.gateway.GAS_HARNESS_TOOLS, "none");
+  const viaDev = generated({ profile: "dev", extra: ["GAS_PROFILE=production"] });
+  assert.equal(viaDev.gateway.GAS_PROFILE, undefined);
+  assert.equal(viaDev.broker.GAS_PROFILE, "production");
+
+  const refuse = spawnSync(
+    "bash",
+    [
+      "-c",
+      `
+set -euo pipefail
+. ${q(SERVICE_ENV)}
+die(){ echo "$1" >&2; exit 1; }
+EXTRA_ENV=('GAS_PROFILE=dev')
+for kv in "\${EXTRA_ENV[@]}"; do
+  reserved_env "$kv" && die "--env cannot set \${kv%%=*}; use --profile production|dev"
+done
+`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(refuse.status, 1, refuse.stderr);
+  assert.match(refuse.stderr, /cannot set GAS_PROFILE/);
+
+  const dir = mkdtempSync(join(tmpdir(), "service-env-profile-"));
+  try {
+    const file = join(dir, "gateway.env");
+    writeFileSync(file, generated({ extra: ["GAS_PROFILE=dev"] }).gatewayText);
+    const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
+    assert.equal(r.status, 1, r.stdout);
+    assert.ok(
+      r.stdout.split("\n").some((line) => line.includes("AXIS_SELECTOR_MODEL")),
+      r.stdout,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the generated gateway settings pass the production check once it has the selector model", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "service-env-"));
   try {

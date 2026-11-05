@@ -32,7 +32,9 @@
 # gateway with the development defaults instead, for a test install; the
 # broker stays production. --env goes to gateway.env, and a setting the broker
 # enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, BROKER_RECEIPT_TTL_S,
-# LEDGER_*) to broker.env as well (service_env.sh).
+# LEDGER_*) to broker.env as well (service_env.sh). --env cannot set
+# GAS_PROFILE: only --profile does, or a later line would turn the production
+# check off.
 #
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a --catalog whose github egress row names the repository and
@@ -232,6 +234,9 @@ done
 . "$HALO_DIR/service_env.sh"
 uid_of(){ id -u "$1"; }
 gid_of(){ getent group "$1" | cut -d: -f3; }
+for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+  reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use --profile production|dev"
+done
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
 # nothing; the token and the catalog's pin it checks are made further down.
