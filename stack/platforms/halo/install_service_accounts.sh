@@ -22,7 +22,9 @@
 # GitHub App and the catalog. --port is the gateway's loopback port,
 # --defenseclaw-port DefenseClaw's API (its guardrail proxy takes the next
 # port), --cred-port the credential proxy's git hop; all must be free. A
-# service that does not get ready fails the install.
+# service that does not get ready fails the install, DefenseClaw included:
+# gas-policy must answer /health (as start_defenseclaw.sh waits) before the
+# gateway starts.
 #
 # The gateway runs GAS_PROFILE=production, as the broker does: before anything
 # changes the installer asks the gateway's production check about the settings
@@ -232,6 +234,8 @@ for p in "${ports[@]}"; do
 done
 # shellcheck source=service_env.sh
 . "$HALO_DIR/service_env.sh"
+# shellcheck source=wait_http.sh
+. "$HALO_DIR/wait_http.sh"
 uid_of(){ id -u "$1"; }
 gid_of(){ getent group "$1" | cut -d: -f3; }
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
@@ -560,8 +564,7 @@ fi
 cat > "$UNITS/gas-gateway.service" <<EOF
 [Unit]
 Description=GAS gateway (inference and /mcp; the ledger through the broker)
-Requires=gas-broker.service gas-sandbox.service
-$([ "$NO_DC" = 1 ] || echo "Wants=gas-policy.service")
+Requires=gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")
 $([ "$CRED" = 0 ] || echo "Wants=gas-cred.service")
 After=network.target gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "$CRED" = 0 ] || echo " gas-cred.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
 
@@ -614,7 +617,11 @@ for _ in $(seq 1 100); do
   sleep 0.2
 done
 [ -S /run/gas-sandbox/helper.sock ] || not_ready gas-sandbox "no /run/gas-sandbox/helper.sock"
-[ "$NO_DC" = 1 ] || systemctl enable --now gas-policy.service
+if [ "$NO_DC" = 0 ]; then
+  systemctl enable --now gas-policy.service
+  wait_http "http://127.0.0.1:$DC_API_PORT/health" 100 "systemctl is-active --quiet gas-policy.service" \
+    || not_ready gas-policy "nothing answers on http://127.0.0.1:$DC_API_PORT/health"
+fi
 if [ "$CRED" = 1 ]; then
   systemctl enable --now gas-cred.service
   for _ in $(seq 1 75); do
