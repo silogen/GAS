@@ -263,7 +263,8 @@ argv = json.loads(sys.argv[1])
 at = argv.index("-p")
 del argv[at:at + 2]
 print(json.dumps(argv))' "$HARNESS_ARGV")"
-  export HARNESS_ARGV HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 HARNESS_TTY=1 GATEWAY_MCP_TOKEN="$MCP_TOKEN"
+  # The harness's own interface runs only under refuse: a call to a tool the gateway did not offer stops the session.
+  export HARNESS_ARGV HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 HARNESS_TTY=1 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GAS_UNGOVERNED_TOOLS=refuse
   export SANDBOX_PROFILE=high_assurance
   unset HARNESS_WAIT
   env "${FRONT_ENV[@]}" GATEWAY_BIND=127.0.0.1 node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &

@@ -238,6 +238,12 @@ export function harnessLaunchFromEnv(env = process.env) {
   if (tty && argv.some(bypass)) {
     throw new Error("HARNESS_TTY=1: the harness's own interface never runs in bypassPermissions");
   }
+  if (tty && String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() !== "refuse") {
+    throw new Error(
+      "HARNESS_TTY=1 needs GAS_UNGOVERNED_TOOLS=refuse: a person types to the harness's own interface, " +
+        "so its model calls stop at a tool the gateway did not offer",
+    );
+  }
   const token = String(env.GATEWAY_MCP_TOKEN || "").trim();
   const mcpJson = token
     ? JSON.stringify({

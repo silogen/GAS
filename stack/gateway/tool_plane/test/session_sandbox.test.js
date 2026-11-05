@@ -605,6 +605,15 @@ test("HARNESS_IN_VM names its harness: no HARNESS_ARGV is refused, not replaced 
 
 test("HARNESS_TTY starts the harness's own interface on a terminal, detached, and says who it's for", () => {
   const CLAUDE = JSON.stringify(["/harness/bin/claude", "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
+  const TTY = { HARNESS_TTY: "1", GAS_UNGOVERNED_TOOLS: "refuse" };
+  // A person types to it, so its model calls stop at a tool the gateway did not offer.
+  for (const mode of [undefined, "keep", "strip", "strip-all"]) {
+    assert.throws(
+      () => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", ...(mode ? { GAS_UNGOVERNED_TOOLS: mode } : {}) }),
+      /needs GAS_UNGOVERNED_TOOLS=refuse/,
+      String(mode),
+    );
+  }
   const plain = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE });
   assert.equal(plain.tty, undefined);
   assert.equal(plain.env.CI, "1");
@@ -612,7 +621,7 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.equal(plain.claudeJson, undefined, "a -p run shows no first-run screen");
   assert.equal(plain.env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL, undefined);
 
-  const onTty = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1" });
+  const onTty = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, ...TTY });
   assert.deepEqual(onTty.tty, { rows: 40, cols: 120 });
   assert.equal(onTty.wait, false);
   assert.equal(onTty.env.CI, undefined, "a terminal has someone at the keyboard");
@@ -627,7 +636,7 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
     customApiKeyResponses: { approved: [onTty.env.ANTHROPIC_API_KEY.slice(-20)], rejected: [] },
     projects: { "/home/harness": { hasTrustDialogAccepted: true } },
   });
-  const withMcp = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", GATEWAY_MCP_TOKEN: "tok", HARNESS_CWD: "/home/harness/w" });
+  const withMcp = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, ...TTY, GATEWAY_MCP_TOKEN: "tok", HARNESS_CWD: "/home/harness/w" });
   assert.deepEqual(JSON.parse(withMcp.claudeJson).projects, {
     "/home/harness/w": { hasTrustDialogAccepted: true, enabledMcpjsonServers: ["axis"] },
   });
@@ -640,6 +649,7 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   const sized = harnessLaunchFromEnv({
     HARNESS_ARGV: CLAUDE,
     HARNESS_TTY: "on",
+    GAS_UNGOVERNED_TOOLS: "refuse",
     HARNESS_TTY_ROWS: "50",
     HARNESS_TTY_COLS: "200",
     HARNESS_TERM: "screen-256color",
@@ -647,10 +657,10 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.deepEqual(sized.tty, { rows: 50, cols: 200 });
   assert.equal(sized.env.TERM, "screen-256color");
 
-  assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", HARNESS_WAIT: "1" }), /unset HARNESS_WAIT/);
+  assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, ...TTY, HARNESS_WAIT: "1" }), /unset HARNESS_WAIT/);
   for (const print of ["-p", "--print"]) {
     const argv = JSON.stringify(["/harness/bin/claude", print, "hi"]);
-    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, HARNESS_TTY: "1" }), /must not be a -p run/);
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, ...TTY }), /must not be a -p run/);
   }
   for (const flags of [
     ["--permission-mode", "bypassPermissions"],
@@ -659,12 +669,12 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
     ["--allow-dangerously-skip-permissions"],
   ]) {
     const argv = JSON.stringify(["/harness/bin/claude", ...flags]);
-    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, HARNESS_TTY: "1" }), /never runs in bypassPermissions/, flags.join(" "));
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: argv, ...TTY }), /never runs in bypassPermissions/, flags.join(" "));
   }
   const chosen = JSON.stringify(["/harness/bin/claude", "--permission-mode", "plan"]);
-  assert.deepEqual(harnessLaunchFromEnv({ HARNESS_ARGV: chosen, HARNESS_TTY: "1" }).argv.slice(-2), ["--permission-mode", "plan"]);
+  assert.deepEqual(harnessLaunchFromEnv({ HARNESS_ARGV: chosen, ...TTY }).argv.slice(-2), ["--permission-mode", "plan"]);
   for (const [name, value] of [["HARNESS_TTY_ROWS", "0"], ["HARNESS_TTY_COLS", "1001"], ["HARNESS_TTY_ROWS", "4.5"]]) {
-    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, HARNESS_TTY: "1", [name]: value }), /from 1 to 1000/);
+    assert.throws(() => harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, ...TTY, [name]: value }), /from 1 to 1000/);
   }
 });
 
