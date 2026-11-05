@@ -385,6 +385,7 @@ export function createUnifiedGateway({
     if (!sessionStart) {
       sessionStart = (async () => {
         if (door) await door.bound;
+        startOutside();
         const gating_attested = gatingAttestedFromEnv(env);
         const chokepoint = resolveChokepoint(env);
         const extra = {};
@@ -992,12 +993,23 @@ export function createUnifiedGateway({
       }),
     log,
   });
-  const outsideReady = outsideServers.length
-    ? outside
-        .start()
-        .then(() => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`)))
-        .catch((e) => log("outside MCP servers:", e.message || e))
-    : Promise.resolve();
+  // With a session door they start once its user is bound there (ensureSession):
+  // none is launched or connected to, and no tool list is screened or recorded,
+  // before someone the kernel named has started the session. close() waits for
+  // a start under way and starts none after it.
+  let outsideStart = null;
+  let outsideClosed = false;
+  function startOutside() {
+    outsideStart ??=
+      outsideClosed || !outsideServers.length
+        ? Promise.resolve()
+        : outside
+            .start()
+            .then(() => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`)))
+            .catch((e) => log("outside MCP servers:", e.message || e));
+    return outsideStart;
+  }
+  if (!door) startOutside();
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -1656,7 +1668,7 @@ export function createUnifiedGateway({
         const chunks = [];
         for await (const c of req) chunks.push(c);
         const bodyBuf = Buffer.concat(chunks);
-        await outsideReady;
+        await startOutside();
         const mcp = makeMcpServer(channelLeaseId);
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         let body;
@@ -1729,6 +1741,8 @@ export function createUnifiedGateway({
     leaseServers.length = 0;
     deviceSampler.stop();
     approver?.close();
+    outsideClosed = true;
+    await outsideStart;
     await outside.close();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
@@ -1756,7 +1770,7 @@ export function createUnifiedGateway({
     delegate: delegateTask,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
-    outsideReady: () => outsideReady,
+    outsideReady: () => outsideStart ?? Promise.resolve(),
   };
 }
 

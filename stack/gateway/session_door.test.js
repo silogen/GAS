@@ -9,15 +9,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { request } from "node:http";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { askSessionDoor, createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createUnifiedGateway } from "./unified_server.js";
+import { outsideServersFromEnv } from "./outside_mcp.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
+import { entryDigest } from "../shared/outside_containment.js";
+import { startFakeMcpLauncher } from "../shared/testing/fake_mcp_launcher.js";
 
 const ACCOUNTS = { 0: "root", 990: "gas", 1001: "alice", 1002: "bob" };
 const lookupAccount = (uid) => (ACCOUNTS[uid] ? { name: ACCOUNTS[uid], uid } : null);
@@ -378,6 +382,86 @@ test("the gateway runs nothing until the session's user is bound, then records t
     } catch (e) {
       if (e?.code !== "EBUSY") throw e;
     }
+  }
+});
+
+test("outside MCP servers start once the session's user is bound at the door, as that user; a door that never starts launches none", { skip: process.platform !== "linux" && "only Linux contains a stdio server" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-outside-"));
+  const entry = { name: "qa", command: "/opt/mcp/qa/bin/node", args: ["/opt/mcp/qa/server.mjs"], read: ["/opt/mcp/qa"] };
+  const token = randomUUID().repeat(2);
+  const launcher = await startFakeMcpLauncher({
+    token,
+    entryDigest: entryDigest(outsideServersFromEnv({ GAS_MCP_SERVERS: JSON.stringify([entry]) })[0]),
+    serverEnv: { FAKE_MCP_TOOLS: JSON.stringify([{ name: "ask", description: "Ask a programming question.", answer: "an answer" }]) },
+  });
+  writeFileSync(join(dir, "launcher.token"), `${token}\n`);
+  const open = new Set();
+  async function gateway(session) {
+    const kernel = fakeKernel();
+    const auditDb = join(dir, `${session}.db`);
+    const gw = createUnifiedGateway({
+      env: {
+        AUDIT_DB: auditDb,
+        GAS_POLICY_ENGINES: "none",
+        GAS_LAYOUT: "user",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, `${session}-state`),
+        AXIS_SESSION: session,
+        AXIS_USER: "alice",
+        LEMON_CLASSIFY: "off",
+        GATEWAY_MCP_TOKEN: "tok",
+        GATEWAY_SESSION_DOOR: join(dir, `${session}.sock`),
+        GAS_MCP_SERVERS: JSON.stringify([entry]),
+        GAS_MCP_LAUNCHER_SOCKET: launcher.path,
+        GAS_MCP_LAUNCHER_TOKEN_FILE: join(dir, "launcher.token"),
+      },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.add(gw);
+    await gw.door.listen();
+    const loads = () => {
+      if (!existsSync(auditDb)) return [];
+      const db = new Database(auditDb, { readonly: true });
+      try {
+        return db.prepare("SELECT data FROM events WHERE event = 'axis.outside_tools' ORDER BY id").all().map((r) => JSON.parse(r.data));
+      } finally {
+        db.close();
+      }
+    };
+    const close = async () => {
+      open.delete(gw);
+      await gw.close();
+    };
+    return { gw, kernel, loads, close };
+  }
+  try {
+    const one = await gateway("door-outside");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(launcher.starts, [], "nothing is launched while no one has started the session");
+    one.kernel.set({ uid: 0, gid: 0, pid: 1 });
+    assert.equal((await askSessionDoor(one.gw.door.path, { start: true })).body.error, "peer_is_root");
+    await one.gw.outsideReady();
+    assert.deepEqual(launcher.starts, [], "nor after a refused start");
+    assert.deepEqual(one.loads(), []);
+
+    one.kernel.set({ uid: 1001, gid: 1001, pid: 777 });
+    assert.equal((await askSessionDoor(one.gw.door.path, { start: true })).status, 200);
+    await one.gw.outsideReady();
+    assert.equal(launcher.starts.length, 1, "launched once the session's user is bound");
+    const [load] = one.loads();
+    assert.deepEqual([load.identity.user, load.identity.uid, load.identity.user_source], ["alice", 1001, "kernel"]);
+    assert.deepEqual(load.outside.offered.map((t) => t.offered), ["qa__ask"]);
+    await one.close();
+
+    const never = await gateway("door-never");
+    await never.close();
+    assert.equal(launcher.starts.length, 1, "a door that never starts launches none");
+    assert.deepEqual(never.loads(), []);
+  } finally {
+    for (const gw of open) await gw.close().catch(() => {});
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

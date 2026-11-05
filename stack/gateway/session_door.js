@@ -12,7 +12,7 @@
 // that account: identity.user_source "kernel", identity.uid, and the root
 // lease's principal_uid. Nothing in the session runs before that: model calls
 // and /mcp are refused with session_not_started, and the session microVM's
-// harness starts only after it.
+// harness and the outside MCP servers start only after it.
 //
 // One gateway is one session, so the first caller owns it. The same uid asking
 // again gets the same session; any other is refused, and the refusal is

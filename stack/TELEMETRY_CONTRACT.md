@@ -556,8 +556,10 @@ when the row was written. Never the content.
 
 ### 3.6 `axis.outside_tools` (unified gateway, `GAS_MCP_SERVERS`)
 
-One row per outside MCP server when the gateway starts, and one per tool it
-withdraws later (`gateway/outside_mcp.js`). `outside` carries `server`,
+One row per outside MCP server when the servers start, and one per tool it
+withdraws later (`gateway/outside_mcp.js`). They start with the gateway, or,
+with a session door (`GATEWAY_SESSION_DOOR`), once the session's user is bound
+there, so the rows name that user (`identity.uid`). `outside` carries `server`,
 `trusted`, `offered` (each `tool`, `offered` name on the gateway's `/mcp`,
 `digest` of its definition), `refused` (each `tool`, `digest`, `reason`:
 `rules`, `rules_unreachable`, `classifier_flag` or `name`, and `rule_ids`), or
