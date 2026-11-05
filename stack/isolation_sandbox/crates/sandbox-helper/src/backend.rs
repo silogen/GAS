@@ -194,12 +194,7 @@ impl Backend {
                         )));
                     }
                 }
-                fc.harness_image = build_shared_harness(&fc, &state_dir.join(HARNESS_DIR)).await?;
-                let template = if fc.snapshot_template {
-                    Some(build_template(&fc, &state_dir.join(TEMPLATE_DIR), boot_timeout).await?)
-                } else {
-                    None
-                };
+                let template = build_candidate_state(&mut fc, state_dir, boot_timeout).await?;
                 Ok(Self::Firecracker {
                     config: fc,
                     image: ImageRef {
@@ -519,6 +514,33 @@ async fn prepare_drives(
         &request.dir.join(TOKEN_DRIVE),
         &token_drive(request.token, now),
     )
+}
+
+/// Builds the shared harness image and, when configured, the snapshot
+/// template. Both live at fixed paths under `state_dir`, so a candidate that
+/// fails removes them: `auto` may then try another Firecracker candidate.
+async fn build_candidate_state(
+    fc: &mut FirecrackerConfig,
+    state_dir: &Path,
+    boot_timeout: Duration,
+) -> Result<Option<Template>, HelperError> {
+    let built = async {
+        fc.harness_image = build_shared_harness(fc, &state_dir.join(HARNESS_DIR)).await?;
+        if fc.snapshot_template {
+            build_template(fc, &state_dir.join(TEMPLATE_DIR), boot_timeout)
+                .await
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    .await;
+    if built.is_err() {
+        for name in [HARNESS_DIR, TEMPLATE_DIR] {
+            let _ = fs::remove_dir_all(state_dir.join(name));
+        }
+    }
+    built
 }
 
 /// Packs the harness tree once per helper start. Every VM reads the same
@@ -1220,6 +1242,52 @@ mod tests {
         let listing = std::process::Command::new(debugfs)
             .args(["-R", "cat /bin/claude"])
             .arg(&image)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listing.stdout), "#!/bin/sh\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_candidate_failing_after_the_pack_leaves_the_next_one_a_clean_state_dir() {
+        let mkfs = Path::new("/usr/sbin/mkfs.ext4");
+        let debugfs = Path::new("/usr/sbin/debugfs");
+        if !mkfs.exists() || !debugfs.exists() {
+            eprintln!("skipping: e2fsprogs not installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sbx-candidates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("tree/bin")).unwrap();
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("tree/bin/claude"), "#!/bin/sh\n").unwrap();
+        let state = root.join("state");
+
+        let mut first = fc_config();
+        first.harness_source = Some(root.join("tree"));
+        first.firecracker_bin = "/bin/false".into();
+        first.snapshot_template = true;
+        let Err(error) = build_candidate_state(&mut first, &state, Duration::from_secs(5)).await
+        else {
+            panic!("a template booting /bin/false built");
+        };
+        assert!(error.to_string().contains("snapshot template"), "{error}");
+        assert!(!state.join(HARNESS_DIR).exists());
+        assert!(!state.join(TEMPLATE_DIR).exists());
+
+        let mut second = fc_config();
+        second.harness_source = Some(root.join("tree"));
+        let template = build_candidate_state(&mut second, &state, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(template.is_none());
+        assert_eq!(
+            second.harness_image,
+            state.join(HARNESS_DIR).join(HARNESS_DRIVE)
+        );
+        let listing = std::process::Command::new(debugfs)
+            .args(["-R", "cat /bin/claude"])
+            .arg(&second.harness_image)
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&listing.stdout), "#!/bin/sh\n");
