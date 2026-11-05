@@ -1885,7 +1885,8 @@ joining COMPLETED (`op: join`), or EXPIRED (`op: expire`) · `admission` key
 gate), `lease_id`, `parent_lease_id`, `epoch`, `state`, `spec_id`, `prev_hash`,
 `payload_sha256`, plus `payload` (canonical JSON: campaign_id, envelope,
 policy_digest, egress, axis, cred_ref, principal_*, expiry and `ttl_sec` on
-mint/hop; grant digests on admission), `record` (the exact L4Record bytes) and
+mint/hop, and a subagent's `subagent_depth` on its hop; grant digests on
+admission), `record` (the exact L4Record bytes) and
 `head` (`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the
 STATE change. The per-call `renew` that fences an admit changes nothing and
 writes nothing here. An admitted call slides its root's expiry (and its own,
@@ -1904,7 +1905,7 @@ written for its readers; checkpoints cover `authority_log`.
 
 **STATE vs log.** The lease authority replays the log and compares every row
 it acts on (lease and parent: epoch, state, parent, campaign_id, envelope,
-policy_digest, egress, axis, cred_ref, principal_*, expiry). The expiry it
+policy_digest, egress, axis, cred_ref, subagent_depth, principal_*, expiry). The expiry it
 expects is the latest of the log's (mint, touch) and the intents' for that
 lease, ordered by `(log seq, event id)`. A row that disagrees refuses
 (`block_reason=ledger_state_mismatch`). A grant row whose fixed columns or apply
