@@ -35,8 +35,11 @@ export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "ou
  *  effect outside the harness. */
 export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
 
+// A subagent's answer is screened like a run result; a subagent that read
+// content that taints it taints the delegating session itself.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
+  "mcp__axis__delegate",
   "mcp__axis__session_info",
   ...HARNESS_BOOKKEEPING_TOOLS,
 ]);

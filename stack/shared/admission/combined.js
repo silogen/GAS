@@ -18,7 +18,8 @@
 // means nothing without every engine's answer.
 //
 // What is recorded. engine.name joins the engines' names with "+". The rule
-// ids, the severity and the evaluation id are every engine's together, and each
+// ids, the severity, the evaluation id and the agent and instance ids
+// (DefenseClaw's agt- and ais-) are every engine's together, and each
 // engine's own verdict is kept in `engines`, in the order the setting lists
 // them. The policy digest is the SHA-256 of every engine's digest, so it
 // changes when either policy does; it is null when an engine cannot name its
@@ -47,6 +48,8 @@ export function combineVerdicts(verdicts, { mode, latencyMs }) {
   const held = verdicts.find((v) => v.reachable && v.decision === "require_approval");
   const deciding = refused ?? silent ?? held ?? null;
   const evaluationId = verdicts.find((v) => v.engine.evaluationId)?.engine.evaluationId;
+  const agentIdentityId = verdicts.find((v) => v.engine.agentIdentityId)?.engine.agentIdentityId;
+  const agentInstanceId = verdicts.find((v) => v.engine.agentInstanceId)?.engine.agentInstanceId;
   return {
     decision: refused ? "refuse" : !silent && held ? "require_approval" : "admit",
     reachable: Boolean(refused) || !silent,
@@ -60,6 +63,8 @@ export function combineVerdicts(verdicts, { mode, latencyMs }) {
       ruleIds: [...new Set(verdicts.flatMap((v) => v.engine.ruleIds))],
       latencyMs,
       ...(evaluationId ? { evaluationId } : {}),
+      ...(agentIdentityId ? { agentIdentityId } : {}),
+      ...(agentInstanceId ? { agentInstanceId } : {}),
     },
     engines: verdicts,
   };
