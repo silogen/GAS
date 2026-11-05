@@ -29,11 +29,6 @@
 // names a candidate; the checks above decide. axis.workspace_seed records each
 // seed: the source lease and a digest of the copied names, sizes and content
 // hashes, never content.
-//
-// A subagent's session keeps a head of its own, under the lease it presented:
-// its first turn starts from the work's head, its later turns from its own,
-// and the work's head stays with the parent, so the parent's next turn never
-// starts from a subagent's retired lease.
 
 import { createHash } from "node:crypto";
 import {
@@ -186,10 +181,8 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
  *   log?: (...a: unknown[]) => void }} opts
  *   executor is the session sandbox (null with host AXIS, whose lease
  *   directories are the host's); record writes axis.workspace_seed.
- *   headKey is the lease the session presented (SessionIdentity
- *   presentedLeaseId): a subagent's lease keeps the head of its own turns.
  */
-export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {}, headKey = null }) {
+export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record = () => {}, log = () => {} }) {
   const retired = new Set();
   const seeded = new Map();
   const get = (id) => {
@@ -217,8 +210,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     if (!root || (row.campaign_id && row.campaign_id !== root)) return null;
     const dst = workspacePath(stateRoot, target);
     if (!dst || !holdsNoWork(dst)) return null;
-    const key = headKey || root;
-    const pointed = readHead(stateRoot, key) ?? (key !== root ? readHead(stateRoot, root) : null);
+    const pointed = readHead(stateRoot, root);
     const head = pointed && pointed !== target ? pointed : root;
     const seedRecord = { lease_id: target, source_lease_id: head, source_synced: null };
     const refused = refusal(head, root);
@@ -245,9 +237,9 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       }
     }
     try {
-      writeHead(stateRoot, key, target);
+      writeHead(stateRoot, root, target);
     } catch (e) {
-      log(`workspace head of ${key}: ${e.message}`);
+      log(`workspace head of ${root}: ${e.message}`);
     }
     if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
     try {

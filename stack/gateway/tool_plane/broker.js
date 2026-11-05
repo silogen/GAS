@@ -31,7 +31,6 @@ import {
 import { HARNESS_RECEIPT_PREFIX, liveLease } from "../../broker/checks.js";
 import { capMintToEnvelope, capMintToLease, envelopeWithin, grantsWithin } from "../../shared/catalog_admit.js";
 import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
-import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
@@ -43,18 +42,6 @@ import {
 
 export function runCommandId(session, seq, nonce = "") {
   return nonce ? `run:${session}:${nonce}:${seq}` : `run:${session}:${seq}`;
-}
-
-/** The depth of the nearest subagent lease at or above `id`; 0 when none. */
-function subagentDepthAt(store, id) {
-  const seen = new Set();
-  let row = id ? store?.get(id) : null;
-  while (row && !seen.has(row.lease_id)) {
-    seen.add(row.lease_id);
-    if (row.subagent_depth) return row.subagent_depth;
-    row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
-  }
-  return 0;
 }
 
 function storeDown(result) {
@@ -627,14 +614,7 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
  * envelope, only the egress and AXIS capabilities that lease holds, and none
  * when it is narrowed (`capped`).
  *
- * `subagent` mints a subagent's lease: one level below the nearest subagent
- * above it, refused (subagent_depth, subagent_fanout, subagent_limit) beyond
- * GAS_DELEGATE_DEPTH levels or GAS_DELEGATE_MAX_CHILDREN running under the
- * parent or GAS_DELEGATE_MAX_LIVE running in the work (shared/subagent_limits.js).
- * `ttl_sec` shortens the lease's expiry, so a subagent whose gateway died
- * stops counting and its work expires.
- *
- * @returns {{minted:boolean, held:boolean, capped?:boolean, depth?:number|null, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
+ * @returns {{minted:boolean, held:boolean, capped?:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
  *   null when the sink is not a ledger (unit-test memSink).
  */
 export function commitTurnChild(sink, {
@@ -646,8 +626,6 @@ export function commitTurnChild(sink, {
   egress = [],
   catalog = null,
   category = null,
-  subagent = false,
-  ttl_sec = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
@@ -660,8 +638,6 @@ export function commitTurnChild(sink, {
       egress,
       catalog,
       category,
-      subagent,
-      ttl_sec,
       env,
     });
   }
@@ -682,24 +658,9 @@ export function commitTurnChild(sink, {
   if (!parent) {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
-  const store = sink.leases?.() ?? null;
-  const above = store?.get(parent) ?? null;
-  let depth = null;
-  if (subagent) {
-    depth = subagentDepthAt(store, parent) + 1;
-    const limits = subagentLimits(env);
-    const refused =
-      depth > limits.depth
-        ? "subagent_depth"
-        : (store?.liveSubagentChildren?.(parent) ?? 0) >= limits.children
-          ? "subagent_fanout"
-          : (store?.liveSubagents?.(above?.campaign_id ?? parent) ?? 0) >= limits.live
-            ? "subagent_limit"
-            : null;
-    if (refused) return { minted: false, held: true, lease: null, reason: refused, depth, limits };
-  }
   // Never wider than the lease it is minted under. A work-root has no envelope
   // of its own, so a turn under it keeps the one it was granted.
+  const above = sink.leases?.()?.get(parent) ?? null;
   const ceiling = above?.envelope ?? null;
   const capped = !envelopeWithin(ceiling, effective);
   if (capped) effective = normalizeEnvelope(ceiling);
@@ -719,8 +680,6 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
-    ...(depth ? { subagent_depth: depth } : {}),
-    ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
   });
   if (!mint?.ok) {
     return {
@@ -735,7 +694,6 @@ export function commitTurnChild(sink, {
     minted: true,
     held,
     capped,
-    depth,
     envelope: sel.envelope,
     policyDigest: sel.policyDigest,
     policyReason: sel.verified ? null : sel.reason,
