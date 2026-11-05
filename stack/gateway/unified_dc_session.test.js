@@ -57,7 +57,7 @@ async function withGateway({ session, exec = execWith(), env: extra = {} }, fn, 
     AXIS_SESSION: "gw-dc-session",
     AXIS_USER: "alice",
     AXIS_POLICY,
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: dc.url,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
     DEFENSECLAW_TIMEOUT_MS: "500",
@@ -307,7 +307,7 @@ test("flag on: a subagent's session names its parent session and the root on eve
     AXIS_USER: "alice",
     AXIS_POLICY,
     AXIS_LEASE_ID: "L-SUB",
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: dc.url,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
     DEFENSECLAW_TIMEOUT_MS: "500",
@@ -394,7 +394,7 @@ test("flag on: the standalone planes refuse to start, the session needs both", a
   const inference = fileURLToPath(new URL("./inference_plane/server.js", import.meta.url));
   for (const entry of [tool, inference]) {
     const r = spawnSync(process.execPath, [entry], {
-      env: { ...process.env, DEFENSECLAW_SESSION: "on", GAS_POLICY_AUTHORITY: "none", AXIS_POLICY },
+      env: { ...process.env, DEFENSECLAW_SESSION: "on", GAS_POLICY_ENGINES: "none", AXIS_POLICY },
       encoding: "utf8",
       timeout: 20000,
       input: "",
