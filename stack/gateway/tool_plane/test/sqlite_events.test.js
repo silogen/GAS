@@ -333,19 +333,29 @@ test("buildToolCall carries what the harness said about the call, nulls when it 
     result: { code: 0, durationMs: 1, timedOut: false },
     admission: ADMIT,
   };
-  assert.deepEqual(buildToolCall(base).harness, { client: null, client_version: null, tool_use_id: null });
+  const none = { client: null, client_version: null, tool_use_id: null, agent_id: null, conversation_id: null };
+  assert.deepEqual(buildToolCall(base).harness, none);
   const e = buildToolCall({
     ...base,
     harness: { client: { name: "claude-code", version: "2.1.121" }, toolUseId: "toolu_01ABC" },
   });
-  assert.deepEqual(e.harness, { client: "claude-code", client_version: "2.1.121", tool_use_id: "toolu_01ABC" });
+  assert.deepEqual(e.harness, { ...none, client: "claude-code", client_version: "2.1.121", tool_use_id: "toolu_01ABC" });
+  const named = buildToolCall({
+    ...base,
+    harness: { toolUseId: "toolu_02", agentId: "agt-0f8fad5b-d9cb-469f-a165-70867728950e", conversationId: "1b4e28ba-2fa1-11d2-883f-0016d3cca427" },
+  });
+  assert.deepEqual([named.harness.agent_id, named.harness.conversation_id], [
+    "agt-0f8fad5b-d9cb-469f-a165-70867728950e", "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+  ]);
 });
 
 test("harnessBlock keeps only strings and clips what a client could bloat", () => {
-  assert.deepEqual(harnessBlock({ toolUseId: 42, client: { name: {} } }), {
+  assert.deepEqual(harnessBlock({ toolUseId: 42, client: { name: {} }, agentId: 7 }), {
     client: null,
     client_version: null,
     tool_use_id: null,
+    agent_id: null,
+    conversation_id: null,
   });
   assert.equal(harnessBlock({ toolUseId: "t".repeat(10_000) }).tool_use_id.length, 256);
 });

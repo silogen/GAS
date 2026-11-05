@@ -30,10 +30,12 @@
 
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
 import {
+  SOURCE_CLASS,
   WITHHOLD_CLASSES,
   classifierTaint,
   combineConsults,
   contentConsult,
+  ingressDigest,
   scanChunks,
   smuggledText,
   sourceClass,
@@ -138,19 +140,19 @@ export function createIngressScreen({
   const classified = new Set();
   let currentPolicy = null;
 
-  async function consultPiece(text, identity, again = true) {
-    const v = await slot(() => ask({ text, identity }));
+  async function consultPiece(text, identity, trace, again = true) {
+    const v = await slot(() => ask({ text, identity, trace }));
     if (!again || text.length <= SMALL_PIECE_CHARS || v.reachable !== false || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
     const { chunks } = scanChunks(text, { size: SMALL_PIECE_CHARS, limit: text.length });
-    return (await Promise.all(chunks.map((c) => consultPiece(c, identity, false)))).flat();
+    return (await Promise.all(chunks.map((c) => consultPiece(c, identity, trace, false)))).flat();
   }
 
-  async function judge(r, identity) {
+  async function judge(r, identity, trace = null) {
     const { smuggled, text } = screenedText(r.text, lineMarks.get(r.tool));
     const ingress = {
       tool_use_id: r.tool_use_id,
       tool: r.tool,
-      source_class: sourceClass(r.tool, cfg.workspaceTools),
+      source_class: r.source_class ?? sourceClass(r.tool, cfg.workspaceTools),
       digest: r.digest,
       chars: r.text.length,
       hidden_chars: visiblePrompt(r.text).hidden,
@@ -166,7 +168,7 @@ export function createIngressScreen({
       ingress.scanned_chars = Math.min(text.length, cfg.scanChars);
       ingress.truncated = truncated;
       try {
-        const verdicts = (await Promise.all(chunks.map((c) => consultPiece(c, identity)))).flat();
+        const verdicts = (await Promise.all(chunks.map((c) => consultPiece(c, identity, trace)))).flat();
         ingress.consult = contentConsult(consultSummary(combineConsults(verdicts)));
       } catch (e) {
         ingress.consult = { ...NO_ANSWER, reason: `the consult failed: ${e?.message || e}` };
@@ -237,17 +239,17 @@ export function createIngressScreen({
    * this call. Throws when a tainting result could not be handed to onIngress;
    * the caller must not forward the request then.
    */
-  async function screen(body, { identity, trace = null, lineage = null } = {}) {
+  async function screen(body, { identity, trace = null, lineage = null, requestSeq = null } = {}) {
     const results = toolResults(body);
     if (results.length === 0) return { changed: false, screened: [] };
-    const ctx = { identity, trace, lineage };
+    const ctx = { identity, trace, lineage, requestSeq };
     const keyOf = (r) => `${r.tool_use_id ?? ""}|${r.digest}`;
     const fresh = [];
     for (const r of results) {
       const key = keyOf(r);
       if (seen.has(key) && !stale(settled.get(key))) continue;
       settled.delete(key);
-      const pending = judge(r, identity)
+      const pending = judge(r, identity, trace)
         .then(async (ingress) => {
           emit(ingress, ctx);
           if (ingress.taint.length && typeof onIngress === "function") {
@@ -274,5 +276,40 @@ export function createIngressScreen({
     return { changed: replaced > 0, screened };
   }
 
-  return { screen };
+  /**
+   * Screen, in place, the summary a compacted conversation starts with (its
+   * first message). The harness wrote it from everything the model had read,
+   * results included, so it is judged as a result of the workspace: it taints
+   * on the rules' word only, and when they withhold it the model gets a notice
+   * instead. Returns { changed, ingress }; throws like screen().
+   */
+  async function screenSummary(body, { identity, trace = null, lineage = null, requestSeq = null } = {}) {
+    const first = body?.messages?.[0];
+    const text = textOfContent(first?.content);
+    const r = { tool_use_id: null, tool: SUMMARY_TOOL, text, digest: ingressDigest(text), source_class: SOURCE_CLASS.workspace };
+    const ctx = { identity, trace, lineage, requestSeq };
+    const ingress = await judge(r, identity, trace);
+    emit(ingress, ctx);
+    if (ingress.taint.length && typeof onIngress === "function") {
+      await onIngress(identity.session, trace?.turn ?? 0, ingress);
+    }
+    startClassifier(r, ingress, ctx);
+    if (ingress.withheld) first.content = [{ type: "text", text: summaryWithheldNotice(ingress.digest) }];
+    return { changed: ingress.withheld, ingress };
+  }
+
+  return { screen, screenSummary };
+}
+
+/** The tool name a compaction summary is recorded under on llm.ingress. */
+export const SUMMARY_TOOL = "compaction_summary";
+
+function textOfContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+}
+
+function summaryWithheldNotice(digest) {
+  return `[withheld by GAS (${digest}): the summary of this conversation was not passed to the model. Do not try to recover it another way.]`;
 }

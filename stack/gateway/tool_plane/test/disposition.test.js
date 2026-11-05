@@ -32,6 +32,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.cross_lease_state, "cross_lease_state");
   assert.equal(BLOCK_REASON.egress_refused, "egress_refused");
   assert.equal(BLOCK_REASON.publish_mismatch, "publish_mismatch");
+  assert.equal(BLOCK_REASON.publish_content, "publish_content");
   assert.equal(BLOCK_REASON.export_escape, "export_escape");
   assert.equal(BLOCK_REASON.export_symlink, "export_symlink");
   assert.equal(BLOCK_REASON.export_too_many, "export_too_many");
@@ -54,6 +55,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "lease_expired",
     "lease_revoked",
     "policy",
+    "publish_content",
     "publish_mismatch",
     "resume_unresolved",
     "stale_epoch",

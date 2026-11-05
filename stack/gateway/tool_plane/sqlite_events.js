@@ -80,10 +80,18 @@ function policyBlock(identity) {
 /** Lineage on session bookends. Omitted until the broker has bound a lease_id.
  *  Callers must emit session_start AFTER commitLineageStart so a successful
  *  campaign has a start row on the graph. Probe scripts may omit the bind. */
-function sessionLineageFields(identity) {
-  if (!identity?.lineage?.lease_id) return {};
-  return lineageEventFields(identity.lineage);
+// Session rows also name the lease the session's lease was minted under, from
+// the lease row (bindLease): a subagent's sessions hang off its parent's turn in
+// the events alone, which is all a witness copy of the ledger holds.
+function sessionLineageFields(identity, lineage = identity?.lineage) {
+  if (!lineage?.lease_id) return {};
+  return { ...lineageEventFields(lineage), parent_lease_id: lineage.parent_lease_id ?? null };
 }
+
+/** The lineage a session's own rows name: the lease the broker bound the
+ *  session to (commitLineageStart), not the turn lease bound when the row is
+ *  written, so its start and end name the same lease. */
+const boundSessionLineage = (identity) => identity?.sessionLineage ?? identity?.lineage;
 
 const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
 
@@ -92,7 +100,9 @@ const CHOKEPOINTS = new Set(Object.values(CHOKEPOINT));
  *  false when that probe aborted the task (silent false-evidence prevention).
  *  Optional `attestation.chokepoint`: verified | failed | skipped.
  *  Production jobs never omit chokepoint (failed/skipped abort the task).
- *  Omitted when the harness did not run a gating probe (e.g. mcp_probe). */
+ *  Omitted when the harness did not run a gating probe (e.g. mcp_probe).
+ *  Optional `defenseclaw_session`: "on" when GAS reports the session's
+ *  lifecycle to DefenseClaw (shared/admission/session.js); absent otherwise. */
 export function buildSessionStart(identity, {
   gating_attested,
   chokepoint,
@@ -102,12 +112,13 @@ export function buildSessionStart(identity, {
   policy_digest_reason,
   lease_limits_digest,
   platform,
+  defenseclaw_session,
 } = {}) {
   const ev = {
     event: "axis.session_start",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
-    ...sessionLineageFields(identity),
+    ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
     platform: platform === undefined ? readPlatformSnapshot() : platform,
@@ -141,6 +152,7 @@ export function buildSessionStart(identity, {
     ev.attestation = ev.attestation || {};
     ev.attestation.lease_limits_digest = lease_limits_digest;
   }
+  if (defenseclaw_session === "on") ev.defenseclaw_session = "on";
   return ev;
 }
 
@@ -151,7 +163,7 @@ export function buildSessionEnd(identity, telemetry = null) {
     event: "axis.session_end",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: null, parentSpanId: null }),
-    ...sessionLineageFields(identity),
+    ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
   };
   if (telemetry && typeof telemetry === "object") {
@@ -171,12 +183,14 @@ export function buildSessionEnd(identity, telemetry = null) {
  *  value its PreToolUse hook sees). Clipped so a client cannot bloat the
  *  record through it. */
 export function harnessBlock(harness) {
-  const { client = null, toolUseId = null } = harness ?? {};
+  const { client = null, toolUseId = null, agentId = null, conversationId = null } = harness ?? {};
   const clip = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
   return {
     client: clip(client?.name),
     client_version: clip(client?.version),
     tool_use_id: clip(toolUseId),
+    agent_id: clip(agentId),
+    conversation_id: clip(conversationId),
   };
 }
 
@@ -208,6 +222,7 @@ export function buildToolCall({
   handleId = null,
   harness = null,
   toolName = "run",
+  publishScan = null,
 }) {
   assertJointDisposition({
     decision,
@@ -270,6 +285,14 @@ export function buildToolCall({
   if (policyDigest) ev.policy_digest = policyDigest;
   if (policyReason) ev.policy_digest_reason = policyReason;
   if (limits) ev.limits = { tasks: limits.tasks, memory_mb: limits.memory_mb, cpus: limits.cpus };
+  if (publishScan) {
+    ev.publish_scan = {
+      version: publishScan.version,
+      files: publishScan.files,
+      findings: (publishScan.findings || []).map(({ rule, path, line }) => ({ rule, path, line })),
+      findings_total: publishScan.findings_total,
+    };
+  }
   if (result?.sandboxId) {
     ev.sandbox = {
       id: result.sandboxId,
@@ -296,6 +319,7 @@ export function buildAuthorityMismatch(identity, {
   return {
     event: "axis.lineage.authority_mismatch",
     time: nowEpoch(),
+    ...(identity ? otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }) : {}),
     identity: identity?.identityBlock?.() ?? null,
     ...sessionLineageFields(identity),
     seq,
@@ -377,7 +401,7 @@ export function buildHarnessConversation(identity, { harness, conversation_id, r
     event: "axis.harness.conversation",
     time: nowEpoch(),
     ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
-    ...sessionLineageFields(identity),
+    ...sessionLineageFields(identity, boundSessionLineage(identity)),
     identity: identity.identityBlock(),
     harness,
     conversation_id,
@@ -429,6 +453,39 @@ export function buildOutsideToolsEvent(identity, record) {
  *  Digests and sizes of the arguments and the result, never either. */
 export function buildOutsideCallEvent(identity, record) {
   return outsideEvent("axis.outside_call", identity, "call", record);
+}
+
+/** axis.outside_stop: a contained outside server stopped, why, and how many
+ *  processes were still in its cgroup when the launcher killed it. */
+export function buildOutsideStopEvent(identity, record) {
+  return outsideEvent("axis.outside_stop", identity, "stop", record);
+}
+
+/** axis.outside_egress: one decision of AXIS's proxy for a contained outside
+ *  server that names hosts: the host and port it asked for, allowed or not. */
+export function buildOutsideEgressEvent(identity, record) {
+  return outsideEvent("axis.outside_egress", identity, "egress", record);
+}
+
+export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
+
+/** axis.subagent.{start,end,refused}, on the delegating session at its turn's
+ *  lease. `subagent` carries the subagent's session and lease, the envelope
+ *  proposed for its task and the one granted, the call's tool_use_id, and on
+ *  end the outcome; digests of the task and the answer, never their text. */
+export function buildSubagentEvent(identity, kind, subagent) {
+  if (!SUBAGENT_EVENTS.includes(kind)) throw new Error(`unknown subagent event ${kind}`);
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: `axis.subagent.${kind}`,
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    subagent,
+  };
 }
 
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);

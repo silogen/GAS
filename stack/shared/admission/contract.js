@@ -21,22 +21,30 @@
 //
 //   close() -> Promise    Idempotent.
 //
-//   call    = { tool, input, command, argvRedacted, cwd, identity, trace, toolUseId }
+//   call    = { tool, input, command, argvRedacted, cwd, identity, trace, toolUseId, lineage }
 //             `tool` is "run", or for one of the gateway's file tools the
 //             Claude Code tool it stands for (Read, Write, Edit, Glob, Grep),
 //             with `input` its arguments in that tool's shape (null for run).
 //             `command` is the raw command, for a file tool the shell command
 //             that does the same: an engine has to see what it judges. It
 //             must not echo it back. `toolUseId` is the harness's id for the
-//             call, or null.
+//             call, or null. `lineage` is { campaign_id, lease_id,
+//             parent_session } of the lease the call runs under, with the
+//             session that started a subagent's session (null on a top-level
+//             session), or null: attribution, as the trace is.
 //   Verdict = { decision: admit | refuse | require_approval,
 //               reachable: boolean,
 //               reason: string | null,
 //               policyDigest: string | null,
 //               engine: { name, version, mode, severity, ruleIds, latencyMs,
-//                         evaluationId? } }
+//                         evaluationId?, agentIdentityId?, agentInstanceId? },
+//               engines? }
 //             evaluationId is the engine's own id for the judgement, for an
-//             engine that keeps an audit record of its own.
+//             engine that keeps an audit record of its own; agentIdentityId
+//             and agentInstanceId are the ids it derived for the agent and its
+//             session instance (DefenseClaw's agt- and ais-), for one that
+//             derives them. `engines` is each engine's own verdict, on the
+//             verdict of several engines judging together (combined.js).
 //
 // A verdict is the engine's judgement, independent of enforcement: an engine
 // running in observe mode still says "refuse" when it would refuse. Whether
@@ -51,7 +59,7 @@ export const ADMISSION_MODES = Object.freeze(["observe", "enforce"]);
 export const SEVERITIES = Object.freeze(["NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 
 /** The call handed to an engine. */
-export function buildAdmissionCall({ tool = "run", input = null, command, argvRedacted, cwd, identity, trace, toolUseId }) {
+export function buildAdmissionCall({ tool = "run", input = null, command, argvRedacted, cwd, identity, trace, toolUseId, lineage }) {
   return {
     tool,
     input: input ?? null,
@@ -61,6 +69,7 @@ export function buildAdmissionCall({ tool = "run", input = null, command, argvRe
     identity: identity ?? null,
     trace: trace ?? null,
     toolUseId: toolUseId ?? null,
+    lineage: lineage ?? null,
   };
 }
 
@@ -104,8 +113,13 @@ export function validateVerdict(v) {
   if (typeof e.latencyMs !== "number" || !Number.isFinite(e.latencyMs) || e.latencyMs < 0) {
     problems.push("engine.latencyMs must be a finite non-negative number");
   }
-  if (e.evaluationId !== undefined && e.evaluationId !== null && typeof e.evaluationId !== "string") {
-    problems.push("engine.evaluationId must be a string when present");
+  for (const key of ["evaluationId", "agentIdentityId", "agentInstanceId"]) {
+    if (e[key] !== undefined && e[key] !== null && typeof e[key] !== "string") {
+      problems.push(`engine.${key} must be a string when present`);
+    }
+  }
+  if (v.engines !== undefined && (!Array.isArray(v.engines) || v.engines.some((m) => validateVerdict(m).length))) {
+    problems.push("engines must be an array of valid verdicts when present");
   }
   return problems;
 }
@@ -140,10 +154,11 @@ export async function judgeCall(engine, mode, call) {
 }
 
 /** The `admission.engine` block recorded on axis.toolcall, in the event's
- *  snake_case. `name` is the policy authority; `verdict` is what it judged;
- *  `would_block` is whether enforcing it would have stopped the call; `mode`
- *  is whether it did; `policy_digest` is the policy that judged, on every
- *  verdict, admit included. */
+ *  snake_case. `name` is the engine that judged, or the engines joined with
+ *  "+"; `verdict` is what it judged; `would_block` is whether enforcing it
+ *  would have stopped the call; `mode` is whether it did; `policy_digest` is
+ *  the policy that judged, on every verdict, admit included; `engines` is
+ *  each engine's own block when several judged together. */
 export function engineBlock(verdict, { mode }) {
   const e = verdict.engine;
   return {
@@ -159,5 +174,8 @@ export function engineBlock(verdict, { mode }) {
     would_block: !verdict.reachable || verdict.decision !== "admit",
     latency_ms: Math.round(e.latencyMs * 1000) / 1000,
     ...(e.evaluationId ? { evaluation_id: e.evaluationId } : {}),
+    ...(e.agentIdentityId ? { agent_identity_id: e.agentIdentityId } : {}),
+    ...(e.agentInstanceId ? { agent_instance_id: e.agentInstanceId } : {}),
+    ...(verdict.engines ? { engines: verdict.engines.map((v) => engineBlock(v, { mode })) } : {}),
   };
 }

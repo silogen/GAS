@@ -17,6 +17,15 @@ _AXIS_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck disable=SC2034
 AXIS_ALLOWED_TOOLS="${AXIS_ALLOWED_TOOLS:-mcp__axis__run}"
+# GAS_DELEGATE=on: the gateway also serves delegate, its governed subagents
+# (gateway/subagent.js); Task and Agent stay disallowed. platforms/windows/gas.ps1
+# reads the default above from this file's text, so it stays a literal.
+if [ "${GAS_DELEGATE:-off}" = on ]; then
+  case ",$AXIS_ALLOWED_TOOLS," in
+    *,mcp__axis__delegate,*) ;;
+    *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__delegate" ;;
+  esac
+fi
 
 # Also the gateway's file tools, each a governed call like run
 # (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified

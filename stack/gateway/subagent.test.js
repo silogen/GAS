@@ -1,0 +1,71 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The parts of delegate that need no gateway (gateway/subagent.js): when a
+// gateway offers delegate, how long a nested subagent may run, and what a
+// result says about the files a subagent changed.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { MIN_SUBAGENT_MS, delegationConfig, describeChanges, subagentGatewayEnv, subagentTimeout } from "./subagent.js";
+
+test("a gateway offers delegate while its level is under GAS_DELEGATE_DEPTH", () => {
+  assert.equal(delegationConfig({ GAS_DELEGATE: "on" }).offered, true);
+  assert.equal(delegationConfig({ GAS_DELEGATE: "on", GAS_SUBAGENT_DEPTH: "2" }).offered, true);
+  assert.equal(delegationConfig({ GAS_DELEGATE: "on", GAS_SUBAGENT_DEPTH: "3" }).offered, false);
+  assert.equal(delegationConfig({ GAS_DELEGATE: "on", GAS_SUBAGENT_DEPTH: "1", GAS_DELEGATE_DEPTH: "1" }).offered, false);
+  assert.equal(delegationConfig({}).offered, false);
+  assert.throws(() => delegationConfig({ GAS_DELEGATE: "yes" }), /off\|on/);
+});
+
+test("a subagent's own subagent runs within nine tenths of what is left of its deadline, less a second", () => {
+  const now = 1_000_000;
+  assert.equal(subagentTimeout({ timeoutMs: 600_000, deadline: null }, now), 600_000);
+  assert.equal(subagentTimeout({ timeoutMs: 600_000, deadline: now + 100_000 }, now), 89_000);
+  assert.equal(subagentTimeout({ timeoutMs: 30_000, deadline: now + 100_000 }, now), 30_000);
+  assert.equal(subagentTimeout({ timeoutMs: 600_000, deadline: now + 3000 }, now), null, `under ${MIN_SUBAGENT_MS} ms`);
+});
+
+test("a subagent's gateway presents its lease at its level and deadline, without the parent's own identity", () => {
+  const env = subagentGatewayEnv(
+    { GAS_DELEGATE: "on", AXIS_SESSION: "parent", AXIS_PARENT_SESSION: "grandparent", GATEWAY_MCP_TOKEN: "parent-token", AXIS_NEW_WORK: "1", PATH: "/bin" },
+    {
+      session: "parent.sub-1",
+      parentSession: "parent",
+      lease: "L",
+      parentLease: "T",
+      envelope: "ReadOnly",
+      token: "t",
+      depth: 2,
+      deadline: 123,
+      rootSession: "parent",
+    },
+  );
+  assert.deepEqual(
+    [env.AXIS_SESSION, env.AXIS_LEASE_ID, env.AXIS_PARENT_LEASE_ID, env.GATEWAY_MCP_TOKEN, env.GAS_SUBAGENT_DEPTH, env.GAS_DELEGATE_DEADLINE],
+    ["parent.sub-1", "L", "T", "t", "2", "123"],
+  );
+  assert.equal(env.AXIS_PARENT_SESSION, "parent", "it names the delegating session, never the parent's own parent");
+  assert.deepEqual([env.GAS_DELEGATE, env.GAS_SUBAGENT_ROOT_SESSION, env.AXIS_NEW_WORK, env.PATH], ["on", "parent", undefined, "/bin"]);
+});
+
+test("a result names what the subagent changed and how to take it, and says when the files did not come", () => {
+  const none = { added: [], modified: [], deleted: [] };
+  assert.equal(describeChanges(null, null), "It changed no files.");
+  assert.equal(describeChanges(none, null), "It changed no files.");
+
+  const changes = { added: ["a b.txt"], modified: [], deleted: ["it's.txt"] };
+  const text = describeChanges(changes, { dir: "inbox/subagent-1", files: 1, bytes: 3, included: true }, ["a b.txt"]);
+  assert.ok(text.includes("To take them: cp -R inbox/subagent-1/files/. ."), text);
+  assert.ok(text.includes("rm -f -- 'it'\\''s.txt'"), text);
+  assert.ok(text.includes("This turn has changed a b.txt too since the sub-agent started"), text);
+
+  const many = { added: Array.from({ length: 25 }, (_, i) => `f${i}`), modified: [], deleted: [] };
+  const big = describeChanges(many, { dir: "inbox/subagent-2", files: 25, bytes: 9e9, included: false });
+  assert.ok(big.includes(", and 5 more."), big);
+  assert.ok(big.includes("too many or too large to hand over (25 file(s), 9000000000 bytes)"), big);
+  assert.equal(big.includes("cp -R"), false);
+  assert.ok(describeChanges(many, null).endsWith("They could not be handed over."));
+});

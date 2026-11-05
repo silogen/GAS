@@ -50,7 +50,7 @@ async function withGateway(extraEnv, fn, { exec = okExec, approvals = undefined 
     AXIS_SESSION: "gw-files",
     AXIS_USER: "alice",
     AXIS_POLICY,
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     GAS_FILE_TOOLS: "on",
     GATEWAY_MCP_TOKEN: "test-token",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
@@ -109,7 +109,7 @@ test("on by default; GAS_FILE_TOOLS=off: /mcp offers run and session_info, and n
     assert.deepEqual(names, ["run", "session_info"]);
   });
   assert.throws(
-    () => createUnifiedGateway({ env: { AXIS_SESSION: "x", GAS_POLICY_AUTHORITY: "none", GAS_FILE_TOOLS: "maybe" } }),
+    () => createUnifiedGateway({ env: { AXIS_SESSION: "x", GAS_POLICY_ENGINES: "none", GAS_FILE_TOOLS: "maybe" } }),
     /GAS_FILE_TOOLS must be on\|off/,
   );
 });
@@ -225,7 +225,7 @@ test("a write's and an edit's diff, as /mcp returns them, are the user's side to
 });
 
 test("the AMD rules judge the call's shell form: harness configuration and credential stores are refused before exec", async () => {
-  await withGateway({ GAS_POLICY_AUTHORITY: "amd" }, async ({ gw, execs }) => {
+  await withGateway({ GAS_POLICY_ENGINES: "amd" }, async ({ gw, execs }) => {
     const settings = await gw.runFileTool("write", { file_path: ".claude/settings.json", content: "{}" });
     assert.equal(settings.ran, false);
     assert.equal(settings.event.block_reason, "policy");
@@ -248,7 +248,7 @@ async function withDefenseClaw(fn) {
   const tokenFile = join(dir, "token");
   await writeFile(tokenFile, `${dc.token}\n`, { mode: 0o600 });
   try {
-    await fn(dc, { GAS_POLICY_AUTHORITY: "defenseclaw", DEFENSECLAW_URL: dc.url, DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_TIMEOUT_MS: "300" });
+    await fn(dc, { GAS_POLICY_ENGINES: "defenseclaw", DEFENSECLAW_URL: dc.url, DEFENSECLAW_TOKEN_FILE: tokenFile, DEFENSECLAW_TIMEOUT_MS: "300" });
   } finally {
     await dc.close();
     await rm(dir, { recursive: true, force: true });

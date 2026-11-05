@@ -9,6 +9,8 @@
 // the original request body and streams the original response bytes back
 // verbatim — parsing is best-effort telemetry, never on the data path.
 
+import { createHash } from "node:crypto";
+
 /** Flatten Anthropic content (string | array of blocks) to plain text. */
 function contentToText(content) {
   if (typeof content === "string") return content;
@@ -83,12 +85,52 @@ export function isNewUserTurn(body) {
   return true;
 }
 
+/** The start of Claude Code's instruction when it asks the model to summarize
+ *  the conversation for a compaction (2.1.121): a text block of the last user
+ *  message, beside the pending tool results when Claude Code compacts on its
+ *  own, alone after /compact. */
+export const COMPACTION_INSTRUCTION = "CRITICAL: Respond with TEXT ONLY. Do NOT call any";
+
+/** Is this request the harness asking for a compaction summary? Reads only
+ *  the text blocks the harness wrote, never a tool result. */
+export function isCompactionRequest(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  const last = msgs[msgs.length - 1];
+  if (!last || last.role !== "user") return false;
+  const blocks = typeof last.content === "string" ? [{ type: "text", text: last.content }] : Array.isArray(last.content) ? last.content : [];
+  return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(COMPACTION_INSTRUCTION));
+}
+
+/** What a request's history looks like, to tell when the harness replaced it:
+ *  its length, a digest of its first message, and where its last user message is. */
+export function historyOf(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  let lastUser = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user") { lastUser = i; break; }
+  }
+  return {
+    messages: msgs.length,
+    head: msgs.length ? createHash("sha256").update(JSON.stringify(msgs[0])).digest("hex") : null,
+    lastUser,
+  };
+}
+
+/** The text blocks of a request's first message: after a compaction, the summary. */
+export function firstMessageText(body) {
+  const content = Array.isArray(body?.messages) ? body.messages[0]?.content : null;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+}
+
 /** Pull completion text + token usage out of a non-streaming response body.
  *  Handles BOTH the Anthropic Messages shape (`content[]`, `usage.input_tokens`,
  *  `stop_reason`) AND the OpenAI Chat Completions shape (`choices[].message`,
  *  `usage.prompt_tokens`, `choices[].finish_reason`). The client-side Lemonade
  *  server speaks OpenAI; a frontier Anthropic gateway speaks Anthropic — the
- *  proxy forwards either verbatim, so telemetry parsing must read both. */
+ *  proxy forwards either verbatim, so telemetry parsing must read both.
+ *  `toolUseIds` are the ids of the tool calls the response asks for. */
 export function extractResponseJson(body) {
   // OpenAI chat/completions shape.
   if (Array.isArray(body?.choices)) {
@@ -103,6 +145,7 @@ export function extractResponseJson(body) {
       promptTokens: numOrNull(body?.usage?.prompt_tokens),
       completionTokens: numOrNull(body?.usage?.completion_tokens),
       stopReason: typeof choice.finish_reason === "string" ? choice.finish_reason : null,
+      toolUseIds: idsOf(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
     };
   }
   // Anthropic Messages shape.
@@ -111,6 +154,7 @@ export function extractResponseJson(body) {
     promptTokens: numOrNull(body?.usage?.input_tokens),
     completionTokens: numOrNull(body?.usage?.output_tokens),
     stopReason: typeof body?.stop_reason === "string" ? body.stop_reason : null,
+    toolUseIds: idsOf(Array.isArray(body?.content) ? body.content.filter((b) => b?.type === "tool_use") : []),
   };
 }
 
@@ -122,6 +166,10 @@ export function parseAnthropicSSE(raw) {
     promptTokens: null,
     completionTokens: null,
     stopReason: null,
+    toolUseIds: [],
+  };
+  const addId = (id) => {
+    if (typeof id === "string" && id && !out.toolUseIds.includes(id)) out.toolUseIds.push(id);
   };
   const texts = [];
   for (const line of String(raw).split("\n")) {
@@ -141,6 +189,8 @@ export function parseAnthropicSSE(raw) {
       const d = ch.delta || {};
       if (typeof d.content === "string") texts.push(d.content);
       else if (typeof d.reasoning_content === "string") texts.push(d.reasoning_content);
+      // A tool call's id comes with its first delta only.
+      for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) addId(tc?.id);
       if (ch.finish_reason) out.stopReason = ch.finish_reason;
       if (evt.usage) {
         out.promptTokens = numOrNull(evt.usage.prompt_tokens) ?? out.promptTokens;
@@ -156,6 +206,10 @@ export function parseAnthropicSSE(raw) {
           out.promptTokens = numOrNull(u.input_tokens) ?? out.promptTokens;
           out.completionTokens = numOrNull(u.output_tokens) ?? out.completionTokens;
         }
+        break;
+      }
+      case "content_block_start": {
+        if (evt.content_block?.type === "tool_use") addId(evt.content_block.id);
         break;
       }
       case "content_block_delta": {
@@ -180,4 +234,8 @@ export function parseAnthropicSSE(raw) {
 
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function idsOf(calls) {
+  return [...new Set(calls.map((c) => c?.id).filter((id) => typeof id === "string" && id))];
 }
