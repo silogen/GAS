@@ -21,7 +21,9 @@
 # T2, Claude Code's own interface (needs CLAUDE_HARNESS_TREE and GW_ENV): the
 # gateway starts it on a terminal when the session starts; a typed prompt makes
 # its run call in the VM, recorded in the ledger; a detach leaves it running,
-# and the next attach gets its screen again. Its onboarding is seeded, so no
+# and the next attach gets its screen again. It also records what Claude Code's
+# bash mode (`!id`, typed by a person) does on this launch: a command run in
+# the VM as the harness's uid outside the gateway, or none. Its onboarding is seeded, so no
 # first-run screen waits for an answer; SEED_CONFIG=0 starts it without, and
 # the drive answers the first-run screens it knows.
 #
@@ -303,6 +305,30 @@ EOF
       pass "T2: a second attach drew Claude Code's screen again (modes set first: $replay)"
     else
       fail "T2: the second attach: $(grep -m1 'FAIL' "$D/t2b.drive")"
+    fi
+    # Claude Code's bash mode: a command a person types after `!` runs without
+    # the model. Here it runs in the VM as the harness's uid, outside the
+    # gateway (no lease, no receipt), or not at all: this records which.
+    gateway_id_calls() {
+      python3 -c 'import json,os,sqlite3
+d = sqlite3.connect(os.environ["AUDIT_DB"])
+rows = [json.loads(r[0]) for r in d.execute("select data from events where event=\"axis.toolcall\"")]
+print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [""])[-1].strip() == "id"))'
+    }
+    cat > "$D/t2c.json" <<EOF
+[
+  {"expect": "(?i)for shortcuts", "timeout": 60},
+  {"send": "!id\r"},
+  {"expect": "uid=[0-9]+", "timeout": 30},
+  {"send": "\u001d"},
+  {"exit": 0, "timeout": 20}
+]
+EOF
+    if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1; then
+      ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' "$D/t2c.bin" | head -1)"
+      echo "  bash mode: \"!id\" ran in the session VM as $ran; gateway run calls for it: $(gateway_id_calls)"
+    else
+      echo "  bash mode: \"!id\" printed no uid in 30 s: Claude Code did not run it ($D/t2c.drive)"
     fi
     if python3 - "$D/t2.bin" "$D/t2b.bin" <<'EOF'
 import sys
