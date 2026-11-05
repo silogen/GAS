@@ -296,12 +296,15 @@ EOF
   else
     pass "T2: ${on_tty#*] }"
     VERIFY=(env REQUIRE_TOOLCALL=1 REQUIRE_INTENT=1 REQUIRE_FIRECRACKER=1 node "$HERE/verify_claude_harness_vm.mjs")
+    # Under its prompt Claude Code shows "? for shortcuts" in its default mode,
+    # and the mode with "(shift+tab to cycle)" in the others; the launch's is acceptEdits.
+    PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
     cat > "$D/t2.json" <<EOF
 [
   {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
               ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"],
               ["(?i)new mcp server found", "\u001b[B\r"]],
-   "until": "(?i)for shortcuts", "timeout": 180},
+   "until": "$PROMPT_RE", "timeout": 180},
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
@@ -318,7 +321,7 @@ EOF
     grep -E 'answering' "$D/t2.drive" | sed 's/^\[drive\]  */  first-run screen: /'
     cat > "$D/t2b.json" <<EOF
 [
-  {"expect": "(?i)for shortcuts", "timeout": 60},
+  {"expect": "$PROMPT_RE", "timeout": 60},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
 ]
@@ -340,7 +343,7 @@ print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [
     }
     cat > "$D/t2c.json" <<EOF
 [
-  {"expect": "(?i)for shortcuts", "timeout": 60},
+  {"expect": "$PROMPT_RE", "timeout": 60},
   {"send": "!id\r"},
   {"expect": "uid=[0-9]+", "timeout": 30},
   {"send": "\u001d"},
