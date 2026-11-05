@@ -8,6 +8,7 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 
+import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
 import { defaultCatalogPath } from "./catalog.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
@@ -108,7 +109,11 @@ export function productionGuard(env = process.env) {
   if (String(env.AXIS_JEV_REPLAY || "").trim()) reasons.push("AXIS_JEV_REPLAY");
   if (String(env.AXIS_CONSULT_REPLAY || "").trim()) reasons.push("AXIS_CONSULT_REPLAY");
   if (String(env.GATEWAY_APPROVER || "").trim()) reasons.push("GATEWAY_APPROVER self-approval");
-  if (String(env.GAS_POLICY_AUTHORITY || "").trim() === "none") reasons.push("GAS_POLICY_AUTHORITY=none");
+  const engines = policyEngines(env).names;
+  if (!DEFAULT_ENGINES.every((n) => engines.includes(n))) {
+    const named = String(env.GAS_POLICY_ENGINES ?? "").trim() || "none";
+    reasons.push(`GAS_POLICY_ENGINES=${named} (production needs ${DEFAULT_ENGINES.join(",")})`);
+  }
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
 

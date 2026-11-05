@@ -229,12 +229,14 @@ planes audit under one session. Results: [`RESULTS.md`](./RESULTS.md).
    DB.
 4. return stdout/stderr/exit to Claude Code.
 
-`GAS_POLICY_AUTHORITY` names the one policy authority that judges each call
-before the broker commits it. `defenseclaw`, the default, is Cisco DefenseClaw,
-on its Claude Code hook route with the AMD rule pack; `amd` is the AMD rules,
-in process, with no DefenseClaw anywhere. Either way the verdict is enforced, a
-refused call never reaches AXIS, and the connector still refuses a revoked
-lease whatever the authority says. The
+`GAS_POLICY_ENGINES` names the policy engines that judge each call before the
+broker commits it. `defenseclaw` is Cisco DefenseClaw, on its Claude Code hook
+route with the AMD rule pack; `amd` is the AMD rules, in process. The default,
+`defenseclaw,amd`, asks both and enforces the stricter verdict: the two parse
+commands differently, so each refuses commands the other admits, and neither
+can admit what the other refuses. Whatever the engines, the verdict is
+enforced, a refused call never reaches AXIS, and the connector still refuses a
+revoked lease whatever an engine says. The
 rules and a demo: [`demos/admission/`](./demos/admission/README.md).
 
 On shutdown (stdin close / SIGTERM): emit `axis.session_end`.
@@ -372,7 +374,7 @@ This two-process seam is locked at the code level by
 | `SANDBOX_PROFILE` | `high_assurance` on the product path | `standard` ⇒ any sandbox backend, host AXIS when `SANDBOX_SOCKET` is unset. `high_assurance` (product default with `HARNESS_IN_VM=1`, or any value not understood) ⇒ only sandboxes with assurance `high` (microVM) that report AXIS enforcing; without `SANDBOX_SOCKET` every `run` is refused. Windows has no host AXIS: it is always `high_assurance`, and the gateway refuses to start without `SANDBOX_SOCKET`. |
 | `SANDBOX_PREWARM` | _(unset)_ | `1` ⇒ boot the session's VM at session start instead of on its first `run`, so the boot overlaps the model's first turn. |
 | `SANDBOX_SYNC` | _(release)_ | when a lease's directory is copied back to the host: at release (default) or after `each` call. The host `inbox/` is never overwritten from the VM; new envelopes are pushed into the VM before the next call. |
-| `GAS_POLICY_AUTHORITY` | `defenseclaw` | Who decides policy, read once at start. `defenseclaw`: a DefenseClaw gateway judges each call before the broker commits it (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules judge it, in process. `none`: no policy check, for tests; the lease and AXIS are the only gates. The verdict is always enforced. `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |
+| `GAS_POLICY_ENGINES` | `defenseclaw,amd` | Which policy engines judge each call before the broker commits it, read once at start; with both, the stricter verdict is enforced. `defenseclaw`: a DefenseClaw gateway (`DEFENSECLAW_*` below), and no answer refuses (`guard_unavailable`); without its token the connector does not start. `amd`: the AMD rules, in process; `AXIS_POLICY` must name a file. `none`: no policy check, for tests; the lease and AXIS are the only gates. Production requires both. Every verdict is enforced. `GAS_POLICY_AUTHORITY`, `ADMISSION_ENGINE` and `ADMISSION_MODE`, which this replaced, stop the connector when set |
 | `ADMISSION_RULES` | `platforms/halo/admission-rules.yaml` | the AMD rules file |
 | `UPSTREAM_TIMEOUT_MS` | _(Node: 300000)_ | inference upstream idle timeout in ms (`0` = none). Raise it for a CPU-only local model (e.g. Lemonade in WSL2) whose prompt prefill outlasts 5 min. Needs the optional `undici` package |
 | `DEFENSECLAW_URL` | `http://127.0.0.1:18970` | the DefenseClaw gateway the default engine asks; plain `http` only to a loopback host, so the token never crosses the network in the clear |
@@ -430,7 +432,7 @@ This two-process seam is locked at the code level by
 | `GAS_MCP_LAUNCHER_TOKEN_FILE` | _(unset)_ | The token the launcher asks for (`/etc/gas-mcp/launcher.token`, root and the gateway user's group, 0640) |
 | `GAS_MCP_SERVER_NAME` | `axis` | The MCP server name the harness gives the gateway; its tools appear to the model as `mcp__<name>__*` |
 | `GAS_UNGOVERNED_TOOLS` | `keep` (`strip` under `GAS_PROFILE=production`) | `strip`: MCP tools the gateway does not serve are taken out of the tool list the model is offered (`request.tools_removed` on `llm.request`), so outside servers reach it only through `GAS_MCP_SERVERS` |
-| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command the policy authority holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. `gas-approve approve <id> --clear-taint <reason>` also lifts a tainted session's taint until the next result that taints; the written reason goes to the approver's log and the gateway's ledger (`axis.taint` `cleared`). `gas-approve list` shows where the tainting content came from first, and the classifier only as "flagged", "no flag" or "no answer". Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
+| `APPROVER_GATEWAY_SOCKET` | _(unset)_ | Approver service socket (`approver/approverd.mjs`, its own uid; `platforms/halo/install_approver.sh`). A held turn is submitted there and acts ReadOnly until decided; approve mints the requested envelope for that turn, deny/expire/stale are recorded (`axis.approval.*`). A command a policy engine holds for approval waits for the approver (who sees the redacted command); approved, it runs once as a new tool call whose `admission.engine.approval` names the approver. `gas-approve stop <session>` revokes the session's leases and destroys its sandbox. `gas-approve approve <id> --clear-taint <reason>` also lifts a tainted session's taint until the next result that taints; the written reason goes to the approver's log and the gateway's ledger (`axis.taint` `cleared`). `gas-approve list` shows where the tainting content came from first, and the classifier only as "flagged", "no flag" or "no answer". Production refuses a socket owned by the gateway's uid. Unset: held turns stay ReadOnly and held commands stay blocked |
 | `GAS_BROKER_SOCKET` | _(unset)_ | Broker process socket (`broker/brokerd.mjs`, its own uid; `platforms/halo/install_broker.sh`). The broker owns the ledger and is its only writer: the gateway sends it its events and every authority write (lineage start, run admit and receipt, turn and catalog children, retire, publish export, grant and consume) and never opens `AUDIT_DB`, which then only places the state root, wallet, fallback log and conversation store. The sandbox helper (config `broker`) redeems each run's receipt with the broker before the exec: once, for that session and lease directory, with the lease chain ACTIVE at the admitted epoch, under a policy the lease is entitled to; anything else refuses the call. It redeems a harness receipt the same way before it starts the harness in the VM, for the digest of exactly what starts. The credential proxy and the file hop ask it before a ticket or an apply (`GAS_BROKER_PROXY_SOCKET`, `GAS_BROKER_UID`): a fetch ticket needs a frozen export from a live writer and reaches only upload-pack; a push ticket needs a live, unspent grant, and its one ref update must be the grant's; a file apply needs a matching live grant. The programs beside the gateway that use the ledger go through it too when it is set: `mint_child_lease.mjs` (so `spawn_subagent_session.sh`), `revoke_lease.mjs`, the `session_start` emitters of the policy-digest and gating checks, the sampler service (`gateway/device_daemon.js`) and the conversation planner (`scripts/work_conversation.mjs`). The ones that read it (`splunk/ship_ledger.mjs`, `audit_read.mjs`, `device_samples_report.mjs`) open the ledger file, so they run as the broker's user with `AUDIT_DB=/var/lib/gas-broker/audit.db`. Production requires it and refuses a socket owned by the gateway's uid. Unset: the gateway opens `AUDIT_DB` itself, as before |
 | `LEMON_ROUTER` | `off` | `on` = consult the semantic router per prompt |
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |
@@ -459,16 +461,16 @@ This two-process seam is locked at the code level by
   when a hook fails, times out or is missing, and the hook runs in the agent's
   own process tree. See
   [`HOOK_EVALUATION.md`](../tests/agent_harness_integrations/claude_code/HOOK_EVALUATION.md).
-- **The policy authority is a gate of its own.** The broker checks the
+- **The policy engines are a gate of their own.** The broker checks the
   caller's lease and AXIS contains what a command can touch; only the policy
-  authority reads what the command does. A refused command never runs and its
-  record names the authority, the rule and the policy digest.
-- **DefenseClaw is the policy authority by default.** With
-  `GAS_POLICY_AUTHORITY=defenseclaw` it alone decides what a command may do;
-  the AMD rules are not loaded. The connector enforces its verdict, refuses
-  when it does not answer, and keeps the lease checks and the record: it can
-  add a refusal for the lease, never admit what DefenseClaw refused. The
-  Claude Code hook's call to DefenseClaw still only logs.
+  engines read what the command does. A refused command never runs and its
+  record names the engines, the rule and the policy digest.
+- **DefenseClaw and the AMD rules both judge each command by default.** With
+  `GAS_POLICY_ENGINES=defenseclaw,amd` either one's refusal refuses the call,
+  and it runs only when both admit it. The connector enforces the stricter
+  verdict, refuses when DefenseClaw does not answer, and keeps the lease checks
+  and the record: it can add a refusal for the lease, never admit what an
+  engine refused. The Claude Code hook's call to DefenseClaw still only logs.
 
 ## Quick start
 

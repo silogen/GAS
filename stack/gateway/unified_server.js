@@ -460,7 +460,7 @@ export function createUnifiedGateway({
     });
   }
 
-  // A command the policy authority held for approval waits here for the
+  // A command a policy engine held for approval waits here for the
   // approver. Approved, it runs once, as a new tool call under fresh lease
   // checks whose record names the approval; anything else returns the held
   // call. The approver sees the redacted command; the ledger never does.

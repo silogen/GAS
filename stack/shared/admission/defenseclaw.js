@@ -4,10 +4,10 @@
 
 // Cisco DefenseClaw as an admission engine: a client for its gateway.
 //
-// Two deployments use it. As the connector's policy authority
-// (GAS_POLICY_AUTHORITY=defenseclaw, the default) its verdict is the policy
-// decision for every `run` call, and the connector enforces it before the
-// broker commits the call and before AXIS runs it. Behind the optional Claude Code
+// Two deployments use it. As one of the connector's policy engines
+// (GAS_POLICY_ENGINES names it by default, beside the AMD rules) its verdict
+// judges every `run` call, and the connector enforces the stricter verdict
+// before the broker commits the call and before AXIS runs it. Behind the optional Claude Code
 // hook it only logs. Either way the client takes DefenseClaw's word as given:
 // there is no client-side escalation of severities. A third caller,
 // shared/admit_consult.js, asks it about each user turn's prompt
