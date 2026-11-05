@@ -7,17 +7,21 @@
 // that is a hop.
 //
 //   quiesce     nothing has the source open, and its last checkpoint is a stop
+//   fence       before anything is read, the source's path becomes a tombstone
+//               (ledger_tombstone.js) and the ledger is held under a second
+//               name, so nothing can open it anew; whoever still holds it, then
+//               or until the handoff, stops the promotion
 //   checkpoint  the manifest: rows, heads, epochs, handles, artifact ids
 //   validate    the copy matches the manifest, its STATE matches its log, its
 //               rows reproduce the last checkpoint, every wallet root is in it;
 //               the source must not change while it is copied
 //   promote     the copy goes in place with the new writer as owner
-//   resume      the source path gets a tombstone (ledger_tombstone.js), so the
-//               old writer cannot reopen it
+//   resume      the tombstone names the new writer, so the old writer cannot
+//               reopen the source
 //
 // The source is only read through a private copy: opening a WAL ledger in place
 // would leave -wal and -shm files its own gateway could not write. Any failure
-// before the fence removes what was created and leaves the source untouched.
+// removes what was created and puts the source back as it was.
 
 import {
   chmodSync,
@@ -25,11 +29,10 @@ import {
   cpSync,
   existsSync,
   lchownSync,
+  linkSync,
   lstatSync,
   mkdtempSync,
   readdirSync,
-  readlinkSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -93,13 +96,19 @@ export function ledgerManifest(db) {
   };
 }
 
-/** Pids with any of `paths` open (Linux; as root it sees every process). */
+const inode = (st) => `${st.dev}:${st.ino}`;
+
+/**
+ * Pids with any of `paths` open (Linux; as root it sees every process). Matched
+ * by inode: a process that opened the ledger under a name the fence replaced
+ * still holds it.
+ */
 export function openersOf(paths) {
   if (process.platform !== "linux") return [];
   const want = new Set();
   for (const p of paths) {
     try {
-      want.add(realpathSync(p));
+      want.add(inode(statSync(p, { bigint: true })));
     } catch {
       // not there
     }
@@ -115,19 +124,62 @@ export function openersOf(paths) {
       continue;
     }
     for (const fd of fds) {
-      let target = "";
+      let st;
       try {
-        target = readlinkSync(`/proc/${pid}/fd/${fd}`);
+        st = statSync(`/proc/${pid}/fd/${fd}`, { bigint: true });
       } catch {
         continue;
       }
-      if (want.has(target)) {
+      if (want.has(inode(st))) {
         pids.push(Number(pid));
         break;
       }
     }
   }
   return pids;
+}
+
+/**
+ * Hold the ledger at `held` and leave a tombstone at `src`. The tombstone is
+ * renamed over the source's name, so there is no moment with nothing at `src`
+ * for a gateway to start a second history in.
+ */
+function fence(src, held, info) {
+  linkSync(src, held);
+  const tomb = `${held}.tombstone`;
+  try {
+    writeTombstone(tomb, info);
+    renameSync(tomb, src);
+  } catch (e) {
+    rmSync(tomb, { force: true });
+    rmSync(held, { force: true });
+    throw e;
+  }
+  try {
+    for (const ext of ["-wal", "-shm"]) if (existsSync(`${src}${ext}`)) renameSync(`${src}${ext}`, `${held}${ext}`);
+  } catch (e) {
+    unfence(src, held);
+    throw e;
+  }
+}
+
+/** rename(2) over `to`, a read-only tombstone: Windows refuses that until it is writable. */
+function renameOverTombstone(from, to) {
+  if (process.platform === "win32") chmodSync(to, 0o644);
+  renameSync(from, to);
+}
+
+/** The fence undone: the ledger back at `src`, over the tombstone. */
+function unfence(src, held) {
+  for (const ext of ["-wal", "-shm"]) if (existsSync(`${held}${ext}`)) renameSync(`${held}${ext}`, `${src}${ext}`);
+  renameOverTombstone(held, src);
+}
+
+/** The fence's tombstone replaced by the one that names the new writer. */
+function retomb(src, info) {
+  const tomb = `${src}.tombstone-${process.pid}`;
+  writeTombstone(tomb, info);
+  renameOverTombstone(tomb, src);
 }
 
 function fingerprint(paths) {
@@ -198,17 +250,26 @@ export async function promoteLedger({
   for (const to of [dst, ...side.map(([, t]) => t)]) {
     if (existsSync(to)) refuse(`${to} already exists; promote never overwrites`);
   }
-  const live = [src, `${src}-wal`, `${src}-shm`];
-  const holders = openers(live);
-  if (holders.length) refuse(`the source is open in pid ${holders.join(", ")}: stop its gateway first`);
+  const holdersOf = (paths) => {
+    const holders = openers(paths);
+    if (holders.length) refuse(`the source is open in pid ${holders.join(", ")}: stop its gateway first`);
+  };
+  holdersOf([src, `${src}-wal`, `${src}-shm`]);
+  const held = `${src}.moved-${Math.floor(now())}`;
+  for (const p of [held, `${held}-wal`, `${held}-shm`]) if (existsSync(p)) refuse(`${p} already exists; promote never overwrites`);
 
   const work = mkdtempSync(join(dirname(dst), ".promote-"));
   const created = [];
   let manifest;
+  let fenced = false;
   try {
+    fence(src, held, { promoting_to: dst, held_at: held, at: now(), by: "promote_ledger" });
+    fenced = true;
+    const live = [held, `${held}-wal`, `${held}-shm`];
+    holdersOf(live);
     const before = fingerprint(live);
-    copyFileSync(src, join(work, "source.db"));
-    if (existsSync(`${src}-wal`)) copyFileSync(`${src}-wal`, join(work, "source.db-wal"));
+    copyFileSync(held, join(work, "source.db"));
+    if (existsSync(`${held}-wal`)) copyFileSync(`${held}-wal`, join(work, "source.db-wal"));
     if (fingerprint(live) !== before || openers(live).length) refuse("the source changed while it was copied: its gateway is still writing");
 
     const copy = new Database(join(work, "source.db"));
@@ -257,13 +318,19 @@ export async function promoteLedger({
     const state = stateRootFromAuditDb(sideDst, {});
     if (existsSync(state)) chmodSync(state, 0o700);
 
-    const aside = `${src}.moved-${Math.floor(now())}`;
-    renameSync(src, aside);
-    for (const ext of ["-wal", "-shm"]) if (existsSync(`${src}${ext}`)) renameSync(`${src}${ext}`, `${aside}${ext}`);
-    writeTombstone(src, { moved_to: dst, ledger_id: manifest.ledger_id, at: now(), by: "promote_ledger", source_kept_at: aside });
-    return { ...manifest, source: src, target: dst, source_kept_at: aside };
+    if (fingerprint(live) !== before || openers(live).length) refuse("the source changed during the promotion: its gateway is still writing");
+    retomb(src, { moved_to: dst, ledger_id: manifest.ledger_id, at: now(), by: "promote_ledger", source_kept_at: held });
+    fenced = false;
+    return { ...manifest, source: src, target: dst, source_kept_at: held };
   } catch (e) {
     for (const p of created.reverse()) rmSync(p, { recursive: true, force: true });
+    if (fenced) {
+      try {
+        unfence(src, held);
+      } catch (u) {
+        throw new Error(`${e.message}; the source could not be put back (${u.message}): the ledger is at ${held}`);
+      }
+    }
     throw e;
   } finally {
     rmSync(work, { recursive: true, force: true });
