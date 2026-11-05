@@ -484,7 +484,7 @@ test("write and edit change a file with one link only: a hard link is the same f
   });
 });
 
-test("a link swapped in while write and edit run never leads them to another file", runs, async () => {
+test("a link swapped in while write and edit run never leads them to another file (the Halo review runs 200 rounds under AXIS)", runs, async () => {
   const root = mkdtempSync(join(tmpdir(), "file-tools-"));
   const ws = join(root, "ws");
   mkdirSync(ws);
@@ -496,7 +496,7 @@ test("a link swapped in while write and edit run never leads them to another fil
       stdio: "ignore",
     });
     try {
-      for (let i = 0; i < 200; i += 1) {
+      for (let i = 0; i < 60; i += 1) {
         call(ws, "write", { file_path: "x", content: `write ${i}\n` });
         call(ws, "edit", { file_path: "x", old_string: "plain", new_string: "edited" });
       }
