@@ -59,9 +59,13 @@
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__delegate,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
 #                                          the gateway's own tools and the harness's
 #                                          bookkeeping: results trusted as the user's side
+#   GAS_DELEGATE          off              on: serve delegate, a governed subagent per call on a
+#                                          lease minted under the turn (gateway/subagent.js)
+#   GAS_DELEGATE_HARNESS  scripts/subagent_claude.sh   what a subagent runs in; prints its answer
+#   GAS_DELEGATE_TIMEOUT_MS  600000        a subagent is stopped and revoked after this
 #   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
