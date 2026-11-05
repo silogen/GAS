@@ -108,7 +108,8 @@ per-call control that does.
   With `GAS_INGRESS=on`, a flagged or outside result taints the session, and
   the unified gateway narrows a tainted session to `ExecuteLocal` with no
   egress; project memory (`GAS_PROJECT_MEMORY=on`) that the operator did not
-  name by `GAS_PROJECT_MEMORY_REF` taints it from its start, and through the
+  name by `GAS_PROJECT_MEMORY_REF`, a full commit id that no ref can move,
+  taints it from its start, and through the
   stdio connector, which has no cap, it is refused. But workspace
   content is trusted by where it comes from: an instruction reworded past
   DefenseClaw's rules in a repo file or a dependency reaches the model
