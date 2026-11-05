@@ -60,6 +60,14 @@ test("a subagent's gateway never starts its harness on the parent's terminal", (
   assert.equal(env.PATH, "/bin");
 });
 
+test("a subagent's gateway has no session door: the door is the parent session's", () => {
+  const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
+  const env = subagentGatewayEnv({ GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_SESSION_DOOR_GID: "1500", AXIS_USER: "test" }, args);
+  assert.equal(env.GATEWAY_SESSION_DOOR, undefined, "it would wait at the door for a start, and unlink the parent's socket on close");
+  assert.equal(env.GATEWAY_SESSION_DOOR_GID, undefined);
+  assert.equal(env.AXIS_USER, "test");
+});
+
 test("a subagent's gateway leaves the ledger's checkpoints to the parent's", () => {
   const args = { session: "p.sub-1", parentSession: "p", lease: "L", parentLease: "T", envelope: "ReadOnly", token: "t", depth: 1, deadline: 1, rootSession: "p" };
   const env = subagentGatewayEnv({ LEDGER_SIGNER: "software", AUDIT_DB: "/l/audit.db" }, args);

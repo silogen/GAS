@@ -20,11 +20,12 @@
 // asked for, and why. It counts as a subagent: the mint fails (subagent_depth,
 // subagent_fanout, subagent_limit) past the limits in shared/subagent_limits.js.
 // Prints the new child lease_id on stdout (--with-envelope: "<lease_id>
-// <envelope>", the envelope it got). Exit non-zero on failure.
+// <envelope>", the envelope it got). Exit non-zero on failure. Under work whose
+// owner the kernel named, only a process running as that uid mints.
 
 import { brokerLedgerFromEnv } from "../broker/client.js";
 import { SqliteEventSink } from "../gateway/tool_plane/sqlite_events.js";
-import { commitTurnChild } from "../gateway/tool_plane/broker.js";
+import { commitTurnChild, principalRefusal } from "../gateway/tool_plane/broker.js";
 import { rowCapabilities } from "../shared/axis_capabilities.js";
 import { defaultCatalogPath, loadCatalogFile, normalizeEgress } from "../shared/catalog.js";
 import {
@@ -62,6 +63,16 @@ const sink =
   brokerLedgerFromEnv(process.env, { production: isProduction(process.env) }) ?? new SqliteEventSink({ dbPath });
 if (!sink.ok()) {
   console.error(`mint_child_lease: audit sink unavailable (${sink.health().target})`);
+  process.exit(1);
+}
+
+const owner = principalRefusal(
+  { processUid: typeof process.getuid === "function" ? process.getuid() : null },
+  sink.leases()?.get(parent) ?? null,
+);
+if (owner) {
+  sink.close();
+  console.error(`mint_child_lease: ${parent} is another account's work (${owner})`);
   process.exit(1);
 }
 
