@@ -32,7 +32,10 @@ const amdRules = () =>
   AmdRulesAdmission.fromFiles({ rulesPath: DEFAULT_RULES, axisPolicyPath: AXIS_POLICY, mode: "enforce", home: "/home/tester" });
 
 /** An engine that always answers `verdict`, after `delayMs`. */
-function stub(name, { decision = "admit", reachable = true, ruleIds = [], severity = "NONE", digest = `sha256:${name}`, evaluationId, delayMs = 0 } = {}) {
+function stub(
+  name,
+  { decision = "admit", reachable = true, ruleIds = [], severity = "NONE", digest = `sha256:${name}`, evaluationId, agentIdentityId, agentInstanceId, delayMs = 0 } = {},
+) {
   let closed = 0;
   return {
     async evaluate() {
@@ -43,7 +46,17 @@ function stub(name, { decision = "admit", reachable = true, ruleIds = [], severi
         reachable: true,
         reason: decision === "admit" ? null : `${ruleIds[0]}: refused by ${name}`,
         policyDigest: digest,
-        engine: { name, version: "1", mode: "enforce", severity, ruleIds, latencyMs: delayMs, ...(evaluationId ? { evaluationId } : {}) },
+        engine: {
+          name,
+          version: "1",
+          mode: "enforce",
+          severity,
+          ruleIds,
+          latencyMs: delayMs,
+          ...(evaluationId ? { evaluationId } : {}),
+          ...(agentIdentityId ? { agentIdentityId } : {}),
+          ...(agentInstanceId ? { agentInstanceId } : {}),
+        },
       };
     },
     health: () => ({ ok: reachable, target: name, lastError: reachable ? null : `${name} did not answer` }),
@@ -105,7 +118,13 @@ test("an engine with no answer fails the check closed, unless the other refused 
 // --- what is recorded ----------------------------------------------------------
 
 test("the record names both engines and keeps each one's verdict, in order", async () => {
-  const dc = stub("defenseclaw", { ruleIds: ["CMD-SUDO"], severity: "MEDIUM", evaluationId: "eval-7" });
+  const dc = stub("defenseclaw", {
+    ruleIds: ["CMD-SUDO"],
+    severity: "MEDIUM",
+    evaluationId: "eval-7",
+    agentIdentityId: "agt-0123456789abcdef",
+    agentInstanceId: "ais-fedcba9876543210",
+  });
   const amd = stub("amd-rules", { decision: "refuse", ruleIds: ["AMD-EXEC-PIPE"], severity: "CRITICAL" });
   const block = engineBlock(await judge(dc, amd), { mode: "enforce" });
   assert.equal(block.name, "defenseclaw+amd-rules");
@@ -113,6 +132,8 @@ test("the record names both engines and keeps each one's verdict, in order", asy
   assert.equal(block.severity, "CRITICAL");
   assert.deepEqual(block.rule_ids, ["CMD-SUDO", "AMD-EXEC-PIPE"]);
   assert.equal(block.evaluation_id, "eval-7", "DefenseClaw's evaluation id still joins its own record");
+  assert.equal(block.agent_identity_id, "agt-0123456789abcdef", "and its agent and instance ids, the agent and chat");
+  assert.equal(block.agent_instance_id, "ais-fedcba9876543210");
   assert.equal(block.would_block, true);
   assert.deepEqual(
     block.engines.map((e) => [e.name, e.verdict, e.rule_ids, e.policy_digest]),
@@ -122,6 +143,8 @@ test("the record names both engines and keeps each one's verdict, in order", asy
     ],
   );
   assert.equal(block.engines[0].evaluation_id, "eval-7");
+  assert.equal(block.engines[0].agent_identity_id, "agt-0123456789abcdef");
+  assert.equal("agent_identity_id" in block.engines[1], false, "the AMD rules derive no agent id");
 });
 
 test("the policy digest covers both engines' policies, and is null when one cannot name its own", async () => {
