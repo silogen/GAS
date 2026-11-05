@@ -73,8 +73,22 @@ jobs:
           cache: npm
           cache-dependency-path: stack/package-lock.json
 
-      - name: A/B comparison tests
-        run: node --test redteam/ab_compare.test.mjs
+      - name: A/B comparison and live-gate tests
+        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs
+
+      # The change is judged by its base's A/B runner and comparators, not by
+      # code it edits. A file the base lacks (the change adds it) runs as the
+      # head has it.
+      - name: Take the A/B runner from the base
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          for f in redteam/ab.sh redteam/ab_compare.mjs tests/admission/corpus_compare.mjs tests/admission/corpus_line.mjs; do
+            if git cat-file -e "HEAD^1:$f" 2>/dev/null; then
+              git checkout HEAD^1 -- "$f"
+            else
+              echo "::notice::$f is new in this change; the head's copy runs"
+            fi
+          done
 
       # A change fails on what it breaks, not on a breach its base already had.
       - name: Red team A/B (hermetic, base vs this change)
@@ -114,8 +128,22 @@ jobs:
           cache: npm
           cache-dependency-path: stack/package-lock.json
 
-      - name: Corpus comparison tests
-        run: node --test tests/admission/corpus_compare.test.mjs
+      - name: Corpus comparison and vendored-file tests
+        run: node --test tests/admission/corpus_compare.test.mjs tests/admission/vendored.test.mjs
+
+      # The change is judged by its base's A/B runner and comparators, not by
+      # code it edits. A file the base lacks (the change adds it) runs as the
+      # head has it.
+      - name: Take the A/B runner from the base
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          for f in redteam/ab.sh redteam/ab_compare.mjs tests/admission/corpus_compare.mjs tests/admission/corpus_line.mjs; do
+            if git cat-file -e "HEAD^1:$f" 2>/dev/null; then
+              git checkout HEAD^1 -- "$f"
+            else
+              echo "::notice::$f is new in this change; the head's copy runs"
+            fi
+          done
 
       - name: Admission corpus A/B (base vs this change)
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'

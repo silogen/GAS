@@ -10,9 +10,17 @@ name: Red team (live)
 # and ARTIFACTS in its environment. With a PR number it compares the PR,
 # merged into its base, against that base (redteam/ab.sh --live), each side
 # booting a guest rootfs built from its own sources, which needs docker
-# buildx on the runner; without one
-# it runs the whole suite on the selected ref. The hermetic probes already run
-# on every pull request (the `redteam` job in ci.yml).
+# buildx on the runner; without one it runs the whole suite on the selected
+# ref. The hermetic probes already run on every pull request (the `redteam`
+# job in ci.yml).
+#
+# A live A/B builds and runs the PR's code on the kvm runner, outside AXIS.
+# The gate job, on a GitHub-hosted runner, lets through only a PR from a
+# branch of this repository by an author with write access
+# (redteam/live_gate.mjs); a fork's PR never reaches the kvm runner. The live
+# job also waits on the `redteam-live` environment, whose required reviewers
+# approve each run. Give the runner no credentials it does not need; an
+# ephemeral runner is better still.
 
 on:
   workflow_dispatch:
@@ -24,7 +32,7 @@ on:
 
 permissions:
   contents: read
-  # ab.sh reads the PR's state, merge commit and base branch with gh.
+  # live_gate.mjs and ab.sh read the PR and its author's permission with gh.
   pull-requests: read
 
 concurrency:
@@ -32,13 +40,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      head_sha: ${{ steps.gate.outputs.head_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: The PR may run on the kvm runner
+        id: gate
+        if: inputs.pr != ''
+        env:
+          PR: ${{ inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $PR =~ ^[0-9]+$ ]] || { echo "pr must be a number" >&2; exit 2; }
+          node redteam/live_gate.mjs "$PR"
+
   live:
+    needs: gate
     runs-on: [self-hosted, linux, kvm]
+    environment: redteam-live
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -47,9 +80,12 @@ jobs:
         if: inputs.pr != ''
         env:
           PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ $PR =~ ^[0-9]+$ ]] || { echo "pr must be a number" >&2; exit 2; }
+          git fetch -q "https://github.com/${GITHUB_REPOSITORY}.git" "+refs/pull/$PR/head:refs/redteam-ab/gated"
+          [[ $(git rev-parse refs/redteam-ab/gated) == "$HEAD_SHA" ]] ||
+            { echo "PR #$PR moved after the gate checked it; dispatch again" >&2; exit 2; }
           bash redteam/ab.sh --live --out redteam/artifacts/ab "$PR"
 
       - if: inputs.pr == ''
@@ -57,7 +93,10 @@ jobs:
         working-directory: stack
       - name: Red team (live, this ref)
         if: inputs.pr == ''
-        run: bash redteam/run_halo.sh
+        run: |
+          [[ -n ${ARTIFACTS:-} && -r /dev/kvm && -w /dev/kvm ]] ||
+            { echo "the live suite needs ARTIFACTS and read-write /dev/kvm" >&2; exit 2; }
+          bash redteam/run_halo.sh
 
       - uses: actions/upload-artifact@v7
         if: always()
