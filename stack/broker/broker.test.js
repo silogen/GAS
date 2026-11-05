@@ -19,6 +19,8 @@ import { startBrokerProcess as startBroker } from "./test_support.js";
 import { writeSoftwareKey } from "../shared/ledger_signer.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
+  attachTerminal,
+  checkTerminal,
   commitHarnessStart,
   commitLineageStart,
   commitPolicyProbe,
@@ -27,6 +29,7 @@ import {
   commitRunAdmit,
   commitTurnChild,
   consumePublishGrant,
+  detachTerminal,
   freezePublishExport,
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
@@ -198,6 +201,62 @@ test("a harness receipt starts one harness, for its session and digest, while it
   const db = b.db();
   const events = db.prepare("SELECT event FROM events WHERE event LIKE 'axis.harness.%' ORDER BY id").all().map((r) => r.event);
   assert.deepEqual(events, ["axis.harness.intent", "axis.harness.redeemed", "axis.harness.intent"]);
+  db.close();
+});
+
+test("a terminal attaches only for the session's kernel-named owner while the work's root lives, and both ends are recorded", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-tty");
+  identity.bindKernelUser({ uid: 1001, user: "dev" });
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const root = identity.lineage.lease_id;
+  const sandbox_id = "sbx-0123456789abcdef";
+  const ask = (over = {}) => attachTerminal(sink, { identity, uid: 1001, sandbox_id, rows: 40, cols: 120, ...over });
+
+  assert.equal(ask({ uid: 2002 }).reason, "not_the_owner");
+  assert.equal(ask({ rows: 0 }).reason, "invalid_attach");
+  assert.equal(ask({ sandbox_id: "../x" }).reason, "invalid_attach");
+  const attached = ask();
+  assert.equal(attached.ok, true, attached.reason);
+  assert.equal(attached.lease_id, root);
+  assert.equal(checkTerminal(sink, attached).ok, true);
+  // A turn's lease ends with the turn: a terminal is attached under the work's root.
+  const child = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} });
+  identity.bindLease(child.lease);
+  assert.equal(ask().lease_id, root);
+  const detached = detachTerminal(sink, {
+    identity,
+    lease_id: root,
+    uid: 1001,
+    sandbox_id,
+    bytes_out: 3876,
+    bytes_in: 6,
+    dropped: { csi_query: 2, "not a kind": 1 },
+    reason: "client_left",
+  });
+  assert.equal(detached.ok, true, detached.reason);
+  // Revoked: the attached terminal's next check fails, and no new attach is let in.
+  retireLeaseCone(sink, root);
+  assert.equal(checkTerminal(sink, attached).reason, "lease_not_active");
+  assert.equal(ask().reason, "lease_not_active");
+  assert.equal((await b.gateway({ op: "emit", event: { event: "axis.terminal.attach", time: 1 } })).error, "broker_event");
+  assert.equal((await b.gateway({ op: "emit", event: { event: "axis.terminal.detach", time: 1 } })).error, "broker_event");
+  assert.equal((await b.helper({ op: "terminal.attach" })).error, "op_not_allowed");
+
+  // A session the door did not start has no owner the kernel named to attach for.
+  const plain = identityFor("s-plain");
+  commitLineageStart(sink, { identity: plain, env: {} });
+  assert.equal(attachTerminal(sink, { identity: plain, uid: 1001, sandbox_id, rows: 40, cols: 120 }).reason, "owner_not_kernel_named");
+
+  const db = b.db();
+  const rows = db
+    .prepare("SELECT event, data FROM events WHERE event LIKE 'axis.terminal.%' ORDER BY id")
+    .all()
+    .map((r) => ({ ...JSON.parse(r.data), event: r.event }));
+  assert.deepEqual(rows.map((r) => r.event), ["axis.terminal.attach", "axis.terminal.attach", "axis.terminal.detach"]);
+  assert.deepEqual([rows[0].uid, rows[0].lease_id, rows[0].sandbox_id, rows[0].size], [1001, root, sandbox_id, { rows: 40, cols: 120 }]);
+  assert.deepEqual([rows[2].bytes_out, rows[2].bytes_in, rows[2].dropped, rows[2].reason], [3876, 6, { csi_query: 2 }, "client_left"]);
   db.close();
 });
 

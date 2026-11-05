@@ -40,7 +40,17 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
 import { envFlag } from "../gateway/tool_plane/disposition.js";
-import { DEFAULT_RECEIPT_TTL_S, checkFileGrant, checkTicket, liveLease, redeemHarness, redeemReceipt } from "./checks.js";
+import {
+  DEFAULT_RECEIPT_TTL_S,
+  attachTerminal,
+  checkFileGrant,
+  checkTerminal,
+  checkTicket,
+  detachTerminal,
+  liveLease,
+  redeemHarness,
+  redeemReceipt,
+} from "./checks.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
@@ -191,6 +201,13 @@ export async function startBroker({
         harness_sha256: str(harness_sha256),
       }),
     }),
+    "terminal.attach": (msg) => {
+      const out = attachTerminal(sink, msg);
+      if (!out.ok) log(`terminal attach to ${str(msg.sandbox_id) ?? "?"} by uid ${msg.uid ?? "?"} refused: ${out.reason}`);
+      return { ok: true, result: out };
+    },
+    "terminal.check": (msg) => ({ ok: true, result: checkTerminal(sink, msg) }),
+    "terminal.detach": (msg) => ({ ok: true, result: detachTerminal(sink, msg) }),
     commitTurnChild: ({ args = {} }) => ({
       ok: true,
       result: writers.commitTurnChild(sink, {
