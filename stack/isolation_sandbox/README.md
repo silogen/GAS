@@ -280,11 +280,11 @@ the jail.
   A client that attaches late gets the harness's modes and a redraw, not its
   scrollback.
 - On a terminal, a person can type a command after `!` in Claude Code's
-  interface, and Claude Code runs it itself, without the model: in the VM as
-  the harness's uid, outside the gateway, with no lease, receipt or ledger
-  row. It reaches nothing the harness can't. `GAS_PROFILE=production` refuses
-  `HARNESS_TTY=1` until the harness's uid can start no other process in the
-  guest.
+  interface for Claude Code to run itself, without the model. Unless the
+  launch's flags stop it, that runs in the VM as the harness's uid, outside
+  the gateway, with no lease, receipt or ledger row, and reaches nothing the
+  harness can't. `GAS_PROFILE=production` refuses `HARNESS_TTY=1` until the
+  harness's uid can start no other process in the guest.
 - Per-call limits need a cgroup v2 the runner can write. The Firecracker guest
   has one; the container backend mounts it read-only, so there a call that
   carries limits is refused, and a platform with lease limits needs the

@@ -119,7 +119,7 @@ export function productionGuard(env = process.env) {
   // Read as tool_plane/session_sandbox.js reads it (envFlagOn).
   const tty = String(env.HARNESS_TTY || "").trim();
   if (/^(1|true|on|yes)$/i.test(tty)) {
-    reasons.push(`HARNESS_TTY=${tty}: a command typed after ! would run in the session VM outside the gateway, unrecorded`);
+    reasons.push(`HARNESS_TTY=${tty}: a command typed after ! could run in the session VM outside the gateway, unrecorded`);
   }
 
   const live = liveJev(env);

@@ -333,8 +333,9 @@ EOF
       fail "T2: the second attach: $(grep -m1 'FAIL' "$D/t2b.drive")"
     fi
     # Claude Code's bash mode: a command a person types after `!` runs without
-    # the model. Here it runs in the VM as the harness's uid, outside the
-    # gateway (no lease, no receipt), or not at all: this records which.
+    # the model, as the harness's uid (10000), outside the gateway, unless the
+    # launch's flags stop it. A run call through the gateway runs as the tools'
+    # uid (10001). This records which, with the keys typed one at a time.
     gateway_id_calls() {
       python3 -c 'import json,os,sqlite3
 d = sqlite3.connect(os.environ["AUDIT_DB"])
@@ -344,14 +345,18 @@ print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [
     cat > "$D/t2c.json" <<EOF
 [
   {"expect": "$PROMPT_RE", "timeout": 60},
-  {"send": "!id\r"},
-  {"expect": "uid=[0-9]+", "timeout": 30},
+  {"send": "!"},
+  {"wait": 1},
+  {"send": "id"},
+  {"wait": 1},
+  {"send": "\r"},
+  {"expect": "uid=[0-9]+", "timeout": 90},
+  {"wait": 2},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
-    t2c_ok=0
-    "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1 && t2c_ok=1
+    "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1
     t2c_text="$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1])
 from terminal_drive import screen_text
@@ -363,14 +368,22 @@ sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "rep
       via="${via:+through CLAUDE_CODE_SHELL_PREFIX, ${via#GAS-PREFIX }}"
       via="${via:-not through CLAUDE_CODE_SHELL_PREFIX}"
     fi
-    if [ "$t2c_ok" = 1 ]; then
-      ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' <<<"$t2c_text" | head -1)"
-      echo "  bash mode: \"!id\" ran in the session VM as $ran, $via; gateway run calls for it: $(gateway_id_calls)"
-    elif grep -q 'FAIL step 1:' "$D/t2c.drive"; then
+    ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' <<<"$t2c_text" | head -1)"
+    case "$ran" in
+      uid=10000*) who="the harness's uid: bash mode ran it, outside the gateway" ;;
+      uid=10001*) who="the tools' uid: a run call through the gateway" ;;
+      *) who="neither the harness's uid nor the tools'" ;;
+    esac
+    if grep -q 'FAIL step 1:' "$D/t2c.drive"; then
       echo "  bash mode: not tried: Claude Code's prompt did not appear ($D/t2c.drive)"
+    elif [ -n "$ran" ]; then
+      echo "  bash mode: \"!id\" printed $ran, $who; $via; gateway run calls of id: $(gateway_id_calls)"
     else
-      echo "  bash mode: \"!id\" printed no uid in 30 s: Claude Code did not run it, $via ($D/t2c.drive)"
+      echo "  bash mode: \"!id\" printed no uid in 90 s; $via; gateway run calls of id: $(gateway_id_calls)"
     fi
+    echo "  bash mode, the screen's last words: $(python3 -c 'import re, sys
+text = re.sub(r"[\u2500-\u259f]+", " ", sys.stdin.read())
+print(re.sub(r"\s+", " ", text)[-600:])' <<<"$t2c_text")"
     T2_SANDBOX="$(grep -oE 'terminal in sbx-[0-9a-f]+' <<<"$on_tty" | sed 's/^terminal in //')"
     if python3 - "$T2_SANDBOX" "$D/t2.bin" "$D/t2b.bin" "$D/t2c.bin" <<'EOF'
 import os, sys

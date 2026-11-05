@@ -12,6 +12,7 @@ steps.json is a list of steps, each one of:
   {"expect": REGEX, "timeout": SECONDS}     wait until the output matches
   {"send": TEXT}                            type TEXT ("\\r" is Enter, "\\u001d" Ctrl-])
   {"resize": [ROWS, COLS]}                  resize the pty: the command gets SIGWINCH
+  {"wait": SECONDS}                         keep reading what it draws, then go on
   {"answer": [[REGEX, TEXT], ...], "until": REGEX, "timeout": SECONDS}
                                             while waiting for `until`, type TEXT each
                                             time its REGEX matches output not seen yet
@@ -134,6 +135,8 @@ def run(term, steps):
             rows, cols = step["resize"]
             set_size(term.fd, rows, cols)
             term.pump(0.1)
+        elif "wait" in step:
+            term.pump(float(step["wait"]))
         elif "answer" in step:
             answers = [(re.compile(p), t, [0]) for p, t in step["answer"]]
             until = re.compile(step["until"])

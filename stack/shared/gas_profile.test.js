@@ -78,7 +78,7 @@ test("production refuses a harness on a terminal; dev and test keep it", () => {
   for (const value of ["1", "on", "TRUE"]) {
     assert.match(
       tty({ GAS_PROFILE: "production", HARNESS_TTY: value })[0],
-      new RegExp(`^HARNESS_TTY=${value}: a command typed after ! would run in the session VM outside the gateway, unrecorded$`),
+      new RegExp(`^HARNESS_TTY=${value}: a command typed after ! could run in the session VM outside the gateway, unrecorded$`),
     );
   }
   assert.deepEqual(tty({ GAS_PROFILE: "production" }), []);
