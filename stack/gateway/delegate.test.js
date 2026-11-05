@@ -89,7 +89,7 @@ async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "parent",
     AXIS_USER: "alice",
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     LEMON_UPSTREAM: up.url,
