@@ -520,10 +520,33 @@ withdraws later (`gateway/outside_mcp.js`). `outside` carries `server`,
 `trusted`, `offered` (each `tool`, `offered` name on the gateway's `/mcp`,
 `digest` of its definition), `refused` (each `tool`, `digest`, `reason`:
 `rules`, `rules_unreachable`, `classifier_flag` or `name`, and `rule_ids`), or
-`error` when the server could not be reached. A withdrawal row has
-`withdrawn`: `tool`, `offered`, the `digest` offered, the `now` digest (or
-`null` when the server no longer lists it), `why` (`changed` \| `removed`).
-Lineage fields only once the session has a lease. Never a definition.
+`error` when the server could not be reached or was not started, and
+`containment`, how it runs (`shared/outside_containment.js`):
+
+| `mode` | Meaning | Other fields |
+|--------|---------|--------------|
+| `launcher` | A stdio server, contained: the launcher started it as its own account, under its own AXIS policy, in its own cgroup | `instance`, `account`, `uid`, `policy_digest` (the server's composed policy), `entry_digest` (what runs, and how it is held), `state` (its state folder), `network` (`none` \| `proxy`), `hosts`, `limits` (`tasks`, `memory_mb`, `cpus`), `env` (the names of its variables, never their values) |
+| `none` | A stdio server whose entry says `"contain": false`: it runs beside the gateway, as its user (refused under `GAS_PROFILE=production`) | |
+| `refused` | Not started: it cannot be contained here, or the launcher refused it | `problems`, each a sentence |
+| `remote` | An HTTP server: nothing of it runs here | `origin` |
+
+A withdrawal row has `withdrawn`: `tool`, `offered`, the `digest` offered, the
+`now` digest (or `null` when the server no longer lists it), `why` (`changed`
+\| `removed`). Lineage fields only once the session has a lease. Never a
+definition.
+
+```json
+{
+  "event": "axis.outside_tools",
+  "outside": {
+    "server": "qa", "trusted": false,
+    "offered": [{ "tool": "ask", "offered": "qa__ask", "digest": "sha256:5d1c…" }], "refused": [],
+    "containment": { "mode": "launcher", "instance": "9c41d2e0", "account": "gas-mcp-qa", "uid": 993,
+      "policy_digest": "sha256:0b7e…", "entry_digest": "sha256:a2f9…", "state": "/var/lib/gas-mcp/qa",
+      "network": "none", "hosts": [], "limits": { "tasks": 256, "memory_mb": 2048, "cpus": 2 }, "env": ["QA_REGION"] }
+  }
+}
+```
 
 ### 3.7 `axis.outside_call` (unified gateway, `GAS_MCP_SERVERS`)
 
@@ -534,10 +557,54 @@ tainted at the call), `args_digest`,
 `args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
 (`tainted` for a server not marked trusted in a tainted session, `data_rule`,
 `rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it;
-`rules_unavailable`, `rules_off` are recorded on a call that went out),
-`rule_ids` (DefenseClaw's data rules that matched), and, once sent,
-`result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the arguments
-or the result.
+`rules_unavailable`, `rules_off` are recorded on a call that went out;
+`result_too_large` on one whose result, longer than 1,048,576 characters, was
+not passed on), `rule_ids` (DefenseClaw's data rules that matched), and, once
+sent, `result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the
+arguments or the result.
+
+### 3.8 `axis.outside_stop` (unified gateway, contained `GAS_MCP_SERVERS`)
+
+One row when a contained stdio server stops, from the launcher's report. The
+launcher first closes the server's stdin; a server that exits on EOF lets AXIS
+tear its sandbox down. One that does not gets SIGINT, and then the cgroup is
+killed. `stop` carries `server`, `instance`, `by` (`gateway` when the gateway
+stopped it, `exit` when it exited on its own, `too_large` when it wrote a line
+past 8 MiB), `processes` (how many were in its cgroup when the stop began, AXIS
+and its monitor included), `axis_end` (`exited` with its server, `interrupted`
+by the SIGINT, or `killed` with the cgroup), `left` (each process still in the
+cgroup when it was killed: `pid`, `uid`, `comm`; at most 32), `killed` (how
+many those were), `exit_code`, `exit_signal`, and `error` when the cgroup
+would not empty. A daemon the server started in a session of its own is in
+`left`. A gateway that dies cannot write the row; the launcher still stops the
+server when its connection drops, and logs it (`journalctl -u
+gas-mcp-launcher`).
+
+```json
+{
+  "event": "axis.outside_stop",
+  "stop": { "server": "hostile", "instance": "77ab01c3", "by": "gateway", "processes": 4, "axis_end": "exited",
+            "left": [{ "pid": 48112, "uid": 972, "comm": "node" }], "killed": 1, "exit_code": 0, "exit_signal": null }
+}
+```
+
+### 3.9 `axis.outside_egress` (unified gateway, contained `GAS_MCP_SERVERS` with `hosts`)
+
+One row per decision of AXIS's proxy for a contained server whose entry names
+`hosts`, as AXIS logged it. `egress` carries `server`, `instance`, `decision`
+(`allowed` \| `denied` \| `failed`, the last when the proxy could not connect,
+or refused a name that resolved to a private address), `host` and `port`
+(`null` for `failed`), and `detail` (AXIS's own words, at most 300
+characters). Only AXIS writes the lines these come from: the server writes
+MCP to a pipe of its own.
+
+```json
+{
+  "event": "axis.outside_egress",
+  "egress": { "server": "issues", "instance": "3e0f5a91", "decision": "denied", "host": "paste.example", "port": 443,
+              "detail": "binary=, reason=no matching network policy" }
+}
+```
 
 ### 3.8 `axis.harness.conversation`
 

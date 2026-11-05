@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { defaultCatalogPath } from "./catalog.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
+import { productionOutsideReasons } from "./outside_containment.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 const require = createRequire(import.meta.url);
@@ -129,6 +130,8 @@ export function productionGuard(env = process.env) {
     reasons.push("GAS_BROKER_SOCKET unset");
   }
   reasons.push(...consultReasons(env));
+  // Every stdio server runs contained (shared/outside_containment.js).
+  reasons.push(...productionOutsideReasons(env));
 
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   const pin = verifyCatalogPin(catalogPath, { required: true });

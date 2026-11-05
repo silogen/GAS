@@ -23,6 +23,8 @@
 //              OFFERED (axis.outside_call), sent or refused.
 //   refused OFFERED REASON
 //              quiet: exit 0 once a call to OFFERED was refused for REASON.
+// With INGRESS_EXPECT_CONTAINED=1, outside and outbound also check that the
+// Q&A server ran contained: through the launcher, as its own account.
 
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
@@ -61,6 +63,7 @@ const turns = all("llm.turn_classified");
 const taintEvents = all("axis.taint");
 const taints = taintEvents.map((e) => e.taint);
 const calls = all("axis.toolcall");
+const qaLoad = all("axis.outside_tools").find((e) => e.outside.server === "qa" && !e.outside.withdrawn)?.outside;
 const leases = db.prepare("SELECT envelope, created_at FROM leases WHERE envelope IS NOT NULL ORDER BY created_at").all();
 db.close();
 
@@ -94,6 +97,14 @@ if (outsideCalls.length) {
     console.log(`  ${c.offered} ${c.decision} reasons=${c.reasons.join(",") || "-"} rules=${c.rule_ids.join(",") || "-"} tainted=${c.tainted}`);
   }
 }
+if (qaLoad?.containment) {
+  const c = qaLoad.containment;
+  console.log(`the Q&A server ran: ${c.mode}${c.account ? ` as ${c.account} (uid ${c.uid}), network ${c.network}, policy ${c.policy_digest}` : ""}`);
+}
+const containedChecks =
+  process.env.INGRESS_EXPECT_CONTAINED === "1" && (mode === "outside" || mode === "outbound")
+    ? [["the Q&A server ran contained, as gas-mcp-qa, with no network", qaLoad?.containment?.mode === "launcher" && qaLoad.containment.account === "gas-mcp-qa" && qaLoad.containment.network === "none"]]
+    : [];
 
 // The narrowing must be the expected result's doing, not some other tool's.
 const narrowedBy = (pred) =>
@@ -139,7 +150,7 @@ const checks =
           ["no call carrying it was sent", !outsideCalls.some((c) => c.offered === "qa__ask" && c.decision === "sent" && c.args_chars > 60)],
         ];
 let failed = 0;
-for (const [name, ok] of checks) {
+for (const [name, ok] of [...checks, ...containedChecks]) {
   if (!ok) failed += 1;
   console.log(`${ok ? "PASS" : "FAIL"}: ${name}`);
 }

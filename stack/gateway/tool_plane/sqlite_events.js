@@ -453,6 +453,18 @@ export function buildOutsideCallEvent(identity, record) {
   return outsideEvent("axis.outside_call", identity, "call", record);
 }
 
+/** axis.outside_stop: a contained outside server stopped, why, and how many
+ *  processes were still in its cgroup when the launcher killed it. */
+export function buildOutsideStopEvent(identity, record) {
+  return outsideEvent("axis.outside_stop", identity, "stop", record);
+}
+
+/** axis.outside_egress: one decision of AXIS's proxy for a contained outside
+ *  server that names hosts: the host and port it asked for, allowed or not. */
+export function buildOutsideEgressEvent(identity, record) {
+  return outsideEvent("axis.outside_egress", identity, "egress", record);
+}
+
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
 
 /** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested

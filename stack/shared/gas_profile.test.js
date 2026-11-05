@@ -138,3 +138,13 @@ test("assertProductionReady throws a single refused error", () => {
     /GAS_PROFILE=production refused/,
   );
 });
+
+test("production refuses an outside stdio server it cannot contain, or one that says contain: false", () => {
+  const base = { GAS_PROFILE: "production", AUDIT_DB: "/srv/gw/audit.db" };
+  const servers = (list) => ({ ...base, GAS_MCP_SERVERS: JSON.stringify(list) });
+  const qa = { name: "qa", command: "/opt/mcp/qa/bin/node", read: ["/opt/mcp/qa"] };
+  assert.ok(productionGuard(servers([{ ...qa, contain: false }])).reasons.some((r) => /qa: contain is false/.test(r)));
+  assert.ok(productionGuard(servers([qa])).reasons.some((r) => /qa cannot be contained: .*no launcher/.test(r)));
+  const http = productionGuard(servers([{ name: "docs", url: "https://docs.example/mcp" }]));
+  assert.ok(!http.reasons.some((r) => r.includes("GAS_MCP_SERVERS")), "an HTTP server runs nothing here");
+});
