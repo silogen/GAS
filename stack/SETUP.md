@@ -186,9 +186,10 @@ never the desk. Steps, alarms and the Halo test are in
 `node scripts/ledger_checkpoint.mjs id` prints the ledger id; IT enrolls both
 with `witness/witness-admin.mjs enroll`; then start the writer with
 `LEDGER_SIGNER=tpm`, `LEDGER_TPM_HANDLE`, `LEDGER_TPM_AUTH_FILE`,
-`LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and, to check the witness's
-cosignatures, `LEDGER_WITNESS_PUBKEY_FILE`. The installed services put these
-in `/etc/gas/broker.env`.
+`LEDGER_TPM_PUBKEY_FILE`, `LEDGER_WITNESS_URL` and `LEDGER_WITNESS_PUBKEY_FILE`,
+the witness's key that its cosignatures are checked against (production
+requires it, and refuses to start while the witness cannot vouch for the
+ledger). The installed services put these in `/etc/gas/broker.env`.
 
 **Protected services (`GAS_LAYOUT`).** By default a gateway refuses to start
 unless it runs as the installed services: its own system account, code and
@@ -208,10 +209,19 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
+
+The gateway runs `GAS_PROFILE=production`, as the broker does, so the
+installer first asks the gateway's production check about the settings it
+would write and refuses, changing nothing, with what that check names:
+DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
+`--profile dev` installs the gateway with the development
+defaults instead, for a test install. A service that does not get ready fails
+the install, after its status and log.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and

@@ -54,7 +54,7 @@ async function withWorld(fn) {
       const cp = sink.createCheckpointer({
         signer: opts.signer || world.signer,
         witness: opts.witness || new WitnessClient({ url }),
-        witnessPublicKeyPem: world.witnessPub,
+        witnessPublicKeyPem: opts.witnessPublicKeyPem ?? world.witnessPub,
         intervalMs: 0,
         heartbeatMs: opts.heartbeatMs ?? 300_000,
         snapshotDir: opts.snapshotDir ?? null,
@@ -304,6 +304,48 @@ test("a restored older copy refuses to start, and the witness sees the fork", as
     assert.ok(overridden.events.some((e) => e.name === "axis.ledger.rollback_override"));
     assert.ok(overridden.cp.health().last_seq <= witnessed);
     assert.equal(overridden.cp.health().refused?.alarm, "fork");
+  });
+});
+
+test("in production a witness that cannot vouch for the ledger stops the start, unless an override says why", async () => {
+  await withWorld(async (w) => {
+    const refused = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:13470");
+    };
+    const down = { latest: refused, submit: refused, selfReport: refused };
+
+    let desk = w.openDesk({ witness: down });
+    work(desk.sink);
+    await assert.rejects(desk.cp.start({ enforce: true }), /ledger integrity: witness unreachable: connect ECONNREFUSED/);
+    w.closeAll();
+
+    desk = w.openDesk({ witness: down });
+    assert.equal((await desk.cp.start()).ok, true, "outside production it starts, and says the witness was unreachable");
+    assert.ok(desk.events.some((e) => e.name === "axis.ledger.witness_unreachable"));
+    w.closeAll();
+
+    desk = w.openDesk({ witness: down });
+    const res = await desk.cp.start({ enforce: true, rollbackOverride: "witness host down for maintenance" });
+    assert.equal(res.ok, false);
+    const override = desk.events.find((e) => e.name === "axis.ledger.rollback_override");
+    assert.equal(override.reason, "witness host down for maintenance");
+    assert.match(override.problems.join("; "), /witness unreachable/);
+    w.closeAll();
+
+    desk = w.openDesk();
+    w.enrollDesk(desk.cp.ledgerId);
+    await desk.cp.start({ enforce: true });
+    assert.ok(desk.cp.health().witnessed_seq > 0);
+    w.closeAll();
+
+    const other = new WitnessStore(join(w.dir, "other-witness"));
+    other.initKey();
+    desk = w.openDesk({ witnessPublicKeyPem: readFileSync(join(w.dir, "other-witness", "witness-key.pub.pem"), "utf8") });
+    await assert.rejects(desk.cp.start({ enforce: true }), /not cosigned by the pinned witness key/);
+    w.closeAll();
+
+    desk = w.openDesk({ witness: { ...down, latest: async () => null } });
+    await assert.rejects(desk.cp.start({ enforce: true }), /holds no checkpoint for this ledger, but acknowledged checkpoint \d+/);
   });
 });
 

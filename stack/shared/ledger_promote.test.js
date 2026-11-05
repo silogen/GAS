@@ -7,7 +7,19 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -15,7 +27,7 @@ import Database from "better-sqlite3";
 import { SqliteSink } from "./sqlite_sink.js";
 import { LEASE_OP } from "./lease_authority.js";
 import { SoftwareSigner, writeSoftwareKey } from "./ledger_signer.js";
-import { PromoteRefused, promoteLedger } from "./ledger_promote.js";
+import { PromoteRefused, openersOf, promoteLedger } from "./ledger_promote.js";
 import { readTombstone } from "./ledger_tombstone.js";
 import { stateRootFromAuditDb } from "./state_namespace.js";
 import { remember, walletPathFromAuditDb } from "./wallet.js";
@@ -137,6 +149,67 @@ test("a ledger something still has open stays where it is", async () => {
     await w.session();
     await refused(w, w.promote({ openers: () => [4242] }), /open in pid 4242/);
   });
+});
+
+test("an opener that appears after the first check stops the promotion, and the source is put back as it was", async () => {
+  await desk(async (w) => {
+    await w.session();
+    // The checks after the first: right after the fence, after the copy, and just before the handoff.
+    for (const [late, re] of [
+      [2, /open in pid 4242/],
+      [3, /changed while it was copied/],
+      [4, /changed during the promotion/],
+    ]) {
+      let calls = 0;
+      await refused(w, w.promote({ openers: () => (++calls >= late ? [4242] : []) }), re);
+      assert.equal(calls, late, `refused at check ${late}`);
+      assert.deepEqual(readdirSync(join(w.dir, "home")).filter((n) => n.includes(".moved-") || n.includes("tombstone")), []);
+      const back = new SqliteSink({ dbPath: w.old });
+      assert.equal(back.ok(), true);
+      assert.equal(back.integrity().ok, true);
+      back.close();
+    }
+    assert.equal((await w.promote()).leases.rows, 2, "and it moves once nothing holds it");
+  });
+});
+
+test("while it is promoted the source's path is fenced: a gateway that opens it then is refused", async () => {
+  await desk(async (w) => {
+    await w.session();
+    let during = null;
+    let calls = 0;
+    const m = await w.promote({
+      openers: () => {
+        if (++calls === 2) {
+          const late = new SqliteSink({ dbPath: w.old });
+          during = { moved: late.moved(), message: late.health().lastError };
+          late.close();
+        }
+        return [];
+      },
+    });
+    assert.equal(during.moved.promoting_to, w.next);
+    assert.match(during.message, /is being moved to .*held at .*\.moved-/);
+    assert.equal(readTombstone(w.old).moved_to, w.next);
+    assert.ok(existsSync(m.source_kept_at));
+  });
+});
+
+test("a process that opened the ledger under the name the fence replaced still holds it", { skip: process.platform !== "linux" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "openers-"));
+  const ledger = join(dir, "audit.db");
+  writeFileSync(ledger, "ledger");
+  const fd = openSync(ledger, "r");
+  try {
+    linkSync(ledger, join(dir, "held.db"));
+    writeFileSync(join(dir, "tombstone"), "tombstone");
+    renameSync(join(dir, "tombstone"), ledger);
+    assert.ok(openersOf([join(dir, "held.db")]).includes(process.pid));
+    assert.ok(!openersOf([ledger]).includes(process.pid), "the tombstone is not what it holds");
+  } finally {
+    closeSync(fd);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a ledger whose STATE or rows were edited is not moved", async () => {

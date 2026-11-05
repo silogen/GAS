@@ -94,7 +94,8 @@
 #   LEDGER_WITNESS_URL    (unset)          the witness IT runs (witness/README.md)
 #   LEDGER_WITNESS_PUBKEY_FILE             witness public key; its cosignatures are checked
 #   LEDGER_CHECKPOINT_INTERVAL_MS 60000 / LEDGER_HEARTBEAT_MS 300000
-#   LEDGER_ROLLBACK_OVERRIDE  -            start despite a rollback/fork (reason is recorded)
+#   LEDGER_ROLLBACK_OVERRIDE  -            start despite a rollback/fork, or a witness that
+#                                          cannot vouch for the ledger (reason is recorded)
 #   LEDGER_SNAPSHOT_DIR   (unset)          read-only ledger copies for auditors, refreshed
 #                                          after checkpoints (LEDGER_SNAPSHOT_INTERVAL_MS 900000)
 #                                          LEDGER_* apply to whoever writes the ledger: this

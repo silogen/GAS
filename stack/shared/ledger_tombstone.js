@@ -40,5 +40,8 @@ export function writeTombstone(path, info) {
 
 export function movedMessage(path, info) {
   const at = Number.isFinite(info?.at) ? ` on ${new Date(info.at * 1000).toISOString()}` : "";
+  if (info?.promoting_to && !info.moved_to) {
+    return `ledger ${path} is being moved to ${info.promoting_to} (since${at || " an unknown time"}; the ledger is held at ${info.held_at}); this path is fenced (freeze §8.6)`;
+  }
   return `ledger ${path} moved to ${info?.moved_to || "another writer"}${at}; this path is fenced (freeze §8.6)`;
 }

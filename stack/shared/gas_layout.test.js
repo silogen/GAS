@@ -49,7 +49,7 @@ function installed() {
     "/etc/gas": dir(),
     "/etc/gas/ledger-key.auth": file(GAS, 0o600),
     "/etc/gas/ledger-key.pub.pem": file(),
-    "/etc/gas/defenseclaw.token": file(0, 0o640),
+    "/etc/gas/defenseclaw.token": file(GAS, 0o600),
     "/etc/gas/github-app.pem": file(CRED, 0o600),
     "/etc/gas/catalog.json": file(),
     "/var": dir(),
@@ -205,7 +205,9 @@ test("the ledger, its WAL and its state tree belong to the gateway's account alo
 });
 
 test("secrets the gateway reads cannot be read by anyone else", () => {
-  some(problems((f) => { f["/etc/gas/defenseclaw.token"] = file(0, 0o644); }), /DEFENSECLAW_TOKEN_FILE: .* open to others/);
+  some(problems((f) => { f["/etc/gas/defenseclaw.token"] = file(0, 0o644); }), /DEFENSECLAW_TOKEN_FILE: .* open to group or others/);
+  some(problems((f) => { f["/etc/gas/defenseclaw.token"] = file(GAS, 0o640); }), /DEFENSECLAW_TOKEN_FILE: .* open to group or others \(0?640\)/);
+  some(problems((f) => { f["/etc/gas/defenseclaw.token"] = file(0, 0o640); }), /DEFENSECLAW_TOKEN_FILE: .* open to group or others/);
   some(problems((f) => { f["/etc/gas/ledger-key.auth"] = file(DESK, 0o600); }), /LEDGER_TPM_AUTH_FILE: .* owned by uid 1000/);
 });
 
