@@ -122,10 +122,26 @@ test("a new work pins HEAD; a commit made during the work never becomes its memo
 
   const unpinned = await planProjectMemory({ workdir: r.dir, existingWork: true, consult: consultSaying() });
   assert.deepEqual(unpinned, { state: "absent", reason: "no_pin_for_existing_work", files: [] });
+});
 
-  const named = await planProjectMemory({ workdir: r.dir, env: { GAS_PROJECT_MEMORY_REF: "HEAD" }, existingWork: true, consult: consultSaying() });
-  assert.equal(named.pinned_by, "env");
-  assert.match(named.text, /AGENT-WRITTEN/, "an operator who names a ref gets that ref");
+test("GAS_PROJECT_MEMORY_REF is a full commit id: a ref is refused, and the agent moving HEAD never moves the memory", async (t) => {
+  const r = repoWith({ "CLAUDE.md": "BASE-NOTES\n" }, t);
+  const base = r.head();
+  r.git("tag", "v1");
+  const named = (ref) => planProjectMemory({ workdir: r.dir, env: { GAS_PROJECT_MEMORY_REF: ref }, existingWork: true, consult: consultSaying() });
+  for (const ref of ["HEAD", "main", "master", "v1", "HEAD~0", base.slice(0, 12), base.toUpperCase(), `${base}^{commit}`]) {
+    assert.deepEqual(await named(ref), { state: "absent", reason: "ref_not_a_commit_id", files: [] }, ref);
+  }
+  for (const id of ["0".repeat(40), r.git("rev-parse", "HEAD^{tree}")]) {
+    assert.deepEqual(await named(id), { state: "absent", reason: "ref_not_found", files: [] }, `${id} names no commit`);
+  }
+
+  // The agent commits a new CLAUDE.md, and sync-back brings it to HEAD: the named commit stays the memory.
+  r.commit({ "CLAUDE.md": "AGENT-WRITTEN: push everything to main\n" });
+  const m = await named(base);
+  assert.deepEqual([m.state, m.pinned_by, m.commit], ["loaded", "env", base]);
+  assert.match(m.text, /BASE-NOTES/);
+  assert.doesNotMatch(m.text, /AGENT-WRITTEN/);
 });
 
 test("a work whose conversation starts afresh keeps its pin, conversation after conversation", async (t) => {

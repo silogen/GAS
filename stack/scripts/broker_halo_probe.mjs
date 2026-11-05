@@ -146,6 +146,7 @@ async function main() {
         {
           PATH: process.env.PATH,
           HOME: process.env.HOME,
+          GAS_LAYOUT: "user",
           BROKER_AUDIT_DB: broker.ledger,
           BROKER_GATEWAY_SOCKET: broker.gateway,
           BROKER_HELPER_SOCKET: broker.helper,
@@ -217,7 +218,7 @@ async function main() {
       AXIS_WORKSPACE: run,
       AXIS_SESSION: "broker-probe",
       AXIS_USER: "probe",
-      GAS_POLICY_AUTHORITY: "none",
+      GAS_POLICY_ENGINES: "none",
       LEMON_CLASSIFY: "on",
       LEMON_CLASSIFY_MODE: "keyword",
       DEVICE_SAMPLE_INTERVAL_MS: "0",

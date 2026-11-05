@@ -30,10 +30,12 @@
 //       clear_taint?:{reason}, answer?}
 //   <- {type:"stop", session, approver, reason, at}
 // Admin protocol:
-//   -> {op:"list"}                                   <- {type:"list", pending:[...]} (plans clipped)
-//   -> {op:"show", approval_id}                      <- {type:"approval", approval}
-//   -> {op:"approve", approval_id, approver, clear_taint?:{reason}}
+//   -> {op:"list"}                                   <- {type:"list", pending:[...]} (plans clipped, no digest)
+//   -> {op:"show", approval_id}                      <- {type:"approval", approval} (a plan whole, with its digest)
+//   -> {op:"approve", approval_id, approver, plan_digest?, clear_taint?:{reason}}
 //                                                    <- {type:"ok"} | {type:"error", error}
+//      A plan needs plan_digest, the one show gave: what is approved is the
+//      text shown whole.
 //   -> {op:"deny", approval_id, approver, reason?}
 //   -> {op:"answer", approval_id, approver, answer}  a question only
 //   -> {op:"stop", session, approver, reason?}
@@ -172,10 +174,17 @@ export async function startApprover({
     return { type: "ok" };
   }
 
-  /** What the admin side sees: a plan clipped in a list, whole when shown. */
+  /**
+   * What the admin side sees: a plan clipped in a list, whole when shown. A
+   * listed plan comes without its digest, which approving it takes, so a plan
+   * is approved only by someone who was given all of it (a client may clip
+   * further than the list does).
+   */
   function view(approval, { whole = false } = {}) {
-    if (approval.kind !== "plan" || whole || approval.plan.length <= LISTED_PLAN_CHARS) return approval;
-    return { ...approval, plan: approval.plan.slice(0, LISTED_PLAN_CHARS), plan_clipped: true };
+    if (approval.kind !== "plan" || whole) return approval;
+    const listed = { ...approval, plan_digest: undefined };
+    if (approval.plan.length <= LISTED_PLAN_CHARS) return listed;
+    return { ...listed, plan: approval.plan.slice(0, LISTED_PLAN_CHARS), plan_clipped: true };
   }
 
   function onGatewayRequest(socket, msg) {
@@ -289,11 +298,16 @@ export async function startApprover({
       case "approve":
       case "deny": {
         if (!approver) return send(socket, { type: "error", error: "approver name required" });
+        const id = str(msg.approval_id, 128);
+        const plan = pending.get(id)?.approval;
+        if (msg.op === "approve" && plan?.kind === "plan" && str(msg.plan_digest, 80) !== plan.plan_digest) {
+          return send(socket, {
+            type: "error",
+            error: `a plan is approved by the digest of its whole text, which show gives: gas-approve show ${id}`,
+          });
+        }
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
-        return send(
-          socket,
-          decide(str(msg.approval_id, 128), msg.op === "approve" ? "approved" : "denied", approver, str(msg.reason), clearTaint),
-        );
+        return send(socket, decide(id, msg.op === "approve" ? "approved" : "denied", approver, str(msg.reason), clearTaint));
       }
       case "answer": {
         if (!approver) return send(socket, { type: "error", error: "approver name required" });

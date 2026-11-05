@@ -201,6 +201,40 @@ export function envelopeWithin(parent, child) {
 }
 
 /**
+ * The egress (or AXIS capabilities, with normalizeAxis) in `child` that
+ * `parent` holds too. Either side unreadable keeps nothing.
+ */
+export function grantsWithin(parent, child, normalize) {
+  try {
+    const held = new Set(normalize(parent ?? []).map((g) => JSON.stringify(g)));
+    return normalize(child ?? []).filter((g) => held.has(JSON.stringify(g)));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The catalog children of a session acting on a subagent's lease hold no more
+ * than that lease: a wider envelope is not minted, and egress or AXIS
+ * capabilities the lease lacks are dropped. A lease without an envelope (a
+ * work-root) sets no cap.
+ */
+export function capMintToLease(decisions, lease) {
+  if (!lease?.envelope || !Array.isArray(decisions)) return decisions || [];
+  return decisions.map((d) => {
+    if (!d?.mint) return d;
+    if (!envelopeWithin(lease.envelope, d.envelope)) {
+      return { ...d, mint: false, action: "skip", reason: "exceeds_subagent_lease" };
+    }
+    return {
+      ...d,
+      egress: grantsWithin(lease.egress, d.egress, normalizeEgress),
+      axis: grantsWithin(lease.axis, d.axis, normalizeAxis),
+    };
+  });
+}
+
+/**
  * A turn envelope is a cap: a selected label whose catalog envelope is wider
  * than the turn is not minted. Session-level AXIS_TASK admits (no cap) still
  * mint Investigation+Testing as siblings under the work-root.

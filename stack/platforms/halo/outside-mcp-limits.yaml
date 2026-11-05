@@ -1,0 +1,21 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Resource limits for each outside MCP server (GAS_MCP_SERVERS, stdio): the
+# launcher gives every running server its own cgroup with these, and AXIS's
+# own threads count in it too. An entry's `limits` may lower a value; none may
+# pass `max`. Pinned like the envelope policies (outside-mcp-limits.digest);
+# not in the catalog.
+#   tasks      processes and threads together (pids.max)
+#   memory_mb  memory.max, with no swap (memory.swap.max 0)
+#   cpus       CPUs' worth of time (cpu.max); Strix Halo has 32 threads
+version: 1
+default:
+  tasks: 256
+  memory_mb: 2048
+  cpus: 2
+max:
+  tasks: 1024
+  memory_mb: 8192
+  cpus: 8

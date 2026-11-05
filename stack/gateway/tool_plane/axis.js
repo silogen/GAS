@@ -16,6 +16,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 
+import { PROVIDER_KEY_SHAPES } from "../../shared/credential_shapes.js";
+
 /** Host AXIS starts from this set. Secrets (GITHUB_*, FRONTIER_*, GH_TOKEN)
  *  are not in it. Extra keys via SANDBOX_ENV_ALLOW; drops via SANDBOX_ENV_DENY. */
 export const SANDBOX_ENV_ALLOW = [
@@ -193,9 +195,10 @@ export function formatToolResult({ code, stdout, stderr, timedOut, durationMs, f
  *  so the secret reach stays visible in the audit record but the secret content
  *  is not. AXIS performs no command-string inspection, so this redaction is the
  *  only thing standing between an inline secret and the audit DB — keep the
- *  token shapes below in sync with well-known credential formats. */
+ *  token shapes in shared/credential_shapes.js in sync with well-known
+ *  credential formats. */
 export function redactCommand(command) {
-  return command
+  const masked = command
     // Flag-style secrets: --password / --token / --secret / --api-key VALUE
     .replace(/(--?(?:password|token|secret|api[-_]?key)[=\s]+)(\S+)/gi, "$1<redacted>")
     // Env-assignment secrets: FOO_TOKEN=..., FOO_SECRET=..., FOO_KEY=...,
@@ -207,12 +210,7 @@ export function redactCommand(command) {
     // User credentials on the command line: curl -u user:pass, --user, --proxy-user
     .replace(/((?:^|\s)(?:-u|--user|--proxy-user)[=\s]+['"]?)([^\s:'"]+):([^\s'"]+)/g, "$1$2:<redacted>")
     // Credentials in URLs: scheme://user:pass@host
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+):([^\s/@'"]+)@/gi, "$1:<redacted>@")
-    // Known provider key shapes, wherever they appear in the command:
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "<redacted-aws-key>")
-    .replace(/\bgh[pousr]_[A-Za-z0-9._-]{20,}\b/g, "<redacted-github-token>")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "<redacted-github-token>")
-    .replace(/\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, "<redacted-anthropic-key>")
-    .replace(/\bsk-[A-Za-z0-9]{20,}\b/g, "<redacted-openai-key>")
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "<redacted-slack-token>");
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+):([^\s/@'"]+)@/gi, "$1:<redacted>@");
+  // Known provider key shapes, wherever they appear in the command:
+  return PROVIDER_KEY_SHAPES.reduce((text, shape) => text.replace(shape.re, shape.label), masked);
 }

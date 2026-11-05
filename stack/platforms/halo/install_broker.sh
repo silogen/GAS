@@ -21,6 +21,9 @@
 # The broker reads the envelope policies and pins from AXIS_POLICY_DIR (default
 # the stack's platforms/halo) and the default policy from AXIS_POLICY: the
 # same files the gateway uses, or its receipts' policies will not match.
+# It runs from this checkout, which the desk user can change (GAS_LAYOUT=user),
+# so not as GAS_PROFILE=production; install_service_accounts.sh installs the
+# protected layout, broker included.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -69,7 +72,7 @@ Environment=BROKER_HELPER_GID=$(gid_of "$HELPER_GROUP")
 Environment=BROKER_PROXY_GID=$(gid_of "$PROXY_GROUP")
 Environment=BROKER_RECEIPT_TTL_S=${BROKER_RECEIPT_TTL_S:-900}
 Environment=GATEWAY_UID=$(id -u "$GW_USER")
-Environment=GAS_PROFILE=production
+Environment=GAS_LAYOUT=user
 Environment=AXIS_POLICY_DIR=$POLICY_DIR
 Environment=AXIS_POLICY=$DEFAULT_POLICY
 ExecStart=$NODE $STACK/broker/brokerd.mjs
@@ -90,6 +93,15 @@ BROKER_UID="$(id -u gas-broker)"
 echo "gateway:          GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock  (AXIS_STATE_ROOT stays the gateway's own)"
 echo "sandbox helper:   \"broker\": {\"socket\": \"/run/gas-broker/helper.sock\", \"uid\": $BROKER_UID}"
 echo "proxy, file hop:  GAS_BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock GAS_BROKER_UID=$BROKER_UID"
+echo "scripts:          spawn_subagent_session.sh, mint_child_lease.mjs, revoke_lease.mjs, work_conversation.mjs and"
+echo "                  the session_start emitters go through the broker when they get the gateway's GAS_BROKER_SOCKET"
+echo "sampler service:  GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock in the gateway user's"
+echo "                  ~/.config/gas/device-sampler.env, then as that user: systemctl --user restart gas-device-sampler"
+echo "readers:          ship_ledger.mjs, audit_read.mjs and device_samples_report.mjs open the ledger file; as gas-broker:"
+echo "  sudo -u gas-broker env AUDIT_DB=/var/lib/gas-broker/audit.db <SPLUNK_* env> $NODE $STACK/splunk/ship_ledger.mjs"
 echo "existing ledger:  stop the gateway and gas-broker, then"
 echo "  sqlite3 <its AUDIT_DB> \".backup '/var/lib/gas-broker/audit.db'\" && chown gas-broker: /var/lib/gas-broker/audit.db"
+echo "  mv <its AUDIT_DB> <its AUDIT_DB>.pre-broker   (a script run without GAS_BROKER_SOCKET then finds no lease there)"
+echo "  if it was shipped to Splunk: mv <its AUDIT_DB>.splunk-shipped /var/lib/gas-broker/audit.db.splunk-shipped,"
+echo "  chown gas-broker: on it"
 echo "  systemctl start gas-broker"

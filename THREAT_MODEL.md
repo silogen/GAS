@@ -97,9 +97,10 @@ per-call control that does.
 | Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | DefenseClaw's verdict, the receipt and AXIS enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
 | Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
-| A plan that grants itself authority | A harness's plan mode is a behaviour the model is asked to follow: its approval is a prompt the harness answers, or skips when nobody is there, and nothing ties what was approved to what then runs. | The model proposes; GAS authorizes (`GAS_PLANNING`, `gateway/planning.js`). A plan, from the gateway's `submit_plan` or a harness's own plan approval through the gateway's permission tool, becomes authority only when GAS's approver, its own uid, approves it. The approver checks the plan's digest against the text it shows and refuses a plan it cannot show whole. The approval mints the turn's execution lease, bound to the plan's digest, with the envelope the plan needs and only the catalog row and egress the user's request matched, and every call under it cites the plan. Denied, expired, unanswered or stale (the turn or its lease changed), nothing changes, and a request DefenseClaw vetoed cannot be planned past. With `GAS_PLAN_FIRST=on` every turn plans ReadOnly. A harness's own plan mode is only a front end: any MCP harness plans with `submit_plan` and `ask_user` alone, and gets the same approval, digest and lease. Claude Code's front end hands its prompts to the gateway's permission tool, which answers only plan approval and questions, and denies every other prompt. An approval grants a lease in GAS and nothing in the harness: the permission tool passes back only the plan, never the permissions a plan prompt asks for (Claude Code's `allowedPrompts`), which the approver never sees. Through the stdio connector, which has no approver, planning does not start. |
+| A plan that grants itself authority | A harness's plan mode is a behaviour the model is asked to follow: its approval is a prompt the harness answers, or skips when nobody is there, and nothing ties what was approved to what then runs. | The model proposes; GAS authorizes (`GAS_PLANNING`, `gateway/planning.js`). A plan, from the gateway's `submit_plan` or a harness's own plan approval through the gateway's permission tool, becomes authority only when GAS's approver, its own uid, approves it. The approver checks the plan's digest against the text it shows, refuses a plan it cannot show whole, and approves a plan only by the digest it gives with the whole text (`gas-approve show`), never from its clipped list. The approval mints the turn's execution lease, bound to the plan's digest, with the envelope the plan needs and only the catalog row and egress the user's request matched, and every call under it cites the plan. Denied, expired, unanswered or stale (the turn or its lease changed, or more content tainted the session after the approver saw it), nothing changes, and a request DefenseClaw vetoed cannot be planned past. With `GAS_PLAN_FIRST=on` every turn plans ReadOnly. A harness's own plan mode is only a front end: any MCP harness plans with `submit_plan` and `ask_user` alone, and gets the same approval, digest and lease. Claude Code's front end hands its prompts to the gateway's permission tool, which answers only plan approval and questions, and denies every other prompt. An approval grants a lease in GAS and nothing in the harness: the permission tool passes back only the plan, never the permissions a plan prompt asks for (Claude Code's `allowedPrompts`), which the approver never sees. Through the stdio connector, which has no approver, planning does not start. |
 | Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc` or agent configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json`, virtual environments (`.venv`, `.venv-*`) and similar files at any depth. |
 | Package installs | An install fetches whatever a name or a URL points to, with the session's network, and its scripts run with it; the packages land in the workspace, where a host tool that picks them up runs them. | `install_packages` (`GAS_REGISTRY_HOP=on`) fetches on the host, only from the registry a catalog row names and by name and version or the work's pinned lockfile, never a URL. Each file is checked against its sha256, and its metadata against what was resolved, in quarantine. Names the catalog does not list, source-only packages and `.pth` files go to the approver. pip runs from the catalog's pinned wheel, in the sandbox with no network, into a virtual environment that never syncs back. A tainted session gets only the pinned lockfile, taken as a whole. A hash proves which bytes they are, not that they are allowed. |
+| A malicious outside MCP server | A stdio server registered with `GAS_MCP_SERVERS` runs beside the gateway, as its user and outside every sandbox: it can read the ledger, the keys and the workspace, connect anywhere, and leave processes behind when the gateway stops. | The launcher runs each stdio server as its own account, under its own AXIS policy: read-only its install, its runtime and the system directories, writable only its own state folder, nothing of the workspace, the home or GAS's ledger, keys, catalog and sockets. It has no network unless its entry names hosts, and then only those, through AXIS's proxy, with each decision recorded. It gets only the environment its entry lists, and its own cgroup with limits, which the launcher kills when the gateway stops or loses it. Production refuses a stdio entry that cannot be contained ([`stack/shared/outside_containment.js`](./stack/shared/outside_containment.js), [`stack/mcp_launcher/`](./stack/mcp_launcher/launcherd.mjs)). |
 
 ## What tool-call isolation does not cover
 
@@ -109,7 +110,8 @@ per-call control that does.
   With `GAS_INGRESS=on`, a flagged or outside result taints the session, and
   the unified gateway narrows a tainted session to `ExecuteLocal` with no
   egress; project memory (`GAS_PROJECT_MEMORY=on`) that the operator did not
-  name by `GAS_PROJECT_MEMORY_REF` taints it from its start, and through the
+  name by `GAS_PROJECT_MEMORY_REF`, a full commit id that no ref can move,
+  taints it from its start, and through the
   stdio connector, which has no cap, it is refused. But workspace
   content is trusted by where it comes from: an instruction reworded past
   DefenseClaw's rules in a repo file or a dependency reaches the model
@@ -131,10 +133,27 @@ per-call control that does.
   started by the gateway on the host, not inside AXIS or the session sandbox.
   Their arguments and results are screened and a tainted session may call only
   trusted ones, but a malicious server's own code is not contained.
+  What a server does with the arguments it is sent, and an HTTP server's own
+  code, are outside GAS: the data rules on arguments and the tainted-session
+  rule are the controls on what reaches them. A contained stdio server shares
+  the host's kernel with the gateway, and with hosts named, AXIS's supervisor
+  and proxy run as root beside it. The pinned AXIS does not stop `connect()` to
+  a unix socket: the server's own account keeps it off GAS's and the user's
+  sockets, and the launcher hides the system bus and the container sockets, but
+  any other socket every account may use is reachable. On native Windows a
+  stdio server is not contained; it runs only when its entry says
+  `"contain": false`, outside production.
 - **State inside a lease.** Files a call writes to its lease directory are
   visible to the next call of the same lease by design. Separation between
   leases comes from per-lease directories, inbox delivery that a lease cannot
   forge, and selective revocation, not from per-call isolation.
+- **Taint across sessions.** Taint lasts only the session today: a session
+  resumed on the same work, or a sub-agent, starts untainted, and what a
+  tainted session wrote reaches it as workspace content.
+  [Planned routes](#planned-routes-not-built) carries taint with the work.
+  The registry hop planned there checks where a package comes from, not
+  what its text says, so it does not change what "Steering the next call"
+  says about dependencies.
 - **Shared tool uid.** Leases in one session sandbox share the sandbox's tool
   uid, so calls run one at a time and the per-call process kill is what keeps
   them apart.
@@ -145,6 +164,22 @@ per-call control that does.
   `mcp__axis__run` connector is the only way commands run.
 
 Tool-call isolation complements session isolation; it does not replace it.
+
+## Planned routes (not built)
+
+Designed in [`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md) and listed
+here before any of it is built. None of these is a control yet, so none is in
+the table above; each moves there when it ships.
+
+| Threat | Today | Planned control |
+|---|---|---|
+| Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent, starts untainted and reads them as workspace content. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
+| A package as a way in: a look-alike or known-bad package, a substituted file, or an install script that reaches the network or persists | No route: the session sandbox has no network, so a package can't be fetched for it. | The registry hop admits packages the catalog allows, by name, version and hash, from registries it names. The host resolves and checks every package, wheels only, and the install runs with no network and checks the hashes again. A tainted session gets only what the lockfile at the work's pinned commit pins. |
+| A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | WebFetch admits text from sites the catalog names: GET on the host, the URL judged as data leaving, and the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes. |
+| A long-lived process as a way to persist across calls | The runner kills every tool-uid process after each call, so no dev server or index can stay up. | The service envelope: session-owned, under its own lease and uid, with a receipt and a place in status and the ledger, reachable only from that session's turns, and stopped by taint, revocation, lease expiry or the end of the session. |
+
+The registry hop and WebFetch share one line: neither admits an arbitrary URL
+or a downloaded artifact, and no catalog row can change that.
 
 ## Cost
 

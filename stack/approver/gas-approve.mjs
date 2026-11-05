@@ -7,9 +7,10 @@
 // agent's questions, on the approver's admin socket.
 //
 //   gas-approve list
-//   gas-approve show <approval_id>           the whole plan or question
+//   gas-approve show <approval_id>           the whole plan, with its digest, or question
 //   gas-approve approve <approval_id>
-//   gas-approve approve <approval_id> --clear-taint <reason>
+//   gas-approve approve <approval_id> <plan digest>   a plan: the digest show printed
+//   gas-approve approve <approval_id> [<plan digest>] --clear-taint <reason>
 //                                           also lift the session's taint, until
 //                                           the next result that taints
 //   gas-approve deny <approval_id> [reason]
@@ -29,7 +30,7 @@ const approver = process.env.SUDO_USER || userInfo().username;
 
 function usage() {
   console.error(
-    "usage: gas-approve list | show <id> | approve <id> [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
+    "usage: gas-approve list | show <id> | approve <id> [<plan digest>] [--clear-taint <reason>] | deny <id> [reason] | answer <id> <answer> | stop <session> [reason]",
   );
   process.exit(64);
 }
@@ -44,9 +45,10 @@ const indent = (text, n = 12) =>
 /** A plan or a question, as a person reads it before deciding. */
 function printProposal(p, { whole = false } = {}) {
   if (p.kind === "plan") {
-    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} plan ${p.plan_digest} needs ${p.needs} waiting ${age(p.requested_at)}`);
+    console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} plan needs ${p.needs} waiting ${age(p.requested_at)}`);
     console.log(indent(p.plan, whole ? Infinity : 12));
-    if (!whole && (p.plan_clipped || p.plan.split("\n").length > 12)) console.log(`    (more: gas-approve show ${p.approval_id})`);
+    if (whole) console.log(`    approve this plan with: gas-approve approve ${p.approval_id} ${p.plan_digest}`);
+    else console.log(`    read it whole, with the digest approving it takes: gas-approve show ${p.approval_id}`);
     return true;
   }
   if (p.kind === "packages") {
@@ -78,7 +80,7 @@ function age(sec) {
 const CLASSIFIER = { flagged: "classifier flagged it", no_flag: "classifier: no flag", no_answer: "classifier: no answer" };
 
 // Where the content came from and why it tainted come first.
-function printTaint(t, id) {
+function printTaint(t, id, { plan = false } = {}) {
   if (!t) return;
   const rules = t.rule_ids?.length ? ` [${t.rule_ids.join(",")}]` : "";
   const since = Number.isInteger(t.since_turn) ? ` since turn ${t.since_turn}` : "";
@@ -86,18 +88,22 @@ function printTaint(t, id) {
   for (const e of t.evidence ?? []) {
     console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
   }
-  console.log(`    clear with: gas-approve approve ${id} --clear-taint "<why this content is safe>"`);
+  console.log(`    clear with: gas-approve approve ${id}${plan ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
 }
 
 let msg;
 if (cmd === "list") msg = { op: "list" };
 else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
 else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, approver, answer: rest.join(" ").trim() };
-else if (cmd === "approve" && arg && rest[0] === "--clear-taint") {
-  const reason = rest.slice(1).join(" ").trim();
-  if (!reason) usage();
-  msg = { op: "approve", approval_id: arg, approver, clear_taint: { reason } };
-} else if ((cmd === "approve" || cmd === "deny") && arg) msg = { op: cmd, approval_id: arg, approver, reason: rest.join(" ") || null };
+else if (cmd === "approve" && arg) {
+  const words = [...rest];
+  const plan_digest = /^sha256:[0-9a-f]{64}$/.test(words[0] ?? "") ? words.shift() : undefined;
+  if (words[0] === "--clear-taint") {
+    const reason = words.slice(1).join(" ").trim();
+    if (!reason) usage();
+    msg = { op: "approve", approval_id: arg, approver, plan_digest, clear_taint: { reason } };
+  } else msg = { op: "approve", approval_id: arg, approver, plan_digest, reason: words.join(" ") || null };
+} else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, approver, reason: rest.join(" ") || null };
 else if (cmd === "stop" && arg) msg = { op: "stop", session: arg, approver, reason: rest.join(" ") || null };
 else usage();
 
@@ -113,7 +119,7 @@ try {
     if (reply.pending.length === 0) console.log("nothing held");
     for (const p of reply.pending) {
       if (printProposal(p)) {
-        printTaint(p.taint, p.approval_id);
+        printTaint(p.taint, p.approval_id, { plan: p.kind === "plan" });
         continue;
       }
       if (p.kind === "command") {

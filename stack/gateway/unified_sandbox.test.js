@@ -53,7 +53,7 @@ async function withGateway(fn, extraEnv = {}) {
   const dir = await mkdtemp(join(tmpdir(), "uni-sbx-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "uni-sbx",

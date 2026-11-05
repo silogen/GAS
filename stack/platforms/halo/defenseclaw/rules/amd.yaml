@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-# The AMD deskside rules as a DefenseClaw rule file, for GAS_POLICY_AUTHORITY=defenseclaw.
+# The AMD deskside rules as a DefenseClaw rule file, for GAS_POLICY_ENGINES with defenseclaw.
 # start_defenseclaw.sh copies DefenseClaw's default pack, adds this file as
 # the `amd` pack, and pins it by digest; the rules mirror admission-rules.yaml.
 #

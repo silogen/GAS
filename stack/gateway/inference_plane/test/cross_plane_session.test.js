@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ProxyIdentity } from "../identity.js";
+import { createInferenceProxy } from "../server.js";
 import { TraceState } from "../trace.js";
 import { SessionIdentity } from "../../tool_plane/identity.js";
 import { TraceReader } from "../../tool_plane/trace.js";
@@ -49,6 +50,15 @@ test("a per-plane LLM_SESSION override breaks correlation (documents the footgun
   assert.equal(tool.session, "cc-unified-2");
   assert.equal(infer.session, "lp-divergent");
   assert.notEqual(infer.session, tool.session);
+});
+
+test("production refuses the footgun: an inference plane on a session the tool plane does not share", () => {
+  const prod = { GAS_PROFILE: "production" };
+  assert.throws(
+    () => createInferenceProxy({ env: { ...prod, AXIS_SESSION: "cc-unified-2", LLM_SESSION: "lp-divergent" } }),
+    /LLM_SESSION differs from AXIS_SESSION/,
+  );
+  assert.throws(() => createInferenceProxy({ env: prod }), /AXIS_SESSION unset/);
 });
 
 test("with nothing injected each plane mints its own prefixed id (no accidental correlation)", () => {

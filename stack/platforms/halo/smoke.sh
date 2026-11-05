@@ -22,6 +22,7 @@
 # ANTHROPIC_CUSTOM_HEADERS="<header>: <key>" also work.
 # Other env: SMOKE_PORT (13470), SCENARIOS ("local router frontier").
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HALO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HALO_DIR/../.." && pwd)"

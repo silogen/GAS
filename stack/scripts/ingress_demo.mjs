@@ -96,7 +96,7 @@ async function session(name, { approver: withApprover = false, env: extra = {} }
     LEMON_TRANSLATE_LOCAL: "0",
     LEMON_ROUTER: "off",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     GAS_INGRESS: "on",
     DEFENSECLAW_CONSULT: "enforce",
     DEFENSECLAW_CONSULT_FAIL: "closed",

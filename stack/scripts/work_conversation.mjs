@@ -16,30 +16,48 @@
 // GAS_CONVERSATION_FLAG (--resume or --session-id), GAS_CONVERSATION_MODE
 // (resume or fresh) and GAS_CONVERSATION_REASON.
 //
-// AUDIT_DB, AXIS_LEASE_ID, AXIS_NEW_WORK and GAS_CONVERSATIONS_DIR come from
-// the environment, or from the `axis` server of --mcp-config FILE. With
-// --mcp-config it also writes FILE.conversation.json, the same config with
-// GAS_HARNESS_CONVERSATION_ID in the env of a stdio axis server, and sets
-// GAS_MCP_CONFIG to it. When the ledger can be read, a conversation resumes
-// only while its work-root is ACTIVE there.
+// AUDIT_DB, AXIS_LEASE_ID, AXIS_NEW_WORK, GAS_CONVERSATIONS_DIR, GAS_BROKER_SOCKET
+// and GAS_PROFILE come from the environment, or from the `axis` server of
+// --mcp-config FILE. With --mcp-config it also writes FILE.conversation.json,
+// the same config with GAS_HARNESS_CONVERSATION_ID in the env of a stdio axis
+// server, and sets GAS_MCP_CONFIG to it. When the ledger can be read (the
+// broker process's with GAS_BROKER_SOCKET, and then AUDIT_DB is not opened),
+// a conversation resumes only while its work-root is ACTIVE there.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 
+import { brokerLedgerFromEnv } from "../broker/client.js";
+import { isProduction } from "../shared/gas_profile.js";
 import { planHarnessConversation } from "../shared/work_conversation.js";
 
-const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR"];
+const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR", "GAS_BROKER_SOCKET", "GAS_PROFILE"];
 
 /** The presented lease's work-root and whether it is ACTIVE, read-only; null
  *  when the ledger cannot be read. */
-function ledgerLookup(auditDb) {
+function ledgerLookup(env, auditDb) {
+  const broker = brokerLedgerFromEnv(env, { production: isProduction(env) });
+  if (broker) {
+    if (!broker.ok()) return null;
+    return rootLookup((id) => {
+      const reply = broker.call("lease.get", { lease_id: id });
+      if (!reply) throw new Error("broker not reachable");
+      return reply.result ?? null;
+    });
+  }
   let db;
   try {
     db = new Database(auditDb, { readonly: true, fileMustExist: true });
   } catch {
     return null;
   }
-  const row = (id) => db.prepare("SELECT lease_id, parent_lease_id, campaign_id, state, expiry FROM leases WHERE lease_id = ?").get(id);
+  return rootLookup((id) =>
+    db.prepare("SELECT lease_id, parent_lease_id, campaign_id, state, expiry FROM leases WHERE lease_id = ?").get(id),
+  );
+}
+
+/** `row(id)` is a lease's row or null, and throws when the ledger cannot be read. */
+function rootLookup(row) {
   return (id) => {
     try {
       const lease = row(id);
@@ -69,7 +87,7 @@ function main(argv) {
   const env = { ...process.env };
   for (const key of ENV_KEYS) if (axisEnv[key] !== undefined) env[key] = String(axisEnv[key]);
   const auditDb = env.AUDIT_DB || "./audit.db";
-  const plan = planHarnessConversation({ env, auditDb, lookupRoot: ledgerLookup(auditDb) });
+  const plan = planHarnessConversation({ env, auditDb, lookupRoot: ledgerLookup(env, auditDb) });
   mkdirSync(plan.configDir, { recursive: true, mode: 0o700 });
   const out = [
     `export CLAUDE_CONFIG_DIR=${quote(plan.configDir)}`,
