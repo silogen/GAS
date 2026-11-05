@@ -57,7 +57,7 @@ async function withGateway({ session, exec = execWith(), env: extra = {} }, fn, 
     AXIS_SESSION: "gw-dc-session",
     AXIS_USER: "alice",
     AXIS_POLICY,
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: dc.url,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
     DEFENSECLAW_TIMEOUT_MS: "500",
@@ -128,6 +128,17 @@ test("flag on: the download is confirmed by its report, running it raises the ch
     assert.ok(taint.rule_ids.includes(FAKE_CHAIN.id));
     assert.equal(ledger(env, "axis.session_start")[0].defenseclaw_session, "on");
     for (const r of dc.requests) assert.equal(r.headers["x-defenseclaw-session-id"], "gw-dc-session");
+  });
+});
+
+test("flag on, with both engines judging (the default): each run is still reported, so the chain fires", async () => {
+  await withGateway({ session: "on", env: { GAS_POLICY_ENGINES: undefined } }, async ({ gw, dc }) => {
+    await gw.runTool(DOWNLOAD);
+    const second = await gw.runTool(EXECUTE);
+    assert.equal(second.event.admission.engine.name, "defenseclaw+amd-rules");
+    assert.deepEqual(dc.hookEvents(), ["SessionStart", "PreToolUse", "PostToolUse", "PreToolUse", "PostToolUse"]);
+    assert.ok(second.event.admission.engine.rule_ids.includes(FAKE_CHAIN.id));
+    assert.deepEqual([...gw.identity.taint.reasons], ["defenseclaw_chain"]);
   });
 });
 
@@ -307,7 +318,7 @@ test("flag on: a subagent's session names its parent session and the root on eve
     AXIS_USER: "alice",
     AXIS_POLICY,
     AXIS_LEASE_ID: "L-SUB",
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: dc.url,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
     DEFENSECLAW_TIMEOUT_MS: "500",
@@ -394,7 +405,7 @@ test("flag on: the standalone planes refuse to start, the session needs both", a
   const inference = fileURLToPath(new URL("./inference_plane/server.js", import.meta.url));
   for (const entry of [tool, inference]) {
     const r = spawnSync(process.execPath, [entry], {
-      env: { ...process.env, DEFENSECLAW_SESSION: "on", GAS_POLICY_AUTHORITY: "none", AXIS_POLICY },
+      env: { ...process.env, DEFENSECLAW_SESSION: "on", GAS_POLICY_ENGINES: "none", AXIS_POLICY },
       encoding: "utf8",
       timeout: 20000,
       input: "",

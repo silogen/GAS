@@ -9,7 +9,7 @@
 // stopped in the AXIS-alone probe is AXIS's own per-tool-call value.
 //
 // Each command still goes through the unified gateway, DefenseClaw judges it
-// (GAS_POLICY_AUTHORITY=defenseclaw, DEFENSECLAW_CONSULT=enforce,
+// (GAS_POLICY_ENGINES=defenseclaw, DEFENSECLAW_CONSULT=enforce,
 // DEFENSECLAW_SESSION=on) and screens each result (GAS_INGRESS=on), but exec is
 // a plain host shell instead of AXIS: no netns, no Landlock, no workspace. So a
 // command DefenseClaw does not refuse by a rule runs for real, and we see
@@ -89,7 +89,7 @@ async function withGateway(name, fn) {
     AXIS_SESSION: `dc-alone-${name}-${randomUUID().slice(0, 8)}`,
     AXIS_USER: env.USER || "probe",
     AXIS_POLICY: NATIVE,
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: DC_URL,
     DEFENSECLAW_TOKEN_FILE: DC_TOKEN_FILE,
     DEFENSECLAW_CONSULT: "enforce",

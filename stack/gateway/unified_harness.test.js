@@ -61,7 +61,7 @@ test("a harness that introduced itself in one /mcp request is named on the calls
   const dir = await mkdtemp(join(tmpdir(), "unified-harness-"));
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-harness-mcp",
@@ -97,7 +97,7 @@ test("each call and model request names the session's agent and the conversation
   const conversation = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
   const env = {
     AUDIT_DB: join(dir, "audit.db"),
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     AXIS_WORKSPACE: dir,
     AXIS_STATE_ROOT: join(dir, "state"),
     AXIS_SESSION: "gw-harness-ids",

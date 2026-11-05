@@ -690,7 +690,7 @@ function gatewayEnv({ mode, dir, session, dcUrl, tokenFile, timeoutMs, upstreamU
     AXIS_SESSION: session,
     AXIS_USER: process.env.USER || process.env.USERNAME || "ab",
     AXIS_POLICY,
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: dcUrl,
     DEFENSECLAW_TOKEN_FILE: tokenFile,
     DEFENSECLAW_CONSULT: "enforce",
