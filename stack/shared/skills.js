@@ -29,8 +29,8 @@
 //
 // A launch passes the list only when every check holds; otherwise it launches
 // without it, and the record says why. In the session VM, a launch that misses
-// the pin (PIN_MISSES: the folder no longer hashes to it, or the helper does
-// not show it) first asks a person through GAS's approver
+// the pin (PIN_MISSES: the folder is gone or no longer hashes to it, or the
+// helper does not show it) first asks a person through GAS's approver
 // (askToGoWithoutSkills), and stops unless they answer to launch without the
 // skills.
 //   reach   the platform grants root to every lease (every_lease). In the
@@ -65,9 +65,9 @@ import { HTML_COMMENT, INVISIBLE } from "./visible_prompt.js";
 export const SKILLS_MODES = Object.freeze(["auto", "on", "off"]);
 /** Where the session VM mounts the helper's skills drive (sandbox-protocol GUEST_SKILLS_ROOT). */
 export const SESSION_VM_SKILLS = "/skills";
-/** Why a launch in the session VM misses the pin: the folder is not the pinned set, or the helper does not show it. */
+/** Why a launch in the session VM misses the pin: the folder is gone or is not the pinned set, or the helper does not show it. */
 export const PIN_MISSES = Object.freeze(
-  new Set(["digest_mismatch", "session_vm_unreachable", "session_vm_set_refused", "session_vm_has_no_set", "session_vm_other_set"]),
+  new Set(["missing", "digest_mismatch", "session_vm_unreachable", "session_vm_set_refused", "session_vm_has_no_set", "session_vm_other_set"]),
 );
 /** Whether a person decides before this plan's launch goes on without its skills (askToGoWithoutSkills). */
 export const asksBeforeWithout = (plan) => plan?.root === SESSION_VM_SKILLS && PIN_MISSES.has(plan.reason);
@@ -389,6 +389,7 @@ export async function planSkills({ env = {}, consult = undefined, platform = pro
 /** The question's words for how the launch misses the pin. */
 function pinWhy(plan) {
   const vm = plan.vm ?? {};
+  if (plan.reason === "missing") return `${String(plan.dir).slice(0, 512)} cannot be found`;
   if (plan.reason === "digest_mismatch") return `${String(plan.dir).slice(0, 512)} hashes to ${plan.digest}`;
   if (plan.reason === "session_vm_set_refused") return `the session VM's helper refused it: ${vm.refused}`;
   if (plan.reason === "session_vm_other_set") return `the session VM's helper has another set, ${vm.digest}`;
