@@ -285,6 +285,36 @@ test("completing, an idle cone joining COMPLETED and expiry each enter the log",
   });
 });
 
+test("a kernel-named owner's uid is fixed by the log like the user, and a root's children inherit it", async () => {
+  await withDb((db) => {
+    const store = new LeaseAuthority(db);
+    mint(store, "R", null, { principal_user: "alice", principal_tenant: "t", principal_uid: 1001, principal_source: "kernel" });
+    mint(store, "C", "R");
+    for (const id of ["R", "C"]) {
+      const row = store.get(id);
+      assert.deepEqual([row.principal_user, row.principal_uid, row.principal_source], ["alice", 1001, "kernel"], id);
+    }
+    mint(store, "A", null, { principal_user: "bob", principal_tenant: "t" });
+    assert.deepEqual([store.get("A").principal_uid, store.get("A").principal_source], [null, null], "an asserted owner has no uid");
+    const logged = (id) => JSON.parse(db.prepare("SELECT payload FROM authority_log WHERE lease_id = ? ORDER BY seq LIMIT 1").get(id).payload);
+    assert.deepEqual([logged("R").principal_uid, logged("R").principal_source], [1001, "kernel"]);
+    assert.equal("principal_uid" in logged("A"), false, "an asserted owner's record is as it was");
+    db.prepare("UPDATE leases SET principal_uid = 1002 WHERE lease_id = 'R'").run();
+    db.prepare("UPDATE leases SET principal_uid = 1003, principal_source = 'kernel' WHERE lease_id = 'A'").run();
+    for (const id of ["R", "A"]) {
+      const r = store.apply({ command_id: `r:${id}`, op: LEASE_OP.renew, lease_id: id, expected_epoch: 1 });
+      assert.equal(r.code, LEASE_CODE.state_mismatch, id);
+    }
+    assert.deepEqual(
+      store.integrityReport().mismatches.map((m) => [m.lease_id, m.field]),
+      [
+        ["R", "principal_uid"],
+        ["A", "principal_uid"],
+      ],
+    );
+  });
+});
+
 test("an expiry, an AXIS grant or an owner edited outside the broker is refused", async () => {
   await withDb((db) => {
     const store = new LeaseAuthority(db);
