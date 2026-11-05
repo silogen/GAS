@@ -21,6 +21,8 @@
 
 import { randomUUID } from "node:crypto";
 
+import { newSpanId } from "./trace.js";
+
 export const SCHEMA_VERSION = "1.2";
 export const INGEST_SOURCE = "axis-mcp";
 export const SERVICE_NAME = "axis-mcp-connector";
@@ -42,16 +44,19 @@ export function resourceBlock(identity) {
   };
 }
 
-/** The common OTEL envelope fields added to every event. `trace` may be null for
- *  session-lifecycle events (session scope, not a turn); span ids are then null. */
+/** The common OTEL envelope fields added to every event. A row without a turn
+ *  `trace` (the session's bookends, and rows not about one call) is a root span
+ *  of the session's trace (identity.sessionTrace), shared on the unified
+ *  gateway with the inference plane's session rows. */
 export function otelEnvelope({ identity, trace, spanId, parentSpanId }) {
+  const session = trace ? null : identity?.sessionTrace ?? null;
   return {
     event_id: newEventId(),
     schema_version: SCHEMA_VERSION,
     ingest_source: INGEST_SOURCE,
-    trace_id: trace?.trace_id ?? null,
-    span_id: spanId ?? null,
-    parent_span_id: parentSpanId ?? null,
+    trace_id: trace?.trace_id ?? session?.trace_id ?? null,
+    span_id: spanId ?? (session ? newSpanId() : null),
+    parent_span_id: trace ? (parentSpanId ?? null) : null,
     resource: resourceBlock(identity),
   };
 }

@@ -37,7 +37,7 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
-#                                          GAS_POLICY_AUTHORITY=none, GAS_INGRESS=off,
+#                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off,
 #                                          GAS_LEASE_LIMITS=off and GATEWAY_MODEL_AUTH=off;
 #                                          require catalog pin +
 #                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
@@ -45,23 +45,44 @@
 #                                          envelope's limits (platforms/halo/lease-limits.yaml);
 #                                          the gateway refuses to start where it cannot make
 #                                          them. off: no limits (dev only)
-#   GAS_POLICY_AUTHORITY  defenseclaw      who judges each command: defenseclaw | amd | none
+#   GAS_POLICY_ENGINES    defenseclaw,amd  which engines judge each command, the strictest
+#                                          verdict deciding: defenseclaw, amd, both, or none
 #   DEFENSECLAW_CONSULT   off              enforce: DefenseClaw inspects each turn's prompt
 #                                          before admit (block → ReadOnly, confirm → held)
+#   DEFENSECLAW_SESSION   on with consult  on: also report the session to DefenseClaw (start,
+#                                          turns, each run's outcome, end), so its chains and
+#                                          correlation can fire and its judge has the user's
+#                                          request; needs DEFENSECLAW_CONSULT=enforce, and is on
+#                                          by default with it; off: per-command checks only
 #   GAS_INGRESS           off (production on)  on: screen each tool result before the
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__delegate,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
 #                                          the gateway's own tools and the harness's
 #                                          bookkeeping: results trusted as the user's side
+#   GAS_DELEGATE          off              on: serve delegate, a governed subagent per call on a
+#                                          lease minted under the turn (gateway/subagent.js)
+#   GAS_DELEGATE_HARNESS  scripts/subagent_claude.sh   what a subagent runs in; prints its answer
+#   GAS_DELEGATE_TIMEOUT_MS  600000        a subagent is stopped and revoked after this
 #   GAS_ROUTER_CHECKS     off              experimental. on: the semantic router's jailbreak
 #                                          check on tool results (background; a flag taints)
 #   GAS_MCP_SERVERS       (unset)          outside MCP servers the gateway reaches for the
 #                                          agent: definitions screened, calls checked; a
-#                                          tainted session calls only trusted ones
+#                                          tainted session calls only trusted ones; a stdio
+#                                          one runs contained, through the launcher
+#   GAS_MCP_LAUNCHER_SOCKET / GAS_MCP_LAUNCHER_TOKEN_FILE   the outside MCP launcher
+#                                          (root; platforms/halo/install_mcp_launcher.sh)
 #   GAS_UNGOVERNED_TOOLS  keep (production strip)  strip: the model is offered no MCP
-#                                          tool the gateway does not serve
+#                                          tool the gateway does not serve.
+#                                          strip-all: only the gateway's tools and the
+#                                          harness's bookkeeping; no provider-side tool
+#                                          or field, and only safe headers to the
+#                                          frontier. refuse: also stop the session's
+#                                          model calls at the first call to a tool not
+#                                          offered (D0)
+#   GAS_FRONTIER_BETAS    (unset)          under strip-all or refuse: only these
+#                                          anthropic-beta values to the frontier
 #   DEFENSECLAW_URL / DEFENSECLAW_TOKEN_FILE   loopback gateway + its token (all uses)
 #   APPROVER_GATEWAY_SOCKET -              approver service socket (separate uid; see
 #                                          platforms/halo/install_approver.sh). Unset: held

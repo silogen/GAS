@@ -29,9 +29,11 @@ import {
   LEASE_STATE,
 } from "../../shared/lease_authority.js";
 import { HARNESS_RECEIPT_PREFIX, liveLease } from "../../broker/checks.js";
-import { capMintToEnvelope } from "../../shared/catalog_admit.js";
+import { capMintToEnvelope, capMintToLease, envelopeWithin, grantsWithin } from "../../shared/catalog_admit.js";
+import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
+import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
-import { ENVELOPE, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
 import {
   auditRequired,
@@ -41,6 +43,18 @@ import {
 
 export function runCommandId(session, seq, nonce = "") {
   return nonce ? `run:${session}:${nonce}:${seq}` : `run:${session}:${seq}`;
+}
+
+/** The depth of the nearest subagent lease at or above `id`; 0 when none. */
+function subagentDepthAt(store, id) {
+  const seen = new Set();
+  let row = id ? store?.get(id) : null;
+  while (row && !seen.has(row.lease_id)) {
+    seen.add(row.lease_id);
+    if (row.subagent_depth) return row.subagent_depth;
+    row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
+  }
+  return 0;
 }
 
 function storeDown(result) {
@@ -275,8 +289,17 @@ function lookupPresented(sink, identity, presented, { complete = false } = {}) {
  * presented id → refuse, not mint.
  * Already bound → no GET-echo of epoch.
  * Returns null when the sink is not a ledger (unit-test memSink).
+ * The first start that binds keeps the session's lineage on
+ * identity.sessionLineage, for its bookends: each turn's lease rebinds
+ * identity.lineage afterwards.
  */
 export function commitLineageStart(sink, { identity, env = {} } = {}) {
+  const started = startLineage(sink, { identity, env });
+  if (started?.ok && identity && !identity.sessionLineage) identity.sessionLineage = { ...identity.lineage };
+  return started;
+}
+
+function startLineage(sink, { identity, env }) {
   if (sink?.brokerRemote) return sink.brokerRemote.commitLineageStart({ identity, env });
   if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") {
     return null;
@@ -588,7 +611,8 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
 }
 
 /**
- * Mint the per-turn child lease under the durable work-root. The proxy PROPOSES
+ * Mint the per-turn child lease under `parent_lease_id` (the lease the session
+ * presented, a subagent's own) or else the durable work-root. The proxy PROPOSES
  * the envelope (an EVENTS-plane row); this is the only place it becomes STATE —
  * the broker GRANTS, and it derives the approval requirement from the ENVELOPE
  * itself (it does NOT trust the proposal plane's `approval` field): WriteCapable
@@ -598,9 +622,19 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
  * H0-verified) for the effective envelope here — a stale/forged caller digest is
  * never trusted. A
  * revoked/draining root makes the mint fail parent_not_active (the cascade),
- * which holds the turn.
+ * which holds the turn. A child of a lease that has an envelope (a subagent
+ * under its turn, a subagent's turn under the subagent) gets at most that
+ * envelope, only the egress and AXIS capabilities that lease holds, and none
+ * when it is narrowed (`capped`).
  *
- * @returns {{minted:boolean, held:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
+ * `subagent` mints a subagent's lease: one level below the nearest subagent
+ * above it, refused (subagent_depth, subagent_fanout, subagent_limit) beyond
+ * GAS_DELEGATE_DEPTH levels or GAS_DELEGATE_MAX_CHILDREN running under the
+ * parent or GAS_DELEGATE_MAX_LIVE running in the work (shared/subagent_limits.js).
+ * `ttl_sec` shortens the lease's expiry, so a subagent whose gateway died
+ * stops counting and its work expires.
+ *
+ * @returns {{minted:boolean, held:boolean, capped?:boolean, depth?:number|null, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
  *   null when the sink is not a ledger (unit-test memSink).
  */
 export function commitTurnChild(sink, {
@@ -612,6 +646,8 @@ export function commitTurnChild(sink, {
   egress = [],
   catalog = null,
   category = null,
+  subagent = false,
+  ttl_sec = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
@@ -624,6 +660,8 @@ export function commitTurnChild(sink, {
       egress,
       catalog,
       category,
+      subagent,
+      ttl_sec,
       env,
     });
   }
@@ -644,9 +682,31 @@ export function commitTurnChild(sink, {
   if (!parent) {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
+  const store = sink.leases?.() ?? null;
+  const above = store?.get(parent) ?? null;
+  let depth = null;
+  if (subagent) {
+    depth = subagentDepthAt(store, parent) + 1;
+    const limits = subagentLimits(env);
+    const refused =
+      depth > limits.depth
+        ? "subagent_depth"
+        : (store?.liveSubagentChildren?.(parent) ?? 0) >= limits.children
+          ? "subagent_fanout"
+          : (store?.liveSubagents?.(above?.campaign_id ?? parent) ?? 0) >= limits.live
+            ? "subagent_limit"
+            : null;
+    if (refused) return { minted: false, held: true, lease: null, reason: refused, depth, limits };
+  }
+  // Never wider than the lease it is minted under. A work-root has no envelope
+  // of its own, so a turn under it keeps the one it was granted.
+  const ceiling = above?.envelope ?? null;
+  const capped = !envelopeWithin(ceiling, effective);
+  if (capped) effective = normalizeEnvelope(ceiling);
+  const within = (grants, parentGrants, normalize) => (ceiling ? grantsWithin(parentGrants, grants, normalize) : grants);
   // The AXIS capabilities come from the broker's own catalog row for the turn's
   // category, not from the proposal, and only when the turn got the row's envelope.
-  const axis = held ? [] : rowCapabilities(catalog, category, effective);
+  const axis = held || capped ? [] : within(rowCapabilities(catalog, category, effective), above?.axis, normalizeAxis);
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
   const sel = selectPolicyForLease({ envelope: effective, axis }, env);
   const lease_id = randomUUID();
@@ -657,8 +717,10 @@ export function commitTurnChild(sink, {
     parent_lease_id: parent,
     envelope: sel.envelope,
     policy_digest: sel.policyDigest,
-    egress: held ? [] : egress,
+    egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
+    ...(depth ? { subagent_depth: depth } : {}),
+    ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
   });
   if (!mint?.ok) {
     return {
@@ -672,6 +734,8 @@ export function commitTurnChild(sink, {
   return {
     minted: true,
     held,
+    capped,
+    depth,
     envelope: sel.envelope,
     policyDigest: sel.policyDigest,
     policyReason: sel.verified ? null : sel.reason,
@@ -701,18 +765,30 @@ export function retireLeaseCone(sink, lease_id) {
   return revoked;
 }
 
+/**
+ * With `presented_lease_id` (the lease the session presented), every child
+ * holds no more than that lease when it has an envelope (a subagent's), and a
+ * lease the ledger does not have mints nothing.
+ */
 export function commitCatalogChildren(sink, {
   parent_lease_id,
   decisions,
   leaseIdFor = null,
   maxEnvelope = null,
+  presented_lease_id = null,
   env = process.env,
 } = {}) {
   if (!parent_lease_id || !Array.isArray(decisions)) return [];
   if (sink?.brokerRemote) {
-    return sink.brokerRemote.commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor, maxEnvelope });
+    return sink.brokerRemote.commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor, maxEnvelope, presented_lease_id });
   }
-  const capped = capMintToEnvelope(decisions, maxEnvelope);
+  const presented = presented_lease_id ? sink?.leases?.()?.get(presented_lease_id) ?? null : null;
+  if (presented_lease_id && !presented) {
+    return decisions.map((d) =>
+      d?.mint ? { ...d, mint: false, lease_id: null, reason: "unknown_presented_lease" } : { ...d, lease_id: null },
+    );
+  }
+  const capped = capMintToLease(capMintToEnvelope(decisions, maxEnvelope), presented);
   const apply = typeof sink?.applyLeaseCommand === "function"
     ? (cmd) => sink.applyLeaseCommand(cmd)
     : null;

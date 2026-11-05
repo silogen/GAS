@@ -60,7 +60,7 @@ async function withSetup(fn) {
     const env = {
       AUDIT_DB: join(dir, "audit.db"),
       AXIS_STATE_ROOT: join(dir, extra.AXIS_SESSION),
-      GAS_POLICY_AUTHORITY: "none",
+      GAS_POLICY_ENGINES: "none",
       AXIS_WORKSPACE: dir,
       AXIS_USER: "alice",
       LEMON_CLASSIFY: "on",
