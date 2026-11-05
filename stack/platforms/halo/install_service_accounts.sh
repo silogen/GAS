@@ -14,14 +14,25 @@
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
-#     [--catalog <catalog.json>] [--cred-port 13410]
+#     [--catalog <catalog.json>] [--cred-port 13410] [--profile production|dev]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
 # copies this stack. Re-run it to update; it keeps the ledger, the tokens, the
 # GitHub App and the catalog. --port is the gateway's loopback port,
 # --defenseclaw-port DefenseClaw's API (its guardrail proxy takes the next
-# port), --cred-port the credential proxy's git hop; all must be free.
+# port), --cred-port the credential proxy's git hop; all must be free. A
+# service that does not get ready fails the install.
+#
+# The gateway runs GAS_PROFILE=production, as the broker does: before anything
+# changes the installer asks the gateway's production check about the settings
+# it would write, and refuses with what it names. Production needs DefenseClaw
+# (so not --no-defenseclaw) and --env AXIS_SELECTOR_MODEL=<the selector model>;
+# a --catalog is pinned when it is installed. --profile dev runs the
+# gateway with the development defaults instead, for a test install; the
+# broker stays production. --env goes to gateway.env, and a setting the broker
+# enforces (GAS_DELEGATE_*, AXIS_LEASE_TTL_SEC, AXIS_POLICY*, BROKER_RECEIPT_TTL_S,
+# LEDGER_*) to broker.env as well (service_env.sh).
 #
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a --catalog whose github egress row names the repository and
@@ -94,7 +105,7 @@ uninstall(){
 }
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
-TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970
+TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970 PROFILE=production
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT=""
 APPROVERS=() EXTRA_ENV=()
 while [ $# -gt 0 ]; do
@@ -114,6 +125,7 @@ while [ $# -gt 0 ]; do
     --defenseclaw-port) DC_API_PORT="$2"; shift 2 ;;
     --promote) PROMOTE="$2"; shift 2 ;;
     --env) EXTRA_ENV+=("$2"); shift 2 ;;
+    --profile) PROFILE="$2"; shift 2 ;;
     --github-app-id) APP_ID="$2"; shift 2 ;;
     --github-app-installation) APP_INSTALL="$2"; shift 2 ;;
     --github-app-key) APP_KEY="$2"; shift 2 ;;
@@ -148,6 +160,9 @@ for f in ledger-key.auth ledger-key.pub.pem; do
 done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
+case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
+[ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
+  || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
   DC_TOOLS="${DC_TOOLS:-$TOOLS}"
   [ -x "$DC_TOOLS/bin/defenseclaw-gateway" ] || die "no DefenseClaw in $DC_TOOLS (install_defenseclaw.sh), or --no-defenseclaw"
@@ -213,6 +228,30 @@ for p in "${ports[@]}"; do
     esac
   done
 done
+# shellcheck source=service_env.sh
+. "$HALO_DIR/service_env.sh"
+uid_of(){ id -u "$1"; }
+gid_of(){ getent group "$1" | cut -d: -f3; }
+# The gateway refuses GAS_PROFILE=production without what productionGuard
+# names. Ask it now, with the settings written below, so a refusal changes
+# nothing; the token and the catalog's pin it checks are made further down.
+if [ "$PROFILE" = production ]; then
+  check="$(mktemp -d)"
+  catalog_check=""
+  if [ -s "${CATALOG:-$ETC/catalog.json}" ]; then
+    catalog_check="$check/catalog.json"
+    cp "${CATALOG:-$ETC/catalog.json}" "$catalog_check"
+    "$NODE" --input-type=module -e "import { digestFile } from '$STACK/shared/policy_digest.js'; console.log(digestFile(process.argv[1]));" \
+      "$catalog_check" > "$check/catalog.digest"
+  fi
+  : > "$check/defenseclaw.token"
+  gateway_env "$catalog_check" "$check/defenseclaw.token" > "$check/gateway.env"
+  if ! reasons="$("$NODE" "$STACK/scripts/production_env_check.mjs" "$check/gateway.env")"; then
+    rm -rf "$check"
+    die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev"
+  fi
+  rm -rf "$check"
+fi
 
 say "accounts"
 getent group gas-users >/dev/null || groupadd --system gas-users
@@ -246,7 +285,6 @@ if [ "$CRED" = 1 ]; then
 else
   socket_group gas-broker-proxy gas-broker
 fi
-gid_of(){ getent group "$1" | cut -d: -f3; }
 for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   dev="${pair%%:*}" who="${pair#*:}"
   [ -e "$dev" ] || continue
@@ -331,57 +369,12 @@ if [ "$CRED" = 1 ]; then
   chmod 0644 "$CRED_ENV.new"; mv "$CRED_ENV.new" "$CRED_ENV"
 fi
 
-{
-  echo "# Written by install_service_accounts.sh; re-run it to change this."
-  echo "GAS_LAYOUT=system"
-  echo "GAS_PROFILE=production"
-  echo "BROKER_AUDIT_DB=$BROKER/audit.db"
-  echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
-  echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
-  echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
-  echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
-  echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
-  echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
-  echo "GATEWAY_UID=$(id -u gas)"
-  # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
-  echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
-  echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
-  echo "LEDGER_SIGNER=tpm"
-  echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
-  echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
-  echo "LEDGER_TPM_PUBKEY_FILE=$ETC/ledger-key.pub.pem"
-  echo "LEDGER_WITNESS_URL=$WITNESS_URL"
-  echo "LEDGER_WITNESS_PUBKEY_FILE=$ETC/witness-key.pub.pem"
-  echo "LEDGER_SNAPSHOT_DIR=$AUDIT"
-} > "$ETC/broker.env.new"
+broker_env > "$ETC/broker.env.new"
 chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
 
-{
-  echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
-  echo "GAS_LAYOUT=system"
-  echo "AXIS_USER=$DESK_USER"
-  # Only places the wallet and state tree: the ledger is the broker's.
-  echo "AUDIT_DB=$VAR/audit.db"
-  echo "GAS_BROKER_SOCKET=/run/gas-broker/gateway.sock"
-  echo "GATEWAY_BIND=127.0.0.1"
-  echo "GATEWAY_PORT=$GW_PORT"
-  echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
-  echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
-  echo "SANDBOX_PROFILE=high_assurance"
-  if [ "$NO_DC" = 0 ]; then
-    echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
-    echo "DEFENSECLAW_TOKEN_FILE=$ETC/defenseclaw.token"
-  else
-    echo "GAS_POLICY_ENGINES=amd"
-  fi
-  [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
-  [ ! -s "$ETC/catalog.json" ] || echo "AXIS_CATALOG=$ETC/catalog.json"
-  if [ "$CRED" = 1 ]; then
-    echo "GATEWAY_CREDENTIAL_PROXY=http://127.0.0.1:$CRED_PORT"
-    echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
-  fi
-  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do echo "$kv"; done
-} > "$ETC/gateway.env.new"
+installed_catalog=""
+[ ! -s "$ETC/catalog.json" ] || installed_catalog="$ETC/catalog.json"
+gateway_env "$installed_catalog" "$ETC/defenseclaw.token" > "$ETC/gateway.env.new"
 chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 
 # "broker": every exec carries the broker's run receipt, the start gate's
@@ -595,6 +588,11 @@ if [ "${#APPROVERS[@]}" -gt 0 ]; then
 fi
 
 say "starting"
+# A service that never gets ready fails the install, after what it logged.
+not_ready(){
+  systemctl --no-pager --lines=20 status "$1.service" || true
+  die "$1 did not get ready: $2 (journalctl -u $1)"
+}
 systemctl enable --now gas-broker.service
 # The broker serves once the ledger is checked against its log and the witness.
 for _ in $(seq 1 150); do
@@ -602,7 +600,7 @@ for _ in $(seq 1 150); do
   systemctl is-active --quiet gas-broker.service || break
   sleep 0.2
 done
-[ -S /run/gas-broker/gateway.sock ] || systemctl --no-pager --lines=12 status gas-broker.service || true
+[ -S /run/gas-broker/gateway.sock ] || not_ready gas-broker "no /run/gas-broker/gateway.sock"
 systemctl enable --now gas-sandbox.service
 # The helper binds its socket after it has built the snapshot template.
 for _ in $(seq 1 100); do
@@ -610,7 +608,7 @@ for _ in $(seq 1 100); do
   systemctl is-active --quiet gas-sandbox.service || break
   sleep 0.2
 done
-[ -S /run/gas-sandbox/helper.sock ] || systemctl --no-pager --lines=12 status gas-sandbox.service || true
+[ -S /run/gas-sandbox/helper.sock ] || not_ready gas-sandbox "no /run/gas-sandbox/helper.sock"
 [ "$NO_DC" = 1 ] || systemctl enable --now gas-policy.service
 if [ "$CRED" = 1 ]; then
   systemctl enable --now gas-cred.service
@@ -619,14 +617,16 @@ if [ "$CRED" = 1 ]; then
     systemctl is-active --quiet gas-cred.service || break
     sleep 0.2
   done
-  [ -S /run/gas-cred/ticket.sock ] || systemctl --no-pager --lines=12 status gas-cred.service || true
+  [ -S /run/gas-cred/ticket.sock ] || not_ready gas-cred "no /run/gas-cred/ticket.sock"
 fi
 systemctl enable --now gas-gateway.service
+answered=0
 for _ in $(seq 1 150); do
-  curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" && break
+  curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" && { answered=1; break; }
   systemctl is-active --quiet gas-gateway.service || break
   sleep 0.2
 done
+[ "$answered" = 1 ] || not_ready gas-gateway "nothing answers on http://127.0.0.1:$GW_PORT/mcp"
 systemctl --no-pager --lines=8 status gas-gateway.service || true
 
 cat <<EOF
