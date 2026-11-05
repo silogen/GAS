@@ -116,11 +116,6 @@ export function productionGuard(env = process.env) {
   }
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
-  // Read as tool_plane/session_sandbox.js reads it (envFlagOn).
-  const tty = String(env.HARNESS_TTY || "").trim();
-  if (/^(1|true|on|yes)$/i.test(tty)) {
-    reasons.push(`HARNESS_TTY=${tty}: a command typed after ! could run in the session VM outside the gateway, unrecorded`);
-  }
 
   const live = liveJev(env);
   if (mode === "laya") {

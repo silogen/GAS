@@ -11,25 +11,19 @@
 #     [CLAUDE_HARNESS_TREE=<dir from pack_claude_harness_tree.sh>] [GW_ENV=<file>] \
 #     bash scripts/halo_claude_terminal_e2e.sh
 #
-# T1, a probe on a terminal (scripts/terminal_probe.py, the guest's python3 as
-# uid 10000; no gateway): it leads its own session with the pty as its
-# terminal; what the helper's filter drops never reaches the developer's
-# terminal and what it passes arrives unchanged (terminal_probe_cases.py);
-# keys reach it, a resize reaches it as SIGWINCH and its exit code comes back;
-# a second client is refused while one is attached, and so is an attach once it
-# has exited.
+# Every harness runs under the harness profile, as uid 10000.
+# T1, a probe on a terminal (axis-channel's terminal-probe; no gateway): it
+# leads its own session with the pty as its terminal; what the helper's filter
+# drops never reaches the developer's terminal and what it passes arrives
+# unchanged (terminal_probe_cases.py); keys reach it, a resize reaches it as
+# SIGWINCH and its exit code comes back; a second client is refused while one
+# is attached, and so is an attach once it has exited.
 # T2, Claude Code's own interface (needs CLAUDE_HARNESS_TREE and GW_ENV): the
-# gateway starts it on a terminal when the session starts; a typed prompt makes
-# its run call in the VM, recorded in the ledger; a detach leaves it running,
-# and the next attach gets its screen again. It also records what Claude Code's
-# bash mode (`!id`, typed by a person) does on this launch: a command run in
-# the VM as the harness's uid outside the gateway, or none; and whether it goes
-# through CLAUDE_CODE_SHELL_PREFIX, with the process that started the prefix
-# (parent=, a shell or Claude Code) and the _ it was given (env_=: the
-# prefix's own path when a shell ran it). Its onboarding, and its approval of
-# the gateway's MCP server, are seeded, so no first-run screen waits for an
-# answer; SEED_CONFIG=0 starts it without them (and without the prefix), and
-# the drive answers the first-run screens it knows.
+# gateway starts it on a terminal when the session starts, and the drive
+# answers its first-run screens; a typed prompt makes its run call in the VM,
+# recorded in the ledger; a detach leaves it running, and the next attach gets
+# its screen again. A command typed after `!` (bash mode, `!id`) starts
+# nothing, and Claude Code goes on.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_terminal_e2e: PASS" at the end.
 set -uo pipefail
@@ -138,13 +132,23 @@ ATTACH=(node "$HERE/gas_terminal.mjs" attach)
 DRIVE=(python3 "$HERE/terminal_drive.py")
 
 echo "=== T1: a probe on a terminal in the session VM ==="
-PROBE="$(cat "$HERE/terminal_probe_cases.py" "$HERE/terminal_probe.py")"
-export PROBE
+# axis-channel's terminal-probe, as the harness profile lets the harness run
+# nothing from the rootfs but it; the cases go to it in hex.
+PROBE_ARGV="$(python3 - "$HERE/terminal_probe_cases.py" <<'EOF'
+import json, sys
+cases = {}
+exec(open(sys.argv[1], encoding="utf-8").read(), cases)
+print(json.dumps(["/usr/local/bin/axis-channel", "terminal-probe",
+                  "--hostile", ",".join(seq.hex() for seq, _ in cases["HOSTILE"]),
+                  "--allowed", ",".join(seq.hex() for seq in cases["ALLOWED"])]))
+EOF
+)"
+export PROBE_ARGV
 started="$(node --input-type=module -e '
 import { createSessionSandbox } from "'"$SANDBOX"'/client/isolation_sandbox.js";
 const sandbox = await createSessionSandbox({ socketPath: process.env.SANDBOX_SOCKET, sessionId: "terminal-t1",
   workspaceSource: process.env.AXIS_STATE_ROOT, emptyWorkspace: true, timeoutMs: 120000 });
-const started = await sandbox.startHarness({ argv: ["/usr/bin/python3", "-c", process.env.PROBE], cwd: "/home/harness",
+const started = await sandbox.startHarness({ argv: JSON.parse(process.env.PROBE_ARGV), cwd: "/home/harness",
   env: { PATH: "/usr/bin:/bin", HOME: "/home/harness", TERM: "xterm-256color" }, tty: { rows: 24, cols: 80 } });
 console.log(JSON.stringify({ sandbox: sandbox.handle.sandbox_id, backend: sandbox.handle.backend, pid: started.pid }));
 ' 2>&1)"
@@ -243,41 +247,13 @@ else
     FRONTIER_EXTRA_HEADERS='{"anthropic-version":"2023-06-01"}')
   MCP_TOKEN="tok-$(date +%s)-$$"
   axis_guest_claude_argv "x" || { fail "T2: axis_guest_claude_argv"; HARNESS_ARGV=""; }
-  # The -p launch's flags without -p, and, unless SEED_CONFIG=0, the
-  # onboarding a first run asks for, written where the harness keeps it.
-  HARNESS_ARGV="$(SEED="${SEED_CONFIG:-1}" python3 - "$HARNESS_ARGV" <<'EOF'
-import json, os, sys
+  # The -p launch's flags without -p. The harness profile lets nothing but
+  # Claude Code itself start, so its first-run screens are answered below.
+  HARNESS_ARGV="$(python3 -c 'import json, sys
 argv = json.loads(sys.argv[1])
 at = argv.index("-p")
 del argv[at:at + 2]
-if os.environ["SEED"] == "0":
-    print(json.dumps(argv))
-    sys.exit()
-seed = json.dumps({
-    "hasCompletedOnboarding": True,
-    "theme": "dark",
-    "customApiKeyResponses": {"approved": ["sk-ant-guest-proxy"[-20:]], "rejected": []},
-    # The gateway's MCP config is in the harness's working directory, so Claude
-    # Code's own interface asks to approve it as the project's .mcp.json.
-    "projects": {"/home/harness": {"hasTrustDialogAccepted": True, "enabledMcpjsonServers": ["axis"]}},
-})
-# Claude Code reads it beside CLAUDE_CONFIG_DIR's settings, or in HOME without one.
-write = "printf '%s' '" + seed + "' > "
-# CLAUDE_CODE_SHELL_PREFIX: a script that prints which process started it
-# (parent=) and the _ it was given (env_=; a shell sets _ to the program it
-# runs), then runs the command.
-prefix = ["#!/bin/sh",
-          'printf "GAS-PREFIX parent=%s env_=%s\\n" "$(cat /proc/$PPID/comm)"'
-          ' "$(tr "\\000" "\\n" < /proc/$$/environ | sed -n "s/^_=//p")" >&2',
-          'exec /bin/sh -c "$*"']
-probe = ("printf '%s\\n' " + " ".join("'" + line + "'" for line in prefix)
-         + " > \"$HOME/.gas-shell-prefix\" && chmod 700 \"$HOME/.gas-shell-prefix\" && "
-         + "export CLAUDE_CODE_SHELL_PREFIX=\"$HOME/.gas-shell-prefix\" && ")
-script = ("mkdir -p \"$CLAUDE_CONFIG_DIR\" && " + write + "\"$CLAUDE_CONFIG_DIR/.claude.json\" && "
-          + write + "\"$HOME/.claude.json\" && " + probe + "exec \"$@\"")
-print(json.dumps(["/bin/sh", "-c", script, "claude"] + argv))
-EOF
-)"
+print(json.dumps(argv))' "$HARNESS_ARGV")"
   export HARNESS_ARGV HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 HARNESS_TTY=1 GATEWAY_MCP_TOKEN="$MCP_TOKEN"
   export SANDBOX_PROFILE=high_assurance
   unset HARNESS_WAIT
@@ -333,9 +309,9 @@ EOF
       fail "T2: the second attach: $(grep -m1 'FAIL' "$D/t2b.drive")"
     fi
     # Claude Code's bash mode: a command a person types after `!` runs without
-    # the model, as the harness's uid (10000), outside the gateway, unless the
-    # launch's flags stop it. A run call through the gateway runs as the tools'
-    # uid (10001). This records which, with the keys typed one at a time.
+    # the model, as the harness's uid (10000), outside the gateway; on this
+    # launch the flags don't stop it. Under the harness profile it can start
+    # nothing, and Claude Code must go on. Typed a key at a time.
     gateway_id_calls() {
       python3 -c 'import json,os,sqlite3
 d = sqlite3.connect(os.environ["AUDIT_DB"])
@@ -350,36 +326,26 @@ print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [
   {"send": "id"},
   {"wait": 1},
   {"send": "\r"},
-  {"expect": "uid=[0-9]+", "timeout": 90},
-  {"wait": 2},
+  {"wait": 15},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
-    "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1
+    t2c_ok=0
+    "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1 && t2c_ok=1
     t2c_text="$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1])
 from terminal_drive import screen_text
 sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "replace")))' "$HERE" "$D/t2c.bin" 2>/dev/null)"
-    if [ "${SEED_CONFIG:-1}" = 0 ]; then
-      via="CLAUDE_CODE_SHELL_PREFIX not set (SEED_CONFIG=0)"
-    else
-      via="$(grep -aoE 'GAS-PREFIX parent=[^[:space:][:cntrl:]]* env_=[^[:space:][:cntrl:]]*' <<<"$t2c_text" | head -1)"
-      via="${via:+through CLAUDE_CODE_SHELL_PREFIX, ${via#GAS-PREFIX }}"
-      via="${via:-not through CLAUDE_CODE_SHELL_PREFIX}"
-    fi
     ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' <<<"$t2c_text" | head -1)"
-    case "$ran" in
-      uid=10000*) who="the harness's uid: bash mode ran it, outside the gateway" ;;
-      uid=10001*) who="the tools' uid: a run call through the gateway" ;;
-      *) who="neither the harness's uid nor the tools'" ;;
-    esac
     if grep -q 'FAIL step 1:' "$D/t2c.drive"; then
-      echo "  bash mode: not tried: Claude Code's prompt did not appear ($D/t2c.drive)"
+      fail "T2: bash mode not tried: Claude Code's prompt did not appear ($D/t2c.drive)"
     elif [ -n "$ran" ]; then
-      echo "  bash mode: \"!id\" printed $ran, $who; $via; gateway run calls of id: $(gateway_id_calls)"
+      fail "T2: \"!id\" printed $ran: a typed command ran under the harness profile"
+    elif [ "$t2c_ok" != 1 ]; then
+      fail "T2: after \"!id\": $(grep -m1 'FAIL' "$D/t2c.drive")"
     else
-      echo "  bash mode: \"!id\" printed no uid in 90 s; $via; gateway run calls of id: $(gateway_id_calls)"
+      pass "T2: \"!id\" started nothing and Claude Code went on: the harness can start no process (gateway run calls of id: $(gateway_id_calls))"
     fi
     echo "  bash mode, the screen's last words: $(python3 -c 'import re, sys
 text = re.sub(r"[\u2500-\u259f]+", " ", sys.stdin.read())

@@ -194,7 +194,11 @@ rootless podman.
   all (`harness_profile_unavailable`) where the kernel has no Landlock ABI 6 or
   no seccomp filters. Claude Code 2.1.317 runs nothing besides itself and starts
   no process. 2.1.121's start-up checks (`git`, `npm`, an IDE check through
-  `ps`, its own `rg`) are refused.
+  `ps`, its own `rg`) are refused. A harness on a terminal runs under it too,
+  made a session leader on its pty first. So a command a person types after
+  `!` in Claude Code's interface, which Claude Code runs itself, without the
+  model, and which the launch's `--disallowedTools Bash` does not stop, starts
+  nothing.
 - **Per-call policy.** A call may carry AXIS policy text. The runner writes it
   to `/run/axis-call-policy/call-<sha256>.yaml`. It creates that directory
   0755 before any tool runs and checks before every write that it still owns it
@@ -301,12 +305,6 @@ the jail.
   A developer whose uid differs (installed services) cannot attach directly.
   A client that attaches late gets the harness's modes and a redraw, not its
   scrollback.
-- On a terminal, a person can type a command after `!` in Claude Code's
-  interface for Claude Code to run itself, without the model. Unless the
-  launch's flags stop it, that runs in the VM as the harness's uid, outside
-  the gateway, with no lease, receipt or ledger row, and reaches nothing the
-  harness can't. `GAS_PROFILE=production` refuses `HARNESS_TTY=1` until the
-  harness's uid can start no other process in the guest.
 - Per-call limits need a cgroup v2 the runner can write. The Firecracker guest
   has one; the container backend mounts it read-only, so there a call that
   carries limits is refused, and a platform with lease limits needs the

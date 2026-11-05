@@ -73,19 +73,6 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
 });
 
-test("production refuses a harness on a terminal; dev and test keep it", () => {
-  const tty = (env) => productionGuard(env).reasons.filter((r) => r.startsWith("HARNESS_TTY"));
-  for (const value of ["1", "on", "TRUE"]) {
-    assert.match(
-      tty({ GAS_PROFILE: "production", HARNESS_TTY: value })[0],
-      new RegExp(`^HARNESS_TTY=${value}: a command typed after ! could run in the session VM outside the gateway, unrecorded$`),
-    );
-  }
-  assert.deepEqual(tty({ GAS_PROFILE: "production" }), []);
-  assert.deepEqual(tty({ GAS_PROFILE: "production", HARNESS_TTY: "0" }), []);
-  assert.equal(productionGuard({ HARNESS_TTY: "1" }).ok, true);
-});
-
 test("production needs both policy engines, however the setting lists them", () => {
   const reasons = (engines) =>
     productionGuard({ GAS_PROFILE: "production", ...(engines === undefined ? {} : { GAS_POLICY_ENGINES: engines }) })
