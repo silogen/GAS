@@ -210,6 +210,22 @@ test("a file tool call is Claude Code's own Read, Write or Edit, with its argume
   });
 });
 
+test("a file tool call's report names the same tool and arguments as its check; a run's is still Bash", async () => {
+  await withGateway(async (dc, engine) => {
+    const edit = { file_path: "a.py", old_string: "x = 1", new_string: "x = 2" };
+    const response = { stdout: "Edited a.py: 1 replacement.", stderr: "", interrupted: false };
+    await engine.hook("PostToolUse", { session: "s", toolUseId: "toolu_e", tool: "Edit", input: edit, command: "edit -- 'a.py'", toolResponse: response });
+    await engine.hook("PostToolUse", { session: "s", toolUseId: "toolu_l", command: "ls", toolResponse: response });
+    assert.deepEqual(
+      dc.requests.map((r) => [r.body.hook_event_name, r.body.tool_use_id, r.body.tool_name, r.body.tool_input]),
+      [
+        ["PostToolUse", "toolu_e", "Edit", edit],
+        ["PostToolUse", "toolu_l", "Bash", { command: "ls" }],
+      ],
+    );
+  });
+});
+
 test("the inspect route asks about a file tool call as the same tool and arguments", async () => {
   await withGateway(async (dc) => {
     const engine = new DefenseClawAdmission({ url: dc.url, token: dc.token, route: "inspect" });

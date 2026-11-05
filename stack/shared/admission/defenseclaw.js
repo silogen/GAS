@@ -352,10 +352,11 @@ export class DefenseClawAdmission {
   }
 
   /** A lifecycle event's body. A run is presented as Claude Code's Bash tool,
-   *  as evaluate() presents it, so DefenseClaw pairs the two by tool_use_id.
-   *  `root` is the work's root lease, `parent` the session that started a
-   *  subagent's session; `trace` goes in the traceparent header. */
-  #hookBody(event, { session = null, root = null, parent = null, toolUseId = null, command = "", cwd = null, prompt = "", toolResponse, error } = {}) {
+   *  and a file tool call as the Claude Code tool it stands for with its
+   *  arguments, as evaluate() presents them, so DefenseClaw pairs the two by
+   *  tool_use_id. `root` is the work's root lease, `parent` the session that
+   *  started a subagent's session; `trace` goes in the traceparent header. */
+  #hookBody(event, { session = null, root = null, parent = null, toolUseId = null, command = "", tool = null, input = null, cwd = null, prompt = "", toolResponse, error } = {}) {
     const body = { hook_event_name: event };
     if (session) body.session_id = session;
     if (root) body.root_session_id = String(root);
@@ -363,8 +364,9 @@ export class DefenseClawAdmission {
     if (cwd) body.cwd = cwd;
     if (event === "UserPromptSubmit") body.prompt = String(prompt ?? "");
     if (TOOL_EVENTS.has(event)) {
-      body.tool_name = "Bash";
-      body.tool_input = { command: String(command ?? "") };
+      const file = FILE_TOOLS.has(tool) && input !== null && typeof input === "object";
+      body.tool_name = file ? tool : "Bash";
+      body.tool_input = file ? input : { command: String(command ?? "") };
       body.tool_use_id = toolUseId || `axis-${randomUUID()}`;
       if (toolResponse !== undefined) body.tool_response = toolResponse;
       if (error) body.error = String(error);

@@ -734,17 +734,17 @@ export function createUnifiedGateway({
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
   }
 
-  const runToolName = () => `mcp__${mcpServerName}__run`;
+  const ownToolName = (name = "run") => `mcp__${mcpServerName}__${name}`;
 
   // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
   // calls taints the session before the call that completes it runs: in a
   // turn wider than a tainted session may hold, the turn's lease is retired,
   // so that call is refused (lease_revoked) and the next runs narrowed.
-  function taintForChain(engine, command) {
+  function taintForChain(engine, command, tool = "run") {
     const chains = chainRuleIds(engine?.rule_ids);
     if (!chains.length) return;
     taintSession(identity.session, currentTurn, {
-      tool: runToolName(),
+      tool: ownToolName(tool),
       source_class: SOURCE_CLASS.workspace,
       digest: ingressDigest(redactCommand(command)),
       withheld: false,
@@ -757,9 +757,12 @@ export function createUnifiedGateway({
   // keep state. Its verdict on the result acts as the ingress screen's does: a
   // finding withholds the result from the model and taints the session; a
   // chain the call completed taints it. One llm.ingress row (screen post_run).
-  async function reportRun(out, { callId, command, cwd, prerun, trace, lineage }) {
+  // A file tool call is reported as its check presented it (admission).
+  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage }) {
     const report = await dcSession.ran({
-      command,
+      command: admission?.command ?? command,
+      tool: admission?.tool ?? null,
+      input: admission?.input ?? null,
       toolUseId: callId,
       cwd,
       ran: out.ran === true,
@@ -784,7 +787,7 @@ export function createUnifiedGateway({
       screen: "post_run",
       hook_event: report.event,
       tool_use_id: callId,
-      tool: runToolName(),
+      tool: ownToolName(tool),
       source_class: SOURCE_CLASS.workspace,
       digest: ingressDigest(text),
       chars: text.length,
@@ -1030,7 +1033,7 @@ export function createUnifiedGateway({
           cwd: callCwd,
           toolUseId: callId,
         });
-        if (dcSession) taintForChain(judged.admissionEngine, command);
+        if (dcSession) taintForChain(judged.admissionEngine, spec.shell ?? command, spec.tool);
         const runArgs = {
           command,
           ...(spec.argvRedacted ? { argvRedacted: spec.argvRedacted, toolName: spec.tool, shell: spec.shell } : {}),
@@ -1059,7 +1062,16 @@ export function createUnifiedGateway({
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {
-          out = await reportRun(out, { callId, command, cwd: callCwd, prerun: judged.admissionEngine, trace, lineage: call.lineage });
+          out = await reportRun(out, {
+            callId,
+            command,
+            tool: spec.tool,
+            admission: spec.admission,
+            cwd: callCwd,
+            prerun: judged.admissionEngine,
+            trace,
+            lineage: call.lineage,
+          });
         }
         return out;
       },

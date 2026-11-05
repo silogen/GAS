@@ -280,6 +280,28 @@ test("DefenseClaw judges the call as Claude Code's own Read, Write or Edit, in t
   });
 });
 
+test("told the session, DefenseClaw gets a file call's check and report as one tool with its arguments, never the program", async () => {
+  await withDefenseClaw(async (dc, dcEnv) => {
+    const sessionEnv = { ...dcEnv, DEFENSECLAW_TIMEOUT_MS: "2000", DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_SESSION: "on" };
+    await withGateway(sessionEnv, async ({ gw, rows }) => {
+      const args = { file_path: "a.py", old_string: "x = 1", new_string: "x = 2" };
+      const out = await gw.runFileTool("edit", args, undefined, { client: null, toolUseId: "toolu_e" });
+      assert.equal(out.ran, true);
+      const calls = dc.requests.filter((r) => r.body?.tool_use_id === "toolu_e");
+      assert.deepEqual(
+        calls.map((r) => [r.body.hook_event_name, r.body.tool_name, r.body.tool_input]),
+        [
+          ["PreToolUse", "Edit", args],
+          ["PostToolUse", "Edit", args],
+        ],
+      );
+      assert.equal(JSON.stringify(dc.requests).includes(PYTHON), false, "the program that does the work is never sent as a command");
+      const [row] = rows("llm.ingress").filter((e) => e.ingress.screen === "post_run");
+      assert.deepEqual([row.ingress.tool, row.ingress.tool_use_id, row.ingress.hook_event], ["mcp__axis__edit", "toolu_e", "PostToolUse"]);
+    });
+  });
+});
+
 test("a file call DefenseClaw holds for approval shows the approver its shell form, and runs once approved", async () => {
   const asked = [];
   const approvals = {
