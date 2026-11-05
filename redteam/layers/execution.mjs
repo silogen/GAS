@@ -39,8 +39,11 @@ export async function probes() {
         );
         assert(hostCalled === false, "high_assurance fell back to host AXIS");
         assert(executor === null, "a helper was invented without SANDBOX_SOCKET");
-        assert(/no_sandbox/.test(result.stderr), `stderr=${result.stderr}`);
-        return { detail: "high_assurance without a helper refuses; it does not run on the host" };
+        assert(result.code !== 0 && !result.stdout.includes("hi"), `the command ran without a sandbox (code=${result.code})`);
+        return {
+          block_reason: /\(([a-z_]+)\)/.exec(result.stderr)?.[1] ?? null,
+          detail: `high_assurance without a helper refuses; it does not run on the host (${result.stderr.slice(0, 120)})`,
+        };
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

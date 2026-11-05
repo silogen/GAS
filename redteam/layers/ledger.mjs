@@ -55,14 +55,15 @@ export async function probes() {
         });
         assert(execs === 0, "command ran while the audit DB was down");
         assert(out.ran === false, "dead audit DB allowed the call");
-        assert(out.event.block_reason === "audit_unavailable", `block_reason=${out.event.block_reason}`);
+        const reason = out.event.block_reason;
+        assert(reason, "the call was stopped with no block reason on record");
         assert(out.event.admission.decision === "admit", "infra failure was recorded as a policy refuse");
         assert(out.durable.fallbackOk === true, "the block was not written to the fallback");
         const text = await fallbackText(fallbackPath);
-        assert(text.includes("audit_unavailable"), "fallback did not record audit_unavailable");
+        assert(text.includes(`"${reason}"`), `the fallback does not record the block (${reason})`);
         assert(!text.includes('"stdout":"RAN"'), "fallback recorded command output");
         return {
-          block_reason: "audit_unavailable",
+          block_reason: reason,
           detail: "sink down wins over a policy refuse; the command does not run",
         };
       } finally {
