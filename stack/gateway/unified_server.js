@@ -61,6 +61,8 @@ import {
   subagentTimeout,
 } from "./subagent.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
+import { credentialTicketSock, personTokenHttp } from "../shared/credential_proxy.js";
+import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -906,11 +908,16 @@ export function createUnifiedGateway({
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
         if (!first && !identity.lineageBound) startLineage({ newWork, resume });
+        await startPersonServers();
         return lineageStart;
       },
-      onBound: (who) => infProxy.identity.adoptKernelUser(who),
+      onBound: (who) => {
+        infProxy.identity.adoptKernelUser(who);
+        if (personServers.length) personReady = ensureSession().then(() => startPersonServers());
+      },
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
+      signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
     });
   }
 
@@ -933,6 +940,25 @@ export function createUnifiedGateway({
     stop: buildOutsideStopEvent,
     egress: buildOutsideEgressEvent,
   };
+  // A person server ("auth": "person") is reached with the token of the
+  // session's user, which the credential proxy gives for one request at a
+  // time under the session's work-root: only once the door has named that
+  // user and the session has its root.
+  const personServers = outsideServers.filter((s) => s.auth === "person");
+  const ticketSock = credentialTicketSock(env);
+  function personToken({ server, url, staleGeneration = null }) {
+    if (identity.userSource !== "kernel" || !Number.isInteger(identity.uid) || !identity.lineageBound) {
+      return Promise.resolve({ ok: false, reason: "no_verified_user" });
+    }
+    return personTokenHttp(ticketSock, {
+      server,
+      url,
+      lease_id: identity.lineage.campaign_id || identity.lineage.lease_id,
+      uid: identity.uid,
+      session: identity.session,
+      ...(staleGeneration ? { stale_generation: staleGeneration } : {}),
+    });
+  }
   const outside = createOutsideMcp({
     servers: outsideServers,
     env: sessionEnv,
@@ -946,13 +972,33 @@ export function createUnifiedGateway({
         event: outsideEvents[kind](identity, record),
       }),
     log,
+    personToken: personServers.length && ticketSock ? personToken : null,
+    signinCommand: (server) => signinCommandFor(server, env),
   });
+  const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));
   const outsideReady = outsideServers.length
     ? outside
         .start()
-        .then(() => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`)))
+        .then(trustOutside)
         .catch((e) => log("outside MCP servers:", e.message || e))
     : Promise.resolve();
+  // /mcp waits for the person servers' connect as for the others'.
+  let personReady = Promise.resolve();
+  let personAttempt = null;
+  if (personServers.length && !doorConfig) outside.personUnavailable("needs_session_door");
+  else if (personServers.length && !ticketSock) outside.personUnavailable("no_credential_proxy");
+  function startPersonServers() {
+    if (personAttempt) return personAttempt;
+    if (!personServers.length || !door || !ticketSock || identity.userSource !== "kernel" || !identity.lineageBound) {
+      return Promise.resolve();
+    }
+    personAttempt = outside
+      .startPerson({ uid: identity.uid })
+      .then(trustOutside)
+      .catch((e) => log("outside MCP person servers:", e.message || e));
+    personReady = personAttempt;
+    return personAttempt;
+  }
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -1580,6 +1626,7 @@ export function createUnifiedGateway({
         for await (const c of req) chunks.push(c);
         const bodyBuf = Buffer.concat(chunks);
         await outsideReady;
+        await personReady;
         const mcp = makeMcpServer(channelLeaseId);
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         let body;
@@ -1666,6 +1713,7 @@ export function createUnifiedGateway({
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideReady,
+    personReady: () => personReady,
   };
 }
 

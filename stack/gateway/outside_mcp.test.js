@@ -22,7 +22,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
-import { MAX_RESULT_CHARS, createOutsideMcp, guardedFetch, outsideServersFromEnv } from "./outside_mcp.js";
+import { MAX_RESULT_CHARS, PersonTokenRefused, createOutsideMcp, guardedFetch, outsideServersFromEnv, personFetch } from "./outside_mcp.js";
 import { entryDigest } from "../shared/outside_containment.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 import { startFakeMcpLauncher } from "../shared/testing/fake_mcp_launcher.js";
@@ -181,6 +181,71 @@ test("an HTTP server's URL: https, or plain http only to this machine, and no cr
   assert.throws(() => one("ftp://docs.example/mcp"), /must be https/);
   assert.throws(() => one("not a url"), /is not a URL/);
   assert.throws(() => outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"https://docs.example/mcp","read":["/opt"]}]' }), /read is for stdio servers only/);
+});
+
+test('"auth": "person": an HTTP entry that pins its authorization server, names scopes, and carries no Authorization header of its own', () => {
+  const entry = (over = {}) => ({
+    name: "github",
+    url: "https://api.githubcopilot.com/mcp/",
+    auth: "person",
+    oauth: { authorization_server: "https://github.com/login/oauth", client_id: "Iv1.abc", scopes: ["repo", "read:org"] },
+    ...over,
+  });
+  const one = (e) => outsideServersFromEnv({ GAS_MCP_SERVERS: JSON.stringify([e]) })[0];
+  const s = one(entry());
+  assert.deepEqual([s.auth, s.oauth], [
+    "person",
+    { authorization_server: "https://github.com/login/oauth", client_id: "Iv1.abc", scopes: ["repo", "read:org"], redirect_uri: "http://127.0.0.1/gas-signin" },
+  ]);
+  assert.equal(one(entry({ oauth: { authorization_server: "https://github.com/login/oauth" } })).oauth.client_id, null, "registered by the proxy");
+  assert.equal(one(entry({ headers: { "X-Client": "gas" } })).headers["X-Client"], "gas", "other headers still go");
+  const [plain] = outsideServersFromEnv({ GAS_MCP_SERVERS: '[{"name":"docs","url":"https://docs.example/mcp"}]' });
+  assert.deepEqual([plain.auth, plain.oauth], [null, null]);
+  const refused = (e, re) => assert.throws(() => one(e), re);
+  refused(entry({ headers: { authorization: "Bearer operator" } }), /carries no Authorization header/);
+  refused(entry({ auth: "operator" }), /auth must be "person"/);
+  refused(entry({ oauth: undefined }), /needs oauth/);
+  refused(entry({ auth: undefined }), /oauth goes with "auth": "person"/);
+  refused(entry({ oauth: { scopes: ["repo"] } }), /oauth\.authorization_server is not a URL/);
+  refused(entry({ oauth: { authorization_server: "http://login.example/oauth" } }), /oauth\.authorization_server must be https/);
+  refused(entry({ oauth: { authorization_server: "https://login.example/oauth?x=1" } }), /has a query or fragment/);
+  refused(entry({ oauth: { authorization_server: "https://login.example/oauth", scopes: "repo" } }), /scopes must be a list/);
+  refused(entry({ oauth: { authorization_server: "https://login.example/oauth", scopes: ["a b"] } }), /scopes must be a list of scope names/);
+  refused(entry({ oauth: { authorization_server: "https://login.example/oauth", client_secret: "x" } }), /oauth has no client_secret/);
+  assert.throws(
+    () => outsideServersFromEnv({ GAS_MCP_SERVERS: JSON.stringify([{ name: "qa", command: "node", auth: "person" }]) }),
+    /auth is for HTTP servers only/,
+  );
+});
+
+test("a person server's fetch: the person's token on every request, set over any header; a 401 asks once for a fresh one; a second 401 is signin_required", async () => {
+  const asked = [];
+  const sent = [];
+  let statuses = [];
+  const base = async (url, init) => {
+    sent.push(new Headers(init.headers).get("authorization"));
+    return new Response("{}", { status: statuses.shift() ?? 200 });
+  };
+  let n = 0;
+  const personToken = async (ask) => {
+    asked.push(ask);
+    n += 1;
+    return { ok: true, access_token: `tok${n}`, generation: `g${n}` };
+  };
+  const s = { name: "docs", url: "https://docs.example/mcp" };
+  const f = personFetch(s, personToken, { base });
+  const init = { method: "POST", headers: { authorization: "Bearer operator", "content-type": "application/json" }, body: "{}" };
+  assert.equal((await f(s.url, init)).status, 200);
+  assert.deepEqual(sent, ["Bearer tok1"], "the configured header never stands in");
+  statuses = [401, 200];
+  assert.equal((await f(s.url, init)).status, 200);
+  assert.deepEqual(asked.slice(1).map((a) => a.staleGeneration), [null, "g2"], "the second ask names the token the server refused");
+  statuses = [401, 401];
+  await assert.rejects(() => f(s.url, init), (e) => e instanceof PersonTokenRefused && e.reason === "signin_required");
+  const refusing = personFetch(s, async () => ({ ok: false, reason: "lease_not_active" }), { base });
+  const before = sent.length;
+  await assert.rejects(() => refusing(s.url, init), (e) => e.reason === "lease_not_active");
+  assert.equal(sent.length, before, "nothing is sent without the person's token");
 });
 
 test("a stdio server that cannot be contained here is not started; its row says why", async () => {

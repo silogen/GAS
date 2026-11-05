@@ -78,6 +78,9 @@ test("containmentFields: shape errors throw; an HTTP server takes none of them",
   for (const key of ["contain", "read", "hosts", "limits", "env", "cwd", "args"]) {
     assert.throws(() => containmentFields({ url: "https://x.example/mcp", [key]: [] }, 0, "docs"), new RegExp(`${key} is for stdio servers only`));
   }
+  for (const key of ["auth", "oauth"]) {
+    assert.throws(() => containmentFields({ command: "/x", [key]: "person" }, 0, "qa"), new RegExp(`${key} is for HTTP servers only`));
+  }
 });
 
 test("a well-formed entry can be contained on Linux, and only there", () => {

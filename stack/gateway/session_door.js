@@ -38,6 +38,11 @@
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Changes nothing.
 //
+// Both answers list `signin_required` [{ server, command }]: the outside MCP
+// servers ("auth": "person", gateway/outside_mcp.js) whose tools this session
+// does not offer, because its user has not signed in to them, and what they
+// run on the host to sign in.
+//
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may reach the door; the kernel's uid is who they are.
 
@@ -147,6 +152,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
  *   record?: (refused: object) => void, // a refused start, for the ledger
+ *   signinRequired?: () => { server: string, command: string }[],
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -160,6 +166,7 @@ export function createSessionDoor({
   start,
   onBound = () => {},
   record = () => {},
+  signinRequired = () => [],
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -184,6 +191,7 @@ export function createSessionDoor({
   }
 
   function sessionView() {
+    const signin = signinRequired();
     return {
       session: identity.session,
       user: identity.user,
@@ -192,6 +200,7 @@ export function createSessionDoor({
       lease_id: identity.lineageBound ? identity.lineage.lease_id : null,
       campaign_id: identity.lineageBound ? identity.lineage.campaign_id ?? null : null,
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
+      ...(signin.length ? { signin_required: signin } : {}),
     };
   }
 
