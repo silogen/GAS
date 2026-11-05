@@ -92,6 +92,7 @@ per-call control that does.
 | Threat | With session isolation only | Per-call control in GAS |
 |---|---|---|
 | Persistence across calls | A call that runs untrusted code (for example `pytest` on repository code) leaves a background process, an `LD_PRELOAD`, or a shadowed `git` on `PATH`, and it waits for a later call that has more authority. | `axis run` destroys its sandbox when the command exits. The runner kills every tool-uid process after each call, including `cmd &` and `setsid`. `LD_*`, `GCONV_PATH` and `BASH_ENV` never reach a tool. |
+| A harness that acts outside its tools | The harness runs in the session VM with its own tools off, but the guest kernel does not hold it to that: as uid 10000 it can write a program to its home or `/tmp` and run it, directly, through the loader or from a memfd; ptrace its own processes and read their memory; use user namespaces and mount inside them, io_uring, perf, keyrings and vsock; and leave a process that outlives the turn, holding the session's MCP token. | The runner starts every uid-10000 process under a guest-kernel profile ([`harness_profile.rs`](./stack/isolation_sandbox/crates/sandbox-runner/src/harness_profile.rs)). Landlock lets it execute only the harness tree, the ELF loader and `axis-channel`, and write only its home and `/tmp`, which are mounted `noexec`, so nothing it writes runs or is mapped executable. It may connect over TCP only to guest-proxy's port and bind nothing, and its signals and abstract sockets reach only its own processes. seccomp refuses ptrace, `process_vm_readv` and `process_vm_writev`, bpf, `perf_event_open`, keyrings, mounts, new namespaces, io_uring, userfaultfd, kexec and modules, every socket but unix and IP, any memfd not sealed non-executable, and every new process: it gets threads only, so nothing it starts can outlive a turn. Where the kernel has no Landlock ABI 6 or no seccomp filters, no harness starts. |
 | Privilege accumulation | The session boundary must allow the union of what every call needs, so an untrusted test run gets the same network and credentials as the push. | Each call runs under its lease's envelope (`ReadOnly`, `ExecuteLocal`, `WriteCapable`), each mapped to its own digest-pinned AXIS policy and resource limits. Unknown envelopes resolve to `ReadOnly`. `WriteCapable` without an approver is downgraded. |
 | Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Every envelope policy keeps the sandbox's network blocked. A lease's egress claim is carried out on the host by the gateway's egress hop (the parsed git push), which checks audience, envelope, destination and approver. A tainted session gets no egress at all. |
 | Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | DefenseClaw's verdict, the receipt and AXIS enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
@@ -135,6 +136,14 @@ per-call control that does.
 - **Shared tool uid.** Leases in one session sandbox share the sandbox's tool
   uid, so calls run one at a time and the per-call process kill is what keeps
   them apart.
+- **What the harness profile does not cover.** The profile holds the
+  harness's own process in the guest kernel; it is not a governance control.
+  Claude Code is a JavaScript runtime, so code it is given still runs inside
+  that process. It reads what DAC lets it read: the read-only rootfs,
+  `/harness` and its own home, never the lease folders or the runner's
+  one-time token. It reaches the model and `/mcp` through guest-proxy with the
+  session's MCP token, and the gateway, not the profile, decides what each
+  call may do. A compromised guest kernel defeats it, as it would AXIS.
 - **Weaker backends.** The `container` backend shares the host kernel
   (`assurance: low`). `SANDBOX_PROFILE=high_assurance` refuses it.
 - **The Claude Code hook.** It only logs and runs in the agent's own process

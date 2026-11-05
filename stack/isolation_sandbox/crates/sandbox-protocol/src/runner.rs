@@ -139,8 +139,9 @@ pub enum RunnerRequest {
         version: u16,
         request_id: String,
     },
-    /// Spawn as `GUEST_HARNESS_UID` without AXIS. `wait`: run to completion
-    /// (probe / DAC). Otherwise detach (long-lived Claude).
+    /// Spawn as `GUEST_HARNESS_UID` under the runner's harness profile
+    /// (Landlock and seccomp), not AXIS. `wait`: run to completion (probe /
+    /// DAC). Otherwise detach (long-lived Claude).
     StartHarness {
         version: u16,
         request_id: String,

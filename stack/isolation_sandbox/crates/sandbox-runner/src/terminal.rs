@@ -6,20 +6,19 @@
 //!
 //! The runner opens the pty, dials the helper's terminal port and says hello
 //! with its one-time token, then starts the harness with the pty as its
-//! controlling terminal (`setsid --ctty`, behind `setpriv` as the harness's
-//! uid). The runner frames what crosses the port; the harness only ever has
-//! its pty. When the host's end goes away the pty is hung up, as a terminal
-//! that closes is.
+//! controlling terminal: in the child, before the harness's profile applies
+//! as for any start, it gives the harness a session of its own on the pty.
+//! The runner frames what crosses the port; the harness only ever has its
+//! pty. When the host's end goes away the pty is hung up, as a terminal that
+//! closes is.
 
 use std::{
-    collections::BTreeMap,
     fs::OpenOptions,
     io,
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     },
-    path::PathBuf,
     process::Stdio,
     time::Duration,
 };
@@ -41,10 +40,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{connect, harness_command, Channel, RunnerConfig, RunnerError, ToolCommandSpec, Transport, TOOL_PATH};
+use crate::{
+    connect, harness_profile::Prepared, Channel, RunnerConfig, RunnerError, ToolCommandSpec, Transport, TOOL_PATH,
+};
 
-/// util-linux `setsid`, in the guest image and on any Linux host the tests run on.
-pub(crate) const SETSID: &str = "/usr/bin/setsid";
 const READ_CHUNK: usize = 16 * 1024;
 /// After the harness exits, how long the last of its output has to drain.
 const DRAIN: Duration = Duration::from_millis(200);
@@ -64,17 +63,40 @@ pub(crate) fn transport(runner: &Transport) -> Transport {
     }
 }
 
-/// Starts the harness on a pty of `size` and relays the pty on a connection
-/// of its own. Returns the harness's pid.
+/// Starts the harness `spec` names, under `profile`, on a pty of `size`, and
+/// relays the pty on a connection of its own. Returns the harness's pid.
 pub(crate) async fn start(
     config: &RunnerConfig,
-    argv: Vec<String>,
-    cwd: PathBuf,
-    mut env: BTreeMap<String, String>,
+    spec: &ToolCommandSpec,
     size: TtySize,
     token: &str,
     request_id: &str,
+    profile: Option<&Prepared>,
 ) -> Result<i32, RunnerError> {
+    let (master, slave) = open_pty(size)?;
+    let mut stream = connect(&transport(&config.transport)).await?;
+    let hello = TerminalHello {
+        version: RUNNER_PROTOCOL_VERSION,
+        token: token.to_owned(),
+        request_id: request_id.to_owned(),
+    };
+    write_json_line(&mut stream, &hello)
+        .await
+        .map_err(|error| RunnerError::Io(format!("terminal hello: {error}")))?;
+
+    let child = spawn(config, spec, &slave, profile)?;
+    drop(slave);
+    let pid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .ok_or_else(|| RunnerError::SpawnFailed("the harness has no pid".into()))?;
+    let master = AsyncFd::new(master).map_err(|error| RunnerError::SpawnFailed(format!("pty: {error}")))?;
+    tokio::spawn(relay(child, master, stream, size));
+    Ok(pid)
+}
+
+/// A pty of `size`: its master, non-blocking, and its slave.
+fn open_pty(size: TtySize) -> Result<(PtyMaster, OwnedFd), RunnerError> {
     let failed = |what: &str, error: &dyn std::fmt::Display| RunnerError::SpawnFailed(format!("{what}: {error}"));
     // The master is close-on-exec from the start, so no process started
     // meanwhile (nor the harness) ever holds it.
@@ -97,43 +119,29 @@ pub(crate) async fn start(
         FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
     )
     .map_err(|error| failed("pty flags", &error))?;
-
-    let mut stream = connect(&transport(&config.transport)).await?;
-    let hello = TerminalHello {
-        version: RUNNER_PROTOCOL_VERSION,
-        token: token.to_owned(),
-        request_id: request_id.to_owned(),
-    };
-    write_json_line(&mut stream, &hello)
-        .await
-        .map_err(|error| RunnerError::Io(format!("terminal hello: {error}")))?;
-
-    env.entry("TERM".to_owned()).or_insert_with(|| "xterm-256color".to_owned());
-    let mut on_tty = vec![SETSID.to_owned(), "--ctty".to_owned(), "--".to_owned()];
-    on_tty.extend(argv);
-    let spec = harness_command(config, on_tty, cwd, env);
-    let child = spawn(config, &spec, &slave)?;
-    drop(slave);
-    let pid = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .ok_or_else(|| RunnerError::SpawnFailed("the harness has no pid".into()))?;
-    let master = AsyncFd::new(master).map_err(|error| failed("pty", &error))?;
-    tokio::spawn(relay(child, master, stream, size));
-    Ok(pid)
+    Ok((master, slave))
 }
 
-/// As `spawn_detached_harness`, with the pty for stdin, stdout and stderr.
-/// Not a process group of its own: `setsid` must not lead one, or it forks
-/// and the runner would wait on the wrong process.
-fn spawn(config: &RunnerConfig, spec: &ToolCommandSpec, slave: &OwnedFd) -> Result<Child, RunnerError> {
+/// As `spawn_detached_harness`, with the pty for stdin, stdout and stderr,
+/// and a session of its own with the pty as its controlling terminal, made
+/// in the child before the profile applies (the profile lets the harness
+/// execute no `setsid`). Not a process group of its own: a group leader
+/// cannot start a session.
+#[allow(unsafe_code)]
+fn spawn(
+    config: &RunnerConfig,
+    spec: &ToolCommandSpec,
+    slave: &OwnedFd,
+    profile: Option<&Prepared>,
+) -> Result<Child, RunnerError> {
     let stdio = || {
         slave
             .try_clone()
             .map(Stdio::from)
             .map_err(|error| RunnerError::SpawnFailed(format!("pty: {error}")))
     };
-    Command::new(&spec.program)
+    let mut command = Command::new(&spec.program);
+    command
         .args(&spec.args)
         .current_dir(&spec.cwd)
         .env_clear()
@@ -141,10 +149,25 @@ fn spawn(config: &RunnerConfig, spec: &ToolCommandSpec, slave: &OwnedFd) -> Resu
         .env("HOME", &config.harness_home)
         .env("TMPDIR", "/tmp")
         .env("LANG", "C.UTF-8")
+        .env("TERM", "xterm-256color")
         .envs(&spec.env)
         .stdin(stdio()?)
         .stdout(stdio()?)
-        .stderr(stdio()?)
+        .stderr(stdio()?);
+    // SAFETY: runs in the forked child before exec, after its stdin became the
+    // pty; setsid and ioctl are system calls on no shared data.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if let Some(profile) = profile {
+        profile.install_async(&mut command);
+    }
+    command
         .spawn()
         .map_err(|error| RunnerError::SpawnFailed(error.to_string()))
 }
@@ -466,6 +489,78 @@ while :; do sleep 0.05; done"#;
             assert!(std::time::Instant::now() < deadline, "harness {pid} still runs after its terminal closed");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Builtins only, since under its profile the harness can start no
+    /// process; a write outside its tree shows the profile is on.
+    const UNDER_PROFILE: &str = r#"read -r pid comm state ppid pgrp session tty rest < /proc/$$/stat
+if [ "$session" = "$pid" ]; then l=1; else l=0; fi
+if [ "$tty" != 0 ]; then t=1; else t=0; fi
+echo "leader=$l tty=$t"
+echo x > "$OUTSIDE" 2>/dev/null || echo refused-outside
+echo ready
+read line
+echo "got:$line""#;
+
+    async fn read_until(master: &AsyncFd<PtyMaster>, seen: &mut String, want: &str) {
+        let mut buf = vec![0_u8; READ_CHUNK];
+        let found = timeout(Duration::from_secs(10), async {
+            while !seen.contains(want) {
+                let n = read_master(master, &mut buf)
+                    .await
+                    .unwrap_or_else(|| panic!("the pty closed; saw {seen:?}"));
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("no {want:?} in time; saw {seen:?}"));
+    }
+
+    #[tokio::test]
+    async fn under_its_profile_the_harness_still_leads_a_session_on_the_pty() {
+        use crate::harness_profile::{landlock_abi, prepare, Paths, ELF_LOADER, MIN_LANDLOCK_ABI};
+        match landlock_abi() {
+            Ok(abi) if abi >= MIN_LANDLOCK_ABI => {}
+            other => {
+                eprintln!("skipping: this kernel cannot apply the profile ({other:?})");
+                return;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("sbx-runner-tty-profile-{}", std::process::id()));
+        let outside = dir.with_extension("outside");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let paths = Paths {
+            execute: vec![sh.clone(), ELF_LOADER.into()],
+            write: vec![dir.clone()],
+            devices: vec!["/dev/null".into()],
+        };
+        let profile = prepare(&paths, None).unwrap();
+        let config = RunnerConfig {
+            harness_home: dir.clone(),
+            ..RunnerConfig::default()
+        };
+        let spec = ToolCommandSpec {
+            program: sh,
+            args: vec!["-c".into(), UNDER_PROFILE.into()],
+            cwd: dir.clone(),
+            env: std::collections::BTreeMap::from([("OUTSIDE".to_owned(), outside.display().to_string())]),
+        };
+        let (master, slave) = open_pty(TtySize { rows: 24, cols: 80 }).unwrap();
+        let mut child = spawn(&config, &spec, &slave, Some(&profile)).unwrap();
+        drop(slave);
+        let master = AsyncFd::new(master).unwrap();
+        let mut seen = String::new();
+        read_until(&master, &mut seen, "ready").await;
+        assert!(seen.contains("leader=1 tty=1"), "{seen}");
+        assert!(seen.contains("refused-outside") && !outside.exists(), "the profile is not on: {seen}");
+        write_master(&master, b"hi\n").await.unwrap();
+        read_until(&master, &mut seen, "got:hi").await;
+        let status = timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap();
+        assert_eq!(status.code(), Some(0), "{seen}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
