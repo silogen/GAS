@@ -12,11 +12,13 @@ import { fileURLToPath } from "node:url";
 import {
   assertPlatformReady,
   assertProductionReady,
+  assertSessionSeam,
   brokerProductionGuard,
   isProduction,
   layaResolvable,
   platformGuard,
   productionGuard,
+  sessionSeamReasons,
   verifyCatalogPin,
 } from "./gas_profile.js";
 import { digestFile } from "./policy_digest.js";
@@ -31,13 +33,23 @@ test("Windows refuses to start without a session sandbox; Linux does not need on
   assert.equal(platformGuard({}, "linux").ok, true);
 });
 
+test("production needs one session id for both planes: AXIS_SESSION, and LLM_SESSION unset or equal", () => {
+  const prod = { GAS_PROFILE: "production" };
+  assert.deepEqual(sessionSeamReasons({ ...prod, AXIS_SESSION: "s1" }), []);
+  assert.deepEqual(sessionSeamReasons({ ...prod, AXIS_SESSION: "s1", LLM_SESSION: "s1" }), []);
+  assert.match(sessionSeamReasons({ ...prod, AXIS_SESSION: "s1", LLM_SESSION: "lp-other" })[0], /LLM_SESSION differs from AXIS_SESSION/);
+  assert.match(sessionSeamReasons(prod)[0], /AXIS_SESSION unset/);
+  assert.throws(() => assertSessionSeam({ ...prod, AXIS_SESSION: "s1", LLM_SESSION: "lp-other" }), /GAS_PROFILE=production refused/);
+  assert.deepEqual(sessionSeamReasons({ LLM_SESSION: "lp-other" }), [], "dev keeps the per-plane override");
+});
+
 test("dev profile is a no-op", () => {
   assert.equal(isProduction({}), false);
   assert.equal(productionGuard({}).ok, true);
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, no policy authority, ingress off, missing sandbox or broker", () => {
+test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, missing sandbox or broker", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
     LEMON_CLASSIFY: "off",
@@ -45,7 +57,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
     AXIS_CONSULT_REPLAY: "/tmp/consult.json",
     GATEWAY_APPROVER: "ops",
-    GAS_POLICY_AUTHORITY: "none",
+    GAS_POLICY_ENGINES: "none",
     GAS_INGRESS: "off",
     GAS_LEASE_LIMITS: "off",
   });
@@ -55,11 +67,22 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("AXIS_JEV_REPLAY"));
   assert.ok(g.reasons.includes("AXIS_CONSULT_REPLAY"));
   assert.ok(g.reasons.includes("GATEWAY_APPROVER self-approval"));
-  assert.ok(g.reasons.includes("GAS_POLICY_AUTHORITY=none"));
+  assert.ok(g.reasons.includes("GAS_POLICY_ENGINES=none (production needs defenseclaw,amd)"));
   assert.ok(g.reasons.includes("GAS_INGRESS=off"));
   assert.ok(g.reasons.includes("GAS_LEASE_LIMITS=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
+});
+
+test("production needs both policy engines, however the setting lists them", () => {
+  const reasons = (engines) =>
+    productionGuard({ GAS_PROFILE: "production", ...(engines === undefined ? {} : { GAS_POLICY_ENGINES: engines }) })
+      .reasons.filter((r) => r.startsWith("GAS_POLICY_ENGINES"));
+  assert.deepEqual(reasons(undefined), [], "the default names both");
+  assert.deepEqual(reasons("amd, defenseclaw"), []);
+  assert.deepEqual(reasons("defenseclaw"), ["GAS_POLICY_ENGINES=defenseclaw (production needs defenseclaw,amd)"]);
+  assert.deepEqual(reasons("amd"), ["GAS_POLICY_ENGINES=amd (production needs defenseclaw,amd)"]);
+  assert.deepEqual(reasons("cisco"), ["GAS_POLICY_ENGINES=cisco (production needs defenseclaw,amd)"]);
 });
 
 const CONSULT = { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_TOKEN_FILE: fileURLToPath(import.meta.url) };
@@ -151,4 +174,14 @@ test("assertProductionReady throws a single refused error", () => {
     () => assertProductionReady({ GAS_PROFILE: "production" }),
     /GAS_PROFILE=production refused/,
   );
+});
+
+test("production refuses an outside stdio server it cannot contain, or one that says contain: false", () => {
+  const base = { GAS_PROFILE: "production", AUDIT_DB: "/srv/gw/audit.db" };
+  const servers = (list) => ({ ...base, GAS_MCP_SERVERS: JSON.stringify(list) });
+  const qa = { name: "qa", command: "/opt/mcp/qa/bin/node", read: ["/opt/mcp/qa"] };
+  assert.ok(productionGuard(servers([{ ...qa, contain: false }])).reasons.some((r) => /qa: contain is false/.test(r)));
+  assert.ok(productionGuard(servers([qa])).reasons.some((r) => /qa cannot be contained: .*no launcher/.test(r)));
+  const http = productionGuard(servers([{ name: "docs", url: "https://docs.example/mcp" }]));
+  assert.ok(!http.reasons.some((r) => r.includes("GAS_MCP_SERVERS")), "an HTTP server runs nothing here");
 });

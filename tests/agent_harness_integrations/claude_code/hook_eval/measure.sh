@@ -62,7 +62,7 @@ run() { # MODE N
   local session="measure-$RUN-$mode-$n"
   rm -rf "$d"; mkdir -p "$d/work" "$d/cfg" "$d/home"
   printf 'measured session\n' > "$d/work/README.md"
-  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"%s","AXIS_USER":"measure","GAS_POLICY_AUTHORITY":"amd"}}}}' \
+  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"%s","AXIS_USER":"measure","GAS_POLICY_ENGINES":"amd"}}}}' \
     "$STACK/gateway/tool_plane/server.js" "$AXIS_BIN" "$AXIS_POLICY" "$d/audit.db" "$session" > "$d/mcp.json"
   local hook=log
   if [ "$mode" = off ]; then

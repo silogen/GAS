@@ -8,9 +8,11 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 
+import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
 import { defaultCatalogPath } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
+import { productionOutsideReasons } from "./outside_containment.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 const require = createRequire(import.meta.url);
@@ -123,7 +125,11 @@ export function productionGuard(env = process.env) {
   if (String(env.AXIS_JEV_REPLAY || "").trim()) reasons.push("AXIS_JEV_REPLAY");
   if (String(env.AXIS_CONSULT_REPLAY || "").trim()) reasons.push("AXIS_CONSULT_REPLAY");
   if (String(env.GATEWAY_APPROVER || "").trim()) reasons.push("GATEWAY_APPROVER self-approval");
-  if (String(env.GAS_POLICY_AUTHORITY || "").trim() === "none") reasons.push("GAS_POLICY_AUTHORITY=none");
+  const engines = policyEngines(env).names;
+  if (!DEFAULT_ENGINES.every((n) => engines.includes(n))) {
+    const named = String(env.GAS_POLICY_ENGINES ?? "").trim() || "none";
+    reasons.push(`GAS_POLICY_ENGINES=${named} (production needs ${DEFAULT_ENGINES.join(",")})`);
+  }
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
   if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
@@ -146,6 +152,8 @@ export function productionGuard(env = process.env) {
     reasons.push("GAS_BROKER_SOCKET unset");
   }
   reasons.push(...consultReasons(env));
+  // Every stdio server runs contained (shared/outside_containment.js).
+  reasons.push(...productionOutsideReasons(env));
 
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   const pin = verifyCatalogPin(catalogPath, { required: true });
@@ -165,6 +173,27 @@ export function platformGuard(env = process.env, platform = process.platform) {
     reasons.push("Windows has no host AXIS; set SANDBOX_SOCKET to the session sandbox helper's pipe");
   }
   return { ok: reasons.length === 0, reasons };
+}
+
+/**
+ * The inference plane files its rows under LLM_SESSION, else AXIS_SESSION,
+ * else an id of its own; only an id the tool plane shares correlates the two
+ * planes' rows and turns. Production requires AXIS_SESSION, and an
+ * LLM_SESSION, when set, equal to it. The unified gateway sets both itself.
+ * @returns {string[]}
+ */
+export function sessionSeamReasons(env = process.env) {
+  if (!isProduction(env)) return [];
+  const axis = String(env.AXIS_SESSION || "").trim();
+  const llm = String(env.LLM_SESSION || "").trim();
+  if (!axis) return ["AXIS_SESSION unset: the inference plane would file its rows under a session of its own"];
+  if (llm && llm !== axis) return ["LLM_SESSION differs from AXIS_SESSION: the two planes' rows would not correlate"];
+  return [];
+}
+
+export function assertSessionSeam(env = process.env) {
+  const reasons = sessionSeamReasons(env);
+  if (reasons.length) throw new Error(`GAS_PROFILE=production refused: ${reasons.join("; ")}`);
 }
 
 export function assertPlatformReady(env = process.env, platform = process.platform) {

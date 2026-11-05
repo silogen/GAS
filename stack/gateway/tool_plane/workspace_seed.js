@@ -4,8 +4,8 @@
 
 // A turn's lease starts with its work's files.
 //
-// Every turn mints a child lease under the work-root, and every lease runs in
-// its own directory below the state root. Before the first call of a turn
+// Every turn mints a child lease in its work-root's tree, and every lease runs
+// in its own directory below the state root. Before the first call of a turn
 // lease, that directory is filled with a copy of the work head: the directory
 // of the work's last seeded turn lease or, before the first one, the
 // work-root's own. A head the session sandbox ran is synced back first, and
