@@ -13,6 +13,7 @@ import {
   assertPlatformReady,
   assertProductionReady,
   assertSessionSeam,
+  brokerProductionGuard,
   isProduction,
   layaResolvable,
   platformGuard,
@@ -87,6 +88,34 @@ test("production needs both policy engines, however the setting lists them", () 
 });
 
 const CONSULT = { DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_TOKEN_FILE: fileURLToPath(import.meta.url) };
+const LEDGER = {
+  LEDGER_SIGNER: "tpm",
+  LEDGER_TPM_AUTH_FILE: fileURLToPath(import.meta.url),
+  LEDGER_TPM_PUBKEY_FILE: fileURLToPath(import.meta.url),
+  LEDGER_WITNESS_URL: "https://witness.example:13470",
+  LEDGER_WITNESS_PUBKEY_FILE: fileURLToPath(import.meta.url),
+};
+
+test("the broker needs TPM-signed checkpoints and a witness in production; the gateway, which never opens the ledger, does not", () => {
+  const base = { GAS_PROFILE: "production" };
+  assert.equal(brokerProductionGuard({}).ok, true);
+  const none = brokerProductionGuard(base);
+  assert.ok(none.reasons.includes("LEDGER_SIGNER must be tpm; got unset"));
+  assert.ok(none.reasons.includes("LEDGER_WITNESS_URL unset"));
+  const soft = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_SIGNER: "software" });
+  assert.ok(soft.reasons.includes("LEDGER_SIGNER must be tpm; got software"));
+  const noAuth = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_TPM_AUTH_FILE: "/nonexistent/auth" });
+  assert.ok(noAuth.reasons.includes("LEDGER_TPM_AUTH_FILE missing"));
+  const off = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_CHECKPOINTS: "off" });
+  assert.ok(off.reasons.includes("LEDGER_CHECKPOINTS=off"));
+  const unpinned = brokerProductionGuard({ ...base, ...LEDGER, LEDGER_WITNESS_PUBKEY_FILE: "" });
+  assert.deepEqual(unpinned.reasons, ["LEDGER_WITNESS_PUBKEY_FILE missing"]);
+  assert.equal(brokerProductionGuard({ ...base, ...LEDGER }).ok, true);
+  const user = brokerProductionGuard({ ...base, ...LEDGER, GAS_LAYOUT: "user" });
+  assert.ok(user.reasons.includes("GAS_LAYOUT=user (production runs the installed services)"));
+  const gateway = productionGuard({ ...base, SANDBOX_SOCKET: "/run/s.sock", AXIS_SELECTOR_MODEL: "m", ...CONSULT });
+  assert.equal(gateway.reasons.some((r) => r.startsWith("LEDGER")), false);
+});
 
 test("production requires the DefenseClaw consult in enforce mode, on loopback, with a token file", () => {
   const base = { GAS_PROFILE: "production", SANDBOX_SOCKET: "/run/s.sock", AXIS_SELECTOR_MODEL: "m" };

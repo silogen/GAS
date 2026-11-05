@@ -212,6 +212,10 @@ export class BrokerRemote {
     return Array.isArray(r?.result) ? r.result : [];
   }
 
+  commitPolicyProbe({ session, targets = [] } = {}) {
+    return this.#write("commitPolicyProbe", { args: { session, targets } })?.result ?? { ok: false, reason: "store_unavailable" };
+  }
+
   commitPublishGrant(grant) {
     return this.#write("commitPublishGrant", { grant })?.result ?? { ok: false, reason: "store_unavailable", grant: null };
   }

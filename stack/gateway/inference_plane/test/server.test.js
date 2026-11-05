@@ -93,6 +93,7 @@ async function withProxy({ upstreamHandler, routerHandler, frontierHandler, extr
     // Anthropic->OpenAI local translation (default on) is exercised by its own
     // suite (translate.test.js). Keep it off here so the passthrough asserts hold.
     LEMON_TRANSLATE_LOCAL: "0",
+    GAS_LAYOUT: "user",
     ...extraEnv,
   };
 

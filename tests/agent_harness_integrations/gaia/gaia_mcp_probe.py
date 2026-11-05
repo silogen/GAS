@@ -24,6 +24,7 @@ import sys
 from gaia.mcp.client.mcp_client import MCPClient
 
 CONNECTOR_ENV_KEYS = (
+    "GAS_LAYOUT",
     "AXIS_BIN",
     "AXIS_POLICY",
     "AXIS_SESSION",

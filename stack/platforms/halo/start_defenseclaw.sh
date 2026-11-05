@@ -18,6 +18,8 @@
 #   bash stack/platforms/halo/start_defenseclaw.sh --smoke-judge    # start, time one command with the judge on, stop if it started it
 #   bash stack/platforms/halo/start_defenseclaw.sh --preflight   # create the data directory and check its permissions
 #   bash stack/platforms/halo/start_defenseclaw.sh --check-perms # only check them; changes nothing
+#   bash stack/platforms/halo/start_defenseclaw.sh --write-config  # build the packs and config.yaml; do not start
+#                                       (install_service_accounts.sh, for the gas-policy service)
 #
 # Env: DC_PORT (18970), DC_GUARDRAIL_PORT (DC_PORT+1), DC_RULE_PACK (amd),
 # DC_HILT (true), DEFENSECLAW_HOME ($HALO_TOOLS/defenseclaw).
@@ -170,36 +172,15 @@ build_packs(){
   echo "$digest"
 }
 
-case "${1:-}" in
-  --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
-  --preflight) preflight; exit $? ;;
-  --check-perms) check_perms; exit $? ;;
-esac
-
-[ -x "$BIN" ] || { echo "defenseclaw-gateway not installed; run ./install.sh" >&2; exit 2; }
-preflight || exit 2
-[ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
-chmod 600 "$TOKEN_FILE"
-
-started=0
-if pid="$(running_pid)"; then
-  echo "defenseclaw already running (pid $pid)"
-  running_port="$(awk '/^  api_port:/{print $2}' "$DEFENSECLAW_HOME/config.yaml" 2>/dev/null)"
-  if [ -n "$running_port" ] && [ "$running_port" != "$DC_PORT" ]; then
-    echo "it listens on $running_port, not DC_PORT=$DC_PORT: stop it first (--stop) or set DC_PORT=$running_port" >&2
-    exit 2
-  fi
-else
-  for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
-    ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
-  done
-  digest="$(build_packs)" || exit 2
+write_config(){
+  local digest strategy prompt_yaml judge_yaml
+  digest="$(build_packs)" || return 2
   strategy=regex_only
   prompt_yaml=""
   judge_yaml=""
   if [ "$DC_JUDGE" = on ]; then
     [ -n "$DC_JUDGE_MODEL" ] || DC_JUDGE_MODEL="$(lemonade_model)"
-    [ -n "$DC_JUDGE_MODEL" ] || { echo "DC_JUDGE=on needs DC_JUDGE_MODEL, or a model loaded in Lemonade ($DC_JUDGE_BASE_URL/v1/health)" >&2; exit 2; }
+    [ -n "$DC_JUDGE_MODEL" ] || { echo "DC_JUDGE=on needs DC_JUDGE_MODEL, or a model loaded in Lemonade ($DC_JUDGE_BASE_URL/v1/health)" >&2; return 2; }
     strategy=regex_judge
     prompt_yaml="  detection_strategy_prompt: ${DC_JUDGE_PROMPT:-regex_only}"
     judge_yaml="  judge:
@@ -238,6 +219,35 @@ gateway:
   api_bind: 127.0.0.1
   api_port: $DC_PORT
 EOF
+}
+
+case "${1:-}" in
+  --stop) stop; echo "defenseclaw stopped"; exit 0 ;;
+  --preflight) preflight; exit $? ;;
+  --check-perms) check_perms; exit $? ;;
+  --write-config)
+    [ -x "$BIN" ] || { echo "defenseclaw-gateway not installed at $BIN" >&2; exit 2; }
+    preflight && write_config; exit $? ;;
+esac
+
+[ -x "$BIN" ] || { echo "defenseclaw-gateway not installed; run ./install.sh" >&2; exit 2; }
+preflight || exit 2
+[ -s "$TOKEN_FILE" ] || python3 -c 'import secrets; print(secrets.token_hex(32))' > "$TOKEN_FILE"
+chmod 600 "$TOKEN_FILE"
+
+started=0
+if pid="$(running_pid)"; then
+  echo "defenseclaw already running (pid $pid)"
+  running_port="$(awk '/^  api_port:/{print $2}' "$DEFENSECLAW_HOME/config.yaml" 2>/dev/null)"
+  if [ -n "$running_port" ] && [ "$running_port" != "$DC_PORT" ]; then
+    echo "it listens on $running_port, not DC_PORT=$DC_PORT: stop it first (--stop) or set DC_PORT=$running_port" >&2
+    exit 2
+  fi
+else
+  for p in "$DC_PORT" "$DC_GUARDRAIL_PORT"; do
+    ss -ltn 2>/dev/null | grep -q ":$p " && { echo "port $p is in use; set DC_PORT / DC_GUARDRAIL_PORT" >&2; exit 2; }
+  done
+  write_config || exit 2
   # Lemonade takes no key; DefenseClaw's OpenAI provider wants one set.
   DEFENSECLAW_GATEWAY_TOKEN="$(cat "$TOKEN_FILE")" HOME="$DEFENSECLAW_HOME/home" \
     DEFENSECLAW_LLM_KEY="${DEFENSECLAW_LLM_KEY:-lemonade}" \

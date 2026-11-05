@@ -25,6 +25,7 @@
 # Do NOT type: export ATTESTATION_CHOKEPOINT=verified
 
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/.." && pwd)"
@@ -67,7 +68,7 @@ SESSION="eval-gating-$$-$(date +%s)"
 cat > "$MCP_JSON" <<EOF
 { "mcpServers": { "axis": { "command": "node", "args": ["$SERVER"],
   "env": { "AXIS_BIN": "$AXIS_BIN", "AXIS_POLICY": "$AXIS_POLICY",
-    "AUDIT_DB": "$GATING_AUDIT", "AXIS_SESSION": "$SESSION",
+    "AUDIT_DB": "$GATING_AUDIT", "AXIS_SESSION": "$SESSION", "GAS_LAYOUT": "user",
     "AXIS_TENANT": "client-deskside", "AXIS_USER": "${USER:-amd}" } } } }
 EOF
 

@@ -24,13 +24,19 @@
 //
 // Requests are answered one at a time on one thread, so a redeem and the
 // admit or revoke it depends on never interleave.
+//
+// As the ledger's only writer it also runs the ledger's checks
+// (shared/ledger_checkpoint.js startLedgerChecks): STATE against the
+// authority log at start, and the signed checkpoints and their witness
+// (LEDGER_* in this process's env). It serves once those checks pass.
 
 import net from "node:net";
 import { chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 import { isMainThread } from "node:worker_threads";
 
 import { capMintToEnvelope } from "../shared/catalog_admit.js";
-import { isProduction } from "../shared/gas_profile.js";
+import { brokerProductionGuard, isProduction } from "../shared/gas_profile.js";
+import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
 import { envFlag } from "../gateway/tool_plane/disposition.js";
@@ -100,8 +106,30 @@ export async function startBroker({
 } = {}) {
   if (!dbPath) throw new Error("broker: no ledger path");
   if (!gatewaySocket) throw new Error("broker: no gateway socket");
+  const production = isProduction(env);
+  const guard = brokerProductionGuard(env);
+  if (!guard.ok) throw new Error(`broker: GAS_PROFILE=production refused: ${guard.reasons.join("; ")}`);
   const sink = new SqliteSink({ dbPath });
   if (!sink.ok()) throw new Error(`broker: ledger ${dbPath}: ${sink.health().lastError}`);
+  let ledger;
+  try {
+    ledger = startLedgerChecks({
+      sink,
+      env,
+      log: (m) => log(`ledger: ${m}`),
+      emit: (event, fields) => sink.emit({ event, time: Date.now() / 1000, ...fields }),
+      production,
+    });
+    // In production a rollback, fork or rewrite found at start is fatal.
+    await ledger.ready.catch((e) => {
+      if (production) throw e;
+      log(`ledger: ${e.message || e}`);
+    });
+  } catch (e) {
+    await ledger?.checkpointer?.halt();
+    await sink.close();
+    throw new Error(`broker: ${e.message || e}`);
+  }
   // AXIS_CATALOG_LEASE_MAP lets a test name catalog children; production mints its own ids.
   const gatewayLeaseIds = !isProduction(env);
 
@@ -197,6 +225,15 @@ export async function startBroker({
       };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
+    // The start gate's probe receipts; the policies are this process's own.
+    commitPolicyProbe: ({ args = {} }) => ({
+      ok: true,
+      result: writers.commitPolicyProbe(sink, {
+        session: str(args.session),
+        targets: Array.isArray(args.targets) ? args.targets : [],
+        env,
+      }),
+    }),
     commitPublishExport: ({ row }) => {
       // The export is the output of an admitted run of the writer lease.
       const handle = sink.receiptHandle(str(row?.command_id));
@@ -303,16 +340,20 @@ export async function startBroker({
   await serve(gatewaySocket, gatewayGid, gateway, GATEWAY_OPS, "gateway");
   await serve(helperSocket, helperGid, helper, HELPER_OPS, "helper");
   await serve(proxySocket, proxyGid, proxy, PROXY_OPS, "proxy");
+  const h = ledger.checkpointer?.health();
   log(
     `broker listening: ledger=${dbPath} gateway=${gatewaySocket} helper=${helperSocket ?? "-"} ` +
-      `proxy=${proxySocket ?? "-"} receipt_ttl=${receiptTtlS}s`,
+      `proxy=${proxySocket ?? "-"} receipt_ttl=${receiptTtlS}s` +
+      (h ? ` checkpoint=${h.last_seq} witnessed=${h.witnessed_seq} key=${h.key_id}` : " checkpoints=off"),
   );
 
   return {
     sink,
+    checkpointer: ledger.checkpointer,
     close: async () => {
       for (const c of conns) c.destroy();
       await Promise.all(servers.map((s) => new Promise((done) => s.close(() => done()))));
+      await ledger.checkpointer?.stop("stop");
       if (process.platform !== "win32") {
         for (const path of [gatewaySocket, helperSocket, proxySocket]) {
           try {

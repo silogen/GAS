@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
 import { defaultCatalogPath } from "./catalog.js";
+import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
@@ -80,6 +81,22 @@ function loopbackHost(url) {
   }
 }
 
+/** The ledger is checkpointed with the TPM key and witnessed off the desk. */
+function ledgerReasons(env) {
+  const reasons = [];
+  if (String(env.LEDGER_CHECKPOINTS || "").trim() === "off") reasons.push("LEDGER_CHECKPOINTS=off");
+  const signer = String(env.LEDGER_SIGNER || "").trim();
+  if (signer !== "tpm") {
+    reasons.push(`LEDGER_SIGNER must be tpm; got ${signer || "unset"}`);
+  } else {
+    if (!existsSync(String(env.LEDGER_TPM_AUTH_FILE || ""))) reasons.push("LEDGER_TPM_AUTH_FILE missing");
+    if (!existsSync(String(env.LEDGER_TPM_PUBKEY_FILE || ""))) reasons.push("LEDGER_TPM_PUBKEY_FILE missing");
+  }
+  if (!/^https?:\/\/.+/.test(String(env.LEDGER_WITNESS_URL || "").trim())) reasons.push("LEDGER_WITNESS_URL unset");
+  if (!existsSync(String(env.LEDGER_WITNESS_PUBKEY_FILE || ""))) reasons.push("LEDGER_WITNESS_PUBKEY_FILE missing");
+  return reasons;
+}
+
 /** Every turn's prompt is inspected by DefenseClaw on this box before admit. */
 function consultReasons(env) {
   const reasons = [];
@@ -117,6 +134,7 @@ export function productionGuard(env = process.env) {
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
   if (String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") reasons.push("GATEWAY_MODEL_AUTH=off");
+  if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
 
   const live = liveJev(env);
   if (mode === "laya") {
@@ -190,4 +208,16 @@ export function assertProductionReady(env = process.env) {
   const g = productionGuard(env);
   if (g.ok) return g;
   throw new Error(`GAS_PROFILE=production refused: ${g.reasons.join("; ")}`);
+}
+
+/**
+ * The broker is the ledger's only writer, so the ledger's checkpoints and
+ * witness are its production requirements, not the gateway's.
+ * @returns {{ ok: boolean, reasons: string[] }}
+ */
+export function brokerProductionGuard(env = process.env) {
+  if (!isProduction(env)) return { ok: true, reasons: [] };
+  const reasons = ledgerReasons(env);
+  if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
+  return { ok: reasons.length === 0, reasons };
 }

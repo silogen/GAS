@@ -15,6 +15,7 @@ import {
   LEASE_OP,
   LEASE_STATE,
   walkForPublish,
+  migrateLeaseAuthority,
 } from "../../../shared/lease_authority.js";
 
 async function withStore(fn, opts = {}) {
@@ -154,16 +155,37 @@ test("campaign_id is the root, written at mint, inherited by children, never upd
   });
 });
 
-test("mint under a drifted parent campaign_id is campaign_drift, not inherited", async () => {
+test("a parent campaign_id edited outside the broker is state_mismatch, not inherited", async () => {
   await withStore((store, db) => {
     mint(store, "L1");
     mint(store, "L2", "L1");
     db.prepare("UPDATE leases SET campaign_id = 'L-LIE' WHERE lease_id = 'L2'").run();
     const child = mint(store, "L3", "L2");
     assert.equal(child.ok, false);
-    assert.equal(child.code, LEASE_CODE.campaign_drift);
+    assert.equal(child.code, LEASE_CODE.state_mismatch);
     assert.equal(store.get("L3"), null);
   });
+});
+
+test("mint under a parent whose campaign_id drifted before the log started is campaign_drift", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lease-auth-"));
+  const db = new Database(join(dir, "audit.db"));
+  try {
+    migrateLeaseAuthority(db);
+    const add = db.prepare(
+      "INSERT INTO leases (lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state) VALUES (?, ?, ?, 1, ?, 'ACTIVE')",
+    );
+    add.run("L1", null, "L1", 1);
+    add.run("L2", "L1", "L-LIE", 2);
+    const store = new LeaseAuthority(db);
+    const child = mint(store, "L3", "L2");
+    assert.equal(child.ok, false);
+    assert.equal(child.code, LEASE_CODE.campaign_drift);
+    assert.equal(store.get("L3"), null);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("mint replay of the same command_id does not conflict", async () => {
@@ -560,9 +582,11 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
   const dir = await mkdtemp(join(tmpdir(), "lease-legacy-"));
   const db = new Database(join(dir, "audit.db"));
   try {
+    mint(new LeaseAuthority(db, { clock: () => now, ttlSec: 10 }), "Llegacy");
+    // A ledger from before expiry and the authority log, adopted as it stands.
+    db.exec(`DELETE FROM authority_log; DELETE FROM ledger_meta WHERE key = 'l4_started';
+             UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'`);
     const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
-    mint(store, "Llegacy");
-    db.prepare("UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'").run();
     assert.equal(store.get("Llegacy").expiry, null);
     now = 10_000;
     store.touchRootExpiry("Llegacy");
@@ -572,6 +596,7 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
     now = 10_011;
     const late = store.evaluateExpiry("Llegacy");
     assert.equal(late.state, LEASE_STATE.EXPIRED);
+    assert.equal(store.integrityReport().ok, true);
   } finally {
     db.close();
     await rm(dir, { recursive: true, force: true });
