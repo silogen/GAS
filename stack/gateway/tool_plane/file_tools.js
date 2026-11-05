@@ -22,9 +22,11 @@
 // environment variables, no site packages, nothing on sys.path from the
 // workspace) with the call's arguments as one base64 operand. Nothing the
 // model sends is ever shell syntax, so what runs is the call that was judged.
-// The program refuses a path inside the workspace that a symlink leads out
-// of, so the path judged is the path touched. AXIS still decides what the
-// call can reach.
+// Inside the workspace the program follows no symlink (it opens each
+// directory through the one before it), glob and grep skip them, and write
+// and edit change a file with one link only, so the path judged is the file
+// touched. AXIS still decides what the call can reach. grep and glob stop
+// after SEARCH_SECONDS with what they have found.
 //
 // What comes back is text only. A file with a NUL byte is refused as binary,
 // so no image reaches the model past the ingress screen, which reads text.
@@ -82,6 +84,8 @@ import errno
 import json
 import os
 import re
+import signal
+import stat
 import sys
 import zlib
 
@@ -97,11 +101,44 @@ DIFF_BYTES = 8 << 20
 DIFF_LINES = 20000
 DIFF_CONTEXT = 3
 HUNK = re.compile(r"@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@")
+SEARCH_SECONDS = 30
+NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 CWD = os.getcwd()
 
 
 class Refused(Exception):
     pass
+
+
+class Late(Exception):
+    pass
+
+
+class Deadline:
+    """At most SEARCH_SECONDS for one search: a pattern that backtracks (a nested
+    repeat such as (a+)+) can run for minutes on one line. What was found by then
+    is kept, and hit says the search stopped."""
+
+    def __init__(self):
+        self.hit = False
+        self.searching = False
+
+    def __enter__(self):
+        signal.signal(signal.SIGALRM, self.late)
+        self.searching = True
+        signal.setitimer(signal.ITIMER_REAL, SEARCH_SECONDS)
+        return self
+
+    def late(self, signum, frame):
+        if self.searching:
+            self.searching = False
+            self.hit = True
+            raise Late()
+
+    def __exit__(self, kind, value, tb):
+        self.searching = False
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        return kind is Late
 
 
 def emit(text, stream):
@@ -119,19 +156,129 @@ def shown(path):
 
 
 def target(raw):
-    given = os.path.normpath(os.path.join(CWD, raw))
-    if inside(given, CWD):
-        real = os.path.realpath(given)
-        if not inside(real, CWD):
-            raise Refused("%s leads out of the workspace through a symlink, to %s: name that path instead" % (raw, real))
-    return given
+    return os.path.normpath(os.path.join(CWD, raw))
+
+
+def link_refusal(path):
+    """Why path is refused when a symlink below the workspace is on its way, or None.
+    The policy authority and the ledger see the path named, so the file touched
+    has to be that path, not one a link leads to."""
+    probe = CWD
+    for part in os.path.relpath(path, CWD).split("/"):
+        probe = os.path.join(probe, part)
+        if os.path.islink(probe):
+            real = os.path.realpath(path)
+            if not inside(real, CWD):
+                return "%s leads out of the workspace through a symlink, to %s: name that path instead" % (shown(path), real)
+            if probe == path:
+                return "%s is a symlink, to %s: the file tools follow none in the workspace, so name that path instead" % (shown(path), shown(real))
+            return "%s goes through a symlink, %s, to %s: the file tools follow none in the workspace, so name that path instead" % (shown(path), shown(probe), shown(real))
+    return None
+
+
+def failed(e, path):
+    """What to raise for e, met on the way to path: a refusal when a symlink or a
+    directory is why, else e naming the whole path."""
+    if e.errno in (errno.ELOOP, errno.ENOTDIR) and inside(path, CWD):
+        why = link_refusal(path)
+        if why:
+            return Refused(why)
+    if e.errno == errno.EISDIR:
+        return Refused("%s is a directory" % shown(path))
+    e.filename = path
+    return e
+
+
+def reach(path, create):
+    """An open descriptor of the directory path is in, and its last name: each
+    directory below the workspace opened through the one before it, none through
+    a symlink, and made on the way when create is set."""
+    *dirs, leaf = os.path.relpath(path, CWD).split("/")
+    fd = os.open(CWD, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in dirs:
+            if create:
+                try:
+                    os.mkdir(part, 0o777, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            step = os.open(part, NOFOLLOW_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = step
+    except OSError as e:
+        os.close(fd)
+        raise failed(e, path)
+    return fd, leaf
+
+
+def opened(path, flags):
+    """A descriptor of path. Below the workspace no symlink is followed, the last
+    name included; a path outside it is opened as named, and AXIS decides what it
+    reaches."""
+    if not inside(path, CWD) or path == CWD:
+        try:
+            return os.open(path, flags)
+        except OSError as e:
+            raise failed(e, path)
+    fd, leaf = reach(path, False)
+    try:
+        return os.open(leaf, flags | os.O_NOFOLLOW, dir_fd=fd)
+    except OSError as e:
+        raise failed(e, path)
+    finally:
+        os.close(fd)
+
+
+def opened_for_write(path):
+    """A descriptor of path for reading and writing, and whether it was made now,
+    with its directories made on the way; as opened() for what is followed."""
+    if not inside(path, CWD) or path == CWD:
+        parent = os.path.dirname(path)
+        if not os.path.isdir(parent):
+            os.makedirs(parent)
+        try:
+            try:
+                return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True
+            except FileExistsError:
+                return os.open(path, os.O_RDWR | os.O_NONBLOCK), False
+        except OSError as e:
+            raise failed(e, path)
+    fd, leaf = reach(path, True)
+    try:
+        try:
+            return os.open(leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd), True
+        except FileExistsError:
+            return os.open(leaf, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd), False
+    except OSError as e:
+        raise failed(e, path)
+    finally:
+        os.close(fd)
+
+
+def one_link(st, path):
+    """Inside the workspace, write and edit change a regular file with one link
+    only: a write through a hard link changes the file under every name it has."""
+    if not inside(path, CWD):
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused("%s is not a regular file" % shown(path))
+    if st.st_nlink > 1:
+        raise Refused("%s has %d hard links: a write through one changes the file under all of them, so the file tools change a file with one link only" % (shown(path), st.st_nlink))
 
 
 def encode(text):
-    try:
-        return text.encode("utf-8", "surrogateescape")
-    except UnicodeEncodeError:
-        return text.encode("utf-8", "replace")
+    return text.encode("utf-8", "surrogateescape")
+
+
+def text_only(args):
+    """A lone surrogate is not text, and would be written as other bytes than the
+    digest the ledger keeps of the call describes."""
+    for key, value in args.items():
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise Refused("%s holds a lone surrogate, which is not text: the file tools take text only" % key)
 
 
 class Lines:
@@ -155,14 +302,17 @@ class Lines:
 def op_read(a):
     path = target(a["file_path"])
     name = shown(path)
-    if os.path.isdir(path):
-        raise Refused("%s is a directory: use glob to list it" % name)
+    fd = opened(path, os.O_RDONLY | os.O_NONBLOCK)
+    st = os.fstat(fd)
+    if stat.S_ISDIR(st.st_mode) or (inside(path, CWD) and not stat.S_ISREG(st.st_mode)):
+        os.close(fd)
+        raise Refused("%s is a directory: use glob to list it" % name if stat.S_ISDIR(st.st_mode) else "%s is not a regular file" % name)
     start = a.get("offset") or 1
     count = a.get("limit") or READ_LINES
     out = Lines()
     seen = 0
     resume = None
-    with open(path, "rb") as f:
+    with os.fdopen(fd, "rb") as f:
         if b"\0" in f.read(HEAD_BYTES):
             raise Refused("%s is not a text file: read returns text only" % name)
         f.seek(0)
@@ -193,12 +343,13 @@ def op_read(a):
     return text
 
 
-def held(path, name):
-    if not os.path.isfile(path):
+def held(f, st, name):
+    """What f held before a write, for the diff, or why there is none."""
+    if not stat.S_ISREG(st.st_mode):
         return "%s is not a regular file" % name
     try:
-        with open(path, "rb") as f:
-            return f.read(DIFF_BYTES + 1)
+        f.seek(0)
+        return f.read(DIFF_BYTES + 1)
     except OSError:
         return "%s could not be read" % name
 
@@ -266,18 +417,18 @@ def changed(summary, name, before, after, created=False):
 def op_write(a):
     path = target(a["file_path"])
     name = shown(path)
-    if os.path.isdir(path):
-        raise Refused("%s is a directory" % name)
-    existed = os.path.lexists(path)
-    before = held(path, name) if existed else b""
-    parent = os.path.dirname(path)
-    if not os.path.isdir(parent):
-        os.makedirs(parent)
-    data = encode(a["content"])
-    with open(path, "wb") as f:
+    data = a["content"].encode("utf-8")
+    fd, created = opened_for_write(path)
+    with os.fdopen(fd, "r+b") as f:
+        st = os.fstat(fd)
+        one_link(st, path)
+        before = b"" if created else held(f, st, name)
+        if stat.S_ISREG(st.st_mode):
+            f.seek(0)
+            f.truncate()
         f.write(data)
-    summary = "%s %s (%d bytes)." % ("Replaced" if existed else "Created", name, len(data))
-    return changed(summary, name, before, data, created=not existed)
+    summary = "%s %s (%d bytes)." % ("Created" if created else "Replaced", name, len(data))
+    return changed(summary, name, before, data, created=created)
 
 
 def op_edit(a):
@@ -287,25 +438,25 @@ def op_edit(a):
     new = a["new_string"]
     if not old or old == new:
         raise Refused("old_string must be non-empty and differ from new_string")
-    if os.path.isdir(path):
-        raise Refused("%s is a directory" % name)
-    with open(path, "rb") as f:
+    with os.fdopen(opened(path, os.O_RDWR | os.O_NONBLOCK), "r+b") as f:
+        one_link(os.fstat(f.fileno()), path)
         data = f.read()
-    if b"\0" in data:
-        raise Refused("%s is not a text file: edit changes text only" % name)
-    text = data.decode("utf-8", "surrogateescape")
-    found = text.count(old)
-    if found == 0 and "\r\n" in text and "\n" in old and "\r\n" not in old:
-        old = old.replace("\n", "\r\n")
-        new = new.replace("\n", "\r\n")
+        if b"\0" in data:
+            raise Refused("%s is not a text file: edit changes text only" % name)
+        text = data.decode("utf-8", "surrogateescape")
         found = text.count(old)
-    if found == 0:
-        raise Refused("old_string does not occur in %s" % name)
-    if found > 1 and not a.get("replace_all"):
-        raise Refused("old_string occurs %d times in %s: add context to make it unique, or set replace_all" % (found, name))
-    done = found if a.get("replace_all") else 1
-    after = encode(text.replace(old, new, done))
-    with open(path, "wb") as f:
+        if found == 0 and "\r\n" in text and "\n" in old and "\r\n" not in old:
+            old = old.replace("\n", "\r\n")
+            new = new.replace("\n", "\r\n")
+            found = text.count(old)
+        if found == 0:
+            raise Refused("old_string does not occur in %s" % name)
+        if found > 1 and not a.get("replace_all"):
+            raise Refused("old_string occurs %d times in %s: add context to make it unique, or set replace_all" % (found, name))
+        done = found if a.get("replace_all") else 1
+        after = encode(text.replace(old, new, done))
+        f.seek(0)
+        f.truncate()
         f.write(after)
     return changed("Edited %s: %d replacement%s." % (name, done, "" if done == 1 else "s"), name, data, after)
 
@@ -385,38 +536,90 @@ def glob_regex(pattern):
         raise Refused("%s is not a glob this tool can read: %s" % (pattern, e))
 
 
-def walk(base, hidden, stopped):
+def walk(fd, base, hidden, stopped):
+    """Each regular file under the directory open as fd (at base): its path, its
+    stat, and the open directory and name to read it by. os.fwalk opens each
+    directory through the one before it and checks it is the one it listed, so
+    no symlink is followed; none is listed either."""
     visited = 0
-    for root, dirs, files in os.walk(base):
+    for root, dirs, files, rootfd in os.fwalk(".", dir_fd=fd):
         dirs[:] = sorted(d for d in dirs if d != ".git" and (hidden or not d.startswith(".")))
         for name in sorted(files):
             if not hidden and name.startswith("."):
+                continue
+            try:
+                st = os.stat(name, dir_fd=rootfd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             visited += 1
             if visited > VISIT_MAX:
                 stopped.append(True)
                 return
-            yield os.path.join(root, name)
+            yield os.path.normpath(os.path.join(base, root, name)), st, rootfd, name
 
 
-def newest_first(paths):
-    def mtime(path):
+def newest_first(found):
+    return [path for path, mtime in sorted(found, key=lambda pm: (-pm[1], pm[0]))]
+
+
+def contents(fd, name):
+    """The bytes of the regular file name in the directory open as fd, opened with
+    no symlink followed (with no name, the file fd itself), or None when it is not
+    one, is larger than grep reads, or cannot be read."""
+    try:
+        own = name is not None
+        if own:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
-            return os.lstat(path).st_mtime
-        except OSError:
-            return 0
-    return sorted(paths, key=lambda path: (-mtime(path), path))
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks = []
+            size = 0
+            while size <= GREP_FILE_BYTES:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+                size += len(chunk)
+            return None
+        finally:
+            if own:
+                os.close(fd)
+    except OSError:
+        return None
+
+
+def searched(base, what):
+    """The directory or file a search starts at, open, with its stat."""
+    fd = opened(base, os.O_RDONLY | os.O_NONBLOCK)
+    st = os.fstat(fd)
+    if not (stat.S_ISDIR(st.st_mode) or (what == "grep" and stat.S_ISREG(st.st_mode))):
+        os.close(fd)
+        raise Refused("%s is not a directory" % shown(base))
+    return fd, st
+
+
+STOPPED_LATE = "[stopped after %d s: simplify the pattern or narrow the path]\n" % SEARCH_SECONDS
 
 
 def op_glob(a):
     pattern = a["pattern"]
     base = target(a.get("path") or ".")
-    if not os.path.isdir(base):
-        raise Refused("%s is not a directory" % shown(base))
-    rx = glob_regex(pattern)
-    hidden = pattern.startswith(".") or "/." in pattern
+    fd, _ = searched(base, "glob")
     stopped = []
-    hits = [path for path in walk(base, hidden, stopped) if rx.match(os.path.relpath(path, base))]
+    hits = []
+    try:
+        rx = glob_regex(pattern)
+        hidden = pattern.startswith(".") or "/." in pattern
+        with Deadline() as deadline:
+            for path, st, _, _ in walk(fd, base, hidden, stopped):
+                if rx.match(os.path.relpath(path, base)):
+                    hits.append((path, st.st_mtime))
+    finally:
+        os.close(fd)
     out = Lines()
     for path in newest_first(hits)[:LIST_MAX]:
         if not out.add(shown(path)):
@@ -426,6 +629,8 @@ def op_glob(a):
         text += "[%d more files: narrow the pattern or the path]\n" % (len(hits) - len(out.parts))
     if stopped:
         text += "[stopped after %d files: narrow the path]\n" % VISIT_MAX
+    if deadline.hit:
+        text += STOPPED_LATE
     return text
 
 
@@ -441,62 +646,56 @@ def op_grep(a):
     head = a.get("head_limit") or 0
     only = glob_regex(a["glob"]) if a.get("glob") else None
     by_path = only is not None and "/" in a["glob"]
+    fd, st = searched(base, "grep")
     stopped = []
-    if os.path.isfile(base):
-        files = [base]
-    elif os.path.isdir(base):
-        files = walk(base, False, stopped)
-    else:
-        raise Refused("%s does not exist" % shown(base))
     out = Lines()
     listed = []
-    for path in files:
-        if only is not None:
-            key = os.path.relpath(path, base) if by_path and path != base else os.path.basename(path)
-            if not only.match(key):
-                continue
-        if path != base and os.path.islink(path) and inside(path, CWD) and not inside(os.path.realpath(path), CWD):
-            continue
-        try:
-            if os.path.getsize(path) > GREP_FILE_BYTES:
-                continue
-            with open(path, "rb") as f:
-                data = f.read()
-        except OSError:
-            continue
-        if b"\0" in data[:HEAD_BYTES]:
-            continue
-        lines = data.decode("utf-8", "replace").split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()
-        hits = [i for i, line in enumerate(lines) if rx.search(line)]
-        if not hits:
-            continue
-        name = shown(path)
-        if mode == "files_with_matches":
-            listed.append(path)
-            continue
-        if mode == "count":
-            out.add("%s:%d" % (name, len(hits)))
-        else:
-            if around and out.parts:
-                out.add("--")
-            marked = set(hits)
-            keep = sorted(set(k for i in hits for k in range(max(0, i - around), min(len(lines), i + around + 1))))
-            previous = None
-            for k in keep:
-                if previous is not None and k != previous + 1:
-                    out.add("--")
-                line = lines[k].rstrip("\r")
-                if len(line) > MATCH_CHARS:
-                    line = line[:MATCH_CHARS] + " [line truncated]"
-                mark = ":" if k in marked else "-"
-                out.add("%s%s%d%s%s" % (name, mark, k + 1, mark, line) if numbered else "%s%s%s" % (name, mark, line))
-                previous = k
-                if head and len(out.parts) >= head:
+    try:
+        files = [(base, st, fd, None)] if stat.S_ISREG(st.st_mode) else walk(fd, base, False, stopped)
+        with Deadline() as deadline:
+            for path, st, dirfd, filename in files:
+                if only is not None:
+                    key = os.path.relpath(path, base) if by_path and path != base else os.path.basename(path)
+                    if not only.match(key):
+                        continue
+                if st.st_size > GREP_FILE_BYTES:
+                    continue
+                data = contents(dirfd, filename)
+                if data is None or b"\0" in data[:HEAD_BYTES]:
+                    continue
+                lines = data.decode("utf-8", "replace").split("\n")
+                if lines and lines[-1] == "":
+                    lines.pop()
+                hits = [i for i, line in enumerate(lines) if rx.search(line)]
+                if not hits:
+                    continue
+                name = shown(path)
+                if mode == "files_with_matches":
+                    listed.append((path, st.st_mtime))
+                    continue
+                if mode == "count":
+                    out.add("%s:%d" % (name, len(hits)))
+                else:
+                    if around and out.parts:
+                        out.add("--")
+                    marked = set(hits)
+                    keep = sorted(set(k for i in hits for k in range(max(0, i - around), min(len(lines), i + around + 1))))
+                    previous = None
+                    for k in keep:
+                        if previous is not None and k != previous + 1:
+                            out.add("--")
+                        line = lines[k].rstrip("\r")
+                        if len(line) > MATCH_CHARS:
+                            line = line[:MATCH_CHARS] + " [line truncated]"
+                        mark = ":" if k in marked else "-"
+                        out.add("%s%s%d%s%s" % (name, mark, k + 1, mark, line) if numbered else "%s%s%s" % (name, mark, line))
+                        previous = k
+                        if head and len(out.parts) >= head:
+                            break
+                if out.full or (head and len(out.parts) >= head):
                     break
-        if out.full or (head and len(out.parts) >= head):
-            break
+    finally:
+        os.close(fd)
     for path in newest_first(listed)[:head or None]:
         out.add(shown(path))
     text = out.text() or "No matches.\n"
@@ -504,6 +703,8 @@ def op_grep(a):
         text += "[output truncated: narrow the search, or set head_limit]\n"
     if stopped:
         text += "[stopped after %d files: narrow the path]\n" % VISIT_MAX
+    if deadline.hit:
+        text += STOPPED_LATE
     return text
 
 
@@ -520,6 +721,7 @@ def main():
         emit("unreadable file tool call\n", sys.stderr)
         return 2
     try:
+        text_only(args)
         emit(op(args), sys.stdout)
         return 0
     except Refused as e:
@@ -651,6 +853,9 @@ function checkArgs(name, raw) {
   for (const key of KEYS[name]) {
     const value = raw?.[key];
     if (value === undefined || value === null) continue;
+    // A lone surrogate is not text: the ledger's digest of the call would
+    // describe other bytes than the program writes.
+    if (typeof value === "string" && !value.isWellFormed()) return `${key} holds a lone surrogate, which is not text: the file tools take text only`;
     if (SCALARS.has(key)) {
       if (typeof value !== "string" || !value.trim()) return `${key} must be a non-empty string`;
       if (Buffer.byteLength(value, "utf8") > SCALAR_MAX_BYTES) return `${key} is longer than ${SCALAR_MAX_BYTES} bytes`;
