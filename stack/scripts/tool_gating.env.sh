@@ -49,6 +49,10 @@ AXIS_HARNESS_BOOKKEEPING="TodoWrite"
 AXIS_HARNESS_PLANNING="TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"
 # shellcheck disable=SC2034
 AXIS_PLANNING_GATEWAY_TOOLS="mcp__axis__submit_plan,mcp__axis__ask_user"
+# The registry hop's tool (GAS_REGISTRY_HOP=on, the gateway's setting): the
+# gateway installs packages; the harness only asks.
+# shellcheck disable=SC2034
+AXIS_REGISTRY_GATEWAY_TOOLS="mcp__axis__install_packages"
 
 # Whether this launch plans through GAS.
 axis_planning_on() {
@@ -78,6 +82,7 @@ axis_harness_tools() {
   esac
   add="$AXIS_HARNESS_TOOLS"
   axis_planning_on && add="$add,$AXIS_PLANNING_GATEWAY_TOOLS"
+  [ "${GAS_REGISTRY_HOP:-off}" = on ] && add="$add,$AXIS_REGISTRY_GATEWAY_TOOLS"
   local t
   for t in ${add//,/ }; do
     case ",$AXIS_ALLOWED_TOOLS," in

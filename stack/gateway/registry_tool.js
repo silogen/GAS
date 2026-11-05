@@ -1,0 +1,232 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The gateway's side of the registry hop (GAS_REGISTRY_HOP=on): the
+// install_packages tool. What it may fetch comes from the registry claim on
+// one of this turn's leases (a tainted session's is narrowed to the work's
+// pinned lockfile); what it changes is the turn's own lease, the one seeded
+// with the work's files, where the model's other calls run. It hands
+// shared/registry/hop.js what it needs from the gateway: the sandbox's
+// interpreter (a probe run), the work's pinned lockfile, the policy
+// authority's verdict, the approver, a durable receipt before anything is
+// fetched, the turn lease's inbox, the install as a run under the turn lease,
+// and the ledger.
+
+import { randomUUID } from "node:crypto";
+import { join, parse as parsePath, resolve } from "node:path";
+
+import { isLockfileOnly } from "../shared/ingress.js";
+import { LEASE_STATE } from "../shared/lease_authority.js";
+import { openRepository, pinPath, readPin } from "../shared/project_memory.js";
+import { createRegistryFetcher } from "../shared/registry/fetch.js";
+import { FACTS_COMMAND, parseFacts, runRegistryHop } from "../shared/registry/hop.js";
+import { createIndexClient } from "../shared/registry/index_client.js";
+import { createQuarantine } from "../shared/registry/quarantine.js";
+import { refuse } from "../shared/registry/refusal.js";
+import { ensureLeaseWorkspace } from "../shared/state_namespace.js";
+import { conversationsDir, harnessConfigDir, readBinding } from "../shared/work_conversation.js";
+import { admissionCwd } from "./tool_plane/admission.js";
+import { emitDurable } from "./tool_plane/fallback_sink.js";
+import { buildRegistryCallEvent } from "./tool_plane/sqlite_events.js";
+
+const MAX_LOCKFILE = 4 * 1024 * 1024;
+
+export const registryHopOn = (env = {}) => String(env.GAS_REGISTRY_HOP ?? "").trim() === "on";
+
+export const INSTALL_PACKAGES_DESCRIPTION =
+  "Install Python packages into a virtual environment in the workspace, through GAS: GAS resolves and fetches them on the host " +
+  "from the registry the catalog names, checks every file's sha256, and installs them in the sandbox with no network. " +
+  "Ask for packages by name and version (packages), or for a hash-pinned requirements file in the repository (lockfile), " +
+  "read at the commit the work started at. After reading outside content, only the lockfile is taken.";
+
+/** The registry cache, beside the ledger and outside the state root, so no sandbox sees it. */
+export function registryCacheRoot(auditDb, env = {}) {
+  const pin = String(env.GAS_REGISTRY_CACHE || "").trim();
+  if (pin) return resolve(pin);
+  const db = parsePath(resolve(auditDb || "./audit.db"));
+  return join(db.dir, `${db.name}.registry`);
+}
+
+export function createRegistryTool({
+  env,
+  auditDb,
+  stateRoot,
+  sink,
+  fallback,
+  identity,
+  admission,
+  approver,
+  isTainted,
+  currentTurn,
+  taintSummary,
+  emitApproval,
+  runTool,
+  fetchImpl = undefined,
+  log = () => {},
+}) {
+  const cacheRoot = registryCacheRoot(auditDb, env);
+  const tools = new Map();
+  let facts = null;
+
+  const record = (rec) => {
+    const out = emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildRegistryCallEvent(identity, rec) });
+    return Boolean(out?.sqliteOk || out?.fallbackOk);
+  };
+
+  const live = (lease) =>
+    Boolean(lease) && lease.state === LEASE_STATE.ACTIVE && !(lease.expiry && Number(lease.expiry) <= Date.now() / 1000);
+
+  /** A live lease of this turn with a registry claim (the turn's own, or one of its catalog leases): { leaseId, claim }, or null. */
+  function registryLease() {
+    const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).filter((a) => a?.mint).map((a) => a.lease_id)];
+    for (const id of ids) {
+      const lease = id ? sink.leases?.()?.get?.(id) : null;
+      if (!live(lease)) continue;
+      const claim = (Array.isArray(lease.egress) ? lease.egress : []).find((e) => e?.audience === "registry");
+      if (claim) return { leaseId: id, claim };
+    }
+    return null;
+  }
+
+  /** The turn's own lease, if it may change the workspace: the install lands there. */
+  function turnLease() {
+    const id = identity.turnLeaseId;
+    const lease = id ? sink.leases?.()?.get?.(id) : null;
+    if (!live(lease)) return { reason: "no_turn_lease" };
+    if (lease.envelope !== "ExecuteLocal" && lease.envelope !== "WriteCapable") return { reason: "read_only_turn", envelope: lease.envelope ?? null };
+    return { leaseId: id };
+  }
+
+  function toolsFor(registry) {
+    const key = `${registry.slot} ${registry.index} ${registry.file_hosts.join(",")}`;
+    if (!tools.has(key)) {
+      const fetcher = createRegistryFetcher({ hosts: registry.file_hosts, ...(fetchImpl ? { fetchImpl } : {}) });
+      tools.set(key, {
+        index: createIndexClient({ index: registry.index, fetcher, timeoutMs: registry.limits.timeout_ms }),
+        quarantine: createQuarantine({ root: join(cacheRoot, registry.slot), fetcher }),
+      });
+    }
+    return tools.get(key);
+  }
+
+  /** A file of the work's repository at the commit the work started at, never the workspace's copy. */
+  function readPinned(path) {
+    const root = identity.lineage?.campaign_id || identity.lineage?.lease_id;
+    const dir = conversationsDir(auditDb, env);
+    const bound = root ? readBinding(dir, root) : null;
+    const pin = bound ? readPin(pinPath(harnessConfigDir(dir, bound.conversation_id))) : null;
+    if (!pin) throw refuse("no_pin", "this work has no pinned commit to read the lockfile at (works are pinned when they start with GAS_REGISTRY_HOP=on)");
+    const repo = openRepository(pin.repository);
+    if (!repo || repo.root !== pin.repository || repo.commitOf(pin.commit) !== pin.commit) {
+      throw refuse("no_pin", "the work's pinned commit is not in its repository");
+    }
+    const f = repo.file(pin.commit, path);
+    if (!f.bytes) throw refuse("lockfile_missing", `${path} is not a file at the work's pinned commit (${f.reason})`);
+    if (f.bytes.length > MAX_LOCKFILE) throw refuse("bad_lockfile", `${path} is larger than ${MAX_LOCKFILE} bytes`);
+    return f.bytes.toString("utf8");
+  }
+
+  /** The policy authority on the request, before anything is fetched. An alert holds it. */
+  async function consult(command) {
+    const call = identity.forCall();
+    const judged = await admission.judge({ command, identity: call, trace: null, cwd: admissionCwd(stateRoot, call) });
+    const e = judged?.admissionEngine;
+    if (!e) return { verdict: "admit", engine: null };
+    const base = { engine: e.name ?? null, reason: e.reason ?? null, rule_ids: e.rule_ids ?? [] };
+    if (!e.reachable) return { ...base, verdict: "refuse", reason: "guard_unavailable" };
+    if (e.verdict === "refuse") return { ...base, verdict: "refuse" };
+    if (e.verdict === "require_approval" || base.rule_ids.length) return { ...base, verdict: "hold" };
+    return { ...base, verdict: "admit" };
+  }
+
+  async function approve({ stage, items }, registry) {
+    if (!approver) return { decision: "unavailable", reason: "no approver is configured" };
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "packages",
+      session: identity.session,
+      turn: currentTurn(),
+      registry: registry.slot,
+      stage,
+      packages: items.map((i) => ({ name: i.name, class: i.class ?? "amber", why: i.why ?? null, required_by: i.required_by ?? null })),
+      taint: taintSummary(identity.taint),
+      requested_at: Date.now() / 1000,
+    };
+    emitApproval("pending", approval);
+    const d = await approver.request(approval);
+    emitApproval("decided", {
+      approval_id: approval.approval_id,
+      kind: "packages",
+      stage,
+      decision: d.decision,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+    });
+    return d;
+  }
+
+  // Both run under the turn's own lease: no authority and no lease channel named.
+  async function guestFacts(harness) {
+    if (facts) return facts;
+    const out = await runTool(FACTS_COMMAND, undefined, harness);
+    const got = out.ran && out.result?.code === 0 ? parseFacts(out.result.stdoutRaw ?? out.result.stdout) : null;
+    if (got) facts = got;
+    return got;
+  }
+
+  async function install(command, harness) {
+    const out = await runTool(command, undefined, harness);
+    if (!out.ran) return { blocked: String(out.mcpText || "").trim() || "the install did not run" };
+    return {
+      code: out.result?.code ?? null,
+      stdout: out.result?.stdoutRaw ?? out.result?.stdout ?? "",
+      stderr: out.result?.stderrRaw ?? out.result?.stderr ?? "",
+    };
+  }
+
+  /** One install_packages call. Returns the text the model reads. */
+  async function installPackages(args, harness = null) {
+    const found = registryLease();
+    if (!found) {
+      record({ stage: "done", decision: "refused", reason: "no_registry_lease", tainted: Boolean(isTainted()) });
+      return "[blocked] install_packages refused: no lease this turn carries a registry route (the catalog's registry row was not admitted for this request)\n";
+    }
+    const turn = turnLease();
+    if (!turn.leaseId) {
+      record({ stage: "done", decision: "refused", reason: turn.reason, lease_id: found.leaseId, tainted: Boolean(isTainted()) });
+      return turn.reason === "read_only_turn"
+        ? `[blocked] install_packages refused: this turn is ${turn.envelope ?? "ReadOnly"}, and an install changes the workspace\n`
+        : "[blocked] install_packages refused: this turn has no lease to install under\n";
+    }
+    const registry = found.claim;
+    const where = { lease_id: found.leaseId, turn_lease_id: turn.leaseId };
+    const { index, quarantine } = toolsFor(registry);
+    const out = await runRegistryHop(args, {
+      registry,
+      scope: isLockfileOnly(registry) ? "lockfile" : "full",
+      tainted: Boolean(isTainted()),
+      guest: () => guestFacts(harness),
+      readLockfile: async (path) => readPinned(path),
+      index,
+      quarantine,
+      consult,
+      approve: (request) => approve(request, registry),
+      receipt: async (summary) => {
+        const id = randomUUID();
+        if (!record({ stage: "receipt", receipt: id, ...where, ...summary })) {
+          throw refuse("audit_unavailable", "the receipt could not be recorded, so nothing is fetched");
+        }
+        return { id };
+      },
+      dropDir: (id) => ({ host: join(ensureLeaseWorkspace(stateRoot, turn.leaseId), "inbox", "registry", id), guest: `inbox/registry/${id}` }),
+      install: (command) => install(command, harness),
+      record: (rec) => record({ stage: "done", ...where, ...rec }),
+    });
+    log(`install_packages: ${out.record.decision}${out.record.reason ? ` (${out.record.reason})` : ""}`);
+    return out.text;
+  }
+
+  return { installPackages };
+}

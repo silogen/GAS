@@ -45,6 +45,13 @@ const GIT_DATA: &[&str] = &[
 /// Directories whose contents configure tools that run commands.
 const AGENT_CONFIG_DIRS: &[&str] = &[".claude", ".cursor", ".codex", ".gemini", ".devcontainer"];
 
+/// A virtual environment the registry hop installs into (`.venv`, `.venv-*`):
+/// the packages' code stays in the sandbox and never reaches the host, where
+/// an editor that picks up the environment would run its `.pth` files.
+fn is_virtual_env(part: &str) -> bool {
+    part == ".venv" || part.starts_with(".venv-")
+}
+
 #[must_use]
 pub fn is_refused_path(path: &Path) -> bool {
     let parts: Vec<&str> = path
@@ -60,7 +67,9 @@ pub fn is_refused_path(path: &Path) -> bool {
     {
         return true;
     }
-    parts.iter().any(|part| AGENT_CONFIG_DIRS.contains(part))
+    parts
+        .iter()
+        .any(|part| AGENT_CONFIG_DIRS.contains(part) || is_virtual_env(part))
         || parts
             .windows(2)
             .any(|pair| pair[0] == ".git" && !GIT_DATA.contains(&pair[1]))
@@ -433,6 +442,10 @@ mod tests {
             ".devcontainer/devcontainer.json",
             "svc/.devcontainer/Dockerfile",
             ".mise.toml",
+            ".venv",
+            ".venv/lib/python3.12/site-packages/hook.pth",
+            "pkg/.venv/bin/activate",
+            ".venv-py312/pyvenv.cfg",
         ] {
             assert!(is_refused_path(Path::new(path)), "{path}");
         }
@@ -449,6 +462,8 @@ mod tests {
             "docs/claude/notes.md",
             "mcp.json",
             "docs/devcontainer.md",
+            "docs/.venvrc.md",
+            "venv/notes.md",
         ] {
             assert!(!is_refused_path(Path::new(path)), "{path}");
         }

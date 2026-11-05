@@ -436,6 +436,15 @@ export function buildOutsideCallEvent(identity, record) {
   return outsideEvent("axis.outside_call", identity, "call", record);
 }
 
+/** axis.registry_call: one install_packages call (shared/registry/hop.js),
+ *  installed or refused, and why: what was requested, resolved (each with its
+ *  class and required_by), delivered and installed, and the installer. Names,
+ *  versions and sha256s, never a file. A receipt row (stage "receipt") comes
+ *  before anything is fetched. */
+export function buildRegistryCallEvent(identity, record) {
+  return outsideEvent("axis.registry_call", identity, "registry", record);
+}
+
 /** axis.plan: a plan the agent submitted for approval (gateway/planning.js):
  *  its digest and size, the turn, the lease it was made under, the envelope
  *  it asks for and how it came (submit_plan or a harness's ExitPlanMode);

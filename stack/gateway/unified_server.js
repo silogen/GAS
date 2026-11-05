@@ -59,6 +59,7 @@ import {
   storePlan,
 } from "./planning.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
+import { INSTALL_PACKAGES_DESCRIPTION, createRegistryTool, registryHopOn } from "./registry_tool.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -87,7 +88,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint } from "../shared/catalog_admit.js";
-import { exceedsTaintCap, ingressConfig } from "../shared/ingress.js";
+import { exceedsTaintCap, ingressConfig, narrowForTaint } from "../shared/ingress.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
 import { assertCatalogCapabilitiesFromEnv, selectPolicyForLease } from "../shared/envelope_policy.js";
 import {
@@ -128,6 +129,7 @@ export function createUnifiedGateway({
   createSandbox = null,
   approvals = undefined,
   leaseCgroups = null,
+  registryFetch = undefined,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   assertProductionReady(env);
@@ -655,7 +657,8 @@ export function createUnifiedGateway({
       // Plan first: the turn plans under ReadOnly whatever it was classified
       // as; more comes only from an approved plan (submitPlan).
       if (cls && planFirst && cls.envelope !== "ReadOnly") cls = { ...cls, envelope: "ReadOnly", approval: null, egress: [], plan_first: true };
-      return cls && isTainted() && exceedsTaintCap(cls) ? { ...cls, approval: "require_approval", egress: [] } : cls;
+      if (!cls || !isTainted() || !exceedsTaintCap(cls)) return cls;
+      return narrowForTaint(cls) ?? { ...cls, approval: "require_approval", egress: [] };
     };
   }
 
@@ -710,7 +713,9 @@ export function createUnifiedGateway({
 
   // The current turn holds more than a tainted session may: retire its lease
   // and mint it again through turnSource, which holds it at ReadOnly with no
-  // egress. Returns null when there was nothing to narrow.
+  // egress, or keeps a turn whose only egress is a registry claim with that
+  // claim narrowed to the pinned lockfile. Returns null when there was
+  // nothing to narrow.
   function narrowTurnForTaint(turn) {
     if (turn !== currentTurn || !identity.turnLeaseId) return null;
     const cls = turnState.get(identity.session, turn);
@@ -874,6 +879,32 @@ export function createUnifiedGateway({
         .then(() => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`)))
         .catch((e) => log("outside MCP servers:", e.message || e))
     : Promise.resolve();
+
+  // GAS_REGISTRY_HOP=on serves install_packages (gateway/registry_tool.js).
+  let registryTool = null;
+  if (registryHopOn(env)) {
+    if (process.platform === "win32") {
+      log("GAS_REGISTRY_HOP=on is not supported on Windows yet: install_packages is not offered");
+    } else {
+      registryTool = createRegistryTool({
+        env,
+        auditDb: cfg.auditDb,
+        stateRoot,
+        sink,
+        fallback,
+        identity,
+        admission,
+        approver,
+        isTainted,
+        currentTurn: () => currentTurn,
+        taintSummary,
+        emitApproval,
+        runTool,
+        fetchImpl: registryFetch,
+        log,
+      });
+    }
+  }
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -1067,6 +1098,26 @@ export function createUnifiedGateway({
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
+    if (registryTool) {
+      mcp.tool(
+        "install_packages",
+        INSTALL_PACKAGES_DESCRIPTION,
+        {
+          packages: z.array(z.string()).optional().describe('Packages by name, with versions if needed: "requests", "requests>=2.31,<3".'),
+          lockfile: z.string().optional().describe("A hash-pinned requirements file in the repository, such as requirements.txt."),
+          environment: z.string().optional().describe("The virtual environment to install into: .venv (the default) or .venv-<name>."),
+        },
+        async (args, extra) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          const text = await registryTool.installPackages(args, {
+            client: mcp.server.getClientVersion?.() ?? null,
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+          });
+          return { content: [{ type: "text", text }] };
+        },
+      );
+    }
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
       await ensureSession();
       return {
@@ -1226,6 +1277,13 @@ export function createUnifiedGateway({
   return {
     httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     submitPlan, askUser, permissionPrompt,
+    installPackages: registryTool
+      ? async (args) => {
+          await ensureSession();
+          mintTurnIfNeeded(currentTurn);
+          return registryTool.installPackages(args);
+        }
+      : null,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideReady,
