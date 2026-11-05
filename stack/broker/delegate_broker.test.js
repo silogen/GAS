@@ -136,6 +136,7 @@ test("through the broker process, behind a session door, a subagent acts as the 
   assert.equal(out.outcome, "answered", out.text);
   const [run] = JSON.parse(out.answer).runs;
   assert.equal(run.isError, false, run.text);
+  assert.match(run.text, /ran pytest -x/);
 
   const db = broker.db();
   const owner = db.prepare("SELECT principal_uid, principal_source FROM leases WHERE lease_id = ?").get(out.lease);
