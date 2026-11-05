@@ -29,6 +29,7 @@
 #      MODEL, AUDIT_DB, AXIS_BIN, AXIS_POLICY, GAIA_REPO, GAIA_VENV, RUN_CC, RUN_AGENTIC,
 #      OPENAI_BASE_URL/OPENAI_API_KEY or LEMONADE_BASE_URL (agentic LLM)
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ART="$HERE/artifacts"; mkdir -p "$ART"
@@ -151,7 +152,8 @@ cat > "$GAIA_MCP_CONFIG" <<JSON
         "AXIS_TENANT": "client-deskside",
         "AXIS_USER": "amd",
         "AXIS_POLICY_SOURCE": "local-control",
-        "AXIS_POLICY_ID": "coding-agent"
+        "AXIS_POLICY_ID": "coding-agent",
+        "GAS_LAYOUT": "user"
       }
     }
   }
@@ -215,7 +217,8 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
         "AXIS_TENANT": "client-deskside",
         "AXIS_USER": "amd",
         "AXIS_POLICY_SOURCE": "local-control",
-        "AXIS_POLICY_ID": "coding-agent"
+        "AXIS_POLICY_ID": "coding-agent",
+        "GAS_LAYOUT": "user"
       }
     }
   }

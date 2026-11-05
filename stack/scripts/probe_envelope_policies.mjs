@@ -14,19 +14,25 @@
 // helper must be able to import, and removed afterwards. In the session
 // sandbox each call carries its envelope's lease limits, so a sandbox that
 // cannot apply them fails it; limits that do not match their pin fail it too.
+// With a broker (GAS_BROKER_SOCKET) the calls run under probe leases the
+// broker mints, each with its run receipt, so a helper that redeems receipts
+// runs them; the probe root is retired afterwards.
 //
 // Env: AXIS_BIN, AXIS_POLICY_DIR, AXIS_CATALOG, AUDIT_DB / AXIS_STATE_ROOT,
-// SANDBOX_SOCKET, SANDBOX_PROFILE.
+// SANDBOX_SOCKET, SANDBOX_PROFILE, GAS_BROKER_SOCKET.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 
+import { brokerLedgerFromEnv } from "../broker/client.js";
 import { runInSandbox, sandboxEnvAllowlist } from "../gateway/tool_plane/axis.js";
+import { commitPolicyProbe, retireLeaseCone } from "../gateway/tool_plane/broker.js";
 import { leaseLimitsFor } from "../gateway/tool_plane/lease_cgroups.js";
 import { routeExec, sessionSandboxFromEnv } from "../gateway/tool_plane/session_sandbox.js";
 import { defaultCatalogPath, loadCatalogFile } from "../shared/catalog.js";
 import { assertCatalogCapabilitiesFromEnv } from "../shared/envelope_policy.js";
+import { isProduction } from "../shared/gas_profile.js";
 import { catalogRoles, probeEnvelopePolicies } from "../shared/policy_probe.js";
 import { stateRootFromAuditDb, workspacePath } from "../shared/state_namespace.js";
 
@@ -49,13 +55,25 @@ const listener = createServer((socket) => {
   socket.destroy();
 });
 await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
-const sandboxing = sessionSandboxFromEnv(env, { sessionId: `policy-probe-${randomUUID()}`, stateRoot, log });
-const exec = (command, { cwd, policyPath, lease, tmp, envelope }) =>
+const sessionId = `policy-probe-${randomUUID()}`;
+const sandboxing = sessionSandboxFromEnv(env, { sessionId, stateRoot, log });
+const ledger = sandboxing.executor ? brokerLedgerFromEnv(env, { production: isProduction(env) }) : null;
+let probeRoot = null;
+const admit = ledger
+  ? (targets) => {
+      const admitted = commitPolicyProbe(ledger, { session: sessionId, targets });
+      if (admitted?.ok) probeRoot = admitted.root_lease_id;
+      else log(`the broker did not admit the probe: ${admitted?.reason ?? "unavailable"}`);
+      return admitted;
+    }
+  : null;
+const exec = (command, { cwd, policyPath, lease, tmp, envelope, receipt }) =>
   routeExec(sandboxing, {
     command,
     cwd,
     lease,
     policyPath,
+    receipt,
     limits: leaseLimitsFor(env, envelope),
     host: () =>
       runInSandbox({
@@ -69,9 +87,11 @@ const exec = (command, { cwd, policyPath, lease, tmp, envelope }) =>
 
 let results = [];
 try {
-  results = await probeEnvelopePolicies({ env, stateRoot, exec, outside, port: listener.address().port, roles });
+  results = await probeEnvelopePolicies({ env, stateRoot, exec, outside, port: listener.address().port, roles, admit });
 } finally {
   await sandboxing.executor?.close();
+  if (probeRoot) retireLeaseCone(ledger, probeRoot);
+  ledger?.close();
   listener.close();
   for (const r of results) {
     const dir = workspacePath(stateRoot, r.leaseId);

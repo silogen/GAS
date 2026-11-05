@@ -72,6 +72,7 @@ import {
 import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
 
 await applyUpstreamTimeout();
 
@@ -688,6 +689,12 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
+  try {
+    enforceLayout({ env: process.env, component: "lemonade-proxy", userOnly: true });
+  } catch (e) {
+    console.error(e.message || e);
+    process.exit(2);
+  }
   if (sessionEnabled(process.env)) {
     process.stderr.write(
       "[lemonade-proxy] DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes\n",

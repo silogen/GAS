@@ -21,6 +21,7 @@
 # Then: node measure_report.mjs OUTDIR (with SPLUNK_SEARCH_* set, it also
 # counts what reached the hook index).
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../../../../stack" && pwd)"
@@ -61,7 +62,7 @@ run() { # MODE N
   local session="measure-$RUN-$mode-$n"
   rm -rf "$d"; mkdir -p "$d/work" "$d/cfg" "$d/home"
   printf 'measured session\n' > "$d/work/README.md"
-  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"%s","AXIS_USER":"measure","GAS_POLICY_ENGINES":"amd"}}}}' \
+  printf '{"mcpServers":{"axis":{"command":"node","args":["%s"],"env":{"GAS_LAYOUT":"user","AXIS_BIN":"%s","AXIS_POLICY":"%s","AUDIT_DB":"%s","AXIS_SESSION":"%s","AXIS_USER":"measure","GAS_POLICY_ENGINES":"amd"}}}}' \
     "$STACK/gateway/tool_plane/server.js" "$AXIS_BIN" "$AXIS_POLICY" "$d/audit.db" "$session" > "$d/mcp.json"
   local hook=log
   if [ "$mode" = off ]; then

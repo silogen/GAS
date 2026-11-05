@@ -489,9 +489,13 @@ See [SETUP.md](./SETUP.md). The fastest validation is the **unit suite** plus th
 cd stack
 npm install                                # one install at the root for the whole stack
 node --test 'gateway/**/*.test.js'         # all unit tests (tool plane + inference plane + gateway)
-bash gateway/run_unified.sh                # launch the unified daemon
+GAS_LAYOUT=user bash gateway/run_unified.sh   # launch the unified daemon from this checkout (unprotected)
 bash run_integration.sh                    # full governed loop end-to-end on one machine
 ```
+
+From a checkout the gateway runs only with `GAS_LAYOUT=user`, and says so: the
+desk user can change its code, policies and ledger. The protected layout is
+the installed services (SETUP.md, "Protected services").
 
 The **inference + semantic router A/B** (baseline vs `LEMON_ROUTER=on`, with the
 routing block verified in the audit DB) has its own end-to-end runner in
