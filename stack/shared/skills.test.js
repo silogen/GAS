@@ -280,6 +280,17 @@ test("planSkills in the session VM: the same checks on the host folder, and the 
   }
 });
 
+test("in the session VM, a configured set whose folder is gone misses the pin: a person decides; on this host it goes on without", async () => {
+  const gone = { GAS_SKILLS_DIR: "/opt/gas/no-such-set", GAS_SKILLS_DIGEST: DIGEST, HARNESS_IN_VM: "1" };
+  for (const mode of ["on", "auto"]) {
+    const p = await planSkills({ env: { ...gone, GAS_SKILLS: mode }, platform: "linux" });
+    assert.deepEqual([p.state, p.reason, p.root], ["absent", "missing", "/skills"], mode);
+    assert.ok(PIN_MISSES.has(p.reason) && asksBeforeWithout(p), `${mode}: a person decides`);
+  }
+  const onHost = await planSkills({ env: { ...gone, HARNESS_IN_VM: "", GAS_SKILLS: "on" }, platform: "linux" });
+  assert.deepEqual([onHost.reason, asksBeforeWithout(onHost)], ["missing", false], "on this host the launch goes on without, as before");
+});
+
 test("a launch in the session VM that misses the pin asks a person, and only their answer goes on without it", async () => {
   const plan = { pinned: DIGEST, reason: "session_vm_set_refused", vm: { refused: "symlink: review/passwd" } };
   const asked = [];
@@ -300,6 +311,19 @@ test("a launch in the session VM that misses the pin asks a person, and only the
   const found = `sha256:${"c".repeat(64)}`;
   await askToGoWithoutSkills({ plan: { pinned: DIGEST, reason: "digest_mismatch", dir: "/opt/gas/skills", digest: found }, env: {}, client: client({}) });
   assert.match(asked.at(-2).question, new RegExp(`\\(/opt/gas/skills hashes to ${found}\\)`), "a folder changed since it was pinned");
+
+  const gone = { pinned: DIGEST, reason: "missing", dir: "/opt/gas/no-such-set" };
+  await askToGoWithoutSkills({ plan: gone, env: {}, client: client({}) });
+  assert.match(asked.at(-2).question, /\(\/opt\/gas\/no-such-set cannot be found\)/, "a folder that is gone");
+  for (const [d, go] of [
+    [{ decision: "answered", answer: WITHOUT_SKILLS, approver: "bob" }, true],
+    [{ decision: "answered", answer: STOP_LAUNCH, approver: "bob" }, false],
+    [{ decision: "answered", answer: "ok", approver: "bob" }, false],
+    [{ decision: "expired", reason: "timeout" }, false],
+  ]) {
+    assert.equal((await askToGoWithoutSkills({ plan: gone, env: {}, client: client(d) })).go, go, `a folder that is gone: ${JSON.stringify(d)}`);
+  }
+  assert.equal((await askToGoWithoutSkills({ plan: gone, env: {}, client: null })).go, false, "a folder that is gone, and no approver: the launch stops");
 
   for (const [d, pattern] of [
     [{ decision: "answered", answer: STOP_LAUNCH, approver: "bob" }, /bob answered "Stop the launch": the launch stops/],

@@ -290,19 +290,19 @@ test("the guest launch stops on a GAS_HARNESS_PROMPT it does not know", { skip }
   assert.match(r.stderr, /must be minimal, native or gas/);
 });
 
-test("the guest launch plans GAS's skill set for /skills, flag by flag, and goes on without a set it cannot list", { skip }, () => {
+test("the guest launch plans GAS's skill set for /skills, flag by flag, and stops when the configured set is gone and nobody answers", { skip }, () => {
   const set = { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "minimal", GAS_SKILLS_DIR: "/opt/gas/no-such-set", GAS_SKILLS_DIGEST: `sha256:${"a".repeat(64)}` };
   for (const mode of ["auto", "on"]) {
     const r = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { ...set, GAS_SKILLS: mode });
-    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
-    const g = guest(r.stdout);
-    assert.deepEqual([g.launch.skills.state, g.launch.skills.reason, g.launch.skills.root], ["absent", "missing", "/skills"], mode);
-    assert.ok(!g.argv.includes("--append-system-prompt"), `${mode}: no list in the guest's argv`);
-    assert.ok(!g.argv.includes("--bare") && after(g.argv, "--tools") === "", `${mode}: flag by flag, as a host launch that looks for a set`);
+    assert.equal(r.status, 9, `${mode}: the launch stops: ${r.stderr}`);
+    assert.match(r.stderr, /cannot have the pinned set \(\/opt\/gas\/no-such-set cannot be found\); there is no approver to ask/, mode);
   }
   const standard = gating(`axis_guest_claude_argv "echo PONG" || exit 9; ${SHOW}`, { ...set, SANDBOX_PROFILE: "standard" });
   assert.equal(standard.status, 0, standard.stderr);
-  assert.equal(guest(standard.stdout).launch.skills.reason, "session_sandbox_not_high_assurance", "a standard profile may be a container, which has no drive");
+  const g = guest(standard.stdout);
+  assert.equal(g.launch.skills.reason, "session_sandbox_not_high_assurance", "a standard profile may be a container, which has no drive");
+  assert.ok(!g.argv.includes("--append-system-prompt"), "no list in the guest's argv");
+  assert.ok(!g.argv.includes("--bare") && after(g.argv, "--tools") === "", "flag by flag, as a host launch that looks for a set");
 });
 
 test("what a launch appends to the system prompt: the memory, then the skills list, a blank line between", { skip }, () => {
