@@ -20,8 +20,10 @@ steps.json is a list of steps, each one of:
                                             its exit code and what it printed; with
                                             retry, again every 2s until it passes
   {"exit": CODE, "timeout": SECONDS}        wait for the command to exit (CODE null: any)
-The output is matched as UTF-8 text. Each step is printed as it runs; the
-first one that fails ends the run with exit 1, and the log keeps what was drawn.
+The output is matched as the text it shows: a cursor-forward counts as its
+spaces, which is how some TUIs draw them, and any other control sequence as
+nothing. Each step is printed as it runs; the first one that fails ends the
+run with exit 1, and the log keeps every byte as it was drawn.
 """
 
 import argparse
@@ -36,6 +38,16 @@ import subprocess
 import sys
 import termios
 import time
+
+
+CURSOR_FORWARD = re.compile(r"\x1b\[(\d*)C")
+SEQUENCE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
+
+
+def screen_text(raw):
+    """What `raw` shows as text: cursor-forwards as spaces, other sequences dropped."""
+    spaced = CURSOR_FORWARD.sub(lambda m: " " * max(1, int(m.group(1) or 1)), raw)
+    return SEQUENCE.sub("", spaced)
 
 
 def set_size(fd, rows, cols):
@@ -85,6 +97,9 @@ class Terminal:
     def text(self, start=0):
         return self.out[start:].decode("utf-8", errors="replace")
 
+    def screen(self):
+        return screen_text(self.text())
+
     def send(self, data):
         os.write(self.fd, data.encode("utf-8"))
 
@@ -108,7 +123,7 @@ def run(term, steps):
         if "expect" in step:
             pattern = re.compile(step["expect"])
             end = time.monotonic() + timeout
-            while not pattern.search(term.text()):
+            while not pattern.search(term.screen()):
                 if time.monotonic() > end or term.status is not None:
                     return f"step {n}: no {step['expect']!r} after {timeout}s (exit {term.status})"
                 term.pump(0.2)
@@ -123,11 +138,12 @@ def run(term, steps):
             answers = [(re.compile(p), t, [0]) for p, t in step["answer"]]
             until = re.compile(step["until"])
             end = time.monotonic() + timeout
-            while not until.search(term.text()):
+            while not until.search(term.screen()):
                 if time.monotonic() > end or term.status is not None:
                     return f"step {n}: no {step['until']!r} after {timeout}s (exit {term.status})"
+                screen = term.screen()
                 for pattern, reply, seen in answers:
-                    m = pattern.search(term.text(), seen[0])
+                    m = pattern.search(screen, seen[0])
                     if m:
                         seen[0] = m.end()
                         print(f"[drive]   answering {pattern.pattern!r}", flush=True)
@@ -179,8 +195,8 @@ def main():
                 pass
     if failed:
         print(f"[drive] FAIL {failed}", flush=True)
-        tail = term.text()[-1500:]
-        print("[drive] last output: " + json.dumps(tail), flush=True)
+        tail = term.screen()[-1500:]
+        print("[drive] last screen text: " + json.dumps(tail), flush=True)
         sys.exit(1)
     print(f"[drive] all {len(steps)} steps passed (exit {term.status})", flush=True)
 

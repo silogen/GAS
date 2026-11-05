@@ -26,9 +26,10 @@
 # the VM as the harness's uid outside the gateway, or none; and whether it goes
 # through CLAUDE_CODE_SHELL_PREFIX, with the process that started the prefix
 # (parent=, a shell or Claude Code) and the _ it was given (env_=: the
-# prefix's own path when a shell ran it). Its onboarding is seeded, so no
-# first-run screen waits for an answer; SEED_CONFIG=0 starts it without (and
-# without the prefix), and the drive answers the first-run screens it knows.
+# prefix's own path when a shell ran it). Its onboarding, and its approval of
+# the gateway's MCP server, are seeded, so no first-run screen waits for an
+# answer; SEED_CONFIG=0 starts it without them (and without the prefix), and
+# the drive answers the first-run screens it knows.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_terminal_e2e: PASS" at the end.
 set -uo pipefail
@@ -256,7 +257,9 @@ seed = json.dumps({
     "hasCompletedOnboarding": True,
     "theme": "dark",
     "customApiKeyResponses": {"approved": ["sk-ant-guest-proxy"[-20:]], "rejected": []},
-    "projects": {"/home/harness": {"hasTrustDialogAccepted": True}},
+    # The gateway's MCP config is in the harness's working directory, so Claude
+    # Code's own interface asks to approve it as the project's .mcp.json.
+    "projects": {"/home/harness": {"hasTrustDialogAccepted": True, "enabledMcpjsonServers": ["axis"]}},
 })
 # Claude Code reads it beside CLAUDE_CONFIG_DIR's settings, or in HOME without one.
 write = "printf '%s' '" + seed + "' > "
@@ -296,7 +299,8 @@ EOF
     cat > "$D/t2.json" <<EOF
 [
   {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
-              ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"]],
+              ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"],
+              ["(?i)new mcp server found", "\u001b[B\r"]],
    "until": "(?i)for shortcuts", "timeout": 180},
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY[@]}"), "code": 0, "retry": 240, "timeout": 30},
@@ -345,16 +349,22 @@ print(sum(1 for e in rows if ((e.get("command") or {}).get("argv_redacted") or [
 EOF
     t2c_ok=0
     "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t2c.bin" --steps "$D/t2c.json" -- "${ATTACH[@]}" > "$D/t2c.drive" 2>&1 && t2c_ok=1
+    t2c_text="$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from terminal_drive import screen_text
+sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "replace")))' "$HERE" "$D/t2c.bin" 2>/dev/null)"
     if [ "${SEED_CONFIG:-1}" = 0 ]; then
       via="CLAUDE_CODE_SHELL_PREFIX not set (SEED_CONFIG=0)"
     else
-      via="$(grep -aoE 'GAS-PREFIX parent=[^[:space:][:cntrl:]]* env_=[^[:space:][:cntrl:]]*' "$D/t2c.bin" | head -1)"
+      via="$(grep -aoE 'GAS-PREFIX parent=[^[:space:][:cntrl:]]* env_=[^[:space:][:cntrl:]]*' <<<"$t2c_text" | head -1)"
       via="${via:+through CLAUDE_CODE_SHELL_PREFIX, ${via#GAS-PREFIX }}"
       via="${via:-not through CLAUDE_CODE_SHELL_PREFIX}"
     fi
     if [ "$t2c_ok" = 1 ]; then
-      ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' "$D/t2c.bin" | head -1)"
+      ran="$(grep -aoE 'uid=[0-9]+(\([^)]*\))?' <<<"$t2c_text" | head -1)"
       echo "  bash mode: \"!id\" ran in the session VM as $ran, $via; gateway run calls for it: $(gateway_id_calls)"
+    elif grep -q 'FAIL step 1:' "$D/t2c.drive"; then
+      echo "  bash mode: not tried: Claude Code's prompt did not appear ($D/t2c.drive)"
     else
       echo "  bash mode: \"!id\" printed no uid in 30 s: Claude Code did not run it, $via ($D/t2c.drive)"
     fi
