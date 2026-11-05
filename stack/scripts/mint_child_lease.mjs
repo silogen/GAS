@@ -17,7 +17,8 @@
 //      AUDIT_DB is not opened, as for the gateway).
 // The child gets no wider an envelope than its parent has, and only the egress
 // and AXIS capabilities its parent holds; stderr says when it got less than it
-// asked for, and why.
+// asked for, and why. It counts as a subagent: the mint fails (subagent_depth,
+// subagent_fanout, subagent_limit) past the limits in shared/subagent_limits.js.
 // Prints the new child lease_id on stdout (--with-envelope: "<lease_id>
 // <envelope>", the envelope it got). Exit non-zero on failure.
 
@@ -75,6 +76,7 @@ const res = commitTurnChild(sink, {
   egress,
   catalog,
   category,
+  subagent: true,
   policyDigest: verified.ok ? verified.actual : null,
 });
 sink.close();

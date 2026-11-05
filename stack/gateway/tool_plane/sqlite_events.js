@@ -465,6 +465,27 @@ export function buildOutsideEgressEvent(identity, record) {
   return outsideEvent("axis.outside_egress", identity, "egress", record);
 }
 
+export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
+
+/** axis.subagent.{start,end,refused}, on the delegating session at its turn's
+ *  lease. `subagent` carries the subagent's session and lease, the envelope
+ *  proposed for its task and the one granted, the call's tool_use_id, and on
+ *  end the outcome; digests of the task and the answer, never their text. */
+export function buildSubagentEvent(identity, kind, subagent) {
+  if (!SUBAGENT_EVENTS.includes(kind)) throw new Error(`unknown subagent event ${kind}`);
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: `axis.subagent.${kind}`,
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    subagent,
+  };
+}
+
 export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
 
 /** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested
