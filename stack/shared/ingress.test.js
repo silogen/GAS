@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import {
   SOURCE_CLASS,
   contentConsult,
+  egressForTaint,
   exceedsTaintCap,
   governBetas,
   ingressConfig,
@@ -189,6 +190,16 @@ test("exceedsTaintCap: ExecuteLocal and narrower without egress are within; Writ
   assert.equal(exceedsTaintCap({ envelope: "WriteCapable", egress: [] }), true);
   assert.equal(exceedsTaintCap({ envelope: "ReadOnly", egress: [{ audience: "github" }] }), true);
   assert.equal(exceedsTaintCap({ envelope: "Admin" }), true);
+});
+
+test("a tainted session keeps one egress: a registry claim narrowed to the work's pinned lockfile", () => {
+  const registry = { audience: "registry", slot: "pypi", scopes: [] };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [registry] }), true, "a whole registry claim is over the cap");
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [{ ...registry, scopes: ["lockfile"] }] }), false);
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [{ ...registry, scopes: ["lockfile", "names"] }] }), true);
+  assert.equal(exceedsTaintCap({ envelope: "WriteCapable", egress: [{ ...registry, scopes: ["lockfile"] }] }), true);
+  assert.deepEqual(egressForTaint([registry, { audience: "github", repo: "o/r" }]), [{ ...registry, scopes: ["lockfile"] }]);
+  assert.deepEqual(egressForTaint(null), []);
 });
 
 test("ingressConfig: off in dev and on in production by default; workspace tools and scan limit from env", () => {

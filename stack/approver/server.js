@@ -20,6 +20,8 @@
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
 //   -> {op:"request", approval:{approval_id, kind:"plan", session, turn, plan, plan_digest, needs, held_lease_id}}
 //   -> {op:"request", approval:{approval_id, kind:"question", session, turn, question, header, options}}
+//   -> {op:"request", approval:{approval_id, kind:"packages", session, turn, registry, stage,
+//       packages:[{name, class, why, required_by}]}}   the registry hop's amber (shared/registry/hop.js)
 //      Any may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
 //      the model has seen this session (shared/ingress.js).
@@ -49,7 +51,9 @@ import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "no
 import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "show", "approve", "deny", "answer", "stop"]);
-const KINDS = new Set(["turn", "command", "plan", "question"]);
+const KINDS = new Set(["turn", "command", "plan", "question", "packages"]);
+const PACKAGE_STAGES = new Set(["names", "consult", "resolved", "quarantine"]);
+const MAX_PACKAGES = 500;
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const PLAN_MAX_CHARS = 16384;
 const LISTED_PLAN_CHARS = 1200;
@@ -200,6 +204,18 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "a question approval needs the question" });
       return;
     }
+    // What is approved is the whole list shown: one that is too long or has a nameless entry is refused, never cut.
+    if (
+      kind === "packages" &&
+      (!PACKAGE_STAGES.has(a.stage) ||
+        !Array.isArray(a.packages) ||
+        a.packages.length === 0 ||
+        a.packages.length > MAX_PACKAGES ||
+        a.packages.some((p) => !str(p?.name, 200)))
+    ) {
+      send(socket, { type: "error", approval_id: id, error: `a packages approval needs its stage and the whole list, at most ${MAX_PACKAGES}` });
+      return;
+    }
     const approval = {
       approval_id: id,
       kind,
@@ -228,6 +244,18 @@ export async function startApprover({
         : {}),
       ...(kind === "question"
         ? { question: str(a.question, 2000), header: str(a.header, 64), options: strs(a.options, 200, 8) }
+        : {}),
+      ...(kind === "packages"
+        ? {
+            registry: str(a.registry, 64),
+            stage: a.stage,
+            packages: a.packages.map((p) => ({
+              name: str(p.name, 200),
+              class: str(p.class, 16),
+              why: str(p.why, 300),
+              required_by: str(p.required_by, 200),
+            })),
+          }
         : {}),
       requested_at: now() / 1000,
       expires_at: now() / 1000 + timeoutS,

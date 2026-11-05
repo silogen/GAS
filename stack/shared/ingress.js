@@ -426,7 +426,26 @@ export function withholdResults(body, results, noticeFor) {
 
 const WITHIN_TAINT_CAP = new Set(["ReadOnly", "ExecuteLocal"]);
 
+/** The one egress a tainted session keeps: a registry claim narrowed to the work's pinned lockfile, fetched as a whole. */
+export const isLockfileOnly = (item) =>
+  item?.audience === "registry" && Array.isArray(item.scopes) && item.scopes.length === 1 && item.scopes[0] === "lockfile";
+
+/** `egress` as a tainted session may hold it: its registry claims, narrowed to the pinned lockfile, and nothing else. */
+export function egressForTaint(egress = []) {
+  return (Array.isArray(egress) ? egress : []).filter((e) => e?.audience === "registry").map((e) => ({ ...e, scopes: ["lockfile"] }));
+}
+
 /** True when an envelope and egress are more than a tainted session may hold. */
 export function exceedsTaintCap({ envelope = null, egress = [] } = {}) {
-  return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.length > 0);
+  return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.some((e) => !isLockfileOnly(e)));
+}
+
+/** A classification or catalog decision whose only egress is registry claims,
+ *  as a tainted session may hold it: those claims narrowed to the pinned
+ *  lockfile. Null when it holds other egress, or is still over the cap. */
+export function narrowForTaint(d) {
+  const egress = Array.isArray(d?.egress) ? d.egress : [];
+  if (!egress.length || !egress.every((e) => e?.audience === "registry")) return null;
+  const narrowed = { ...d, egress: egressForTaint(egress) };
+  return exceedsTaintCap(narrowed) ? null : narrowed;
 }
