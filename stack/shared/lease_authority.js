@@ -1114,7 +1114,8 @@ export class LeaseAuthority {
     if (!same) {
       return fail(LEASE_CODE.conflict, { error: "command_id payload mismatch" });
     }
-    const lease = this.get(prev.lease_id);
+    const { row: lease, err } = this.#read(prev.lease_id);
+    if (err) return { ...err, replay: true };
     if (prev.ok) return okResult(lease, { replay: true });
     return fail(prev.code, { lease, error: prev.code, replay: true });
   }

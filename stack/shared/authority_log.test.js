@@ -119,6 +119,25 @@ test("a leases row edited outside the broker is refused as state_mismatch", asyn
   });
 });
 
+test("a replayed command reads its lease as a fresh one does: an edit outside the broker is refused", async () => {
+  await withDb((db) => {
+    const seen = [];
+    const store = new LeaseAuthority(db, { onIntegrity: (d) => seen.push(d) });
+    mint(store, "L1");
+    const renew = { command_id: "r", op: LEASE_OP.renew, lease_id: "L1", expected_epoch: 1 };
+    assert.equal(store.apply(renew).ok, true);
+    assert.equal(store.apply(renew).code, "replay");
+    db.prepare("UPDATE leases SET envelope = 'WriteCapable' WHERE lease_id = 'L1'").run();
+    for (const cmd of [renew, { command_id: "mint:L1", op: LEASE_OP.mint, lease_id: "L1", parent_lease_id: null }]) {
+      const replayed = store.apply(cmd);
+      assert.equal(replayed.ok, false, cmd.command_id);
+      assert.equal(replayed.replay, true, cmd.command_id);
+      assert.equal(replayed.code, LEASE_CODE.state_mismatch, cmd.command_id);
+      assert.equal(seen.at(-1).field, "envelope", cmd.command_id);
+    }
+  });
+});
+
 test("an injected lease row and an epoch rewind are both refused", async () => {
   await withDb((db) => {
     const store = new LeaseAuthority(db);
