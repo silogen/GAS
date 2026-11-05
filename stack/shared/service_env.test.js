@@ -63,6 +63,15 @@ test("by default the broker and the gateway both run the production profile, the
   assert.equal(broker.LEDGER_WITNESS_PUBKEY_FILE, "/etc/gas/witness-key.pub.pem");
 });
 
+test("the installed gateway serves the session door, with the helper that names its caller", { skip }, () => {
+  for (const profile of ["production", "dev"]) {
+    const { gateway } = generated({ profile });
+    assert.equal(gateway.GATEWAY_SESSION_DOOR, "/run/gas-session/door.sock", profile);
+    assert.equal(gateway.GATEWAY_SESSION_DOOR_GID, "961", profile);
+    assert.equal(gateway.GAS_PEERCRED_BIN, "/opt/gas/bin/gas-peercred", profile);
+  }
+});
+
 test("--profile dev leaves the gateway on the development defaults; the broker stays production", { skip }, () => {
   const { broker, gateway } = generated({ profile: "dev" });
   assert.equal(gateway.GAS_PROFILE, undefined);
