@@ -8,6 +8,9 @@ import assert from "node:assert/strict";
 import { userInfo } from "node:os";
 
 import { makeSessionId, SessionIdentity, resolveUser } from "../identity.js";
+import { ProxyIdentity } from "../../inference_plane/identity.js";
+import { identityFromWire, identityToWire } from "../../../broker/identity_wire.js";
+import { accountForUid } from "../../../shared/identity_utils.js";
 
 test("makeSessionId honors injected session", () => {
   assert.equal(makeSessionId("my-sess"), "my-sess");
@@ -193,4 +196,76 @@ test("snapshotLineage / restoreLineage round-trips the process holder", () => {
   id.restoreLineage(snap);
   assert.equal(id.lineage.lease_id, "lease-child");
   assert.equal(id.lineage.envelope, "ExecuteLocal");
+});
+
+test("bindKernelUser: the session is the account the kernel named, and its block carries the uid", () => {
+  const id = new SessionIdentity({ AXIS_SESSION: "s-door", AXIS_USER: "alice", AXIS_TENANT: "acme" });
+  assert.equal("uid" in id.identityBlock(), false, "no uid until the kernel names one");
+  const keyBefore = id.walletKey;
+  assert.equal(id.bindKernelUser({ uid: 1001, user: "bob" }), true);
+  assert.deepEqual(id.identityBlock(), {
+    session: "s-door", user: "bob", user_source: "kernel", uid: 1001, tenant: "acme", device_id: id.deviceId,
+  });
+  assert.equal(id.lineage.actor, "bob", "actor and principal followed the user");
+  assert.equal(id.lineage.principal, "bob");
+  assert.notEqual(id.walletKey, keyBefore, "the wallet is the bound user's");
+  assert.equal(id.bindKernelUser({ uid: 1001, user: "bob" }), false, "the same uid again changes nothing");
+  assert.throws(() => id.bindKernelUser({ uid: 1002, user: "carol" }), /belongs to uid 1001/);
+  assert.equal(id.user, "bob");
+  for (const bad of [{ uid: -1, user: "x" }, { uid: 1.5, user: "x" }, { uid: 1001, user: "" }, { uid: "1001", user: "x" }]) {
+    assert.throws(() => new SessionIdentity({}).bindKernelUser(bad), /needs a uid/);
+  }
+});
+
+test("bindKernelUser keeps an actor and principal that were set apart from the user", () => {
+  const id = new SessionIdentity({ AXIS_USER: "alice", AXIS_ACTOR: "worker", AXIS_PRINCIPAL: "team-lead" });
+  id.bindKernelUser({ uid: 1001, user: "alice" });
+  assert.equal(id.lineage.actor, "worker");
+  assert.equal(id.lineage.principal, "team-lead");
+});
+
+test("the broker wire carries the kernel's uid, and nothing that is not one", () => {
+  const id = new SessionIdentity({ AXIS_SESSION: "s-wire", AXIS_USER: "alice" });
+  id.bindKernelUser({ uid: 1001, user: "alice" });
+  const back = identityFromWire(JSON.parse(JSON.stringify(identityToWire(id))));
+  assert.equal(back.uid, 1001);
+  assert.equal(back.userSource, "kernel");
+  assert.equal(back.identityBlock().uid, 1001);
+  for (const uid of ["1001", -3, 2.5, null, undefined]) {
+    assert.equal(identityFromWire({ ...identityToWire(id), uid }).uid, null, String(uid));
+  }
+  assert.equal(identityToWire(new SessionIdentity({ AXIS_USER: "alice" })).uid, null);
+});
+
+test("processUid is the uid this process runs as, from the kernel: not in env, not on the block, and the wire's own", () => {
+  const own = typeof process.getuid === "function" ? process.getuid() : null;
+  const id = new SessionIdentity({ AXIS_SESSION: "s-proc", AXIS_USER: "alice", AXIS_PROCESS_UID: "0", PROCESS_UID: "0" });
+  assert.equal(id.processUid, own);
+  assert.equal("processUid" in id.identityBlock(), false);
+  assert.equal(new SessionIdentity({}, { processUid: 1001 }).processUid, 1001);
+  assert.equal(new SessionIdentity({}, { processUid: -1 }).processUid, null);
+  assert.equal(id.forCall().processUid, own, "a call is its session's process");
+  const sent = new SessionIdentity({ AXIS_SESSION: "s-sent" }, { processUid: 990 });
+  assert.equal(identityFromWire(JSON.parse(JSON.stringify(identityToWire(sent)))).processUid, 990);
+  assert.equal(identityFromWire({ ...identityToWire(sent), processUid: undefined }).processUid, null, "never the broker's own");
+  assert.equal(identityFromWire({ ...identityToWire(sent), processUid: "990" }).processUid, null);
+});
+
+test("the inference plane names the same kernel-named user", () => {
+  const p = new ProxyIdentity({ LLM_SESSION: "s-door", AXIS_USER: "alice" });
+  assert.equal("uid" in p.identityBlock(), false);
+  p.adoptKernelUser({ uid: 1001, user: "alice" });
+  assert.equal(p.identityBlock().user_source, "kernel");
+  assert.equal(p.identityBlock().uid, 1001);
+});
+
+test("accountForUid reads the user database's line for that uid, and nothing else", () => {
+  const line = (s) => () => s;
+  assert.deepEqual(accountForUid(1001, { lookup: line("bob:x:1001:1001:Bob:/home/bob:/bin/bash\n") }), {
+    name: "bob", uid: 1001, gid: 1001, home: "/home/bob", shell: "/bin/bash",
+  });
+  assert.equal(accountForUid(1001, { lookup: line("") }), null);
+  assert.equal(accountForUid(1001, { lookup: line("bob:x:1002:1002::/home/bob:/bin/bash") }), null, "another uid's line");
+  assert.equal(accountForUid(1001, { lookup: line("garbage") }), null);
+  assert.equal(accountForUid(-1, { lookup: line("root:x:0:0::/root:/bin/bash") }), null);
 });

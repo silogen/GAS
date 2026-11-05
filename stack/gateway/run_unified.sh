@@ -129,6 +129,12 @@
 #                                          mcp.json Authorization header
 #   GATEWAY_MCP_TOKEN_FILE -               the same token from a file (the service reads
 #                                          its systemd credential mcp-token instead)
+#   GATEWAY_SESSION_DOOR  (unset)          unix socket where the session's user starts it
+#                                          (scripts/session_door.mjs start): the kernel's
+#                                          uid for that caller is the session's user, and
+#                                          nothing runs before. GATEWAY_SESSION_DOOR_GID
+#                                          opens it to a group (0660); GAS_PEERCRED_BIN is
+#                                          the helper that reads the uid (else built with cc)
 #   GAS_LAYOUT            system           system: refuse to start unless this is the
 #                                          installed services (install_service_accounts.sh),
 #                                          so the desk user cannot change code, policies or

@@ -112,6 +112,7 @@ if [ -e /etc/systemd/system/gas-cred.service ]; then
 else
   expect_group gas-broker-proxy gas-broker
 fi
+expect_group gas-session gas "$(id -un)"
 in_group=0
 for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket; do
   if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi
@@ -154,6 +155,18 @@ if [ -e /etc/systemd/system/gas-cred.service ]; then
     "http://127.0.0.1:${cred_port:-13410}/tls/github.com/probe/probe.git/info/refs?service=git-receive-pack")"
   [ "$code" = 401 ] && ok "the git hop refuses a made-up ticket" || bad "the git hop answered a made-up ticket with ${code:-nothing}"
 fi
+
+echo "== session door =="
+door=/run/gas-session/door.sock
+got="$(stat -c '%U %G %a' "$door" 2>/dev/null)"
+[ "$got" = "gas gas-session 660" ] && ok "the session door is gas's, open to group gas-session" || bad "the session door is ${got:-missing}"
+helper="$(stat -c '%U %a' /opt/gas/bin/gas-peercred 2>/dev/null)"
+[ "$helper" = "root 755" ] && ok "gas-peercred, which reads the door's caller, is root's" || bad "gas-peercred is ${helper:-missing}"
+# GET /session starts nothing: it shows the session and who the kernel says asked.
+seen="$(/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs show --door "$door" 2>/dev/null \
+  | /opt/gas/bin/node -e 'let s="";process.stdin.on("data",(c)=>(s+=c)).on("end",()=>{try{const v=JSON.parse(s);process.stdout.write(`${v.you.uid} ${v.you.user}`)}catch{}})')"
+[ "$seen" = "$(id -u) $(id -un)" ] && ok "the session door names this caller uid $(id -u) ($(id -un)), from the kernel" \
+  || bad "the session door named this caller '${seen:-nothing}', not uid $(id -u) ($(id -un))"
 
 echo "== what the desk user still needs =="
 allowed "can read the /mcp token (gas-users; log in again after the install)" head -c1 /etc/gas/mcp-token

@@ -247,6 +247,44 @@ with a tombstone that nothing reopens. Auditors in the `gas-audit` group read
 `/var/lib/gas-audit/audit.db`, a snapshot the broker refreshes after
 checkpoints, never the live ledger.
 
+**Who the session is for.** The installed gateway runs as `gas`, so its own
+account says nothing about the person. Its session starts only when the desk
+user asks for it at the session door, `/run/gas-session/door.sock` (group
+`gas-session`: `gas` and `--desk-user`; log in again after the install to
+join it):
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
+```
+
+The gateway reads that caller's uid from the kernel (`SO_PEERCRED`, through
+`/opt/gas/bin/gas-peercred`, which the installer builds from
+`shared/peercred.c`), and the session's events and leases record that
+account as verified (`identity.user_source=kernel`, `identity.uid`,
+`principal_uid`). Until then it runs nothing. One gateway is one session: a
+second account is refused and recorded, and so are root and `gas` itself.
+`AXIS_USER=--desk-user` in `gateway.env` names the one account that may start
+it.
+
+Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
+is refused there as standing configuration). So while the ledger holds live
+work of yours, a start binds none: the door's answer names that work
+(`unbound`) and the session runs nothing. Start new work from the door, or
+resume one of the roots it named:
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
+```
+
+Work is its owner's: a root minted for an account the kernel named, and every
+lease under it, is resumed, completed or minted under only by a session acting
+as that uid. Another account's root is refused (`principal_mismatch`) and the
+refusal is recorded (`axis.lineage.principal_mismatch`). With `DEFENSECLAW_ROUTE=agent-gateway` the gateway passes that uid to
+DefenseClaw as `acting_for`; DefenseClaw honours it only on a managed device
+whose signed policy lists `gas` as a trusted connector, and selects that
+person's profile (`DEFENSECLAW_HOOK_SOCKET`, README).
+
 ## Notes
 
 - **`$HALO_TOOLS`** holds the built binaries — override it to install elsewhere.
