@@ -16,12 +16,14 @@
 //
 //   GAS_AUTHORITY_MANIFEST  the manifest (JSON); its signature is <manifest>.sig
 //   GAS_AUTHORITY_ANCHORS   the trust anchors (JSON): signing keys, revoked key
-//                           ids and min_version. Production refuses anchors that
-//                           anyone but root can write, or whose folder they can.
+//                           ids and min_version, read through one descriptor
+//                           that follows no link. Production refuses anchors
+//                           that anyone but root could write or replace: the
+//                           file, and every folder above it.
 
 import { createHash, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const MANIFEST_KIND = "gas.authority-manifest";
 export const ANCHORS_KIND = "gas.authority-anchors";
@@ -212,15 +214,55 @@ export function verifyAuthority({ manifestBytes, signatureBytes, anchors, floor 
   return { ...manifest, digest, key_id: signature.key_id, floor: min };
 }
 
-/** Why root alone cannot be trusted to write `path` and its folder, or null. */
-export function anchorsInsecure(path, { trustedUids = [0], platform = process.platform } = {}) {
+/**
+ * Why root alone cannot be trusted to have written the anchors at `path`, or
+ * null. `file` is the stat of the descriptor they are read through (`path`'s
+ * own lstat without one): a regular file, not a link, that root alone can
+ * write, still the file at `path`, under folders that, as the path resolves,
+ * let root alone replace what is in them. A sticky folder lets only an
+ * entry's owner, and the entry below it is checked in turn.
+ */
+export function anchorsInsecure(path, { trustedUids = [0], platform = process.platform, file = null } = {}) {
   if (platform === "win32") return "who can write a file cannot be checked on Windows";
-  for (const p of [path, dirname(path)]) {
-    const st = statSync(p);
-    if (!trustedUids.includes(st.uid)) return `${p} is owned by uid ${st.uid}, not root`;
-    if ((st.mode & 0o022) !== 0) return `${p} is writable by its group or others`;
+  const trusted = new Set([0, ...trustedUids]);
+  const st = file ?? lstatSync(path);
+  if (st.isSymbolicLink()) return `${path} is a link`;
+  if (!st.isFile()) return `${path} is not a regular file`;
+  if (!trusted.has(st.uid)) return `${path} is owned by uid ${st.uid}, not root`;
+  if ((st.mode & 0o022) !== 0) return `${path} is writable by its group or others`;
+  const folder = realpathSync(dirname(path));
+  const named = lstatSync(join(folder, basename(path)));
+  if (named.dev !== st.dev || named.ino !== st.ino) return `${path} was replaced after it was opened`;
+  for (let d = folder; ; d = dirname(d)) {
+    const ds = lstatSync(d);
+    if (!trusted.has(ds.uid)) return `${d} is owned by uid ${ds.uid}, not root`;
+    if ((ds.mode & 0o022) !== 0 && (ds.mode & 0o1000) === 0) return `${d} is writable by its group or others`;
+    if (dirname(d) === d) return null;
   }
-  return null;
+}
+
+// The anchors, read once through one descriptor that follows no link. In
+// production that descriptor, and every folder above it, is checked before a
+// byte of it is used.
+function readAnchors(path, production) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    if (e.code === "ELOOP" || e.code === "EMLINK") refuse("anchors_insecure", `${path} is a link`);
+    refuse("anchors_unreadable", `cannot read ${path}`);
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) refuse("anchors_unreadable", `${path} is not a regular file`);
+    if (production) {
+      const why = anchorsInsecure(path, { file: st });
+      if (why) refuse("anchors_insecure", why);
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function configuredPaths(env) {
@@ -242,12 +284,7 @@ function readAuthority(paths, env, floor) {
     }
   };
   if (!paths.anchors) refuse("anchors_unset", "GAS_AUTHORITY_ANCHORS is not set");
-  const anchorsBytes = read(paths.anchors, "anchors_unreadable");
-  if (String(env?.GAS_PROFILE || "").trim() === "production") {
-    const why = anchorsInsecure(paths.anchors);
-    if (why) refuse("anchors_insecure", why);
-  }
-  const anchors = parseAnchors(anchorsBytes);
+  const anchors = parseAnchors(readAnchors(paths.anchors, String(env?.GAS_PROFILE || "").trim() === "production"));
   const manifestBytes = read(paths.manifest, "manifest_unreadable");
   const signatureBytes = read(`${paths.manifest}.sig`, "signature_unreadable");
   return verifyAuthority({ manifestBytes, signatureBytes, anchors, floor });

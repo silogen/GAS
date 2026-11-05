@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, openSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import {
   ANCHORS_KIND,
@@ -211,6 +212,44 @@ test("production trusts anchors only when root alone can write them and their fo
   } else {
     assert.match(anchorsInsecure(f.anchorsPath), /not root/);
     assert.equal(anchorsInsecure(f.anchorsPath, { trustedUids: [process.getuid()] }), null);
+  }
+});
+
+test("anchors are read through one descriptor that follows no link; production checks that descriptor and every folder above it", { skip: process.platform === "win32" && "owners and links are POSIX" }, (t) => {
+  const f = authorityFixture(t, { version: 2 });
+  const uid = { trustedUids: [process.getuid()] };
+
+  const link = join(dirname(f.anchorsPath), "anchors-link.json");
+  symlinkSync(f.anchorsPath, link);
+  for (const env of [{ ...f.env, GAS_AUTHORITY_ANCHORS: link }, { ...f.env, GAS_AUTHORITY_ANCHORS: link, GAS_PROFILE: "production" }]) {
+    forgetAuthority();
+    const r = loadAuthority(env);
+    assert.equal(r.reason, "anchors_insecure", env.GAS_PROFILE ?? "dev");
+    assert.match(r.error, /is a link/);
+  }
+  assert.match(anchorsInsecure(link, uid), /is a link/);
+
+  // The descriptor's file must be the one the path names: a file swapped in after the open is refused.
+  const fd = openSync(f.anchorsPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const opened = fstatSync(fd);
+    copyFileSync(f.anchorsPath, `${f.anchorsPath}.new`);
+    renameSync(`${f.anchorsPath}.new`, f.anchorsPath);
+    assert.match(anchorsInsecure(f.anchorsPath, { ...uid, file: opened }), /was replaced after it was opened/);
+    assert.equal(anchorsInsecure(f.anchorsPath, uid), null, "the file now at the path, checked on its own");
+  } finally {
+    closeSync(fd);
+  }
+
+  // A folder above the anchors that others can write, not sticky, lets them replace what is below it.
+  const above = dirname(dirname(f.anchorsPath));
+  chmodSync(above, 0o777);
+  try {
+    assert.equal(anchorsInsecure(f.anchorsPath, uid), `${above} is writable by its group or others`);
+    chmodSync(above, 0o1777);
+    assert.equal(anchorsInsecure(f.anchorsPath, uid), null, "a sticky folder lets only an entry's owner replace it");
+  } finally {
+    chmodSync(above, 0o700);
   }
 });
 
