@@ -20,6 +20,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
+import { askSessionDoor } from "./session_door.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
@@ -75,8 +76,17 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
+/** A session door at which the kernel names `desk` for every caller, as alice. */
+function deskDoor(dir, desk) {
+  return {
+    path: process.platform === "win32" ? `\\\\.\\pipe\\gas-delegate-door-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock"),
+    sessionDoor: { readPeer: () => desk, lookupAccount: (uid) => (uid === desk.uid ? { name: "alice", uid } : null) },
+  };
+}
+
+async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "delegate-"));
+  const door = desk ? deskDoor(dir, desk) : null;
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
   const tokenFile = join(dir, "dc.token");
   await writeFile(tokenFile, dc.token);
@@ -102,9 +112,11 @@ async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
     GAS_DELEGATE: "on",
     GAS_DELEGATE_HARNESS: HARNESS,
     GATEWAY_MCP_TOKEN: "parent-token",
+    ...(door ? { GATEWAY_SESSION_DOOR: door.path } : {}),
     ...extra,
   };
-  const gw = createUnifiedGateway({ env, exec });
+  const gw = createUnifiedGateway({ env, exec, ...(door ? { sessionDoor: door.sessionDoor } : {}) });
+  if (door) await gw.door.listen();
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const port = gw.httpServer.address().port;
   const post = async (body, headers = {}) => {
@@ -215,6 +227,32 @@ test("with model auth, a subagent's model calls carry its own gateway's token: i
       assert.deepEqual(rows("axis.model_auth_denied").map((r) => r.identity.session), ["parent"], "only the parent's call without its token was refused");
     },
     { env: { GATEWAY_MODEL_AUTH: "token" } },
+  );
+});
+
+test("behind a session door, a subagent acts as the user the kernel named: its calls run, and its lease and session name that uid", async () => {
+  // Not this process's own uid, so a subagent acting as the gateway's account would not pass.
+  const desk = { uid: 2001, gid: 2001, pid: 4242 };
+  await withDelegation(
+    async ({ gw, post, rows, lease }) => {
+      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+      assert.equal(await post(conversation("run the tests")), 200);
+      await gw.runTool("pytest -q");
+
+      const out = await gw.delegate("run the tests RUN<<pytest -x>>");
+      assert.equal(out.outcome, "answered", out.text);
+      const [run] = JSON.parse(out.answer).runs;
+      assert.equal(run.isError, false, run.text);
+      assert.match(run.text, /ran pytest -x/);
+      assert.deepEqual([lease(out.lease).principal_uid, lease(out.lease).principal_source], [2001, "kernel"]);
+      assert.deepEqual(rows("axis.lineage.principal_mismatch"), []);
+      const start = rows("axis.session_start").find((e) => e.identity.session === out.session);
+      assert.deepEqual([start.identity.user, start.identity.uid, start.identity.user_source], ["alice", 2001, "kernel"]);
+      assert.deepEqual(start.session_door, { session: "parent" }, "the session whose user it acts as");
+      const [call] = rows("axis.toolcall").filter((e) => e.identity.session === out.session);
+      assert.equal(call.identity.uid, 2001);
+    },
+    { desk },
   );
 });
 

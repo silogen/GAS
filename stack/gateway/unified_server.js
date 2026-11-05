@@ -165,7 +165,10 @@ function approvedDecisions(decisions) {
  * `sessionDoor` the session door's kernel and user database (readPeer,
  * lookupAccount, ownUid; session_door.js). `inheritedTaint` (a taint summary
  * and the delegating session) starts a subagent's gateway tainted, as the
- * session that delegated to it is.
+ * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
+ * user the kernel named for the delegating session, and that session) starts
+ * a subagent's gateway as that user, so it acts as the uid its lease names;
+ * it is never read from env.
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -175,6 +178,7 @@ export function createUnifiedGateway({
   leaseCgroups = null,
   sessionDoor = {},
   inheritedTaint = null,
+  kernelUser = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -200,6 +204,7 @@ export function createUnifiedGateway({
   cfg.admission = admission.label;
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
+  if (kernelUser) identity.bindKernelUser(kernelUser);
   // The agent and conversation every row of this session names (shared/agent_id.js).
   const sessionIds = sessionHarness({ env, auditDb: env.AUDIT_DB, user: identity.user });
   if (inheritedTaint) {
@@ -388,6 +393,7 @@ export function createUnifiedGateway({
         const limitsDigest = leaseLimitsDigest(env);
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         if (door) extra.session_door = { pid: door.startedBy().pid };
+        else if (kernelUser) extra.session_door = { session: kernelUser.session };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
         if (s && !s.ok) {
@@ -931,6 +937,7 @@ export function createUnifiedGateway({
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
+  if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
 
   const doorConfig = sessionDoorFromEnv(env);
   if (doorConfig) {
@@ -1357,6 +1364,7 @@ export function createUnifiedGateway({
         approvals: null,
         leaseCgroups: subagentCgroups(),
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
+        kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });
       await new Promise((ok, fail) => {
         sub.httpServer.once("error", fail);

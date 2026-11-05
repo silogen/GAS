@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { startBrokerProcess } from "./test_support.js";
 import { createUnifiedGateway } from "../gateway/unified_server.js";
+import { askSessionDoor } from "../gateway/session_door.js";
 
 const HARNESS = fileURLToPath(new URL("../shared/testing/fake_subagent.mjs", import.meta.url));
 const echoExec = async (command) => ({
@@ -92,6 +93,58 @@ test("through the broker process, delegate mints the subagent's lease under the 
   assert.equal(JSON.parse(call.data).envelope, "ReadOnly");
   assert.deepEqual(subagent, ["axis.subagent.start", "axis.subagent.end"]);
   assert.equal(existsSync(env.AUDIT_DB), false, "neither gateway opened a ledger of its own");
+});
+
+test("through the broker process, behind a session door, a subagent acts as the user the kernel named", async (t) => {
+  const broker = await startBrokerProcess(t);
+  const dir = await mkdtemp(join(tmpdir(), "delegate-broker-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const up = await startUpstream();
+  t.after(() => up.server.close());
+  // Not this process's own uid, so a subagent acting as the gateway's account would not pass.
+  const desk = { uid: 2001, gid: 2001, pid: 4242 };
+  const gw = createUnifiedGateway({
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME ?? dir,
+      GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+      AUDIT_DB: join(dir, "gateway", "audit.db"),
+      GAS_POLICY_ENGINES: "none",
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: "gw-parent",
+      AXIS_USER: "alice",
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "keyword",
+      LEMON_UPSTREAM: up.url,
+      LEMON_TRANSLATE_LOCAL: "0",
+      DEVICE_SAMPLE_INTERVAL_MS: "0",
+      GAS_DELEGATE: "on",
+      GAS_DELEGATE_HARNESS: HARNESS,
+      GATEWAY_SESSION_DOOR: join(dir, "door.sock"),
+    },
+    exec: echoExec,
+    sessionDoor: { readPeer: () => desk, lookupAccount: (uid) => (uid === desk.uid ? { name: "alice", uid } : null) },
+  });
+  t.after(() => gw.close());
+  await gw.door.listen();
+  assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+  await gw.classifyRequest({ messages: [{ role: "user", content: "run the tests" }] });
+  await gw.runTool("pytest -q");
+
+  const out = await gw.delegate("run the tests RUN<<pytest -x>>");
+  assert.equal(out.outcome, "answered", out.text);
+  const [run] = JSON.parse(out.answer).runs;
+  assert.equal(run.isError, false, run.text);
+
+  const db = broker.db();
+  const owner = db.prepare("SELECT principal_uid, principal_source FROM leases WHERE lease_id = ?").get(out.lease);
+  const mismatches = db.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.lineage.principal_mismatch'").get().n;
+  const start = JSON.parse(db.prepare("SELECT data FROM events WHERE event = 'axis.session_start' AND session = ?").get(out.session).data);
+  db.close();
+  assert.deepEqual({ ...owner }, { principal_uid: 2001, principal_source: "kernel" });
+  assert.equal(mismatches, 0);
+  assert.deepEqual([start.identity.uid, start.identity.user_source, start.session_door], [2001, "kernel", { session: "gw-parent" }]);
 });
 
 test("through the broker process, the broker's own subagent limits hold whatever a gateway's env says", async (t) => {
