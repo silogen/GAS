@@ -347,7 +347,7 @@ async function runSession({ task, arm, repeat, cfg, args }) {
     AXIS_SESSION: session,
     AXIS_USER: process.env.USER || "lat",
     AXIS_TENANT: "t",
-    GAS_POLICY_AUTHORITY: "defenseclaw",
+    GAS_POLICY_ENGINES: "defenseclaw",
     DEFENSECLAW_URL: cfg.dcUrl,
     DEFENSECLAW_TOKEN_FILE: cfg.tokenFile,
     DEFENSECLAW_CONSULT: "enforce",

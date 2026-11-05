@@ -72,7 +72,7 @@ export AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json"
 export AXIS_TASK="Investigate a production regression and propose a fix. Reproduce locally if you can."
 export AXIS_JEV_REPLAY="$ROOTDIR/demos/jev_broker_poster/jev.replay.json"
 export AXIS_CATALOG_LEASE_MAP='{"Investigation":"L102","Testing":"L103"}'
-export GAS_POLICY_AUTHORITY="${GAS_POLICY_AUTHORITY:-none}"
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-none}"
 export LEMON_CLASSIFY=off
 mkdir -p "$H/state" "$H/harness" "$W/state" "$W/harness" "$W/channel" "$V/state" "$V/channel" "$D/helper"
 chmod 0700 "$W/channel" "$V/channel"

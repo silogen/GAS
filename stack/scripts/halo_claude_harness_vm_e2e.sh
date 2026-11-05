@@ -69,7 +69,7 @@ export AXIS_CATALOG=$ROOTDIR/catalog/deskside.catalog.json
 export AXIS_TASK="Investigate a production regression and propose a fix. Reproduce locally if you can."
 export AXIS_JEV_REPLAY=$ROOTDIR/demos/jev_broker_poster/jev.replay.json
 export AXIS_CATALOG_LEASE_MAP='{"Investigation":"L102","Testing":"L103"}'
-export GAS_POLICY_AUTHORITY="${GAS_POLICY_AUTHORITY:-none}"
+export GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-none}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 mkdir -p "$AXIS_STATE_ROOT" "$D/helper" "$D/channel"
 chmod 0700 "$D/channel"
