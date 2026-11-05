@@ -23,6 +23,7 @@
 # KEEP_LEDGER=<file> keeps a copy of the run's ledger; AXIS_USER / AXIS_TENANT
 # override the test identity.
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"

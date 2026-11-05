@@ -31,7 +31,8 @@ import {
 import { HARNESS_RECEIPT_PREFIX, liveLease } from "../../broker/checks.js";
 import { capMintToEnvelope, capMintToLease, envelopeWithin, grantsWithin } from "../../shared/catalog_admit.js";
 import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
-import { ENVELOPE_CODE } from "../../shared/state_namespace.js";
+import { subagentLimits } from "../../shared/subagent_limits.js";
+import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
 import {
@@ -42,6 +43,18 @@ import {
 
 export function runCommandId(session, seq, nonce = "") {
   return nonce ? `run:${session}:${nonce}:${seq}` : `run:${session}:${seq}`;
+}
+
+/** The depth of the nearest subagent lease at or above `id`; 0 when none. */
+function subagentDepthAt(store, id) {
+  const seen = new Set();
+  let row = id ? store?.get(id) : null;
+  while (row && !seen.has(row.lease_id)) {
+    seen.add(row.lease_id);
+    if (row.subagent_depth) return row.subagent_depth;
+    row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
+  }
+  return 0;
 }
 
 function storeDown(result) {
@@ -94,6 +107,7 @@ function blockedAdmit(env, extra = {}) {
     conflictingIntent: extra.conflictingIntent === true,
     staleEpoch: extra.staleEpoch === true,
     crossLeaseState: extra.crossLeaseState === true,
+    ledgerStateMismatch: extra.ledgerStateMismatch === true,
     policyDigest: extra.policyDigest ?? null,
     approver: extra.approver ?? null,
     evidence: extra.evidence ?? [],
@@ -422,24 +436,28 @@ export function commitRunAdmit(sink, args) {
       const expired = renew.code === LEASE_CODE.lease_expired;
       const completed = renew.code === LEASE_CODE.lease_completed;
       const completing = renew.code === LEASE_CODE.lease_completing;
+      const mismatch = renew.code === LEASE_CODE.state_mismatch;
+      const revoked = !stale && !missing && !expired && !completed && !completing && !mismatch;
       return {
         authorityStoreOk: true,
-        leaseRevoked: !stale && !missing && !expired && !completed && !completing,
+        leaseRevoked: revoked,
         unknownLease: missing,
         staleEpoch: stale,
         leaseExpired: expired,
         leaseCompleted: completed,
         leaseCompleting: completing,
+        ledgerStateMismatch: mismatch,
         crossLeaseState: false,
         receipt: null,
         admission: blockedAdmit(env, {
           ...flags,
-          leaseRevoked: !stale && !missing && !expired && !completed && !completing,
+          leaseRevoked: revoked,
           unknownLease: missing,
           staleEpoch: stale,
           leaseExpired: expired,
           leaseCompleted: completed,
           leaseCompleting: completing,
+          ledgerStateMismatch: mismatch,
         }),
       };
     }
@@ -505,6 +523,9 @@ export function commitRunAdmit(sink, args) {
     if (typeof sink.insertHandleNested !== "function") {
       throw new Error("handle store unavailable");
     }
+    // Only an admitted call slides the lease's expiry; its intent carries the
+    // result, which is what explains that expiry to the ledger check.
+    const expiry = sink.leases()?.slideExpiry?.(lease_id) ?? null;
     const handle_id = sink.insertHandleNested({
       handle_id: randomUUID(),
       lease_id,
@@ -530,6 +551,7 @@ export function commitRunAdmit(sink, args) {
       command: { seq, argv_redacted: argvRedacted },
       admission: admission.policyAdmission,
       trace_id: trace?.trace_id ?? null,
+      ...(expiry ? { expiry } : {}),
     });
 
     return {
@@ -614,7 +636,14 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
  * envelope, only the egress and AXIS capabilities that lease holds, and none
  * when it is narrowed (`capped`).
  *
- * @returns {{minted:boolean, held:boolean, capped?:boolean, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
+ * `subagent` mints a subagent's lease: one level below the nearest subagent
+ * above it, refused (subagent_depth, subagent_fanout, subagent_limit) beyond
+ * GAS_DELEGATE_DEPTH levels or GAS_DELEGATE_MAX_CHILDREN running under the
+ * parent or GAS_DELEGATE_MAX_LIVE running in the work (shared/subagent_limits.js).
+ * `ttl_sec` shortens the lease's expiry, so a subagent whose gateway died
+ * stops counting and its work expires.
+ *
+ * @returns {{minted:boolean, held:boolean, capped?:boolean, depth?:number|null, envelope?:string, policyDigest?:string|null, lease:object|null, reason?:string}|null}
  *   null when the sink is not a ledger (unit-test memSink).
  */
 export function commitTurnChild(sink, {
@@ -626,6 +655,8 @@ export function commitTurnChild(sink, {
   egress = [],
   catalog = null,
   category = null,
+  subagent = false,
+  ttl_sec = null,
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
@@ -638,6 +669,8 @@ export function commitTurnChild(sink, {
       egress,
       catalog,
       category,
+      subagent,
+      ttl_sec,
       env,
     });
   }
@@ -658,9 +691,24 @@ export function commitTurnChild(sink, {
   if (!parent) {
     return { minted: false, held: true, lease: null, reason: "no_root" };
   }
+  const store = sink.leases?.() ?? null;
+  const above = store?.get(parent) ?? null;
+  let depth = null;
+  if (subagent) {
+    depth = subagentDepthAt(store, parent) + 1;
+    const limits = subagentLimits(env);
+    const refused =
+      depth > limits.depth
+        ? "subagent_depth"
+        : (store?.liveSubagentChildren?.(parent) ?? 0) >= limits.children
+          ? "subagent_fanout"
+          : (store?.liveSubagents?.(above?.campaign_id ?? parent) ?? 0) >= limits.live
+            ? "subagent_limit"
+            : null;
+    if (refused) return { minted: false, held: true, lease: null, reason: refused, depth, limits };
+  }
   // Never wider than the lease it is minted under. A work-root has no envelope
   // of its own, so a turn under it keeps the one it was granted.
-  const above = sink.leases?.()?.get(parent) ?? null;
   const ceiling = above?.envelope ?? null;
   const capped = !envelopeWithin(ceiling, effective);
   if (capped) effective = normalizeEnvelope(ceiling);
@@ -680,6 +728,8 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
+    ...(depth ? { subagent_depth: depth } : {}),
+    ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
   });
   if (!mint?.ok) {
     return {
@@ -694,6 +744,7 @@ export function commitTurnChild(sink, {
     minted: true,
     held,
     capped,
+    depth,
     envelope: sel.envelope,
     policyDigest: sel.policyDigest,
     policyReason: sel.verified ? null : sel.reason,
@@ -781,6 +832,88 @@ export function commitCatalogChildren(sink, {
       };
     }
     return { ...d, lease_id, parent: parent_lease_id };
+  });
+}
+
+/** Who the start gate's probe leases belong to: no desk user resumes them. */
+export const POLICY_PROBE_PRINCIPAL = "gas-policy-probe";
+const MAX_PROBE_TARGETS = 16;
+
+/**
+ * Run receipts for the start gate (scripts/probe_envelope_policies.mjs) when
+ * the helper redeems receipts: a probe root and, per target ({ envelope,
+ * axis }), a child at that envelope with one receipt for `session`. The
+ * leases have no egress and no credential, so nothing run under them can
+ * publish, and WriteCapable needs no approver for the same reason: the child
+ * is a throwaway directory. The gate retires the root once it has run
+ * (retireLeaseCone); a root a crashed gate left is retired here first. Each
+ * policy is this process's own, and a target whose policy does not verify
+ * refuses the request.
+ */
+export function commitPolicyProbe(sink, { session, targets = [], env = process.env } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.commitPolicyProbe({ session, targets });
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return null;
+  const sid = typeof session === "string" ? safeLeaseId(session.trim()) : null;
+  if (!sid) return { ok: false, reason: "invalid_session" };
+  if (!Array.isArray(targets) || targets.length === 0 || targets.length > MAX_PROBE_TARGETS) {
+    return { ok: false, reason: "invalid_targets" };
+  }
+  const plan = [];
+  for (const t of targets) {
+    const envelope = Object.values(ENVELOPE).includes(t?.envelope) ? t.envelope : null;
+    const sel = envelope ? selectPolicyForLease({ envelope, axis: Array.isArray(t.axis) ? t.axis : [] }, env) : null;
+    if (!sel?.verified || sel.envelope !== envelope) {
+      return { ok: false, reason: `policy_unverified: ${[t?.envelope, ...(Array.isArray(t?.axis) ? t.axis : [])].join("+")}` };
+    }
+    plan.push({ envelope, axis: sel.axis ?? [], policy_digest: sel.policyDigest });
+  }
+  return sink.runInWriteTx(() => {
+    for (const left of sink.leases()?.listResumableRoots?.({ user: POLICY_PROBE_PRINCIPAL }) ?? []) {
+      retireLeaseCone(sink, left.lease_id);
+    }
+    const root = `policy-probe-${randomUUID()}`;
+    const rootMint = sink.applyLeaseNested({
+      command_id: `mint:${root}`,
+      op: LEASE_OP.mint,
+      lease_id: root,
+      parent_lease_id: null,
+      principal_user: POLICY_PROBE_PRINCIPAL,
+    });
+    if (!rootMint?.ok) return { ok: false, reason: rootMint?.code || "mint_failed" };
+    const leases = [];
+    for (const [i, p] of plan.entries()) {
+      const lease_id = `${root}-${i}`;
+      const mint = sink.applyLeaseNested({
+        command_id: `mint:${lease_id}`,
+        op: LEASE_OP.mint,
+        lease_id,
+        parent_lease_id: root,
+        envelope: p.envelope,
+        egress: [],
+        policy_digest: p.policy_digest,
+        axis: p.axis,
+      });
+      if (!mint?.ok) throw new Error(`policy probe: ${lease_id}: ${mint?.code || "mint_failed"}`);
+      const command_id = `probe:${sid}:${i}`;
+      const handle_id = sink.insertHandleNested({
+        handle_id: randomUUID(),
+        lease_id,
+        fingerprint: command_id,
+        harness_id: "policy-probe",
+        command_id,
+        lease_epoch: mint.lease.lease_epoch,
+        session: sid,
+      });
+      leases.push({ envelope: p.envelope, axis: p.axis, lease_id, command_id, handle_id });
+    }
+    sink.insertEvent({
+      event: "axis.policy_probe.admitted",
+      time: Date.now() / 1000,
+      identity: { session: sid },
+      lease_id: root,
+      leases: leases.map(({ envelope, axis, lease_id, command_id }) => ({ envelope, axis, lease_id, command_id })),
+    });
+    return { ok: true, root_lease_id: root, leases };
   });
 }
 

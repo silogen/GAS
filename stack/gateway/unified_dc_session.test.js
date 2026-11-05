@@ -412,7 +412,7 @@ test("flag on: the standalone planes refuse to start, the session needs both", a
   const inference = fileURLToPath(new URL("./inference_plane/server.js", import.meta.url));
   for (const entry of [tool, inference]) {
     const r = spawnSync(process.execPath, [entry], {
-      env: { ...process.env, DEFENSECLAW_SESSION: "on", GAS_POLICY_ENGINES: "none", AXIS_POLICY },
+      env: { ...process.env, GAS_LAYOUT: "user", DEFENSECLAW_SESSION: "on", GAS_POLICY_ENGINES: "none", AXIS_POLICY },
       encoding: "utf8",
       timeout: 20000,
       input: "",

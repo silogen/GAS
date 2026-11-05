@@ -120,6 +120,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] admission requires approval");
   }
   if (blockReason === "guard_unavailable") return say("[blocked] admission guard unavailable");
+  if (blockReason === BLOCK_REASON.ledger_state_mismatch) {
+    return say("[blocked] ledger integrity", {
+      why: "this lease's record does not match the authority log",
+    });
+  }
   if (blockReason === BLOCK_REASON.egress_refused) {
     return say("[blocked] egress refused", {
       limit: EGRESS_LIMIT[extra.egressCause] ?? null,

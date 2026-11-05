@@ -1,0 +1,96 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// The installer's DefenseClaw readiness wait (wait_http.sh): /health must
+// answer before gas-gateway starts, and a down or crashed policy service
+// fails the install.
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const WAIT = fileURLToPath(new URL("./wait_http.sh", import.meta.url));
+const INSTALL = fileURLToPath(new URL("./install_service_accounts.sh", import.meta.url));
+const skip = process.platform === "win32" ? "the installed services are Linux" : false;
+
+function waitHttp(url, attempts = 5, live = "") {
+  return spawnSync("/bin/bash", [WAIT, url, String(attempts), live], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: "/usr/bin:/bin" },
+  });
+}
+
+function listen(handler) {
+  return new Promise((resolve) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function urlOf(server, path = "/health") {
+  const { port } = server.address();
+  return `http://127.0.0.1:${port}${path}`;
+}
+
+test("wait_http succeeds only when /health returns success", { skip }, async (t) => {
+  const ok = await listen((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    const url = urlOf(ok);
+    const probe = spawnSync("/usr/bin/curl", ["-sf", "-m", "2", url], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin" },
+    });
+    if (probe.status !== 0) {
+      t.skip("curl cannot reach 127.0.0.1 from bash in this environment");
+      return;
+    }
+    const r = waitHttp(url, 10);
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+  } finally {
+    ok.close();
+  }
+});
+
+test("wait_http fails when /health is 503 or nothing answers", { skip }, async () => {
+  const down = await listen((_req, res) => {
+    res.writeHead(503);
+    res.end("down");
+  });
+  try {
+    const r = waitHttp(urlOf(down), 3);
+    assert.equal(r.status, 1, "503 is not ready");
+  } finally {
+    down.close();
+  }
+  const closed = waitHttp("http://127.0.0.1:1/health", 3);
+  assert.equal(closed.status, 1, "a closed port is not ready");
+});
+
+test("wait_http fails at once when the policy service is no longer active", { skip }, () => {
+  const started = Date.now();
+  const r = waitHttp("http://127.0.0.1:1/health", 50, "false");
+  assert.equal(r.status, 1);
+  assert.ok(Date.now() - started < 1000, `live-check should not wait out the attempts (${Date.now() - started}ms)`);
+});
+
+test("the installer waits for DefenseClaw /health before it starts the gateway", { skip }, () => {
+  const text = readFileSync(INSTALL, "utf8");
+  const startPolicy = text.indexOf("systemctl enable --now gas-policy.service");
+  const waitHealth = text.search(/wait_http .*DC_API_PORT\/health/);
+  const startGw = text.indexOf("systemctl enable --now gas-gateway.service");
+  assert.ok(startPolicy >= 0 && waitHealth >= 0 && startGw >= 0, "policy start, /health wait, and gateway start");
+  assert.ok(startPolicy < waitHealth && waitHealth < startGw, "wait sits between gas-policy and gas-gateway");
+  assert.match(text, /not_ready gas-policy/);
+});

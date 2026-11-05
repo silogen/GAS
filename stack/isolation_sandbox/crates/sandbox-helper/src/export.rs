@@ -21,7 +21,10 @@ use std::{
     ffi::OsStr,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Component, Path, PathBuf},
 };
 
@@ -198,6 +201,18 @@ pub fn extract_untrusted(archive: &[u8], dest: &Path) -> io::Result<ExportResult
     Ok(result)
 }
 
+/// Reads every entry of `archive` to its end and writes nothing: an archive
+/// that fails here would fail `extract_untrusted` too.
+pub fn check_archive(archive: &[u8]) -> io::Result<()> {
+    let mut tar = tar::Archive::new(archive);
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        entry.path()?;
+        io::copy(&mut entry, &mut io::sink())?;
+    }
+    Ok(())
+}
+
 /// Extracts the sandbox archive next to `source`, carries the host copies of
 /// `keep` and of refused entries over, then swaps it in with two renames and
 /// drops the old tree.
@@ -320,8 +335,21 @@ fn host_refused_entries(root: &Path, relative: &Path, out: &mut Vec<PathBuf>) ->
 }
 
 /// Tars the regular files and directories under `root` (not following links)
-/// for an import into the sandbox. A missing `root` is an empty import.
+/// for an import into the sandbox. A missing `root` is an empty import. Each
+/// entry is opened inside its parent's open directory and never through a
+/// link, so a path swapped for a link while it is packed is skipped, not
+/// followed out of `root`.
 pub fn pack_tree(root: &Path, limit: u64) -> Result<(Vec<u8>, ImportResult), HelperError> {
+    pack_tree_with(root, limit, &mut |_| {})
+}
+
+/// `pack_tree`, with `before_open` run after each entry's type is read and
+/// before it is opened.
+fn pack_tree_with(
+    root: &Path,
+    limit: u64,
+    before_open: &mut dyn FnMut(&Path),
+) -> Result<(Vec<u8>, ImportResult), HelperError> {
     let internal = |error: io::Error| HelperError::Internal(format!("pack: {error}"));
     let mut result = ImportResult {
         files: 0,
@@ -329,12 +357,12 @@ pub fn pack_tree(root: &Path, limit: u64) -> Result<(Vec<u8>, ImportResult), Hel
         skipped: Vec::new(),
     };
     let mut builder = tar::Builder::new(Vec::new());
-    match fs::symlink_metadata(root) {
-        Ok(meta) if meta.is_dir() => {
-            pack_dir(&mut builder, root, Path::new(""), limit, &mut result)?;
-        }
-        Ok(_) => result.skipped.push(format!("{} (not a directory)", root.display())),
+    match open_no_follow(root, true) {
+        Ok(dir) => pack_dir(&mut builder, &dir, Path::new(""), limit, &mut result, before_open)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if is_link_or_not_dir(&error) => {
+            result.skipped.push(format!("{} (not a directory)", root.display()));
+        }
         Err(error) => return Err(internal(error)),
     }
     let archive = builder.into_inner().map_err(internal)?;
@@ -343,21 +371,39 @@ pub fn pack_tree(root: &Path, limit: u64) -> Result<(Vec<u8>, ImportResult), Hel
 
 fn pack_dir(
     builder: &mut tar::Builder<Vec<u8>>,
-    root: &Path,
+    dir: &fs::File,
     relative: &Path,
     limit: u64,
     result: &mut ImportResult,
+    before_open: &mut dyn FnMut(&Path),
 ) -> Result<(), HelperError> {
     let internal = |error: io::Error| HelperError::Internal(format!("pack: {error}"));
-    let mut entries: Vec<_> = fs::read_dir(root.join(relative))
-        .map_err(internal)?
-        .flatten()
-        .collect();
+    let here = inside(dir);
+    let mut entries: Vec<_> = fs::read_dir(&here).map_err(internal)?.flatten().collect();
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
-        let child = relative.join(entry.file_name());
-        let meta = fs::symlink_metadata(entry.path()).map_err(internal)?;
-        if meta.is_dir() {
+        let name = entry.file_name();
+        let child = relative.join(&name);
+        let path = here.join(&name);
+        let meta = fs::symlink_metadata(&path).map_err(internal)?;
+        if !meta.is_dir() && !meta.is_file() {
+            result.skipped.push(format!("{} (not a regular file)", child.display()));
+            continue;
+        }
+        before_open(&child);
+        let opened = match open_no_follow(&path, meta.is_dir()) {
+            Ok(opened) => opened,
+            Err(error) if is_link_or_not_dir(&error) => {
+                result.skipped.push(format!("{} (changed while it was packed)", child.display()));
+                continue;
+            }
+            Err(error) => return Err(internal(error)),
+        };
+        let opened_meta = opened.metadata().map_err(internal)?;
+        let changed = opened_meta.is_dir() != meta.is_dir() || opened_meta.is_file() != meta.is_file();
+        if changed {
+            result.skipped.push(format!("{} (changed while it was packed)", child.display()));
+        } else if opened_meta.is_dir() {
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Directory);
             header.set_mode(0o755);
@@ -365,26 +411,43 @@ fn pack_dir(
             builder
                 .append_data(&mut header, &child, io::empty())
                 .map_err(internal)?;
-            pack_dir(builder, root, &child, limit, result)?;
-        } else if meta.is_file() {
-            result.bytes += meta.len();
+            pack_dir(builder, &opened, &child, limit, result, before_open)?;
+        } else {
+            result.bytes += opened_meta.len();
             if result.bytes > limit {
                 return Err(HelperError::Rejected(format!("import exceeds {limit} bytes")));
             }
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Regular);
-            header.set_mode(if meta.permissions().mode() & 0o100 != 0 { 0o755 } else { 0o644 });
-            header.set_size(meta.len());
-            let file = fs::File::open(entry.path()).map_err(internal)?;
+            header.set_mode(if opened_meta.permissions().mode() & 0o100 != 0 { 0o755 } else { 0o644 });
+            header.set_size(opened_meta.len());
             builder
-                .append_data(&mut header, &child, file)
+                .append_data(&mut header, &child, opened.take(opened_meta.len()))
                 .map_err(internal)?;
             result.files += 1;
-        } else {
-            result.skipped.push(format!("{} (not a regular file)", child.display()));
         }
     }
     Ok(())
+}
+
+/// `path`'s last component opened without following a link (and without
+/// blocking on a FIFO); `directory` also refuses anything but a directory.
+fn open_no_follow(path: &Path, directory: bool) -> io::Result<fs::File> {
+    let mut flags = nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK;
+    if directory {
+        flags |= nix::libc::O_DIRECTORY;
+    }
+    OpenOptions::new().read(true).custom_flags(flags).open(path)
+}
+
+/// A path whose next component the kernel looks up in `dir` itself, the
+/// directory that is open, not whatever its name points at now.
+fn inside(dir: &fs::File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn is_link_or_not_dir(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(nix::libc::ELOOP | nix::libc::ENOTDIR))
 }
 
 /// Picks `<root>/<session>/<sandbox>-<n>` that does not exist yet.
@@ -573,6 +636,24 @@ mod tests {
     }
 
     #[test]
+    fn check_archive_fails_where_extraction_would() {
+        let big = vec![b'a'; 40_000];
+        let bytes = archive(|builder| {
+            file(builder, "a.txt", &big);
+            file(builder, "b.txt", b"tail");
+        });
+        check_archive(&bytes).unwrap();
+        // A run of the stream delivered twice, as an export over WSL2's vsock can arrive.
+        let mut doubled = bytes[..1024].to_vec();
+        doubled.extend_from_slice(&bytes[512..]);
+        doubled.truncate(bytes.len());
+        assert!(check_archive(&doubled).is_err());
+        let dest = temp("check");
+        assert!(extract_untrusted(&doubled, &dest).is_err());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
     fn failed_sync_back_leaves_host_tree_and_no_debris() {
         let root = temp("swap-fail");
         let source = root.join("L1");
@@ -709,6 +790,47 @@ mod tests {
         let (_, missing) = pack_tree(&root.join("absent"), 1 << 20).unwrap();
         assert_eq!(missing.files, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_tree_skips_what_is_swapped_for_a_link_while_it_packs() {
+        let root = temp("pack-race");
+        let outside = temp("pack-race-outside");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/inner.txt"), "inner").unwrap();
+        fs::write(root.join("file.txt"), "plain").unwrap();
+        fs::write(root.join("kept.txt"), "kept").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let (bytes, result) = pack_tree_with(&root, 1 << 20, &mut |child| {
+            let path = root.join(child);
+            if child == Path::new("dir") {
+                fs::remove_dir_all(&path).unwrap();
+                std::os::unix::fs::symlink(&outside, &path).unwrap();
+            } else if child == Path::new("file.txt") {
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(outside.join("secret.txt"), &path).unwrap();
+            }
+        })
+        .unwrap();
+        let mut packed = Vec::new();
+        for entry in tar::Archive::new(bytes.as_slice()).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().display().to_string();
+            let mut body = String::new();
+            entry.read_to_string(&mut body).unwrap();
+            packed.push((path, body));
+        }
+        assert_eq!(packed, vec![("kept.txt".to_owned(), "kept".to_owned())]);
+        assert_eq!(
+            result.skipped,
+            vec![
+                "dir (changed while it was packed)".to_owned(),
+                "file.txt (changed while it was packed)".to_owned(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

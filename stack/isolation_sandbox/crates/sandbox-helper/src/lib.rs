@@ -18,6 +18,7 @@ mod harness_forward;
 mod helper;
 pub mod oci;
 pub mod server;
+pub mod tree;
 
 use std::{fmt::Write as _, path::Path};
 

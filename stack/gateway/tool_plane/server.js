@@ -66,6 +66,14 @@ import {
   tmpPath,
 } from "../../shared/state_namespace.js";
 import { assertCatalogCapabilitiesFromEnv, policyDir, selectPolicyForLease } from "../../shared/envelope_policy.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
+
+try {
+  enforceLayout({ env: process.env, component: "axis-mcp", userOnly: true });
+} catch (e) {
+  console.error(e.message || e);
+  process.exit(2);
+}
 
 const standingIntent = stripStandingIntentFlags(process.env);
 
@@ -135,6 +143,7 @@ const seeder = createWorkspaceSeeder({
   executor: sandboxing.executor,
   record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
   log,
+  headKey: identity.presentedLeaseId,
 });
 
 // The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)

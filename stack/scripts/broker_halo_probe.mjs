@@ -146,6 +146,7 @@ async function main() {
         {
           PATH: process.env.PATH,
           HOME: process.env.HOME,
+          GAS_LAYOUT: "user",
           BROKER_AUDIT_DB: broker.ledger,
           BROKER_GATEWAY_SOCKET: broker.gateway,
           BROKER_HELPER_SOCKET: broker.helper,

@@ -10,14 +10,20 @@ import {
   contentConsult,
   describeTaint,
   exceedsTaintCap,
+  governBetas,
   ingressConfig,
   isActionRule,
   ingressDigest,
+  offerOnlyServedTools,
   scanChunks,
+  servedTool,
   smuggledText,
   sourceClass,
+  stripProviderFields,
+  stripUngovernedTools,
   taintReasons,
   toolResults,
+  ungovernedToolUses,
   withheldNotice,
   withholdResults,
 } from "./ingress.js";
@@ -210,9 +216,146 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
   assert.deepEqual(
     [...ingressConfig({}).workspaceTools],
-    ["mcp__axis__run", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+    ["mcp__axis__run", "mcp__axis__delegate", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
   );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);
+});
+
+test("ingressConfig: ungoverned tools are kept in dev and stripped in production; strip-all and refuse only when set", () => {
+  const modes = (env, opts) => {
+    const c = ingressConfig(env, opts);
+    return [c.stripUngoverned, c.stripAll, c.refuseUngoverned];
+  };
+  assert.deepEqual(modes({}), [false, false, false]);
+  assert.deepEqual(modes({}, { production: true }), [true, false, false]);
+  assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "strip" }), [true, false, false]);
+  assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "strip-all" }), [false, true, false]);
+  assert.deepEqual(modes({ GAS_UNGOVERNED_TOOLS: "refuse" }, { production: true }), [false, true, true]);
+  assert.throws(() => ingressConfig({ GAS_UNGOVERNED_TOOLS: "observe" }), /keep\|strip\|strip-all\|refuse/);
+  assert.equal(ingressConfig({}).frontierBetas, null);
+  assert.deepEqual(
+    [...ingressConfig({ GAS_FRONTIER_BETAS: "claude-code-20250219, interleaved-thinking-2025-05-14" }).frontierBetas],
+    ["claude-code-20250219", "interleaved-thinking-2025-05-14"],
+  );
+});
+
+test("servedTool: the gateway's own tools under its server name, and the harness's bookkeeping", () => {
+  assert.equal(servedTool("mcp__axis__run"), true);
+  assert.equal(servedTool("mcp__axis__qa__ask"), true);
+  assert.equal(servedTool("ExitPlanMode"), true);
+  assert.equal(servedTool("Bash"), false);
+  assert.equal(servedTool("mcp__axis_evil__run"), false);
+  assert.equal(servedTool("mcp__gas__run", "gas"), true);
+  assert.equal(servedTool(undefined), false);
+});
+
+test("stripUngovernedTools: only other MCP servers' tools go; everything else stays as it came", () => {
+  const body = {
+    tools: [
+      { name: "mcp__axis__run", input_schema: {} },
+      { name: "Bash", input_schema: {} },
+      { name: "mcp__other__fetch", input_schema: {} },
+      { type: "web_search_20260318", name: "web_search" },
+    ],
+  };
+  assert.deepEqual(stripUngovernedTools(body), ["mcp__other__fetch"]);
+  assert.deepEqual(body.tools.map((t) => t.name), ["mcp__axis__run", "Bash", "web_search"]);
+  const oai = { tools: [{ type: "function", function: { name: "mcp__other__fetch" } }, { type: "function", function: { name: "get_weather" } }] };
+  assert.deepEqual(stripUngovernedTools(oai), ["mcp__other__fetch"]);
+  assert.deepEqual(oai.tools.map((t) => t.function.name), ["get_weather"]);
+});
+
+test("offerOnlyServedTools: only the gateway's tools and the harness's bookkeeping stay, in both shapes", () => {
+  const body = {
+    tools: [
+      { name: "mcp__axis__run", input_schema: {} },
+      { name: "mcp__axis__qa__ask", input_schema: {} },
+      { name: "TodoWrite", input_schema: {} },
+      { name: "Bash", input_schema: {} },
+      { name: "mcp__other__fetch", input_schema: {} },
+      { type: "custom", name: "mcp__axis__session_info", input_schema: {} },
+      { type: "web_search_20260318", name: "web_search" },
+      { type: "code_execution_20250825", name: "code_execution" },
+      { type: "bash_20250124", name: "bash" },
+    ],
+  };
+  assert.deepEqual(offerOnlyServedTools(body), ["Bash", "mcp__other__fetch", "web_search", "code_execution", "bash"]);
+  assert.deepEqual(
+    body.tools.map((t) => t.name),
+    ["mcp__axis__run", "mcp__axis__qa__ask", "TodoWrite", "mcp__axis__session_info"],
+  );
+
+  const oai = { tools: [{ type: "function", function: { name: "mcp__axis__run" } }, { type: "function", function: { name: "get_weather" } }] };
+  assert.deepEqual(offerOnlyServedTools(oai), ["get_weather"]);
+  assert.deepEqual(oai.tools.map((t) => t.function.name), ["mcp__axis__run"]);
+
+  // A provider-defined tool goes even under the gateway's name.
+  const named = { tools: [{ type: "web_fetch_20260318", name: "mcp__axis__run" }] };
+  assert.deepEqual(offerOnlyServedTools(named), ["mcp__axis__run"]);
+  assert.deepEqual(named.tools, []);
+
+  const clean = { tools: [{ name: "mcp__axis__run" }] };
+  assert.deepEqual(offerOnlyServedTools(clean), []);
+  assert.deepEqual(clean.tools, [{ name: "mcp__axis__run" }]);
+  assert.deepEqual(offerOnlyServedTools({ messages: [] }), []);
+  assert.deepEqual(offerOnlyServedTools({ tools: [{ name: "mcp__axis__run" }] }, "gas"), ["mcp__axis__run"]);
+});
+
+test("stripProviderFields: remote MCP servers and the code container do not go upstream", () => {
+  const body = { model: "m", mcp_servers: [{ type: "url", url: "https://example.invalid/mcp" }], container: "cntr_1", messages: [] };
+  assert.deepEqual(stripProviderFields(body), ["mcp_servers", "container"]);
+  assert.deepEqual(Object.keys(body), ["model", "messages"]);
+  assert.deepEqual(stripProviderFields({ model: "m" }), []);
+  assert.deepEqual(stripProviderFields(null), []);
+});
+
+test("governBetas: betas for provider-side tools never go upstream; an allowlist keeps only its own", () => {
+  assert.deepEqual(governBetas("claude-code-20250219,mcp-client-2025-11-20, interleaved-thinking-2025-05-14,code-execution-2025-08-25"), {
+    value: "claude-code-20250219,interleaved-thinking-2025-05-14",
+    removed: ["mcp-client-2025-11-20", "code-execution-2025-08-25"],
+  });
+  assert.deepEqual(governBetas(["files-api-2025-04-14", "skills-2025-10-02,advisor-tool-2026-03-01"]), {
+    value: "",
+    removed: ["files-api-2025-04-14", "skills-2025-10-02", "advisor-tool-2026-03-01"],
+  });
+  assert.deepEqual(governBetas("claude-code-20250219,context-management-2025-06-27", new Set(["claude-code-20250219"])), {
+    value: "claude-code-20250219",
+    removed: ["context-management-2025-06-27"],
+  });
+  assert.deepEqual(governBetas(undefined), { value: "", removed: [] });
+});
+
+test("ungovernedToolUses: calls to tools the model was not offered, in both shapes", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "fix it" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_1", name: "mcp__axis__run", input: {} },
+          { type: "tool_use", id: "toolu_2", name: "TodoWrite", input: {} },
+          { type: "tool_use", id: "toolu_3", name: "Bash", input: { command: "id" } },
+          { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "q" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_3", content: "uid=10000" }] },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "call_1", type: "function", function: { name: "Read", arguments: "{}" } },
+          { id: "call_2", type: "function", function: { name: "mcp__axis__run", arguments: "{}" } },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(ungovernedToolUses(body), [
+    { id: "toolu_3", name: "Bash" },
+    { id: "srvtoolu_1", name: "web_search" },
+    { id: "call_1", name: "Read" },
+  ]);
+  assert.deepEqual(ungovernedToolUses(anthropic()), [{ id: "toolu_2", name: "mcp__qa__ask" }]);
+  assert.deepEqual(ungovernedToolUses({ messages: [{ role: "user", content: "hi" }] }), []);
 });
