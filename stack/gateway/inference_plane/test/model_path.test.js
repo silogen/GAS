@@ -299,7 +299,7 @@ test("a 400 whose top-level message is a usage policy is the same refusal, and t
 });
 
 test("GAS_PROFILE=production with nothing set is strip-all: the frontier gets only the gateway's tools and the gateway's key", async () => {
-  await withModelPath({ GAS_PROFILE: "production", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path", LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
@@ -471,7 +471,7 @@ test("strip-all: a call to a tool the model was not offered is recorded once and
 });
 
 test("GAS_PROFILE=production with nothing set records a call to a tool the model was not offered, and refuses nothing", async () => {
-  await withModelPath({ GAS_PROFILE: "production" }, async ({ post, local, requests }) => {
+  await withModelPath({ GAS_PROFILE: "production", AXIS_SESSION: "model-path" }, async ({ post, local, requests }) => {
     assert.equal((await post(RAN_BASH)).status, 200);
     assert.equal((await post(RAN_BASH)).status, 200);
     assert.equal(local.seen.length, 2);
