@@ -548,7 +548,8 @@ export async function handleRun({
       blockReason: admission.block_reason,
       result: null,
     });
-    return emitBlocked(classified);
+    // A presented lease the start refused is not bound: its row says what it held.
+    return emitBlocked(classified, { lease: started?.lease });
   }
 
   if (brokered && !receipt) {
@@ -901,6 +902,8 @@ export async function handleRun({
     };
   }
 
+  // Another call may taint the session, or an approver clear it, while this one runs.
+  const ranUnder = envelopeAndTaint(lease);
   // The session sandbox's helper redeems the receipt with the broker before it execs.
   const ac = new AbortController();
   const tracked = identity?.lineage?.lease_id
@@ -957,6 +960,6 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, envelopeAndTaint(lease)),
+    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder),
   };
 }

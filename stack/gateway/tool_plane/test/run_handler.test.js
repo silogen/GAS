@@ -452,7 +452,7 @@ function publishEnv(dir, extra = {}) {
   };
 }
 
-function childIdentity(session, lease_id, campaign) {
+function childIdentity(session, lease_id, campaign, extra = {}) {
   return new SessionIdentity({
     AXIS_SESSION: session,
     AXIS_USER: "alice",
@@ -462,6 +462,7 @@ function childIdentity(session, lease_id, campaign) {
     AXIS_CAMPAIGN_ID: campaign,
     AXIS_PARENT_LEASE_ID: campaign,
     AXIS_NODE_ID: `n-${lease_id}`,
+    ...extra,
   });
 }
 
@@ -1431,6 +1432,35 @@ test("refusals: an admission refusal names the envelope and the taint in force",
   }
 });
 
+test("refusals: a revoked presented lease is named by its own envelope, whatever AXIS_ENVELOPE says", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-presented-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    sink.applyLeaseCommand({ command_id: "revoke:L-PUB", op: LEASE_OP.revoke, lease_id: "L-PUB" });
+    const present = (session, extra) =>
+      handleRun({
+        command: "echo hi",
+        identity: childIdentity(session, "L-PUB", "L-ROOT", extra),
+        seq: 0,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: noExec,
+      });
+    const refused = "[blocked] admission refused (the lease was revoked) under WriteCapable; command was not run";
+    assert.equal((await present("sess-no-envelope", {})).mcpText, refused, "no AXIS_ENVELOPE");
+    assert.equal(
+      (await present("sess-readonly-envelope", { AXIS_ENVELOPE: ENVELOPE.ReadOnly })).mcpText,
+      refused,
+      "AXIS_ENVELOPE asserts ReadOnly",
+    );
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: a command that ran and failed ends with its envelope; one that succeeded does not", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-failed-run-"));
   try {
@@ -1454,6 +1484,45 @@ test("refusals: a command that ran and failed ends with its envelope; one that s
     const tainted = await run(1, { envelope: ENVELOPE.ReadOnly, taint: taintBy("mcp__qa__ask", ["outside_source"]) });
     assert.equal(
       tainted.mcpText.split("\n").at(-1),
+      "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("refusals: a failed command names the taint it was admitted under, not one set or cleared while it ran", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-taint-while-running-"));
+  try {
+    const failed = { code: 6, stdout: "", stderr: "Could not resolve host", stdoutRaw: "", stderrRaw: "Could not resolve host", timedOut: false, durationMs: 1 };
+    // `whileRunning` is what another call, or an approver's clear, does to the session meanwhile.
+    const run = (id, whileRunning) =>
+      handleRun({
+        command: "pip install requests",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => {
+          whileRunning(id);
+          return failed;
+        },
+      });
+    const clean = identity("sess-tainted-while-running");
+    clean.lineage.envelope = ENVELOPE.ExecuteLocal;
+    const taintedMeanwhile = await run(clean, (id) => {
+      id.taint = taintBy("mcp__qa__ask", ["outside_source"]);
+    });
+    assert.equal(taintedMeanwhile.mcpText.split("\n").at(-1), "[envelope ExecuteLocal: no network]");
+    const tainted = identity("sess-cleared-while-running");
+    tainted.lineage.envelope = ENVELOPE.ReadOnly;
+    tainted.taint = taintBy("mcp__qa__ask", ["outside_source"]);
+    const clearedMeanwhile = await run(tainted, (id) => {
+      id.taint.cleared = { by: "ops", reason: "read it" };
+    });
+    assert.equal(
+      clearedMeanwhile.mcpText.split("\n").at(-1),
       "[envelope ReadOnly: read-only workspace, no network; the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)]",
     );
   } finally {
