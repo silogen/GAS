@@ -151,13 +151,19 @@ conversation and files, catalog admission) are in §3.5 to §3.13.
 | `prev_hash` | string \| null | `sha256…` | SHA-256 of the previous row's `data`, stamped by the shared sink in the insert transaction. Genesis is `null`. Pointer only — not a signature. |
 | `identity.session` | string | `cc-3f2a…` | session id |
 | `identity.user` | string | `<your-user>` | acting user |
-| `identity.user_source` | string enum | `<your-user-source>` | `env` \| `os` \| `sso` \| `unknown` |
+| `identity.user_source` | string enum | `<your-user-source>` | `kernel` \| `env` \| `os` \| `sso` \| `unknown` |
+| `identity.uid` | integer \| omitted | `1001` | the user's uid, when the kernel named it (`user_source=kernel`); omitted otherwise |
 | `identity.tenant` | string | `<your-tenant>` | tenant / org unit |
 | `identity.device_id` | string | `<device-hostname>` | host/device |
 
-**`identity.user` resolution:** no auth yet — value is asserted.
-`user_source` records the trust level (`env` = launcher-set, `os` = OS login user,
-`sso` = reserved for future auth). Shared logic: `stack/shared/identity_utils.js`.
+**`identity.user` resolution:** `user_source` records the trust level.
+`kernel` is the one verified value: with a session door (`GATEWAY_SESSION_DOOR`,
+`gateway/session_door.js`) the session starts only when someone asks for it
+there, the gateway reads that caller's uid from the kernel (`SO_PEERCRED`,
+`shared/peercred.js`), and `user` is that uid's account. Without a door the
+value is asserted: `env` = launcher-set (`AXIS_USER`), `os` = the gateway's own
+login user, `sso` = reserved for future auth. Shared logic:
+`stack/shared/identity_utils.js`.
 
 `session_start` and `toolcall` additionally carry:
 
@@ -223,6 +229,7 @@ conversation and files, catalog admission) are in §3.5 to §3.13.
 | `attestation.policy_digest_match` | boolean \| omitted | `false` on H0 abort (`mismatch` / `skipped` / `tpm_unavailable` / `axis_refused`). |
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
+| `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
 ### 3.2 `axis.toolcall`
@@ -394,7 +401,10 @@ Observation, not a grant. Emitted when omit-`AXIS_LEASE_ID` start sees at
 least one resumable root for this identity in the ledger (or wallet last-N).
 The start then refuses `resume_unresolved` and names those roots. Empty
 wallet on the same ledger still refuses. A different db, or a different
-user/tenant/workspace, mints.
+user/tenant/workspace, mints. Only roots the session could resume are named
+(§3.3.3): never a root whose owner the kernel named as another uid. At a
+session door the start's answer names them too (`unbound`), and the user's new
+work there (`new_work`, this start's `AXIS_NEW_WORK`) mints without an offer.
 
 ```json
 {
@@ -443,6 +453,35 @@ honored and admission refuses `lease_revoked`.
 `reason` is one of: `omitted`, `not_integer`, `out_of_range`,
 `unknown_catalog_row`, `not_minted`, `catalog_require_approval`, `folded`,
 `none_active`.
+
+### 3.3.3 `axis.lineage.principal_mismatch`
+
+A session presented a lease of work that is not its own, and it was refused:
+resuming it (`AXIS_LEASE_ID`, or `resume` at a session door), completing it
+(`AXIS_COMPLETE`), or minting a subagent's lease under it
+(`mint_child_lease.mjs`, which refuses without recording). A lease carries its
+root's owner (§12, Owner). An owner the kernel named (`principal_source=kernel`)
+admits only a session acting as that uid: the uid the session door read, or,
+without a door, the uid the session's own process runs as (`acting_uid`; a
+dev subagent's connector runs as the person). An owner only asserted admits a
+session the kernel named only under the same account name, and any other
+session as before. The start refuses `principal_mismatch` and binds nothing; a
+call it would have made is blocked with that `block_reason`. The resume offer
+(§3.3.2) names only work the session could resume.
+
+```json
+{
+  "event": "axis.lineage.principal_mismatch",
+  "identity": { "session": "cc-…", "user": "bob", "user_source": "kernel", "uid": 1002, "…": "…" },
+  "lease_id": "<presented-lease-id>",
+  "campaign_id": "<its-root>",
+  "owner": { "user": "alice", "uid": 1001, "source": "kernel" },
+  "acting_uid": 1002
+}
+```
+
+`acting_uid` is `null` when the session's uid is unknown (no door, and a
+platform without `getuid`), which no owner the kernel named admits.
 
 ### 3.4 `axis.sandbox_release` (session sandbox, `SANDBOX_SOCKET`)
 
@@ -726,6 +765,20 @@ tainted starts tainted: its first `axis.taint` row has `reasons`
 `["inherited"]` and `inherited_from`, the delegating session. Never the task
 or the answer.
 
+### 3.15 `axis.session_door` (unified gateway, `GATEWAY_SESSION_DOOR`)
+
+One row per start the session door refused (`gateway/session_door.js`).
+`refused` carries `reason`, `peer_uid` and `peer_pid` (the caller as the
+kernel named it, `null` when it could not be read) and `peer_user` (that
+uid's account, or `null`). Reasons: `session_belongs_to_another_user` (the
+session was started by another uid), `user_mismatch` (`AXIS_USER` names
+another account), `peer_is_root`, `peer_is_the_gateway` (the gateway's own
+account, in the system layout), `peer_has_no_account`, `peer_unreadable`. The
+identity block is the session's own: before the session starts it is still
+the asserted one. Lineage fields only once the session has a lease. A start
+the door accepts is the `axis.session_start` that follows, with
+`identity.user_source=kernel`, `identity.uid` and `session_door.pid`.
+
 ---
 
 ## 4. Field reference — `axis.toolcall`
@@ -783,6 +836,7 @@ What happened **after** admission.
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
+| `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
@@ -1595,6 +1649,17 @@ A failed renew uses the existing refuse: `admission.decision=refuse`,
   → fail-closed. Same `lease_id`, different `command_id` is not mint idempotency.
 - D2 `leases` rows with no command log are adopted as `mint:<lease_id>` so the
   first D3 renew replays instead of treating the row as a mint conflict.
+
+**Owner.** A root's `principal_user`, `principal_tenant` and `principal_workspace`
+are the session's identity at its mint. `principal_uid` and `principal_source`
+are set only when the kernel named the user (`principal_source=kernel`, the
+session door; `identity.uid` on the session's events); an asserted user leaves
+both `NULL`. A child that names no user of its own inherits all three user
+fields from its parent, so every lease under a door-started root carries the
+uid. The authority log fixes all five (§17): a row whose owner was edited is
+`state_mismatch`. The owner is enforced: a lease is resumed, completed or
+minted under only by a session its owner admits (§3.3.3), else
+`principal_mismatch`.
 
 TTL, saga compensation, M3, evidence, and attestation are not D3. The two-tree
 poster is D4 (`scripts/two_tree_poster.mjs`): a labelled replay file keys

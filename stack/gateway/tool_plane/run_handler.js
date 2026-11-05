@@ -113,6 +113,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     const named = ids.length ? ` (${ids.join(", ")})` : "";
     return `[blocked] resume unresolved${named}; set AXIS_LEASE_ID or AXIS_NEW_WORK=1; command was not run`;
   }
+  if (blockReason === BLOCK_REASON.principal_mismatch) {
+    return "[blocked] this lease is another account's work; command was not run";
+  }
   if (
     blockReason === "policy" ||
     blockReason === "lease_revoked" ||
@@ -270,6 +273,7 @@ export async function handleRun({
   let leaseCompleting = false;
   let resumeUnresolved = false;
   let conflictingIntent = false;
+  let principalMismatch = false;
   let crossLeaseState = false;
   let admission = null;
 
@@ -303,6 +307,7 @@ export async function handleRun({
       leaseCompleting = started.code === LEASE_CODE.lease_completing;
       resumeUnresolved = started.code === LEASE_CODE.resume_unresolved;
       conflictingIntent = started.code === LEASE_CODE.conflicting_intent;
+      principalMismatch = started.code === LEASE_CODE.principal_mismatch;
       // A start refusal this list does not name still refuses, including a
       // write transaction that threw (runInWriteTx returns no code).
       if (
@@ -312,7 +317,8 @@ export async function handleRun({
         !leaseCompleted &&
         !leaseCompleting &&
         !resumeUnresolved &&
-        !conflictingIntent
+        !conflictingIntent &&
+        !principalMismatch
       ) {
         unknownLease = true;
       }
@@ -334,6 +340,7 @@ export async function handleRun({
         leaseCompleting,
         resumeUnresolved,
         conflictingIntent,
+        principalMismatch,
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
         requireApproval:
@@ -476,6 +483,7 @@ export async function handleRun({
       leaseCompleting,
       resumeUnresolved,
       conflictingIntent,
+      principalMismatch,
       crossLeaseState,
       policyDigest,
       approver,

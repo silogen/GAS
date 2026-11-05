@@ -9,6 +9,8 @@
 // sanitisation, session-id minting — lives in exactly one place. Each plane
 // passes its own env-var key list to resolveUser(); everything else is shared.
 
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { randomUUID } from "node:crypto";
 
@@ -41,6 +43,32 @@ export function makeSessionId(envSession, prefix) {
   return `${prefix}-${randomUUID()}`;
 }
 
+function passwdLine(uid) {
+  try {
+    return execFileSync("getent", ["passwd", String(uid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    });
+  } catch {
+    try {
+      return readFileSync("/etc/passwd", "utf8").split("\n").find((l) => l.split(":")[2] === String(uid)) ?? "";
+    } catch {
+      return "";
+    }
+  }
+}
+
+/** The account a uid names in the system's user database (getent, so
+ *  directory accounts resolve too, else /etc/passwd): { name, uid, gid,
+ *  home, shell }, or null when there is none. */
+export function accountForUid(uid, { lookup = passwdLine } = {}) {
+  if (!Number.isInteger(uid) || uid < 0) return null;
+  const f = String(lookup(uid) || "").trim().split("\n")[0].split(":");
+  if (f.length < 7 || !f[0] || Number(f[2]) !== uid) return null;
+  return { name: f[0], uid, gid: Number(f[3]), home: f[5], shell: f[6] };
+}
+
 /** Resolve the acting user and WHERE it came from.
  *
  *  This is a deskside, single-machine, no-auth box. The honest principal is
@@ -49,6 +77,10 @@ export function makeSessionId(envSession, prefix) {
  *    - `env`     an explicit value in one of `envVarKeys` (asserted by launcher)
  *    - `os`      the resolved OS login user (default on a deskside box)
  *    - `unknown` neither was resolvable
+ *
+ *  A fourth source is not resolved here: `kernel`, the uid of whoever started
+ *  the session through the gateway's session door, read with SO_PEERCRED
+ *  (gateway/session_door.js). Only that one is verified.
  *
  *  `user_source` keeps the telemetry honest and gives a clean upgrade path:
  *  when real auth arrives the launcher sets source="sso"; the field stays. */

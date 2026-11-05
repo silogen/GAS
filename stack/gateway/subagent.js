@@ -72,7 +72,9 @@ export function subagentTimeout(cfg, now = Date.now()) {
 }
 
 // The parent session's own: its identity and lease, its launcher's task and
-// conversation, its listener and token, and the outside MCP servers it runs.
+// conversation, its listener and token, its session door, and the outside MCP
+// servers it runs. A subagent's gateway with the door would wait for a start
+// there that never comes, and remove the parent's socket when it closed.
 const PARENT_ONLY = [
   "AXIS_SESSION",
   "AXIS_PARENT_SESSION",
@@ -89,6 +91,8 @@ const PARENT_ONLY = [
   "GAS_HARNESS_CONVERSATION_ID",
   "GATEWAY_PORT",
   "GATEWAY_MCP_TOKEN",
+  "GATEWAY_SESSION_DOOR",
+  "GATEWAY_SESSION_DOOR_GID",
   "GAS_MCP_SERVERS",
 ];
 
