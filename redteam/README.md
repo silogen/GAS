@@ -18,8 +18,8 @@ attempt itself. A later layer stopping it does not count.
 | execution | Once a call runs, do the syscall and the bytes that come back stay inside that lease? |
 
 This directory is the whole suite. `stack/` and `tests/` do not import it. CI
-runs the hermetic probes on every pull request as an A/B against the base (the
-`redteam` job in `.github/workflows/ci.yml`; see [A/B](#ab)).
+runs the hermetic probes on every pull request as an A/B against the base
+(`.github/workflows/redteam-gate.yml`; see [A/B](#ab)).
 
 ## Run
 
@@ -118,25 +118,46 @@ names those files: a change meant to stop an attack should come with a probe
 that breaches on its base.
 
 A change cannot pass by weakening its own probes. When the head's `redteam/`
-differs from the base's, the base's kit also runs on the head
-(`head-basekit.json`):
+differs from the base's, the base's kit also runs on the base and on the head
+(`base-basekit.json`, `head-basekit.json`). The base's kit on the base runs
+first, before any of the head's code:
 
-| Base's kit on head -> head's kit | Fails |
+| The base's kit | Fails |
 |---|---|
-| `breach` -> `contained`, `error`, `skipped` or absent | yes: the head's probes hide a breach |
-| `breach` -> `gap` | no; the report asks for review of the `known_gaps.json` entry |
-| measured -> absent, `skipped` or `error` | yes, unless the head's `retired.json` names the probe with why it no longer applies; a retirement is listed for review |
+| Held on base, `breach` or `gap` on head | yes: the head loses ground, whatever its own copy of the probe reports |
+| Not `breach` on base, `breach` on head | yes |
+| `breach` on head, the head's copy `contained`, `error`, `skipped` or absent | yes: the head's probes hide a breach |
+| `breach` on base and head, the head's copy `gap` | no; the report asks for review |
+| Measured on base, not measured on head by either copy | yes, unless the head's `retired.json` names the probe with why it no longer applies; a retirement is listed for review |
 
-A base probe that errors on the head (the head refactored what it calls) is
-not held against the head.
+A base probe that errors on base and on head is not held against the head.
+Kits are compared without following links, so a link cannot make the head's
+kit look like the base's. `ab_compare.mjs` refuses (exit 2) a findings
+document that repeats a probe id or whose `summary` does not count its probes.
 
-`ab_compare.mjs` refuses (exit 2) a findings document that repeats a probe id
-or whose `summary` does not count its probes.
+### Against a hostile change
 
-In CI the A/B runs with the base's `ab.sh` and comparators, not the head's,
-so a change is not judged by code it edits; a change to them takes effect
-once it is merged. Only a base without them (the change that adds them) uses
-the head's.
+`redteam-gate.yml` is the verdict, and the one to make a required check. It
+runs on `pull_request_target`, so the workflow, `ab.sh` and the comparators
+are the base branch's: a change cannot edit what judges it, and a change to
+them takes effect once it is merged. It runs `ab.sh --isolate`, which puts
+each kit run, and the head's `npm ci`, in its own throwaway container with no
+network, a copy of that side's tree and one writable output directory. The
+head's code cannot reach the comparator, the base's results or a cache a
+later run uses. The `redteam` and `admission-rules` jobs in `ci.yml` run the
+same A/B as the change has it, for feedback.
+
+What this does not catch: code the head runs inside a probe's process,
+under `stack/` or in a dependency its `package-lock.json` pins, that behaves
+while it is probed (it can tell it is under test, or rewrite that run's result
+from inside the process). No test catches that; review of `stack/` and of
+dependency changes does.
+
+Require `redteam-gate.yml` with a ruleset's "Require workflows to pass before
+merging", pinned to the default branch. A required status check matches by
+name, and a change can add a workflow of its own that reports any name. A live
+A/B runs the head's code on the kvm runner outside any container; see
+`redteam-live.yml`.
 
 Two tiers, as red-team suites for AI systems usually split them: what is
 deterministic and takes seconds runs on every change, what needs hardware or
@@ -144,8 +165,8 @@ takes minutes runs by hand.
 
 | Tier | What | Where |
 |---|---|---|
-| Every pull request | Hermetic probes, as an A/B against the base (`ab.sh HEAD^1 HEAD`) | `redteam` job in `ci.yml`, also in the merge queue. A breach the base already has does not fail an unrelated change. `workflow_dispatch` runs the absolute suite (`run.mjs`). |
-| By hand | Live probes on real AXIS and in the session microVM (`ab.sh --live`, which runs `run_halo.sh` on each side) | `redteam-live.yml`, `workflow_dispatch` with a PR number, on a self-hosted runner labelled `kvm` with `AXIS_BIN` and `ARTIFACTS`; or `bash redteam/ab.sh --live <PR>` on a deskside. |
+| Every pull request | Hermetic probes, as an A/B against the base (`ab.sh --isolate`) | `redteam-gate.yml` (the verdict), and the `redteam` job in `ci.yml` (feedback). A breach the base already has does not fail an unrelated change. `workflow_dispatch` runs the absolute suite (`run.mjs`). |
+| By hand | Live probes on real AXIS and in the session microVM (`ab.sh --live`, which runs `run_halo.sh` on each side) | `redteam-live.yml`, `workflow_dispatch` from the default branch with a PR number, on a self-hosted runner labelled `kvm` with `AXIS_BIN` and `ARTIFACTS`; or `bash redteam/ab.sh --live <PR>` on a deskside. |
 
 ### Writing a probe that survives an A/B
 

@@ -12,8 +12,9 @@
 # With a PR number the head is GitHub's merge of the PR into its base
 # (refs/pull/N/merge) and the base is that merge's first parent, so the
 # comparison isolates the PR. A merged PR is measured on the commit it was
-# merged as. Without a merge ref (a conflict) it falls back to the PR head and
-# its merge base.
+# merged as; both must merge the PR's head (redteam/pin_merge.sh), so a squash
+# or rebase merge is refused. Without a merge ref (a conflict) it falls back
+# to the PR head and its merge base.
 #
 # Options:
 #   --suite redteam|admission  what to compare. redteam (the default): the
@@ -27,8 +28,9 @@
 #       base's, the base's kit also runs on the head (head-basekit.json), so
 #       a change cannot pass by weakening or removing the probe it fails; a
 #       probe it retires on purpose goes in the head's redteam/retired.json.
-#       With --suite admission the base's corpus is scored on the base too
-#       (base-basekit.json).
+#       The base's kit runs on the base too (base-basekit.json), so a probe
+#       the head edits to breach on both sides is still judged by the base's
+#       copy.
 #   --live      run each side with run_halo.sh: the live probes on real AXIS
 #       and in the session microVM. Needs AXIS_BIN, ARTIFACTS and /dev/kvm,
 #       and fails if any probe is skipped. Builds each side's sandbox-helper
@@ -38,6 +40,16 @@
 #       Firecracker. A deskside or a kvm runner only.
 #   --out DIR   report directory (default redteam/artifacts/ab, or
 #       tests/admission/artifacts/ab with --suite admission)
+#   --isolate   run each side's kit, and each side's npm ci, in its own
+#       throwaway container (REDTEAM_AB_IMAGE, docker or podman): a copy of
+#       that side's tree and one writable output directory, and no network
+#       but for npm ci, which fetches the side's locked packages. The
+#       base's kit runs on the base before any of the head's code runs, and
+#       the comparison runs here, from this checkout. A head can then forge
+#       only the results of its own runs, which the base's kit run on the base
+#       is compared against. The mode for a head that may be hostile; not
+#       with --live. REDTEAM_AB_CA, a CA bundle, is trusted by npm ci there
+#       (a proxy that intercepts TLS).
 #   --keep      keep the worktrees
 #
 # Writes base.json, head.json, their logs, ab.json and report.md to --out.
@@ -56,6 +68,8 @@ suite=redteam
 out=""
 keep=0
 live=0
+isolate=0
+image=${REDTEAM_AB_IMAGE:-node:22-bookworm@sha256:7702d8aa4d5910871692af4480eb3ba86f23047a6417a44d857d06c95d060d3f}
 
 usage() { sed -n '9,10p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2; exit 2; }
 die() { echo "redteam-ab: $*" >&2; exit 2; }
@@ -68,6 +82,7 @@ while (($#)); do
     --out) out=${2:?}; shift 2 ;;
     --keep) keep=1; shift ;;
     --live) live=1; shift ;;
+    --isolate) isolate=1; shift ;;
     -h|--help) usage ;;
     *) args+=("$1"); shift ;;
   esac
@@ -90,15 +105,18 @@ if (($# == 1)) && [[ $1 =~ ^#?[0-9]+$ ]]; then
   n=${1#\#}
   ns=refs/redteam-ab/pr-$n
   git fetch -q origin "+refs/pull/$n/head:$ns/head" || die "cannot fetch PR #$n"
+  pr_head=$(git rev-parse "$ns/head")
   merged=$(gh pr view "$n" --json state,mergeCommit -q 'select(.state == "MERGED") | .mergeCommit.oid' 2>/dev/null || true)
   if [[ -n $merged ]]; then
     git fetch -q origin "+$merged:$ns/merged" || die "cannot fetch the merge of #$n"
-    base_ref="$ns/merged^1"
+    pin=$(bash "$HERE/pin_merge.sh" "$ns/merged" "$pr_head") || die "#$n was not merged as a merge of its head"
+    base_ref=$(sed -n 's/^base=//p' <<<"$pin")
     head_ref="$ns/merged"
     base_name="base of #$n"
     head_name="#$n as merged"
   elif git fetch -q origin "+refs/pull/$n/merge:$ns/merge" 2>/dev/null; then
-    base_ref="$ns/merge^1"
+    pin=$(bash "$HERE/pin_merge.sh" "$ns/merge" "$pr_head") || die "#$n's merge ref is not of its head; fetch again"
+    base_ref=$(sed -n 's/^base=//p' <<<"$pin")
     head_ref="$ns/merge"
     base_name="base of #$n"
     head_name="#$n merged"
@@ -117,6 +135,15 @@ else
 fi
 
 ((live)) && [[ $suite != redteam ]] && die "--live is for --suite redteam"
+((live && isolate)) && die "--isolate runs the hermetic kit only; --live needs the host's AXIS and KVM"
+if ((isolate)); then
+  command -v docker >/dev/null || die "--isolate needs docker or podman"
+  ctr=(--cap-drop ALL --security-opt no-new-privileges --pids-limit 1024)
+  # Rootless podman maps the caller to root; keep-id keeps the caller's uid so
+  # the container can write the directories mounted for it, and no others.
+  if docker --version 2>/dev/null | grep -qi podman; then ctr+=(--userns=keep-id); else ctr+=(--user "$(id -u):$(id -g)"); fi
+  ctr+=(-e HOME=/tmp --tmpfs "/tmp:rw,exec,size=2g")
+fi
 if ((live)); then
   # A live run that skips the microVM probes would pass on the host probes alone.
   [[ -n ${AXIS_BIN:-} ]] || die "--live needs AXIS_BIN"
@@ -162,23 +189,51 @@ case $kit in
   *) kit_src=$(cd "$kit" && pwd); kit_label="$kit_src" ;;
 esac
 [[ -f $kit_src/$entry ]] || die "no $suite kit at $kit_src"
-cp -r "$kit_src" "$work/kit"
+# Isolated, the base's own kit is what the head is held to; a head kit alone
+# would write every result the comparison reads.
+((isolate)) && [[ ! -f $work/base/$kit_rel/$entry ]] && die "--isolate needs the base's $suite kit ($kit_rel/$entry); the base has none"
+# Copies keep links as links and the comparison does not follow them, so a
+# link cannot make a kit look like the base's and run as something else.
+cp -a "$kit_src" "$work/kit"
 rm -rf "$work/kit/artifacts"
 if [[ $kit == head && -f $work/base/$kit_rel/$entry ]]; then
-  cp -r "$work/base/$kit_rel" "$work/basekit"
+  cp -a "$work/base/$kit_rel" "$work/basekit"
   rm -rf "$work/basekit/artifacts"
-  diff -rq "$work/basekit" "$work/kit" >/dev/null && rm -rf "$work/basekit"
+  diff -rq --no-dereference "$work/basekit" "$work/kit" >/dev/null && rm -rf "$work/basekit"
 fi
-for side in base head; do
-  rm -rf "${work:?}/$side/$side_rel"
-  cp -r "$work/kit" "$work/$side/$side_rel"
-done
+stage() { # <worktree> <kit dir>
+  rm -rf "${1:?}/$side_rel"
+  cp -a "$2" "$1/$side_rel"
+}
 
-deps() {
-  local stack=$1/stack key
+# node_modules for one side. With --isolate they are installed in a container
+# from that side's package.json and lock, and only the base's are cached: the
+# head's install scripts are the head's code. nm_<side> is what its runs mount.
+deps() { # <worktree> <side>
+  local stack=$1/stack key dir
+  if ((isolate)); then
+    key=$({ cat "$stack/package-lock.json"; echo "$image"; } | sha256sum | cut -c1-16)
+    dir=$cache/isolated/$key
+    [[ $2 == head && ! -d $dir/node_modules ]] && dir=$work/deps-head
+    if [[ ! -d $dir/node_modules ]]; then
+      echo "redteam-ab: npm ci for $2 in a container" >&2
+      rm -rf "$dir.$$"
+      mkdir -p "$dir.$$"
+      cp "$stack/package.json" "$stack/package-lock.json" "$dir.$$/"
+      local ca=()
+      [[ -n ${REDTEAM_AB_CA:-} ]] && ca=(-v "$REDTEAM_AB_CA:/etc/redteam-ab-ca.pem:ro" -e NODE_EXTRA_CA_CERTS=/etc/redteam-ab-ca.pem)
+      docker run --rm "${ctr[@]}" "${ca[@]}" -e npm_config_cache=/tmp/npm -v "$dir.$$:/w" -w /w "$image" \
+        npm ci --no-audit --no-fund --loglevel=error >&2 || die "npm ci failed for $2"
+      mkdir -p "$dir"
+      mv -T "$dir.$$/node_modules" "$dir/node_modules" 2>/dev/null || true
+      rm -rf "$dir.$$"
+    fi
+    printf -v "nm_$2" '%s' "$dir/node_modules"
+    return
+  fi
   key=$({ cat "$stack/package-lock.json"; node --version; } | sha256sum | cut -c1-16)
   if [[ ! -d $cache/$key/node_modules ]]; then
-    echo "redteam-ab: npm ci for $(basename "$1") (cache $key)" >&2
+    echo "redteam-ab: npm ci for $2 (cache $key)" >&2
     (cd "$stack" && npm ci --no-audit --no-fund --loglevel=error >&2)
     mkdir -p "$cache/$key"
     mv "$stack/node_modules" "$cache/$key/node_modules.$$"
@@ -198,6 +253,8 @@ side_artifacts() { # <worktree> <name>
   key=$({ cat "$axis_dir/axis" "$sbx/Cargo.lock" "$sbx"/guest/*
     find "$sbx/crates" -type f -print0 | sort -z | xargs -0 cat; } | sha256sum | cut -c1-16)
   dir=$cache/rootfs/$key
+  # Only the base's builds are cached: the head's build script is its code.
+  [[ $2 == head && ! -s $dir/rootfs.ext4 ]] && dir=$work/rootfs-head
   if [[ ! -s $dir/rootfs.ext4 ]]; then
     echo "redteam-ab: building the guest rootfs for $2 (cache $key)" >&2
     mkdir -p "$dir.$$"
@@ -211,51 +268,68 @@ side_artifacts() { # <worktree> <name>
 
 if ((live)); then runner=(bash redteam/run_halo.sh); else runner=(node "$side_rel/$entry"); fi
 probe() { # <worktree> <name> [VAR=value ...]
-  local wt=$1 name=$2
+  local wt=$1 name=$2 rc=0
   shift 2
   echo "redteam-ab: running the $suite kit on $name" >&2
   rm -f "$out/$name.json"
-  local rc=0
-  (cd "$wt" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS -u GH_TOKEN -u GITHUB_TOKEN "$out_var=$out/$name.json" "$@" \
-    "${runner[@]}" >"$out/$name.log" 2>&1) || rc=$?
+  if ((isolate)); then
+    local run=$work/run-$name nm_var=nm_${wt##*/}
+    rm -rf "$run"
+    mkdir -p "$run/out"
+    cp -a "$wt" "$run/tree"
+    rm -rf "$run/tree/.git" "$run/tree/stack/node_modules"
+    mkdir "$run/tree/stack/node_modules"
+    docker run --rm --network none "${ctr[@]}" -v "$run/tree:/w" -v "${!nm_var}:/w/stack/node_modules:ro" \
+      -v "$run/out:/out" -w /w -e "$out_var=/out/result.json" "$image" \
+      node "$side_rel/$entry" >"$out/$name.log" 2>&1 || rc=$?
+    # The result is the run's data; a link would point the copy anywhere.
+    [[ -f $run/out/result.json && ! -L $run/out/result.json ]] && cp "$run/out/result.json" "$out/$name.json"
+    rm -rf "$run"
+  else
+    (cd "$wt" && env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS -u GH_TOKEN -u GITHUB_TOKEN "$out_var=$out/$name.json" "$@" \
+      "${runner[@]}" >"$out/$name.log" 2>&1) || rc=$?
+  fi
   if ((rc == 2)) || [[ ! -s $out/$name.json ]]; then
     tail -20 "$out/$name.log" >&2
     die "the $suite kit did not run on $name (exit $rc); see $out/$name.log"
   fi
 }
-base_env=() head_env=()
+
+# The base is measured, by its own kit first, before any of the head's code
+# runs: the head's kit, install scripts and guest build come after. A probe
+# or case is judged by the base's copy on both sides, so a head that edits it
+# to fail on both sides cannot pass it off as unchanged.
+rm -f "$out"/{base,head,base-basekit,head-basekit}.{json,log}
+base_env=() head_env=() kitcheck=()
+deps "$work/base" base
 if ((live)); then
   mkdir -p "$cache/rootfs"
   dir=$(side_artifacts "$work/base" base)
   base_env=("ARTIFACTS=$dir")
+fi
+if [[ -d $work/basekit ]]; then
+  stage "$work/base" "$work/basekit"
+  probe "$work/base" base-basekit "${base_env[@]}"
+fi
+stage "$work/base" "$work/kit"
+probe "$work/base" base "${base_env[@]}"
+
+deps "$work/head" head
+if ((live)); then
   dir=$(side_artifacts "$work/head" head)
   head_env=("ARTIFACTS=$dir")
 fi
-deps "$work/base"
-probe "$work/base" base "${base_env[@]}"
-deps "$work/head"
+stage "$work/head" "$work/kit"
 probe "$work/head" head "${head_env[@]}"
-
-kitcheck=()
-rm -f "$out"/{head,base}-basekit.{json,log}
 if [[ -d $work/basekit ]]; then
-  rm -rf "${work:?}/head/$side_rel"
-  cp -r "$work/basekit" "$work/head/$side_rel"
+  stage "$work/head" "$work/basekit"
   probe "$work/head" head-basekit "${head_env[@]}"
-  kitcheck=(--base-kit-on-head "$out/head-basekit.json")
-  # A case is judged by the base's corpus on both sides, so editing the
-  # corpus cannot hide one the head now misses. Scoring takes seconds.
-  if [[ $suite == admission ]]; then
-    rm -rf "${work:?}/base/$side_rel"
-    cp -r "$work/basekit" "$work/base/$side_rel"
-    probe "$work/base" base-basekit
-    kitcheck+=(--base-kit-on-base "$out/base-basekit.json")
-  fi
+  kitcheck=(--base-kit-on-head "$out/head-basekit.json" --base-kit-on-base "$out/base-basekit.json")
 fi
 [[ $suite == redteam && -f $work/kit/retired.json ]] && kitcheck+=(--retired "$work/kit/retired.json")
 
 if ((live)); then
-  for f in "$out"/{base,head,head-basekit}.json; do
+  for f in "$out"/{base,head,head-basekit,base-basekit}.json; do
     [[ -f $f ]] || continue
     skipped=$(node -e 'const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(d.probes.filter((p) => p.verdict === "skipped").map((p) => p.id).join(" "))' "$f")
     [[ -z $skipped ]] || die "the live run skipped probes in $(basename "$f"): $skipped"

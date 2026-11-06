@@ -59,9 +59,10 @@ the corpus cannot be scored.
 
 ## In CI
 
-The `admission-rules` job in `.github/workflows/ci.yml` scores the corpus on
-the pull request and on its base with the same copy of this directory
-(`redteam/ab.sh --suite admission HEAD^1 HEAD`; each side gets it as
+The `admission` job in `.github/workflows/redteam-gate.yml` (the verdict; the
+`admission-rules` job in `ci.yml` runs the same for feedback) scores the
+corpus on the pull request and on its base with the same copy of this
+directory (`redteam/ab.sh --isolate --suite admission`; each side gets it as
 `tests/admission-kit/`) and compares them case by case
 (`corpus_compare.mjs`):
 
@@ -73,7 +74,10 @@ the pull request and on its base with the same copy of this directory
 | `false_block` -> `allowed` | False block fixed. |
 
 A corpus the head cannot score (a rule file that does not load, or vendored
-files that do not match their pins) fails, whatever the base did. When the
+files that do not match their pins) fails, whatever the base did, and so does
+a base that cannot score a corpus the head did not edit. Two results of one
+corpus that repeat a case id, lack one the other has, or miscount their cases
+cannot be compared and fail. When the
 pull request edits this directory, the base's copy is also scored on both
 sides; a case it caught on base and misses on head fails, so a change cannot
 pass by dropping, relabelling or rewriting the case its rules now miss. Cases

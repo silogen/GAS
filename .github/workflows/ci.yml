@@ -74,11 +74,11 @@ jobs:
           cache-dependency-path: stack/package-lock.json
 
       - name: A/B comparison and live-gate tests
-        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs
+        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs redteam/pin_merge.test.mjs
 
-      # The change is judged by its base's A/B runner and comparators, not by
-      # code it edits. A file the base lacks (the change adds it) runs as the
-      # head has it.
+      # Feedback only: a pull request can edit this file, so the verdict is
+      # redteam-gate.yml's, which runs as the base has it. This runs the
+      # base's A/B runner and comparators where the base has them.
       - name: Take the A/B runner from the base
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: |
@@ -131,9 +131,9 @@ jobs:
       - name: Corpus comparison and vendored-file tests
         run: node --test tests/admission/corpus_compare.test.mjs tests/admission/vendored.test.mjs
 
-      # The change is judged by its base's A/B runner and comparators, not by
-      # code it edits. A file the base lacks (the change adds it) runs as the
-      # head has it.
+      # Feedback only: a pull request can edit this file, so the verdict is
+      # redteam-gate.yml's, which runs as the base has it. This runs the
+      # base's A/B runner and comparators where the base has them.
       - name: Take the A/B runner from the base
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: |

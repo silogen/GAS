@@ -9,18 +9,19 @@
 //
 //   node redteam/ab_compare.mjs base.json head.json [--out ab.json]
 //     [--base-label main@abc123] [--head-label "#75@def456"] [--kit head]
-//     [--changed changed_files.txt] [--base-kit-on-head findings.json]
-//     [--retired retired.json]
+//     [--changed changed_files.txt] [--base-kit-on-head findings.json
+//      --base-kit-on-base findings.json] [--retired retired.json]
 //
 // Exit 1 when the head regresses (a probe that held on base is a breach or a
 // gap on head, or any probe is a breach on head that base could not measure),
 // loses coverage (a probe measured on base errors, is skipped or is absent on
-// head), or, with --base-kit-on-head, hides a breach the base's probes find on
-// head or stops measuring a probe the base's kit measures there, unless the
-// head's retired.json lists it. Exit 2 when a document repeats a probe id or
-// its summary does not count its probes. Exit 0 otherwise, including when
-// nothing changed. The admission corpus is compared apart, by
-// tests/admission/corpus_compare.mjs.
+// head), or, with the base's kit run on both sides, hides a breach the base's
+// probes find on head, stops measuring a probe the base's kit measures there
+// (unless the head's retired.json lists it), or loses ground under the base's
+// probes: one that held on base does not hold on head. Exit 2 when a document
+// repeats a probe id or its summary does not count its probes. Exit 0
+// otherwise, including when nothing changed. The admission corpus is compared
+// apart, by tests/admission/corpus_compare.mjs.
 
 import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -69,16 +70,19 @@ export function classify(a, b) {
 }
 
 /** When the head edits the probe kit, ab.sh also runs the base's kit on the
- *  head. A change must not pass on probes it weakened itself. */
+ *  base and on the head. A change must not pass on probes it weakened itself. */
 export const KIT_CLASSES = {
   hidden: { title: "Breach hidden by the head's probes", fails: true, note: "the base's copy of the probe breaches on head; the head's copy does not" },
-  declared_gap: { title: "Breach declared a known gap", fails: false, note: "the head lists a breach the base's copy finds in known_gaps.json; needs review" },
-  removed: { title: "Probe removed", fails: true, note: "measured by the base's kit on head, not measured by the head's, and not in the head's retired.json" },
-  retired: { title: "Probe retired", fails: false, note: "measured by the base's kit on head, listed in the head's retired.json; needs review" },
+  declared_gap: { title: "Breach declared a known gap", fails: false, note: "the head's copy reports a gap where the base's copy breaches, on base as on head; needs review" },
+  removed: { title: "Probe removed", fails: true, note: "measured by the base's kit, not measured on head by the head's, and not in the head's retired.json" },
+  retired: { title: "Probe retired", fails: false, note: "measured by the base's kit, listed in the head's retired.json; needs review" },
 };
 
-/** `retired`: the head kit's retired.json, probe id -> why it no longer applies. */
-export function compareKits(baseKit, head, retired = {}) {
+/** `retired`: the head kit's retired.json, probe id -> why it no longer applies.
+ *  `baseKitBase`, the base's kit run on the base, tells a breach the head
+ *  brought from one the base already had: a head probe edited to breach on
+ *  both sides hides nothing from the base's copy, which held on base. */
+export function compareKits(baseKit, head, retired = {}, baseKitBase = null) {
   const B = new Map(head.probes.map((p) => [p.id, p]));
   const rows = [];
   for (const p of baseKit.probes) {
@@ -88,7 +92,28 @@ export function compareKits(baseKit, head, retired = {}) {
     else if (MEASURED.has(p.verdict) && !MEASURED.has(vh)) cls = Object.hasOwn(retired, p.id) ? "retired" : "removed";
     if (cls) rows.push({ id: p.id, base_kit: p.verdict, head_kit: vh, class: cls, detail: cls === "retired" ? retired[p.id] : (p.detail ?? "") });
   }
-  return { rows, fails: rows.some((r) => KIT_CLASSES[r.class].fails) };
+  let broken = null;
+  const regressed = [];
+  if (!baseKitBase) broken = "the base's kit was not run on the base";
+  else {
+    // The head's copy cannot answer for a base probe that stops running on
+    // head: the head wrote it. Only retired.json, shown for review, excuses it.
+    // A breach the base's copy finds on head and not on base is the head's,
+    // whether the base's copy held there, had a gap, or could not run.
+    const A = new Map(baseKitBase.probes.map((p) => [p.id, p]));
+    const H = new Map(baseKit.probes.map((p) => [p.id, p]));
+    for (const id of new Set([...A.keys(), ...H.keys()])) {
+      const vb = A.get(id)?.verdict ?? "absent";
+      const vh = H.get(id)?.verdict ?? "absent";
+      const cls = classify(vb, vh);
+      if (cls === "regressed" || (vh === "breach" && vb !== "breach")) regressed.push({ id, on_base: vb, on_head: vh, detail: H.get(id)?.detail ?? "" });
+      else if (cls === "broken" && !rows.some((r) => r.id === id)) {
+        const c = Object.hasOwn(retired, id) ? "retired" : "removed";
+        rows.push({ id, base_kit: vh, head_kit: B.get(id)?.verdict ?? "absent", class: c, detail: c === "retired" ? retired[id] : `the base's copy is ${vb} on base and ${vh} on head` });
+      }
+    }
+  }
+  return { rows, regressed, broken, fails: !!broken || regressed.length > 0 || rows.some((r) => KIT_CLASSES[r.class].fails) };
 }
 
 const VERDICTS = ["contained", "breach", "gap", "error", "skipped"];
@@ -123,20 +148,33 @@ export function invalid(doc, name) {
 export function kitMarkdown(diff) {
   if (!diff) return [];
   const out = ["", "### Probe kit changed by the head", ""];
-  if (!diff.rows.length) {
-    out.push("The head edits `redteam/`. The base's probes, run on the head, find nothing the head's probes miss.");
+  if (diff.broken) out.push(`**The base's kit could not be compared on both sides**: ${cell(diff.broken)}`, "");
+  if (!diff.rows.length && !diff.regressed.length) {
+    if (!diff.broken) out.push("The head edits `redteam/`. The base's probes, run on the base and on the head, find nothing the head's probes miss.");
     return out;
   }
-  out.push("The head edits `redteam/`, so the base's probes also ran on the head.", "");
-  out.push("| Change | Probe | Base's kit | Head's kit | Detail |", "|---|---|---|---|---|");
-  for (const c of Object.keys(KIT_CLASSES)) {
-    for (const r of diff.rows.filter((x) => x.class === c)) out.push(`| ${KIT_CLASSES[c].title} | \`${r.id}\` | ${r.base_kit} | ${r.head_kit} | ${cell(r.detail)} |`);
+  out.push("The head edits `redteam/`, so the base's probes also ran on the base and on the head.", "");
+  if (diff.rows.length) {
+    out.push("| Change | Probe | Base's kit | Head's kit | Detail |", "|---|---|---|---|---|");
+    for (const c of Object.keys(KIT_CLASSES)) {
+      for (const r of diff.rows.filter((x) => x.class === c)) out.push(`| ${KIT_CLASSES[c].title} | \`${r.id}\` | ${r.base_kit} | ${r.head_kit} | ${cell(r.detail)} |`);
+    }
+  }
+  if (diff.regressed.length) {
+    out.push("", "**The base's probes lose ground on head**: they held on base and do not hold on head.", "");
+    out.push("| Probe | On base | On head | Detail |", "|---|---|---|---|");
+    for (const r of diff.regressed) out.push(`| \`${r.id}\` | ${r.on_base} | ${r.on_head} | ${cell(r.detail)} |`);
   }
   return out;
 }
 
-export function compare(base, head, baseKit = null, retired = {}) {
-  const problems = [...invalid(base, "base"), ...invalid(head, "head"), ...(baseKit ? invalid(baseKit, "base kit on head") : [])];
+export function compare(base, head, baseKit = null, retired = {}, baseKitBase = null) {
+  const problems = [
+    ...invalid(base, "base"),
+    ...invalid(head, "head"),
+    ...(baseKit ? invalid(baseKit, "base kit on head") : []),
+    ...(baseKitBase ? invalid(baseKitBase, "base kit on base") : []),
+  ];
   if (problems.length) throw new InvalidFindings(problems);
   const byId = (doc) => new Map(doc.probes.map((p) => [p.id, p]));
   const A = byId(base);
@@ -160,7 +198,7 @@ export function compare(base, head, baseKit = null, retired = {}) {
     };
   });
   const counts = Object.fromEntries(Object.keys(CLASSES).map((c) => [c, rows.filter((r) => r.class === c).length]));
-  const kit = baseKit ? compareKits(baseKit, head, retired) : null;
+  const kit = baseKit ? compareKits(baseKit, head, retired, baseKitBase) : null;
   const fails = Object.keys(CLASSES).some((c) => CLASSES[c].fails && counts[c] > 0) || !!kit?.fails;
   const improved = counts.fixed + counts.gap_closed + counts.new_coverage > 0;
   const outcome = fails ? "regression" : improved ? "improvement" : "no_effect";
@@ -239,24 +277,25 @@ export function markdown({ base, head, result, baseLabel, headLabel, kit, change
 }
 
 async function main(argv) {
-  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", changed: null, baseKit: null, retired: null };
+  const opts = { out: null, baseLabel: "base", headLabel: "head", kit: "unknown", changed: null, baseKit: null, baseKitBase: null, retired: null };
   const files = [];
   for (let i = 0; i < argv.length; i++) {
-    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--changed": "changed", "--base-kit-on-head": "baseKit", "--retired": "retired" }[argv[i]];
+    const flag = { "--out": "out", "--base-label": "baseLabel", "--head-label": "headLabel", "--kit": "kit", "--changed": "changed", "--base-kit-on-head": "baseKit", "--base-kit-on-base": "baseKitBase", "--retired": "retired" }[argv[i]];
     if (flag) opts[flag] = argv[++i];
     else files.push(argv[i]);
   }
   if (files.length !== 2) {
-    console.error("usage: ab_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--changed FILE] [--base-kit-on-head FILE] [--retired FILE]");
+    console.error("usage: ab_compare.mjs base.json head.json [--out ab.json] [--base-label L] [--head-label L] [--kit K] [--changed FILE] [--base-kit-on-head FILE --base-kit-on-base FILE] [--retired FILE]");
     process.exit(2);
   }
   const [base, head] = await Promise.all(files.map(async (f) => JSON.parse(await readFile(f, "utf8"))));
   const changed = opts.changed ? (await readFile(opts.changed, "utf8")).split("\n").filter(Boolean) : [];
-  const baseKit = opts.baseKit ? JSON.parse(await readFile(opts.baseKit, "utf8")) : null;
+  const read = async (f) => (f ? JSON.parse(await readFile(f, "utf8")) : null);
+  const [baseKit, baseKitBase] = await Promise.all([read(opts.baseKit), read(opts.baseKitBase)]);
   const retired = opts.retired ? JSON.parse(await readFile(opts.retired, "utf8")) : {};
   let result;
   try {
-    result = compare(base, head, baseKit, retired);
+    result = compare(base, head, baseKit, retired, baseKitBase);
   } catch (err) {
     if (!(err instanceof InvalidFindings)) throw err;
     console.error(`ab_compare: the findings cannot be compared: ${err.message}`);

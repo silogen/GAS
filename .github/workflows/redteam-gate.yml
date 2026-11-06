@@ -1,0 +1,102 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: Red team gate
+
+# The verdict on what a pull request does to GAS's defences: the hermetic red
+# team and the admission corpus, each an A/B of the PR merged into its base
+# against that base (redteam/ab.sh).
+#
+# Require this workflow with a ruleset's "Require workflows to pass before
+# merging", pinned to the default branch, not by a status check name: a PR
+# can add a workflow of its own whose job reports any name. The `verdict` job
+# is the one result to read.
+#
+# pull_request_target runs this file, and every script it calls, as the base
+# branch has them, so a PR cannot edit what judges it. The PR's code runs only
+# inside `ab.sh --isolate` containers: no network, no token, a copy of its own
+# tree and one output directory each. The base's kit runs on the base before
+# any of the PR's code, and the comparison runs here. The `redteam` and
+# `admission-rules` jobs in ci.yml run the same A/B as the PR has it, for
+# feedback only.
+#
+# Nothing here is cached: this event's cache is the base branch's, which a
+# PR's code must not write.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ab:
+    name: red team gate (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [redteam, admission]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # The only step with a token, and it runs no PR code. GitHub updates the
+      # merge ref after the event, so it waits for one of the PR's head.
+      - name: Fetch the PR's merge
+        id: refs
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          ref=refs/redteam-gate/pr-$PR/merge
+          for try in 1 2 3 4 5 6; do
+            git -c "http.https://github.com/.extraheader=$auth" fetch -q --no-tags origin "+refs/pull/$PR/merge:$ref" ||
+              { echo "PR #$PR has no merge ref (a conflict?); resolve it" >&2; exit 2; }
+            if pin=$(bash redteam/pin_merge.sh "$ref" "$HEAD_SHA"); then
+              echo "$pin" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep $((try * 10))
+          done
+          exit 2
+
+      - name: A/B (isolated, base vs the PR)
+        env:
+          SUITE: ${{ matrix.suite }}
+          BASE: ${{ steps.refs.outputs.base }}
+          HEAD: ${{ steps.refs.outputs.head }}
+        run: bash redteam/ab.sh --isolate --suite "$SUITE" --out "$RUNNER_TEMP/ab" "$BASE" "$HEAD"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redteam-gate-${{ matrix.suite }}
+          path: ${{ runner.temp }}/ab/
+          if-no-files-found: ignore
+
+  verdict:
+    name: red team gate
+    needs: ab
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.ab.result }}
+        run: |
+          [[ $RESULT == success ]] || { echo "the red team gate did not pass: $RESULT" >&2; exit 1; }
