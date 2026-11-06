@@ -70,7 +70,7 @@ const MAX_OAUTH_RESPONSE = 1024 * 1024;
 const REFRESH_EARLY_S = 60;
 const CODE_FLOW_TTL_MS = 15 * 60 * 1000;
 const DEVICE_MAX_S = 30 * 60;
-// Sign-ins under way, in all and per uid. One counts once started, until it
+// Sign-ins under way, in all and per uid. One counts from its start, until it
 // expires unfinished or its finish ends: a device flow's finish polls for up
 // to DEVICE_MAX_S.
 const MAX_PENDING = 32;
@@ -357,11 +357,15 @@ export class PersonSignin {
     this.#gcPending();
     const mine = [...this.#pending.values()].filter((p) => p.uid === uid).length;
     if (this.#pending.size >= MAX_PENDING || mine >= MAX_PENDING_PER_UID) return this.#refusedSignin(uid, entry.name, new Refusal("too_many_signins"));
+    // Its place, taken before anything is awaited so that starts under way
+    // together cannot all pass the check: it becomes the sign-in, or goes.
+    const id = randomBytes(16).toString("hex");
+    const place = { uid, server: entry.name, expires_at_ms: Infinity };
+    this.#pending.set(id, place);
     try {
       const { metadata, resource } = await this.#discover(entry);
       const client = await this.#client(entry, metadata);
       const scope = entry.oauth.scopes.join(" ");
-      const id = randomBytes(16).toString("hex");
       const base = { uid, server: entry.name, metadata, client, resource: resource.href, scope };
       if (metadata.device_authorization_endpoint) {
         const d = await this.#deviceAuthorization(metadata, client, scope, resource);
@@ -421,6 +425,8 @@ export class PersonSignin {
       };
     } catch (e) {
       return this.#refusedSignin(uid, entry.name, e);
+    } finally {
+      if (this.#pending.get(id) === place) this.#pending.delete(id);
     }
   }
 

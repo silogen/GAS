@@ -146,6 +146,42 @@ test("a sign-in counts toward the limits until its finish ends, a device flow's 
   }
 });
 
+test("starts made together take their places in the limits before discovery: of eight from one uid at once, four go ahead; a start whose discovery fails gives its place back; of 40 from ten uids at once, 32 go ahead", async () => {
+  const t = await setup();
+  const fetchFn = oauthFetch();
+  let held = Promise.resolve();
+  let open;
+  let unreachable = false;
+  const make = () =>
+    t.make({
+      fetchFn: async (url, init) => {
+        await held;
+        if (unreachable) throw new Error("unreachable");
+        return fetchFn(url, init);
+      },
+    });
+  // Every start is asked before any discovery may go on; then they all may.
+  const burst = async (signin, uids) => {
+    held = new Promise((r) => (open = r));
+    const asked = uids.map((uid) => signin.start(uid, "docs"));
+    open();
+    return (await Promise.all(asked)).map((a) => (a.ok ? "ok" : a.reason));
+  };
+  const times = (n, v) => Array(n).fill(v);
+  try {
+    assert.deepEqual(await burst(make(), times(8, 1001)), [...times(4, "ok"), ...times(4, "too_many_signins")]);
+    const failing = make();
+    unreachable = true;
+    assert.deepEqual(await burst(failing, times(8, 1002)), [...times(4, "discovery_failed"), ...times(4, "too_many_signins")]);
+    unreachable = false;
+    assert.deepEqual(await burst(failing, times(4, 1002)), times(4, "ok"), "a start whose discovery failed gave its place back");
+    const uids = Array.from({ length: 40 }, (_, i) => 2001 + Math.floor(i / 4));
+    assert.deepEqual(await burst(make(), uids), [...times(32, "ok"), ...times(8, "too_many_signins")]);
+  } finally {
+    await t.close();
+  }
+});
+
 test("code flow with PKCE: the pasted address must be the redirect, of this sign-in, from the pinned issuer, before the code is exchanged", async () => {
   const t = await setup({ as: { device: false } });
   try {
