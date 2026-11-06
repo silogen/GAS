@@ -425,7 +425,9 @@ turn lease when it has one, otherwise the narrowest **ACTIVE minted catalog
 child** (never the session root), and this event is recorded. The stored `lease_id` on the subsequent `axis.toolcall`
 is always the derived child. An in-range ordinal that maps to a minted
 child — including a **revoked** one — is not a mismatch: that bind is
-honored and admission refuses `lease_revoked`.
+honored and admission refuses `lease_revoked`. `derived_role_id` is the role of
+the lease the call runs under, numbered as in the catalog that minted it: the
+broker's, which need not number its rows as the copy the model was shown.
 
 ```json
 {

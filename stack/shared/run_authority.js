@@ -202,7 +202,8 @@ export function resolveRunAuthority({
   return {
     bind: true,
     claimed_role_id: parsed.claimed,
-    derived_role_id: parsed.claimed,
+    // The role whose lease the call runs under, in the catalog it was minted from.
+    derived_role_id: minted.role_id ?? null,
     derived_lease_id: minted.lease_id,
     mismatch: null,
     lease: leaseForBind(minted, leaseGet),
