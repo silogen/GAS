@@ -78,6 +78,13 @@ try {
         printTaint(p.taint, p.approval_id);
         continue;
       }
+      if (p.kind === "web_fetch") {
+        const rules = p.rule_ids?.length ? p.rule_ids.join(",") : p.reason || "fetch";
+        console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} fetch [${rules}] waiting ${age(p.requested_at)}`);
+        console.log(`    ${p.url}`);
+        printTaint(p.taint, p.approval_id);
+        continue;
+      }
       const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
       console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} ${p.envelope} [${labels}] waiting ${age(p.requested_at)}`);
       printTaint(p.taint, p.approval_id);

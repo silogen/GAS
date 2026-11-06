@@ -1,0 +1,279 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// WebFetch on the gateway's /mcp (PLANNED_ROUTES.md, "WebFetch"): a GET
+// sent from the host, since the session sandbox has no network interface,
+// to a URL on a site the turn's catalog row names. No credentials and no
+// cookies. Each redirect is checked again from the first step.
+//
+//   lease     the turn's lease, or one of its catalog children, carries a
+//             `web` egress item (shared/web_fetch.js). None: no fetch.
+//             The same lease must still hold the same item once the checks
+//             and the approver have answered, or nothing is sent.
+//   red       a URL that is empty, longer than the row allows, not https
+//             (plain http only to this machine), an IP, credentials, a
+//             credential of a shape GAS knows, a control character, or a
+//             file by extension, and a response that is not text, are
+//             refused here; no setting lifts these. A call takes its place
+//             in the session's count here, and a refusal gives it back.
+//   catalog   a URL that is not under a site the row names is refused. In a
+//             tainted session only trusted prefixes are fetched.
+//   checks    the data rules on the URL (shared/ingress.js outboundConsult):
+//             a match, or no answer, refuses it; a confirm holds it.
+//   approver  a row whose pages need approval, or a confirm, holds the URL
+//             for the approver, who sees it redacted and approves that one
+//             page. With no approver it is refused.
+//   record    axis.fetch.intent before the GET leaves, axis.fetch when the
+//             call ends, refused calls included. The URL is kept redacted,
+//             as a command is (tool_plane/axis.js), with its digest.
+//   page      text only, up to page_bytes. The ingress screen reads it as
+//             outside content; it taints unless the URL was trusted
+//             (shared/ingress.js trusted_origin).
+
+import { randomUUID } from "node:crypto";
+
+import { consultSummary, createPromptConsult } from "../shared/admit_consult.js";
+import { WITHHOLD_CLASSES, combineConsults, ingressDigest, outboundConsult, scanChunks } from "../shared/ingress.js";
+import {
+  WEB_AUDIENCE,
+  fetchLimits,
+  fetchUrl,
+  isRedirectStatus,
+  isTrustedPage,
+  pageText,
+  readCapped,
+  urlClass,
+  urlRefusal,
+} from "../shared/web_fetch.js";
+import { redactCommand } from "./tool_plane/axis.js";
+
+const URL_RECORD_CHARS = 512;
+
+const REFUSALS = {
+  no_fetch: "no catalog row of this turn names sites this session may fetch",
+  empty: "the URL is empty",
+  too_long: "the URL is longer than this row allows",
+  control_chars: "the URL has a control character in it",
+  not_a_url: "that is not a URL",
+  credentials: "the URL carries credentials",
+  credential: "the URL has a credential in it",
+  not_https: "the URL is not https",
+  ip_address: "the URL is an IP address",
+  not_text: "WebFetch takes a text page, not a file",
+  not_listed: "that site is not one this row names",
+  tainted: "a tainted session fetches only trusted prefixes",
+  session_limit: "this session has fetched as many pages as it may",
+  data_rule: "the URL carried data that may not leave the box",
+  rules_unreachable: "the data check did not answer",
+  no_approver: "the page needs the approver, and there is none",
+  not_approved: "the approver did not approve the page",
+  lease_changed: "the lease it was asked under ended or changed while it waited",
+  too_many_redirects: "the page redirected more times than this row allows",
+};
+
+/** The same lease, still active, holding the same web item. */
+function sameGrant(asked, now) {
+  return Boolean(now) && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
+}
+
+/** True when a row of `catalog` names sites to fetch. */
+export function catalogNamesWeb(catalog) {
+  return (catalog?.rows ?? []).some((row) => (row.egress ?? []).some((e) => e?.audience === WEB_AUDIENCE));
+}
+
+/**
+ * @param {{ env?: object, catalog?: object|null,
+ *   consult?: Function|null, approver?: object|null, isTainted?: () => boolean,
+ *   grantOf?: () => ({ lease_id: string, item: object }|null),
+ *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
+ *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
+ *   onTrusted?: (digest: string) => void,
+ *   log?: Function, fetchImpl?: Function }} args
+ *   consult defaults to the DefenseClaw consult the screen uses; grantOf
+ *   returns the web item the current turn holds and the lease holding it.
+ *   onTrusted is told the digest of a page that should not taint by origin.
+ */
+export function createWebFetch({
+  env = {},
+  catalog = null,
+  consult = undefined,
+  approver = null,
+  isTainted = () => false,
+  grantOf = () => null,
+  approvalContext = () => ({}),
+  emit = () => {},
+  onApproval = () => {},
+  onTrusted = () => {},
+  log = () => {},
+  fetchImpl = fetch,
+} = {}) {
+  const ask = consult === undefined ? createPromptConsult(env) : consult;
+  const offered = catalogNamesWeb(catalog);
+  let sent = 0;
+
+  async function rulesVerdict(text, trace) {
+    if (!ask) return null;
+    const { chunks } = scanChunks(text);
+    try {
+      return outboundConsult(consultSummary(combineConsults(await Promise.all(chunks.map((c) => ask({ text: c, trace }))))));
+    } catch (e) {
+      return { class: "unreachable", reachable: false, rule_ids: [], reason: `the consult failed: ${e?.message || e}` };
+    }
+  }
+
+  function refuse(record, why) {
+    emit("result", { ...record, decision: "refused", reasons: [...record.reasons, why] });
+    return { isError: true, content: [{ type: "text", text: `[GAS blocked this fetch: ${REFUSALS[why]}. Nothing was sent.]` }] };
+  }
+
+  async function askApprover(record, holds) {
+    const approval = {
+      approval_id: randomUUID(),
+      kind: "web_fetch",
+      ...approvalContext(),
+      lease_id: record.lease_id,
+      url: record.url_redacted,
+      rule_ids: record.rule_ids,
+      reason: holds.join(","),
+      requested_at: Date.now() / 1000,
+    };
+    onApproval("pending", approval);
+    log(`web_fetch: approval ${approval.approval_id} requested (${approval.reason})`);
+    const d = await approver.request({ ...approval, url: record.url_redacted });
+    onApproval("decided", {
+      approval_id: approval.approval_id,
+      kind: "web_fetch",
+      decision: d.decision,
+      approver: d.approver ?? null,
+      reason: d.reason ?? null,
+      latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
+    });
+    return { approval_id: approval.approval_id, held_for: holds, decision: d.decision, approver: d.approver ?? null };
+  }
+
+  async function admit(record, href, grant, trace) {
+    const red = urlRefusal(href, fetchLimits(grant.item));
+    if (red) return refuse(record, red);
+    if (urlClass(href, grant.item) !== "green") return refuse(record, "not_listed");
+    if (record.tainted && !isTrustedPage(href, grant.item)) return refuse(record, "tainted");
+    const rules = await rulesVerdict(href, trace);
+    if (rules) {
+      record.rule_ids = rules.rule_ids ?? [];
+      record.consult = { class: rules.class, policy_digest: rules.policy_digest ?? null };
+      if (WITHHOLD_CLASSES.has(rules.class)) return refuse(record, "data_rule");
+      if (rules.class === "unreachable") return refuse(record, "rules_unreachable");
+      if (rules.class === "unavailable") record.reasons.push("rules_unavailable");
+    } else {
+      if (!record.reasons.includes("rules_off")) record.reasons.push("rules_off");
+    }
+    const holds = [
+      ...(rules?.class === "confirm" ? ["confirm"] : []),
+      ...(grant.item.pages === "require_approval" ? ["row"] : []),
+    ];
+    if (holds.length) {
+      if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
+      record.approval = await askApprover(record, holds);
+      if (record.approval.decision !== "approved") return refuse(record, "not_approved");
+    }
+    if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");
+    return null;
+  }
+
+  /** `toolUseId` is the harness's id for the call; `trace` its turn's. */
+  async function call({ url } = {}, { toolUseId = null, trace = null } = {}) {
+    const raw = typeof url === "string" ? url : "";
+    const grant = grantOf();
+    const limits = fetchLimits(grant?.item);
+    const record = {
+      tool_use_id: typeof toolUseId === "string" && toolUseId ? toolUseId.slice(0, 256) : null,
+      tainted: isTainted(),
+      lease_id: grant?.lease_id ?? null,
+      url_redacted: redactCommand(raw.slice(0, URL_RECORD_CHARS)),
+      url_digest: ingressDigest(raw),
+      url_chars: raw.length,
+      reasons: [],
+      rule_ids: [],
+    };
+    if (!grant) return refuse(record, "no_fetch");
+    const firstRed = urlRefusal(raw, limits);
+    if (firstRed) return refuse(record, firstRed);
+    const startHref = fetchUrl(raw);
+    record.url_redacted = redactCommand(startHref.slice(0, URL_RECORD_CHARS));
+    record.url_digest = ingressDigest(startHref);
+    if (sent >= limits.per_session) return refuse(record, "session_limit");
+    sent += 1;
+    let leaves = false;
+    const hops = [];
+    const hopHosts = () => hops.map((h) => ({ from_host: new URL(h.from).host, to_host: new URL(h.to).host, status: h.status }));
+    try {
+      const refused = await admit(record, startHref, grant, trace);
+      if (refused) return refused;
+      leaves = true;
+      record.host = new URL(startHref).host;
+      emit("intent", { ...record, decision: "admitted" });
+      const started = performance.now();
+      const latency = () => Math.round(performance.now() - started);
+      try {
+        let href = startHref;
+        let res;
+        for (let hop = 0; hop <= limits.redirects; hop += 1) {
+          res = await fetchImpl(href, {
+            method: "GET",
+            redirect: "manual",
+            credentials: "omit",
+            headers: {
+              Accept: "text/*, application/json, application/xml, application/xhtml+xml",
+              "User-Agent": "GAS-WebFetch",
+            },
+            signal: AbortSignal.timeout(limits.timeout_ms),
+          });
+          if (!isRedirectStatus(res.status)) break;
+          const location = res.headers.get("location");
+          if (!location) throw new Error(`the server answered HTTP ${res.status} with no Location`);
+          let next;
+          try {
+            next = fetchUrl(new URL(location, href).href);
+          } catch {
+            throw new Error("the redirect was not a URL");
+          }
+          hops.push({ from: href, to: next, status: res.status });
+          if (hop === limits.redirects) return refuse({ ...record, hops: hopHosts(), latency_ms: latency() }, "too_many_redirects");
+          href = next;
+          record.host = new URL(href).host;
+          record.url_redacted = redactCommand(href.slice(0, URL_RECORD_CHARS));
+          record.url_digest = ingressDigest(href);
+          const hopRefused = await admit(record, href, grant, trace);
+          if (hopRefused) return hopRefused;
+        }
+        if (!res.ok) throw new Error(`the server answered HTTP ${res.status}`);
+        const { bytes, contentType } = await readCapped(res, limits.page_bytes);
+        const page = pageText(bytes, contentType);
+        if (page.refuse) return refuse({ ...record, hops: hopHosts(), content_type: String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null, latency_ms: latency() }, page.refuse);
+        const trusted = isTrustedPage(href, grant.item);
+        const digest = ingressDigest(page.text);
+        if (trusted) onTrusted(digest);
+        emit("result", {
+          ...record,
+          decision: "sent",
+          host: new URL(href).host,
+          hops: hopHosts(),
+          trusted,
+          content_type: String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null,
+          result_digest: digest,
+          result_chars: page.text.length,
+          latency_ms: latency(),
+        });
+        return { content: [{ type: "text", text: page.text }] };
+      } catch (e) {
+        const reason = String(e?.message || e).slice(0, 300);
+        emit("result", { ...record, decision: "failed", reason, hops: hopHosts(), latency_ms: latency() });
+        return { isError: true, content: [{ type: "text", text: `[the fetch failed: ${reason}]` }] };
+      }
+    } finally {
+      if (!leaves) sent -= 1;
+    }
+  }
+
+  return { offered, call };
+}

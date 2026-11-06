@@ -26,6 +26,12 @@ if [ "${GAS_DELEGATE:-off}" = on ]; then
     *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__delegate" ;;
   esac
 fi
+# The gateway serves web_fetch wherever a catalog row names sites
+# (gateway/web_fetch.js); Claude Code's own WebFetch stays disallowed.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__web_fetch,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
+esac
 
 # Disallow every built-in that can touch the machine or spawn a subagent that
 # would bypass the connector. Keep in sync with claude_job.sh historically.

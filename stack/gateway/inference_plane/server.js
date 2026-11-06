@@ -102,6 +102,7 @@ function parseJsonEnv(v) {
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
+ *   trustedOrigin?: ((r: object) => boolean)|null,  // WebFetch trusted prefix (gateway/web_fetch.js)
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -116,6 +117,7 @@ export function createInferenceProxy({
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
+  trustedOrigin = null,
 } = {}) {
   assertSessionSeam(env);
   const cfg = {
@@ -196,6 +198,7 @@ export function createInferenceProxy({
         env,
         onIngress,
         onCheck: onIngressCheck,
+        trustedOrigin,
         emit: (record, { identity: who, trace, lineage, requestSeq }) =>
           theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
         emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {

@@ -483,6 +483,14 @@ export function buildOutsideEgressEvent(identity, record) {
   return outsideEvent("axis.outside_egress", identity, "egress", record);
 }
 
+/** axis.fetch.intent, written before a GET leaves, and axis.fetch, how
+ *  the call ended, refused ones included (gateway/web_fetch.js). The URL
+ *  redacted as a command is, with its digest; the page's digest and size,
+ *  never the text. */
+export function buildFetchEvent(identity, phase, record) {
+  return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
+}
+
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);
 
 /** axis.subagent.{start,end,refused}, on the delegating session at its turn's

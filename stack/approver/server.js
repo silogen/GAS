@@ -156,7 +156,7 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "duplicate approval_id" });
       return;
     }
-    const kind = a.kind === "command" ? "command" : "turn";
+    const kind = a.kind === "command" || a.kind === "web_fetch" ? a.kind : "turn";
     const approval = {
       approval_id: id,
       kind,
@@ -170,6 +170,14 @@ export async function startApprover({
       ...(kind === "command"
         ? {
             command: str(a.command, 512),
+            rule_ids: strs(a.rule_ids),
+            reason: str(a.reason, 200),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
+      ...(kind === "web_fetch"
+        ? {
+            url: str(a.url, 512),
             rule_ids: strs(a.rule_ids),
             reason: str(a.reason, 200),
             lease_id: str(a.lease_id, 64),

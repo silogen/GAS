@@ -47,6 +47,7 @@ import {
   buildOutsideCallEvent,
   buildOutsideStopEvent,
   buildOutsideEgressEvent,
+  buildFetchEvent,
   buildSessionDoorRefused,
   buildSubagentEvent,
 } from "./tool_plane/sqlite_events.js";
@@ -61,6 +62,8 @@ import {
   subagentTimeout,
 } from "./subagent.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
+import { createWebFetch } from "./web_fetch.js";
+import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
@@ -659,6 +662,20 @@ export function createUnifiedGateway({
     return Boolean(identity.taint && !identity.taint.cleared);
   }
 
+  // The web item this turn holds (gateway/web_fetch.js): on its lease, or
+  // on one of its catalog children, while that lease is active.
+  function webGrant() {
+    const leases = sink.leases?.();
+    const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).map((a) => a?.lease_id)];
+    for (const id of ids) {
+      const lease = id ? leases?.get?.(id) : null;
+      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
+      const item = (lease.egress ?? []).find((e) => e?.audience === WEB_AUDIENCE);
+      if (item) return { lease_id: id, item };
+    }
+    return null;
+  }
+
   function turnSource() {
     const source = turnState.source();
     if (!isTainted()) return source;
@@ -878,6 +895,7 @@ export function createUnifiedGateway({
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
+  const trustedFetchDigests = new Set();
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -886,6 +904,7 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
+    trustedOrigin: (r) => isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") && trustedFetchDigests.has(r.digest),
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
@@ -945,6 +964,21 @@ export function createUnifiedGateway({
         fallbackSink: fallback,
         event: outsideEvents[kind](identity, record),
       }),
+    log,
+  });
+
+  // WebFetch (gateway/web_fetch.js): offered when a catalog row names sites.
+  const webFetch = createWebFetch({
+    env: sessionEnv,
+    catalog: gatewayCatalog,
+    approver,
+    isTainted,
+    grantOf: webGrant,
+    approvalContext: () => ({ session: identity.session, turn: currentTurn, taint: taintSummary(identity.taint) }),
+    emit: (phase, record) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
+    onApproval: emitApproval,
+    onTrusted: (digest) => trustedFetchDigests.add(digest),
     log,
   });
   const outsideReady = outsideServers.length
@@ -1521,6 +1555,25 @@ export function createUnifiedGateway({
             signal: extra?.signal ?? null,
           });
           return { content: [{ type: "text", text: out.text }], ...(out.ok ? {} : { isError: true }) };
+        },
+      );
+    }
+    if (webFetch.offered) {
+      mcp.tool(
+        WEB_FETCH_TOOL,
+        "Fetch a text page you can name by URL: documentation, an API reference, release notes. " +
+          "GET only, from sites this work's catalog names, with no credentials and no cookies. " +
+          "The URL leaves this machine: never put secrets, credentials, or customer names in it. " +
+          `At most ${FETCH_LIMITS.page_bytes} bytes of text.`,
+        { url: z.string().describe("The https URL of a text page, on a site this work may fetch.") },
+        async ({ url }, extra) => {
+          await ensureSession();
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return webFetch.call({ url }, {
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+            trace: infProxy.traceState.ensure(),
+          });
         },
       );
     }

@@ -115,7 +115,9 @@ to either the in-process daemon or the standalone entrypoints.
 - **Tool / audit plane** — Claude Code is launched with `Bash`, `Read`,
   `Write`, `Edit`, … **disallowed**, so the *only* way the model can act on the
   machine is the gateway's `run` tool. That gives **complete audit coverage**:
-  every action flows through AXIS + the SQLite audit event builder.
+  every action flows through AXIS + the SQLite audit event builder. Where a
+  catalog row names sites, the gateway also serves `web_fetch`: a GET on the
+  host of a text page, screened like any outside content.
 
 **AXIS = isolation/enforcement layer. The SQLite events = the audit record.**
 AXIS *contains* every call at execution time — a dangerous command (e.g. reading
@@ -138,6 +140,7 @@ stack/
     mcp.json                example .mcp.json (HTTP transport) for the daemon
     mcp_stdio_bridge.js     adapts a stdio MCP host to the daemon's HTTP /mcp
     outside_mcp.js          outside MCP servers (GAS_MCP_SERVERS): offered through /mcp, definitions screened, calls checked
+    web_fetch.js            WebFetch: GET of a text page on the host, from sites a catalog row names
     outside_launcher.js     the client side of the launcher's socket, for a contained stdio server
     mcp_schema.js           JSON Schema -> Zod shape, for re-offering another server's tools
     tool_plane/             tool/audit-plane modules (AXIS + broker + leases + SQLite)
@@ -366,7 +369,7 @@ This two-process seam is locked at the code level by
 | `AXIS_BIN` | `axis` | AXIS binary: ROCm/axis at the commit `platforms/halo/versions.env` pins, the v0.4.0 release (the 0.3.5 release rejects ReadOnly's `workspace_read_only`). `run_unified.sh` refuses to start unless the AXIS that runs the calls (this one, or the session sandbox's with `SANDBOX_SOCKET`) loads every envelope policy and each contains: `scripts/probe_envelope_policies.mjs`. Commands get `TMPDIR` at the policy's `{tmpdir}`, `<lease>/.axis-tmp`, which AXIS creates for each call |
 | `AXIS_POLICY_DIR` | `platforms/halo` | dir holding the 3 envelope policies + pins |
 | `AXIS_POLICY` | `<policy_dir>/axis-policy-readonly.yaml` | the policy the start gate pins and the AMD rules read deny paths from. Tool calls never run under it: every lease runs under its envelope policy, a lease without an envelope (the root) under ReadOnly, and a call whose policy fails its pin (ReadOnly included) is refused |
-| `AXIS_CATALOG` | `catalog/deskside.catalog.json` | capability catalog. A row may name AXIS capabilities, `"axis": ["rocm"]`; only the pinned `platforms/halo/axis-capabilities.yaml` says what a name grants (read-only paths and, outside ReadOnly, device nodes), and a row naming an undefined one, or one that grants devices on ReadOnly, does not start. A lease records the names it was granted and runs under its envelope policy plus those; a held turn gets none. The shipped catalog grants Testing `rocm` (read-only `/opt/rocm`; the session microVM's guest image has no ROCm, so there AXIS skips the path) |
+| `AXIS_CATALOG` | `catalog/deskside.catalog.json` | capability catalog. A row may name AXIS capabilities, `"axis": ["rocm"]`; only the pinned `platforms/halo/axis-capabilities.yaml` says what a name grants (read-only paths and, outside ReadOnly, device nodes), and a row naming an undefined one, or one that grants devices on ReadOnly, does not start. A lease records the names it was granted and runs under its envelope policy plus those; a held turn gets none. The shipped catalog grants Testing `rocm` (read-only `/opt/rocm`; the session microVM's guest image has no ROCm, so there AXIS skips the path). A row's `egress` may include a `web` item (`{"audience":"web","sites":["https://…/"],"pages":"allow"\|"require_approval"}`, optionally `trusted` prefixes that do not taint by origin, empty by default, and `limits` that only lower 256 KiB / 15 s / 20 pages / 5 redirects): the gateway then serves `web_fetch` (`gateway/web_fetch.js`), and the Claude Code launch allows it. GET over HTTPS, text only; the URL is judged as data leaving; each redirect is checked again; a tainted session fetches only trusted prefixes |
 | `AUDIT_DB` | `./audit.db` | SQLite audit DB path (shared ledger) |
 | `GATEWAY_LOG` | `<AUDIT_DB>.log` | For operators debugging the gateway: the gateway's and the stdio connector's own log lines (turns classified, leases minted, approvals, errors), which are not ledger events; also on stderr. Each line is stamped with the time and session and redacted as the ledger redacts a command; the file is capped at 10 MB with one older copy (`.1`). Agents never see it: it sits beside the ledger, outside every lease's workspace. A path names another file; `off` keeps stderr only |
 | `AXIS_SESSION` | minted `cc-<uuid>` | session id |
