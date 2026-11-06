@@ -203,9 +203,10 @@ export function sessionDoorFromEnv(env = process.env) {
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
+ *   link?: (existingPath: string, newPath: string) => void,
  *   ownUid?: number|null,
  *   env?: Record<string, string|undefined>,
- * }} opts  readPeer and lookupAccount replace the kernel and the user database in tests.
+ * }} opts  readPeer, lookupAccount and link replace the kernel, the user database and link() in tests.
  */
 export function createSessionDoor({
   config,
@@ -216,6 +217,7 @@ export function createSessionDoor({
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
+  link = linkSync,
   ownUid = typeof process.getuid === "function" ? process.getuid() : null,
   env = process.env,
 }) {
@@ -359,7 +361,9 @@ export function createSessionDoor({
       // The socket is bound under a name of its own, made the door's, then
       // linked at the door's path, which link() takes only while nothing is
       // there: a door that appeared since is not replaced. Node removes the
-      // bound name when the server closes, never the door's path.
+      // bound name when the server closes, never the door's path. The socket's
+      // device and inode are read from the bound name, before the link: the
+      // door's path can be another's as soon as it is linked.
       const bound = pipe ? config.path : `${config.path}.${randomBytes(3).toString("hex")}`;
       await new Promise((resolve, reject) => {
         server.once("error", reject);
@@ -369,7 +373,9 @@ export function createSessionDoor({
         try {
           if (config.gid !== null) chownSync(bound, -1, config.gid);
           chmodSync(bound, config.gid !== null ? 0o660 : 0o600);
-          linkSync(bound, config.path);
+          const st = lstatSync(bound);
+          link(bound, config.path);
+          own = st;
         } catch (e) {
           await new Promise((resolve) => server.close(() => resolve()));
           server = null;
@@ -381,7 +387,6 @@ export function createSessionDoor({
             /* removed by close */
           }
         }
-        own = lstatSync(config.path);
       }
       log(`session door ${config.path}${config.gid !== null ? ` (gid ${config.gid})` : ""}`);
     },

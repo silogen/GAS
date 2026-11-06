@@ -257,7 +257,7 @@ test("the door is the gateway's own socket: 0600, or 0660 under GATEWAY_SESSION_
 });
 
 /** A door at `path` for a session of its own, as a second gateway with the same env opens one. */
-function doorAt(path) {
+function doorAt(path, { link } = {}) {
   return createSessionDoor({
     config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
     identity: new SessionIdentity({ AXIS_SESSION: `s-${randomUUID().slice(0, 8)}` }),
@@ -265,6 +265,7 @@ function doorAt(path) {
     readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
     lookupAccount,
     ownUid: 990,
+    link,
   });
 }
 
@@ -320,6 +321,28 @@ test("closing a door leaves the path alone once another door has it", { skip: pr
     await second.close();
     assert.equal(existsSync(path), false);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closing a door leaves the path alone when another door took it just after this one linked it", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-path-"));
+  const second = doorAt(join(dir, "second.sock"));
+  try {
+    await second.listen();
+    const path = join(dir, "door.sock");
+    const first = doorAt(path, {
+      link: (existingPath, newPath) => {
+        linkSync(existingPath, newPath);
+        unlinkSync(newPath);
+        linkSync(second.path, newPath);
+      },
+    });
+    await first.listen();
+    await first.close();
+    assert.equal((await askSessionDoor(path)).status, 200, "the door that took the path still answers");
+  } finally {
+    await second.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
