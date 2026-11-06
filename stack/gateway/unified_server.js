@@ -321,6 +321,8 @@ export function createUnifiedGateway({
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
     authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
+    harnessToken: cfg.mcpToken,
+    modelAuth: cfg.modelAuth,
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
   // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).

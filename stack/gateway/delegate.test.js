@@ -107,10 +107,10 @@ async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
   const gw = createUnifiedGateway({ env, exec });
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const port = gw.httpServer.address().port;
-  const post = async (body) => {
+  const post = async (body, headers = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({ model: "m", max_tokens: 16, ...body }),
     });
     await res.text();
@@ -197,6 +197,25 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     // The work's head is still the parent's turn: its next turn starts from its own files.
     assert.equal(readHead(env.AXIS_STATE_ROOT, root), turn);
   });
+});
+
+test("with model auth, a subagent's model calls carry its own gateway's token: its turn starts there, and the parent's does not move", async () => {
+  await withDelegation(
+    async ({ gw, post, rows, childrenOf }) => {
+      assert.equal(await post(conversation("run the tests")), 401, "the parent needs its token");
+      assert.equal(await post(conversation("run the tests"), { authorization: "Bearer parent-token" }), 200);
+      await gw.runTool("pytest -q");
+      const turn = gw.identity.turnLeaseId;
+
+      const out = await gw.delegate("run the tests RUN<<pytest -x>>", { toolUseId: "toolu_auth" });
+      assert.equal(out.outcome, "answered", out.text);
+      const [own] = childrenOf(out.lease);
+      assert.ok(own, "its task, its first model call, started its own turn under its lease");
+      assert.equal(gw.identity.turnLeaseId, turn, "and not the parent's next turn");
+      assert.deepEqual(rows("axis.model_auth_denied").map((r) => r.identity.session), ["parent"], "only the parent's call without its token was refused");
+    },
+    { env: { GATEWAY_MODEL_AUTH: "token" } },
+  );
 });
 
 test("a subagent gets no more than the turn that delegated: a test task under a ReadOnly turn is ReadOnly", async () => {

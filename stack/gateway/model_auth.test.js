@@ -6,14 +6,21 @@
 // A call without it, from a subagent's harness or any other process that
 // reaches the port, is refused and recorded before the inference plane reads
 // it: no turn starts, ends or changes. The next turn's end is recorded too.
+// The harnesses GAS starts hold their own session's token: the one in the
+// session VM, and a subagent's spawned with spawn_subagent_session.sh.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { commitTurnChild } from "./tool_plane/broker.js";
@@ -28,6 +35,7 @@ import {
 
 const INVESTIGATE = "investigate and read the logs to inspect the bug";
 const TEST = "run the tests and check the build";
+const SPAWN = fileURLToPath(new URL("../scripts/spawn_subagent_session.sh", import.meta.url));
 
 const okExec = async () => ({
   code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1,
@@ -56,7 +64,7 @@ async function withSetup(fn) {
   const dir = await mkdtemp(join(tmpdir(), "model-auth-"));
   const upstream = await fakeUpstream();
   const gateways = [];
-  const open = async (extra) => {
+  const open = async (extra, { createSandbox } = {}) => {
     const env = {
       AUDIT_DB: join(dir, "audit.db"),
       AXIS_STATE_ROOT: join(dir, extra.AXIS_SESSION),
@@ -69,7 +77,7 @@ async function withSetup(fn) {
       DEVICE_SAMPLE_INTERVAL_MS: "0",
       ...extra,
     };
-    const gw = createUnifiedGateway({ env, exec: okExec });
+    const gw = createUnifiedGateway({ env, exec: okExec, createSandbox });
     await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
     const entry = { gw, env, port: gw.httpServer.address().port, closed: false };
     entry.close = async () => {
@@ -83,7 +91,7 @@ async function withSetup(fn) {
   };
   const db = () => new Database(join(dir, "audit.db"), { readonly: true });
   try {
-    await fn({ open, upstream, db });
+    await fn({ open, upstream, db, dir });
   } finally {
     for (const g of gateways.reverse()) await g.close();
     await new Promise((r) => upstream.srv.close(r));
@@ -110,6 +118,42 @@ function mintSubagent(gw, turn) {
   });
   assert.equal(res?.minted, true);
   return res.lease.lease_id;
+}
+
+/** A session microVM stand-in: it records each harness it is asked to start. */
+function fakeVm() {
+  const started = [];
+  const info = {
+    sandbox_id: "sbx-vm",
+    backend: process.platform === "win32" ? "openvmm" : "firecracker",
+    assurance: "high",
+    boot_ms: 1,
+    enforcing: true,
+  };
+  const create = async () => ({
+    handle: { sandbox_id: info.sandbox_id },
+    bindInfo: () => info,
+    importPath: async () => {},
+    startHarness: async (spec) => {
+      started.push(spec);
+      return { pid: 9, uid: 10000, waited: false, exit_code: null, stdout: "", stderr: "" };
+    },
+    exec: async () => ({ code: 0, stdout: "ok", stderr: "", stdoutRaw: "ok", stderrRaw: "", timedOut: false }),
+    syncBack: async () => ({ files: 0, bytes: 0, skipped: [] }),
+    close: async () => {},
+  });
+  return { create, started };
+}
+
+/** spawn_subagent_session.sh with `env` alone; the sub-session prints the env it was handed. */
+function spawnSubagent(env) {
+  const print = "process.stdout.write(JSON.stringify(process.env))";
+  const path = `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`;
+  return new Promise((resolve) => {
+    execFile("bash", [SPAWN, "--", process.execPath, "-e", print], { env: { PATH: path, ...env }, timeout: 30_000 }, (err, stdout, stderr) => {
+      resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, handed: err ? null : JSON.parse(stdout), stderr });
+    });
+  });
 }
 
 function rows(db, event) {
@@ -259,6 +303,95 @@ test("a subagent's token drives only its own session: refused on the parent, and
     assert.equal(denied[0].data.model_auth.credential_digest, credentialDigest("subagent-token"));
     assert.deepEqual(classified.map((r) => r.session), ["parent", "subagent"]);
   });
+});
+
+test("spawn_subagent_session.sh gives a subagent a token of its own and no copy of its parent's: the parent refuses what the subagent holds, and its own session takes it", { skip: process.platform === "win32" && "runs the script under bash" }, async () => {
+  await withSetup(async ({ open, dir }) => {
+    const parentToken = `parent-${randomUUID()}`;
+    const parent = await open({ AXIS_SESSION: "parent", GATEWAY_MODEL_AUTH: "token", GATEWAY_MCP_TOKEN: parentToken });
+    assert.equal((await modelCall(parent.port, INVESTIGATE, { authorization: `Bearer ${parentToken}` })).status, 200);
+    const turn = parent.gw.identity.turnLeaseId;
+
+    // The parent's harness holds its gateway's token wherever GAS hands it out.
+    const spawned = await spawnSubagent({
+      AUDIT_DB: parent.env.AUDIT_DB,
+      AXIS_PARENT_LEASE_ID: turn,
+      AXIS_ENVELOPE: "ReadOnly",
+      AXIS_SESSION: "parent",
+      GATEWAY_MCP_TOKEN: parentToken,
+      GATEWAY_MCP_TOKEN_FILE: join(dir, "parent-token"),
+      ANTHROPIC_AUTH_TOKEN: parentToken,
+      ANTHROPIC_API_KEY: parentToken,
+      GAS_SUBAGENT_MCP_TOKEN: parentToken,
+    });
+    assert.equal(spawned.code, 0, spawned.stderr);
+    const { handed } = spawned;
+    const own = handed.GATEWAY_MCP_TOKEN;
+    assert.ok(own && own !== parentToken, "a token of its own");
+    assert.deepEqual(
+      [handed.ANTHROPIC_AUTH_TOKEN, handed.ANTHROPIC_API_KEY, handed.GAS_SUBAGENT_MCP_TOKEN, handed.GATEWAY_MCP_TOKEN_FILE],
+      [own, own, own, undefined],
+    );
+    assert.deepEqual(Object.keys(handed).filter((k) => handed[k].includes(parentToken)), [], "no copy of its parent's token");
+
+    // Whatever the subagent holds, the parent refuses, and the parent's turn stays.
+    assert.equal((await modelCall(parent.port, TEST, { authorization: `Bearer ${handed.ANTHROPIC_AUTH_TOKEN}` })).status, 401);
+    assert.equal((await modelCall(parent.port, TEST, { "x-api-key": handed.ANTHROPIC_API_KEY })).status, 401);
+    assert.equal(parent.gw.identity.turnLeaseId, turn);
+
+    // Its own session, on the env it was handed, needs that token and takes it.
+    const sub = await open({ ...handed, AXIS_SESSION: "subagent" });
+    assert.equal(sub.gw.cfg.modelAuth, "token");
+    assert.equal((await modelCall(sub.port, TEST, { authorization: `Bearer ${parentToken}` })).status, 401);
+    assert.equal((await modelCall(sub.port, TEST, { authorization: `Bearer ${handed.ANTHROPIC_AUTH_TOKEN}` })).status, 200);
+    assert.ok(sub.gw.identity.turnLeaseId, "its own token starts its own turn");
+    assert.equal(parent.gw.identity.turnLeaseId, turn);
+  });
+});
+
+test("the harness in the session VM presents the session's token on its model calls and on /mcp, however the token was set", async () => {
+  const ways = {
+    env: () => ({ GATEWAY_MCP_TOKEN: "token-from-env" }),
+    file: (dir) => ({ GATEWAY_MCP_TOKEN_FILE: join(dir, "mcp-token") }),
+    minted: () => ({}),
+  };
+  // Each in its own workspace: a second session in one would resume the first's work.
+  for (const [how, extra] of Object.entries(ways)) {
+    await withSetup(async ({ open, dir }) => {
+      await writeFile(join(dir, "mcp-token"), "token-from-a-file\n");
+      const vm = fakeVm();
+      const session = await open(
+        {
+          AXIS_SESSION: `vm-${how}`,
+          GATEWAY_MODEL_AUTH: "token",
+          HARNESS_IN_VM: "1",
+          HARNESS_ARGV: JSON.stringify(["/harness/bin/claude", "-p", "fix the failing test"]),
+          SANDBOX_SOCKET: join(dir, "helper.sock"),
+          ANTHROPIC_API_KEY: "sk-ant-host-key",
+          ...extra(dir),
+        },
+        { createSandbox: vm.create },
+      );
+      await session.gw.ensureSession();
+      assert.equal(vm.started.length, 1, how);
+      const [launch] = vm.started;
+      assert.equal(JSON.stringify(launch).includes("sk-ant-host-key"), false, `${how}: the host's key stays on the host`);
+
+      // Claude Code in the VM sends its ANTHROPIC_API_KEY as x-api-key.
+      assert.equal((await modelCall(session.port, INVESTIGATE, { "x-api-key": launch.env.ANTHROPIC_API_KEY })).status, 200, how);
+      assert.ok(session.gw.identity.turnLeaseId, `${how}: its prompt is the session's turn`);
+      assert.equal((await modelCall(session.port, TEST, { "x-api-key": "sk-ant-guest-proxy" })).status, 401, `${how}: the stand-in key is refused`);
+
+      // Its MCP config reaches the session's tools.
+      const { url, headers } = JSON.parse(launch.mcpJson).mcpServers.axis;
+      assert.equal(url, "http://127.0.0.1:13400/mcp");
+      const client = new Client({ name: "vm-harness", version: "0.0.0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${session.port}/mcp`), { requestInit: { headers } }));
+      const tools = (await client.listTools()).tools.map((t) => t.name);
+      await client.close();
+      assert.ok(tools.includes("run"), `${how}: ${tools.join(", ")}`);
+    });
+  }
 });
 
 test("Claude Code's bare HEAD / is answered by the gateway without a token; GET / still needs it", async () => {

@@ -15,7 +15,10 @@
 // both headers off before the request goes upstream.
 //
 // Production requires it, and so does a subagent's session (one presenting a
-// delegated lease, AXIS_PARENT_LEASE_ID); elsewhere it is opt-in.
+// delegated lease, AXIS_PARENT_LEASE_ID); elsewhere it is opt-in. A subagent's
+// session has a token of its own, never its parent's: spawn_subagent_session.sh
+// and delegate mint it. The harness the gateway starts in the session VM gets
+// the gateway's own.
 
 import { createHash, timingSafeEqual } from "node:crypto";
 

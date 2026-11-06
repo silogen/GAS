@@ -5,9 +5,12 @@
 
 // Halo probe for model auth with the broker as its own process: brokerd, a
 // parent unified gateway with GATEWAY_MODEL_AUTH=token on GAS_BROKER_SOCKET, a
-// subagent's lease under the parent's turn, the subagent's own unified gateway
-// on that lease, and a stand-in upstream that records what reaches it. Each
-// tool call runs under host AXIS with its lease's policy. Checks:
+// subagent spawned under the parent's turn with spawn_subagent_session.sh from
+// an env that holds the parent's token, the subagent's own unified gateway on
+// the env the script hands it, and a stand-in upstream that records what
+// reaches it. Each tool call runs under host AXIS with its lease's policy. Checks:
+//   - the script hands the subagent a token of its own, and no copy of the
+//     parent's;
 //   - a bare HEAD /, Claude Code's reachability check, needs no token and
 //     reaches no upstream;
 //   - a model call to the parent without its token, or with the subagent's, is
@@ -31,15 +34,16 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "../gateway/unified_server.js";
-import { commitTurnChild } from "../gateway/tool_plane/broker.js";
 import { credentialDigest } from "../gateway/model_auth.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 
 const BROKERD = fileURLToPath(new URL("../broker/brokerd.mjs", import.meta.url));
+const SPAWN = fileURLToPath(new URL("./spawn_subagent_session.sh", import.meta.url));
 const INVESTIGATE = "investigate and read the logs to inspect the bug";
 const TEST = "run the tests and check the build";
 const PARENT_TOKEN = `parent-${process.pid}-${Date.now()}`;
-const SUB_TOKEN = `subagent-${process.pid}-${Date.now()}`;
+// The subagent's, as spawn_subagent_session.sh mints it.
+let SUB_TOKEN = "";
 
 let fails = 0;
 const check = (ok, what, detail) => {
@@ -73,6 +77,27 @@ function startBrokerd(env, ready, logPath) {
     child.once("exit", (code) => {
       clearInterval(tick);
       reject(new Error(`brokerd exited ${code}:\n${log.slice(-2000)}`));
+    });
+  });
+}
+
+/** spawn_subagent_session.sh with `env`; the sub-session prints the env it was handed. */
+function spawnSubagent(env) {
+  const print = "process.stdout.write(JSON.stringify(process.env))";
+  return new Promise((resolve) => {
+    const child = spawn("bash", [SPAWN, "--", process.execPath, "-e", print], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c) => (out += c));
+    child.stderr.on("data", (c) => (err += c));
+    child.once("exit", (code) => {
+      let handed = null;
+      try {
+        handed = JSON.parse(out);
+      } catch {
+        handed = null;
+      }
+      resolve({ code, handed, stderr: err.trim() });
     });
   });
 }
@@ -202,22 +227,26 @@ async function main() {
     const first = await parent.gw.runTool("echo parent-1");
     check(first.ran === true && first.event?.lease_id === turn, "the parent's tool call runs under that turn", `ran=${first.ran} lease=${first.event?.lease_id}`);
 
-    console.log("\n== 2. A subagent under that turn, on its own gateway");
-    const minted = commitTurnChild(parent.gw.sink, {
-      identity: parent.gw.identity,
-      envelope: "ReadOnly",
-      approval: "allow",
-      parent_lease_id: turn,
-    });
-    const subLease = minted?.lease?.lease_id;
-    check(minted?.minted === true && lease(subLease)?.parent_lease_id === turn, "the broker mints the subagent's lease under the parent's turn", JSON.stringify(minted));
-    const sub = await open("subagent", {
-      AXIS_SESSION: "probe-subagent",
-      AXIS_LEASE_ID: subLease,
+    console.log("\n== 2. A subagent under that turn, spawned with spawn_subagent_session.sh, on its own gateway");
+    // The parent's harness holds the parent's token, as GAS hands it out.
+    const spawned = await spawnSubagent({
+      ...common,
+      AUDIT_DB: join(run, "subagent", "audit.db"),
       AXIS_PARENT_LEASE_ID: turn,
       AXIS_ENVELOPE: "ReadOnly",
-      GATEWAY_MCP_TOKEN: SUB_TOKEN,
+      AXIS_SESSION: "probe-parent",
+      GATEWAY_MCP_TOKEN: PARENT_TOKEN,
+      ANTHROPIC_AUTH_TOKEN: PARENT_TOKEN,
     });
+    const handed = spawned.handed ?? {};
+    const subLease = handed.AXIS_LEASE_ID;
+    SUB_TOKEN = handed.GATEWAY_MCP_TOKEN ?? "";
+    check(spawned.code === 0 && lease(subLease)?.parent_lease_id === turn,
+      "spawn_subagent_session.sh has the broker mint the subagent's lease under the parent's turn", spawned.stderr);
+    check(SUB_TOKEN !== "" && SUB_TOKEN !== PARENT_TOKEN && handed.ANTHROPIC_AUTH_TOKEN === SUB_TOKEN,
+      "it hands the subagent a token of its own, as GATEWAY_MCP_TOKEN and ANTHROPIC_AUTH_TOKEN");
+    check(!Object.values(handed).some((v) => String(v).includes(PARENT_TOKEN)), "and no copy of the parent's");
+    const sub = await open("subagent", { ...handed, AXIS_SESSION: "probe-subagent" });
     check(sub.gw.cfg.modelAuth === "token", "the subagent's session needs its token without GATEWAY_MODEL_AUTH");
 
     console.log("\n== 3. Model calls to the parent without the parent's token");
