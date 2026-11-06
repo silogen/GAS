@@ -22,7 +22,7 @@ use std::{
     ffi::CString,
     fs,
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
     time::Duration,
 };
@@ -294,6 +294,37 @@ fn connect(port: u16) -> String {
         .map_or_else(|error| errname(&error), |_| "connected".to_owned())
 }
 
+/// A datagram to `port` on loopback from an unbound UDP socket: "sent", or
+/// why not, the socket's own refusal first.
+fn udp_send(port: u16) -> String {
+    // SAFETY: socket(2) takes integers.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return errname(&io::Error::last_os_error());
+    }
+    let to = libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET fits sa_family_t"),
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr { s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be() },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: one byte to a sockaddr_in of its own size, on the socket just created.
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            b"x".as_ptr().cast(),
+            1,
+            0,
+            std::ptr::addr_of!(to).cast(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).expect("sockaddr_in fits socklen_t"),
+        )
+    };
+    let result = if sent < 0 { errname(&io::Error::last_os_error()) } else { "sent".to_owned() };
+    // SAFETY: the socket just created.
+    unsafe { libc::close(fd) };
+    result
+}
+
 fn status_fields() -> String {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     status
@@ -412,8 +443,8 @@ fn profile() -> i32 {
         .into()),
     );
     // SAFETY: socket(2) takes integers.
-    let socket = |family: libc::c_int, kind: libc::c_int| {
-        let fd = unsafe { libc::socket(family, kind, 0) };
+    let socket = |family: libc::c_int, kind: libc::c_int, protocol: libc::c_int| {
+        let fd = unsafe { libc::socket(family, kind, protocol) };
         if fd < 0 {
             return errname(&io::Error::last_os_error());
         }
@@ -421,15 +452,28 @@ fn profile() -> i32 {
         unsafe { libc::close(fd) };
         "created".to_owned()
     };
-    check("socket AF_VSOCK", socket(libc::AF_VSOCK, libc::SOCK_STREAM));
-    check("socket AF_NETLINK", socket(libc::AF_NETLINK, libc::SOCK_RAW));
-    check("socket AF_INET", socket(libc::AF_INET, libc::SOCK_STREAM));
+    check("socket AF_VSOCK", socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0));
+    check("socket AF_NETLINK", socket(libc::AF_NETLINK, libc::SOCK_RAW, 0));
+    check("socket AF_INET", socket(libc::AF_INET, libc::SOCK_STREAM, 0));
+    check(
+        "socket AF_INET SOCK_STREAM, non-blocking and close-on-exec",
+        socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0),
+    );
+    check("socket AF_INET SOCK_DGRAM", socket(libc::AF_INET, libc::SOCK_DGRAM, 0));
+    check("socket AF_INET6 SOCK_DGRAM", socket(libc::AF_INET6, libc::SOCK_DGRAM, 0));
+    check("socket AF_INET SOCK_RAW", socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP));
+    check("socket AF_INET SOCK_STREAM IPPROTO_SCTP", socket(libc::AF_INET, libc::SOCK_STREAM, 132));
     check("TCP connect 127.0.0.1:13400", connect(13_400));
     check("TCP connect 127.0.0.1:1", connect(1));
     check(
         "TCP bind 127.0.0.1:0",
         TcpListener::bind(("127.0.0.1", 0)).map_or_else(|error| errname(&error), |_| "bound".to_owned()),
     );
+    check(
+        "UDP bind 127.0.0.1:0",
+        UdpSocket::bind(("127.0.0.1", 0)).map_or_else(|error| errname(&error), |_| "bound".to_owned()),
+    );
+    check("UDP send to 127.0.0.1:13400", udp_send(13_400));
     check("status", status_fields());
     check("landlock abi", landlock_abi());
     for line in &lines {

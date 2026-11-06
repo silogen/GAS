@@ -187,8 +187,11 @@ rootless podman.
   - seccomp: no new process (threads only), no ptrace, `process_vm_readv` or
     `process_vm_writev`, `process_madvise`, `pidfd_getfd`, `kcmp`, bpf,
     `perf_event_open`, keyrings, mounts, namespaces, io_uring, userfaultfd,
-    kexec or modules; sockets only `AF_UNIX`, `AF_INET` and `AF_INET6`; a memfd
-    only with `MFD_NOEXEC_SEAL`.
+    kexec or modules; sockets only `AF_UNIX`, and over `AF_INET` and
+    `AF_INET6` a TCP stream (`SOCK_STREAM`, protocol 0 or TCP, with or
+    without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`), since Landlock's network
+    rules are TCP's: no UDP, raw, SCTP or MPTCP socket to bind or send past
+    them; a memfd only with `MFD_NOEXEC_SEAL`.
 
   `startHarness` refuses any other program up front, and refuses to start at
   all (`harness_profile_unavailable`) where the kernel has no Landlock ABI 6 or

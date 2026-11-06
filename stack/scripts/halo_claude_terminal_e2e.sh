@@ -44,6 +44,8 @@ set -u
   # shellcheck source=/dev/null
   source "$GW_ENV"
 }
+# A development run: the gateway runs from a checkout its own user owns.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvm not accessible" >&2; exit 1; }
 
 fails=0
