@@ -132,7 +132,8 @@ function holdReason(row) {
  * Map a PIP claim to a derived catalog child.
  * Selection failure → fallbackLease (the turn envelope) when provided, else
  * the narrowest ACTIVE minted child (not the root) + mismatch.
- * In-range ordinal of a minted child, including REVOKED → honor the map.
+ * In-range ordinal of a minted child, including REVOKED → honor the map,
+ * except the row fallbackLease.label names, the turn's own: its turn lease.
  */
 export function resolveRunAuthority({
   claimedRaw,
@@ -197,6 +198,22 @@ export function resolveRunAuthority({
       fallback,
       leaseGet,
     });
+  }
+
+  // The turn lease was minted for this row too, with its envelope and egress,
+  // and it holds the work; the catalog child beside it is not seeded with the
+  // work. A claim for the turn's own row acts on the turn lease, as an
+  // unbound call does.
+  if (fallback?.lease_id && fallbackLease?.label === row.label) {
+    return {
+      bind: true,
+      claimed_role_id: parsed.claimed,
+      derived_role_id: parsed.claimed,
+      derived_lease_id: fallback.lease_id,
+      mismatch: null,
+      lease: leaseForBind(fallback, leaseGet),
+      reason: "turn_row",
+    };
   }
 
   return {

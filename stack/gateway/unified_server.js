@@ -1030,6 +1030,7 @@ export function createUnifiedGateway({
               policy_digest: call.lineage.policy_digest,
               egress: call.lineage.egress,
               axis: call.lineage.axis,
+              label: turnState.get(identity.session, currentTurn)?.category ?? null,
             }
           : null,
       },

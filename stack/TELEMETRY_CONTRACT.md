@@ -433,9 +433,12 @@ lease. When the claim is missing, not an integer, out of range, a string
 label, or names a row that was not minted, the acting lease is the call's
 turn lease when it has one, otherwise the narrowest **ACTIVE minted catalog
 child** (never the session root), and this event is recorded. The stored `lease_id` on the subsequent `axis.toolcall`
-is always the derived child. An in-range ordinal that maps to a minted
+is always the derived lease. An in-range ordinal that maps to a minted
 child — including a **revoked** one — is not a mismatch: that bind is
-honored and admission refuses `lease_revoked`.
+honored and admission refuses `lease_revoked`. Neither is an ordinal for the
+row the call's turn lease was minted for: it acts on the turn lease, which
+holds the work, as an unbound call does, and not on that row's child, which
+does not.
 
 ```json
 {
