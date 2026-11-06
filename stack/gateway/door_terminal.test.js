@@ -214,6 +214,37 @@ test("the person leaving ends the attach: the helper's terminal is let go and th
   assert.equal(detach.bytes_in, 1);
 });
 
+test("a person gone while the terminal opened: run lets the helper's attach go at once and records the end", async () => {
+  const sink = fakeLedger();
+  const helper = await fakeHelper();
+  const term = createDoorTerminal({ sink, identity, terminalSandbox: async () => SANDBOX, socketPath: "/s", attachHelper: helper.attach });
+  const opened = await term.open({ peer: { uid: 1001 }, size: { rows: 24, cols: 80 } });
+  const [person, doorSide] = await pair();
+  // Its close comes before the relay listens for it.
+  doorSide.destroy();
+  await new Promise((resolve) => doorSide.once("close", resolve));
+  await opened.run(doorSide, Buffer.alloc(0));
+  await until(() => helper.gone());
+  const [op, detach] = sink.calls.at(-1);
+  assert.equal(op, "detach");
+  assert.deepEqual([detach.reason, detach.bytes_out, detach.bytes_in], ["client_left", 0, 0]);
+  person.destroy();
+});
+
+test("a person who ended the connection while the terminal opened: its end came first, and the attach is let go at once", async () => {
+  const sink = fakeLedger();
+  const helper = await fakeHelper();
+  const term = createDoorTerminal({ sink, identity, terminalSandbox: async () => SANDBOX, socketPath: "/s", attachHelper: helper.attach });
+  const opened = await term.open({ peer: { uid: 1001 }, size: { rows: 24, cols: 80 } });
+  const [person, doorSide] = await pair();
+  person.end();
+  await until(() => doorSide.readableEnded);
+  await opened.run(doorSide, Buffer.alloc(0));
+  await until(() => helper.gone());
+  assert.equal(sink.calls.at(-1)[1].reason, "client_left");
+  person.destroy();
+});
+
 test("the person sends keys and sizes only: any other frame ends the attach", async () => {
   const sink = fakeLedger();
   const helper = await fakeHelper();

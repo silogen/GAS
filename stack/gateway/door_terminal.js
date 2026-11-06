@@ -109,6 +109,12 @@ export function createDoorTerminal({
         }
       };
 
+      // A person who left while the terminal opened: the end or close came
+      // before any listener here, so the attach is let go now.
+      if (socket.destroyed || socket.readableEnded) {
+        finish();
+        return;
+      }
       // The person's client reads the answer first, as from the helper itself.
       socket.write(`${JSON.stringify({ status: "ok", body: { kind: "terminal_attached", sandbox_id, pid: helper.pid } })}\n`);
       toPerson(helper.frames);

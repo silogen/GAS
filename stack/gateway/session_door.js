@@ -365,10 +365,26 @@ export function createSessionDoor({
     };
     const why = refusalFor(peer, account) ?? (!startedBy ? "session_not_started" : !terminal ? "no_terminal" : null);
     if (why) return refused(403, why);
+    // The person may leave while the gateway opens the terminal. That has to
+    // reach the relay, or the helper's attach stays taken while the lease lives.
+    let gone = false;
+    const left = () => {
+      gone = true;
+    };
+    socket.once("end", left);
+    socket.once("close", left);
+    socket.on("error", left);
     const opened = await terminal.open({ peer, account, size: { rows, cols } });
+    socket.off("end", left);
+    socket.off("close", left);
     if (!opened?.ok) return refused(409, opened?.error ?? "terminal_refused");
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: ${TERMINAL_UPGRADE}\r\nconnection: Upgrade\r\n\r\n`);
-    log(`session ${identity.session}: terminal attached for ${account.name} (uid ${peer.uid})`);
+    if (gone || socket.destroyed || socket.readableEnded) {
+      log(`session ${identity.session}: ${account.name} (uid ${peer.uid}) left while the terminal opened`);
+    } else {
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: ${TERMINAL_UPGRADE}\r\nconnection: Upgrade\r\n\r\n`);
+      log(`session ${identity.session}: terminal attached for ${account.name} (uid ${peer.uid})`);
+    }
+    // On a connection already gone, run ends at once and lets the attach go.
     await opened.run(socket, head);
   }
 

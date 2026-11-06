@@ -10,13 +10,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { request } from "node:http";
+import { connect as connectSocket, createServer as createTcpServer } from "node:net";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { askSessionDoor, createSessionDoor, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
-import { encodeFrame, FRAME, readAnswer } from "../isolation_sandbox/client/terminal.js";
+import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
+import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
 
@@ -163,6 +165,77 @@ test("the session's terminal opens at the door only for the uid that started it,
         ],
       );
       assert.deepEqual(opened.map((o) => o.size.rows), [13, 24], "the gateway is asked only once the door's own checks pass");
+    },
+    { terminal },
+  );
+});
+
+test("a person who leaves while the terminal opens: the relay still lets the helper's attach go and records the end, and the door keeps serving", { skip: process.platform === "win32" }, async () => {
+  const until = async (cond) => {
+    for (let i = 0; i < 200 && !cond(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(cond(), "timed out");
+  };
+  // The helper's end of the terminal, on a loopback pair.
+  const [relaySide, helperSide] = await new Promise((resolve) => {
+    let ours;
+    const server = createTcpServer((theirs) => {
+      server.close();
+      resolve([ours, theirs]);
+    });
+    server.listen(0, "127.0.0.1", () => {
+      ours = connectSocket(server.address().port, "127.0.0.1");
+    });
+  });
+  let helperGone = false;
+  helperSide.on("close", () => {
+    helperGone = true;
+  });
+  helperSide.on("error", () => {});
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let opening = false;
+  const calls = [];
+  const sink = {
+    brokerRemote: {
+      attachTerminal: (a) => (calls.push(["attach", a]), { ok: true, reason: null, lease_id: a.lease_id, lease_epoch: 1 }),
+      checkTerminal: () => ({ ok: true, reason: null }),
+      detachTerminal: (a) => (calls.push(["detach", a]), { ok: true, reason: null }),
+    },
+  };
+  const terminal = createDoorTerminal({
+    sink,
+    identity: { session: "s-door", lineageBound: true, lineage: { lease_id: "L-root", campaign_id: "L-root" } },
+    terminalSandbox: async () => "sbx-0123456789abcdef",
+    socketPath: "/helper.sock",
+    attachHelper: async () => {
+      opening = true;
+      await gate;
+      return { socket: relaySide, reader: new FrameReader(), sandboxId: "sbx-0123456789abcdef", pid: 9, frames: [] };
+    },
+  });
+  await withDoor(
+    async ({ door, kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 11 });
+      await ask(true);
+      const client = connectSocket(door.path);
+      await new Promise((resolve) => client.once("connect", resolve));
+      client.on("error", () => {});
+      client.write(
+        "POST /session/terminal?rows=24&cols=80 HTTP/1.1\r\nhost: door\r\nconnection: Upgrade\r\n" +
+          "upgrade: gas-terminal\r\ncontent-length: 0\r\n\r\n",
+      );
+      await until(() => opening);
+      // The person leaves, as a client that exits does: its end, before the relay listens.
+      client.end();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release();
+      await until(() => calls.some(([op]) => op === "detach"));
+      assert.equal(calls.find(([op]) => op === "detach")[1].reason, "client_left");
+      await until(() => helperGone);
+      assert.equal((await ask(false)).status, 200, "the door still answers");
+      client.destroy();
     },
     { terminal },
   );
