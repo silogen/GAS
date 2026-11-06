@@ -165,7 +165,7 @@ test("Claude Code 2.1.317's ExitPlanMode, which carries no plan, ends plan mode 
       const submitted = gw.submitPlan({ plan: "1. Patch src/app.py\n2. Run the tests", needs: "ExecuteLocal" });
       await waitFor(() => approver.pending.size === 1);
       const [listed] = (await admin({ op: "list" })).pending;
-      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id }), { type: "ok" });
+      assert.deepEqual(await approvePlan(admin, listed.approval_id), { type: "ok" });
       assert.equal((await submitted).outcome, "approved");
       assert.deepEqual(await exit(), { behavior: "allow", updatedInput: {} });
       await gw.classifyRequest(newTurn(WRITE_TURN));
