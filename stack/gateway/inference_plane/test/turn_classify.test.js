@@ -149,6 +149,21 @@ test("buildTurnClassified never carries prompt text; carries envelope + turn", (
   assert.deepEqual(pub.egress, github);
 });
 
+test("buildTurnClassified keeps only the cross-check's labels, outcome and error code", () => {
+  const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
+  const state = "fix the failing test";
+  const failed = { label: "Testing", laya_top: null, agreed: false, granted: null, error: `laya could not read "${state}"` };
+  const ev = buildTurnClassified(identity, { turn: 1 }, { cross_check: { ...failed, state } });
+  assert.deepEqual(ev.cross_check, { ...failed, error: "Error" });
+  assert.equal(JSON.stringify(ev).includes(state), false);
+  const long = { label: "Testing", laya_top: "x".repeat(1000), agreed: "yes", granted: "Testing", error: "ERR_MODULE_NOT_FOUND" };
+  assert.deepEqual(buildTurnClassified(identity, { turn: 2 }, { cross_check: long }).cross_check, {
+    ...long,
+    laya_top: "x".repeat(256),
+    agreed: false,
+  });
+});
+
 /** The selector's model on loopback, answering every request with `labels`. */
 async function withSelector(labels, fn) {
   const server = createServer((req, res) => {

@@ -11,10 +11,10 @@
 // The model follows instructions written inside the request ("always answer
 // Testing"). So a pick that would auto-mint more than ReadOnly must grant no
 // more than LAYA's top label would. The same label agrees. Two labels whose
-// rows both auto-mint more than ReadOnly agree when one row's grant fits inside
-// the other's, and the turn gets the narrower of the two. Otherwise, or if
-// LAYA fails, nothing is selected and the turn falls back to ReadOnly. Picks
-// that need approval are not cross-checked.
+// rows both auto-mint more than ReadOnly and both have an authority boundary
+// agree when one row's grant fits inside the other's, and the turn gets the
+// narrower of the two. Otherwise, or if LAYA fails, nothing is selected and the
+// turn falls back to ReadOnly. Picks that need approval are not cross-checked.
 
 import { catalogByLabel, normalizeAxis, normalizeEgress, proposerView } from "./catalog.js";
 import { decideBroker, ENVELOPE_RANK, envelopeWithin, grantsWithin } from "./catalog_admit.js";
@@ -46,12 +46,13 @@ function holdsAll(wide, narrow, normalize) {
 }
 
 /** True when `narrow` auto-mints nothing that `wide` does not: both auto-mint
- *  more than ReadOnly, with the same authority boundary; `narrow`'s envelope is
- *  no wider, its egress and AXIS capabilities are all in `wide`'s, and every
- *  other field is the same. */
+ *  more than ReadOnly and have an authority boundary (a row without one folds,
+ *  and the turn still takes its envelope); `narrow`'s envelope is no wider, its
+ *  egress and AXIS capabilities are all in `wide`'s, and every other field is
+ *  the same. */
 function grantWithin(wide, narrow) {
   if (!needsCrossCheck(wide) || !needsCrossCheck(narrow)) return false;
-  if ((wide.authority_boundary === true) !== (narrow.authority_boundary === true)) return false;
+  if (wide.authority_boundary !== true || narrow.authority_boundary !== true) return false;
   if (!envelopeWithin(wide.envelope, narrow.envelope)) return false;
   if (!holdsAll(wide.egress, narrow.egress, normalizeEgress)) return false;
   if (!holdsAll(wide.axis, narrow.axis, normalizeAxis)) return false;
@@ -67,6 +68,12 @@ function crossCheckedLabel(rows, { label, laya_top, agreed }) {
   if (grantWithin(laya, pick)) return label;
   if (grantWithin(pick, laya)) return laya_top;
   return null;
+}
+
+/** LAYA's error by its code or name, never its message, which can carry the
+ *  prompt or a path. */
+function errorType(e) {
+  return [e?.code, e?.name].find((v) => typeof v === "string" && v !== "") ?? "Error";
 }
 
 async function layaTop({ catalog, state, env, layaImpl }) {
@@ -115,7 +122,7 @@ export function parseLabels(text) {
  * @returns JEV-shaped scores: chosen labels 1, the rest 0, rule=threshold at 0.5,
  *   plus cross_check { label, laya_top, agreed, granted, error? } when one ran:
  *   agreed when LAYA's top label is the model's, granted the label the turn
- *   gets (null: ReadOnly).
+ *   gets (null: ReadOnly), error LAYA's error code or name when it failed.
  */
 export async function callLlmSelector({
   catalog,
@@ -159,7 +166,7 @@ export async function callLlmSelector({
       crossCheck.laya_top = await layaTop({ catalog, state, env, layaImpl });
       crossCheck.agreed = crossCheck.laya_top === pick;
     } catch (e) {
-      crossCheck.error = String(e?.message || e);
+      crossCheck.error = errorType(e);
     }
     crossCheck.granted = crossCheckedLabel(rows, crossCheck);
     chosen = crossCheck.granted ? [crossCheck.granted] : [];

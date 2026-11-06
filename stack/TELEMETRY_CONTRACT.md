@@ -1183,7 +1183,8 @@ with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
 (the model's pick), `laya_top` (null when LAYA named none), `agreed` (the
 same label), `granted` (the label the turn got, null when it fell to
-ReadOnly) and `error` when LAYA failed. Never the prompt. A request is a user prompt when its last
+ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
+(such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9).
 
