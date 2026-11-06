@@ -7,10 +7,15 @@
 
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
-import { join, relative } from "node:path";
+import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
+
+/** `file` as SHA256SUMS names it: relative to `root`, with `/` on every platform. */
+export function pinPath(root, file, p = path) {
+  return p.relative(root, file).split(p.sep).join("/");
+}
 
 /**
  * Problems with the vendored files: a symbolic link, one that differs from defenseclaw/SHA256SUMS
@@ -30,10 +35,10 @@ export async function vendoredProblems(root = join(HERE, "defenseclaw")) {
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
   // A link is followed when the corpus is read, so it could bring in cases no
   // hash covers.
-  for (const e of entries.filter((x) => x.isSymbolicLink())) problems.push(`${relative(root, join(e.parentPath, e.name))} is a symbolic link`);
+  for (const e of entries.filter((x) => x.isSymbolicLink())) problems.push(`${pinPath(root, join(e.parentPath, e.name))} is a symbolic link`);
   const present = entries
     .filter((e) => e.isFile())
-    .map((e) => relative(root, join(e.parentPath, e.name)))
+    .map((e) => pinPath(root, join(e.parentPath, e.name)))
     .filter((rel) => rel !== "SHA256SUMS" && rel !== "provenance.yaml");
   for (const rel of present) if (!listed.has(rel)) problems.push(`${rel} is not in SHA256SUMS`);
   for (const [rel, want] of listed) {

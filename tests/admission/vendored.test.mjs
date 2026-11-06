@@ -5,11 +5,16 @@
 import assert from "node:assert/strict";
 import { appendFile, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { vendoredProblems } from "./vendored.mjs";
+import { pinPath, vendoredProblems } from "./vendored.mjs";
+
+test("files are named as SHA256SUMS names them, with / on Windows too", () => {
+  assert.equal(pinPath("C:\\gas\\defenseclaw", "C:\\gas\\defenseclaw\\fixtures\\smoke.jsonl", win32), "fixtures/smoke.jsonl");
+  assert.equal(pinPath("/gas/defenseclaw", "/gas/defenseclaw/fixtures/smoke.jsonl"), "fixtures/smoke.jsonl");
+});
 
 const ROOT = fileURLToPath(new URL("./defenseclaw/", import.meta.url));
 

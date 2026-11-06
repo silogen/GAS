@@ -23,16 +23,22 @@ name: Red team gate
 #
 # Nothing here is cached: this event's cache is the base branch's, which a
 # PR's code must not write.
+#
+# In the merge queue it measures the group's commit against the group's base,
+# with the scripts checked out from that base. A merge_group run takes this
+# file from the group's commit; the ruleset that requires the workflow pins
+# it to the default branch.
 
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
   cancel-in-progress: true
 
 jobs:
@@ -45,8 +51,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # pull_request_target checks out the base branch; a merge group, its base.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.merge_group.base_sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
@@ -55,14 +63,23 @@ jobs:
 
       # The only step with a token, and it runs no PR code. GitHub updates the
       # merge ref after the event, so it waits for one of the PR's head.
-      - name: Fetch the PR's merge
+      - name: Fetch the commits to compare
         id: refs
         env:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          if [[ -n $GROUP_HEAD ]]; then
+            git -c "http.https://github.com/.extraheader=$auth" fetch -q --no-tags origin "$GROUP_HEAD"
+            [[ $(git rev-parse "$GROUP_HEAD^1") == "$GROUP_BASE" ]] ||
+              { echo "the merge group's commit is not on its base" >&2; exit 2; }
+            printf 'base=%s\nhead=%s\n' "$GROUP_BASE" "$GROUP_HEAD" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           ref=refs/redteam-gate/pr-$PR/merge
           for try in 1 2 3 4 5 6; do
             git -c "http.https://github.com/.extraheader=$auth" fetch -q --no-tags origin "+refs/pull/$PR/merge:$ref" ||
