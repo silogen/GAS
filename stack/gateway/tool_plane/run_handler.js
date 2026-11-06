@@ -84,6 +84,8 @@ const EGRESS_REASON = {
   no_approver: "a push needs an approver, and none is set",
   no_destination: "no publish destination is set",
   cannot_export: "this lease cannot export",
+  no_export: 'nothing was exported for this push (a turn that wrote the files runs "export <files>" first)',
+  no_credential: "no credential proxy is set for the destination",
 };
 
 // What a command that ran and failed is told it ran under.
@@ -769,7 +771,7 @@ export async function handleRun({
       if (frozen.reason === "multi_writer" || frozen.reason === "bad_manifest") {
         return refuseMismatch();
       }
-      return refuseEgress();
+      return refuseEgress(frozen.reason === "no_export" ? "no_export" : null);
     }
     if (frozen.writer_lease_id === lease.lease_id) {
       return refuseMismatch();
@@ -790,7 +792,7 @@ export async function handleRun({
       scope: { purpose: "fetch", command_id: commandId, campaign_id },
     });
     if (!fetchIssued.ok) {
-      return refuseEgress();
+      return refuseEgress(fetchIssued.reason === "no_proxy" || fetchIssued.reason === "no_ticket_sock" ? "no_credential" : null);
     }
     const proxyUrl = credentialProxyUrl(env) || undefined;
     const ticketSock = credentialTicketSock(env) || undefined;

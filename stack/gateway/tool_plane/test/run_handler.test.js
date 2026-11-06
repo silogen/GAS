@@ -1409,6 +1409,39 @@ test("refusals: a push from a lease that cannot push, or with no approver, says 
   }
 });
 
+test("refusals: a push with nothing exported, or with no credential proxy, says so", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "refusal-export-"));
+  try {
+    const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+    mintCampaign(sink);
+    const stateRoot = join(dir, "state");
+    const push = (seq) =>
+      handleRun({
+        command: "git push origin main",
+        identity: childIdentity(`sess-push-${seq}`, "L-PUB", "L-ROOT"),
+        seq,
+        sink,
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: publishEnv(dir),
+        stateRoot,
+        approver: "ops",
+        exec: noExec,
+      });
+    assert.equal(
+      (await push(0)).mcpText,
+      '[blocked] egress refused under WriteCapable: nothing was exported for this push (a turn that wrote the files runs "export <files>" first); command was not run',
+    );
+    assert.equal((await exportMarker(dir, sink, stateRoot)).ran, true);
+    assert.equal(
+      (await push(1)).mcpText,
+      "[blocked] egress refused under WriteCapable: no credential proxy is set for the destination; command was not run",
+    );
+    sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("refusals: an admission refusal names the envelope and the taint in force", async () => {
   const dir = await mkdtemp(join(tmpdir(), "refusal-admission-"));
   try {
