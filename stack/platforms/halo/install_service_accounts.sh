@@ -670,8 +670,9 @@ for _ in $(seq 1 150); do
 done
 [ -S /run/gas-broker/gateway.sock ] || not_ready gas-broker "no /run/gas-broker/gateway.sock"
 systemctl enable --now gas-sandbox.service
-# The helper binds its socket after it has built the snapshot template.
-for _ in $(seq 1 100); do
+# The helper binds its socket after it has built the snapshot template, which
+# takes 20 to 30 s on a nested-KVM host: up to two minutes while it runs.
+for _ in $(seq 1 600); do
   [ -S /run/gas-sandbox/helper.sock ] && break
   systemctl is-active --quiet gas-sandbox.service || break
   sleep 0.2
