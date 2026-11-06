@@ -53,6 +53,8 @@ set -u
   # shellcheck source=/dev/null
   source "$GW_ENV"
 }
+# A development run: the gateway runs from a checkout its own user owns.
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvm not accessible" >&2; exit 1; }
 
 fails=0
@@ -139,6 +141,15 @@ for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; do
 export SANDBOX_SOCKET="$D/helper/helper.sock"
 ATTACH=(node "$HERE/gas_terminal.mjs" attach)
 DRIVE=(python3 "$HERE/terminal_drive.py")
+# Under its prompt Claude Code shows "? for shortcuts" in its default mode,
+# and the mode with "(shift+tab to cycle)" in the others.
+PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
+# Claude Code connects to the gateway's MCP server in the background, and a
+# prompt it sends before that goes without the gateway's tools: these steps
+# wait until /mcp lists the server connected, which also shows it loaded.
+MCP_READY='{"send": "/mcp"}, {"wait": 1}, {"send": "\r"},
+  {"expect": "(?i)axis.{0,200}connected", "timeout": 90},
+  {"send": "\u001b"}, {"wait": 1}, {"expect": "'"$PROMPT_RE"'", "timeout": 30},'
 
 echo "=== T1: a probe on a terminal in the session VM ==="
 # axis-channel's terminal-probe, as the harness profile lets the harness run
@@ -282,15 +293,13 @@ print(json.dumps(argv))' "$HARNESS_ARGV")"
   else
     pass "T2: ${on_tty#*] }"
     VERIFY=(env REQUIRE_TOOLCALL=1 REQUIRE_INTENT=1 REQUIRE_FIRECRACKER=1 node "$HERE/verify_claude_harness_vm.mjs")
-    # Under its prompt Claude Code shows "? for shortcuts" in its default mode,
-    # and the mode with "(shift+tab to cycle)" in the others; the launch's is acceptEdits.
-    PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
     cat > "$D/t2.json" <<EOF
 [
   {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
               ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"],
               ["(?i)new mcp server found", "\u001b[B\r"]],
    "until": "$PROMPT_RE", "timeout": 180},
+  $MCP_READY
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
@@ -397,7 +406,6 @@ else
   DOOR="$D/door.sock"
   # One account plays both the gateway and the person here, which the door allows only under GAS_LAYOUT=user.
   T3_ENV=(AUDIT_DB="$T3_DB" AXIS_SESSION=session-door-terminal AXIS_USER="$(id -un)" GAS_LAYOUT=user GATEWAY_SESSION_DOOR="$DOOR")
-  PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
   # Claude Code's own interface in the developer's permission mode (here default), with --strict-mcp-config.
   axis_guest_claude_tty_argv || fail "T3: axis_guest_claude_tty_argv"
   env "${FRONT_ENV[@]}" "${T3_ENV[@]}" GATEWAY_BIND=127.0.0.1 node "$ROOTDIR/gateway/unified_server.js" > "$D/gw3.log" 2>&1 &
@@ -434,6 +442,7 @@ try {
               ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"],
               ["(?i)new mcp server found", "\u001b[B\r"]],
    "until": "$PROMPT_RE", "timeout": 300},
+  $MCP_READY
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY3[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
