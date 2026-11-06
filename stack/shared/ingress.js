@@ -43,11 +43,14 @@ export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQue
 export const PLANNING_TOOLS = Object.freeze(["submit_plan", "ask_user", "permission"]);
 
 // A subagent's answer is screened like a run result; a subagent that read
-// content that taints it taints the delegating session itself.
+// content that taints it taints the delegating session itself. The registry
+// hop's answer is the gateway's account of what it installed; like run's
+// output, what it quotes from the sandbox (pip's last lines) is still screened.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
   "mcp__axis__delegate",
   "mcp__axis__session_info",
+  "mcp__axis__install_packages",
   ...PLANNING_TOOLS.map((t) => `mcp__axis__${t}`),
   ...HARNESS_BOOKKEEPING_TOOLS,
 ]);

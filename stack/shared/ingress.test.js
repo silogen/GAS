@@ -111,10 +111,20 @@ test("sourceClass: the workspace tools are workspace; any other tool, or none, i
   const ws = ingressConfig({}).workspaceTools;
   assert.equal(sourceClass("mcp__axis__run", ws), SOURCE_CLASS.workspace);
   assert.equal(sourceClass("mcp__axis__session_info", ws), SOURCE_CLASS.workspace, "the gateway's own session record");
+  assert.equal(sourceClass("mcp__axis__install_packages", ws), SOURCE_CLASS.workspace, "the registry hop's account of what it installed");
   assert.equal(sourceClass("TodoWrite", ws), SOURCE_CLASS.workspace, "the harness's bookkeeping");
   assert.equal(sourceClass("mcp__qa__ask", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass("WebFetch", ws), SOURCE_CLASS.outside);
   assert.equal(sourceClass(null, ws), SOURCE_CLASS.outside);
+});
+
+test("an install_packages answer is the gateway's own: it does not taint by its source, and the consult still screens it", () => {
+  const { workspaceTools } = ingressConfig({ GAS_INGRESS: "on" });
+  const source_class = sourceClass("mcp__axis__install_packages", workspaceTools);
+  assert.equal(source_class, SOURCE_CLASS.workspace);
+  assert.deepEqual(taintReasons({ source_class }), []);
+  assert.deepEqual(taintReasons({ source_class, consultClass: "malicious" }), ["consult_veto"]);
+  assert.deepEqual(taintReasons({ source_class, truncated: true }), ["unscanned"]);
 });
 
 test("contentConsult: command and path rules do not count on content; a verdict resting only on them is clean", () => {
@@ -214,6 +224,7 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
       "mcp__axis__run",
       "mcp__axis__delegate",
       "mcp__axis__session_info",
+      "mcp__axis__install_packages",
       "mcp__axis__submit_plan",
       "mcp__axis__ask_user",
       "mcp__axis__permission",
