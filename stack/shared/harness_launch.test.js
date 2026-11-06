@@ -435,7 +435,7 @@ test("the stdio connector refuses to start on a record of memory nobody named, a
   const start = (pinned_by) =>
     new Promise((resolve) => {
       const child = spawn(process.execPath, [join(STACK, "gateway", "tool_plane", "server.js")], {
-        env: { ...process.env, AUDIT_DB: join(work, `${pinned_by}.db`), AXIS_STATE_ROOT: join(work, `${pinned_by}-state`), GAS_HARNESS_LAUNCH: record(pinned_by) },
+        env: { ...process.env, GAS_LAYOUT: "user", AUDIT_DB: join(work, `${pinned_by}.db`), AXIS_STATE_ROOT: join(work, `${pinned_by}-state`), GAS_HARNESS_LAUNCH: record(pinned_by) },
       });
       let stderr = "";
       child.stderr.on("data", (c) => (stderr += c));
@@ -459,7 +459,7 @@ test("the stdio connector refuses to start when asked to plan, which needs the u
   const start = (name, extra) =>
     new Promise((resolve) => {
       const child = spawn(process.execPath, [join(STACK, "gateway", "tool_plane", "server.js")], {
-        env: { ...process.env, AUDIT_DB: join(work, `${name}.db`), AXIS_STATE_ROOT: join(work, `${name}-state`), ...extra },
+        env: { ...process.env, GAS_LAYOUT: "user", AUDIT_DB: join(work, `${name}.db`), AXIS_STATE_ROOT: join(work, `${name}-state`), ...extra },
       });
       let stderr = "";
       child.stderr.on("data", (c) => (stderr += c));
