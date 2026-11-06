@@ -449,7 +449,7 @@ This two-process seam is locked at the code level by
 | `SEMANTIC_ROUTER_URL` | `http://127.0.0.1:8088` | classify API base |
 | `FRONTIER_UPSTREAM` | `https://<llm-gateway>/Anthropic` | frontier tier base (Anthropic-compatible) |
 | `FRONTIER_MODEL` | `claude-opus-4.8` | model id written into the body on escalation |
-| `FRONTIER_AUTH_HEADER` | `Ocp-Apim-Subscription-Key` | frontier auth header name (`x-api-key` for Anthropic direct) |
+| `FRONTIER_AUTH_HEADER` | `Ocp-Apim-Subscription-Key` | frontier auth header name (`x-api-key` for Anthropic direct). In every `GAS_UNGOVERNED_TOOLS` mode, the client's own credentials (`Authorization`, `Proxy-Authorization`, `x-api-key` and this header) reach no upstream: a frontier call carries only the gateway's (`FRONTIER_AUTH_KEY`), and Lemonade and other endpoints' passthrough get none |
 | `FRONTIER_AUTH_KEY` | `$GATEWAY_KEY` | frontier key; **absent ⇒ frontier decisions serve local (fail-safe)** |
 | `FRONTIER_EXTRA_HEADERS` | `{}` | JSON of extra headers per frontier call. Anthropic-direct: `{"anthropic-version":"2023-06-01"}`. **Some gateways are account-dependent** — a few require extra headers, e.g. `{"anthropic-version":"vertex-2023-10-16","user":"<username>"}`; others need none. If escalation returns 4xx, set these. |
 | `GPU_TELEMETRY` | `on` | `off` stops all amdgpu reads: no `llm.request.gpu` block, and the GPU/NPU/CPU-power columns of `device_samples` are NULL |

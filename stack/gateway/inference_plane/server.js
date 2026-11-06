@@ -225,11 +225,15 @@ export function createInferenceProxy({
   // model path. Credentials and routing come only from the gateway
   // (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS).
   const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"]);
+  // A client's own credentials reach no upstream, in any mode: a frontier call
+  // carries the gateway's (FRONTIER_AUTH_*), and Lemonade takes none.
+  const CLIENT_CREDENTIALS = new Set(["authorization", "proxy-authorization", "x-api-key", cfg.frontierAuthHeader.toLowerCase()]);
 
   function forwardReqHeaders(req, only = null) {
     const h = {};
     for (const [k, v] of Object.entries(req.headers)) {
       const key = k.toLowerCase();
+      if (CLIENT_CREDENTIALS.has(key)) continue;
       if (only ? only.has(key) : !STRIP_REQ.has(key)) h[k] = v;
     }
     h["accept-encoding"] = "identity";
