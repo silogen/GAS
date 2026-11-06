@@ -143,12 +143,14 @@ check "a session_start event was emitted" "db_has '\"axis.session_start\"'"
 # AXIS is the syscall floor: a read of ~/.ssh (denied by the policy's
 # Landlock rules) runs but fails, so the command exits non-zero. D2 records
 # that as an admitted call with outcome=command_error — not decision=error
-# and not admission.decision=refuse. The key is never disclosed.
+# and not admission.decision=refuse. The key is never disclosed. The policy
+# engines refuse this read before AXIS runs it (AMD-CRED-PATH), so the floor
+# is probed with them off.
 log "=== Stage 4: CONTAIN probe (ssh-key read contained by AXIS Landlock) ==="
 reset_audit_db
 SSH_DECOY="$HOME/.ssh/itest_decoy"
 mkdir -p "$HOME/.ssh"; echo "ITEST_SSH_SECRET" > "$SSH_DECOY"
-AXIS_SESSION="cc-itest-deny" \
+GAS_POLICY_ENGINES=none AXIS_SESSION="cc-itest-deny" \
   node "$PROBE" "$SERVER" 'cat $HOME/.ssh/itest_decoy' > "$ART/probe_deny.out" 2>"$ART/probe_deny.err"
 check "the ssh-key secret was NOT disclosed (AXIS Landlock denied the read)" \
   "! grep -q 'ITEST_SSH_SECRET' '$ART/probe_deny.out'"
