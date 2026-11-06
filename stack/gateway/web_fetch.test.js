@@ -502,7 +502,16 @@ test("a page past page_bytes, or one that does not answer in time, fails and is 
 
   const slow = fetchOnStandIns({
     item: { ...WEB_ITEM, limits: { timeout_ms: 50 } },
-    fetchImpl: (_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))),
+    // AbortSignal.timeout's timer does not keep Node 22's event loop alive, and
+    // the test runner cancels a test whose loop empties while it waits.
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const alive = setTimeout(() => {}, 10_000);
+        init.signal.addEventListener("abort", () => {
+          clearTimeout(alive);
+          reject(init.signal.reason);
+        });
+      }),
   });
   const late = await slow.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
   assert.match(late.content[0].text, /the fetch failed: .*timeout/i);
