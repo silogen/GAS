@@ -1177,9 +1177,13 @@ the selector's envelope proposal for the turn. On the unified daemon the broker
 mints the turn's child lease from it in the same request. In the turn's trace,
 with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `source` (the selector that answered; `replay` or `keyword` in dev,
-`fail_closed` when none did), `task_digest`,
+`fail_closed` when none did), `cross_check`, `task_digest`,
 `task_source`, `consult` (DefenseClaw's verdict on the prompt) and
-`hidden_chars`. Never the prompt. A request is a user prompt when its last
+`hidden_chars`. `cross_check` is null unless the `llm` selector's pick was
+checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
+(the model's pick), `laya_top` (null when LAYA named none), `agreed` (the
+same label), `granted` (the label the turn got, null when it fell to
+ReadOnly) and `error` when LAYA failed. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9).
 

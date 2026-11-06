@@ -135,7 +135,8 @@ export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = 
  *  classifies the prompt. On the unified daemon the broker mints the turn child
  *  in that classify callback, before inference. The two-process connector still
  *  reads this row on the first tool call. Privacy: never carries prompt text —
- *  only the envelope/category/approval and a digest of the JEV scores. */
+ *  only the envelope/category/approval, the cross-check's labels and a digest
+ *  of the JEV scores. */
 export function buildTurnClassified(identity, trace, classification = {}) {
   return {
     event: "llm.turn_classified",
@@ -154,6 +155,7 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     egress: Array.isArray(classification.egress) ? classification.egress : [],
     scores_digest: classification.scores_digest ?? null,
     source: classification.source ?? null,
+    cross_check: classification.cross_check ?? null,
     task_digest: classification.task_digest ?? null,
     task_source: classification.task_source ?? null,
     consult: classification.consult ?? null,
