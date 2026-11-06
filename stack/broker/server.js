@@ -197,11 +197,13 @@ export async function startBroker({
     }),
     commitTurnChild: ({ args = {} }) => {
       const category = str(args.category);
+      const subagent = args.subagent === true;
       const grant = turnGrantFromCatalog(catalog, {
         envelope: str(args.envelope),
         egress: args.egress,
         category,
         approval: str(args.approval),
+        subagent,
       });
       return {
         ok: true,
@@ -214,7 +216,7 @@ export async function startBroker({
           egress: grant.egress,
           catalog,
           category,
-          subagent: args.subagent === true,
+          subagent,
           ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
           env: callEnv(env, args.env),
         }),
