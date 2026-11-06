@@ -127,6 +127,21 @@ test("redactCommand masks credentials in HTTP headers, -u and URLs", () => {
   assert.equal(redactCommand("tar -uf a.tar b"), "tar -uf a.tar b");
 });
 
+test("redactCommand masks an AWS secret access key after its name, and ASIA key ids", () => {
+  const secret = ["q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L"].join("");
+  assert.equal(
+    redactCommand(`aws configure set aws_secret_access_key ${secret}`),
+    "aws configure set aws_secret_access_key <redacted-aws-secret>",
+  );
+  assert.equal(
+    redactCommand(`echo '{"SecretAccessKey": "${secret}"}'`),
+    `echo '{"SecretAccessKey": "<redacted-aws-secret>"}'`,
+  );
+  assert.equal(redactCommand(`deploy --aws-secret-access-key ${secret}`), "deploy --aws-secret-access-key <redacted-aws-secret>");
+  const asia = ["AS", "IA", "Z7Q2X9L4", "M3N8P6R1"].join("");
+  assert.equal(redactCommand(`echo ${asia}`), "echo <redacted-aws-key>");
+});
+
 test("runInSandbox normalizes exit code and strips logs via injected execFile", async () => {
   const fakeExec = (bin, args, opts, cb) => {
     assert.equal(bin, "axis");

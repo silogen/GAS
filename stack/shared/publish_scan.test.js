@@ -37,6 +37,38 @@ test("each provider key shape is found on its line", () => {
     const found = scanFile("src/config.js", `// settings\nconst x = "${value}";\n`);
     assert.deepEqual(found, [{ rule, path: "src/config.js", line: 2 }], rule);
   }
+  const asia = cat("AS", "IA", "Z7Q2X9L4", "M3N8P6R1");
+  assert.deepEqual(scanFile("src/config.js", `// settings\n${asia}\n`), [
+    { rule: "aws_access_key", path: "src/config.js", line: 2 },
+  ]);
+});
+
+test("an AWS secret access key is found after its name, however the name and separator are written", () => {
+  const secret = cat("q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L");
+  const found = [
+    `aws_secret_access_key ${secret}`,
+    `aws_secret_access_key = ${secret}`,
+    `AWS_SECRET_ACCESS_KEY=${secret}`,
+    `  secret_access_key: ${secret}`,
+    `TF_VAR_aws_secret_access_key=${secret}`,
+    `PROD_AWS_SECRET_ACCESS_KEY ${secret}`,
+    `--aws-secret-access-key ${secret}`,
+    `"SecretAccessKey": "${secret}",`,
+    `<SecretAccessKey>${secret}</SecretAccessKey>`,
+  ];
+  for (const line of found) {
+    const rules = scanFile("notes.txt", `# keys\n${line}\n`).map((f) => `${f.rule}@${f.line}`);
+    assert.ok(rules.includes("aws_secret_access_key@2"), line);
+  }
+  const notFound = [
+    secret,
+    `aws_secret_access_key = ${secret}${secret}`,
+    "AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}",
+    `aws_secret_access_key = os.environ["AWS_SECRET_ACCESS_KEY"]`,
+  ];
+  for (const line of notFound) {
+    assert.ok(!scanFile("notes.txt", `${line}\n`).some((f) => f.rule === "aws_secret_access_key"), line);
+  }
 });
 
 test("private keys are found; public keys and certificates are not", () => {
