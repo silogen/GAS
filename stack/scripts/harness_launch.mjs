@@ -157,8 +157,10 @@ async function main(argv) {
     }
   }
   // The registry hop reads the work's lockfile only at the commit the work
-  // started at, so the work is pinned with the hop on, memory or not.
-  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && memoryMode !== "on") {
+  // started at, so the work is pinned with the hop on, memory or not. Memory
+  // from GAS_PROJECT_MEMORY_REF names a commit for the memory only, and does
+  // not pin the work.
+  if (String(env.GAS_REGISTRY_HOP ?? "").trim() === "on" && !["work_start", "work"].includes(memory?.pinned_by)) {
     record.work_pin = pinWork({ workdir, ...pins(env, env.AUDIT_DB || "./audit.db") });
   }
   const launch = JSON.stringify(record);

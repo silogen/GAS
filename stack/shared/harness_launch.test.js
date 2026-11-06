@@ -23,6 +23,7 @@ import {
   projectMemoryTaint,
 } from "./harness_launch.js";
 import { HARNESS_BOOKKEEPING_TOOLS } from "./ingress.js";
+import { pinPath, readPin } from "./project_memory.js";
 
 const STACK = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GATING = join(STACK, "scripts", "tool_gating.env.sh");
@@ -304,6 +305,42 @@ test("harness_launch.mjs: through a stdio connector, memory needs the named comm
   assert.equal(written.mcpServers.axis.env.GAS_HARNESS_LAUNCH, a.GAS_HARNESS_LAUNCH);
   assert.equal(written.mcpServers.axis.env.AUDIT_DB, join(work, "audit.db"));
   assert.ok(dc.seen.length >= 2 && dc.seen.every((b) => b.tool === "message" && b.direction === "prompt"));
+});
+
+test("harness_launch.mjs: with the registry hop on, a new work is pinned at its HEAD, also when its memory comes from GAS_PROJECT_MEMORY_REF", async (t) => {
+  const repo = repoWith({ "CLAUDE.md": "# Notes\n", "requirements.lock": "six==1.17.0\n" });
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" }).toString("utf8").trim();
+  const memoryAt = git("rev-parse", "HEAD");
+  writeFileSync(join(repo, "requirements.lock"), "six==1.17.0\nidna==3.10\n");
+  git("commit", "-qam", "lock");
+  const head = git("rev-parse", "HEAD");
+  const dc = await standInDefenseClaw(() => ({ action: "allow", severity: "NONE" }));
+  const work = mkdtempSync(join(tmpdir(), "gas-launch-"));
+  t.after(async () => {
+    await dc.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  });
+  writeFileSync(join(work, "token"), "tok");
+  const conversation = "0b6f3f1e-6d2a-4a57-9a7e-1d5c2f0e4b11";
+  const configDir = join(work, "conversations", "claude", conversation);
+  const r = await plan(["--workdir", repo, "--out", join(work, "out")], {
+    GAS_PROJECT_MEMORY: "on",
+    GAS_PROJECT_MEMORY_REF: memoryAt,
+    GAS_REGISTRY_HOP: "on",
+    GAS_HARNESS_CONVERSATION_ID: conversation,
+    CLAUDE_CONFIG_DIR: configDir,
+    AXIS_NEW_WORK: "1",
+    AUDIT_DB: join(work, "audit.db"),
+    DEFENSECLAW_CONSULT: "enforce",
+    DEFENSECLAW_URL: dc.url,
+    DEFENSECLAW_TOKEN_FILE: join(work, "token"),
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const record = JSON.parse(assignments(r.stdout).GAS_HARNESS_LAUNCH);
+  assert.deepEqual([record.project_memory.pinned_by, record.project_memory.commit], ["env", memoryAt]);
+  assert.deepEqual(record.work_pin, { commit: head, pinned_by: "work_start" });
+  assert.equal(readPin(pinPath(configDir))?.commit, head, "the registry hop reads the lockfile at the commit the work started at");
 });
 
 test("harness_launch.mjs: GAS_PROJECT_MEMORY_REF must be a full commit id that names a commit, or the plan stops before any memory is read", async (t) => {
