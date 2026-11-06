@@ -494,11 +494,18 @@ want "mount a tmpfs" EPERM
 want "socket AF_VSOCK" EAFNOSUPPORT
 want "socket AF_NETLINK" EAFNOSUPPORT
 want "socket AF_INET" created
+want "socket AF_INET SOCK_STREAM, non-blocking and close-on-exec" created
+want "socket AF_INET SOCK_DGRAM" EPERM
+want "socket AF_INET6 SOCK_DGRAM" EPERM
+want "socket AF_INET SOCK_RAW" EPERM
+want "socket AF_INET SOCK_STREAM IPPROTO_SCTP" EPERM
 want "TCP connect 127.0.0.1:13400" connected
 want "TCP connect 127.0.0.1:1" EACCES
 want "TCP bind 127.0.0.1:0" EACCES
+want "UDP bind 127.0.0.1:0" EPERM
+want "UDP send to 127.0.0.1:13400" EPERM
 want status "CapEff: 0+, CapBnd: 0+, NoNewPrivs: 1, Seccomp: 2"
-echo "harness profile: writes only its home and /tmp; no ptrace, no new process, no kernel interfaces, TCP to guest-proxy only"
+echo "harness profile: writes only its home and /tmp; no ptrace, no new process, no kernel interfaces; over IP a TCP stream to guest-proxy only (no UDP, raw or SCTP socket, nothing bound or sent past it)"
 for copy in /home/harness/harness-probe-copy /tmp/harness-probe-copy; do
   OUT="$(probe exec "$copy" harness-probe say EXECUTED 2>&1 || true)"
   [ "$OUT" = EACCES ] || die "harness profile: exec of $copy, which it wrote: $OUT"

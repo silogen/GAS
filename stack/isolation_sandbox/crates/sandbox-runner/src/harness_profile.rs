@@ -14,8 +14,9 @@
 //!   abstract unix sockets reach only its own processes.
 //! - No new process (threads only), no ptrace, process_vm_readv/writev,
 //!   process_madvise, bpf, perf_event_open, keyrings, mounts, namespaces,
-//!   io_uring, userfaultfd, kexec or modules; sockets are unix and IP only;
-//!   a memfd only sealed non-executable.
+//!   io_uring, userfaultfd, kexec or modules; sockets are unix, and over IP
+//!   a TCP stream only, since Landlock's network rules are TCP's (no UDP,
+//!   raw, SCTP or MPTCP socket); a memfd only sealed non-executable.
 //!
 //! Reads are left to DAC, which keeps the lease folders and the token from it.
 //! Where the kernel has no Landlock ABI 6 or no seccomp filters, no harness
@@ -441,15 +442,26 @@ fn filter() -> Vec<libc::sock_filter> {
             stmt(RET_K, eperm),
         ],
     );
+    // Over IP a TCP stream only, whatever its close-on-exec and non-blocking
+    // flags: Landlock's network rules are TCP's, so a UDP, raw, SCTP or
+    // MPTCP socket would bind and send past them.
+    let stream_flags = (libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK).unsigned_abs();
     when(
         &mut filter,
         libc::SYS_socket,
         &[
             stmt(LD_W_ABS, arg(0)),
-            jump(JEQ_K, libc::AF_UNIX.unsigned_abs(), 3, 0),
+            jump(JEQ_K, libc::AF_UNIX.unsigned_abs(), 10, 0),
             jump(JEQ_K, libc::AF_INET.unsigned_abs(), 2, 0),
             jump(JEQ_K, libc::AF_INET6.unsigned_abs(), 1, 0),
             stmt(RET_K, errno_ret(libc::EAFNOSUPPORT)),
+            stmt(LD_W_ABS, arg(1)),
+            jump(JSET_K, !stream_flags, 4, 0),
+            jump(JSET_K, libc::SOCK_STREAM.unsigned_abs(), 0, 3),
+            stmt(LD_W_ABS, arg(2)),
+            jump(JEQ_K, 0, 2, 0),
+            jump(JEQ_K, libc::IPPROTO_TCP.unsigned_abs(), 1, 0),
+            stmt(RET_K, eperm),
             stmt(RET_K, RET_ALLOW),
         ],
     );
@@ -627,21 +639,48 @@ mod tests {
         }
     }
 
+    /// The filter's answer for socket(family, kind, protocol).
+    fn socket(family: libc::c_int, kind: u64, protocol: libc::c_int) -> u32 {
+        verdict(&filter(), AUDIT_ARCH_X86_64, libc::SYS_socket, [family as u64, kind, protocol as u64, 0, 0, 0])
+    }
+
     #[test]
-    fn the_filter_allows_unix_and_ip_sockets_and_only_sealed_memfds() {
-        for family in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
-            assert_eq!(call(libc::SYS_socket, family as u64, 0), RET_ALLOW, "family {family}");
+    fn the_filter_allows_unix_sockets_tcp_streams_and_only_sealed_memfds() {
+        const IPPROTO_SCTP: libc::c_int = 132;
+        const IPPROTO_MPTCP: libc::c_int = 262;
+        let eperm = RET_ERRNO | libc::EPERM as u32;
+        for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM, libc::SOCK_SEQPACKET] {
+            assert_eq!(socket(libc::AF_UNIX, kind as u64, 0), RET_ALLOW, "unix type {kind}");
+        }
+        let flags = [0, libc::SOCK_CLOEXEC, libc::SOCK_NONBLOCK, libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK];
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            for flag in flags {
+                for protocol in [0, libc::IPPROTO_TCP] {
+                    let kind = (libc::SOCK_STREAM | flag) as u64;
+                    assert_eq!(socket(family, kind, protocol), RET_ALLOW, "family {family} type {kind:#x} protocol {protocol}");
+                }
+                // Landlock's network rules are TCP's: no other socket over IP.
+                for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW, libc::SOCK_SEQPACKET, libc::SOCK_RDM, 6, 10, 0] {
+                    let kind = (kind | flag) as u64;
+                    assert_eq!(socket(family, kind, 0), eperm, "family {family} type {kind:#x}");
+                }
+            }
+            for protocol in [libc::IPPROTO_UDP, IPPROTO_SCTP, IPPROTO_MPTCP] {
+                assert_eq!(socket(family, libc::SOCK_STREAM as u64, protocol), eperm, "family {family} protocol {protocol}");
+            }
+            // The kernel reads the type as an int: its high bits change nothing.
+            assert_eq!(socket(family, (1 << 32) | libc::SOCK_DGRAM as u64, 0), eperm);
+            assert_eq!(socket(family, (1 << 32) | libc::SOCK_STREAM as u64, 0), RET_ALLOW);
         }
         for family in [libc::AF_VSOCK, libc::AF_NETLINK, libc::AF_PACKET, libc::AF_ALG] {
             assert_eq!(
-                call(libc::SYS_socket, family as u64, 0),
+                socket(family, libc::SOCK_STREAM as u64, 0),
                 RET_ERRNO | libc::EAFNOSUPPORT as u32,
                 "family {family}"
             );
         }
         let memfd = |flags: libc::c_uint| call(libc::SYS_memfd_create, 0, u64::from(flags));
         assert_eq!(memfd(libc::MFD_NOEXEC_SEAL | libc::MFD_CLOEXEC), RET_ALLOW);
-        let eperm = RET_ERRNO | libc::EPERM as u32;
         assert_eq!(memfd(libc::MFD_CLOEXEC), eperm);
         assert_eq!(memfd(libc::MFD_EXEC), eperm);
         assert_eq!(memfd(libc::MFD_EXEC | libc::MFD_NOEXEC_SEAL), eperm);
