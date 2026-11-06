@@ -9,7 +9,9 @@
 // agent host (Claude Code / gaia) points its ANTHROPIC_BASE_URL / LEMONADE_BASE_URL
 // at this proxy instead of directly at Lemonade. Every request is forwarded
 // byte-for-byte to the upstream, except a tool result the ingress screen
-// withholds (GAS_INGRESS=on), which is replaced by a notice. On the side it:
+// withholds (GAS_INGRESS=on), which is replaced by a notice, and what
+// GAS_UNGOVERNED_TOOLS=strip, strip-all or refuse takes out of it. On the side
+// it:
 //   1. identity    — emit llm.session_start once; assign a per-request seq.
 //   1b. screen     — with GAS_INGRESS=on, screen each new tool result before
 //                    anything is classified or routed (ingress_screen.js).
@@ -39,18 +41,38 @@ import {
   buildLlmSessionStart,
   buildLlmSessionEnd,
   buildLlmRequest,
+  buildLlmCompaction,
   buildLlmIngress,
   buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
-import { extractRequest, extractResponseJson, parseAnthropicSSE, isNewUserTurn } from "./anthropic.js";
+import {
+  extractRequest,
+  extractResponseJson,
+  firstMessageText,
+  historyOf,
+  isCompactionRequest,
+  isNewUserTurn,
+  parseAnthropicSSE,
+} from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
-import { ingressConfig, stripServerSide, stripUngovernedTools } from "../../shared/ingress.js";
-import { isProduction } from "../../shared/gas_profile.js";
+import {
+  governBetas,
+  ingressConfig,
+  ingressDigest,
+  offerOnlyServedTools,
+  stripProviderFields,
+  stripServerSide,
+  stripUngovernedTools,
+  ungovernedToolUses,
+} from "../../shared/ingress.js";
+import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
+import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
+import { enforceLayout } from "../../shared/gas_layout.js";
 
 await applyUpstreamTimeout();
 
@@ -76,6 +98,7 @@ function parseJsonEnv(v) {
  *   onIngressCheck?: ((session: string, check: Promise<void>) => void)|null,
  *   onIngressClassified?: ((record: object) => void)|null,
  *   onAuditedRequest?: (() => void|Promise<void>)|null,
+ *   onNewTurn?: ((session: string, turn: number, trace: object) => void|Promise<void>)|null,
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
@@ -89,10 +112,12 @@ export function createInferenceProxy({
   onIngressCheck = null,
   onIngressClassified = null,
   onAuditedRequest = null,
+  onNewTurn = null,
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
 } = {}) {
+  assertSessionSeam(env);
   const cfg = {
     port: Number(env.LEMON_PROXY_PORT || 13399),
     upstream: (env.LEMON_UPSTREAM || "http://127.0.0.1:13305").replace(/\/+$/, ""),
@@ -171,9 +196,10 @@ export function createInferenceProxy({
         env,
         onIngress,
         onCheck: onIngressCheck,
-        emit: (record, { identity: who, trace, lineage }) => theSink.emit(buildLlmIngress(who, trace, record, lineage)),
-        emitClassified: (record, { identity: who, trace, lineage }) => {
-          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage));
+        emit: (record, { identity: who, trace, lineage, requestSeq }) =>
+          theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
+        emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {
+          theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq));
           onIngressClassified?.(record);
         },
       })
@@ -195,20 +221,54 @@ export function createInferenceProxy({
 
   const STRIP_REQ = new Set(["host", "content-length", "accept-encoding", "connection"]);
   const STRIP_RES = new Set(["content-length", "content-encoding", "transfer-encoding", "connection"]);
+  // The harness's headers the frontier gets while the gateway governs the
+  // model path. Credentials and routing come only from the gateway
+  // (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS).
+  const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"]);
 
-  function forwardReqHeaders(req) {
+  function forwardReqHeaders(req, only = null) {
     const h = {};
     for (const [k, v] of Object.entries(req.headers)) {
-      if (!STRIP_REQ.has(k.toLowerCase())) h[k] = v;
+      const key = k.toLowerCase();
+      if (only ? only.has(key) : !STRIP_REQ.has(key)) h[k] = v;
     }
     h["accept-encoding"] = "identity";
     return h;
   }
 
+  // D0 on every request (GAS_UNGOVERNED_TOOLS=strip-all|refuse): each call to a
+  // tool the model was not offered is recorded once; under refuse the first
+  // one stops the session's model calls.
+  const ungovernedSeen = new Set();
+  let ungovernedRefused = false;
+  const clipName = (n) => String(n).slice(0, 128);
+
   async function ensureStarted() {
     if (identity.start()) {
       theSink.emit(buildLlmSessionStart(identity, sessionTrace));
     }
+  }
+
+  // Claude Code compacts a long conversation in two requests: one asks the
+  // model for a summary (isCompactionRequest); the next starts a new history
+  // whose only user message is that summary. Neither is a user prompt, so
+  // neither opens a turn: classifying the summary would let text the model
+  // wrote from what it read choose the next envelope. Any other new history
+  // (a /clear, then a prompt) opens one as before.
+  let compactionAsked = false;
+  let lastHistory = null;
+  function compactionStep(body) {
+    const history = historyOf(body);
+    const before = lastHistory;
+    const asked = compactionAsked;
+    lastHistory = history;
+    compactionAsked = isCompactionRequest(body);
+    if (compactionAsked) return { phase: "requested", messages: history.messages };
+    const replaced = Boolean(before) && (history.messages < before.messages || history.head !== before.head);
+    if (asked && replaced && history.lastUser === 0) {
+      return { phase: "continued", messages: history.messages, messages_before: before.messages };
+    }
+    return null;
   }
 
   async function handle(req, res) {
@@ -247,16 +307,72 @@ export function createInferenceProxy({
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
-    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody));
+    const compaction = reqBody ? compactionStep(reqBody) : null;
+    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
+    if (newTurn && typeof onNewTurn === "function") {
+      try {
+        await onNewTurn(identity.session, trace.turn ?? 0, trace);
+      } catch (e) {
+        console.error("[lemon-proxy] new turn hook failed:", e.message || e);
+      }
+    }
 
     // MCP tools the gateway does not serve are taken out of what the model is
     // offered (GAS_UNGOVERNED_TOOLS=strip, the production default): outside
-    // servers reach it only through the gateway's own tools.
+    // servers reach it only through the gateway's own tools. Under strip-all
+    // or refuse, the model is offered only what the gateway serves and the
+    // harness's bookkeeping, and nothing that would make the provider fetch,
+    // run or connect for the harness goes upstream. A harness in the session
+    // VM gets completions and nothing else, whatever the mode (stripServerSide).
     let forwardBuf = bodyBuf;
-    const toolsRemoved = ingressCfg.stripUngoverned && reqBody ? stripUngovernedTools(reqBody, ingressCfg.mcpServerName) : [];
+    let toolsRemoved = [];
+    let fieldsRemoved = [];
+    if (reqBody && ingressCfg.stripAll) {
+      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName);
+      fieldsRemoved = stripProviderFields(reqBody);
+    } else if (reqBody && ingressCfg.stripUngoverned) {
+      toolsRemoved = stripUngovernedTools(reqBody, ingressCfg.mcpServerName);
+    }
     const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
-    if (toolsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+    if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+
+    // A call in the history to a tool the model was not offered means a tool
+    // other than the governed ones is open: D0 has failed, mid-job.
+    const ungovernedUses = [];
+    if (reqBody && ingressCfg.stripAll) {
+      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName)) {
+        const key = use.id || `name:${use.name}`;
+        if (ungovernedSeen.has(key)) continue;
+        ungovernedSeen.add(key);
+        ungovernedUses.push(clipName(use.name));
+      }
+    }
+    if (ingressCfg.refuseUngoverned && (ungovernedUses.length || ungovernedRefused)) {
+      ungovernedRefused = true;
+      emitLlmRequest({
+        identity, seq,
+        model: reqInfo.model,
+        requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+        messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+        decision: "refused", result: { status: 403, durationMs: Date.now() - started },
+        routing: null, trace, gpu: null,
+        lineage: requestLineage(),
+        toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses,
+      });
+      const named = ungovernedUses.length ? ` (${ungovernedUses.slice(0, 5).join(", ")})` : "";
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "permission_error",
+            message: `GAS refused this model call: the session called a tool it was not offered${named}. Only the gateway's tools may run (D0), so this session's model calls stop here.`,
+          },
+        }),
+      );
+      return;
+    }
 
     // Tool results are screened before the turn is classified or the request
     // routed: a result that taints narrows the session first, and a withheld
@@ -264,7 +380,7 @@ export function createInferenceProxy({
     // request here.
     if (ingress && reqBody) {
       try {
-        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage() });
+        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
         if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
       } catch (e) {
         console.error("[lemon-proxy] ingress screen failed:", e.message || e);
@@ -274,6 +390,28 @@ export function createInferenceProxy({
       }
     }
 
+    // The summary is screened as the content it is, where classifying it as
+    // a prompt used to read it.
+    if (compaction) {
+      if (compaction.phase === "continued") {
+        const text = firstMessageText(reqBody);
+        compaction.summary = { digest: ingressDigest(text), chars: text.length };
+        if (ingress) {
+          try {
+            const screened = await ingress.screenSummary(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
+            if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+            compaction.summary = { digest: screened.ingress.digest, chars: screened.ingress.chars, withheld: screened.changed };
+          } catch (e) {
+            console.error("[lemon-proxy] compaction summary screen failed:", e.message || e);
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "ingress screen failed; request not forwarded" } }));
+            return;
+          }
+        }
+      }
+      theSink.emit(buildLlmCompaction(identity, trace, compaction, requestLineage(), seq));
+    }
+
     // On a new turn, classify the prompt into ONE envelope. Write the proposal to
     // the ledger (audit) AND hand it to onTurnClassified (the unified gateway's
     // in-memory seam). Classify the LAST user message, not the full prompt (whose
@@ -281,7 +419,7 @@ export function createInferenceProxy({
     if (cfg.classifyEnabled && newTurn) {
       try {
         const classifyText = reqInfo.lastUserText || reqInfo.promptText;
-        const cls = await classifyTurn(classifyText, env);
+        const cls = await classifyTurn(classifyText, env, { trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {
           await onTurnClassified(identity.session, trace.turn ?? 0, cls);
@@ -318,9 +456,16 @@ export function createInferenceProxy({
     // GPU consumption is only meaningful for LOCAL inference (frontier is cloud).
     const gpuStart = escalate ? null : sampleGpu();
 
-    const fwdHeaders = forwardReqHeaders(req);
+    const fwdHeaders = forwardReqHeaders(req, escalate && ingressCfg.stripAll ? FRONTIER_REQ : null);
     let fwdBody = forwardBuf.length ? forwardBuf : undefined;
+    let betasRemoved = [];
     if (escalate) {
+      if (ingressCfg.stripAll && fwdHeaders["anthropic-beta"] !== undefined) {
+        const betas = governBetas(fwdHeaders["anthropic-beta"], ingressCfg.frontierBetas);
+        betasRemoved = betas.removed;
+        if (betas.value) fwdHeaders["anthropic-beta"] = betas.value;
+        else delete fwdHeaders["anthropic-beta"];
+      }
       fwdHeaders[cfg.frontierAuthHeader] = cfg.frontierAuthKey;
       for (const [k, v] of Object.entries(cfg.frontierExtraHeaders)) fwdHeaders[k] = v;
       try {
@@ -371,8 +516,7 @@ export function createInferenceProxy({
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
         lineage: requestLineage(),
-        toolsRemoved,
-        serverSideRemoved,
+        toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, ungovernedToolUses: ungovernedUses,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -386,7 +530,7 @@ export function createInferenceProxy({
 
     const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
     let raw;
-    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null };
+    let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
 
     if (translate && upstream.ok) {
       const oaiRaw = await upstream.text().catch(() => "");
@@ -437,11 +581,11 @@ export function createInferenceProxy({
         status: upstream.status, durationMs,
         promptTokens: parsed.promptTokens, completionTokens: parsed.completionTokens,
         completionChars: parsed.completionText.length, stopReason: parsed.stopReason,
+        toolUseIds: parsed.toolUseIds,
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),
-      toolsRemoved,
-      serverSideRemoved,
+      toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, ungovernedToolUses: ungovernedUses,
     });
   }
 
@@ -521,6 +665,7 @@ export function createInferenceProxy({
     cfg,
     identity,
     traceState,
+    sessionTrace,
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),
@@ -544,6 +689,18 @@ function invokedAsMain() {
   }
 }
 if (invokedAsMain()) {
+  try {
+    enforceLayout({ env: process.env, component: "lemonade-proxy", userOnly: true });
+  } catch (e) {
+    console.error(e.message || e);
+    process.exit(2);
+  }
+  if (sessionEnabled(process.env)) {
+    process.stderr.write(
+      "[lemonade-proxy] DEFENSECLAW_SESSION=on needs the unified gateway (gateway/unified_server.js): the session's events come from both planes\n",
+    );
+    process.exit(2);
+  }
   const _default = createInferenceProxy();
   const server = http.createServer((req, res) => {
     _default.handle(req, res).catch((err) => {

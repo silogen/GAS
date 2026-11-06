@@ -15,6 +15,7 @@ import {
   LEASE_OP,
   LEASE_STATE,
   walkForPublish,
+  migrateLeaseAuthority,
 } from "../../../shared/lease_authority.js";
 
 async function withStore(fn, opts = {}) {
@@ -154,16 +155,37 @@ test("campaign_id is the root, written at mint, inherited by children, never upd
   });
 });
 
-test("mint under a drifted parent campaign_id is campaign_drift, not inherited", async () => {
+test("a parent campaign_id edited outside the broker is state_mismatch, not inherited", async () => {
   await withStore((store, db) => {
     mint(store, "L1");
     mint(store, "L2", "L1");
     db.prepare("UPDATE leases SET campaign_id = 'L-LIE' WHERE lease_id = 'L2'").run();
     const child = mint(store, "L3", "L2");
     assert.equal(child.ok, false);
-    assert.equal(child.code, LEASE_CODE.campaign_drift);
+    assert.equal(child.code, LEASE_CODE.state_mismatch);
     assert.equal(store.get("L3"), null);
   });
+});
+
+test("mint under a parent whose campaign_id drifted before the log started is campaign_drift", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lease-auth-"));
+  const db = new Database(join(dir, "audit.db"));
+  try {
+    migrateLeaseAuthority(db);
+    const add = db.prepare(
+      "INSERT INTO leases (lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state) VALUES (?, ?, ?, 1, ?, 'ACTIVE')",
+    );
+    add.run("L1", null, "L1", 1);
+    add.run("L2", "L1", "L-LIE", 2);
+    const store = new LeaseAuthority(db);
+    const child = mint(store, "L3", "L2");
+    assert.equal(child.ok, false);
+    assert.equal(child.code, LEASE_CODE.campaign_drift);
+    assert.equal(store.get("L3"), null);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("mint replay of the same command_id does not conflict", async () => {
@@ -560,9 +582,11 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
   const dir = await mkdtemp(join(tmpdir(), "lease-legacy-"));
   const db = new Database(join(dir, "audit.db"));
   try {
+    mint(new LeaseAuthority(db, { clock: () => now, ttlSec: 10 }), "Llegacy");
+    // A ledger from before expiry and the authority log, adopted as it stands.
+    db.exec(`DELETE FROM authority_log; DELETE FROM ledger_meta WHERE key = 'l4_started';
+             UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'`);
     const store = new LeaseAuthority(db, { clock: () => now, ttlSec: 10 });
-    mint(store, "Llegacy");
-    db.prepare("UPDATE leases SET expiry = NULL, created_at = 1 WHERE lease_id = 'Llegacy'").run();
     assert.equal(store.get("Llegacy").expiry, null);
     now = 10_000;
     store.touchRootExpiry("Llegacy");
@@ -572,6 +596,7 @@ test("legacy expiry=null first touch is now+ttl, not created_at+ttl", async () =
     now = 10_011;
     const late = store.evaluateExpiry("Llegacy");
     assert.equal(late.state, LEASE_STATE.EXPIRED);
+    assert.equal(store.integrityReport().ok, true);
   } finally {
     db.close();
     await rm(dir, { recursive: true, force: true });
@@ -594,6 +619,31 @@ test("nested ttl: child cannot outlive parent; expireDueAll expires the cone", a
     },
     { clock: () => now, ttlSec: 10 },
   );
+});
+
+test("a mint's principal uid is in its replay key only when it has one", async () => {
+  await withStore((store, db) => {
+    const asserted = { command_id: "mint:A", op: LEASE_OP.mint, lease_id: "A", principal_user: "alice" };
+    assert.equal(store.apply(asserted).ok, true);
+    assert.equal(store.apply(asserted).replay, true);
+    const payload = db.prepare("SELECT payload FROM lease_commands WHERE command_id = 'mint:A'").get().payload;
+    assert.equal(payload.includes("principal_uid"), false, "a mint without a uid is stored, and replays, as before");
+    const kernel = { ...asserted, command_id: "mint:K", lease_id: "K", principal_uid: 1001, principal_source: "kernel" };
+    assert.equal(store.apply(kernel).ok, true);
+    assert.equal(store.apply(kernel).replay, true);
+    assert.equal(store.apply({ ...kernel, principal_uid: 1002 }).code, LEASE_CODE.conflict);
+    assert.equal(store.apply({ ...kernel, principal_uid: undefined, principal_source: undefined }).code, LEASE_CODE.conflict);
+  });
+});
+
+test("a child that names its own user brings its own uid; one that names none inherits the root's", async () => {
+  await withStore((store) => {
+    store.apply({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R", principal_user: "alice", principal_uid: 1001, principal_source: "kernel" });
+    mint(store, "C", "R");
+    store.apply({ command_id: "mint:P", op: LEASE_OP.mint, lease_id: "P", parent_lease_id: "R", principal_user: "gas-policy-probe" });
+    assert.deepEqual([store.get("C").principal_user, store.get("C").principal_uid, store.get("C").principal_source], ["alice", 1001, "kernel"]);
+    assert.deepEqual([store.get("P").principal_user, store.get("P").principal_uid, store.get("P").principal_source], ["gas-policy-probe", null, null]);
+  });
 });
 
 test("listResumableRoots is identity-scoped; empty user list is all stamped-or-not roots", async () => {

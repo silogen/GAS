@@ -17,13 +17,17 @@
 #
 # Then start the gateway with APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock.
 # Approvers run: APPROVER_ADMIN_SOCKET=/run/gas-approver/admin.sock node stack/approver/gas-approve.mjs list
+#
+# STACK and NODE default to this checkout and the node on PATH;
+# install_service_accounts.sh sets them to the root-owned copies in /opt/gas.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
 [ $# -ge 2 ] || { echo "usage: $0 <gateway-user> <approver-user>..." >&2; exit 64; }
 GW_USER="$1"; shift
-STACK="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-NODE="$(command -v node)"
+STACK="${STACK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+NODE="${NODE:-$(command -v node)}"
+[ -x "$NODE" ] || { echo "no node; set NODE" >&2; exit 2; }
 
 id "$GW_USER" >/dev/null || { echo "no user $GW_USER" >&2; exit 2; }
 for u in "$@"; do

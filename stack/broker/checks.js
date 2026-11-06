@@ -33,11 +33,15 @@ function refuse(reason) {
   return { ok: false, reason };
 }
 
-/** The lease row, refused unless it and every ancestor are ACTIVE. */
+/**
+ * The lease row, refused unless it and every ancestor are ACTIVE. Rows are
+ * read checked against the authority log: one that disagrees is not there.
+ */
 export function liveLease(sink, lease_id) {
   const store = sink.leases?.();
   if (!store) return { ok: false, reason: "store_unavailable", row: null };
-  const row = lease_id ? store.get(String(lease_id)) ?? null : null;
+  const read = (id) => (typeof store.getVerified === "function" ? store.getVerified(id) : store.get(id)) ?? null;
+  const row = lease_id ? read(String(lease_id)) : null;
   if (!row) return { ok: false, reason: "unknown_lease", row: null };
   let at = row;
   for (let depth = 0; ; depth += 1) {
@@ -46,7 +50,7 @@ export function liveLease(sink, lease_id) {
     }
     if (!at.parent_lease_id) return { ok: true, reason: null, row };
     if (depth >= MAX_LINEAGE_DEPTH) return { ok: false, reason: "lineage_too_deep", row };
-    at = store.get(at.parent_lease_id) ?? null;
+    at = read(at.parent_lease_id);
     if (!at) return { ok: false, reason: "parent_not_active", row };
   }
 }

@@ -166,7 +166,9 @@ function readOnlyPolicyPath(env) {
 
 /** SANDBOX_SOCKET / SANDBOX_PROFILE / SANDBOX_SYNC wiring shared by the stdio
  *  connector and the unified gateway. The helper's workspace_roots must
- *  include the state root. */
+ *  include the state root, unless SANDBOX_TREE_BIN (the helper binary) makes
+ *  this process read and write the state root itself: a helper under its own
+ *  account cannot open it. */
 export function envFlagOn(value) {
   return /^(1|true|on|yes)$/i.test(String(value || "").trim());
 }
@@ -237,6 +239,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         socketPath: env.SANDBOX_SOCKET,
         sessionId,
         stateRoot,
+        treeBin: String(env.SANDBOX_TREE_BIN || "").trim() || null,
         syncEach: env.SANDBOX_SYNC === "each",
         floorPolicyPath: readOnlyPolicyPath(env),
         requireAssurance: profile.requireAssurance,
@@ -280,7 +283,7 @@ export function routeExec({ profile, executor }, { command, cwd, lease, policyPa
 export class SessionSandboxExecutor {
   /**
    * @param {{ socketPath: string, sessionId: string, stateRoot: string,
-   *   syncEach?: boolean, create?: typeof createSessionSandbox,
+   *   treeBin?: string | null, syncEach?: boolean, create?: typeof createSessionSandbox,
    *   readPolicy?: (path: string) => string, log?: (...a: unknown[]) => void,
    *   requireAssurance?: string | null, microvmBackend?: string, idleCloseMs?: number,
    *   requireReceipts?: boolean,
@@ -297,6 +300,7 @@ export class SessionSandboxExecutor {
     socketPath,
     sessionId,
     stateRoot,
+    treeBin = null,
     syncEach = false,
     floorPolicyPath = null,
     create = createSessionSandbox,
@@ -315,6 +319,7 @@ export class SessionSandboxExecutor {
     this.socketPath = socketPath;
     this.sessionId = sessionId;
     this.stateRoot = resolve(stateRoot);
+    this.treeBin = treeBin;
     this.syncEach = syncEach;
     this.floorPolicyPath = floorPolicyPath;
     this.create = create;
@@ -758,6 +763,7 @@ export class SessionSandboxExecutor {
         sessionId: this.sessionId,
         workspaceSource: this.stateRoot,
         emptyWorkspace: true,
+        ...(this.treeBin ? { treeBin: this.treeBin } : {}),
       }).then(async (sandbox) => {
         const checked = await this.#checkAssurance(sandbox);
         if (this.harnessInVm) {

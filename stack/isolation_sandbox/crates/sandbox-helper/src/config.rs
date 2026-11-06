@@ -15,6 +15,10 @@ pub(crate) const SOCKET_PATH_MAX: usize = 107;
 #[serde(deny_unknown_fields)]
 pub struct HelperConfig {
     pub control_socket: PathBuf,
+    /// Group the control socket is opened to (0660), for a caller with
+    /// another uid; the helper must be a member. Unset: 0600, this uid only.
+    #[serde(default)]
+    pub control_socket_group: Option<u32>,
     /// Per-sandbox private directories (0700). Swept on startup.
     pub state_dir: PathBuf,
     /// Exports land in fresh subdirectories here, never in the source tree.
@@ -141,6 +145,10 @@ pub struct FirecrackerConfig {
     pub harness_source: Option<PathBuf>,
     #[serde(default = "default_harness_mib")]
     pub harness_size_mib: u64,
+    /// The harness drive built from `harness_source` at startup and shared
+    /// read-only by every VM. Set by `Backend::new`, never by the config file.
+    #[serde(skip)]
+    pub harness_image: PathBuf,
     #[serde(default = "default_mkfs")]
     pub mkfs_ext4: PathBuf,
     #[serde(default)]

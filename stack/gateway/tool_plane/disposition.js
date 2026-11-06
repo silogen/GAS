@@ -10,8 +10,10 @@ import { createHash } from "node:crypto";
 // admission.decision      = pre-exec policy object (admit | refuse | require_approval)
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
-//                           policy | audit_unavailable | guard_unavailable |
-//                           conflicting_intent | lease_revoked | lease_expired |
+//                           policy | audit_unavailable | ledger_state_mismatch |
+//                           guard_unavailable |
+//                           conflicting_intent | principal_mismatch |
+//                           lease_revoked | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
 //                           resume_unresolved |
 //                           stale_epoch | cross_lease_state | writer_lease_revoked |
@@ -26,19 +28,25 @@ import { createHash } from "node:crypto";
 //   block  ⇔  outcome = not_run  ∧  block_reason ≠ null
 //
 // Precedence when more than one block cause is true:
-//   audit_unavailable > guard_unavailable > conflicting_intent >
-//   lease_revoked > lease_expired > lease_completed > lease_completing >
+//   audit_unavailable > ledger_state_mismatch > guard_unavailable > conflicting_intent >
+//   principal_mismatch > lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
 //   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
+// ledger_state_mismatch is the same class: the lease row this call would act
+// on disagrees with the authority log (authority_log.js), so nothing it says
+// about revoked, epoch or envelope can be believed.
 //
 // Never emit decision=deny. Never emit decision=error (1.1 mixed field).
 // Skill load/promote (E8, not emitted) reuses admission.decision and
 // admission.reason skill_unsigned | skill_quarantined | skill_tombstoned.
 // lease_revoked is D3: next renew refused. Server passes it when the lease
 // graph says so. Store down is never lease_revoked.
+// principal_mismatch is a presented lease of work this session may not take up:
+// its root's owner the kernel named, and the session does not act as that uid,
+// or (a session the kernel named) an asserted owner of another name.
 // unknown_lease is start/lookup miss: presented id is not in STATE. Not a mint.
 // Never upsert. Never honor a caller UUID as new work.
 // stale_epoch is G2 fencing: last-granted expected_epoch ≠ this node's ledger
@@ -67,8 +75,10 @@ import { createHash } from "node:crypto";
 export const BLOCK_REASON = {
   policy: "policy",
   audit_unavailable: "audit_unavailable",
+  ledger_state_mismatch: "ledger_state_mismatch",
   guard_unavailable: "guard_unavailable",
   conflicting_intent: "conflicting_intent",
+  principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
@@ -290,8 +300,10 @@ function infraAdmission(reason, evidence = []) {
  *   unknownLease?: boolean,
  *   resumeUnresolved?: boolean,
  *   conflictingIntent?: boolean,
+ *   principalMismatch?: boolean,
  *   staleEpoch?: boolean,
  *   crossLeaseState?: boolean,
+ *   ledgerStateMismatch?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
  *   evidence?: Array<{kind: string, digest: string|null}>,
@@ -310,8 +322,10 @@ export function planAdmission({
   unknownLease = false,
   resumeUnresolved = false,
   conflictingIntent = false,
+  principalMismatch = false,
   staleEpoch = false,
   crossLeaseState = false,
+  ledgerStateMismatch = false,
   policyDigest = null,
   approver = null,
   evidence = [],
@@ -325,6 +339,15 @@ export function planAdmission({
       outcome: "not_run",
       block_reason: BLOCK_REASON.audit_unavailable,
       policyAdmission: infraAdmission("audit_unavailable", evidence),
+    };
+  }
+  if (ledgerStateMismatch) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.ledger_state_mismatch,
+      policyAdmission: infraAdmission("ledger_state_mismatch", evidence),
     };
   }
   if (guardUnavailable) {
@@ -345,6 +368,20 @@ export function planAdmission({
       policyAdmission: buildPolicyAdmission({
         decision: ADMISSION_DECISION.refuse,
         reason: "conflicting_intent",
+        policy_digest: policyDigest,
+        approver: null,
+      }),
+    };
+  }
+  if (principalMismatch) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.principal_mismatch,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "principal_mismatch",
         policy_digest: policyDigest,
         approver: null,
       }),

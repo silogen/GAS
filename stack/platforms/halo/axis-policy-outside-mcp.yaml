@@ -1,0 +1,65 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+version: 1
+name: outside-mcp
+
+# The base of each outside MCP server's policy (GAS_MCP_SERVERS, stdio).
+# install_mcp_launcher.sh composes one per server
+# (mcp_launcher/install_config.mjs): its `read` paths join read_only, its run
+# folder under /run/gas-mcp joins read_write, its account (gas-mcp-<name>) is
+# run_as_user, and its `hosts`, if any, turn the network to proxy mode with
+# those as the only endpoints. The sandbox's workspace is the server's state
+# folder, its only other writable place. Paths this host lacks are left out.
+# Landlock denies whatever is not granted, so the workspace, the home and
+# GAS's ledger, keys, catalog and sockets stay out; the installer and the
+# gateway refuse a `read` path that overlaps any of them. Limits come from the
+# launcher's cgroup for the server (outside-mcp-limits.yaml), not from here.
+runtime:
+  provider: axis_native
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    # From /etc, only what a runtime needs to start, resolve names and check
+    # certificates. /etc/gas and the rest stay out.
+    - /etc/ssl
+    - /etc/ca-certificates
+    - /etc/pki
+    - /etc/resolv.conf
+    - /etc/hosts
+    - /etc/host.conf
+    - /etc/nsswitch.conf
+    - /etc/gai.conf
+    - /etc/passwd
+    - /etc/group
+    - /etc/ld.so.cache
+    - /etc/ld.so.conf
+    - /etc/ld.so.conf.d
+    - /etc/localtime
+    - /etc/alternatives
+    # Entropy devices only; the rest of /dev stays denied.
+    - /dev/urandom
+    - /dev/random
+  read_write:
+    # Sink devices: runtimes and shells redirect output here.
+    - /dev/null
+    - /dev/zero
+  compatibility: hard_requirement
+
+process:
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  blocked_syscalls:
+    - ptrace
+    - mount
+    - bpf
+    - io_uring_setup
+
+network:
+  mode: block

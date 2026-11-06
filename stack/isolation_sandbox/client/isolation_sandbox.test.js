@@ -225,3 +225,117 @@ test("missing helper is reported as unavailable", async () => {
     (e) => e.kind === "unavailable",
   );
 });
+
+/** A helper that also speaks import_archive (tar until the client ends) and
+ *  fetch_archive (header line, then `archive`). */
+function archiveHelper({ archive = Buffer.from("SANDBOX-TAR"), short = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-archive-"));
+  const socketPath = path.join(dir, "helper.sock");
+  const requests = [];
+  const server = net.createServer((socket) => {
+    let buffered = Buffer.alloc(0);
+    let request = null;
+    socket.on("data", (chunk) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (request) return;
+      const newline = buffered.indexOf(0x0a);
+      if (newline === -1) return;
+      request = JSON.parse(buffered.subarray(0, newline).toString("utf8"));
+      requests.push(request);
+      const { op } = request;
+      if (op.operation === "create") socket.end(JSON.stringify(ok({ kind: "created", handle: HANDLE })) + "\n");
+      if (op.operation === "fetch_archive") {
+        socket.write(JSON.stringify(ok({ kind: "archive", bytes: archive.length })) + "\n");
+        socket.end(short ? archive.subarray(0, 3) : archive);
+      }
+    });
+    socket.on("end", () => {
+      if (request?.op.operation !== "import_archive") return;
+      const newline = buffered.indexOf(0x0a);
+      request.payload = buffered.subarray(newline + 1).toString("utf8");
+      socket.end(JSON.stringify(ok({ kind: "imported_archive", bytes: request.payload.length })) + "\n");
+    });
+  });
+  return new Promise((resolve) =>
+    server.listen(socketPath, () =>
+      resolve({
+        socketPath,
+        requests,
+        dir,
+        close: () => {
+          server.close();
+          fs.rmSync(dir, { recursive: true, force: true });
+        },
+      }),
+    ),
+  );
+}
+
+/** Stands in for `sandbox-helper tree`: pack prints a tar for the path and its
+ *  summary; unpack keeps what it was given and prints a result. */
+function fakeTree(dir, { fail = null } = {}) {
+  const bin = path.join(dir, "tree-bin");
+  const failing = fail ? `printf '%s\\n' '${JSON.stringify(fail)}' >&2; exit 1` : "";
+  fs.writeFileSync(
+    bin,
+    `#!/bin/sh
+${failing}
+[ "$1" = tree ] || exit 64
+case "$2" in
+  pack) printf 'TAR-OF-%s' "$4"; printf '{"files":1,"bytes":9,"skipped":[]}\\n' >&2 ;;
+  unpack) /bin/cat > "${dir}/unpacked"; printf '%s ' "$@" > "${dir}/unpack-args"
+          printf '{"path":"%s/%s","files":1,"bytes":11,"skipped":[]}\\n' "$3" "$4" ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+test("with treeBin the helper never sees the state root: the gateway packs and applies the tars", { skip: process.platform === "win32" }, async () => {
+  const helper = await archiveHelper();
+  try {
+    const treeBin = fakeTree(helper.dir);
+    const sandbox = await createSessionSandbox({
+      socketPath: helper.socketPath,
+      sessionId: "s1",
+      workspaceSource: "/var/lib/gas/audit.state",
+      emptyWorkspace: true,
+      treeBin,
+    });
+    assert.deepEqual(await sandbox.importPath("L2"), { files: 1, bytes: 9, skipped: [] });
+    const synced = await sandbox.syncBack({ keep: ["inbox"], path: "L2" });
+    assert.equal(synced.path, "/var/lib/gas/audit.state/L2");
+
+    const [create, imported, fetched] = helper.requests;
+    assert.equal("workspace_source" in create.op.spec, false);
+    assert.equal(create.op.spec.empty_workspace, true);
+    assert.deepEqual([imported.op.operation, imported.op.dest, imported.payload], ["import_archive", "L2", "TAR-OF-L2"]);
+    assert.deepEqual([fetched.op.operation, fetched.op.path], ["fetch_archive", "L2"]);
+    assert.equal(fs.readFileSync(path.join(helper.dir, "unpacked"), "utf8"), "SANDBOX-TAR");
+    assert.equal(fs.readFileSync(path.join(helper.dir, "unpack-args"), "utf8"), "tree unpack /var/lib/gas/audit.state L2 --keep inbox ");
+    await assert.rejects(sandbox.syncBack({ keep: [] }), (e) => e.kind === "invalid_request");
+  } finally {
+    helper.close();
+  }
+});
+
+test("a short archive, a tree failure and a treeBin without a kept root are refused", { skip: process.platform === "win32" }, async () => {
+  const helper = await archiveHelper({ short: true });
+  try {
+    const opts = { socketPath: helper.socketPath, sessionId: "s1", workspaceSource: "/state", emptyWorkspace: true };
+    const sandbox = await createSessionSandbox({ ...opts, treeBin: fakeTree(helper.dir) });
+    await assert.rejects(sandbox.syncBack({ path: "L2" }), (e) => e.kind === "protocol");
+    const failing = await createSessionSandbox({
+      ...opts,
+      treeBin: fakeTree(helper.dir, { fail: { kind: "rejected", message: "import exceeds 10 bytes" } }),
+    });
+    await assert.rejects(failing.importPath("L2"), (e) => e.kind === "rejected" && /exceeds 10 bytes/.test(e.message));
+    await assert.rejects(
+      createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1", treeBin: "/bin/true" }),
+      (e) => e.kind === "invalid_request",
+    );
+  } finally {
+    helper.close();
+  }
+});
