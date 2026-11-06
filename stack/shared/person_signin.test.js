@@ -15,7 +15,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { personServersFromEnv } from "./person_auth.js";
-import { PersonSignin, PersonTokenStore } from "./person_signin.js";
+import { PersonSignin, PersonTokenStore, oauthFetch } from "./person_signin.js";
 import { startFakeAuthorizationServer } from "./testing/fake_authorization_server.js";
 import { startFakeBearerMcpServer } from "./testing/fake_bearer_mcp_server.js";
 
@@ -111,6 +111,37 @@ test("a person who refuses at the authorization server is not signed in; a start
     assert.equal(t.signin.status(1001)[0].signed_in, false);
     assert.equal((await t.signin.start(1001, "nope")).reason, "unknown_server");
   } finally {
+    await t.close();
+  }
+});
+
+test("a sign-in counts toward the limits until its finish ends, a device flow's poll included: four per uid, 32 in all, past the code's expiry while it still polls; a second finish starts no second poll", async () => {
+  const clock = { at: Date.now() };
+  const t = await setup({ clock });
+  const signin = t.make({ minPollMs: 50 });
+  const polls = [];
+  const poll = async (uid) => {
+    const s = await signin.start(uid, "docs");
+    assert.equal(s.ok, true, JSON.stringify(s));
+    polls.push({ s, done: signin.finish(uid, s.signin_id) });
+  };
+  try {
+    for (let i = 0; i < 4; i += 1) await poll(1001);
+    const again = signin.finish(1001, polls[0].s.signin_id);
+    assert.equal((await signin.start(1001, "docs")).reason, "too_many_signins", "four polls are four sign-ins under way");
+    t.as.deny(polls[0].s.user_code);
+    assert.equal((await polls[0].done).reason, "access_denied");
+    assert.equal((await again).reason, "unknown_signin", "a sign-in being finished is not finished again");
+    await poll(1001);
+    for (let uid = 1002; uid <= 1008; uid += 1) for (let i = 0; i < 4; i += 1) await poll(uid);
+    assert.equal((await signin.start(1009, "docs")).reason, "too_many_signins", "32 polls are 32 under way");
+    clock.at += (polls[0].s.expires_in + 1) * 1000;
+    assert.equal((await signin.start(1009, "docs")).reason, "too_many_signins", "a poll counts past its code's expiry until it stops");
+    assert.ok((await Promise.all(polls.slice(1).map((p) => p.done))).every((r) => r.reason === "expired"));
+    assert.equal((await signin.start(1009, "docs")).ok, true, "a poll that stopped frees its place");
+  } finally {
+    for (const p of polls) t.as.deny(p.s.user_code);
+    await Promise.all(polls.map((p) => p.done));
     await t.close();
   }
 });
@@ -250,6 +281,89 @@ test("a token is refreshed once when it expires or the server refused it; a refr
     assert.equal(t.store.get(1001, "docs"), null, "the tokens are forgotten");
     assert.equal((await ask()).reason, "signin_required");
     assert.ok(t.logs.some((l) => /uid 1001 docs: the authorization server refused the refresh \(invalid_grant\); sign in again/.test(l)));
+  } finally {
+    await t.close();
+  }
+});
+
+/**
+ * uid 1001 signs in as alice and the token expires. A request then refreshes
+ * it, and the refresh waits at the authorization server's door while
+ * `meanwhile(signin)` runs. Resolves that request's answer.
+ */
+async function duringRefresh(t, clock, meanwhile) {
+  let arrived;
+  let release;
+  const reached = new Promise((r) => (arrived = r));
+  const gate = new Promise((r) => (release = r));
+  const fetchFn = oauthFetch();
+  const signin = t.make({
+    fetchFn: async (url, init = {}) => {
+      if (String(init.body ?? "").includes("grant_type=refresh_token")) {
+        arrived();
+        await gate;
+      }
+      return fetchFn(url, init);
+    },
+  });
+  await deviceSignin(t, 1001, "alice", signin);
+  clock.at += 3600 * 1000;
+  const asked = signin.tokenFor({ server: "docs", url: t.mcp.url, lease_id: ROOT, uid: 1001 });
+  await reached;
+  await meanwhile(signin);
+  release();
+  return asked;
+}
+
+test("a sign-out while a refresh is under way stands: the refresh's tokens are not kept, and the request waiting on it is told to sign in", async () => {
+  const clock = { at: Date.now() };
+  const t = await setup({ clock });
+  try {
+    const got = await duringRefresh(t, clock, (signin) => assert.equal(signin.signout(1001, "docs").was_signed_in, true));
+    assert.equal(got.reason, "signin_required");
+    assert.equal(t.as.requests.filter((r) => r.endpoint === "token" && r.grant_type === "refresh_token").length, 1, "the authorization server answered the refresh");
+    assert.equal(t.store.get(1001, "docs"), null, "still signed out");
+    assert.equal(new PersonTokenStore(t.store.path).get(1001, "docs"), null, "in the file too");
+    assert.ok(t.logs.some((l) => /uid 1001 docs: signed out while a refresh was under way; the refresh is dropped/.test(l)));
+  } finally {
+    await t.close();
+  }
+});
+
+test("a new sign-in while a refresh is under way stands: the refresh's tokens do not overwrite it, and the request waiting on the refresh gets the new sign-in's token", async () => {
+  const clock = { at: Date.now() };
+  const t = await setup({ clock });
+  try {
+    let fresh;
+    const got = await duringRefresh(t, clock, async (signin) => {
+      signin.signout(1001, "docs");
+      await deviceSignin(t, 1001, "alice-again", signin);
+      fresh = t.store.get(1001, "docs");
+    });
+    assert.equal(t.as.requests.filter((r) => r.endpoint === "token" && r.grant_type === "refresh_token").length, 1, "the authorization server answered the refresh");
+    assert.deepEqual([got.ok, got.generation], [true, fresh.generation]);
+    assert.deepEqual(t.store.get(1001, "docs"), fresh);
+    assert.equal(await whoami(t.mcp.url, got.access_token), "alice-again");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a new sign-in while a refresh is under way stands when the authorization server refuses that refresh: it is not forgotten", async () => {
+  const clock = { at: Date.now() };
+  const t = await setup({ clock });
+  try {
+    let fresh;
+    const got = await duringRefresh(t, clock, async (signin) => {
+      signin.signout(1001, "docs");
+      await deviceSignin(t, 1001, "alice-again", signin);
+      fresh = t.store.get(1001, "docs");
+      t.as.revokeAllFor("alice");
+    });
+    assert.deepEqual([got.ok, got.generation], [true, fresh.generation]);
+    assert.deepEqual(t.store.get(1001, "docs"), fresh);
+    assert.equal(t.as.requests.filter((r) => r.endpoint === "token" && r.grant_type === "refresh_token").length, 1, "the refresh was sent");
+    assert.ok(t.as.accessTokens().every((a) => t.as.introspect(a)?.subject === "alice-again"), "and refused: no token of alice's was issued for it");
   } finally {
     await t.close();
   }

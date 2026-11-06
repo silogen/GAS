@@ -70,6 +70,9 @@ const MAX_OAUTH_RESPONSE = 1024 * 1024;
 const REFRESH_EARLY_S = 60;
 const CODE_FLOW_TTL_MS = 15 * 60 * 1000;
 const DEVICE_MAX_S = 30 * 60;
+// Sign-ins under way, in all and per uid. One counts once started, until it
+// expires unfinished or its finish ends: a device flow's finish polls for up
+// to DEVICE_MAX_S.
 const MAX_PENDING = 32;
 const MAX_PENDING_PER_UID = 4;
 
@@ -340,7 +343,7 @@ export class PersonSignin {
 
   #gcPending() {
     const now = this.#now();
-    for (const [id, p] of this.#pending) if (now > p.expires_at_ms) this.#pending.delete(id);
+    for (const [id, p] of this.#pending) if (!p.finishing && now > p.expires_at_ms) this.#pending.delete(id);
   }
 
   /**
@@ -453,15 +456,18 @@ export class PersonSignin {
    */
   async finish(uid, signinId, { redirect = null } = {}) {
     this.#gcPending();
-    const p = this.#pending.get(String(signinId ?? ""));
-    if (!p || p.uid !== uid) return refused("unknown_signin");
-    this.#pending.delete(String(signinId));
+    const id = String(signinId ?? "");
+    const p = this.#pending.get(id);
+    if (!p || p.uid !== uid || p.finishing) return refused("unknown_signin");
+    p.finishing = true;
     const entry = this.#servers.get(p.server);
     try {
       const tokens = p.flow === "device" ? await this.#devicePoll(p) : await this.#codeExchange(p, redirect);
       return this.#signedIn(uid, entry, p, tokens);
     } catch (e) {
       return this.#refusedSignin(uid, p.server, e);
+    } finally {
+      this.#pending.delete(id);
     }
   }
 
@@ -630,6 +636,8 @@ export class PersonSignin {
       return refused("refresh_failed");
     }
     if (!client) {
+      const superseded = this.#superseded(uid, entry, row);
+      if (superseded) return superseded;
       this.#store.remove(uid, entry.name);
       this.#log(`person token: uid ${uid} ${entry.name}: its registered client is gone; sign in again`);
       return refused("signin_required");
@@ -648,8 +656,10 @@ export class PersonSignin {
     } catch (e) {
       const code = e?.errorCode ?? e?.reason ?? null;
       if (["invalid_grant", "invalid_client", "unauthorized_client"].includes(code)) {
-        this.#store.remove(uid, entry.name);
         if (code !== "invalid_grant" && !entry.oauth.client_id) this.#store.removeClient(entry.name);
+        const superseded = this.#superseded(uid, entry, row);
+        if (superseded) return superseded;
+        this.#store.remove(uid, entry.name);
         this.#log(`person token: uid ${uid} ${entry.name}: the authorization server refused the refresh (${code}); sign in again`);
         return refused("signin_required");
       }
@@ -657,8 +667,21 @@ export class PersonSignin {
       return refused("refresh_failed");
     }
     const next = this.#row(tokens, { scope: row.scope, resource: row.resource, authorization_server: row.authorization_server, previous: row });
+    const superseded = this.#superseded(uid, entry, row);
+    if (superseded) return superseded;
     this.#store.put(uid, entry.name, next);
     this.#log(`person token: uid ${uid} ${entry.name}: refreshed (${why})`);
     return { ok: true, row: next };
+  }
+
+  // Null while uid's row for the server is still `row`, the one a refresh
+  // started from. Otherwise the person signed out, or signed in again, while
+  // it was under way: that stands, and the requests waiting on the refresh
+  // get what is held now.
+  #superseded(uid, entry, row) {
+    const held = this.#store.get(uid, entry.name);
+    if (held && held.generation === row.generation) return null;
+    this.#log(`person token: uid ${uid} ${entry.name}: ${held ? "signed in again" : "signed out"} while a refresh was under way; the refresh is dropped`);
+    return held ? { ok: true, row: held } : refused("signin_required");
   }
 }
