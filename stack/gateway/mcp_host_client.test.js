@@ -49,9 +49,15 @@ test("a generic MCP-over-HTTP host (gaia-class) drives the unified gateway's run
     await client.connect(transport);
 
     // The host sees the governed tools.
-    const tools = (await client.listTools()).tools.map((t) => t.name);
+    const listed = (await client.listTools()).tools;
+    const tools = listed.map((t) => t.name);
     assert.ok(tools.includes("run"), `host sees run tool (got ${tools.join(",")})`);
     assert.ok(tools.includes("session_info"), "host sees session_info");
+    assert.match(
+      listed.find((t) => t.name === "run").description,
+      /`export <path> \.\.\.` is GAS's own command, not the shell's/,
+      "the host is told that export hands files to a push",
+    );
 
     // The host runs a command; it flows through the connector -> (fake) AXIS.
     const res = await client.callTool({ name: "run", arguments: { command: "echo HOST_OK" } });
