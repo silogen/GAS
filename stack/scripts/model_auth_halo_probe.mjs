@@ -74,7 +74,8 @@ function startBrokerd(env, ready, logPath) {
         reject(new Error(`brokerd did not start:\n${log.slice(-2000)}`));
       }
     }, 100);
-    child.once("exit", (code) => {
+    // close, not exit: by then its stderr, which says why, has all arrived.
+    child.once("close", (code) => {
       clearInterval(tick);
       reject(new Error(`brokerd exited ${code}:\n${log.slice(-2000)}`));
     });
@@ -164,6 +165,7 @@ async function main() {
       {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
+        GAS_LAYOUT: "user",
         BROKER_AUDIT_DB: broker.ledger,
         BROKER_GATEWAY_SOCKET: broker.gateway,
         BROKER_HELPER_SOCKET: broker.helper,

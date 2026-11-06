@@ -20,6 +20,8 @@
 #
 #   [GW_ENV=...] [CLAUDE_MODEL=...] bash scripts/halo_claude_model_auth_e2e.sh
 set -uo pipefail
+export GAS_LAYOUT="${GAS_LAYOUT:-user}"
+export HARNESS_IN_VM=0
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
