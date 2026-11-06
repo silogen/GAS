@@ -60,9 +60,11 @@ trap finish EXIT
 # Admission asks DefenseClaw and the AMD rules (GAS_POLICY_ENGINES, both by
 # default), and a gateway refuses every command while DefenseClaw does not
 # answer. Start it for these runs if it isn't answering, and stop it after.
+# The gateways ask the DefenseClaw checked here.
+export DEFENSECLAW_URL="${DEFENSECLAW_URL:-http://127.0.0.1:${DC_PORT:-18970}}"
 case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
   *,defenseclaw,*)
-    if ! curl -sf -m 2 "${DEFENSECLAW_URL:-http://127.0.0.1:${DC_PORT:-18970}}/health" >/dev/null 2>&1; then
+    if ! curl -sf -m 2 "$DEFENSECLAW_URL/health" >/dev/null 2>&1; then
       echo "== DefenseClaw is not answering: starting it (start_defenseclaw.sh) =="
       if ! out="$(bash "$HALO_DIR/start_defenseclaw.sh" 2>&1)"; then
         echo "$out"
