@@ -417,7 +417,7 @@ export class DefenseClawAdmission {
         event: "pre_tool",
         session_id: session || `axis-${randomUUID()}`,
         tool_use_id: call?.toolUseId || `axis-${randomUUID()}`,
-        tool: { name: "run", kind: "shell", input: { command } },
+        tool: { name: "run", kind: "shell", input: { command: typeof call?.command === "string" ? call.command : "" } },
       };
       if (call?.cwd) body.cwd = call.cwd;
       const person = actingFor(call?.identity);
