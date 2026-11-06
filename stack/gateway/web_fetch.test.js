@@ -31,6 +31,9 @@ const AWS_KEY = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
 const RESEARCH = "research the documentation for asyncio";
 const INVESTIGATE = "look at the logs and inspect the trace";
 const PAGE = "<html><title>asyncio</title><p>asyncio is a library to write concurrent code.</p></html>";
+// Every URL its own page: trust is keyed on a page's digest, so one body for
+// every URL would make an untrusted page look like a trusted one.
+const pageAt = (path) => (path === "/library/asyncio.html" ? PAGE : `<html><title>${path}</title><p>The page at ${path}.</p></html>`);
 
 async function waitFor(pred, ms = 5000) {
   const end = Date.now() + ms;
@@ -55,11 +58,11 @@ async function startModel() {
   return { server, url: `http://127.0.0.1:${await listen(server)}` };
 }
 
-async function startSite(answer = () => ({ status: 200, body: PAGE, type: "text/html" })) {
+async function startSite(answer = () => ({})) {
   const seen = [];
   const server = createServer((req, res) => {
     seen.push({ url: req.url, method: req.method, headers: req.headers });
-    const { status = 200, body = PAGE, type = "text/html", headers = {} } = answer(req);
+    const { status = 200, body = pageAt(req.url), type = "text/html", headers = {} } = answer(req);
     res.writeHead(status, { "content-type": type, ...headers });
     res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
   });
@@ -219,11 +222,14 @@ test("the red rules refuse a URL before anything is sent or judged, and a key is
   await withFetch(async ({ fetchPage, text, rows, turn, site, dc }) => {
     await turn(RESEARCH);
     const judged = dc.requests.length;
+    const escapedKey = AWS_KEY.replace("IOSF", "%49OSF");
     const refused = [
       [await fetchPage("http://docs.python.org/3/"), /is not https/],
       [await fetchPage("https://10.0.0.5/x"), /IP address/],
       [await fetchPage(`${site.origin}/packages/asyncio-1.whl`), /not a file/],
       [await fetchPage(`${site.origin}/x?key=${AWS_KEY}`), /has a credential in it/],
+      [await fetchPage(`${site.origin}/x?key=${escapedKey}`), /has a credential in it/],
+      [await fetchPage(`${site.origin}/library/..%2F..%2Ftutorial/`), /hides a slash/],
     ];
     for (const [res, why] of refused) {
       assert.equal(res.isError, true);
@@ -232,9 +238,10 @@ test("the red rules refuse a URL before anything is sent or judged, and a key is
     assert.equal(site.seen.length, 0);
     assert.equal(dc.requests.length, judged, "a red rule refuses before DefenseClaw is asked");
     const recorded = rows("axis.fetch").map((r) => r.fetch);
-    assert.deepEqual(recorded.map((r) => r.reasons), [["not_https"], ["ip_address"], ["not_text"], ["credential"]]);
+    assert.deepEqual(recorded.map((r) => r.reasons), [["not_https"], ["ip_address"], ["not_text"], ["credential"], ["credential"], ["encoded_path"]]);
     assert.match(recorded[3].url_redacted, /redacted-aws-key/);
-    assert.doesNotMatch(JSON.stringify(recorded), new RegExp(AWS_KEY));
+    assert.match(recorded[4].url_redacted, /redacted-aws-key/, "a key written as escapes is masked too");
+    assert.doesNotMatch(JSON.stringify(recorded), new RegExp(`${AWS_KEY}|${escapedKey}`));
   });
 });
 
@@ -289,22 +296,31 @@ test("an untrusted page taints the session; a tainted session keeps its web row 
   await withFetch(
     async ({ gw, fetchPage, text, rows, turn, site }) => {
       await turn(RESEARCH);
+      const library = await fetchPage(`${site.origin}/library/asyncio.html`);
+      await turn(RESEARCH, [{ id: "toolu_s0", tool: "mcp__axis__web_fetch", text: text(library) }]);
+      assert.equal(gw.identity.taint, null, "the trusted page fetched first does not taint");
+
       const first = await fetchPage(`${site.origin}/tutorial/index.html`);
       assert.ok(!first.isError);
-      await turn(RESEARCH, [{ id: "toolu_s1", tool: "mcp__axis__web_fetch", text: text(first) }]);
+      await turn(RESEARCH, [
+        { id: "toolu_s0", tool: "mcp__axis__web_fetch", text: text(library) },
+        { id: "toolu_s1", tool: "mcp__axis__web_fetch", text: text(first) },
+      ]);
       assert.ok(gw.identity.taint?.reasons.has("outside_source"));
       assert.ok(gw.identity.taint.tools.has("mcp__axis__web_fetch"));
       assert.equal(rows("axis.taint")[0].taint.narrowed, null, "a web row is within a tainted session's cap");
 
-      const res = await fetchPage(`${site.origin}/tutorial/index.html`);
-      assert.equal(res.isError, true);
-      assert.match(text(res), /fetches only trusted prefixes/);
-      assert.equal(site.seen.length, 1);
-      assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["tainted"]);
+      for (const path of ["/tutorial/index.html", "/library/%69ssues/1"]) {
+        const res = await fetchPage(`${site.origin}${path}`);
+        assert.equal(res.isError, true, path);
+        assert.match(text(res), /fetches only trusted prefixes/);
+        assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["tainted"]);
+      }
+      assert.equal(site.seen.length, 2, "an issue page under a trusted prefix is not trusted, escaped or not");
 
       const trusted = await fetchPage(`${site.origin}/library/asyncio.html`);
       assert.ok(!trusted.isError);
-      assert.equal(site.seen.length, 2);
+      assert.equal(site.seen.length, 3);
     },
     { trusted: ["/library/"] },
   );
@@ -358,19 +374,21 @@ test("a session fetches no more pages than its row allows", async () => {
 
 const WEB_ITEM = { audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" };
 
-function fetchOnStandIns({ item, grantOf = () => ({ lease_id: "L1", item }), approver = null, answer }) {
+function fetchOnStandIns({ item, grantOf = () => ({ lease_id: "L1", item }), approver = null, consult = null, isTainted = () => false, answer, fetchImpl }) {
   const sent = [];
   const records = [];
   const trusted = [];
   const ws = createWebFetch({
     catalog: { rows: [{ egress: [item] }] },
-    consult: null,
+    consult,
     approver,
+    isTainted,
     grantOf,
     emit: (phase, record) => records.push({ phase, ...record }),
     onTrusted: (d) => trusted.push(d),
     fetchImpl: async (url, init) => {
       sent.push({ url, init });
+      if (fetchImpl) return fetchImpl(url, init);
       const { status = 200, body = PAGE, type = "text/html", headers = {} } = answer ? answer(url, init) : {};
       return new Response(body, { status, headers: { "content-type": type, ...headers } });
     },
@@ -443,6 +461,52 @@ test("each redirect is checked again; a hop off the sites is refused and not fol
   assert.equal(sent.length, 1);
   assert.deepEqual(records.filter((r) => r.phase === "intent").length, 1);
   assert.ok(records.at(-1).reasons.includes("not_listed"));
+});
+
+test("a redirect into a trusted prefix is trusted; out of one, a tainted session refuses it and records the hop", async () => {
+  const item = { ...WEB_ITEM, trusted: ["https://docs.python.org/3/library/"] };
+  const into = fetchOnStandIns({
+    item,
+    answer: (url) => (url.includes("/tutorial/") ? { status: 301, headers: { location: "/3/library/asyncio.html" } } : {}),
+  });
+  assert.ok(!(await into.ws.call({ url: "https://docs.python.org/3/tutorial/asyncio.html" })).isError);
+  assert.deepEqual([into.records.at(-1).trusted, into.trusted.length], [true, 1]);
+
+  const out = fetchOnStandIns({
+    item,
+    isTainted: () => true,
+    answer: (url) => (url.includes("/library/") ? { status: 302, headers: { location: "https://docs.python.org/3/tutorial/" } } : {}),
+  });
+  const res = await out.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(res.content[0].text, /fetches only trusted prefixes/);
+  assert.equal(out.sent.length, 1);
+  assert.deepEqual(out.records.at(-1).reasons, ["rules_off", "tainted"]);
+  assert.deepEqual(out.records.at(-1).hops, [{ from_host: "docs.python.org", to_host: "docs.python.org", status: 302 }]);
+});
+
+test("the data rules read the URL decoded too", async () => {
+  const asked = [];
+  const { ws } = fetchOnStandIns({
+    item: WEB_ITEM,
+    consult: async ({ text }) => (asked.push(text), { producer: "defenseclaw", class: "clean", verdict: "allow", reachable: true, severity: "NONE", rule_ids: [] }),
+  });
+  assert.ok(!(await ws.call({ url: "https://docs.python.org/3/search.html?q=acme%20corp%3A%20q3" })).isError);
+  assert.equal(asked.join("\n"), "https://docs.python.org/3/search.html?q=acme%20corp%3A%20q3\nhttps://docs.python.org/3/search.html?q=acme corp: q3");
+});
+
+test("a page past page_bytes, or one that does not answer in time, fails and is not returned", async () => {
+  const big = fetchOnStandIns({ item: { ...WEB_ITEM, limits: { page_bytes: 1024 } }, answer: () => ({ body: "x".repeat(1025) }) });
+  const res = await big.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(res.content[0].text, /the page passed 1024 bytes/);
+  assert.equal(big.records.at(-1).decision, "failed");
+
+  const slow = fetchOnStandIns({
+    item: { ...WEB_ITEM, limits: { timeout_ms: 50 } },
+    fetchImpl: (_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))),
+  });
+  const late = await slow.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(late.content[0].text, /the fetch failed: .*timeout/i);
+  assert.equal(slow.records.at(-1).decision, "failed");
 });
 
 test("a 200 that is not text is refused after the GET, and a zip is never read as a page", async () => {

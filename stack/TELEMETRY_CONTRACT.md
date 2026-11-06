@@ -654,10 +654,11 @@ the call ended, refused calls included, so a URL that left has both.
 `llm.ingress` row has the same id), `tainted` (the session was tainted at the
 call), `lease_id` and `host` (the lease whose `web` item allowed the fetch,
 and the host of the URL), `url_redacted` (the URL's first 512 characters,
-redacted as a command is, §4 `command`), `url_digest`, `url_chars`,
+redacted as a command is, §4 `command`; decoded first where its escapes
+hide something redaction masks), `url_digest`, `url_chars`,
 `decision` (`admitted` on the intent; `sent` \| `refused` \| `failed`),
 `reasons` (`no_fetch`, `empty`, `too_long`, `control_chars`, `not_a_url`,
-`credentials`, `credential`, `not_https`, `ip_address`, `not_text`,
+`credentials`, `credential`, `not_https`, `ip_address`, `encoded_path`, `not_text`,
 `not_listed`, `tainted`, `session_limit`, `data_rule`, `rules_unreachable`,
 `no_approver`, `not_approved` refuse it, the last two after what held it:
 `confirm`, `row`; `lease_changed` refuses one whose lease ended, or whose
@@ -1182,6 +1183,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
+| `trusted_origin` | A `web_fetch` result whose digest is a page the gateway fetched from a catalog trusted prefix (§3.9.1 `trusted`): it does not taint as `outside_source`. False when the harness carried back anything but the page as sent |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below) |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 

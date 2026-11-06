@@ -31,6 +31,10 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const CREDENTIAL_SHAPES = Object.freeze([...PROVIDER_KEY_SHAPES.map((s) => s.re), PRIVATE_KEY_HEADER]);
+const ESCAPE = /%([0-9A-Fa-f]{2})/g;
+const PRINTABLE_ESCAPE = /%([2-6][0-9A-Fa-f]|7[0-9A-Ea-e])/g;
+const STRAY_PERCENT = /%(?![0-9A-Fa-f]{2})/;
+const UNRESERVED = /^[A-Za-z0-9._~-]$/;
 
 // A file by URL is red: WebFetch is for pages, not artifacts. The hop is
 // the route for packages; a wheel, archive or binary here is refused.
@@ -93,11 +97,56 @@ function catalogUrl(raw, what, { loopbackHttp }) {
   return u;
 }
 
-function prefixList(raw, what, { loopbackHttp }) {
+function prefixList(raw, what, one, { loopbackHttp }) {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > 64) {
     throw new Error(`${what} must be a list of 1 to 64 URL prefixes`);
   }
-  return raw.map((s) => catalogUrl(s, what.replace(/s$/, ""), { loopbackHttp }).href);
+  return raw.map((s) => {
+    const u = catalogUrl(s, one, { loopbackHttp });
+    if (hidesPath(u.pathname)) throw new Error(`${one} hides a slash, a backslash or a dot segment in an escape`);
+    return fetchUrl(u.href);
+  });
+}
+
+/** An escaped letter, digit, "-", ".", "_" or "~" is that character
+ *  (RFC 3986 6.2.2.2), so prefixes and the path rules read it as one. */
+function decodeUnreserved(s) {
+  return String(s ?? "").replace(ESCAPE, (m, h) => {
+    const c = String.fromCharCode(parseInt(h, 16));
+    return UNRESERVED.test(c) ? c : m;
+  });
+}
+
+/** `s` with its printable ASCII escapes decoded, again until nothing
+ *  changes (%2549 is %49, then I): what a server that decodes, even twice,
+ *  may read. For the rules only. */
+export function decodedAscii(s) {
+  let out = String(s ?? "");
+  for (;;) {
+    const next = out.replace(PRINTABLE_ESCAPE, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    if (next === out) return out;
+    out = next;
+  }
+}
+
+/** True when a parsed path hides a slash, a backslash or a dot segment in
+ *  an escape (..%2F, %5C, %252E%252E), has a ".." segment with parameters
+ *  (..;), or has a stray %: a server could serve another path than the one
+ *  the prefixes matched. */
+function hidesPath(pathname) {
+  if (STRAY_PERCENT.test(pathname)) return true;
+  const decoded = decodedAscii(pathname);
+  if (decoded.includes("\\")) return true;
+  const segments = decoded.split("/");
+  if (segments.length !== pathname.split("/").length) return true;
+  return segments.some((s) => {
+    const name = s.split(";")[0];
+    return name === "." || name === "..";
+  });
+}
+
+function hasCredential(text) {
+  return CREDENTIAL_SHAPES.some((re) => [...text.matchAll(re)].length > 0);
 }
 
 /** True when `url` sits under `prefix` at a path boundary, so
@@ -143,14 +192,14 @@ export function trustRefusal(prefix) {
  * `limits` lower ROW_LIMITS. Normalizing a normalized item gives it back.
  */
 export function normalizeWebEgress(item) {
-  const sites = prefixList(item?.sites, "catalog web sites", { loopbackHttp: true });
+  const sites = prefixList(item?.sites, "catalog web sites", "catalog web site", { loopbackHttp: true });
   const pages = String(item?.pages ?? "").trim();
   if (!FETCH_PAGE_APPROVALS.includes(pages)) {
     throw new Error(`catalog web pages must be ${FETCH_PAGE_APPROVALS.join(" or ")}`);
   }
   const out = { sites, pages };
   if (item?.trusted != null) {
-    const trusted = prefixList(item.trusted, "catalog web trusted prefixes", { loopbackHttp: true });
+    const trusted = prefixList(item.trusted, "catalog web trusted prefixes", "catalog web trusted prefix", { loopbackHttp: true });
     for (const t of trusted) {
       if (!underAnyPrefix(t, sites)) throw new Error("catalog web trusted prefix must sit under a site the row names");
       const why = trustRefusal(t);
@@ -185,7 +234,8 @@ function loopbackHttp(u) {
 
 /** The red rules on a URL: null when it may go on to the catalog class, else
  *  why not. No catalog row or approver lifts these. A credential of a shape
- *  GAS knows in the URL never leaves, whatever the data rules answer. */
+ *  GAS knows in the URL never leaves, whatever the data rules answer, even
+ *  written as escapes. */
 export function urlRefusal(raw, limits = FETCH_LIMITS) {
   if (typeof raw !== "string" || !raw.trim()) return "empty";
   if (raw.length > limits.url_chars) return "too_long";
@@ -197,19 +247,22 @@ export function urlRefusal(raw, limits = FETCH_LIMITS) {
     return "not_a_url";
   }
   if (u.username || u.password) return "credentials";
-  if (CREDENTIAL_SHAPES.some((re) => [...raw.matchAll(re)].length > 0)) return "credential";
+  if (hasCredential(raw) || hasCredential(decodedAscii(raw))) return "credential";
   if (u.protocol !== "https:" && !loopbackHttp(u)) return "not_https";
   if (IPV4.test(u.hostname) && !LOOPBACK_HOSTS.has(u.hostname)) return "ip_address";
   if (u.hostname.startsWith("[")) return "ip_address";
-  if (BINARY_EXT.test(u.pathname)) return "not_text";
+  if (hidesPath(u.pathname)) return "encoded_path";
+  if (BINARY_EXT.test(decodeUnreserved(u.pathname))) return "not_text";
   return null;
 }
 
-/** Canonical https (or loopback http) href, fragment dropped: what is fetched
- *  and what prefixes match. */
+/** Canonical https (or loopback http) href, fragment dropped and unreserved
+ *  escapes decoded: what is fetched and what prefixes match. */
 export function fetchUrl(raw) {
   const u = new URL(String(raw ?? "").trim());
   u.hash = "";
+  u.pathname = decodeUnreserved(u.pathname);
+  u.search = decodeUnreserved(u.search);
   return u.href;
 }
 

@@ -13,10 +13,12 @@
 //             and the approver have answered, or nothing is sent.
 //   red       a URL that is empty, longer than the row allows, not https
 //             (plain http only to this machine), an IP, credentials, a
-//             credential of a shape GAS knows, a control character, or a
-//             file by extension, and a response that is not text, are
-//             refused here; no setting lifts these. A call takes its place
-//             in the session's count here, and a refusal gives it back.
+//             credential of a shape GAS knows (escapes decoded), a control
+//             character, a path that hides a slash, a backslash or a dot
+//             segment in an escape, or a file by extension, and a response
+//             that is not text, are refused here; no setting lifts these. A
+//             call takes its place in the session's count here, and a
+//             refusal gives it back.
 //   catalog   a URL that is not under a site the row names is refused. In a
 //             tainted session only trusted prefixes are fetched.
 //   checks    the data rules on the URL (shared/ingress.js outboundConsult):
@@ -37,6 +39,7 @@ import { consultSummary, createPromptConsult } from "../shared/admit_consult.js"
 import { WITHHOLD_CLASSES, combineConsults, ingressDigest, outboundConsult, scanChunks } from "../shared/ingress.js";
 import {
   WEB_AUDIENCE,
+  decodedAscii,
   fetchLimits,
   fetchUrl,
   isRedirectStatus,
@@ -60,6 +63,7 @@ const REFUSALS = {
   credential: "the URL has a credential in it",
   not_https: "the URL is not https",
   ip_address: "the URL is an IP address",
+  encoded_path: "the URL's path hides a slash, a backslash or a dot segment in an escape, or has a stray %",
   not_text: "WebFetch takes a text page, not a file",
   not_listed: "that site is not one this row names",
   tainted: "a tainted session fetches only trusted prefixes",
@@ -75,6 +79,23 @@ const REFUSALS = {
 /** The same lease, still active, holding the same web item. */
 function sameGrant(asked, now) {
   return Boolean(now) && now.lease_id === asked.lease_id && JSON.stringify(now.item) === JSON.stringify(asked.item);
+}
+
+/** The URL as the record keeps it: its first URL_RECORD_CHARS, redacted as
+ *  a command is, and decoded first where its escapes hide something
+ *  redaction masks, so a key written as escapes is masked too. */
+function recordedUrl(url) {
+  const kept = String(url).slice(0, URL_RECORD_CHARS);
+  const decoded = decodedAscii(kept);
+  const masked = redactCommand(decoded);
+  return masked === decoded ? redactCommand(kept) : masked;
+}
+
+/** What the data rules read: the URL, and the URL decoded where escapes
+ *  change it, so a rule matches what the server receives. */
+function consultText(href) {
+  const decoded = decodedAscii(href);
+  return decoded === href ? href : `${href}\n${decoded}`;
 }
 
 /** True when a row of `catalog` names sites to fetch. */
@@ -157,7 +178,7 @@ export function createWebFetch({
     if (red) return refuse(record, red);
     if (urlClass(href, grant.item) !== "green") return refuse(record, "not_listed");
     if (record.tainted && !isTrustedPage(href, grant.item)) return refuse(record, "tainted");
-    const rules = await rulesVerdict(href, trace);
+    const rules = await rulesVerdict(consultText(href), trace);
     if (rules) {
       record.rule_ids = rules.rule_ids ?? [];
       record.consult = { class: rules.class, policy_digest: rules.policy_digest ?? null };
@@ -189,7 +210,7 @@ export function createWebFetch({
       tool_use_id: typeof toolUseId === "string" && toolUseId ? toolUseId.slice(0, 256) : null,
       tainted: isTainted(),
       lease_id: grant?.lease_id ?? null,
-      url_redacted: redactCommand(raw.slice(0, URL_RECORD_CHARS)),
+      url_redacted: recordedUrl(raw),
       url_digest: ingressDigest(raw),
       url_chars: raw.length,
       reasons: [],
@@ -199,7 +220,7 @@ export function createWebFetch({
     const firstRed = urlRefusal(raw, limits);
     if (firstRed) return refuse(record, firstRed);
     const startHref = fetchUrl(raw);
-    record.url_redacted = redactCommand(startHref.slice(0, URL_RECORD_CHARS));
+    record.url_redacted = recordedUrl(startHref);
     record.url_digest = ingressDigest(startHref);
     if (sent >= limits.per_session) return refuse(record, "session_limit");
     sent += 1;
@@ -229,6 +250,7 @@ export function createWebFetch({
             signal: AbortSignal.timeout(limits.timeout_ms),
           });
           if (!isRedirectStatus(res.status)) break;
+          if (res.body) await res.body.cancel().catch(() => {});
           const location = res.headers.get("location");
           if (!location) throw new Error(`the server answered HTTP ${res.status} with no Location`);
           let next;
@@ -238,10 +260,11 @@ export function createWebFetch({
             throw new Error("the redirect was not a URL");
           }
           hops.push({ from: href, to: next, status: res.status });
-          if (hop === limits.redirects) return refuse({ ...record, hops: hopHosts(), latency_ms: latency() }, "too_many_redirects");
+          record.hops = hopHosts();
+          if (hop === limits.redirects) return refuse({ ...record, latency_ms: latency() }, "too_many_redirects");
           href = next;
           record.host = new URL(href).host;
-          record.url_redacted = redactCommand(href.slice(0, URL_RECORD_CHARS));
+          record.url_redacted = recordedUrl(href);
           record.url_digest = ingressDigest(href);
           const hopRefused = await admit(record, href, grant, trace);
           if (hopRefused) return hopRefused;

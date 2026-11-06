@@ -9,6 +9,7 @@ import { normalizeEgress } from "./catalog.js";
 import { exceedsTaintCap, ingressConfig, taintReasons } from "./ingress.js";
 import {
   FETCH_LIMITS,
+  fetchUrl,
   isTrustedPage,
   isWebFetchTool,
   normalizeWebEgress,
@@ -79,6 +80,34 @@ test("the red rules refuse a URL that is not a page this route may fetch", () =>
   assert.equal(urlRefusal("https://files.pythonhosted.org/packages/a.whl"), "not_text");
   assert.equal(urlRefusal(`https://docs.python.org/3/?key=${["AKIA", "IOSFODNN7", "EXAMPLE"].join("")}`), "credential");
   assert.equal(urlRefusal("http://127.0.0.1:8080/asyncio.html"), null, "plain http only to this machine");
+});
+
+test("a credential written as escapes is still a credential, decoded twice too", () => {
+  const key = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
+  assert.equal(urlRefusal(`https://docs.python.org/3/?key=${key.replace("IOSF", "%49OSF")}`), "credential");
+  assert.equal(urlRefusal(`https://docs.python.org/3/?key=${key.replace("IOSF", "%2549OSF")}`), "credential");
+});
+
+test("a path that hides a slash, a backslash or a dot segment in an escape is red", () => {
+  for (const path of ["library/..%2F..%2Ftutorial/", "library/..%2f", "library%5C..%5Ctutorial", "library/%252E%252E/tutorial/", "library/..;/tutorial/", "library/50%/x"]) {
+    assert.equal(urlRefusal(`https://docs.python.org/3/${path}`), "encoded_path", path);
+  }
+  assert.equal(urlRefusal("https://docs.python.org/3/library/asyncio%2Dtask.html"), null, "an escaped unreserved character is only that character");
+  assert.equal(urlRefusal("https://files.pythonhosted.org/packages/a%2Ewhl"), "not_text");
+});
+
+test("fetchUrl reads an escaped letter, digit, -, ., _ or ~ as that character, and keeps other escapes", () => {
+  assert.equal(fetchUrl("https://docs.python.org/3/library/%69ssues/%7Euser?q=%41%2B#top"), "https://docs.python.org/3/library/issues/~user?q=A%2B");
+  assert.equal(fetchUrl(fetchUrl("https://docs.python.org/%33/x")), "https://docs.python.org/3/x");
+});
+
+test("trust reads the path a server reads: an issue page written with an escaped letter is not trusted", () => {
+  const item = normalizeWebEgress({ ...ITEM, trusted: ["https://docs.python.org/3/library/"] });
+  assert.equal(isTrustedPage(fetchUrl("https://docs.python.org/3/library/%69ssues/1"), item), false);
+  assert.equal(isTrustedPage(fetchUrl("https://docs.python.org/3/%6Cibrary/asyncio.html"), item), true);
+  assert.equal(normalizeWebEgress({ ...ITEM, sites: ["https://docs.python.org/%33/"] }).sites[0], "https://docs.python.org/3/");
+  assert.throws(() => normalizeWebEgress({ ...ITEM, sites: ["https://gitlab.com/api/v4/projects/group%2Fproject/"] }), /catalog web site hides a slash/);
+  assert.throws(() => normalizeWebEgress({ ...ITEM, trusted: ["https://docs.python.org/3/x/..;/"] }), /catalog web trusted prefix hides a slash/);
 });
 
 test("urlClass is green only under a site the row names", () => {
