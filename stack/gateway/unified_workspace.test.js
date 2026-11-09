@@ -16,6 +16,7 @@ import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
+import { LEASE_OP, LEASE_STATE, walkForPublish } from "../shared/lease_authority.js";
 import { conversationsDir, readBinding } from "../shared/work_conversation.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
@@ -316,6 +317,50 @@ test("sandbox: an idle sandbox is synced back and destroyed before the helper co
     assert.equal(read.event.sandbox.id, "sbx-2");
   } finally {
     await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("an export keeps its turn's lease ACTIVE past the turn, so a push in a later turn is granted; its children and other turns' leases end", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  const db = new Database(f.env.AUDIT_DB, { readonly: true });
+  const row = (id) => db.prepare("SELECT lease_id, parent_lease_id, state FROM leases WHERE lease_id = ?").get(id) ?? null;
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const wrote = await gw.runTool("write notes.txt exported from turn 1");
+    assert.equal(wrote.ran, true);
+    const t1 = wrote.event.lease_id;
+    const exported = await gw.runTool("export notes.txt");
+    assert.equal(exported.ran, true);
+    assert.equal(exported.result.code, 0, exported.result.stderr);
+    const minted = gw.sink.applyLeaseCommand({ command_id: "mint:t1-child", op: LEASE_OP.mint, lease_id: "t1-child", parent_lease_id: t1 });
+    assert.equal(minted.ok, true, minted.error || minted.code);
+
+    await gw.classifyRequest(newTurn("run the tests"));
+    const other = await gw.runTool("write other.txt not exported");
+    const t2 = other.event.lease_id;
+    assert.notEqual(row("t1-child").state, LEASE_STATE.ACTIVE, "a lease under the exporting turn's ends with the turn");
+    const ended = db.prepare("SELECT data FROM events WHERE event = 'axis.turn_end'").all().map((r) => JSON.parse(r.data).turn_end);
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0].lease_id, t1);
+    assert.deepEqual(ended[0].kept, [t1]);
+    assert.ok(ended[0].revoked.includes("t1-child") && !ended[0].revoked.includes(t1), JSON.stringify(ended[0].revoked));
+    for (const id of ended[0].revoked) assert.notEqual(row(id).state, LEASE_STATE.ACTIVE, id);
+
+    await gw.classifyRequest(newTurn("run the tests again"));
+    assert.equal((await gw.runTool("read notes.txt")).result.stdout, "exported from turn 1\n");
+    assert.equal(row(t1).state, LEASE_STATE.ACTIVE, "the exporting turn's lease outlives its turn");
+    assert.equal(walkForPublish(row, t1).ok, true, "a push from that writer is granted");
+    assert.notEqual(row(t2).state, LEASE_STATE.ACTIVE, "a turn that exported nothing still ends with its turn");
+
+    await gw.close();
+    assert.notEqual(row(t1).state, LEASE_STATE.ACTIVE, "the session's end retires the exported lease");
+  } finally {
+    await gw.close().catch(() => {});
+    db.close();
     helper.cleanup();
     await f.cleanup();
   }

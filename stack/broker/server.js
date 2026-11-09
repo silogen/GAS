@@ -244,6 +244,10 @@ export async function startBroker({
       };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
+    retireTurnCone: ({ lease_id, keep }) => ({
+      ok: true,
+      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : []),
+    }),
     // The start gate's probe receipts; the policies are this process's own.
     commitPolicyProbe: ({ args = {} }) => ({
       ok: true,

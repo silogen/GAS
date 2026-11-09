@@ -224,6 +224,14 @@ export class BrokerRemote {
     return Array.isArray(r?.result) ? r.result : [];
   }
 
+  retireTurnCone(lease_id, keep = []) {
+    const r = this.#write("retireTurnCone", { lease_id, keep });
+    return {
+      revoked: Array.isArray(r?.result?.revoked) ? r.result.revoked : [],
+      kept: Array.isArray(r?.result?.kept) ? r.result.kept : [],
+    };
+  }
+
   commitPolicyProbe({ session, targets = [] } = {}) {
     return this.#write("commitPolicyProbe", { args: { session, targets } })?.result ?? { ok: false, reason: "store_unavailable" };
   }
