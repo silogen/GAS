@@ -24,8 +24,10 @@
 //   checks    the data rules on the URL (shared/ingress.js outboundConsult):
 //             a match, or no answer, refuses it; a confirm holds it.
 //   approver  a row whose pages need approval, or a confirm, holds the URL
-//             for the approver, who sees it redacted and approves that one
-//             page. With no approver it is refused.
+//             for the approver, who sees the URL that will leave, up to
+//             url_chars, with known credential shapes masked and nothing
+//             else, and approves that one page. The ledger keeps the
+//             redacted form. With no approver it is refused.
 //   record    axis.fetch.intent before the GET leaves, axis.fetch when the
 //             call ends, refused calls included. The URL is kept redacted,
 //             as a command is (tool_plane/axis.js), with its digest.
@@ -49,6 +51,7 @@ import {
   urlClass,
   urlRefusal,
 } from "../shared/web_fetch.js";
+import { PRIVATE_KEY_HEADER, PROVIDER_KEY_SHAPES } from "../shared/credential_shapes.js";
 import { redactCommand } from "./tool_plane/axis.js";
 
 const URL_RECORD_CHARS = 512;
@@ -89,6 +92,16 @@ function recordedUrl(url) {
   const decoded = decodedAscii(kept);
   const masked = redactCommand(decoded);
   return masked === decoded ? redactCommand(kept) : masked;
+}
+
+/** The URL the approver is shown: the page that will leave, whole, with
+ *  known credential shapes masked. Not redactCommand. That masks by name and
+ *  its `\S+` after `password=` or `TOKEN=` swallows every later parameter,
+ *  so the approver would be asked to approve a URL they were not shown.
+ *  A URL longer than url_chars is already refused and never held. */
+function approverUrl(href) {
+  const masked = PROVIDER_KEY_SHAPES.reduce((text, shape) => text.replace(shape.re, shape.label), href);
+  return masked.replace(PRIVATE_KEY_HEADER, "<redacted-private-key>");
 }
 
 /** What the data rules read: the URL, and the URL decoded where escapes
@@ -148,20 +161,21 @@ export function createWebFetch({
     return { isError: true, content: [{ type: "text", text: `[GAS blocked this fetch: ${REFUSALS[why]}. Nothing was sent.]` }] };
   }
 
-  async function askApprover(record, holds) {
+  async function askApprover(record, holds, shownUrl) {
     const approval = {
       approval_id: randomUUID(),
       kind: "web_fetch",
       ...approvalContext(),
       lease_id: record.lease_id,
-      url: record.url_redacted,
       rule_ids: record.rule_ids,
       reason: holds.join(","),
       requested_at: Date.now() / 1000,
     };
-    onApproval("pending", approval);
+    // The ledger keeps the redacted form. The approver is shown the URL
+    // that will leave: the same split as a held command.
+    onApproval("pending", { ...approval, url: record.url_redacted });
     log(`web_fetch: approval ${approval.approval_id} requested (${approval.reason})`);
-    const d = await approver.request({ ...approval, url: record.url_redacted });
+    const d = await approver.request({ ...approval, url: shownUrl });
     onApproval("decided", {
       approval_id: approval.approval_id,
       kind: "web_fetch",
@@ -194,7 +208,7 @@ export function createWebFetch({
     ];
     if (holds.length) {
       if (!approver) return refuse({ ...record, reasons: [...record.reasons, ...holds] }, "no_approver");
-      record.approval = await askApprover(record, holds);
+      record.approval = await askApprover(record, holds, approverUrl(href));
       if (record.approval.decision !== "approved") return refuse(record, "not_approved");
     }
     if (!sameGrant(grant, grantOf())) return refuse(record, "lease_changed");

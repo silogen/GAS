@@ -725,7 +725,9 @@ carries:
 - **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
   for a held page; absent for a held turn), `session`, `turn`, for a turn
   `envelope`, `category`, `labels`, `egress`, `held_lease_id`, for a call
-  `seq`, `lease_id`, `rule_ids`, for a page `lease_id`, `url`, `reason`, and
+  `seq`, `lease_id`, `rule_ids`, for a page `lease_id`, `url` (the redacted
+  form §3.9.1 keeps; the approver is shown the URL that leaves, up to
+  `url_chars`, with known credential shapes masked), `reason`, and
   `taint` (the session's taint summary, §3.5), `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
@@ -735,7 +737,8 @@ carries:
 - **stop:** `approver`, `reason`, `revoked` (the lease ids retired),
   `sandbox_killed`.
 
-The approver sees the redacted command; these rows never carry it.
+The approver sees the redacted command; these rows never carry it. A held
+page's row carries the redacted URL, not the URL the approver is shown.
 
 ### 3.13 `axis.sandbox_sync_failed`
 

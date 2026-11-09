@@ -421,8 +421,11 @@ which the screen and the conditions above limit.
 - The receipt is `axis.fetch.intent`, written before the GET leaves, by the
   broker when `GAS_BROKER_SOCKET` is set.
 - The approver gets a request of kind `web_fetch`, and `gas-approve list`
-  shows the URL, redacted. Approving it approves that page and clears no
-  taint.
+  shows the URL that will leave, up to the row's `url_chars`, with known
+  credential shapes masked and nothing else. A name-based redaction would
+  hide every parameter after `password=` or `TOKEN=`, which is the data
+  this hold exists to show. The ledger keeps the redacted form. Approving
+  it approves that page and clears no taint.
 - A tainted session keeps its web item when the row's only egress is web:
   `exceedsTaintCap` doesn't count it, so the turn is neither narrowed nor
   held, and only trusted prefixes are fetched. A row with web and other

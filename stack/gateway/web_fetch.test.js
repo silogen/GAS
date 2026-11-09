@@ -278,7 +278,38 @@ test("DefenseClaw's data rules refuse what no red rule knows, and a confirm hold
   assert.ok(!held.isError);
   assert.deepEqual([approvals.length, approvals[0].reason, approvals[0].url], [1, "confirm", "https://docs.python.org/3/library/nightingale.html"]);
   assert.equal(sent.length, 1);
+  assert.equal(approvals[0].url, sent[0]);
   assert.deepEqual(records.at(-1).approval.held_for, ["confirm"]);
+});
+
+test("the approver sees the URL that leaves, and the ledger keeps the redacted form", async () => {
+  const stem = "https://docs.python.org/3/library/";
+  const longUrl = `${stem}${"n".repeat(1938 - stem.length)}`;
+  const query = "https://docs.python.org/3/library/asyncio.html?password=hunter2-CustomerAcme&TOKEN=abc123&next=keep";
+  const approvals = [];
+  const ledger = [];
+  const sent = [];
+  const item = { ...WEB_ITEM, pages: "require_approval" };
+  const ws = createWebFetch({
+    catalog: { rows: [{ egress: [item] }] },
+    consult: null,
+    approver: { request: async (a) => (approvals.push({ ...a }), { decision: "approved", approver: "bob" }) },
+    grantOf: () => ({ lease_id: "L1", item }),
+    onApproval: (phase, approval) => ledger.push({ ...approval, phase }),
+    fetchImpl: async (url) => (sent.push(url), new Response(PAGE, { status: 200, headers: { "content-type": "text/html" } })),
+  });
+  assert.ok(!(await ws.call({ url: longUrl })).isError);
+  const kept = () => ledger.filter((e) => e.phase === "pending");
+  assert.equal(approvals[0].url, sent[0]);
+  assert.equal(approvals[0].url.length, 1938);
+  assert.equal(kept()[0].url.length, 512, "the ledger keeps the first 512 characters");
+  assert.ok(approvals[0].url.startsWith(kept()[0].url));
+
+  assert.ok(!(await ws.call({ url: query })).isError);
+  assert.equal(approvals[1].url, sent[1]);
+  assert.match(approvals[1].url, /password=hunter2-CustomerAcme&TOKEN=abc123&next=keep/);
+  assert.equal(kept()[1].url, "https://docs.python.org/3/library/asyncio.html?password=<redacted>");
+  assert.doesNotMatch(kept()[1].url, /TOKEN|CustomerAcme|next=keep/);
 });
 
 test("when the data check does not answer, the URL is refused", async () => {
@@ -353,6 +384,30 @@ test("a row whose pages need approval holds every fetch, untainted too", async (
       assert.equal(site.seen.length, 0);
       await admin({ op: "approve", approval_id: held.approval_id });
       assert.equal(text(await pending), PAGE);
+    },
+    { approver: true, pages: "require_approval" },
+  );
+});
+
+test("a held URL longer than 512 characters, parameters and all, reaches the approver whole", async () => {
+  await withFetch(
+    async ({ fetchPage, text, rows, turn, site, admin }) => {
+      await turn(RESEARCH);
+      const path = `/library/${"n".repeat(1500)}.html?password=hunter2-CustomerAcme&TOKEN=abc123&next=keep`;
+      const url = `${site.origin}${path}`;
+      const pending = fetchPage(url);
+      await waitFor(async () => (await admin({ op: "list" })).pending.length === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.url, url);
+      assert.ok(held.url.length > 512);
+      assert.match(held.url, /TOKEN=abc123&next=keep/);
+      assert.equal(site.seen.length, 0);
+      await admin({ op: "approve", approval_id: held.approval_id });
+      assert.equal(text(await pending), pageAt(path));
+      assert.equal(site.seen.at(-1).url, path);
+      const recorded = rows("axis.approval.pending").at(-1).approval.url;
+      assert.equal(recorded.length, 512);
+      assert.doesNotMatch(recorded, /TOKEN|CustomerAcme|next=keep/);
     },
     { approver: true, pages: "require_approval" },
   );
