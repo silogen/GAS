@@ -17,7 +17,11 @@ export const PROVIDER_KEY_SHAPES = Object.freeze([
   // replace() expands $1.
   Object.freeze({
     id: "aws_secret_access_key",
-    re: /(secret[_-]?access[_-]?key["']?[ \t]*(?::=|=>|=|:|>)?[ \t]*["'`]?)(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi,
+    // The spaces after a separator sit inside the optional group. A second
+    // `[ \t]*` outside it backtracks against the first on a long run of
+    // spaces with no key, and redactCommand and the publish scan run on
+    // unbounded text.
+    re: /(secret[_-]?access[_-]?key["']?[ \t]*(?:(?::=|=>|=|:|>)[ \t]*)?["'`]?)(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi,
     label: "$1<redacted-aws-secret>",
   }),
   Object.freeze({ id: "github_token", re: /\bgh[pousr]_[A-Za-z0-9._-]{20,}\b/g, label: "<redacted-github-token>" }),

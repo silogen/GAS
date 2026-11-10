@@ -65,10 +65,25 @@ test("an AWS secret access key is found after its name, however the name and sep
     `aws_secret_access_key = ${secret}${secret}`,
     "AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}",
     `aws_secret_access_key = os.environ["AWS_SECRET_ACCESS_KEY"]`,
+    // No "access", and a name and value on different lines, are not this shape.
+    `AWS_SECRET_KEY ${secret}`,
+    `aws_secret_access_key\n${secret}`,
   ];
   for (const line of notFound) {
     assert.ok(!scanFile("notes.txt", `${line}\n`).some((f) => f.rule === "aws_secret_access_key"), line);
   }
+});
+
+test("a secret-access-key name followed by a long run of spaces does not stall the scan", () => {
+  const spaces = " ".repeat(50_000);
+  const secret = cat("q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L");
+  const started = performance.now();
+  const bare = scanFile("notes.txt", `aws_secret_access_key${spaces}\n`);
+  const held = scanFile("notes.txt", `aws_secret_access_key${spaces}${secret}\n`);
+  const elapsed = performance.now() - started;
+  assert.ok(!bare.some((f) => f.rule === "aws_secret_access_key"));
+  assert.ok(held.some((f) => f.rule === "aws_secret_access_key"));
+  assert.ok(elapsed < 100, `scan took ${elapsed.toFixed(1)} ms`);
 });
 
 test("private keys are found; public keys and certificates are not", () => {
