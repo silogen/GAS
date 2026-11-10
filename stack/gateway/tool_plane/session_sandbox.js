@@ -190,10 +190,12 @@ function harnessTerminalSize(env) {
  *  starts as uid 10000: the RO-drive `claude` (scripts/tool_gating.env.sh
  *  axis_guest_claude_argv), or a probe the caller names. There is no default;
  *  an unnamed harness is refused, not replaced by a probe. MCP is HTTP to the
- *  same origin; no stdio child. `HARNESS_TTY=1` starts it detached on a pty,
- *  the harness's own interface, which the sandbox's owner attaches to
+ *  same origin; no stdio child. `token` is the session's (the unified gateway
+ *  passes its own, however it was set): MCP carries it, and with `modelAuth`
+ *  "token" so do the harness's model calls. `HARNESS_TTY=1` starts it detached
+ *  on a pty, the harness's own interface, which the sandbox's owner attaches to
  *  (scripts/gas_terminal.mjs); a `-p` run has no interface to attach to. */
-export function harnessLaunchFromEnv(env = process.env) {
+export function harnessLaunchFromEnv(env = process.env, { token = String(env.GATEWAY_MCP_TOKEN || "").trim(), modelAuth = "off" } = {}) {
   const raw = String(env.HARNESS_ARGV || "").trim();
   if (!raw) throw new Error("HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts");
   let argv;
@@ -211,7 +213,6 @@ export function harnessLaunchFromEnv(env = process.env) {
   if (tty && argv.some((a) => a === "-p" || a === "--print")) {
     throw new Error("HARNESS_TTY=1 starts the harness's own interface: HARNESS_ARGV must not be a -p run");
   }
-  const token = String(env.GATEWAY_MCP_TOKEN || "").trim();
   const mcpJson = token
     ? JSON.stringify({
         mcpServers: {
@@ -230,9 +231,11 @@ export function harnessLaunchFromEnv(env = process.env) {
     cwd: String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness",
     env: {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
-      // Claude -p will not send /v1/messages without a key. This is not
-      // frontier authority: the host gateway stamps FRONTIER_AUTH on escalate.
-      ANTHROPIC_API_KEY: "sk-ant-guest-proxy",
+      // Claude -p will not send /v1/messages without a key. The session's token
+      // is the key only when the gateway checks it, since only then does it take
+      // the key off before the call goes upstream. The stand-in is not frontier
+      // authority: the host gateway stamps FRONTIER_AUTH on escalate.
+      ANTHROPIC_API_KEY: modelAuth === "token" && token ? token : "sk-ant-guest-proxy",
       CLAUDE_CONFIG_DIR: "/home/harness/.claude",
       HOME: "/home/harness",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -249,7 +252,7 @@ export function harnessLaunchFromEnv(env = process.env) {
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -274,7 +277,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         onRelease,
         onSyncFailed,
         harnessInVm,
-        harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env) : null,
+        harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
         authorizeHarness,
       })
     : null;

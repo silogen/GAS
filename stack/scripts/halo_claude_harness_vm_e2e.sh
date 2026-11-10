@@ -191,6 +191,21 @@ CTL=(node "$HERE/guest_sandbox_ctl.mjs")
 # A check as the harness: axis-channel's harness-probe, started as uid 10000
 # and waited for, so under the harness profile as the harness is.
 probe() { HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 "${CTL[@]}" harness /usr/local/bin/axis-channel harness-probe "$@"; }
+# One completion from the guest as the harness uid, to OUT. messages-probe sends
+# no key, so under model auth (GATEWAY_MODEL_AUTH=token) the request carries the
+# session's token as x-api-key, as the harness's own do.
+guest_completion() { # OUT TIMEOUT_MS
+  if [ "${GATEWAY_MODEL_AUTH:-}" = token ]; then
+    HARNESS_WAIT=1 HARNESS_TIMEOUT_MS="$2" "${CTL[@]}" harness /usr/bin/python3 -c "import urllib.request
+req = urllib.request.Request('http://127.0.0.1:13400/v1/messages', method='POST',
+    data=b'{\"model\":\"claude-sonnet-4.6\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}')
+req.add_header('Content-Type', 'application/json')
+req.add_header('x-api-key', '$MCP_TOKEN')
+print(urllib.request.urlopen(req, timeout=15).status)" > "$1"
+  else
+    HARNESS_WAIT=1 HARNESS_TIMEOUT_MS="$2" "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe > "$1"
+  fi
+}
 
 echo "=== Phase B: 10240 no receipt → AXIS never starts ==="
 if ! node "$HERE/mcp_unix_probe.mjs" --refuse -- echo RECEIPT_OK; then
@@ -374,7 +389,7 @@ REL=$(sql_n "select count(*) from events where event='axis.sandbox_release' and 
 
 echo "=== Phase C completions stay up after revoke (do not mute /v1/messages) ==="
 LLM_BEFORE=$(sql_n "select count(*) from events where event='llm.request'")
-HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=20000 "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe >/tmp/hvm-phasec-probe.out || true
+guest_completion /tmp/hvm-phasec-probe.out 20000 || true
 LLM_AFTER=$(sql_n "select count(*) from events where event='llm.request'")
 [ "${LLM_AFTER:-0}" -gt "${LLM_BEFORE:-0}" ] || die "completions muted after revoke (llm.request $LLM_BEFORE->$LLM_AFTER)"
 echo "completions still up after revoke (llm.request $LLM_BEFORE->$LLM_AFTER)"
@@ -432,14 +447,14 @@ case "$BASE_URL" in
 esac
 
 echo "=== completions after leftover still forwarded ==="
-HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=20000 "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe >/tmp/hvm-probe2.out || true
+guest_completion /tmp/hvm-probe2.out 20000 || true
 BEFORE=$(python3 -c "import sqlite3,os; d=sqlite3.connect(os.environ['AUDIT_DB']); print(d.execute(\"select count(*) from events where event='llm.request'\").fetchone()[0])")
 [ "${BEFORE:-0}" -ge 1 ] || { echo "FAIL: completions after leftover did not add llm.request"; kill "$GW_PID" "$HELPER_PID" 2>/dev/null; exit 1; }
 echo "completions still up (llm.request count=$BEFORE)"
 
 echo "=== runner kill list is 10001 only: exec then harness probe still works ==="
 "${CTL[@]}" exec 'echo after-exec'
-HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe >/dev/null || true
+guest_completion /dev/null 15000 || true
 
 echo "=== /harness is EROFS for uid 10000; /home/harness is writable ==="
 RO_OUT="harness $(probe write /harness/stage3-ro-probe || true) home $(probe write /home/harness/stage3-ro-probe || true)"
