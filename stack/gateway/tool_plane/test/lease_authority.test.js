@@ -621,6 +621,31 @@ test("nested ttl: child cannot outlive parent; expireDueAll expires the cone", a
   );
 });
 
+test("a mint's principal uid is in its replay key only when it has one", async () => {
+  await withStore((store, db) => {
+    const asserted = { command_id: "mint:A", op: LEASE_OP.mint, lease_id: "A", principal_user: "alice" };
+    assert.equal(store.apply(asserted).ok, true);
+    assert.equal(store.apply(asserted).replay, true);
+    const payload = db.prepare("SELECT payload FROM lease_commands WHERE command_id = 'mint:A'").get().payload;
+    assert.equal(payload.includes("principal_uid"), false, "a mint without a uid is stored, and replays, as before");
+    const kernel = { ...asserted, command_id: "mint:K", lease_id: "K", principal_uid: 1001, principal_source: "kernel" };
+    assert.equal(store.apply(kernel).ok, true);
+    assert.equal(store.apply(kernel).replay, true);
+    assert.equal(store.apply({ ...kernel, principal_uid: 1002 }).code, LEASE_CODE.conflict);
+    assert.equal(store.apply({ ...kernel, principal_uid: undefined, principal_source: undefined }).code, LEASE_CODE.conflict);
+  });
+});
+
+test("a child that names its own user brings its own uid; one that names none inherits the root's", async () => {
+  await withStore((store) => {
+    store.apply({ command_id: "mint:R", op: LEASE_OP.mint, lease_id: "R", principal_user: "alice", principal_uid: 1001, principal_source: "kernel" });
+    mint(store, "C", "R");
+    store.apply({ command_id: "mint:P", op: LEASE_OP.mint, lease_id: "P", parent_lease_id: "R", principal_user: "gas-policy-probe" });
+    assert.deepEqual([store.get("C").principal_user, store.get("C").principal_uid, store.get("C").principal_source], ["alice", 1001, "kernel"]);
+    assert.deepEqual([store.get("P").principal_user, store.get("P").principal_uid, store.get("P").principal_source], ["gas-policy-probe", null, null]);
+  });
+});
+
 test("listResumableRoots is identity-scoped; empty user list is all stamped-or-not roots", async () => {
   await withStore((store) => {
     store.apply({

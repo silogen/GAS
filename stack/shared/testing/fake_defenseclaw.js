@@ -7,8 +7,17 @@
 // downgrade (action=allow, raw_action=block, would_block=true), its auth and
 // CSRF header requirements, and ways to fail; POST /api/v1/claude-code/hook
 // with 1.x's PreToolUse answer (rule_ids, findings, evaluation_id, and from
-// 1.0.6 the agent_identity_id and agent_instance_id it derived); and
+// 1.0.6 the agent_identity_id and agent_instance_id it derived);
+// POST /api/v1/agent-gateway/hook with 1.0.6's closed event contract
+// (schemas/connectors/agent-gateway-hook.json) and the same answer; and
 // GET /health with the provenance block.
+//
+// `socketPath` serves it on a unix socket instead, as the managed hook socket
+// is served, where the kernel names the caller and no token is asked for.
+// `trustedConnector` then plays a managed device that lists the caller as a
+// trusted connector: a call without acting_for, or for a user outside
+// `allow`, is refused with 403 and action block, as 1.0.6 refuses it. Without
+// it, acting_for is ignored and noted, as on a per-user install.
 //
 // It is deliberately worse than the real gateway in one respect: it echoes the
 // command unredacted in `reason` and `evidence`, where 0.8.10 redacts both, so
@@ -68,6 +77,43 @@ function hookText(body) {
   return String(body?.tool_input?.command ?? "");
 }
 
+const AGENT_GATEWAY_FIELDS = new Set([
+  "event", "session_id", "tool_use_id", "traceparent", "parent_session_id", "cwd",
+  "tool", "tool_response", "status", "prompt", "acting_for", "root_session_id",
+]);
+const AGENT_GATEWAY_EVENTS = new Set([
+  "session_start", "session_end", "user_prompt", "pre_tool", "post_tool", "subagent_start", "subagent_stop",
+]);
+const TOOL_KINDS = new Set(["shell", "file_read", "file_write", "fetch", "mcp", "other"]);
+const ID = /^\S(.*\S)?$/;
+
+/** Why an agent-gateway body breaks the closed contract, or null. A subset of the schema's checks. */
+export function agentGatewayContractError(b) {
+  if (!b || typeof b !== "object" || Array.isArray(b)) return "not_an_object";
+  for (const k of Object.keys(b)) if (!AGENT_GATEWAY_FIELDS.has(k)) return `unknown_field:${k}`;
+  if (!AGENT_GATEWAY_EVENTS.has(b.event)) return "unknown_event";
+  for (const k of ["session_id", "tool_use_id", "parent_session_id", "root_session_id"]) {
+    if (b[k] !== undefined && (typeof b[k] !== "string" || !ID.test(b[k]) || b[k].length > 256)) return `invalid_id:${k}`;
+  }
+  if (!b.session_id) return "session_id_required";
+  const toolEvent = b.event === "pre_tool" || b.event === "post_tool";
+  if (toolEvent !== (b.tool !== undefined) || toolEvent !== (b.tool_use_id !== undefined)) return "tool_fields";
+  if (b.tool !== undefined) {
+    if (!b.tool || typeof b.tool !== "object") return "tool_not_object";
+    for (const k of Object.keys(b.tool)) if (!["name", "kind", "input"].includes(k)) return `unknown_field:tool.${k}`;
+    if (typeof b.tool.name !== "string" || !/^[^\s]+$/.test(b.tool.name)) return "tool_name";
+    if (!TOOL_KINDS.has(b.tool.kind)) return "tool_kind";
+  }
+  if (b.acting_for !== undefined) {
+    const a = b.acting_for;
+    if (!a || typeof a !== "object" || Object.keys(a).some((k) => k !== "user") || typeof a.user !== "string" || !a.user) {
+      return "acting_for";
+    }
+  }
+  if (b.cwd !== undefined && (typeof b.cwd !== "string" || !b.cwd)) return "cwd";
+  return null;
+}
+
 export async function startFakeDefenseClaw({
   token = "dc-test-token",
   mode = "observe",
@@ -77,6 +123,8 @@ export async function startFakeDefenseClaw({
   // Stands in for the real gateway's 200 ms rule-scan cap on the inspect
   // route: content longer than this gets its 504 "scan timeout".
   scanCapChars = Infinity,
+  socketPath = null,
+  trustedConnector = null, // { allow: ["<uid>", ...] }: the caller is a listed trusted connector
 } = {}) {
   let failure = null;
   let hanging = false;
@@ -147,10 +195,12 @@ export async function startFakeDefenseClaw({
         }
         return void setTimeout(() => send(200, health), healthDelayMs);
       }
-      const hook = req.url === "/api/v1/claude-code/hook";
+      const agentGateway = req.url === "/api/v1/agent-gateway/hook";
+      const hook = req.url === "/api/v1/claude-code/hook" || agentGateway;
       if ((req.url !== "/api/v1/inspect/tool" && !hook) || req.method !== "POST") return send(404, { error: "not found" });
       if (hanging) return; // never answer
-      if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: "unauthorized" });
+      // On the hook socket the kernel names the caller; a token means nothing there.
+      if (!socketPath && req.headers.authorization !== `Bearer ${token}`) return send(401, { error: "unauthorized" });
       if (!req.headers["x-defenseclaw-client"]) return send(403, { error: "missing X-DefenseClaw-Client" });
       if (failure) return send(failure, { error: "failure injected" });
       let parsed;
@@ -159,8 +209,29 @@ export async function startFakeDefenseClaw({
       } catch {
         return send(400, { error: "invalid JSON body" });
       }
-      requests.push({ url: req.url, body: parsed, headers: req.headers });
-      const command = String((hook ? hookText(parsed) : (parsed?.args?.command ?? parsed?.content)) ?? "");
+      const record = { url: req.url, body: parsed, headers: req.headers };
+      requests.push(record);
+      if (agentGateway) {
+        const broken = agentGatewayContractError(parsed);
+        if (broken) return send(400, { error: `agent-gateway event refused: ${broken}`, code: broken });
+        if (trustedConnector) {
+          if (!parsed.acting_for) return send(403, { action: "block", error: "forbidden", reason: "acting_for_required" });
+          if (!(trustedConnector.allow || []).includes(parsed.acting_for.user)) {
+            return send(403, { action: "block", error: "forbidden", reason: "acting_for_not_allowed" });
+          }
+          record.actingFor = parsed.acting_for.user;
+        } else if (parsed.acting_for) {
+          record.actingForIgnored = "untrusted_caller";
+        }
+      }
+      const input = agentGateway ? parsed?.tool?.input : null;
+      const command = String(
+        (agentGateway
+          ? (typeof input === "string" ? input : input?.command)
+          : hook
+            ? hookText(parsed)
+            : (parsed?.args?.command ?? parsed?.content)) ?? "",
+      );
       if (!hook && command.length > scanCapChars) return send(504, { error: "scan timeout" });
       const hits = RULES.filter((r) => r.re.test(command));
       if (hook && trackChain(parsed, hits.some((h) => h.action === "block"))) hits.push(FAKE_CHAIN);
@@ -211,12 +282,14 @@ export async function startFakeDefenseClaw({
       return send(200, verdict);
     });
   });
-  await new Promise((resolve) => server.listen(0, host, resolve));
+  if (socketPath) await new Promise((resolve) => server.listen(socketPath, resolve));
+  else await new Promise((resolve) => server.listen(0, host, resolve));
   server.unref();
   let closed = false;
 
   return {
-    url: `http://${host}:${server.address().port}`,
+    url: socketPath ? null : `http://${host}:${server.address().port}`,
+    socketPath,
     token,
     requests,
     healthRequests: () => healthRequests,

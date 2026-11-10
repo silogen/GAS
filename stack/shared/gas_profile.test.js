@@ -50,9 +50,10 @@ test("dev profile is a no-op", () => {
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, missing sandbox or broker", () => {
+test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, model auth off, missing sandbox or broker", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
+    GATEWAY_MODEL_AUTH: "off",
     LEMON_CLASSIFY: "off",
     LEMON_CLASSIFY_MODE: "keyword",
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
@@ -71,6 +72,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GAS_POLICY_ENGINES=none (production needs defenseclaw,amd)"));
   assert.ok(g.reasons.includes("GAS_INGRESS=off"));
   assert.ok(g.reasons.includes("GAS_LEASE_LIMITS=off"));
+  assert.ok(g.reasons.includes("GATEWAY_MODEL_AUTH=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
 });

@@ -28,6 +28,10 @@ export function makeSessionId(envSession) {
   return _makeSessionId(envSession, "cc");
 }
 
+function ownUid() {
+  return typeof process.getuid === "function" ? process.getuid() : null;
+}
+
 /** Resolve the acting user and its provenance for the tool plane.
  *  Env key: AXIS_USER (asserted by launcher); falls back to OS login user. */
 export function resolveUser(env = process.env) {
@@ -38,7 +42,8 @@ export function resolveUser(env = process.env) {
  *  numbers. Pure/in-memory: emitting the actual lifecycle events is the
  *  sqlite_events layer's job, driven by start()/nextSeq()/end() here. */
 export class SessionIdentity {
-  constructor(env = process.env) {
+  /** `processUid` replaces this process's own uid, for tests; nothing in env sets it. */
+  constructor(env = process.env, { processUid = ownUid() } = {}) {
     this.session = makeSessionId(env.AXIS_SESSION);
     // A subagent's session: the session whose turn started it, as whoever
     // spawned it names it (scripts/spawn_subagent_session.sh).
@@ -52,6 +57,11 @@ export class SessionIdentity {
     const { user, source } = resolveUser(env);
     this.user = user;
     this.userSource = source;
+    // The user's uid, only once the kernel has named it (bindKernelUser).
+    this.uid = null;
+    // The uid this process runs as, from the kernel: who a session without a
+    // session door acts as (broker.js actingUid). Not on the identity block.
+    this.processUid = Number.isInteger(processUid) && processUid >= 0 ? processUid : null;
     this.tenant = (env.AXIS_TENANT || "").trim() || "client-deskside";
     this.deviceId = (env.AXIS_DEVICE_ID || "").trim() || hostnameSafe();
     this.policySource = (env.AXIS_POLICY_SOURCE || "").trim() || "local-control";
@@ -183,15 +193,40 @@ export class SessionIdentity {
     return leaseRecordFromLineage(this.lineage, this.leaseCreatedAt);
   }
 
-  /** The identity block embedded in every event. */
+  /** The identity block embedded in every event. `uid` only when the kernel named the user. */
   identityBlock() {
     return {
       session: this.session,
       user: this.user,
       user_source: this.userSource,
+      ...(this.uid !== null ? { uid: this.uid } : {}),
       tenant: this.tenant,
       device_id: this.deviceId,
     };
+  }
+
+  /**
+   * The session's user as the kernel named it: the uid of whoever started the
+   * session through the session door, and that uid's account. Bound once,
+   * before the session starts; returns false when that uid is already bound and
+   * throws for another. The lineage's actor and principal, and the wallet key,
+   * follow the user unless they were set apart from it.
+   */
+  bindKernelUser({ uid, user }) {
+    if (!Number.isInteger(uid) || uid < 0 || !user) throw new Error("bindKernelUser needs a uid and its account name");
+    if (this.userSource === "kernel") {
+      if (this.uid !== uid) throw new Error(`session ${this.session} belongs to uid ${this.uid}`);
+      return false;
+    }
+    const before = this.user;
+    this.user = user;
+    this.uid = uid;
+    this.userSource = "kernel";
+    if (this.lineage.actor === before) this.lineage.actor = user;
+    if (this.lineage.principal === before) this.lineage.principal = user;
+    this.walletKey = walletKey({ user, tenant: this.tenant, workspace: this.workspace });
+    this.walletHit = this.walletCandidates().length > 0;
+    return true;
   }
 
   /** Wallet last-N roots for this user×tenant×workspace. Not a grant.
