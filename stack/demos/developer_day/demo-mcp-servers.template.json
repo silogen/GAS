@@ -1,0 +1,11 @@
+[
+  {
+    "name": "github",
+    "command": "/opt/gas-github-mcp/github-mcp-server",
+    "args": ["stdio", "--toolsets", "issues", "--read-only"],
+    "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "@@GITHUB_READ_TOKEN@@" },
+    "read": ["/opt/gas-github-mcp"],
+    "hosts": ["api.github.com:443"],
+    "limits": { "tasks": 128, "memory_mb": 1024, "cpus": 1 }
+  }
+]

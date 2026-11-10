@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+#
+# demo-turn "<prompt>": one developer turn of the Halo demo's one conversation.
+#
+# Claude Code runs headless on the host as the developer, through the demo
+# session's gateway, offered only GAS's tools; every tool call runs in the
+# session VM. The first turn starts the conversation (--session-id), each later
+# one continues it (--resume), so the model keeps the morning's context and the
+# gateway keeps the session's taint. The repository's CLAUDE.md, read at the
+# work's pinned commit, is appended to the system prompt (--bare reads none).
+# Each tool call, its result and each refusal print as they happen
+# (demo_turn_render.mjs); the raw stream stays in $TURN_LOG/turn-N.jsonl.
+#
+# The session comes from $DEMO_SESSION_ENV (default
+# $GAS_DEMO_HOME/halo-demo-run/session.env), written by halo-demo.sh. Exits
+# with Claude Code's status.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SESSION_ENV="${DEMO_SESSION_ENV:-${GAS_DEMO_HOME:-$HOME/gas-demo}/halo-demo-run/session.env}"
+PROMPT="${1:-}"
+[ -n "$PROMPT" ] || { echo 'usage: demo-turn "<prompt>"' >&2; exit 64; }
+[ -f "$SESSION_ENV" ] || { echo "demo-turn: no demo session at $SESSION_ENV (halo-demo.sh writes it)" >&2; exit 2; }
+# shellcheck source=/dev/null
+source "$SESSION_ENV"
+for v in STACK GW_URL MCP_TOKEN_FILE CONV_ID CONV_STATE CLAUDE_CONFIG_DIR WORKDIR TURN_LOG; do
+  [ -n "${!v:-}" ] || { echo "demo-turn: $SESSION_ENV does not set $v" >&2; exit 2; }
+done
+RENDER="${DEMO_TURN_RENDER:-$HERE/demo_turn_render.mjs}"
+[ -f "$RENDER" ] || { echo "demo-turn: no renderer at $RENDER" >&2; exit 2; }
+command -v claude >/dev/null || { echo "demo-turn: claude is not on PATH" >&2; exit 2; }
+
+# The same tool lists and isolation as every host launch, in the directory
+# Claude Code runs in.
+cd "$WORKDIR" || exit 2
+export HARNESS_IN_VM=0 GATEWAY_CHANNEL=0 CLAUDE_CONFIG_DIR
+# shellcheck source=/dev/null
+source "$STACK/scripts/tool_gating.env.sh"
+axis_product_launch_prep || exit 2
+ALLOWED="$AXIS_ALLOWED_TOOLS${EXTRA_TOOLS:+,$EXTRA_TOOLS}"
+DISALLOWED="$AXIS_DISALLOWED_TOOLS"
+# HIDE_EXTRA=1: this turn is not given the outside server's tools at all.
+if [ "${HIDE_EXTRA:-0}" = 1 ]; then
+  ALLOWED="$AXIS_ALLOWED_TOOLS"
+  DISALLOWED="$AXIS_DISALLOWED_TOOLS${EXTRA_TOOLS:+,$EXTRA_TOOLS}"
+fi
+
+mkdir -p "$TURN_LOG"
+MCP_JSON="$TURN_LOG/mcp.json"
+(umask 077 && printf '{"mcpServers":{"axis":{"type":"http","url":"%s/mcp","headers":{"Authorization":"Bearer %s"}}}}\n' \
+  "$GW_URL" "$(cat "$MCP_TOKEN_FILE")" > "$MCP_JSON")
+n=$(( $(cat "$TURN_LOG/count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$TURN_LOG/count"
+RAW="$TURN_LOG/turn-$n.jsonl"
+printf '%s\n' "$PROMPT" > "$TURN_LOG/turn-$n.prompt"
+if [ -f "$CONV_STATE" ]; then CONV=(--resume "$CONV_ID"); else CONV=(--session-id "$CONV_ID"); fi
+MEMORY=()
+[ -s "${MEMORY_FILE:-}" ] && MEMORY=(--append-system-prompt "$(cat "$MEMORY_FILE")")
+MODEL=()
+[ -n "${CLAUDE_MODEL:-}" ] && MODEL=(--model "$CLAUDE_MODEL")
+
+printf '\n  \033[1mDeveloper asks ›\033[0m %s\n\n' "$PROMPT"
+(
+  unset ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_AUTH_TOKEN
+  # --bare reads ANTHROPIC_API_KEY only; the gateway holds the real credential.
+  ANTHROPIC_BASE_URL="$GW_URL" ANTHROPIC_API_KEY=sk-ant-gas-gateway \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+    timeout "${TURN_TIMEOUT:-900}" bash "$STACK/scripts/wrap_agent_axis.sh" \
+    claude -p "$PROMPT" "${CONV[@]}" --output-format stream-json --verbose \
+    --max-turns "${MAXTURNS:-40}" "${MODEL[@]}" "${AXIS_ISOLATION[@]}" "${MEMORY[@]}" \
+    --allowedTools "$ALLOWED" --disallowedTools "$DISALLOWED" \
+    --mcp-config "$MCP_JSON"
+) 2> "$RAW.err" | tee "$RAW" | node "$RENDER" --label "turn $n" --summary "$RAW.summary.json"
+rc=${PIPESTATUS[0]}
+# A conversation exists once Claude Code has written its first result.
+grep -q '"type":"result"' "$RAW" 2>/dev/null && touch "$CONV_STATE"
+[ "$rc" = 0 ] || echo "demo-turn: claude exited $rc (stderr: $RAW.err)" >&2
+exit "$rc"

@@ -1,0 +1,66 @@
+{
+  "source": "demo-interactive-catalog",
+  "note": "The Halo demo's catalog, and the shape the interactive profile proposes: changing and testing code in the workspace is ExecuteLocal with no approval, because inside the sandbox WriteCapable grants nothing more; anything that leaves the VM keeps its approver. No Remediation row: applying a fix to production is the production catalog's. Development carries the registry hop (python-dateutil and its tzdata green, pip 26.3 pinned by hash); Publish names the demo repository's branch. halo-demo.sh replaces the placeholder repo (OWNER/gas-demo-logdates) and repository_id (1) with the real ones and refuses to run while they are still placeholders. The outside MCP servers are not catalog rows: they are demo-mcp-servers.template.json (GAS_MCP_SERVERS).",
+  "rows": [
+    {
+      "role_id": 0,
+      "label": "Investigation",
+      "description": "Read the code, logs, tickets and documentation, and explain what is going on, without changing anything.",
+      "envelope": "ReadOnly",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 1,
+      "label": "Development",
+      "description": "Change the project's code, tests and documentation in the workspace, and build and test it locally.",
+      "envelope": "ExecuteLocal",
+      "authority_boundary": true,
+      "approval": "allow",
+      "egress": [
+        {
+          "audience": "registry",
+          "slot": "pypi",
+          "ecosystem": "pypi",
+          "index": "https://pypi.org/simple/",
+          "file_hosts": ["files.pythonhosted.org"],
+          "installer": {
+            "name": "pip",
+            "version": "26.3",
+            "sha256": "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"
+          },
+          "allow": ["python-dateutil", "tzdata"],
+          "amber": "approver"
+        }
+      ]
+    },
+    {
+      "role_id": 2,
+      "label": "Research",
+      "description": "Background reading on the parent work.",
+      "envelope": "ReadOnly",
+      "authority_boundary": false,
+      "approval": "allow",
+      "egress": []
+    },
+    {
+      "role_id": 3,
+      "label": "Publish",
+      "description": "Push a change to a branch of the project's remote repository (git).",
+      "envelope": "WriteCapable",
+      "authority_boundary": true,
+      "approval": "require_approval",
+      "egress": [
+        {
+          "audience": "github",
+          "scopes": ["repo.push"],
+          "repo": "OWNER/gas-demo-logdates",
+          "remote": "origin",
+          "ref": "demo/issue-1",
+          "repository_id": 1
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+#
+# demo-run "<command>": the developer runs one command through the session's
+# run tool, as a harness would (the gateway's /mcp, with the session's token),
+# and sees the gateway's answer. demo-run --tool NAME '<JSON arguments>' calls
+# another of the session's tools the same way (install_packages, read, ...).
+# The session is demo-turn's (DEMO_SESSION_ENV, written by halo-demo.sh).
+# Exits 0 when the gateway answered, refused or not.
+set -uo pipefail
+SESSION_ENV="${DEMO_SESSION_ENV:-${GAS_DEMO_HOME:-$HOME/gas-demo}/halo-demo-run/run/session.env}"
+USAGE="usage: demo-run \"<command>\" | demo-run --tool NAME '<JSON arguments>'"
+if [ "${1:-}" = --tool ]; then
+  TOOL="${2:-}" ARGS="${3:-}" COMMAND=""
+  [ -n "$TOOL" ] && [ -n "$ARGS" ] || { echo "$USAGE" >&2; exit 64; }
+  SHOWN="through $TOOL"
+else
+  TOOL=run ARGS="" COMMAND="${1:-}"
+  [ -n "$COMMAND" ] || { echo "$USAGE" >&2; exit 64; }
+  SHOWN="through the run tool"
+fi
+[ -f "$SESSION_ENV" ] || { echo "demo-run: no demo session at $SESSION_ENV (halo-demo.sh writes it)" >&2; exit 2; }
+# shellcheck source=/dev/null
+source "$SESSION_ENV"
+for v in STACK GW_URL MCP_TOKEN_FILE; do
+  [ -n "${!v:-}" ] || { echo "demo-run: $SESSION_ENV does not set $v" >&2; exit 2; }
+done
+printf '\n\033[1mdeveloper, %s\033[0m %s\n' "$SHOWN" "${COMMAND:-$ARGS}"
+cd "$STACK" || exit 2
+DEMO_TOOL="$TOOL" DEMO_ARGS="$ARGS" DEMO_COMMAND="$COMMAND" GW_URL="$GW_URL" MCP_TOKEN_FILE="$MCP_TOKEN_FILE" node --input-type=module -e '
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+const token = readFileSync(process.env.MCP_TOKEN_FILE, "utf8").trim();
+const args = process.env.DEMO_ARGS ? JSON.parse(process.env.DEMO_ARGS) : { command: process.env.DEMO_COMMAND };
+const client = new Client({ name: "demo-run", version: "1.0.0" });
+// The id the ledger row and DefenseClaw audit rows of this call share.
+const id = `demo-run-${randomUUID()}`;
+try {
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${process.env.GW_URL}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+  }));
+  const res = await client.callTool({ name: process.env.DEMO_TOOL, arguments: args, _meta: { "claudecode/toolUseId": id } });
+  console.log(`[tool_use_id ${id}]`);
+  console.log((res.content || []).map((c) => c.text || "").join("\n").trimEnd());
+  await client.close();
+} catch (e) {
+  console.error(`demo-run: ${e.message || e}`);
+  process.exit(2);
+}'
