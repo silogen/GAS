@@ -716,6 +716,25 @@ test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP c
   assert.doesNotMatch(launch.mcpJson, /"command"/);
 });
 
+test("with model auth the harness in the VM presents the session's token, the gateway's own, as its key and on MCP, never the host's key", () => {
+  const env = {
+    HARNESS_ARGV: JSON.stringify(["/harness/bin/claude", "-p", "hi"]),
+    GATEWAY_MCP_TOKEN: "env-tok",
+    ANTHROPIC_API_KEY: "sk-ant-real-host-key",
+  };
+  const launch = harnessLaunchFromEnv(env, { token: "session-tok", modelAuth: "token" });
+  assert.equal(launch.env.ANTHROPIC_API_KEY, "session-tok");
+  assert.equal(JSON.parse(launch.mcpJson).mcpServers.axis.headers.Authorization, "Bearer session-tok");
+  assert.equal(JSON.stringify(launch).includes("sk-ant-real-host-key"), false);
+  // Without model auth the gateway passes a harness's key on, so it stays the stand-in.
+  assert.equal(harnessLaunchFromEnv(env, { token: "session-tok", modelAuth: "off" }).env.ANTHROPIC_API_KEY, "sk-ant-guest-proxy");
+  const { executor } = sessionSandboxFromEnv(
+    { ...env, SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", HARNESS_IN_VM: "1" },
+    { sessionId: "s", stateRoot: stateRoot(), log: () => {}, harnessToken: "session-tok", modelAuth: "token" },
+  );
+  assert.equal(executor.harnessLaunch.env.ANTHROPIC_API_KEY, "session-tok");
+});
+
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
   assert.deepEqual(sandboxProfile({}, "linux"), { name: "standard", requireAssurance: null, hostFallback: true });
   assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }, "linux").name, "high_assurance");

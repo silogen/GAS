@@ -202,7 +202,9 @@ guest `llm.request` and a firecracker `axis.toolcall` before injected run
 `harness_size_mib` from `du`. Guest Claude gets
 `ANTHROPIC_API_KEY=sk-ant-guest-proxy` so `-p` will send `/v1/messages`;
 that string is not frontier authority (the host gateway stamps
-`FRONTIER_AUTH` on escalate). Do not copy the host key into the VM. A
+`FRONTIER_AUTH` on escalate). Under model auth (`GATEWAY_MODEL_AUTH=token`,
+production) the key is the session's token instead, which the gateway takes
+off before the call goes upstream. Do not copy the host key into the VM. A
 failed pack must not leave `CLAUDE_HARNESS_TREE` empty and still run:
 that is messages-probe again. Older Halo e2e still pin host harness
 (`HARNESS_IN_VM=0`).
