@@ -118,12 +118,14 @@ shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
 (Rust is rustup stable).
 
-AXIS is built from `ROCm/axis` at the
-[v0.4.0](https://github.com/ROCm/axis/releases/tag/v0.4.0) release commit; set
-`AXIS_REF=main` to follow `main` instead. 0.4.0 is the first release with the
+AXIS is built from `ROCm/axis` at `main` commit `c5023ce`; set `AXIS_REF=main`
+to follow `main` instead. 0.4.0 is the first release with the
 `workspace_read_only` flag the ReadOnly envelope needs; the 0.3.5 release
-rejects the ReadOnly policy. The gateway refuses to start on an AXIS that does
-not load every envelope policy.
+rejects the ReadOnly policy. Below Landlock ABI 9, only `main` after
+[ROCm/axis#98](https://github.com/ROCm/axis/pull/98) keeps a call away from host
+Unix sockets such as the D-Bus session bus and rootless podman. The gateway
+refuses to start on an AXIS that does not load every envelope policy, or that
+lets a call connect to a host Unix socket.
 
 What each step of the install does, and how to set it up by hand, is in
 [`stack/SETUP.md`](./stack/SETUP.md).
