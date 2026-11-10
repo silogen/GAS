@@ -151,6 +151,18 @@ test("a claim for the turn's own row acts on the turn lease; another minted row 
   assert.deepEqual([held.derived_lease_id, held.mismatch.reason], ["TURN-1", AUTHORITY_MISMATCH_REASON.catalog_require_approval]);
   const unlabelled = resolveRunAuthority({ claimedRaw: 1, catalog, catalogAdmit, leaseGet, fallbackLease: { ...turn, label: undefined } });
   assert.deepEqual([unlabelled.derived_lease_id, unlabelled.reason], ["L103", "catalog_allow"]);
+  const revoked = resolveRunAuthority({
+    claimedRaw: 1,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.DRAINING),
+    fallbackLease: turn,
+  });
+  assert.deepEqual(
+    [revoked.derived_lease_id, revoked.reason, revoked.lease.state],
+    ["L103", "catalog_allow", LEASE_STATE.DRAINING],
+    "a revoked child of the turn's row is not redirected onto the turn lease",
+  );
 });
 
 test("no catalog session does not emit a mismatch and does not bind", async () => {
