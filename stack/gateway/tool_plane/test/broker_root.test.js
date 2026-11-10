@@ -39,6 +39,27 @@ const okExec = async () => ({
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+test("a root minted for a kernel-named user records its uid; an asserted user's records none", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-root-kernel-"));
+  const dbPath = join(dir, "audit.db");
+  try {
+    const sink = new SqliteEventSink({ dbPath });
+    const door = identity("sess-door", { AXIS_NEW_WORK: "1" });
+    door.bindKernelUser({ uid: 1001, user: "alice" });
+    const asserted = identity("sess-env");
+    assert.equal(commitLineageStart(sink, { identity: door, env: { AXIS_NEW_WORK: "1" } }).minted, true);
+    assert.equal(commitLineageStart(sink, { identity: asserted, env: { AXIS_NEW_WORK: "1" } }).minted, true);
+    sink.close();
+    const db = new Database(dbPath, { readonly: true });
+    const row = (id) => db.prepare("SELECT principal_user, principal_uid, principal_source FROM leases WHERE lease_id = ?").get(id);
+    assert.deepEqual({ ...row(door.lineage.lease_id) }, { principal_user: "alice", principal_uid: 1001, principal_source: "kernel" });
+    assert.deepEqual({ ...row(asserted.lineage.lease_id) }, { principal_user: "alice", principal_uid: null, principal_source: null });
+    db.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("omit lease_id: broker allocates a UUID v4 root", async () => {
   const dir = await mkdtemp(join(tmpdir(), "broker-root-mint-"));
   const dbPath = join(dir, "audit.db");

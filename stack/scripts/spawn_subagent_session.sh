@@ -27,8 +27,9 @@
 #                            sub-session's AXIS_ENVELOPE is the one it got
 # Optional:
 #   AXIS_CATEGORY            the catalog label of the subagent's task: the child gets
-#                            that row's AXIS capabilities and egress, as far as the
-#                            parent holds them; without it, none
+#                            at most that row's envelope in the broker's catalog, and
+#                            the row's AXIS capabilities and egress, as far as the
+#                            parent holds them; without it, none of those
 #   AXIS_CAMPAIGN_ID         a claim of the durable root; the broker derives the
 #                            campaign from the lease and records a claim that differs
 #   AXIS_SUBAGENT_TASK       subagent task text (becomes AXIS_TASK for the sub-session)
@@ -67,6 +68,22 @@ export AXIS_LEASE_ID="$child"
 if [ -n "${AXIS_SUBAGENT_TASK:-}" ]; then
   export AXIS_TASK="$AXIS_SUBAGENT_TASK"
 fi
+
+# A sub-session of its own has a token of its own: with its parent's, the
+# subagent's harness could drive the parent's model calls, and with them its
+# turns (gateway/model_auth.js). Every variable that holds the parent's token
+# (GATEWAY_MCP_TOKEN, a harness's ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY,
+# GAS_SUBAGENT_MCP_TOKEN) holds the new one instead. The sub-session's gateway
+# requires it, and a harness started here sends it as ANTHROPIC_AUTH_TOKEN.
+token="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
+for parent_token in "${GATEWAY_MCP_TOKEN:-}" "${ANTHROPIC_AUTH_TOKEN:-}" "${GAS_SUBAGENT_MCP_TOKEN:-}"; do
+  [ -n "$parent_token" ] || continue
+  for name in $(compgen -e); do
+    if [ "${!name-}" = "$parent_token" ]; then export "$name=$token"; fi
+  done
+done
+unset GATEWAY_MCP_TOKEN_FILE
+export GATEWAY_MCP_TOKEN="$token" ANTHROPIC_AUTH_TOKEN="$token"
 
 echo "[subagent] lease=$child parent=$AXIS_PARENT_LEASE_ID envelope=$AXIS_ENVELOPE" >&2
 

@@ -282,12 +282,14 @@ function rowsByLabel(catalog) {
  * The broker's grant for a turn lease, from its own catalog. The proposed
  * envelope is capped at the row the turn's category names (ReadOnly when no
  * row does), and only that row's egress is kept, where the proposal asks for
- * it. A row that needs approval holds the turn without an approver.
+ * it. A row that needs approval holds the turn without an approver. A
+ * subagent's lease without a category is capped only by the lease it is minted
+ * under, which this catalog granted; the writer caps it there.
  */
-export function turnGrantFromCatalog(catalog, { envelope = null, egress = [], category = null, approval = null } = {}) {
+export function turnGrantFromCatalog(catalog, { envelope = null, egress = [], category = null, approval = null, subagent = false } = {}) {
   const row = category ? rowsByLabel(catalog).get(category) ?? null : null;
-  const ceiling = row?.envelope ?? "ReadOnly";
   const proposed = Object.hasOwn(ENVELOPE_RANK, envelope ?? "") ? envelope : "ReadOnly";
+  const ceiling = row?.envelope ?? (subagent && !category ? proposed : "ReadOnly");
   const granted = ENVELOPE_RANK[proposed] <= (ENVELOPE_RANK[ceiling] ?? 0) ? proposed : ceiling;
   return {
     envelope: granted,

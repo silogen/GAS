@@ -166,6 +166,8 @@ test("an ordinal from the catalog the model was shown binds by label, not by a r
   const testing = resolveRunAuthority({ ...args, claimedRaw: 1 });
   assert.equal(testing.derived_lease_id, "L103");
   assert.equal(testing.mismatch, null);
+  assert.equal(testing.claimed_role_id, 1, "the ordinal the model was shown");
+  assert.equal(testing.derived_role_id, 0, "the broker's role that supplied L103");
 });
 
 test("no catalog session does not emit a mismatch and does not bind", async () => {

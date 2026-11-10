@@ -4,7 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 // A subagent harness stand-in for tests (GAS_DELEGATE_HARNESS): it sends its
-// task to its gateway as the user's turn, lists the tools that gateway offers,
+// task to its gateway as the user's turn, with that gateway's token as
+// scripts/subagent_claude.sh does, lists the tools that gateway offers,
 // runs what the task asks, and prints what it saw as one JSON line. Words in
 // the task steer it: RUN<<command>> runs the command; DELEGATE[[task]] hands
 // the task, which may hold words of its own, to a subagent of its own, after
@@ -55,7 +56,7 @@ function split(text) {
 async function post(messages) {
   const res = await fetch(`${env.GAS_SUBAGENT_BASE_URL}/v1/messages`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-api-key": env.GAS_SUBAGENT_MCP_TOKEN },
     body: JSON.stringify({ model: "m", max_tokens: 16, messages }),
   });
   await res.text();

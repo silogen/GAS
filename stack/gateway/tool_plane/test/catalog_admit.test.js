@@ -138,6 +138,20 @@ test("broker turn grant: capped at the category's row, that row's egress only, R
   assert.equal(turnGrantFromCatalog(null, { envelope: "ExecuteLocal", category: "Testing" }).envelope, "ReadOnly");
 });
 
+test("broker subagent grant: without a category, what it asks for, left to its parent's cap; with one, that row's cap too", () => {
+  const catalog = loadCatalogFile(CATALOG_PATH);
+  const grant = (proposal) => turnGrantFromCatalog(catalog, { subagent: true, ...proposal });
+  assert.deepEqual(grant({ envelope: "WriteCapable", category: null, egress: GITHUB, approval: "allow" }), {
+    envelope: "WriteCapable",
+    approval: "allow",
+    egress: [],
+  });
+  assert.equal(grant({ envelope: "WriteCapable", category: "Testing" }).envelope, "ExecuteLocal");
+  assert.equal(grant({ envelope: "ExecuteLocal", category: "Admin" }).envelope, "ReadOnly", "a label the catalog lacks");
+  assert.equal(grant({ envelope: "toString", category: null }).envelope, "ReadOnly");
+  assert.equal(turnGrantFromCatalog(catalog, { envelope: "WriteCapable", category: null }).envelope, "ReadOnly", "a turn without a category");
+});
+
 test("broker child grants: the row's envelope, egress and capabilities, or no lease", () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
   const [testing, unknown, research, held, approved, skipped] = childGrantsFromCatalog(catalog, [

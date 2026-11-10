@@ -40,6 +40,12 @@
 //   axis.lineage.campaign_mismatch { claimed_campaign_id, derived_campaign_id }
 //   axis.lineage.resume_offer { candidates[] } — observation, not a grant
 //   axis.catalog.admit  { parent_lease_id, authorities[] } — selector did not mint
+//   axis.turn_end       { lineage of the ended turn, turn_end{turn, lease_id,
+//                         reason, next_turn, revoked[]} } — on the ended turn's trace
+//   axis.model_auth_denied { lineage at the refusal, once bound, model_auth{at,
+//                         reason, method, path, credential_digest, client, turn,
+//                         turn_lease_id, suppressed} } — a model call without the
+//                         session's token
 //   axis.publish_grant  { admission{decision, reason}, writer_lease_id,
 //                         walked_depth, reached_root } — grant-mint refuse
 //                         (liveness). Written and committed in the same
@@ -112,6 +118,7 @@ export function buildSessionStart(identity, {
   lease_limits_digest,
   platform,
   defenseclaw_session,
+  session_door,
 } = {}) {
   const ev = {
     event: "axis.session_start",
@@ -152,7 +159,24 @@ export function buildSessionStart(identity, {
     ev.attestation.lease_limits_digest = lease_limits_digest;
   }
   if (defenseclaw_session === "on") ev.defenseclaw_session = "on";
+  // The process that started the session at the session door; its uid is identity.uid.
+  if (session_door) ev.session_door = session_door;
   return ev;
+}
+
+/** axis.session_door: a start the session door refused, and why, with the
+ *  caller the kernel named. Lineage only once the session has a lease. */
+export function buildSessionDoorRefused(identity, refused) {
+  const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
+  const lineage = !bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.session_door",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    refused,
+  };
 }
 
 /** session_end — emitted once per session. `telemetry` is proxy coverage for
@@ -502,5 +526,45 @@ export function buildApprovalEvent(identity, kind, approval) {
     ...lineage,
     identity: identity.identityBlock(),
     approval,
+  };
+}
+
+/** axis.turn_end: the next turn revoked this turn's lease and everything under
+ *  it (catalog children, subagents and their turns). On the ended turn's trace
+ *  and lineage; `turn_end` names the turn, its lease, the next turn, and every
+ *  lease the revoke reached. */
+export function buildTurnEnd(identity, trace, turnEnd) {
+  const lineage = identity.lineageFields
+    ? identity.lineageFields()
+    : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.turn_end",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace, spanId: newSpanId(), parentSpanId: trace?.root_span_id ?? null }),
+    ...lineage,
+    identity: identity.identityBlock(),
+    turn_end: turnEnd,
+  };
+}
+
+/** axis.model_auth_denied: a model call refused for want of the session's
+ *  token, before the inference plane read it (gateway/model_auth.js).
+ *  `model_auth` says when and why, the path, a digest of the credential sent
+ *  (never the credential), the client's user agent, the turn that stayed
+ *  current and its lease, and how many refusals since the last row were not
+ *  written. `lineage` is the session's at the refusal, which a row the rate
+ *  limit held back is written after; none until the session has a lease, as a
+ *  refused call never starts one. */
+export function buildModelAuthDenied(identity, modelAuth, lineage = null) {
+  const bound = identity.lineageBound ?? Boolean(identity.lineage?.lease_id);
+  const fields =
+    lineage ?? (!bound ? {} : identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage));
+  return {
+    event: "axis.model_auth_denied",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...fields,
+    identity: identity.identityBlock(),
+    model_auth: modelAuth,
   };
 }

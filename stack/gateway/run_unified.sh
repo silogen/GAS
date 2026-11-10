@@ -12,6 +12,7 @@
 #
 # Point Claude Code at it:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:${GATEWAY_PORT:-13400}
+#   export ANTHROPIC_AUTH_TOKEN="$GATEWAY_MCP_TOKEN"   # with GATEWAY_MODEL_AUTH=token
 #   claude -p "..." --mcp-config gateway/mcp.json --allowedTools mcp__axis__run ...
 #
 # Config (env; sensible defaults shown):
@@ -39,8 +40,9 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
-#                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off and
-#                                          GAS_LEASE_LIMITS=off; require catalog pin +
+#                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off,
+#                                          GAS_LEASE_LIMITS=off and GATEWAY_MODEL_AUTH=off;
+#                                          require catalog pin +
 #                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
 #   GAS_LEASE_LIMITS      on               each lease runs in its own cgroup with its
 #                                          envelope's limits (platforms/halo/lease-limits.yaml);
@@ -119,8 +121,17 @@
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
 #                                          mcp.json Authorization header
+#   GATEWAY_MODEL_AUTH    off (production token)  token: model calls need GATEWAY_MCP_TOKEN
+#                                          too (ANTHROPIC_AUTH_TOKEN); without it 401 and
+#                                          axis.model_auth_denied, and no turn moves
 #   GATEWAY_MCP_TOKEN_FILE -               the same token from a file (the service reads
 #                                          its systemd credential mcp-token instead)
+#   GATEWAY_SESSION_DOOR  (unset)          unix socket where the session's user starts it
+#                                          (scripts/session_door.mjs start): the kernel's
+#                                          uid for that caller is the session's user, and
+#                                          nothing runs before. GATEWAY_SESSION_DOOR_GID
+#                                          opens it to a group (0660); GAS_PEERCRED_BIN is
+#                                          the helper that reads the uid (else built with cc)
 #   GAS_LAYOUT            system           system: refuse to start unless this is the
 #                                          installed services (install_service_accounts.sh),
 #                                          so the desk user cannot change code, policies or
