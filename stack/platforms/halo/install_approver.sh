@@ -13,13 +13,17 @@
 #   /run/gas-approver/gateway.sock  group = the gateway user's group, mode 0660
 #   /run/gas-approver/admin.sock    group = gas-approvers,           mode 0660
 #   /var/log/gas-approver/decisions.jsonl  owned by gas-approver
+#   /usr/local/libexec/gas-approver/peercred  root-owned, unless GAS_PEERCRED_BIN names one
 #   systemd unit gas-approver.service
 #
 # Then start the gateway with APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock.
 # Approvers run: APPROVER_ADMIN_SOCKET=/run/gas-approver/admin.sock node stack/approver/gas-approve.mjs list
+# The kernel names each approver on the admin socket (SO_PEERCRED, through
+# the peercred helper), and nobody approves a request from their own session.
 #
 # STACK and NODE default to this checkout and the node on PATH;
-# install_service_accounts.sh sets them to the root-owned copies in /opt/gas.
+# install_service_accounts.sh sets them to the root-owned copies in /opt/gas,
+# and GAS_PEERCRED_BIN to its gas-peercred.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
@@ -46,6 +50,18 @@ if id -nG "$GW_USER" | tr ' ' '\n' | grep -qx gas-approvers; then
 fi
 
 install -d -o gas-approver -g gas-approver -m 0750 /var/log/gas-approver
+PEERCRED="${GAS_PEERCRED_BIN:-}"
+if [ -z "$PEERCRED" ]; then
+  command -v cc >/dev/null || { echo "no C compiler (cc): it builds the helper that reads who asks on the admin socket" >&2; exit 2; }
+  install -d -o root -g root -m 0755 /usr/local/libexec/gas-approver
+  # The file applier's hardening (shared/peercred.js compilePeercred).
+  cc -O2 -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie \
+    -Wl,-z,relro,-z,now -o /usr/local/libexec/gas-approver/peercred "$STACK/shared/peercred.c"
+  chown root:root /usr/local/libexec/gas-approver/peercred
+  chmod 0755 /usr/local/libexec/gas-approver/peercred
+  PEERCRED=/usr/local/libexec/gas-approver/peercred
+fi
+[ -x "$PEERCRED" ] || { echo "GAS_PEERCRED_BIN $PEERCRED is not executable" >&2; exit 2; }
 cat > /etc/systemd/system/gas-approver.service <<EOF
 [Unit]
 Description=GAS approver (held turns and commands, stop)
@@ -63,6 +79,7 @@ Environment=APPROVER_ADMIN_GID=$(getent group gas-approvers | cut -d: -f3)
 Environment=APPROVER_LOG=/var/log/gas-approver/decisions.jsonl
 Environment=APPROVER_TIMEOUT_S=${APPROVER_TIMEOUT_S:-600}
 Environment=GATEWAY_UID=$(id -u "$GW_USER")
+Environment=GAS_PEERCRED_BIN=$PEERCRED
 ExecStart=$NODE $STACK/approver/approverd.mjs
 Restart=on-failure
 NoNewPrivileges=yes

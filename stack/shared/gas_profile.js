@@ -13,6 +13,7 @@ import { defaultCatalogPath } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
+import { productionPersonReasons } from "./person_auth.js";
 import { digestFile, productionAbortIfDigestMismatch } from "./policy_digest.js";
 
 const require = createRequire(import.meta.url);
@@ -133,6 +134,7 @@ export function productionGuard(env = process.env) {
   }
   if (String(env.GAS_INGRESS || "").trim() === "off") reasons.push("GAS_INGRESS=off");
   if (String(env.GAS_LEASE_LIMITS || "").trim() === "off") reasons.push("GAS_LEASE_LIMITS=off");
+  if (String(env.GATEWAY_MODEL_AUTH || "").trim() === "off") reasons.push("GATEWAY_MODEL_AUTH=off");
   if (layoutMode(env) !== LAYOUT.system) reasons.push(`GAS_LAYOUT=${String(env.GAS_LAYOUT).trim()} (production runs the installed services)`);
 
   const live = liveJev(env);
@@ -155,6 +157,8 @@ export function productionGuard(env = process.env) {
   reasons.push(...consultReasons(env));
   // Every stdio server runs contained (shared/outside_containment.js).
   reasons.push(...productionOutsideReasons(env));
+  // A person server's token is the kernel-named user's (shared/person_auth.js).
+  reasons.push(...productionPersonReasons(env));
 
   const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
   const pin = verifyCatalogPin(catalogPath, { required: true });

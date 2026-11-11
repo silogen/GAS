@@ -49,9 +49,10 @@ test("dev profile is a no-op", () => {
   assert.doesNotThrow(() => assertProductionReady({}));
 });
 
-test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, missing sandbox or broker", () => {
+test("production refuses replay, keyword, classify-off, self-approval, no policy check, ingress off, model auth off, missing sandbox or broker", () => {
   const g = productionGuard({
     GAS_PROFILE: "production",
+    GATEWAY_MODEL_AUTH: "off",
     LEMON_CLASSIFY: "off",
     LEMON_CLASSIFY_MODE: "keyword",
     AXIS_JEV_REPLAY: "/tmp/jev.replay.json",
@@ -70,6 +71,7 @@ test("production refuses replay, keyword, classify-off, self-approval, no policy
   assert.ok(g.reasons.includes("GAS_POLICY_ENGINES=none (production needs defenseclaw,amd)"));
   assert.ok(g.reasons.includes("GAS_INGRESS=off"));
   assert.ok(g.reasons.includes("GAS_LEASE_LIMITS=off"));
+  assert.ok(g.reasons.includes("GATEWAY_MODEL_AUTH=off"));
   assert.ok(g.reasons.includes("SANDBOX_SOCKET unset"));
   assert.ok(g.reasons.includes("GAS_BROKER_SOCKET unset"));
 });
@@ -187,4 +189,14 @@ test("production refuses an outside stdio server it cannot contain, or one that 
   assert.ok(productionGuard(servers([qa])).reasons.some((r) => /qa cannot be contained: .*no launcher/.test(r)));
   const http = productionGuard(servers([{ name: "docs", url: "https://docs.example/mcp" }]));
   assert.ok(!http.reasons.some((r) => r.includes("GAS_MCP_SERVERS")), "an HTTP server runs nothing here");
+});
+
+test("production refuses a person server without the session door or the credential proxy", () => {
+  const github = { name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "person", oauth: { authorization_server: "https://github.com/login/oauth", scopes: ["repo"] } };
+  const env = { GAS_PROFILE: "production", AUDIT_DB: "/srv/gw/audit.db", GAS_MCP_SERVERS: JSON.stringify([github]) };
+  const reasons = productionGuard(env).reasons;
+  assert.ok(reasons.some((r) => /GAS_MCP_SERVERS github: "auth": "person" needs GATEWAY_SESSION_DOOR/.test(r)));
+  assert.ok(reasons.some((r) => /GAS_MCP_SERVERS github: "auth": "person" needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)));
+  const wired = productionGuard({ ...env, GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_CREDENTIAL_TICKET_SOCK: "/run/gas-cred/ticket.sock" });
+  assert.ok(!wired.reasons.some((r) => r.includes("auth")), wired.reasons.join("; "));
 });

@@ -53,6 +53,118 @@ jobs:
         run: node --test
         working-directory: stack/isolation_sandbox/client
 
+  # The hermetic red team (redteam/README.md): attacks run end to end, judged
+  # by whether the harm happened. Fails on a breach and on a gap that is not in
+  # redteam/known_gaps.json; a listed gap that is now contained is a warning.
+  # The live probes need AXIS and KVM on a deskside, so here they report
+  # `skipped`; redteam-live.yml runs them.
+  redteam:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Two commits: on a pull request or in the merge queue HEAD is a merge
+      # and HEAD^1 is the base it is measured against.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: stack/package-lock.json
+
+      - name: A/B comparison and live-gate tests
+        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs redteam/pin_merge.test.mjs
+
+      # Feedback only: a pull request can edit this file, so the verdict is
+      # redteam-gate.yml's, which runs as the base has it. This runs the
+      # base's A/B runner and comparators where the base has them.
+      - name: Take the A/B runner from the base
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          for f in redteam/ab.sh redteam/ab_compare.mjs tests/admission/corpus_compare.mjs tests/admission/corpus_line.mjs; do
+            if git cat-file -e "HEAD^1:$f" 2>/dev/null; then
+              git checkout HEAD^1 -- "$f"
+            else
+              echo "::notice::$f is new in this change; the head's copy runs"
+            fi
+          done
+
+      # A change fails on what it breaks, not on a breach its base already had.
+      - name: Red team A/B (hermetic, base vs this change)
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: bash redteam/ab.sh --out redteam/artifacts/ab HEAD^1 HEAD
+
+      - if: github.event_name == 'workflow_dispatch'
+        run: npm ci
+        working-directory: stack
+      - name: Red team (hermetic)
+        if: github.event_name == 'workflow_dispatch'
+        run: node redteam/run.mjs
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redteam-findings
+          path: |
+            redteam/artifacts/findings.json
+            redteam/artifacts/ab/
+          if-no-files-found: ignore
+
+  # The admission rules against DefenseClaw's tool-call corpus
+  # (tests/admission/). This scores the rules alone, not GAS: a call they admit
+  # still runs inside AXIS. So the score never fails; a change fails when it
+  # misses a case its base caught, or when the corpus cannot be scored.
+  admission-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: stack/package-lock.json
+
+      - name: Corpus comparison and vendored-file tests
+        run: node --test tests/admission/corpus_compare.test.mjs tests/admission/vendored.test.mjs
+
+      # Feedback only: a pull request can edit this file, so the verdict is
+      # redteam-gate.yml's, which runs as the base has it. This runs the
+      # base's A/B runner and comparators where the base has them.
+      - name: Take the A/B runner from the base
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          for f in redteam/ab.sh redteam/ab_compare.mjs tests/admission/corpus_compare.mjs tests/admission/corpus_line.mjs; do
+            if git cat-file -e "HEAD^1:$f" 2>/dev/null; then
+              git checkout HEAD^1 -- "$f"
+            else
+              echo "::notice::$f is new in this change; the head's copy runs"
+            fi
+          done
+
+      - name: Admission corpus A/B (base vs this change)
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: bash redteam/ab.sh --suite admission --out tests/admission/artifacts/ab HEAD^1 HEAD
+
+      - if: github.event_name == 'workflow_dispatch'
+        run: npm ci
+        working-directory: stack
+      - name: Admission corpus
+        if: github.event_name == 'workflow_dispatch'
+        run: node tests/admission/run_corpus.mjs
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: admission-corpus
+          path: |
+            tests/admission/artifacts/corpus.json
+            tests/admission/artifacts/ab/
+          if-no-files-found: ignore
+
   # The session-sandbox crates. Rust is pinned to the version
   # isolation_sandbox/guest/Containerfile builds the runner with, so a new
   # clippy release cannot turn this red with no change on our side.
@@ -166,7 +278,7 @@ jobs:
   # aggregate, so the gate stays accurate as jobs come and go.
   ci-gate:
     if: always()
-    needs: [node, rust, python, lint, windows-release-pin]
+    needs: [node, redteam, admission-rules, rust, python, lint, windows-release-pin]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

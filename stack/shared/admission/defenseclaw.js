@@ -20,7 +20,10 @@
 // the generic /api/v1/inspect/tool is not, and there ordinary sensitive reads
 // stay advisory. So the default route is the PreToolUse one, under the
 // harness's tool_use_id when there is one. `route: "inspect"` keeps the
-// generic route.
+// generic route. A call to one of the gateway's file tools is presented as
+// the Claude Code tool it stands for (Read, Write, Edit, Glob or Grep), with
+// its arguments in that tool's shape, so DefenseClaw's rules for those tools
+// judge the path and the content rather than a shell string.
 //
 // `route: "agent-gateway"` is DefenseClaw 1.0.6's route for gateways that run
 // agents through their own tools (connectors.agent_gateway, off by default):
@@ -92,6 +95,9 @@ const ROUTE_PATH = {
   inspect: "/api/v1/inspect/tool",
   "agent-gateway": "/api/v1/agent-gateway/hook",
 };
+
+/** Claude Code's file tools, which the gateway's file tools stand for. */
+const FILE_TOOLS = new Set(["Read", "Write", "Edit", "Glob", "Grep"]);
 
 const ANSWER_WITHIN_HEADER = "x-defenseclaw-hook-answer-within-ms";
 
@@ -396,10 +402,12 @@ export class DefenseClawAdmission {
   async close() {}
 
   #requestBody(call) {
-    const command = typeof call?.command === "string" ? call.command : "";
     const session = call?.identity?.session;
+    const file = FILE_TOOLS.has(call?.tool) && call.input !== null && typeof call.input === "object";
+    const tool = file ? call.tool : "Bash";
+    const input = file ? call.input : { command: typeof call?.command === "string" ? call.command : "" };
     if (this.#route === "inspect") {
-      const body = { tool: "Bash", args: { command } };
+      const body = { tool, args: input };
       if (session) body.session_id = session;
       return body;
     }
@@ -409,7 +417,7 @@ export class DefenseClawAdmission {
         event: "pre_tool",
         session_id: session || `axis-${randomUUID()}`,
         tool_use_id: call?.toolUseId || `axis-${randomUUID()}`,
-        tool: { name: "run", kind: "shell", input: { command } },
+        tool: { name: "run", kind: "shell", input: { command: typeof call?.command === "string" ? call.command : "" } },
       };
       if (call?.cwd) body.cwd = call.cwd;
       const person = actingFor(call?.identity);
@@ -420,8 +428,8 @@ export class DefenseClawAdmission {
     }
     const body = {
       hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      tool_input: { command },
+      tool_name: tool,
+      tool_input: input,
       tool_use_id: call?.toolUseId || `axis-${randomUUID()}`,
     };
     if (session) body.session_id = session;
@@ -434,10 +442,11 @@ export class DefenseClawAdmission {
   }
 
   /** A lifecycle event's body. A run is presented as Claude Code's Bash tool,
-   *  as evaluate() presents it, so DefenseClaw pairs the two by tool_use_id.
-   *  `root` is the work's root lease, `parent` the session that started a
-   *  subagent's session; `trace` goes in the traceparent header. */
-  #hookBody(event, { session = null, root = null, parent = null, toolUseId = null, command = "", cwd = null, prompt = "", toolResponse, error } = {}) {
+   *  and a file tool call as the Claude Code tool it stands for with its
+   *  arguments, as evaluate() presents them, so DefenseClaw pairs the two by
+   *  tool_use_id. `root` is the work's root lease, `parent` the session that
+   *  started a subagent's session; `trace` goes in the traceparent header. */
+  #hookBody(event, { session = null, root = null, parent = null, toolUseId = null, command = "", tool = null, input = null, cwd = null, prompt = "", toolResponse, error } = {}) {
     const body = { hook_event_name: event };
     if (session) body.session_id = session;
     if (root) body.root_session_id = String(root);
@@ -445,8 +454,9 @@ export class DefenseClawAdmission {
     if (cwd) body.cwd = cwd;
     if (event === "UserPromptSubmit") body.prompt = String(prompt ?? "");
     if (TOOL_EVENTS.has(event)) {
-      body.tool_name = "Bash";
-      body.tool_input = { command: String(command ?? "") };
+      const file = FILE_TOOLS.has(tool) && input !== null && typeof input === "object";
+      body.tool_name = file ? tool : "Bash";
+      body.tool_input = file ? input : { command: String(command ?? "") };
       body.tool_use_id = toolUseId || `axis-${randomUUID()}`;
       if (toolResponse !== undefined) body.tool_response = toolResponse;
       if (error) body.error = String(error);

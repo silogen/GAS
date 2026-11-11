@@ -267,6 +267,32 @@ test("sandbox: after an approval, the next session resumes the work from the app
   }
 });
 
+test("sandbox: a call that names its turn's own authority acts on the turn's workspace and returns its output; another row's binds its child", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build and the tests, then read the logs"));
+    const wrote = await gw.runTool("write notes.txt hello from the turn");
+    const turnLease = wrote.event.lease_id;
+    const minted = Object.fromEntries((gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => [a.label, a]));
+    assert.ok(minted.Testing && minted.Investigation, "the turn's own row and a sibling are minted beside the turn lease");
+    assert.notEqual(minted.Testing.lease_id, turnLease);
+
+    const own = await gw.runTool("read notes.txt", undefined, null, minted.Testing.role_id);
+    assert.deepEqual([own.event.lease_id, own.result.stdout], [turnLease, "hello from the turn\n"]);
+    assert.match(own.mcpText, /hello from the turn/);
+
+    const sibling = await gw.runTool("read notes.txt", undefined, null, minted.Investigation.role_id);
+    assert.equal(sibling.event.lease_id, minted.Investigation.lease_id);
+    assert.match(sibling.mcpText, /\[stdout_sha256 [0-9a-f]{64}\]/, "a sibling's call returns hashes");
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
 test("sandbox: an idle sandbox is synced back and destroyed before the helper could reap it", async () => {
   const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", SANDBOX_IDLE_CLOSE_MS: "60" });
   const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);

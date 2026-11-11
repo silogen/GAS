@@ -139,6 +139,32 @@ test("omitted claim with fallbackLease binds the turn envelope, not Investigatio
   assert.equal(out.mismatch.reason, AUTHORITY_MISMATCH_REASON.omitted);
 });
 
+test("a claim for the turn's own row acts on the turn lease; another minted row keeps its child; a held row keeps its mismatch", async () => {
+  const { catalog, catalogAdmit } = await fixtures();
+  const leaseGet = leases(LEASE_STATE.ACTIVE, LEASE_STATE.ACTIVE);
+  const turn = { lease_id: "TURN-1", envelope: "ExecuteLocal", parent_lease_id: "L101", campaign_id: "L101", lease_epoch: 1, label: "Testing" };
+  const own = resolveRunAuthority({ claimedRaw: 1, catalog, catalogAdmit, leaseGet, fallbackLease: turn });
+  assert.deepEqual([own.bind, own.derived_lease_id, own.lease.lease_id, own.mismatch, own.reason], [true, "TURN-1", "TURN-1", null, "turn_row"]);
+  const sibling = resolveRunAuthority({ claimedRaw: 0, catalog, catalogAdmit, leaseGet, fallbackLease: turn });
+  assert.deepEqual([sibling.derived_lease_id, sibling.reason], ["L102", "catalog_allow"]);
+  const held = resolveRunAuthority({ claimedRaw: 2, catalog, catalogAdmit, leaseGet, fallbackLease: { ...turn, label: "Remediation" } });
+  assert.deepEqual([held.derived_lease_id, held.mismatch.reason], ["TURN-1", AUTHORITY_MISMATCH_REASON.catalog_require_approval]);
+  const unlabelled = resolveRunAuthority({ claimedRaw: 1, catalog, catalogAdmit, leaseGet, fallbackLease: { ...turn, label: undefined } });
+  assert.deepEqual([unlabelled.derived_lease_id, unlabelled.reason], ["L103", "catalog_allow"]);
+  const revoked = resolveRunAuthority({
+    claimedRaw: 1,
+    catalog,
+    catalogAdmit,
+    leaseGet: leases(LEASE_STATE.ACTIVE, LEASE_STATE.DRAINING),
+    fallbackLease: turn,
+  });
+  assert.deepEqual(
+    [revoked.derived_lease_id, revoked.reason, revoked.lease.state],
+    ["L103", "catalog_allow", LEASE_STATE.DRAINING],
+    "a revoked child of the turn's row is not redirected onto the turn lease",
+  );
+});
+
 test("no catalog session does not emit a mismatch and does not bind", async () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
   const out = resolveRunAuthority({

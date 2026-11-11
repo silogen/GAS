@@ -38,7 +38,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, signinRequired = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -58,6 +58,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null } = {}) {
     lookupAccount,
     ownUid,
     env,
+    ...(signinRequired ? { signinRequired } : {}),
   });
   await door.listen();
   try {
@@ -112,6 +113,20 @@ test("the first caller owns the session; the same uid gets it again; another uid
     assert.equal(r.body.started, true);
     assert.deepEqual(r.body.you, { uid: 1002, user: "bob" });
   });
+});
+
+test("both answers list the outside servers the session goes without until its user signs in, and what they run to sign in", async () => {
+  let needed = [];
+  await withDoor(
+    async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+      assert.equal((await ask(true)).body.signin_required, undefined, "with none, the answer leaves it out");
+      needed = [{ server: "github", command: "/opt/gas/bin/node /opt/gas/stack/scripts/gas_signin.mjs github" }];
+      assert.deepEqual((await ask(true)).body.signin_required, needed);
+      assert.deepEqual((await ask(false)).body.signin_required, needed);
+    },
+    { signinRequired: () => needed },
+  );
 });
 
 test("root, the gateway's own account, an unknown uid, an unreadable peer and anyone but AXIS_USER are refused, and bind nothing", async () => {

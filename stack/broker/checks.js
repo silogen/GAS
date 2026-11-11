@@ -224,6 +224,26 @@ export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { n
 }
 
 /**
+ * The credential proxy's question before it hands a session a person's token
+ * for an outside MCP server (shared/person_signin.js): the lease is a
+ * work-root, it is ACTIVE, and the kernel named its owner at a session door
+ * (principal_source kernel). The answer is that owner's uid; the proxy gives
+ * out only that uid's token. A root carries no session, so which session
+ * presents it is the gateway's word, as the uid it records is.
+ */
+export function checkPersonLease(sink, { lease_id } = {}) {
+  const lid = safeLeaseId(lease_id);
+  if (!lid) return refuse("invalid_lease");
+  const live = liveLease(sink, lid);
+  if (!live.ok) return refuse(live.reason);
+  if (live.row.parent_lease_id) return refuse("not_a_root");
+  if (live.row.principal_source !== "kernel" || !Number.isInteger(live.row.principal_uid)) {
+    return refuse("owner_not_kernel_named");
+  }
+  return { ok: true, reason: null, uid: live.row.principal_uid };
+}
+
+/**
  * The file hop's question before it writes: a file grant for exactly this
  * slot, path and from -> to, with its publish and writer leases ACTIVE.
  * An apply also needs it unspent and unexpired; a resolve finishes an apply
