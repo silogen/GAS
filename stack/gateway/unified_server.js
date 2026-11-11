@@ -169,7 +169,10 @@ function approvedDecisions(decisions) {
  * `sessionDoor` the session door's kernel and user database (readPeer,
  * lookupAccount, ownUid; session_door.js). `inheritedTaint` (a taint summary
  * and the delegating session) starts a subagent's gateway tainted, as the
- * session that delegated to it is.
+ * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
+ * user the kernel named for the delegating session, and that session) starts
+ * a subagent's gateway as that user, so it acts as the uid its lease names;
+ * it is never read from env.
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -179,6 +182,7 @@ export function createUnifiedGateway({
   leaseCgroups = null,
   sessionDoor = {},
   inheritedTaint = null,
+  kernelUser = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -205,6 +209,7 @@ export function createUnifiedGateway({
   cfg.fileTools = fileToolsOn(env);
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
+  if (kernelUser) identity.bindKernelUser(kernelUser);
   // The agent and conversation every row of this session names (shared/agent_id.js).
   const sessionIds = sessionHarness({ env, auditDb: env.AUDIT_DB, user: identity.user });
   if (inheritedTaint) {
@@ -393,6 +398,7 @@ export function createUnifiedGateway({
     if (!sessionStart) {
       sessionStart = (async () => {
         if (door) await door.bound;
+        startOutside();
         const gating_attested = gatingAttestedFromEnv(env);
         const chokepoint = resolveChokepoint(env);
         const extra = {};
@@ -401,6 +407,7 @@ export function createUnifiedGateway({
         const limitsDigest = leaseLimitsDigest(env);
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         if (door) extra.session_door = { pid: door.startedBy().pid };
+        else if (kernelUser) extra.session_door = { session: kernelUser.session };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
         if (s && !s.ok) {
@@ -989,6 +996,7 @@ export function createUnifiedGateway({
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
+  if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
 
   const doorConfig = sessionDoorFromEnv(env);
   if (doorConfig) {
@@ -1070,12 +1078,23 @@ export function createUnifiedGateway({
     signinCommand: (server) => signinCommandFor(server, env),
   });
   const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));
-  const outsideReady = outsideServers.length
-    ? outside
-        .start()
-        .then(trustOutside)
-        .catch((e) => log("outside MCP servers:", e.message || e))
-    : Promise.resolve();
+  // With a session door they start once its user is bound there (ensureSession):
+  // none is launched or connected to, and no tool list is screened or recorded,
+  // before someone the kernel named has started the session. close() waits for
+  // a start under way and starts none after it.
+  let outsideStart = null;
+  let outsideClosed = false;
+  function startOutside() {
+    outsideStart ??=
+      outsideClosed || !outsideServers.length
+        ? Promise.resolve()
+        : outside
+            .start()
+            .then(trustOutside)
+            .catch((e) => log("outside MCP servers:", e.message || e));
+    return outsideStart;
+  }
+  if (!door) startOutside();
   // /mcp waits for the person servers' connect as for the others'.
   let personReady = Promise.resolve();
   let personAttempt = null;
@@ -1492,6 +1511,7 @@ export function createUnifiedGateway({
         approvals: null,
         leaseCgroups: subagentCgroups(),
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
+        kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });
       await new Promise((ok, fail) => {
         sub.httpServer.once("error", fail);
@@ -1803,7 +1823,7 @@ export function createUnifiedGateway({
         const chunks = [];
         for await (const c of req) chunks.push(c);
         const bodyBuf = Buffer.concat(chunks);
-        await outsideReady;
+        await startOutside();
         await personReady;
         const mcp = makeMcpServer(channelLeaseId);
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -1877,6 +1897,8 @@ export function createUnifiedGateway({
     leaseServers.length = 0;
     deviceSampler.stop();
     approver?.close();
+    outsideClosed = true;
+    await outsideStart;
     await outside.close();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
@@ -1904,7 +1926,7 @@ export function createUnifiedGateway({
     delegate: delegateTask,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
-    outsideReady: () => outsideReady,
+    outsideReady: () => outsideStart ?? Promise.resolve(),
     personReady: () => personReady,
   };
 }
