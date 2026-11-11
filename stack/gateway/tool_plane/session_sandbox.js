@@ -349,7 +349,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth, harness = true }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -357,7 +357,9 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
   if (!profile.hostFallback && !env.SANDBOX_SOCKET) {
     log("SANDBOX_PROFILE=high_assurance without SANDBOX_SOCKET: every run is refused");
   }
-  const harnessInVm = envFlagOn(env.HARNESS_IN_VM);
+  // harness: false for a session that only runs calls (the start gate's
+  // policy probe), whatever HARNESS_IN_VM says; it has no receipt for one.
+  const harnessInVm = harness && envFlagOn(env.HARNESS_IN_VM);
   const executor = env.SANDBOX_SOCKET
     ? new SessionSandboxExecutor({
         socketPath: env.SANDBOX_SOCKET,

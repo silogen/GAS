@@ -854,6 +854,15 @@ test("with model auth the harness in the VM presents the session's token, the ga
   assert.equal(executor.harnessLaunch.env.ANTHROPIC_API_KEY, "session-tok");
 });
 
+test("harness: false (the start gate's policy probe) starts no harness, whatever HARNESS_IN_VM says", () => {
+  const env = { SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", HARNESS_IN_VM: "1", HARNESS_ARGV: JSON.stringify(["/harness/bin/claude"]) };
+  const log = () => {};
+  assert.equal(sessionSandboxFromEnv(env, { sessionId: "s", stateRoot: stateRoot(), log }).executor.harnessInVm, true);
+  const { executor } = sessionSandboxFromEnv(env, { sessionId: "p", stateRoot: stateRoot(), log, harness: false });
+  assert.equal(executor.harnessInVm, false);
+  assert.equal(executor.harnessLaunch, null);
+});
+
 test("profiles: standard falls back to host AXIS, high_assurance never does", async () => {
   assert.deepEqual(sandboxProfile({}, "linux"), { name: "standard", requireAssurance: null, hostFallback: true });
   assert.equal(sandboxProfile({ SANDBOX_PROFILE: "typo" }, "linux").name, "high_assurance");
