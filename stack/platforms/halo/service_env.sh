@@ -8,8 +8,7 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, APPROVERS and EXTRA_ENV, and its
-# uid_of and gid_of.
+# CRED_PORT, PERSON, HARNESS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
 
 # A --env setting the broker enforces from its own environment: it goes to
 # broker.env as well as gateway.env, or the broker would keep its default.
@@ -24,7 +23,7 @@ broker_owned(){
 # --profile chooses GAS_PROFILE. A later --env line would override it, and
 # productionGuard would then treat the file as non-production and skip every
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
-# --harness chooses HARNESS_IN_VM and HARNESS_ARGV the same way.
+# --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read.
 reserved_env(){
   case "${1%%=*}" in
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
@@ -82,16 +81,8 @@ gateway_env(){
   echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
   echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
   echo "SANDBOX_PROFILE=high_assurance"
-  # --harness host: Claude Code runs on the host, its tools in the session
-  # microVM. --harness vm: the VM starts HARNESS_ARGV, in single quotes because
-  # systemd reads double quotes anywhere in a value as quoting.
-  case "$HARNESS" in
-    host) echo "HARNESS_IN_VM=0" ;;
-    vm)
-      echo "HARNESS_IN_VM=1"
-      echo "HARNESS_ARGV='$HARNESS_ARGV'"
-      ;;
-  esac
+  # --harness host: Claude Code runs on the host, its tools in the session microVM.
+  [ "$HARNESS" != host ] || echo "HARNESS_IN_VM=0"
   if [ "$NO_DC" = 0 ]; then
     echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$token"

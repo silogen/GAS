@@ -18,12 +18,10 @@ if (!file) {
   console.error("usage: harness_env_check.mjs <env file>");
   process.exit(2);
 }
-// systemd takes a value in single quotes literally; the installer writes
-// HARNESS_ARGV, a JSON array, that way.
 const env = {};
 for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
   const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-  if (m) env[m[1]] = /^'[^']*'$/.test(m[2]) ? m[2].slice(1, -1) : m[2];
+  if (m) env[m[1]] = m[2];
 }
 const reasons = harnessStartReasons(env);
 for (const r of reasons) console.log(r);

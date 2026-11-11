@@ -35,13 +35,13 @@ const envOf = (text) =>
   );
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)}
+HARNESS=${q(harness)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -224,8 +224,6 @@ function harnessCheck(text) {
   }
 }
 
-const CLAUDE = JSON.stringify(["/harness/bin/claude", "-p", "say \"hi\"", "--bare"]);
-
 test("--harness host keeps the harness on the host, and the gateway starts", { skip }, () => {
   for (const profile of ["production", "dev"]) {
     const { gateway, gatewayText } = generated({ profile, harness: "host" });
@@ -235,16 +233,6 @@ test("--harness host keeps the harness on the host, and the gateway starts", { s
   }
 });
 
-test("--harness vm writes the argv as systemd reads it back, and the gateway starts", { skip }, () => {
-  const { gateway, gatewayText } = generated({ harness: "vm", harnessArgv: CLAUDE });
-  assert.equal(gateway.HARNESS_IN_VM, "1");
-  assert.equal(gateway.HARNESS_ARGV, `'${CLAUDE}'`, "single quotes: systemd reads double quotes anywhere as quoting");
-  assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
-  const bad = harnessCheck(generated({ harness: "vm", harnessArgv: '"/harness/bin/claude"' }).gatewayText);
-  assert.equal(bad.code, 1);
-  assert.deepEqual(bad.reasons, ["HARNESS_ARGV must be a JSON array of strings"]);
-});
-
 test("a gateway.env without a harness mode is refused for the missing HARNESS_ARGV, as the gateway refuses it (#107)", { skip }, () => {
   const old = generated({ harness: "" });
   assert.equal(old.gateway.HARNESS_IN_VM, undefined);
@@ -252,10 +240,10 @@ test("a gateway.env without a harness mode is refused for the missing HARNESS_AR
 });
 
 test("--env cannot set HARNESS_IN_VM or HARNESS_ARGV; only --harness chooses them", { skip }, () => {
-  const { gateway } = generated({ harness: "host", extra: ["HARNESS_IN_VM=1", `HARNESS_ARGV=${CLAUDE}`, "GAS_HARNESS_TOOLS=none"] });
+  const argv = JSON.stringify(["/harness/bin/claude", "-p", "hi"]);
+  const { gateway, gatewayText } = generated({ harness: "host", extra: ["HARNESS_IN_VM=1", `HARNESS_ARGV=${argv}`, "GAS_HARNESS_TOOLS=none"] });
   assert.equal(gateway.HARNESS_IN_VM, "0");
   assert.equal(gateway.HARNESS_ARGV, undefined);
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
-  const channelOff = generated({ harness: "vm", harnessArgv: CLAUDE, extra: ["GATEWAY_CHANNEL=0"] });
-  assert.deepEqual(harnessCheck(channelOff.gatewayText).reasons, ["HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1"]);
+  assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
 });

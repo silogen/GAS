@@ -225,15 +225,15 @@ DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 defaults instead, for a test install. A service that does not get ready fails
 the install, after its status and log.
 
-`--harness` says where the harness runs, and the installer has no default for
-it. `host` runs Claude Code on the desk as `--desk-user`, its tool calls in the
-session microVM (`HARNESS_IN_VM=0`). `vm` has the session microVM start the
-harness itself, as uid 10000: `--harness-argv` is that command, a JSON array
-of strings (`axis_guest_claude_argv` in `scripts/tool_gating.env.sh` prints
-Claude's), written to `gateway.env` as `HARNESS_ARGV` (`HARNESS_IN_VM=1`).
-Whatever `--profile`, the installer asks the gateway's own start-up check
-about it first, and `--env` cannot set either variable. A re-run without
-`--harness` keeps the mode the last install wrote.
+`--harness` says where the harness runs. Its default, `vm`, has the session
+microVM start the harness, and the installed services cannot run that yet:
+the sandbox helper, as `gas-sandbox`, cannot reach the gateway's channel
+socket, and in that mode the gateway binds no TCP port. So the installer
+refuses it, and `--harness host` is the mode to install: Claude Code runs on
+the desk as `--desk-user`, its tool calls in the session microVM
+(`HARNESS_IN_VM=0`). A re-run keeps `host`. Whatever `--profile`, the
+installer asks the gateway's own start-up check about the harness settings
+first, and `--env` cannot set `HARNESS_IN_VM` or `HARNESS_ARGV`.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
