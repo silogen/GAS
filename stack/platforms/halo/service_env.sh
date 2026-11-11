@@ -8,7 +8,7 @@
 # Sourced by the installer (and by shared/service_env.test.js); it only
 # prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
-# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, AUTHORITY_MANIFEST,
+# CRED_PORT, PERSON, HARNESS, HARNESS_ARGV, LOCAL_MODEL, AUTHORITY_MANIFEST,
 # AUTHORITY_ANCHORS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
@@ -68,6 +68,15 @@ harness_argv_refusal(){
     *"'"*) echo "--harness-argv: no single quotes (write one inside a JSON string as \\u0027)" ;;
     *$'\n'*|*$'\r'*) echo "--harness-argv: one line, no newlines" ;;
   esac
+}
+
+# The value the last --env $1=... gives, or nothing.
+extra_env_value(){
+  local kv v=""
+  for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+    if [ "${kv%%=*}" = "$1" ]; then v="${kv#*=}"; fi
+  done
+  printf '%s' "$v"
 }
 
 # The broker runs the production profile whatever --profile says: it is the
@@ -159,6 +168,12 @@ gateway_env(){
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
   [ "${PERSON:-0}" = 0 ] || echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"
+  # Claude Code asks for claude-*, and Lemonade answers 404 for a model it does
+  # not serve: the gateway sends its local calls as LOCAL_MODEL, in Lemonade's
+  # OpenAI form. --env LEMON_TRANSLATE_LOCAL=0 for an Anthropic-native
+  # LEMON_UPSTREAM, --env LEMON_MODEL for another model; a later line wins.
+  echo "LEMON_TRANSLATE_LOCAL=1"
+  [ -z "${LOCAL_MODEL:-}" ] || echo "LEMON_MODEL=$LOCAL_MODEL"
   echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
@@ -170,7 +185,7 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
     AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
@@ -201,6 +216,13 @@ kept_env(){
             || (!marked && k == "GAS_MCP_SERVERS" && last[k] != k "=" servers)) print last[k]
       }
     }' "$1"
+}
+
+# The model Lemonade at $1 has loaded, from its /api/v1/health, or nothing.
+lemonade_loaded_model(){
+  curl -sf -m 3 "$1/api/v1/health" 2>/dev/null \
+    | "$NODE" -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).model_loaded||""))}catch{}})' 2>/dev/null \
+    || true
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

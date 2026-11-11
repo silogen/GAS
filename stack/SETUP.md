@@ -350,6 +350,13 @@ then the copies `/opt/gas` already has; the plan's `microVM` and `DefenseClaw`
 lines name the one it took. Run `install_microvm.sh` first if the new commit
 needs new microVM artifacts.
 
+Claude Code asks for `claude-*` models, which Lemonade does not serve, so the
+installed gateway sends its local model calls to Lemonade as one Lemonade
+model (`LEMON_TRANSLATE_LOCAL=1`): `--env LEMON_MODEL=<id>` if given, else the
+selector model, else the model Lemonade has loaded when the installer runs.
+The installer prints which. `--env LEMON_TRANSLATE_LOCAL=0` forwards the calls
+as the harness names them, for an upstream that serves those names.
+
 `--harness` says where the harness runs. Its default, `vm`, has the session
 microVM start the harness as uid 10000 once the desk user starts the session:
 the command `--harness-argv` names, a JSON array of strings. For Claude Code,
