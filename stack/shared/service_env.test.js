@@ -28,13 +28,13 @@ const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", localModel = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", harnessArgvDefault = 0, localModel = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} LOCAL_MODEL=${q(localModel)}
+HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} HARNESS_ARGV_DEFAULT=${harnessArgvDefault} LOCAL_MODEL=${q(localModel)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -391,6 +391,76 @@ test("--harness vm: the gateway serves its channel to gas-channel-socket, and HA
     assert.equal(gateway.HARNESS_ARGV, GUEST_ARGV);
     assert.deepEqual(JSON.parse(gateway.HARNESS_ARGV)[2], 'Say "PONG" \\ then stop.');
     assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] }, profile);
+  }
+});
+
+const STACK = fileURLToPath(new URL("..", import.meta.url));
+const DEFAULT_PROMPT = "List the tools you have in this session, then stop.";
+const MARK = "# HARNESS_ARGV: the installer default";
+
+/** default_harness_argv's text under these --env settings and this environment. */
+function defaultArgvText(extra = [], env = {}) {
+  const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); default_harness_argv ${q(STACK)}`], {
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+const defaultArgv = (extra, env) => JSON.parse(defaultArgvText(extra, env));
+const flag = (argv, name) => argv[argv.indexOf(name) + 1].split(",");
+
+test("without --harness-argv, --harness vm starts Claude Code from the harness drive with one prompt and GAS's tool lists", { skip }, () => {
+  const argv = defaultArgv();
+  assert.deepEqual(argv.slice(0, 3), ["/harness/bin/claude", "-p", DEFAULT_PROMPT]);
+  assert.equal(argv[argv.indexOf("--mcp-config") + 1], "/home/harness/.mcp.json");
+  assert.ok(flag(argv, "--allowedTools").includes("mcp__axis__run"));
+  assert.ok(flag(argv, "--allowedTools").includes("mcp__axis__read"), "the gateway's file tools, on by default");
+  assert.ok(!flag(argv, "--allowedTools").includes("mcp__axis__delegate"));
+  for (const t of ["Bash", "Read", "Write", "Task", "WebFetch"]) assert.ok(flag(argv, "--disallowedTools").includes(t), t);
+  assert.ok(!flag(defaultArgv(["GAS_FILE_TOOLS=off"]), "--allowedTools").includes("mcp__axis__read"), "--env GAS_FILE_TOOLS=off: as the gateway serves");
+  assert.ok(flag(defaultArgv(["GAS_DELEGATE=on"]), "--allowedTools").includes("mcp__axis__delegate"), "--env GAS_DELEGATE=on");
+  assert.deepEqual(defaultArgv([], { AXIS_ALLOWED_TOOLS: "Bash", AXIS_DISALLOWED_TOOLS: "" }), argv, "the installer's own environment does not choose the tools");
+
+  const text = defaultArgvText();
+  const r = spawnSync("bash", ["-c", `. ${q(SERVICE_ENV)}; harness_argv_refusal "$1"`, "_", text], { encoding: "utf8" });
+  assert.equal(r.stdout.trim(), "", "written single-quoted as it stands");
+  const { gateway, gatewayText } = generated({ harness: "vm", harnessArgv: text, harnessArgvDefault: 1 });
+  assert.equal(gateway.HARNESS_ARGV, text);
+  assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
+  assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
+  assert.ok(!generated({ harness: "vm", harnessArgv: text }).gatewayText.includes(MARK), "an argv someone named is not marked");
+});
+
+test("choose_harness_argv: --harness-argv, else the last install's own argv, else the default, which a re-run makes again", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-argv-"));
+  try {
+    const file = join(dir, "gateway.env");
+    const choose = (given) => {
+      const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(); HARNESS_ARGV=${q(given)}; choose_harness_argv ${q(STACK)} ${q(file)}; printf '%s\\n%s' "$HARNESS_ARGV_DEFAULT" "$HARNESS_ARGV"`], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      const [isDefault, argv] = r.stdout.split("\n");
+      return { isDefault, argv };
+    };
+    const dflt = defaultArgvText();
+    const named = JSON.stringify(["/harness/bin/node", "-e", "1"]);
+
+    assert.deepEqual(choose(named), { isDefault: "0", argv: named }, "no gateway.env: --harness-argv");
+    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt }, "no gateway.env, no --harness-argv: the default");
+
+    writeFileSync(file, generated({ harness: "vm", harnessArgv: named }).gatewayText);
+    assert.deepEqual(choose(""), { isDefault: "0", argv: named }, "a re-run keeps the argv the last install was given");
+    const other = JSON.stringify(["/harness/bin/claude", "-p", "x"]);
+    assert.deepEqual(choose(other), { isDefault: "0", argv: other }, "--harness-argv replaces it");
+
+    const older = JSON.stringify(["/harness/bin/claude", "-p", "an older default"]);
+    writeFileSync(file, generated({ harness: "vm", harnessArgv: older, harnessArgvDefault: 1 }).gatewayText);
+    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt }, "a default the last install wrote becomes today's default");
+
+    writeFileSync(file, generated({ harness: "host" }).gatewayText);
+    assert.deepEqual(choose(""), { isDefault: "1", argv: dflt }, "from host to vm: the default");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
