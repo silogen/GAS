@@ -28,13 +28,29 @@ test("parseLabels reads the JSON object out of fences or prose", () => {
 });
 
 function fakeLaya(top, calls = []) {
-  return async ({ state, rule }) => {
+  return async ({ catalog: scored, state, rule }) => {
     calls.push({ state, rule });
     if (top instanceof Error) throw top;
     const questions = { other: { noul: 0.1 } };
-    for (const row of catalog.rows) questions[row.label] = { noul: row.label === top ? 0.6 : 0.2 };
+    for (const row of scored.rows) questions[row.label] = { noul: row.label === top ? 0.6 : 0.2 };
     return { live: true, source: "laya", rule, floor: 0.4, threshold: 0.7, questions };
   };
+}
+
+/** The shipped catalog with some rows changed, as an organisation's might be. */
+function catalogWith(changes) {
+  return { ...catalog, rows: catalog.rows.map((row) => ({ ...row, ...(changes[row.label] || {}) })) };
+}
+
+async function crossChecked(cat, model, laya) {
+  const jev = await callLlmSelector({
+    catalog: cat,
+    state: "fix the failing test",
+    fetchImpl: fakeFetch(`{"labels":["${model}"]}`),
+    layaImpl: fakeLaya(laya),
+  });
+  const broker = decideBroker({ catalog: cat, jev });
+  return { jev, broker, envelope: classifyTurnEnvelope(broker).envelope };
 }
 
 test("the model sees labels and descriptions only; the prompt is fenced as data", async () => {
@@ -92,7 +108,7 @@ test("an auto-mint pick wider than ReadOnly stands when LAYA's top label agrees"
     layaImpl: fakeLaya("Testing", calls),
   });
   assert.deepEqual(calls, [{ state: "run the unit tests", rule: "top" }]);
-  assert.deepEqual(jev.cross_check, { label: "Testing", laya_top: "Testing", agreed: true });
+  assert.deepEqual(jev.cross_check, { label: "Testing", laya_top: "Testing", agreed: true, granted: "Testing" });
   assert.deepEqual(mintedLabels(decideBroker({ catalog, jev })), ["Testing"]);
 });
 
@@ -105,10 +121,95 @@ test("LAYA disagreeing or failing drops the pick to ReadOnly", async () => {
       layaImpl: fakeLaya(top),
     });
     assert.equal(jev.cross_check.agreed, false);
+    assert.equal(jev.cross_check.granted, null);
     const broker = decideBroker({ catalog, jev });
     assert.deepEqual(mintedLabels(broker), []);
     assert.equal(classifyTurnEnvelope(broker).envelope, "ReadOnly");
   }
+});
+
+test("a LAYA failure is recorded by its code or name, never its message", async () => {
+  const state = "fix the failing test";
+  const missing = Object.assign(new Error("Cannot find package '@receptron/laya' imported from /home/u/stack"), {
+    code: "ERR_MODULE_NOT_FOUND",
+  });
+  const cases = [
+    [missing, "ERR_MODULE_NOT_FOUND"],
+    [new TypeError(`cannot tokenize "${state}"`), "TypeError"],
+    [state, "Error"],
+  ];
+  for (const [thrown, error] of cases) {
+    const layaImpl = async () => {
+      throw thrown;
+    };
+    const jev = await callLlmSelector({ catalog, state, fetchImpl: fakeFetch('{"labels":["Testing"]}'), layaImpl });
+    assert.equal(jev.cross_check.error, error);
+  }
+});
+
+test("two labels on the same grant keep the model's pick", async () => {
+  const cat = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"] } });
+  for (const [model, laya] of [["Remediation", "Testing"], ["Testing", "Remediation"]]) {
+    const { jev, broker, envelope } = await crossChecked(cat, model, laya);
+    assert.deepEqual(jev.cross_check, { label: model, laya_top: laya, agreed: false, granted: model });
+    assert.deepEqual(mintedLabels(broker), [model]);
+    assert.equal(envelope, "ExecuteLocal");
+  }
+});
+
+test("when one pick's grant fits inside the other's, the turn gets the narrower", async () => {
+  // Edits and tests both ExecuteLocal with no approval; only Testing has the GPU.
+  const edits = catalogWith({ Remediation: { envelope: "ExecuteLocal", approval: "allow" } });
+  for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
+    const { jev, broker, envelope } = await crossChecked(edits, model, laya);
+    assert.equal(jev.cross_check.granted, "Remediation", `${model} against ${laya}`);
+    assert.deepEqual(mintedLabels(broker), ["Remediation"]);
+    assert.deepEqual(broker.decisions.find((d) => d.action === "mint").axis, []);
+    assert.equal(envelope, "ExecuteLocal");
+  }
+  // A steered WriteCapable pick gets only what LAYA's ExecuteLocal pick grants.
+  const wider = catalogWith({ Remediation: { approval: "allow", axis: ["rocm"] } });
+  const { jev, broker, envelope } = await crossChecked(wider, "Remediation", "Testing");
+  assert.equal(jev.cross_check.granted, "Testing");
+  assert.deepEqual(mintedLabels(broker), ["Testing"]);
+  assert.equal(envelope, "ExecuteLocal");
+});
+
+test("labels whose grants differ otherwise still drop the turn to ReadOnly", async () => {
+  const cases = [
+    ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", scopes: ["docs"] }] }],
+    ["no authority boundary", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false }],
+    ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }],
+    ["held for approval", {}],
+  ];
+  for (const [why, change] of cases) {
+    const cat = catalogWith({ Remediation: change });
+    const { jev, broker, envelope } = await crossChecked(cat, "Testing", "Remediation");
+    assert.equal(jev.cross_check.granted, null, why);
+    assert.deepEqual(mintedLabels(broker), [], why);
+    assert.equal(envelope, "ReadOnly", why);
+  }
+  const same = catalogWith({
+    Testing: { hosts: ["docs.example.com"] },
+    Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] },
+  });
+  assert.equal((await crossChecked(same, "Testing", "Remediation")).jev.cross_check.granted, "Testing");
+  const { jev } = await crossChecked(catalog, "Testing", "Investigation");
+  assert.equal(jev.cross_check.granted, null, "a ReadOnly label from LAYA is not a grant to switch to");
+});
+
+test("two rows without an authority boundary still drop the turn to ReadOnly", async () => {
+  const cat = catalogWith({
+    Testing: { authority_boundary: false },
+    Remediation: { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false },
+  });
+  for (const [model, laya] of [["Testing", "Remediation"], ["Remediation", "Testing"]]) {
+    const { jev, envelope } = await crossChecked(cat, model, laya);
+    assert.equal(jev.cross_check.granted, null, `${model} against ${laya}`);
+    assert.equal(envelope, "ReadOnly", `${model} against ${laya}`);
+  }
+  const { jev } = await crossChecked(cat, "Testing", "Testing");
+  assert.equal(jev.cross_check.granted, "Testing", "the same label from both stands, as before");
 });
 
 test("ReadOnly and approval-gated picks skip the cross-check; AXIS_SELECTOR_CROSSCHECK=off skips it in dev", async () => {
