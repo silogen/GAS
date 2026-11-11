@@ -15,7 +15,7 @@
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog <catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
-#     [--profile production|dev]
+#     [--profile production|dev] --harness host|vm [--harness-argv '<JSON array>']
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
@@ -38,6 +38,15 @@
 # LEDGER_*) to broker.env as well (service_env.sh). --env cannot set
 # GAS_PROFILE: only --profile does, or a later line would turn the production
 # check off.
+#
+# --harness says where the harness runs, and there is no default: host runs
+# Claude Code on this machine as --desk-user, its tool calls in the session
+# microVM (HARNESS_IN_VM=0); vm has the session microVM start the harness as
+# uid 10000, the JSON array of strings --harness-argv names (HARNESS_IN_VM=1;
+# scripts/tool_gating.env.sh axis_guest_claude_argv prints Claude's). A re-run
+# without --harness keeps the mode the last install wrote. --env cannot set
+# HARNESS_IN_VM or HARNESS_ARGV, and the gateway's own start-up check runs
+# before anything changes, whatever --profile.
 #
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a --catalog whose github egress row names the repository and
@@ -130,6 +139,7 @@ uninstall(){
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
 TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970 PROFILE=production
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
+HARNESS="" HARNESS_ARGV=""
 APPROVERS=() EXTRA_ENV=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -149,6 +159,8 @@ while [ $# -gt 0 ]; do
     --promote) PROMOTE="$2"; shift 2 ;;
     --env) EXTRA_ENV+=("$2"); shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
+    --harness) HARNESS="$2"; shift 2 ;;
+    --harness-argv) HARNESS_ARGV="$2"; shift 2 ;;
     --github-app-id) APP_ID="$2"; shift 2 ;;
     --github-app-installation) APP_INSTALL="$2"; shift 2 ;;
     --github-app-key) APP_KEY="$2"; shift 2 ;;
@@ -186,6 +198,24 @@ done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
+# A re-run without --harness keeps the mode the last install wrote.
+if [ -z "$HARNESS$HARNESS_ARGV" ] && [ -r "$ETC/gateway.env" ]; then
+  case "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" in
+    0) HARNESS=host ;;
+    1) HARNESS=vm HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$ETC/gateway.env" | tail -1)" ;;
+  esac
+fi
+case "$HARNESS" in
+  host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
+  vm)
+    [ -n "$HARNESS_ARGV" ] || die "--harness vm needs --harness-argv '<JSON array>': the command the session VM starts, e.g. the output of axis_guest_claude_argv in scripts/tool_gating.env.sh"
+    case "$HARNESS_ARGV" in
+      *"'"*|*$'\n'*) die "--harness-argv: no single quotes or newlines (write a ' inside a JSON string as \\u0027)" ;;
+    esac
+    ;;
+  "") die "--harness host|vm is required. host: Claude Code runs on this machine as $DESK_USER, and its tool calls run in the session microVM (HARNESS_IN_VM=0). vm: the session microVM starts the harness itself, as uid 10000, from --harness-argv '<JSON array>' (HARNESS_IN_VM=1). A re-run keeps the mode the last install wrote" ;;
+  *) die "--harness is host or vm" ;;
+esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
@@ -287,8 +317,21 @@ done
 uid_of(){ id -u "$1"; }
 gid_of(){ getent group "$1" | cut -d: -f3; }
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
-  reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use --profile production|dev"
+  case "${kv%%=*}" in
+    GAS_PROFILE) chooser="--profile production|dev" ;;
+    *) chooser="--harness host|vm (and --harness-argv)" ;;
+  esac
+  reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use $chooser"
 done
+# The gateway refuses to start without what its harness mode needs: ask it
+# now, whatever --profile, so a refusal changes nothing.
+harness_check="$(mktemp)"
+gateway_env "" "" "" > "$harness_check"
+if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")"; then
+  rm -f "$harness_check"
+  die "the gateway would refuse to start: ${reasons//$'\n'/; }"
+fi
+rm -f "$harness_check"
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
 # nothing; the token and the catalog's pin it checks are made further down.
@@ -708,6 +751,11 @@ cat <<EOF
 GAS runs as protected services (GAS_LAYOUT=system).
   gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
   ledger      $BROKER/audit.db, written by gas-broker alone    logs: journalctl -u gas-broker -f
+$(if [ "$HARNESS" = host ]; then
+  echo "  harness     host: Claude Code runs as $DESK_USER on this machine, its tool calls in the session microVM (HARNESS_IN_VM=0)"
+else
+  echo "  harness     vm: the session microVM starts $HARNESS_ARGV as uid 10000 (HARNESS_IN_VM=1)"
+fi)
 $(if [ "$CRED" = 1 ]; then
   echo "  publish     gas-cred holds the App key for $dest; git hop 127.0.0.1:$CRED_PORT, logs: journalctl -u gas-cred -f"
 else
