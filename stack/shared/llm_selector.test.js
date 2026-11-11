@@ -177,7 +177,7 @@ test("when one pick's grant fits inside the other's, the turn gets the narrower"
 
 test("labels whose grants differ otherwise still drop the turn to ReadOnly", async () => {
   const cases = [
-    ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", scopes: ["docs"] }] }],
+    ["egress the other lacks", { envelope: "ExecuteLocal", approval: "allow", egress: [{ audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" }] }],
     ["no authority boundary", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], authority_boundary: false }],
     ["a field of its own", { envelope: "ExecuteLocal", approval: "allow", axis: ["rocm"], hosts: ["docs.example.com"] }],
     ["held for approval", {}],
