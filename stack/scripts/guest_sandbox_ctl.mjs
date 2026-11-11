@@ -60,6 +60,7 @@ if (op === "list") {
           HOME: "/home/harness",
           CLAUDE_CONFIG_DIR: "/home/harness/.claude",
           PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
+          ...(process.env.HARNESS_API_KEY ? { ANTHROPIC_API_KEY: process.env.HARNESS_API_KEY } : {}),
         },
         wait,
         timeout_ms: wait ? Number(process.env.HARNESS_TIMEOUT_MS || 30_000) : 0,

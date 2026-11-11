@@ -192,19 +192,13 @@ CTL=(node "$HERE/guest_sandbox_ctl.mjs")
 # and waited for, so under the harness profile as the harness is.
 probe() { HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 "${CTL[@]}" harness /usr/local/bin/axis-channel harness-probe "$@"; }
 # One completion from the guest as the harness uid, to OUT. messages-probe sends
-# no key, so under model auth (GATEWAY_MODEL_AUTH=token) the request carries the
-# session's token as x-api-key, as the harness's own do.
+# its ANTHROPIC_API_KEY as x-api-key, so under model auth (GATEWAY_MODEL_AUTH=token)
+# it is handed the session's token, as the harness's own calls carry. The harness
+# profile starts nothing else (python3 included).
 guest_completion() { # OUT TIMEOUT_MS
-  if [ "${GATEWAY_MODEL_AUTH:-}" = token ]; then
-    HARNESS_WAIT=1 HARNESS_TIMEOUT_MS="$2" "${CTL[@]}" harness /usr/bin/python3 -c "import urllib.request
-req = urllib.request.Request('http://127.0.0.1:13400/v1/messages', method='POST',
-    data=b'{\"model\":\"claude-sonnet-4.6\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}')
-req.add_header('Content-Type', 'application/json')
-req.add_header('x-api-key', '$MCP_TOKEN')
-print(urllib.request.urlopen(req, timeout=15).status)" > "$1"
-  else
-    HARNESS_WAIT=1 HARNESS_TIMEOUT_MS="$2" "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe > "$1"
-  fi
+  local key=""
+  [ "${GATEWAY_MODEL_AUTH:-}" = token ] && key="$MCP_TOKEN"
+  HARNESS_API_KEY="$key" HARNESS_WAIT=1 HARNESS_TIMEOUT_MS="$2" "${CTL[@]}" harness /usr/local/bin/axis-channel messages-probe > "$1"
 }
 
 echo "=== Phase B: 10240 no receipt → AXIS never starts ==="
