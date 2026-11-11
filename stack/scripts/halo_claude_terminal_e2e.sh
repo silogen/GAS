@@ -24,6 +24,16 @@
 # recorded in the ledger; a detach leaves it running, and the next attach gets
 # its screen again. A command typed after `!` (bash mode, `!id`) starts
 # nothing, Claude Code goes on, and the client tells the developer why.
+# T3, the same through the session door (GATEWAY_SESSION_DOOR): nothing starts
+# and no terminal opens before the session is started there;
+# `session_door.mjs start --interactive` starts it and puts the terminal on
+# Claude Code's interface, which opens at its prompt with no first-run screen
+# and no marketplace install (axis_guest_claude_tty_argv, the launch's seed); a
+# typed prompt makes its run call, and after "!id" the refusal reaches the
+# developer through the door; the ledger has the attach (the kernel's uid,
+# the sandbox, the work's root lease, the size) and the detach; revoking the
+# work's lease closes the attached terminal with a notice, and the door refuses
+# the next one.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_terminal_e2e: PASS" at the end.
 set -uo pipefail
@@ -132,6 +142,15 @@ for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; do
 export SANDBOX_SOCKET="$D/helper/helper.sock"
 ATTACH=(node "$HERE/gas_terminal.mjs" attach)
 DRIVE=(python3 "$HERE/terminal_drive.py")
+# Under its prompt Claude Code shows "? for shortcuts" in its default mode,
+# and the mode with "(shift+tab to cycle)" in the others.
+PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
+# Claude Code connects to the gateway's MCP server in the background, and a
+# prompt it sends before that goes without the gateway's tools: these steps
+# wait until /mcp lists the server connected, which also shows it loaded.
+MCP_READY='{"send": "/mcp"}, {"wait": 1}, {"send": "\r"},
+  {"expect": "(?i)axis.{0,200}connected", "timeout": 90},
+  {"send": "\u001b"}, {"wait": 1}, {"expect": "'"$PROMPT_RE"'", "timeout": 30},'
 
 echo "=== T1: a probe on a terminal in the session VM ==="
 # axis-channel's terminal-probe, as the harness profile lets the harness run
@@ -256,7 +275,8 @@ argv = json.loads(sys.argv[1])
 at = argv.index("-p")
 del argv[at:at + 2]
 print(json.dumps(argv))' "$HARNESS_ARGV")"
-  export HARNESS_ARGV HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 HARNESS_TTY=1 GATEWAY_MCP_TOKEN="$MCP_TOKEN"
+  # The harness's own interface runs only under refuse: a call to a tool the gateway did not offer stops the session.
+  export HARNESS_ARGV HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 HARNESS_TTY=1 GATEWAY_MCP_TOKEN="$MCP_TOKEN" GAS_UNGOVERNED_TOOLS=refuse
   export SANDBOX_PROFILE=high_assurance
   unset HARNESS_WAIT
   env "${FRONT_ENV[@]}" GATEWAY_BIND=127.0.0.1 node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
@@ -274,15 +294,13 @@ print(json.dumps(argv))' "$HARNESS_ARGV")"
   else
     pass "T2: ${on_tty#*] }"
     VERIFY=(env REQUIRE_TOOLCALL=1 REQUIRE_INTENT=1 REQUIRE_FIRECRACKER=1 node "$HERE/verify_claude_harness_vm.mjs")
-    # Under its prompt Claude Code shows "? for shortcuts" in its default mode,
-    # and the mode with "(shift+tab to cycle)" in the others; the launch's is acceptEdits.
-    PROMPT_RE='(?i)for shortcuts|shift[+]tab to cycle'
     cat > "$D/t2.json" <<EOF
 [
   {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
               ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"],
               ["(?i)new mcp server found", "\u001b[B\r"]],
    "until": "$PROMPT_RE", "timeout": 180},
+  $MCP_READY
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
@@ -383,6 +401,179 @@ EOF
       pass "T2: no control string from Claude Code reached the developer's terminal"
     else
       fail "T2: a control string reached the developer's terminal"
+    fi
+  fi
+  kill -TERM "$GW_PID" 2>/dev/null
+  for _ in $(seq 1 100); do kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.1; done
+  GW_PID=""
+fi
+
+echo "=== T3: through the session door: started there, each attach checked by the broker and recorded ==="
+if [ -z "${CLAUDE_HARNESS_TREE:-}" ] || [ -z "${_hdr:-}" ]; then
+  skip "T3: needs CLAUDE_HARNESS_TREE and a frontier (GW_ENV with ANTHROPIC_CUSTOM_HEADERS)"
+else
+  T3_DB="$D/audit-t3.db"
+  DOOR="$D/door.sock"
+  # One account plays both the gateway and the person here, which the door allows only under GAS_LAYOUT=user.
+  T3_ENV=(AUDIT_DB="$T3_DB" AXIS_SESSION=session-door-terminal AXIS_USER="$(id -un)" GAS_LAYOUT=user GATEWAY_SESSION_DOOR="$DOOR")
+  # Claude Code's own interface in the developer's permission mode (here default), with --strict-mcp-config.
+  axis_guest_claude_tty_argv || fail "T3: axis_guest_claude_tty_argv"
+  env "${FRONT_ENV[@]}" "${T3_ENV[@]}" GATEWAY_BIND=127.0.0.1 node "$ROOTDIR/gateway/unified_server.js" > "$D/gw3.log" 2>&1 &
+  GW_PID=$!
+  for _ in $(seq 1 100); do [ -S "$DOOR" ] && break; kill -0 "$GW_PID" 2>/dev/null || break; sleep 0.2; done
+  if [ ! -S "$DOOR" ]; then
+    fail "T3: the gateway's session door did not open"
+    tail -20 "$D/gw3.log" | sed 's/^/      /'
+  else
+    knock() {
+      node --input-type=module -e '
+import { openDoorTerminal } from "'"$ROOTDIR"'/gateway/session_door.js";
+try {
+  const { socket } = await openDoorTerminal(process.argv[1], { rows: 24, cols: 80, timeoutMs: 20000 });
+  socket.destroy();
+  console.log("opened");
+} catch (e) {
+  console.log(`refused ${e.status ?? "-"} ${e.code ?? e.message}`);
+}' "$DOOR" 2>&1
+    }
+    early="$(knock)"
+    if [ "$early" = "refused 403 session_not_started" ] && ! grep -q 'terminal in sbx-' "$D/gw3.log"; then
+      pass "T3: before the session starts the door refuses a terminal, and nothing has started ($early)"
+    else
+      fail "T3: a terminal before the session started: $early"
+    fi
+
+    DOOR_START=(node "$HERE/session_door.mjs" start --interactive --door "$DOOR")
+    VERIFY3=(env "${T3_ENV[@]}" REQUIRE_TOOLCALL=1 REQUIRE_INTENT=1 REQUIRE_FIRECRACKER=1 node "$HERE/verify_claude_harness_vm.mjs")
+    # The first-run screens are answered if they come, and then counted: the launch seeds them, so none should.
+    cat > "$D/t3.json" <<EOF
+[
+  {"answer": [["(?i)text style|dark mode", "\r"], ["(?i)trust (the files|this folder)", "\r"],
+              ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"],
+              ["(?i)new mcp server found", "\u001b[B\r"]],
+   "until": "$PROMPT_RE", "timeout": 300},
+  $MCP_READY
+  {"send": "Use the run tool to echo PONG and then stop.\r"},
+  {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY3[@]}"), "code": 0, "retry": 240, "timeout": 30},
+  {"expect": "PONG", "timeout": 120},
+  {"send": "!"},
+  {"wait": 1},
+  {"send": "id"},
+  {"wait": 1},
+  {"send": "\r"},
+  {"wait": 15},
+  {"send": "\u001d"},
+  {"exit": 0, "timeout": 20}
+]
+EOF
+    if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/t3.bin" --steps "$D/t3.json" -- "${DOOR_START[@]}" > "$D/t3.drive" 2>&1; then
+      pass "T3: the session started at the door, and through it a prompt typed into Claude Code made its run call in the session VM, in the ledger; a detach left it running"
+    else
+      fail "T3: the drive failed: $(grep -m1 'FAIL' "$D/t3.drive")"
+      tail -5 "$D/t3.drive" | sed 's/^/      /'
+    fi
+    answered="$(grep -E 'answering' "$D/t3.drive" | sed -E 's/^\[drive\] +answering //' | tr '\n' ' ')"
+    if [ -z "$answered" ]; then
+      pass "T3: Claude Code opened at its prompt: no first-run screen"
+    else
+      fail "T3: first-run screens still asked: $answered"
+    fi
+    t3_text="$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from terminal_drive import screen_text
+sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "replace")))' "$HERE" "$D/t3.bin" 2>/dev/null)"
+    # The door relays the helper's frames, the refusal (#116) among them.
+    if grep -aqF 'refused: the harness tried to start a process' "$D/t3.bin" \
+      && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t3.bin"; then
+      pass "T3: after \"!id\" through the door the developer was told why: the refused line and the window title"
+    else
+      fail "T3: after \"!id\" through the door nothing told the developer why ($D/t3.bin)"
+    fi
+    if grep -q 'Failed to install Anthropic marketplace' <<<"$t3_text"; then
+      fail "T3: Claude Code still tried to install its plugin marketplace"
+    else
+      pass "T3: no plugin-marketplace install on the screen"
+    fi
+    if python3 - "$T3_DB" "$(id -u)" <<'EOF'
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+uid = int(sys.argv[2])
+rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
+start = rows("axis.session_start")
+attach, detach = rows("axis.terminal.attach"), rows("axis.terminal.detach")
+problems = []
+who = start[0].get("identity", {}) if start else {}
+if who.get("uid") != uid or who.get("user_source") != "kernel":
+    problems.append(f"axis.session_start does not name uid {uid} from the kernel: {who}")
+root = (start[0].get("campaign_id") or start[0].get("lease_id")) if start else None
+if len(attach) != 1:
+    problems.append(f"{len(attach)} axis.terminal.attach rows, not 1")
+else:
+    a = attach[0]
+    if a.get("uid") != uid or not str(a.get("sandbox_id", "")).startswith("sbx-") or a.get("size") != {"rows": 40, "cols": 120}:
+        problems.append(f"the attach row: {a}")
+    if not root or a.get("lease_id") != root:
+        problems.append(f"the attach is under {a.get('lease_id')}, not the work's root {root}")
+if len(detach) != 1:
+    problems.append(f"{len(detach)} axis.terminal.detach rows, not 1")
+else:
+    d = detach[0]
+    if d.get("reason") != "client_left" or not d.get("bytes_out") or not d.get("bytes_in") or d.get("uid") != uid:
+        problems.append(f"the detach row: {d}")
+for p in problems:
+    print("  " + p)
+if not problems:
+    a, d = attach[0], detach[0]
+    print(f"  attach: uid {a['uid']}, {a['sandbox_id']}, lease {a['lease_id']} at epoch {a.get('lease_epoch')}, {a['size']['rows']}x{a['size']['cols']}")
+    print(f"  detach: {d['reason']}, {d['bytes_out']} bytes out, {d['bytes_in']} in, the filter dropped {d.get('dropped') or 'nothing'}")
+sys.exit(1 if problems else 0)
+EOF
+    then
+      pass "T3: the broker recorded the attach (the kernel's uid, the sandbox, the work's root lease, the size) and the detach (the bytes each way, why)"
+    else
+      fail "T3: the ledger's terminal rows (above)"
+    fi
+
+    # A lease the broker no longer confirms closes the attached terminal, at its next check (5 s).
+    ROOT="$(python3 -c 'import json,sqlite3,sys
+rows = [json.loads(r[0]) for r in sqlite3.connect(sys.argv[1]).execute("select data from events where event = \"axis.terminal.attach\" order by id")]
+print(rows[0]["lease_id"] if rows else "")' "$T3_DB")"
+    cat > "$D/t3b.json" <<EOF
+[
+  {"expect": "$PROMPT_RE", "timeout": 60},
+  {"check": ["node", "$HERE/revoke_lease.mjs", "$T3_DB", "$ROOT"], "code": 0, "timeout": 30},
+  {"expect": "no longer confirms the session's lease", "timeout": 30},
+  {"exit": 1, "timeout": 20}
+]
+EOF
+    if [ -n "$ROOT" ] && "${DRIVE[@]}" --rows 30 --cols 100 --log "$D/t3b.bin" --steps "$D/t3b.json" -- "${DOOR_START[@]}" > "$D/t3b.drive" 2>&1; then
+      pass "T3: revoking the work's lease ($ROOT) closed the attached terminal, with a notice"
+    else
+      fail "T3: the revoke: $(grep -m1 'FAIL' "$D/t3b.drive" 2>/dev/null || echo "no attach row to take the root lease from")"
+      tail -5 "$D/t3b.drive" 2>/dev/null | sed 's/^/      /'
+    fi
+    again="$("${DOOR_START[@]}" </dev/null 2>&1)"
+    rc=$?
+    if [ "$rc" = 1 ] && grep -qE 'no terminal: (lease_not_active|parent_not_active)' <<<"$again"; then
+      pass "T3: after the revoke the door refuses a terminal: $(grep -oE 'no terminal: [a-z_]+' <<<"$again")"
+    else
+      fail "T3: an attach after the revoke: exit $rc: $(tail -2 <<<"$again")"
+    fi
+    if python3 - "$T3_DB" <<'EOF'
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
+ends = [d.get("reason") for d in rows("axis.terminal.detach")]
+refused = [(r.get("refused") or {}) for r in rows("axis.session_door")]
+terminal = [r.get("reason") for r in refused if r.get("route") == "terminal"]
+print(f"  detaches: {ends}; the door's terminal refusals: {terminal}")
+ok = ends[-1:] == ["lease_not_active"] and terminal[:1] == ["session_not_started"] and terminal[-1:] in (["lease_not_active"], ["parent_not_active"])
+sys.exit(0 if ok else 1)
+EOF
+    then
+      pass "T3: the ledger has the revoked attach's end (lease_not_active) and the door's refusals, before the start and after the revoke"
+    else
+      fail "T3: the ledger's rows for the revoke (above)"
     fi
   fi
   kill -TERM "$GW_PID" 2>/dev/null

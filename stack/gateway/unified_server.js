@@ -55,6 +55,7 @@ import {
   buildModelAuthDenied,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createDoorTerminal } from "./door_terminal.js";
 import {
   createRefusalLog,
   credentialDigest,
@@ -1042,6 +1043,17 @@ export function createUnifiedGateway({
         infProxy.identity.adoptKernelUser(who);
         if (personServers.length) personReady = ensureSession().then(() => startPersonServers());
       },
+      // The harness's terminal reaches its person only through the door,
+      // each attach checked by the broker against the work's lease.
+      terminal: sandboxing.executor?.harnessLaunch?.tty
+        ? createDoorTerminal({
+            sink,
+            identity,
+            terminalSandbox: () => sandboxing.executor.terminalSandbox(),
+            socketPath: sandboxing.executor.socketPath,
+            log,
+          })
+        : null,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),

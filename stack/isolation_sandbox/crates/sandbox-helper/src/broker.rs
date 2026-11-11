@@ -65,10 +65,11 @@ pub fn policy_digest(policy: &str) -> String {
 }
 
 /// `sha256:<hex>` of what a `start_harness` runs: argv, env, cwd and MCP
-/// config as received, and whether it runs on a terminal, not the terminal's
-/// size, which changes while it runs. Each field is length-prefixed, so no two
-/// specs share a digest. The gateway computes the same (client
-/// `harnessDigest`) when it asks the broker for the receipt.
+/// config as received, whether it runs on a terminal (not the terminal's
+/// size, which changes while it runs), and the first-run state it starts
+/// with, if any. Each field is length-prefixed, so no two specs share a
+/// digest. The gateway computes the same (client `harnessDigest`) when it asks
+/// the broker for the receipt.
 #[must_use]
 pub fn harness_digest(
     argv: &[String],
@@ -76,6 +77,7 @@ pub fn harness_digest(
     cwd: Option<&str>,
     mcp_json: Option<&str>,
     tty: bool,
+    claude_json: Option<&str>,
 ) -> String {
     let mut hash = Sha256::new();
     let mut field = |text: &str| {
@@ -103,6 +105,10 @@ pub fn harness_digest(
     }
     if tty {
         field("tty");
+    }
+    if let Some(seed) = claude_json {
+        field("claude-json");
+        field(seed);
     }
     hash.finalize()
         .iter()
@@ -290,25 +296,29 @@ mod tests {
         ]);
         let mcp = Some("{\"mcpServers\":{}}");
         assert_eq!(
-            harness_digest(&argv(&["/harness/bin/claude", "-p", "hi"]), &env, Some("/home/harness"), mcp, false),
+            harness_digest(&argv(&["/harness/bin/claude", "-p", "hi"]), &env, Some("/home/harness"), mcp, false, None),
             "sha256:4b1deca250191a8b69f34b5464c7ef1f3ceda2a99dbb51b9b1293dd97263d0db"
         );
         assert_eq!(
-            harness_digest(&argv(&["/harness/bin/claude", "-p hi"]), &env, Some("/home/harness"), mcp, false),
+            harness_digest(&argv(&["/harness/bin/claude", "-p hi"]), &env, Some("/home/harness"), mcp, false, None),
             "sha256:0c8f5932e3829be314d237f78f1bdd05097745ce295b8c96ddb4dcfe5e501d90"
         );
         assert_eq!(
-            harness_digest(&argv(&["/usr/local/bin/axis-channel", "messages-probe"]), &BTreeMap::new(), None, None, false),
+            harness_digest(&argv(&["/usr/local/bin/axis-channel", "messages-probe"]), &BTreeMap::new(), None, None, false, None),
             "sha256:abe5f272677392b3431904a66d91096a908666c9a2b45d4cfa7c9d57ada98c6a"
         );
         let interactive = argv(&["/harness/bin/claude"]);
         assert_eq!(
-            harness_digest(&interactive, &env, Some("/home/harness"), mcp, false),
+            harness_digest(&interactive, &env, Some("/home/harness"), mcp, false, None),
             "sha256:c462c47691b0c4667dc5d556958306f90f0aa3eb210db26e2610d068665c5bdb"
         );
         assert_eq!(
-            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true),
+            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true, None),
             "sha256:b88bd377f497a53567aed8140af062ce5199a5e38cdd2c73cda79c87343cb31c"
+        );
+        assert_eq!(
+            harness_digest(&interactive, &env, Some("/home/harness"), mcp, true, Some("{\"hasCompletedOnboarding\":true}")),
+            "sha256:91bc5b2535128d70debd8be91c280d694b5eea4ae3e8a8c802f77428a474b3d9"
         );
     }
 

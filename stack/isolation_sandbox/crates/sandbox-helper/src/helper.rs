@@ -381,6 +381,7 @@ impl Helper {
                 spec.cwd.as_deref(),
                 spec.mcp_json.as_deref(),
                 spec.tty.is_some(),
+                spec.claude_json.as_deref(),
             );
             let redeem = RedeemHarness {
                 command_id: receipt,
@@ -404,6 +405,7 @@ impl Helper {
             wait: spec.wait,
             timeout_ms: spec.timeout_ms,
             mcp_json: spec.mcp_json,
+            claude_json: spec.claude_json,
             tty: spec.tty,
         };
         let deadline = if spec.wait {

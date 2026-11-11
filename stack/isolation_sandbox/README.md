@@ -46,7 +46,18 @@ control socket (`client/terminal.js`; `scripts/gas_terminal.mjs attach` from a
 terminal), one client at a time, and reads the output only as the helper's
 filter passed it. A detach leaves the harness running; the next client gets
 its modes set again and a redraw. A backend without the port (containers)
-refuses a start with a `tty`.
+refuses a start with a `tty`. A person whose session the gateway's session
+door started attaches through that door instead: the gateway attaches here as
+the sandbox's owner and relays, once the broker has checked the attach against
+the work's lease (`gateway/door_terminal.js`).
+
+A start may carry `claude_json`, Claude Code's first-run state (onboarding
+done, the guest key and the working directory accepted). Before the start the
+runner writes it to `$CLAUDE_CONFIG_DIR/.claude.json`, under the harness home,
+as the harness user, if no such file is there yet: a real directory (a symlink
+the harness left is replaced), the file created and never opened. Keys other
+than that state (`mcpServers`, hooks) are refused. The broker's receipt covers
+it, as it covers the rest of the start.
 
 The gateway decides, the helper executes, the runner and AXIS contain.
 Neither the helper nor the runner evaluates a lease or a policy: the gateway

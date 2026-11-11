@@ -806,6 +806,20 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
+- **`axis.terminal.attach`:** the broker let a person's terminal onto the
+  session's harness, at the session door (`gateway/door_terminal.js`): the
+  work's root lease and every ancestor are ACTIVE, and the person is the uid
+  the session door read from the kernel when the session started (the lease's
+  `principal_uid`, with `principal_source=kernel`). `identity.session`,
+  `lease_id` (the work's root), `lease_epoch`, `uid`, `sandbox_id`, `size`
+  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row.
+- **`axis.terminal.detach`:** that terminal's end. `identity.session`,
+  `lease_id`, `uid`, `sandbox_id`, `bytes_out` (the harness's screen, after
+  the sandbox helper's filter), `bytes_in` (the person's keys), `dropped`
+  (what the filter dropped, by kind), `reason`: `client_left`,
+  `harness_ended`, `lease_not_active` (the broker no longer confirmed the
+  lease, at the epoch attached; asked every 5 s), `helper_closed` or
+  `gateway_closing`. Never the terminal's content.
 
 ### 3.8 `axis.subagent.{start,end,refused}` (unified gateway, `GAS_DELEGATE=on`)
 
@@ -861,6 +875,15 @@ the asserted one. Lineage fields only once the session has a lease. A start
 the door accepts is the `axis.session_start` that follows, with
 `identity.user_source=kernel`, `identity.uid` and `session_door.pid`.
 
+One row, too, per terminal the door refused (`POST /session/terminal`,
+`gateway/door_terminal.js`), with `refused.route` `terminal`. Its reasons are
+those above, and: `session_not_started`, `no_terminal` (the harness runs
+without one), `session_has_no_work`, the broker's refusals of the attach
+(`not_the_owner`, `owner_not_kernel_named`, `unknown_lease`,
+`lease_not_active`, `parent_not_active`, `lineage_too_deep`, `invalid_attach`,
+`store_unavailable`), `terminal_in_use` (another client is attached to it) and
+`terminal_unavailable` (the sandbox helper refused it otherwise). A terminal
+the door opened is the broker's `axis.terminal.attach` (§3.14).
 ### 3.16 `axis.turn_end` (unified gateway)
 
 Emitted when the next turn revokes the previous turn's lease and everything

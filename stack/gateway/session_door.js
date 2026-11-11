@@ -37,6 +37,14 @@
 //                         session_has_work, unless resume names that work.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Changes nothing.
+//   POST /session/terminal?rows=R&cols=C, Upgrade: gas-terminal
+//                         the session's harness's terminal, for the uid that
+//                         started the session: the gateway checks the attach
+//                         with the broker (gateway/door_terminal.js) and then
+//                         switches the connection (101), which carries what the
+//                         sandbox helper's attach_terminal carries: one answer
+//                         line, then terminal frames. Refused, and recorded,
+//                         before the switch.
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
 // servers ("auth": "person", gateway/outside_mcp.js) whose tools this session
@@ -64,6 +72,8 @@ import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
 
 const MAX_BODY = 1024;
+export const TERMINAL_UPGRADE = "gas-terminal";
+const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
 
 export const DOOR_REFUSALS = Object.freeze([
   "peer_unreadable",
@@ -112,6 +122,47 @@ export function askSessionDoor(path, { start = false, newWork = false, resume = 
     req.on("error", reject);
     if (ask) req.end(ask);
     else req.end();
+  });
+}
+
+/**
+ * Opens the session's terminal at its door, as this process. Resolves
+ * { socket, head } once the gateway switches the connection; what follows is
+ * what the sandbox helper's attach_terminal sends (client/terminal.js
+ * readAnswer, with `head` as what was read already). Rejects with the door's
+ * refusal as the error's code, or when the door cannot be reached.
+ */
+export function openDoorTerminal(path, { rows, cols, timeoutMs = 120_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request({
+      socketPath: path,
+      agent: false,
+      method: "POST",
+      path: `/session/terminal?rows=${rows}&cols=${cols}`,
+      headers: { connection: "Upgrade", upgrade: TERMINAL_UPGRADE },
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`the session door did not answer within ${timeoutMs} ms`)));
+    req.on("upgrade", (_res, socket, head) => {
+      req.setTimeout(0);
+      socket.setTimeout(0);
+      resolve({ socket, head });
+    });
+    req.on("response", (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        let body = null;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          /* not JSON */
+        }
+        const code = body?.error ?? null;
+        reject(Object.assign(new Error(code ?? `HTTP ${res.statusCode}`), { status: res.statusCode, code }));
+      });
+    });
+    req.on("error", reject);
+    req.end();
   });
 }
 
@@ -204,7 +255,11 @@ export function sessionDoorFromEnv(env = process.env) {
  *   // with its work-root's answer (commitLineageStart), or null without a ledger.
  *   start: (ask: { newWork: boolean, resume: string|null, first: boolean }) => Promise<{ ok: boolean, code?: string, candidates?: { lease_id: string }[] }|null|void>,
  *   onBound?: (who: { uid: number, user: string, pid: number|null }) => void,
- *   record?: (refused: object) => void, // a refused start, for the ledger
+ *   // The session's terminal (gateway/door_terminal.js), or null without one:
+ *   // open() refuses with an error, or gives what runs the switched connection.
+ *   terminal?: { open: (who: { peer: object, account: object, size: { rows: number, cols: number } }) =>
+ *     Promise<{ ok: false, error: string }|{ ok: true, run: (socket: unknown, head: Buffer) => Promise<void> }> }|null,
+ *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
@@ -219,6 +274,7 @@ export function createSessionDoor({
   identity,
   start,
   onBound = () => {},
+  terminal = null,
   record = () => {},
   signinRequired = () => [],
   log = () => {},
@@ -342,6 +398,61 @@ export function createSessionDoor({
     return reply(200, sessionView());
   }
 
+  // POST /session/terminal with Upgrade: everything is checked, and the
+  // gateway has opened the terminal, before the connection switches.
+  async function upgrade(req, socket, head) {
+    const refuse = (status, error) => {
+      const text = JSON.stringify({ error });
+      socket.end(
+        `HTTP/1.1 ${status} ${STATUS_TEXT[status]}\r\ncontent-type: application/json\r\n` +
+          `content-length: ${Buffer.byteLength(text)}\r\nconnection: close\r\n\r\n${text}`,
+      );
+    };
+    const url = new URL(req.url || "/", "http://door");
+    if (url.pathname !== "/session/terminal") return refuse(404, "not_found");
+    if (req.method !== "POST" || String(req.headers.upgrade || "").toLowerCase() !== TERMINAL_UPGRADE) {
+      return refuse(400, "bad_upgrade");
+    }
+    const rows = Number(url.searchParams.get("rows"));
+    const cols = Number(url.searchParams.get("cols"));
+    if (![rows, cols].every((n) => Number.isInteger(n) && n >= 1 && n <= 1000)) return refuse(400, "bad_size");
+    const peer = peerOf(socket);
+    const account = peer && Number.isInteger(peer.uid) && peer.uid >= 0 ? lookupAccount(peer.uid) : null;
+    const refused = (status, reason) => {
+      const r = { reason, route: "terminal", peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
+      log(`session door refused a terminal to uid ${r.peer_uid ?? "?"} (pid ${r.peer_pid ?? "?"}): ${reason}`);
+      try {
+        record(r);
+      } catch (e) {
+        log("session door record failed:", e.message || e);
+      }
+      return refuse(status, reason);
+    };
+    const why = refusalFor(peer, account) ?? (!startedBy ? "session_not_started" : !terminal ? "no_terminal" : null);
+    if (why) return refused(403, why);
+    // The person may leave while the gateway opens the terminal. That has to
+    // reach the relay, or the helper's attach stays taken while the lease lives.
+    let gone = false;
+    const left = () => {
+      gone = true;
+    };
+    socket.once("end", left);
+    socket.once("close", left);
+    socket.on("error", left);
+    const opened = await terminal.open({ peer, account, size: { rows, cols } });
+    socket.off("end", left);
+    socket.off("close", left);
+    if (!opened?.ok) return refused(409, opened?.error ?? "terminal_refused");
+    if (gone || socket.destroyed || socket.readableEnded) {
+      log(`session ${identity.session}: ${account.name} (uid ${peer.uid}) left while the terminal opened`);
+    } else {
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: ${TERMINAL_UPGRADE}\r\nconnection: Upgrade\r\n\r\n`);
+      log(`session ${identity.session}: terminal attached for ${account.name} (uid ${peer.uid})`);
+    }
+    // On a connection already gone, run ends at once and lets the attach go.
+    await opened.run(socket, head);
+  }
+
   return {
     path: config.path,
     /** Resolves with { uid, user, pid } once the session's user is bound. */
@@ -365,6 +476,12 @@ export function createSessionDoor({
           } catch {
             /* closed */
           }
+        });
+      });
+      server.on("upgrade", (req, socket, head) => {
+        upgrade(req, socket, head).catch((e) => {
+          log("session door terminal:", e.message || e);
+          socket.destroy();
         });
       });
       // The socket is bound under a name of its own, made the door's, then
@@ -400,6 +517,8 @@ export function createSessionDoor({
       log(`session door ${config.path}${config.gid !== null ? ` (gid ${config.gid})` : ""}`);
     },
     async close() {
+      // The server's close waits for its connections, a switched terminal's too.
+      terminal?.close?.();
       if (server) await new Promise((resolve) => server.close(() => resolve()));
       server = null;
       if (own && sameFile(config.path, own)) {

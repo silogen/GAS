@@ -186,6 +186,24 @@ function harnessTerminalSize(env) {
   return { rows: side("HARNESS_TTY_ROWS", 40), cols: side("HARNESS_TTY_COLS", 120) };
 }
 
+// Claude -p will not send /v1/messages without a key. This is not frontier
+// authority: the host gateway stamps FRONTIER_AUTH on escalate.
+const GUEST_API_KEY = "sk-ant-guest-proxy";
+
+/** Claude Code's first-run state for its own interface, which the runner
+ *  writes before the start if Claude Code has none there yet: onboarding
+ *  done, the key it is handed (by its last 20 characters, as Claude Code
+ *  keeps it) and the working directory accepted, the gateway's MCP server
+ *  approved. */
+function firstRunState(cwd, mcp, apiKey) {
+  return JSON.stringify({
+    hasCompletedOnboarding: true,
+    theme: "dark",
+    customApiKeyResponses: { approved: [apiKey.slice(-20)], rejected: [] },
+    projects: { [cwd]: { hasTrustDialogAccepted: true, ...(mcp ? { enabledMcpjsonServers: ["axis"] } : {}) } },
+  });
+}
+
 /** Guest harness launch for `HARNESS_IN_VM=1`. `HARNESS_ARGV` is what the VM
  *  starts as uid 10000: the RO-drive `claude` (scripts/tool_gating.env.sh
  *  axis_guest_claude_argv), or a probe the caller names. There is no default;
@@ -194,7 +212,10 @@ function harnessTerminalSize(env) {
  *  passes its own, however it was set): MCP carries it, and with `modelAuth`
  *  "token" so do the harness's model calls. `HARNESS_TTY=1` starts it detached
  *  on a pty, the harness's own interface, which the sandbox's owner attaches to
- *  (scripts/gas_terminal.mjs); a `-p` run has no interface to attach to. */
+ *  (scripts/gas_terminal.mjs, or the session door); a `-p` run has no
+ *  interface to attach to. On a terminal Claude Code starts at its prompt:
+ *  its first-run state seeded, its IDE auto-connect and its plugin
+ *  marketplace's install off. */
 export function harnessLaunchFromEnv(env = process.env, { token = String(env.GATEWAY_MCP_TOKEN || "").trim(), modelAuth = "off" } = {}) {
   const raw = String(env.HARNESS_ARGV || "").trim();
   if (!raw) throw new Error("HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts");
@@ -213,6 +234,19 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   if (tty && argv.some((a) => a === "-p" || a === "--print")) {
     throw new Error("HARNESS_TTY=1 starts the harness's own interface: HARNESS_ARGV must not be a -p run");
   }
+  const bypass = (a, i) =>
+    /^--(allow-)?dangerously-skip-permissions$/.test(a) ||
+    a === "--permission-mode=bypassPermissions" ||
+    (a === "--permission-mode" && argv[i + 1] === "bypassPermissions");
+  if (tty && argv.some(bypass)) {
+    throw new Error("HARNESS_TTY=1: the harness's own interface never runs in bypassPermissions");
+  }
+  if (tty && String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() !== "refuse") {
+    throw new Error(
+      "HARNESS_TTY=1 needs GAS_UNGOVERNED_TOOLS=refuse: a person types to the harness's own interface, " +
+        "so its model calls stop at a tool the gateway did not offer",
+    );
+  }
   const mcpJson = token
     ? JSON.stringify({
         mcpServers: {
@@ -224,31 +258,40 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
         },
       })
     : undefined;
+  const cwd = String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness";
+  // Claude -p will not send /v1/messages without a key. The session's token
+  // is the key only when the gateway checks it, since only then does it take
+  // the key off before the call goes upstream. The stand-in is not frontier
+  // authority: the host gateway stamps FRONTIER_AUTH on escalate.
+  const apiKey = modelAuth === "token" && token ? token : GUEST_API_KEY;
   return {
     argv,
     wait,
     timeoutMs: wait ? Number(env.HARNESS_TIMEOUT_MS || 30_000) : 0,
-    cwd: String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness",
+    cwd,
     env: {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
-      // Claude -p will not send /v1/messages without a key. The session's token
-      // is the key only when the gateway checks it, since only then does it take
-      // the key off before the call goes upstream. The stand-in is not frontier
-      // authority: the host gateway stamps FRONTIER_AUTH on escalate.
-      ANTHROPIC_API_KEY: modelAuth === "token" && token ? token : "sk-ant-guest-proxy",
+      ANTHROPIC_API_KEY: apiKey,
       CLAUDE_CONFIG_DIR: "/home/harness/.claude",
       HOME: "/home/harness",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
-      // CI tells a CLI nobody is at the keyboard, which is so only without a terminal.
+      // CI tells a CLI nobody is at the keyboard, which is so only without a
+      // terminal. The two Claude Code settings are for its interface alone,
+      // and a runner before them refuses them.
       ...(tty
-        ? { TERM: String(env.HARNESS_TERM || "").trim() || "xterm-256color", COLORTERM: "truecolor" }
+        ? {
+            TERM: String(env.HARNESS_TERM || "").trim() || "xterm-256color",
+            COLORTERM: "truecolor",
+            CLAUDE_CODE_AUTO_CONNECT_IDE: "false",
+            CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+          }
         : { CI: "1" }),
       PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
     },
     mcpJson,
-    ...(tty ? { tty } : {}),
+    ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson), apiKey) } : {}),
   };
 }
 
@@ -475,6 +518,13 @@ export class SessionSandboxExecutor {
       await sandbox.importPath(`${dir}/inbox`);
       seen.inboxSeen = inbox;
     }
+  }
+
+  /** The sandbox whose harness runs on a terminal, once it has started; null
+   *  when the harness runs without one. */
+  async terminalSandbox() {
+    if (this.closing || !this.harnessInVm || !this.harnessLaunch?.tty) return null;
+    return (await this.#sandbox())?.handle?.sandbox_id ?? null;
   }
 
   /** Boots the session sandbox ahead of its first call. Returns its

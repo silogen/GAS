@@ -11,13 +11,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
-import { createServer as createNetServer } from "node:net";
+import { connect as connectSocket, createServer as createNetServer } from "node:net";
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { askSessionDoor, createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { askSessionDoor, createSessionDoor, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
+import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
 import { outsideServersFromEnv } from "./outside_mcp.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
@@ -43,7 +45,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, signinRequired = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -59,6 +61,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, signinRequ
       return onStart ? onStart(a, identity) : undefined;
     },
     record: (r) => refused.push(r),
+    terminal,
     readPeer: kernel.readPeer,
     lookupAccount,
     ownUid,
@@ -117,6 +120,137 @@ test("the first caller owns the session; the same uid gets it again; another uid
     r = await ask(false);
     assert.equal(r.body.started, true);
     assert.deepEqual(r.body.you, { uid: 1002, user: "bob" });
+  });
+});
+
+test("the session's terminal opens at the door only for the uid that started it, once the gateway lets it in", { skip: process.platform === "win32" }, async () => {
+  const opened = [];
+  const terminal = {
+    open: async ({ peer, size }) => {
+      opened.push({ uid: peer.uid, size });
+      if (size.rows === 13) return { ok: false, error: "not_the_owner" };
+      return {
+        ok: true,
+        // The answer line, then what comes back, as frames.
+        run: async (socket) => {
+          socket.write(`${JSON.stringify({ status: "ok", body: { sandbox_id: "sbx-1", pid: 7 } })}\n`);
+          socket.on("data", (c) => socket.write(c));
+          socket.on("end", () => socket.end());
+          await new Promise((resolve) => socket.on("close", resolve));
+        },
+      };
+    },
+  };
+  await withDoor(
+    async ({ door, kernel, refused, ask }) => {
+      const knock = (rows = 24) => openDoorTerminal(door.path, { rows, cols: 80, timeoutMs: 5000 });
+      kernel.set({ uid: 1001, gid: 1001, pid: 11 });
+      await assert.rejects(knock(), (e) => e.status === 403 && e.code === "session_not_started");
+      assert.equal((await ask(true)).status, 200);
+      kernel.set({ uid: 1002, gid: 1002, pid: 12 });
+      await assert.rejects(knock(), (e) => e.status === 403 && e.code === "session_belongs_to_another_user");
+      kernel.set({ uid: 1001, gid: 1001, pid: 13 });
+      await assert.rejects(knock(0), (e) => e.status === 400 && e.code === "bad_size");
+      await assert.rejects(knock(13), (e) => e.status === 409 && e.code === "not_the_owner");
+
+      const { socket, head } = await knock();
+      const attached = await readAnswer(socket, { initial: head, who: "gateway" });
+      assert.deepEqual([attached.sandboxId, attached.pid], ["sbx-1", 7]);
+      socket.write(encodeFrame(FRAME.DATA, Buffer.from("hi")));
+      const back = await new Promise((resolve) => socket.once("data", (c) => resolve(attached.reader.push(c))));
+      assert.deepEqual(back.map((f) => [f.kind, f.bytes.toString()]), [["data", "hi"]]);
+      socket.destroy();
+
+      assert.deepEqual(
+        refused.map((r) => [r.route, r.reason, r.peer_uid]),
+        [
+          ["terminal", "session_not_started", 1001],
+          ["terminal", "session_belongs_to_another_user", 1002],
+          ["terminal", "not_the_owner", 1001],
+        ],
+      );
+      assert.deepEqual(opened.map((o) => o.size.rows), [13, 24], "the gateway is asked only once the door's own checks pass");
+    },
+    { terminal },
+  );
+});
+
+test("a person who leaves while the terminal opens: the relay still lets the helper's attach go and records the end, and the door keeps serving", { skip: process.platform === "win32" }, async () => {
+  const until = async (cond) => {
+    for (let i = 0; i < 200 && !cond(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(cond(), "timed out");
+  };
+  // The helper's end of the terminal, on a loopback pair.
+  const [relaySide, helperSide] = await new Promise((resolve) => {
+    let ours;
+    const server = createNetServer((theirs) => {
+      server.close();
+      resolve([ours, theirs]);
+    });
+    server.listen(0, "127.0.0.1", () => {
+      ours = connectSocket(server.address().port, "127.0.0.1");
+    });
+  });
+  let helperGone = false;
+  helperSide.on("close", () => {
+    helperGone = true;
+  });
+  helperSide.on("error", () => {});
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let opening = false;
+  const calls = [];
+  const sink = {
+    brokerRemote: {
+      attachTerminal: (a) => (calls.push(["attach", a]), { ok: true, reason: null, lease_id: a.lease_id, lease_epoch: 1 }),
+      checkTerminal: () => ({ ok: true, reason: null }),
+      detachTerminal: (a) => (calls.push(["detach", a]), { ok: true, reason: null }),
+    },
+  };
+  const terminal = createDoorTerminal({
+    sink,
+    identity: { session: "s-door", lineageBound: true, lineage: { lease_id: "L-root", campaign_id: "L-root" } },
+    terminalSandbox: async () => "sbx-0123456789abcdef",
+    socketPath: "/helper.sock",
+    attachHelper: async () => {
+      opening = true;
+      await gate;
+      return { socket: relaySide, reader: new FrameReader(), sandboxId: "sbx-0123456789abcdef", pid: 9, frames: [] };
+    },
+  });
+  await withDoor(
+    async ({ door, kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 11 });
+      await ask(true);
+      const client = connectSocket(door.path);
+      await new Promise((resolve) => client.once("connect", resolve));
+      client.on("error", () => {});
+      client.write(
+        "POST /session/terminal?rows=24&cols=80 HTTP/1.1\r\nhost: door\r\nconnection: Upgrade\r\n" +
+          "upgrade: gas-terminal\r\ncontent-length: 0\r\n\r\n",
+      );
+      await until(() => opening);
+      // The person leaves, as a client that exits does: its end, before the relay listens.
+      client.end();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release();
+      await until(() => calls.some(([op]) => op === "detach"));
+      assert.equal(calls.find(([op]) => op === "detach")[1].reason, "client_left");
+      await until(() => helperGone);
+      assert.equal((await ask(false)).status, 200, "the door still answers");
+      client.destroy();
+    },
+    { terminal },
+  );
+});
+
+test("a door without a terminal refuses one", { skip: process.platform === "win32" }, async () => {
+  await withDoor(async ({ door, kernel, ask }) => {
+    kernel.set({ uid: 1001, gid: 1001, pid: 11 });
+    await ask(true);
+    await assert.rejects(openDoorTerminal(door.path, { rows: 24, cols: 80, timeoutMs: 5000 }), (e) => e.code === "no_terminal");
   });
 });
 
