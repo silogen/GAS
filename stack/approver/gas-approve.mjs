@@ -14,7 +14,9 @@
 //   gas-approve stop <session> [reason]      revoke the session's leases and kill its sandbox
 //
 // APPROVER_ADMIN_SOCKET (default /run/gas-approver/admin.sock). Only members
-// of the approvers group can open it.
+// of the approvers group can open it. On Linux the approver service takes the
+// approver from the kernel, not from the name sent here, and refuses an
+// approve from the session that asked; on Windows it records this name.
 
 import { userInfo } from "node:os";
 
@@ -39,6 +41,10 @@ function age(sec) {
 // The classifier is evidence, not a verdict on safety: it either flagged the
 // content or did not.
 const CLASSIFIER = { flagged: "classifier flagged it", no_flag: "classifier: no flag", no_answer: "classifier: no answer" };
+
+function printRequester(r) {
+  if (r) console.log(`    asked by ${r.user ?? "?"} (uid ${r.uid ?? "?"}, ${r.source ?? "unknown"})`);
+}
 
 // Where the content came from and why it tainted come first.
 function printTaint(t, id) {
@@ -75,6 +81,7 @@ try {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
         console.log(`    $ ${p.command}`);
+        printRequester(p.requester);
         printTaint(p.taint, p.approval_id);
         continue;
       }
@@ -87,13 +94,14 @@ try {
       }
       const labels = p.labels.length ? p.labels.join(",") : p.category || "?";
       console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} ${p.envelope} [${labels}] waiting ${age(p.requested_at)}`);
+      printRequester(p.requester);
       printTaint(p.taint, p.approval_id);
     }
   } else if (cmd === "stop") {
     console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
   } else {
     const cleared = msg.clear_taint ? " and cleared the session's taint" : "";
-    console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg}${cleared} as ${approver}`);
+    console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg}${cleared} as ${reply.approver ?? approver}`);
   }
 } catch (e) {
   console.error(`gas-approve: ${socketPath}: ${e.message}`);

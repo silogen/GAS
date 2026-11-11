@@ -21,10 +21,14 @@
 //
 //   close() -> Promise    Idempotent.
 //
-//   call    = { tool, command, argvRedacted, cwd, identity, trace, toolUseId, lineage }
-//             `command` is the raw command: an engine has to see what it
-//             judges. It must not echo it back. `toolUseId` is the harness's
-//             id for the call, or null. `lineage` is { campaign_id, lease_id,
+//   call    = { tool, input, command, argvRedacted, cwd, identity, trace, toolUseId, lineage }
+//             `tool` is "run", or for one of the gateway's file tools the
+//             Claude Code tool it stands for (Read, Write, Edit, Glob, Grep),
+//             with `input` its arguments in that tool's shape (null for run).
+//             `command` is the raw command, for a file tool the shell command
+//             that does the same: an engine has to see what it judges. It
+//             must not echo it back. `toolUseId` is the harness's id for the
+//             call, or null. `lineage` is { campaign_id, lease_id,
 //             parent_session } of the lease the call runs under, with the
 //             session that started a subagent's session (null on a top-level
 //             session), or null: attribution, as the trace is.
@@ -55,9 +59,10 @@ export const ADMISSION_MODES = Object.freeze(["observe", "enforce"]);
 export const SEVERITIES = Object.freeze(["NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]);
 
 /** The call handed to an engine. */
-export function buildAdmissionCall({ command, argvRedacted, cwd, identity, trace, toolUseId, lineage }) {
+export function buildAdmissionCall({ tool = "run", input = null, command, argvRedacted, cwd, identity, trace, toolUseId, lineage }) {
   return {
-    tool: "run",
+    tool,
+    input: input ?? null,
     command,
     argvRedacted,
     cwd: cwd ?? null,

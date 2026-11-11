@@ -61,8 +61,16 @@ function toolCall(extra = {}) {
         : extra.result,
     trace: extra.trace,
     admission: extra.admission || ADMIT,
+    ...(extra.toolName ? { toolName: extra.toolName } : {}),
   });
 }
+
+test("toolcall names its tool: run, or the file tool with its own argv", () => {
+  assert.equal(toolCall().attributes["tool.name"], "run");
+  const e = toolCall({ toolName: "write", argvRedacted: ["write", "a.py", `content sha256:${"0".repeat(64)} 3 bytes`] });
+  assert.equal(e.attributes["tool.name"], "write");
+  assert.deepEqual(e.command.argv_redacted, ["write", "a.py", `content sha256:${"0".repeat(64)} 3 bytes`]);
+});
 
 test("toolcall names the session sandbox only when the call ran in one", () => {
   assert.equal("sandbox" in toolCall(), false);

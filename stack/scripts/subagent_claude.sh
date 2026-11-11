@@ -9,7 +9,8 @@
 # gateway offers it. It prints the subagent's answer on stdout.
 #
 # Env, from the delegating gateway: GAS_SUBAGENT_BASE_URL, GAS_SUBAGENT_MCP_URL,
-# GAS_SUBAGENT_MCP_TOKEN, GAS_SUBAGENT_TASK, GAS_SUBAGENT_CAN_DELEGATE (on|off);
+# GAS_SUBAGENT_MCP_TOKEN (its gateway's token, for MCP and model calls),
+# GAS_SUBAGENT_TASK, GAS_SUBAGENT_CAN_DELEGATE (on|off);
 # GAS_SUBAGENT_MODEL (optional). GAS_SUBAGENT_MAX_TURNS (default 20).
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,8 +41,10 @@ axis_isolation_flags
 
 # Only its own gateway, which holds the upstream's credentials; and no
 # account-wide Claude Code state. The gateway ends each call by its deadline.
+# Its key is its gateway's token, which a subagent's gateway requires on model
+# calls and takes off before anything goes upstream.
 export ANTHROPIC_BASE_URL="$GAS_SUBAGENT_BASE_URL"
-export ANTHROPIC_API_KEY="gas-subagent"
+export ANTHROPIC_API_KEY="$GAS_SUBAGENT_MCP_TOKEN"
 unset ANTHROPIC_AUTH_TOKEN ANTHROPIC_CUSTOM_HEADERS
 export CLAUDE_CONFIG_DIR="$dir/config"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1

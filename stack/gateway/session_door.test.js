@@ -9,15 +9,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { request } from "node:http";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { askSessionDoor, createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
 import { createUnifiedGateway } from "./unified_server.js";
+import { outsideServersFromEnv } from "./outside_mcp.js";
 import { SessionIdentity } from "./tool_plane/identity.js";
+import { entryDigest } from "../shared/outside_containment.js";
+import { startFakeMcpLauncher } from "../shared/testing/fake_mcp_launcher.js";
 
 const ACCOUNTS = { 0: "root", 990: "gas", 1001: "alice", 1002: "bob" };
 const lookupAccount = (uid) => (ACCOUNTS[uid] ? { name: ACCOUNTS[uid], uid } : null);
@@ -38,7 +43,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, signinRequired = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -58,6 +63,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null } = {}) {
     lookupAccount,
     ownUid,
     env,
+    ...(signinRequired ? { signinRequired } : {}),
   });
   await door.listen();
   try {
@@ -112,6 +118,20 @@ test("the first caller owns the session; the same uid gets it again; another uid
     assert.equal(r.body.started, true);
     assert.deepEqual(r.body.you, { uid: 1002, user: "bob" });
   });
+});
+
+test("both answers list the outside servers the session goes without until its user signs in, and what they run to sign in", async () => {
+  let needed = [];
+  await withDoor(
+    async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+      assert.equal((await ask(true)).body.signin_required, undefined, "with none, the answer leaves it out");
+      needed = [{ server: "github", command: "/opt/gas/bin/node /opt/gas/stack/scripts/gas_signin.mjs github" }];
+      assert.deepEqual((await ask(true)).body.signin_required, needed);
+      assert.deepEqual((await ask(false)).body.signin_required, needed);
+    },
+    { signinRequired: () => needed },
+  );
 });
 
 test("root, the gateway's own account, an unknown uid, an unreadable peer and anyone but AXIS_USER are refused, and bind nothing", async () => {
@@ -251,6 +271,97 @@ test("the door is the gateway's own socket: 0600, or 0660 under GATEWAY_SESSION_
   }, { env: { GATEWAY_SESSION_DOOR_GID: String(gid) } });
 });
 
+/** A door at `path` for a session of its own, as a second gateway with the same env opens one. */
+function doorAt(path, { link } = {}) {
+  return createSessionDoor({
+    config: sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: path }),
+    identity: new SessionIdentity({ AXIS_SESSION: `s-${randomUUID().slice(0, 8)}` }),
+    start: async () => {},
+    readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
+    lookupAccount,
+    ownUid: 990,
+    link,
+  });
+}
+
+/** A socket at `path` that no one listens on, as a gateway that died leaves its door. */
+async function leftBehind(path) {
+  const server = createNetServer();
+  await new Promise((r) => server.listen(`${path}.gone`, r));
+  linkSync(`${path}.gone`, path);
+  await new Promise((r) => server.close(r));
+}
+
+test("a second door on a live door's path is refused, and the first still answers after it closes", { skip: process.platform === "win32" }, async () => {
+  await withDoor(async ({ door, ask }) => {
+    const second = doorAt(door.path);
+    await assert.rejects(second.listen(), /a session door is live at .*: another gateway has that session/);
+    await second.close();
+    assert.equal((await ask(false)).status, 200);
+  });
+});
+
+test("a door its gateway left behind is replaced; a path that holds anything else is refused and left as it is", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-path-"));
+  try {
+    const path = join(dir, "door.sock");
+    await leftBehind(path);
+    const door = doorAt(path);
+    await door.listen();
+    assert.equal((await askSessionDoor(path)).status, 200);
+    await door.close();
+    assert.equal(existsSync(path), false, "closing it removes its own socket");
+
+    writeFileSync(path, "notes\n");
+    const refused = doorAt(path);
+    await assert.rejects(refused.listen(), /is not a socket/);
+    await refused.close();
+    assert.equal(readFileSync(path, "utf8"), "notes\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closing a door leaves the path alone once another door has it", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-path-"));
+  try {
+    const path = join(dir, "door.sock");
+    const first = doorAt(path);
+    await first.listen();
+    unlinkSync(path);
+    const second = doorAt(path);
+    await second.listen();
+    await first.close();
+    assert.equal((await askSessionDoor(path)).status, 200, "the second door still answers");
+    await second.close();
+    assert.equal(existsSync(path), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closing a door leaves the path alone when another door took it just after this one linked it", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-path-"));
+  const second = doorAt(join(dir, "second.sock"));
+  try {
+    await second.listen();
+    const path = join(dir, "door.sock");
+    const first = doorAt(path, {
+      link: (existingPath, newPath) => {
+        linkSync(existingPath, newPath);
+        unlinkSync(newPath);
+        linkSync(second.path, newPath);
+      },
+    });
+    await first.listen();
+    await first.close();
+    assert.equal((await askSessionDoor(path)).status, 200, "the door that took the path still answers");
+  } finally {
+    await second.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const runs = (cmd, args) => {
   if (process.platform !== "linux") return false;
   try {
@@ -378,6 +489,86 @@ test("the gateway runs nothing until the session's user is bound, then records t
     } catch (e) {
       if (e?.code !== "EBUSY") throw e;
     }
+  }
+});
+
+test("outside MCP servers start once the session's user is bound at the door, as that user; a door that never starts launches none", { skip: process.platform !== "linux" && "only Linux contains a stdio server" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-outside-"));
+  const entry = { name: "qa", command: "/opt/mcp/qa/bin/node", args: ["/opt/mcp/qa/server.mjs"], read: ["/opt/mcp/qa"] };
+  const token = randomUUID().repeat(2);
+  const launcher = await startFakeMcpLauncher({
+    token,
+    entryDigest: entryDigest(outsideServersFromEnv({ GAS_MCP_SERVERS: JSON.stringify([entry]) })[0]),
+    serverEnv: { FAKE_MCP_TOOLS: JSON.stringify([{ name: "ask", description: "Ask a programming question.", answer: "an answer" }]) },
+  });
+  writeFileSync(join(dir, "launcher.token"), `${token}\n`);
+  const open = new Set();
+  async function gateway(session) {
+    const kernel = fakeKernel();
+    const auditDb = join(dir, `${session}.db`);
+    const gw = createUnifiedGateway({
+      env: {
+        AUDIT_DB: auditDb,
+        GAS_POLICY_ENGINES: "none",
+        GAS_LAYOUT: "user",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, `${session}-state`),
+        AXIS_SESSION: session,
+        AXIS_USER: "alice",
+        LEMON_CLASSIFY: "off",
+        GATEWAY_MCP_TOKEN: "tok",
+        GATEWAY_SESSION_DOOR: join(dir, `${session}.sock`),
+        GAS_MCP_SERVERS: JSON.stringify([entry]),
+        GAS_MCP_LAUNCHER_SOCKET: launcher.path,
+        GAS_MCP_LAUNCHER_TOKEN_FILE: join(dir, "launcher.token"),
+      },
+      exec: okExec,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.add(gw);
+    await gw.door.listen();
+    const loads = () => {
+      if (!existsSync(auditDb)) return [];
+      const db = new Database(auditDb, { readonly: true });
+      try {
+        return db.prepare("SELECT data FROM events WHERE event = 'axis.outside_tools' ORDER BY id").all().map((r) => JSON.parse(r.data));
+      } finally {
+        db.close();
+      }
+    };
+    const close = async () => {
+      open.delete(gw);
+      await gw.close();
+    };
+    return { gw, kernel, loads, close };
+  }
+  try {
+    const one = await gateway("door-outside");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(launcher.starts, [], "nothing is launched while no one has started the session");
+    one.kernel.set({ uid: 0, gid: 0, pid: 1 });
+    assert.equal((await askSessionDoor(one.gw.door.path, { start: true })).body.error, "peer_is_root");
+    await one.gw.outsideReady();
+    assert.deepEqual(launcher.starts, [], "nor after a refused start");
+    assert.deepEqual(one.loads(), []);
+
+    one.kernel.set({ uid: 1001, gid: 1001, pid: 777 });
+    assert.equal((await askSessionDoor(one.gw.door.path, { start: true })).status, 200);
+    await one.gw.outsideReady();
+    assert.equal(launcher.starts.length, 1, "launched once the session's user is bound");
+    const [load] = one.loads();
+    assert.deepEqual([load.identity.user, load.identity.uid, load.identity.user_source], ["alice", 1001, "kernel"]);
+    assert.deepEqual(load.outside.offered.map((t) => t.offered), ["qa__ask"]);
+    await one.close();
+
+    const never = await gateway("door-never");
+    await never.close();
+    assert.equal(launcher.starts.length, 1, "a door that never starts launches none");
+    assert.deepEqual(never.loads(), []);
+  } finally {
+    for (const gw of open) await gw.close().catch(() => {});
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

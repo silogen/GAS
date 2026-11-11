@@ -40,6 +40,21 @@ function run(command, cwd) {
 function emulatedHelper(stateRoot) {
   const disks = mkdtempSync(join(tmpdir(), "emulated-vm-"));
   const calls = [];
+  let gate = null;
+  /** Hold the next sync-back: `reached` resolves when it waits, `release` lets it go. */
+  const hold = () => {
+    let reach;
+    let open;
+    const reached = new Promise((r) => (reach = r));
+    gate = { reach, opened: new Promise((r) => (open = r)) };
+    return {
+      reached,
+      release: () => {
+        gate = null;
+        open();
+      },
+    };
+  };
   let n = 0;
   const create = async () => {
     const id = `sbx-${++n}`;
@@ -59,6 +74,11 @@ function emulatedHelper(stateRoot) {
       },
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", id, path });
+        if (gate) {
+          const held = gate;
+          held.reach();
+          await held.opened;
+        }
         const host = join(stateRoot, path);
         const fresh = `${host}.sync`;
         cpSync(join(disk, path), fresh, { recursive: true });
@@ -76,7 +96,7 @@ function emulatedHelper(stateRoot) {
       },
     };
   };
-  return { create, calls, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
+  return { create, calls, hold, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
 }
 
 async function fixture(extra = {}) {
@@ -168,6 +188,107 @@ test("sandbox: turn 2 sees turn 1's files, synced back first; restart + AXIS_LEA
     assert.equal(f.events("axis.workspace_seed").at(-1).source_lease_id, null);
   } finally {
     for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+/** A held turn, a stand-in approver the test decides for, and a gateway per session. */
+async function heldTurn(f, helpers) {
+  let decide = null;
+  const approvals = { request: () => new Promise((resolve) => (decide = resolve)), onStop: () => {}, close: () => {} };
+  const gateway = (env, extra = {}) => {
+    const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+    helpers.push(helper);
+    return { gw: createUnifiedGateway({ env, createSandbox: helper.create, ...extra }), helper };
+  };
+  const first = gateway({ ...f.env }, { approvals });
+  await first.gw.classifyRequest(newTurn("run the build"));
+  assert.equal((await first.gw.runTool("write notes.txt hello from turn 1")).ran, true);
+  await first.gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+  const held = first.gw.identity.turnLeaseId;
+  assert.ok(held && decide, "the turn acts on a held lease while the approver decides");
+  return { ...first, held, approve: () => decide({ decision: "approved", approver: "bob" }), gateway };
+}
+
+test("sandbox: a call an approval overtook on the held lease runs once more on the approved lease, and the next session resumes from it", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helpers = [];
+  try {
+    const { gw, helper, held, approve, gateway } = await heldTurn(f, helpers);
+    // The turn's first call is still settling turn 1 into the held lease when the approver decides.
+    const settling = helper.hold();
+    const call = gw.runTool("read notes.txt");
+    await settling.reached;
+    approve();
+    for (let i = 0; i < 200 && gw.identity.turnLeaseId === held; i++) await sleep(5);
+    const approved = gw.identity.turnLeaseId;
+    assert.notEqual(approved, held);
+    settling.release();
+    const out = await call;
+    await gw.approvalsSettled();
+    assert.deepEqual([out.ran, out.event.lease_id, out.result.stdout], [true, approved, "hello from turn 1\n"]);
+    const onHeld = f.events("axis.toolcall").filter((e) => e.lease_id === held);
+    assert.deepEqual(onHeld.map((e) => e.block_reason), ["lease_revoked"], "the overtaken call is on the record, refused");
+    const root = gw.identity.lineage.campaign_id;
+    await gw.close();
+
+    const resumed = gateway({ ...f.env, AXIS_SESSION: "uni-work-2", AXIS_LEASE_ID: root });
+    await resumed.gw.classifyRequest(newTurn("run the tests again"));
+    assert.equal((await resumed.gw.runTool("read notes.txt")).result.stdout, "hello from turn 1\n");
+    await resumed.gw.close();
+  } finally {
+    for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: after an approval, the next session resumes the work from the approved lease, even when the turn ran nothing after it", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helpers = [];
+  try {
+    const { gw, held, approve, gateway } = await heldTurn(f, helpers);
+    const before = await gw.runTool("read notes.txt");
+    assert.deepEqual([before.event.lease_id, before.result.stdout], [held, "hello from turn 1\n"]);
+    approve();
+    await gw.approvalsSettled();
+    assert.notEqual(gw.identity.turnLeaseId, held);
+    const root = gw.identity.lineage.campaign_id;
+    await gw.close();
+
+    const resumed = gateway({ ...f.env, AXIS_SESSION: "uni-work-2", AXIS_LEASE_ID: root });
+    await resumed.gw.classifyRequest(newTurn("run the tests again"));
+    assert.equal((await resumed.gw.runTool("read notes.txt")).result.stdout, "hello from turn 1\n");
+    const seeded = f.events("axis.workspace_seed").at(-1);
+    assert.ok(!seeded.refused, `the resumed work is seeded: ${JSON.stringify(seeded)}`);
+    await resumed.gw.close();
+  } finally {
+    for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a call that names its turn's own authority acts on the turn's workspace and returns its output; another row's binds its child", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build and the tests, then read the logs"));
+    const wrote = await gw.runTool("write notes.txt hello from the turn");
+    const turnLease = wrote.event.lease_id;
+    const minted = Object.fromEntries((gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint).map((a) => [a.label, a]));
+    assert.ok(minted.Testing && minted.Investigation, "the turn's own row and a sibling are minted beside the turn lease");
+    assert.notEqual(minted.Testing.lease_id, turnLease);
+
+    const own = await gw.runTool("read notes.txt", undefined, null, minted.Testing.role_id);
+    assert.deepEqual([own.event.lease_id, own.result.stdout], [turnLease, "hello from the turn\n"]);
+    assert.match(own.mcpText, /hello from the turn/);
+
+    const sibling = await gw.runTool("read notes.txt", undefined, null, minted.Investigation.role_id);
+    assert.equal(sibling.event.lease_id, minted.Investigation.lease_id);
+    assert.match(sibling.mcpText, /\[stdout_sha256 [0-9a-f]{64}\]/, "a sibling's call returns hashes");
+  } finally {
+    await gw.close();
+    helper.cleanup();
     await f.cleanup();
   }
 });

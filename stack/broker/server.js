@@ -12,8 +12,9 @@
 //                   export, grant and consume).
 //   helper socket   the sandbox helper redeems a run receipt before each exec,
 //                   and a harness receipt before it starts the harness.
-//   proxy socket    the credential proxy and the file hop check a ticket or
-//                   an apply against live STATE.
+//   proxy socket    the credential proxy and the file hop check a ticket, an
+//                   apply or the root lease a person's token is asked under,
+//                   against live STATE.
 //
 // Which principal can reach which socket is file ownership and mode (see
 // platforms/halo/install_broker.sh), not anything a client says. What the
@@ -40,7 +41,15 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
 import * as writers from "../gateway/tool_plane/broker.js";
 import { envFlag } from "../gateway/tool_plane/disposition.js";
-import { DEFAULT_RECEIPT_TTL_S, checkFileGrant, checkTicket, liveLease, redeemHarness, redeemReceipt } from "./checks.js";
+import {
+  DEFAULT_RECEIPT_TTL_S,
+  checkFileGrant,
+  checkPersonLease,
+  checkTicket,
+  liveLease,
+  redeemHarness,
+  redeemReceipt,
+} from "./checks.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
 import { BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
@@ -288,10 +297,14 @@ export async function startBroker({
       purpose: str(msg.purpose),
       command_id: str(msg.command_id),
       grant_id: str(msg.grant_id),
+      ...(kind === "person" ? { lease_id: str(msg.lease_id), server: str(msg.server), uid: out.uid ?? null } : {}),
       ok: out.ok,
       reason: out.reason ?? null,
     });
-    if (!out.ok) log(`${kind} ${str(msg.purpose) ?? ""} ${str(msg.command_id) ?? str(msg.grant_id) ?? "?"} refused: ${out.reason}`);
+    if (!out.ok) {
+      const what = str(msg.command_id) ?? str(msg.grant_id) ?? str(msg.lease_id) ?? "?";
+      log(`${kind} ${str(msg.purpose) ?? str(msg.server) ?? ""} ${what} refused: ${out.reason}`);
+    }
   };
 
   const proxy = {
@@ -305,6 +318,11 @@ export async function startBroker({
       const out = checkFileGrant(sink, msg);
       checked("file", msg, out);
       return out.ok ? { ok: true } : { ok: false, error: out.reason };
+    },
+    "person.check": (msg) => {
+      const out = checkPersonLease(sink, msg);
+      checked("person", msg, out);
+      return out.ok ? { ok: true, uid: out.uid } : { ok: false, error: out.reason };
     },
   };
 

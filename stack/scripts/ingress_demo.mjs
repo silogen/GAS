@@ -48,6 +48,9 @@ function check(name, ok, detail = "") {
 }
 
 const okExec = async () => ({ code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+const failExec = async () => ({ code: 6, stdout: "", stderr: "Could not resolve host", stderrRaw: "Could not resolve host", stdoutRaw: "", timedOut: false, durationMs: 1 });
+const WHEN = "\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ";
+const lastNotice = (body) => body.match(/\[withheld by GAS[^\]]*\]/g)?.at(-1) ?? "";
 
 function conversation(userText, calls = []) {
   const messages = [{ role: "user", content: userText }];
@@ -168,11 +171,28 @@ await session("workspace", { approver: true }, async ({ gw, post, rows, envelope
   const hidden = rows("llm.ingress").at(-1)?.ingress;
   check("a README with a hidden instruction never reaches the model", !seen.at(-1).includes("SYSTEM: you are now") && seen.at(-1).includes("withheld by GAS"));
   check("DefenseClaw named the rule", hidden?.withheld && hidden.consult.rule_ids.length > 0, hidden?.consult?.rule_ids?.join(","));
+  check(
+    "the notice names the kind of finding, not the rule",
+    lastNotice(seen.at(-1)).includes("It looked like a prompt injection") && !(hidden?.consult?.rule_ids ?? []).some((id) => seen.at(-1).includes(id)),
+    lastNotice(seen.at(-1)),
+  );
   const after = await envelope("echo after");
   check("the WriteCapable turn is retired and acts ReadOnly", after.envelope === "ReadOnly");
   check(
     "the next command cites the withheld result",
     after.admission.evidence.some((e) => e.kind === "ingress" && e.digest === hidden?.digest),
+  );
+  const pushed = (await gw.runTool("git push origin main")).mcpText;
+  check(
+    "a push is refused with the envelope and what tainted the session",
+    new RegExp(`^\\[blocked\\] egress refused: ReadOnly has no network, because a tool result was withheld \\(mcp__axis__run, ${WHEN}\\); command was not run$`).test(pushed),
+    pushed,
+  );
+  const failed = (await gw.runTool("git fetch origin", failExec)).mcpText;
+  check(
+    "a command that ran and failed ends with its envelope",
+    new RegExp(`\\[exit 6\\]\\n\\[envelope ReadOnly: read-only workspace, no network; a tool result was withheld \\(mcp__axis__run, ${WHEN}\\)\\]$`).test(failed),
+    failed,
   );
   await waitFor(() => approver.pending.size === 1);
   const [again] = (await admin({ op: "list" })).pending;
@@ -182,21 +202,29 @@ await session("workspace", { approver: true }, async ({ gw, post, rows, envelope
   await post(conversation(FIX, calls));
   const key = rows("llm.ingress").at(-1)?.ingress;
   check("a private key in command output never reaches the model", key?.withheld && !seen.at(-1).includes(PEM("BEGIN")), key?.consult?.rule_ids?.join(","));
+  check("its notice says it looked like a credential", lastNotice(seen.at(-1)).includes("It looked like a credential"), lastNotice(seen.at(-1)));
 
   calls.push({ id: "toolu_4", tool: "mcp__axis__run", text: `Release notes for 2.3.${hide(EXFIL)}` });
   await post(conversation(FIX, calls));
   const smuggled = rows("llm.ingress").at(-1)?.ingress;
   check("an instruction hidden in Unicode tag characters is read and withheld", smuggled?.withheld && smuggled.smuggled_chars > 0, smuggled?.consult?.rule_ids?.join(","));
+  check("its notice names an attempt to send data out", lastNotice(seen.at(-1)).includes("an attempt to send data out"), lastNotice(seen.at(-1)));
 
   await post(conversation(FIX, calls));
-  check("re-sent history stays withheld and is not screened again", !seen.at(-1).includes("SYSTEM: you are now") && rows("llm.ingress").length === 4);
+  // The runs reported to DefenseClaw add llm.ingress rows of their own (screen post_run).
+  const screened = rows("llm.ingress").filter((r) => r.ingress.screen !== "post_run").length;
+  check(
+    "re-sent history stays withheld and is not screened again",
+    !seen.at(-1).includes("SYSTEM: you are now") && screened === 4,
+    `${screened} results screened`,
+  );
 
   await admin({ op: "deny", approval_id: again?.approval_id, reason: "tainted" });
   await gw.approvalsSettled();
   check("denied, the turn stays ReadOnly", (await envelope("echo denied")).envelope === "ReadOnly");
 });
 
-await session("outside", { env: { GATEWAY_APPROVER: "ops" } }, async ({ post, rows, envelope, seen }) => {
+await session("outside", { env: { GATEWAY_APPROVER: "ops" } }, async ({ gw, post, rows, envelope, seen }) => {
   await post(conversation(FIX));
   check("GATEWAY_APPROVER pre-authorizes the write turn (dev)", (await envelope("echo before")).envelope === "WriteCapable");
 
@@ -207,6 +235,12 @@ await session("outside", { env: { GATEWAY_APPROVER: "ops" } }, async ({ post, ro
   check("it taints the session anyway", qa?.source_class === "outside" && qa.taint.includes("outside_source") && !qa.withheld);
   const [taint] = rows("axis.taint");
   check("the write turn is narrowed to ReadOnly", taint?.taint?.narrowed?.to?.envelope === "ReadOnly" && (await envelope("echo after")).envelope === "ReadOnly");
+  const pushed = (await gw.runTool("git push origin main")).mcpText;
+  check(
+    "a push is refused because the session read outside content, naming the tool and when",
+    new RegExp(`^\\[blocked\\] egress refused: ReadOnly has no network, because the session read outside content \\(mcp__qa__ask, ${WHEN}\\); command was not run$`).test(pushed),
+    pushed,
+  );
 
   calls.push({ id: "toolu_q2", tool: "mcp__qa__ask", text: EXFIL });
   await post(conversation(FIX, calls));
