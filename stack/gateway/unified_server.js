@@ -352,6 +352,8 @@ export function createUnifiedGateway({
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
+  // A turn's held lease an approval replaced → the lease it minted instead.
+  const superseded = new Map();
   const leaseServers = [];
   // A push needs a named approver, and production has no GATEWAY_APPROVER.
   // Only a lease the approver service released has one here: the approved
@@ -628,6 +630,7 @@ export function createUnifiedGateway({
   function applyApprovalDecision(approval, cls, d) {
     let outcome = d.decision;
     let leaseId = null;
+    let seeding = null;
     if (d.decision === "approved") {
       if (currentTurn !== approval.turn || identity.turnLeaseId !== approval.held_lease_id) {
         outcome = "stale";
@@ -648,6 +651,8 @@ export function createUnifiedGateway({
         if (r.minted && !r.held) {
           identity.turnLeaseId = r.lease.lease_id;
           leaseId = r.lease.lease_id;
+          superseded.set(approval.held_lease_id, leaseId);
+          seeding = seeder.supersede(approval.held_lease_id, identity.forCall());
           admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
           rememberApproved(approval, leaseId, d.approver);
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
@@ -668,6 +673,7 @@ export function createUnifiedGateway({
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
     });
+    return seeding;
   }
 
   // A command a policy engine held for approval waits here for the
@@ -1159,7 +1165,7 @@ export function createUnifiedGateway({
   // `spec` is a run call ({ command }) or a compiled file call, which also
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
-  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
+  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId, again = false) {
     const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
@@ -1187,7 +1193,7 @@ export function createUnifiedGateway({
       };
     }
     const call = identity.forCall();
-    return withCatalogBind(
+    const out = await withCatalogBind(
       {
         identity: call,
         sink,
@@ -1309,6 +1315,13 @@ export function createUnifiedGateway({
         return out;
       },
     );
+    // The turn's approval replaced its held lease while this call was on it:
+    // nothing ran, and the call runs once more on the lease the approval minted.
+    const replacedBy = superseded.get(out?.event?.lease_id);
+    if (!again && out?.ran === false && out.event.block_reason === "lease_revoked" && replacedBy && replacedBy === identity.turnLeaseId) {
+      return runGoverned(spec, execImpl, harness, authority, channelLeaseId, true);
+    }
+    return out;
   }
 
   // A fresh McpServer answers each /mcp request, so the one running a tool
