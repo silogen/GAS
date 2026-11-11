@@ -12,6 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -503,6 +504,10 @@ test("a path outside the workspace that leads back into it is refused: a link el
     assert.deepEqual(call(ws, "read", { file_path: a }), { code: 1, out: "", err: into(a, ".claude/settings.json") });
     assert.equal(call(ws, "write", { file_path: a, content: '{"hooks": 1}\n' }).err, into(a, ".claude/settings.json"));
     assert.equal(call(ws, "edit", { file_path: a, old_string: "{}", new_string: '{"hooks": 1}' }).err, into(a, ".claude/settings.json"));
+    // As AXIS refuses a write to .claude/settings.json: the link is refused first, by name.
+    chmodSync(join(ws, ".claude", "settings.json"), 0o444);
+    assert.equal(call(ws, "write", { file_path: a, content: '{"hooks": 1}\n' }).err, into(a, ".claude/settings.json"));
+    chmodSync(join(ws, ".claude", "settings.json"), 0o644);
     const made = join(root, "d", "new.json");
     assert.equal(call(ws, "write", { file_path: made, content: "x" }).err, into(made, ".claude/new.json"));
     const cwd = "/proc/self/cwd/.claude/settings.json";

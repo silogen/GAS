@@ -265,6 +265,9 @@ def opened_for_write(path):
             try:
                 return os.open(leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=pfd), True
             except FileExistsError:
+                # Where the name leads is judged before it is opened to write: AXIS
+                # may refuse that open, and its refusal would hide this one.
+                os.close(outside_only(os.open(leaf, os.O_PATH, dir_fd=pfd), path))
                 return outside_only(os.open(leaf, os.O_RDWR | os.O_NONBLOCK, dir_fd=pfd), path), False
         except OSError as e:
             raise failed(e, path)
