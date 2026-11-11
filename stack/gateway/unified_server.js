@@ -1168,6 +1168,10 @@ export function createUnifiedGateway({
               policy_digest: call.lineage.policy_digest,
               egress: call.lineage.egress,
               axis: call.lineage.axis,
+              // A lease channel is bound to its minted child. Passing the turn's
+              // label would send that channel onto the turn lease whenever the
+              // turn was classified as the same row.
+              label: channelLeaseId ? null : (turnState.get(identity.session, currentTurn)?.category ?? null),
             }
           : null,
       },
