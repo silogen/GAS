@@ -348,6 +348,10 @@ export function createUnifiedGateway({
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
   const leaseServers = [];
+  // A push needs a named approver, and production has no GATEWAY_APPROVER.
+  // Only a lease the approver service released has one here: the approved
+  // turn's, and the catalog leases whose labels that approval named.
+  const leaseApprover = new Map();
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -474,7 +478,10 @@ export function createUnifiedGateway({
   // Revoking a lease also ends whatever its commands still run (lease_cgroups.js).
   function retire(leaseId) {
     const revoked = retireLeaseCone(sink, leaseId);
-    for (const id of revoked) void leaseCgroups?.release(id);
+    for (const id of revoked) {
+      void leaseCgroups?.release(id);
+      leaseApprover.delete(id);
+    }
     return revoked;
   }
 
@@ -601,6 +608,16 @@ export function createUnifiedGateway({
     settled.finally(() => approvalsInFlight.delete(settled));
   }
 
+  function rememberApproved(approval, turnLeaseId, approverName) {
+    const who = String(approverName || "").trim();
+    if (!who) return;
+    leaseApprover.set(turnLeaseId, who);
+    const named = new Set(approval.labels || []);
+    for (const a of identity.catalogAdmit?.authorities || []) {
+      if (a.mint && a.lease_id && named.has(a.label)) leaseApprover.set(a.lease_id, who);
+    }
+  }
+
   function applyApprovalDecision(approval, cls, d) {
     let outcome = d.decision;
     let leaseId = null;
@@ -625,6 +642,7 @@ export function createUnifiedGateway({
           identity.turnLeaseId = r.lease.lease_id;
           leaseId = r.lease.lease_id;
           admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
+          rememberApproved(approval, leaseId, d.approver);
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
         } else {
           outcome = "mint_failed";
@@ -1243,7 +1261,7 @@ export function createUnifiedGateway({
           ...judged,
           harness,
           exec: runExec,
-          approver: env.GATEWAY_APPROVER || null,
+          approver: env.GATEWAY_APPROVER || leaseApprover.get(call.lineage?.lease_id) || null,
           syncLease: sandboxing.executor
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,

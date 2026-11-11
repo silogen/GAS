@@ -762,7 +762,8 @@ export async function handleRun({
       return refuseEgress("no_destination");
     }
     if (!approver) {
-      // GATEWAY_APPROVER / grant approval; AXIS_APPROVER is not this
+      // The approver service's decision on this lease, or GATEWAY_APPROVER in
+      // dev (production removes it); AXIS_APPROVER is not this
       return refuseEgress("no_approver");
     }
     if (
