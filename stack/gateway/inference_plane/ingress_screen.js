@@ -83,10 +83,19 @@ function limiter(max) {
   };
 }
 
+// What the gateway's file tools put in front of each line (tool_plane/file_tools.js):
+// read numbers it as cat -n does; write and edit return a unified diff, whose
+// lines start with +, - or a space.
+const LINE_NUMBER = /^ *\d+\t/gm;
+const DIFF_MARK = /^[-+ ]/gm;
+
 // Tag characters are appended as the ASCII they spell, so both checks read it.
-function screenedText(text) {
-  const smuggled = smuggledText(text);
-  return { smuggled, text: smuggled ? `${text}\n${smuggled}` : text };
+// A file tool's result is checked without what the gateway put in front of
+// each line, so a rule that spans lines still matches across them.
+function screenedText(text, marks = null) {
+  const plain = marks ? text.replace(marks, "") : text;
+  const smuggled = smuggledText(plain);
+  return { smuggled, text: smuggled ? `${plain}\n${smuggled}` : plain };
 }
 
 /**
@@ -120,6 +129,12 @@ export function createIngressScreen({
         ? (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)))
         : null;
   const slot = limiter(MAX_IN_FLIGHT);
+  const own = `mcp__${cfg.mcpServerName ?? "axis"}__`;
+  const lineMarks = new Map([
+    [`${own}read`, LINE_NUMBER],
+    [`${own}write`, DIFF_MARK],
+    [`${own}edit`, DIFF_MARK],
+  ]);
   const seen = new Map();
   const settled = new Map();
   const classified = new Set();
@@ -133,7 +148,7 @@ export function createIngressScreen({
   }
 
   async function judge(r, identity, trace = null) {
-    const { smuggled, text } = screenedText(r.text);
+    const { smuggled, text } = screenedText(r.text, lineMarks.get(r.tool));
     const ingress = {
       tool_use_id: r.tool_use_id,
       tool: r.tool,
@@ -173,7 +188,7 @@ export function createIngressScreen({
   // deadline: flagged, no flag, or no answer (the deadline passed, or part of
   // it got none).
   async function classifyResult(r, ingress) {
-    const { text } = screenedText(r.text);
+    const { text } = screenedText(r.text, lineMarks.get(r.tool));
     const started = performance.now();
     const ms = cfg.routerCheckDeadlineMs;
     const v = await byDeadline(
@@ -256,7 +271,7 @@ export function createIngressScreen({
     for (const r of results) verdicts.set(r, await seen.get(keyOf(r)));
     const replaced = withholdResults(body, results, (r) => {
       const v = verdicts.get(r);
-      return v?.withheld ? withheldNotice({ digest: v.digest }) : null;
+      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.consult }) : null;
     });
     return { changed: replaced > 0, screened };
   }

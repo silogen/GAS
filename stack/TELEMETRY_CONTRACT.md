@@ -364,8 +364,18 @@ treat containment as `admission.decision=refuse`.
 ```
 
 The agent is told `[blocked] admission refused (AMD-EXEC-PIPE: A download piped
-into a shell or interpreter); command was not run`. No `axis.toolcall.intent`
+into a shell or interpreter) under ReadOnly; command was not run`: this row's
+lease has no envelope, so it runs ReadOnly. No `axis.toolcall.intent`
 precedes this row: the broker never committed the call.
+
+Every refusal keeps its `[blocked] <what>` prefix and names the acting lease's
+envelope. One on the lease's state names it (`admission refused (the lease
+expired)`). In a tainted session it names what started the taint in force,
+with the tool and the time (UTC); a push refused for want of egress gives the
+taint as the cause: `[blocked] egress refused: ReadOnly has no network, because
+the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); command
+was not run`. A command that ran and failed ends with the envelope it ran
+under: `[envelope ExecuteLocal: no network]`. None of this text is in the row.
 
 ### 3.3 `axis.session_end`
 
@@ -435,9 +445,12 @@ lease. When the claim is missing, not an integer, out of range, a string
 label, or names a row that was not minted, the acting lease is the call's
 turn lease when it has one, otherwise the narrowest **ACTIVE minted catalog
 child** (never the session root), and this event is recorded. The stored `lease_id` on the subsequent `axis.toolcall`
-is always the derived child. An in-range ordinal that maps to a minted
+is always the derived lease. An in-range ordinal that maps to a minted
 child — including a **revoked** one — is not a mismatch: that bind is
-honored and admission refuses `lease_revoked`.
+honored and admission refuses `lease_revoked`. Neither is an ordinal for the
+row the call's turn lease was minted for: it acts on the turn lease, which
+holds the work, as an unbound call does, and not on that row's child, which
+does not.
 
 ```json
 {
@@ -578,6 +591,15 @@ A withdrawal row has `withdrawn`: `tool`, `offered`, the `digest` offered, the
 \| `removed`). Lineage fields only once the session has a lease. Never a
 definition.
 
+A server whose entry says `"auth": "person"` is reached with the token of the
+session's user (`shared/person_auth.js`), so its row comes once the session
+door has named that user, and carries `auth: "person"` and `uid`, the uid the
+kernel named. When that user has not signed in to it, the row has
+`signin_required: true` and `error: "signin_required"`, and nothing is
+offered. `error` is `needs_session_door` or `no_credential_proxy` when the
+gateway cannot connect a person server at all. Never a token, nor a digest of
+one.
+
 ```json
 {
   "event": "axis.outside_tools",
@@ -604,7 +626,10 @@ tainted at the call), `args_digest`,
 `result_too_large` on one whose result, longer than 1,048,576 characters, was
 not passed on), `rule_ids` (DefenseClaw's data rules that matched), and, once
 sent, `result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the
-arguments or the result.
+arguments or the result. A call to a person server also has `auth: "person"`
+and `uid`; one that went without the person's token is `failed` with `reason`
+the credential proxy's (`signin_required`, `lease_not_active`,
+`uid_mismatch`, ...).
 
 ### 3.8 `axis.outside_stop` (unified gateway, contained `GAS_MCP_SERVERS`)
 
@@ -686,20 +711,29 @@ session lineage fields.
 
 ### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.stop`
 
-The approver (`approver/`), never a self-approval in production. `approval`
-carries:
+The approver (`approver/`), never a self-approval in production. On Linux it
+takes the approver from the kernel on its admin socket, and refuses an approve
+from the uid whose session asked (`self_approval`); on Windows the approver is
+the name `gas-approve` sends. `approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; absent for a
   held turn), `session`, `turn`, for a turn `envelope`, `category`, `labels`,
-  `egress`, `held_lease_id`, for a call `seq`, `lease_id`, `rule_ids`, and
-  `taint` (the session's taint summary, §3.5), `requested_at`.
+  `egress`, `held_lease_id`, for a call `seq`, `lease_id`, `rule_ids`,
+  `requester` (whose session asks: `uid`, `user`, and `source`, `kernel` for
+  the session door's user or `gateway_account` for the gateway's own account
+  without a door), and `taint` (the session's taint summary, §3.5),
+  `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
-  `ran`, or a `block_reason`), `approver`, `reason`, `latency_ms`, and the
-  `lease_id` an approved turn was minted, or `run_seq`, the approved call's
-  `command.seq`.
-- **stop:** `approver`, `reason`, `revoked` (the lease ids retired),
-  `sandbox_killed`.
+  `ran`, or a `block_reason`), `approver`, `approver_uid` and
+  `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
+  `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
+  the approved call's `command.seq`.
+- **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
+  `revoked` (the lease ids retired), `sandbox_killed`.
+
+A refused approve leaves the request waiting and is in the approver's own log
+(`refused`, with the approver's uid and the reason), not in these rows.
 
 The approver sees the redacted command; these rows never carry it.
 
@@ -714,7 +748,11 @@ sandbox was kept with the lease's work in it. `lease_id`, `sandbox`
 Written by the broker process itself, in the transaction they record:
 
 - **`axis.ticket.checked`:** a service asked the broker whether a ticket is
-  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`.
+  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`. Kind
+  `person` is the credential proxy asking before it hands a session a
+  person's token for one request (`broker/checks.js` checkPersonLease):
+  `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
+  kernel named them, when it is live.
 - **`axis.receipt.redeemed`:** the session sandbox redeemed a call's
   pre-exec receipt. `identity.session`, `command_id`, `handle_id`, `lease_id`,
   `lease_epoch`, `policy_digest` (the policy the call runs under).
@@ -850,7 +888,10 @@ has a lease.
 | Field | Type | Description |
 |-------|------|-------------|
 | `seq` | integer | 0-based, monotonic per session |
-| `argv_redacted` | string[] | the executed argv with recognised secrets masked as `<redacted>` |
+| `argv_redacted` | string[] | the executed argv with recognised secrets masked as `<redacted>`. For one of the gateway's file tools, the tool and its arguments instead, with each content as its digest and size, e.g. `["write", "src/app.py", "content sha256:… 812 bytes"]` |
+
+`attributes."tool.name"` is `run`, or the file tool's name (`read`, `write`,
+`edit`, `glob`, `grep`).
 
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`
@@ -989,7 +1030,7 @@ or outside service.
 |-------|------|-------------|
 | `publish_scan.version` | string | The rule set: `gas-publish-scan/1`. |
 | `publish_scan.files` | integer | Files read, every byte of each. |
-| `publish_scan.findings` | array | Up to 32 `{rule, path, line}`: `rule` is a provider key shape (`aws_access_key`, `github_token`, `github_pat`, `anthropic_key`, `openai_key`, `slack_token`), `private_key`, `url_password`, `secret_assignment` (a random-looking value assigned to a name ending in a secret word), `secret_file` (`.env`, an SSH key file, `*.p12`, `.aws/`, …; `line` null) or `too_large` (over 100 MiB). Never the match itself. Any finding refuses the call (`block_reason=publish_content`). |
+| `publish_scan.findings` | array | Up to 32 `{rule, path, line}`: `rule` is a provider key shape (`aws_access_key`, `aws_secret_access_key`, `github_token`, `github_pat`, `anthropic_key`, `openai_key`, `slack_token`), `private_key`, `url_password`, `secret_assignment` (a random-looking value assigned to a name ending in a secret word), `secret_file` (`.env`, an SSH key file, `*.p12`, `.aws/`, …; `line` null) or `too_large` (over 100 MiB). Never the match itself. Any finding refuses the call (`block_reason=publish_content`). |
 | `publish_scan.findings_total` | integer | Every finding, including those past the first 32. |
 
 An encoded, compressed, encrypted or split secret, a short password, or one
@@ -1202,12 +1243,12 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run` and `mcp__axis__session_info`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
-| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
+| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result, and the kind of finding in plain words when the rule ids name one (a prompt injection, a credential, an attempt to send data out, company or personal data); the rule ids are only here |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below) |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 
@@ -1240,9 +1281,14 @@ the selector's envelope proposal for the turn. On the unified daemon the broker
 mints the turn's child lease from it in the same request. In the turn's trace,
 with `turn`, `envelope`, `category`, `approval`, `egress`, `scores_digest`,
 `source` (the selector that answered; `replay` or `keyword` in dev,
-`fail_closed` when none did), `task_digest`,
+`fail_closed` when none did), `cross_check`, `task_digest`,
 `task_source`, `consult` (DefenseClaw's verdict on the prompt) and
-`hidden_chars`. Never the prompt. A request is a user prompt when its last
+`hidden_chars`. `cross_check` is null unless the `llm` selector's pick was
+checked against LAYA's top label (`AXIS_SELECTOR_CROSSCHECK`): then `label`
+(the model's pick), `laya_top` (null when LAYA named none), `agreed` (the
+same label), `granted` (the label the turn got, null when it fell to
+ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
+(such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
 compaction (§6.9).
 

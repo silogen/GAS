@@ -300,6 +300,39 @@ test("the credential proxy refuses a socket directory others could change, and a
   some(proxyProblems(() => {}, { env: { ...PROXY_ENV, CREDENTIAL_TICKET_GID: "" } }), /CREDENTIAL_TICKET_GID unset/);
 });
 
+const PERSON_ENV = {
+  GAS_MCP_SERVERS: "/etc/gas/mcp-servers.json",
+  CREDENTIAL_PERSON_STORE: "/var/lib/gas-cred/person-tokens.json",
+  CREDENTIAL_SIGNIN_SOCK: "/run/gas-cred/signin.sock",
+  GAS_PEERCRED_BIN: "/opt/gas/bin/gas-peercred",
+};
+
+function withPerson(f) {
+  f["/etc/gas/mcp-servers.json"] = file();
+  f["/opt/gas/bin/gas-peercred"] = file(0, 0o755);
+  f["/var/lib/gas-cred"] = dir(CRED, 0o700);
+  f["/var/lib/gas-cred/person-tokens.json"] = file(CRED, 0o600);
+}
+
+test("the credential proxy holding people's tokens: its own store, a sign-in socket, and a server list and helper only root could change; no App key needed", () => {
+  const { GITHUB_APP_PRIVATE_KEY_FILE, CATALOG_PATH, ...noApp } = PROXY_ENV;
+  assert.deepEqual(proxyProblems(withPerson, { env: { ...PROXY_ENV, ...PERSON_ENV } }), [], "beside the App");
+  assert.deepEqual(proxyProblems(withPerson, { env: { ...noApp, ...PERSON_ENV } }), [], "for sign-in alone");
+  some(proxyProblems(withPerson, { env: noApp }), /GITHUB_APP_PRIVATE_KEY_FILE unset/);
+  const person = (change, env = {}) => proxyProblems((f) => { withPerson(f); change(f); }, { env: { ...noApp, ...PERSON_ENV, ...env } });
+  some(person((f) => { f["/var/lib/gas-cred"] = dir(CRED, 0o750); }), /CREDENTIAL_PERSON_STORE: \/var\/lib\/gas-cred is open to group or others/);
+  some(person((f) => { f["/var/lib/gas-cred"] = dir(GAS, 0o700); }), /CREDENTIAL_PERSON_STORE: \/var\/lib\/gas-cred is owned by uid 990/);
+  some(person((f) => { f["/var/lib/gas-cred/person-tokens.json"] = file(CRED, 0o640); }), /person-tokens\.json is open to group or others/);
+  some(person((f) => { delete f["/var/lib/gas-cred"]; }), /CREDENTIAL_PERSON_STORE: \/var\/lib\/gas-cred is missing/);
+  assert.deepEqual(person((f) => { delete f["/var/lib/gas-cred/person-tokens.json"]; }), [], "no store file until someone signs in");
+  some(person((f) => { f["/etc/gas/mcp-servers.json"] = file(DESK); }), /GAS_MCP_SERVERS: .* owned by uid 1000/);
+  some(person((f) => { f["/opt/gas/bin/gas-peercred"] = file(GAS, 0o755); }), /GAS_PEERCRED_BIN: .* owned by uid 990/);
+  some(person(() => {}, { GAS_PEERCRED_BIN: "" }), /GAS_PEERCRED_BIN unset/);
+  some(person(() => {}, { CREDENTIAL_SIGNIN_SOCK: "" }), /CREDENTIAL_SIGNIN_SOCK unset/);
+  some(person(() => {}, { CREDENTIAL_SIGNIN_SOCK: "/home/test/signin.sock" }), /CREDENTIAL_SIGNIN_SOCK: \/home\/test is owned by uid 1000/);
+  some(person(() => {}, { GAS_MCP_SERVERS: "" }), /GAS_MCP_SERVERS unset/);
+});
+
 test("the credential proxy under GAS_LAYOUT=user warns about the App key; under system it refuses with the fix", () => {
   const lines = [];
   const proxy = { component: "credential-proxy", checks: credentialProxyLayoutProblems, exposes: "change GAS code and read the GitHub App key" };

@@ -35,11 +35,23 @@
 //           An HTTP server's code runs elsewhere; its client follows no
 //           redirect, uses https except to this machine, and reads at most
 //           MAX_HTTP_RESPONSE_BYTES per response.
+//   person  an HTTP server with "auth": "person" is reached with the token of
+//           whoever started the session (shared/person_auth.js). It is not
+//           connected when the gateway starts, but once the session door has
+//           named the session's user and the session has its work-root
+//           (startPerson). Each request asks the credential proxy for that
+//           person's token (shared/person_signin.js), which answers only while
+//           the broker says the root is live and that person's; the token is
+//           held for that request only, and never reaches the harness. A 401
+//           asks once more, for a refreshed token. Without a sign-in the
+//           server's tools are not offered, and its row says signin_required.
+//           The checks above apply as to any server.
 //
 // One axis.outside_tools row per server at load (with how it runs) and per
 // withdrawal, one axis.outside_call row per call, one axis.outside_stop when a
 // contained server stops and one axis.outside_egress per decision of its
-// proxy: digests and decisions, never the arguments or the result.
+// proxy: digests and decisions, never the arguments or the result. A person
+// server's rows name auth "person" and the uid, never a token.
 
 import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -57,10 +69,10 @@ import {
   scanChunks,
 } from "../shared/ingress.js";
 import { containmentFields, readServerList, stdioContainment, stdioEntryOf } from "../shared/outside_containment.js";
+import { SERVER_NAME_RE as NAME_RE, personAuthOf } from "../shared/person_auth.js";
 import { byDeadline } from "../shared/router_checks.js";
 import { LauncherTransport } from "./outside_launcher.js";
 
-const NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const OFFERED_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const CONNECT_TIMEOUT_MS = 15_000;
 const CALL_TIMEOUT_MS = 60_000;
@@ -73,10 +85,12 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
  * GAS_MCP_SERVERS: a JSON list, or the path of a file holding one, of
  * { name, command, args?, env?, read?, hosts?, limits?, contain?, trusted? }
  * (stdio, contained: shared/outside_containment.js) or
- * { name, url, headers?, trusted? } (Streamable HTTP, https except to this
- * machine, no credentials in the URL). trusted servers' results are the
- * user's side, like the gateway's own tools, and a tainted session may still
- * call them; their calls are checked all the same.
+ * { name, url, headers?, trusted?, auth?, oauth? } (Streamable HTTP, https
+ * except to this machine, no credentials in the URL). trusted servers' results
+ * are the user's side, like the gateway's own tools, and a tainted session may
+ * still call them; their calls are checked all the same. "auth": "person"
+ * calls the server with the token of whoever started the session, held by the
+ * credential proxy (shared/person_auth.js).
  */
 export function outsideServersFromEnv(env = {}) {
   const list = readServerList(env);
@@ -90,11 +104,14 @@ export function outsideServersFromEnv(env = {}) {
     if (s.url) {
       containmentFields(s, i, name);
       checkServerUrl(String(s.url), `GAS_MCP_SERVERS[${i}] (${name})`);
+      const oauth = personAuthOf(s, `GAS_MCP_SERVERS[${i}] (${name})`);
       return {
         name,
         url: String(s.url),
         headers: s.headers && typeof s.headers === "object" ? s.headers : null,
         trusted: s.trusted === true,
+        auth: oauth ? "person" : null,
+        oauth,
         command: null,
         args: [],
         env: null,
@@ -105,7 +122,7 @@ export function outsideServersFromEnv(env = {}) {
         limits: null,
       };
     }
-    return { ...stdioEntryOf(s, i), url: null, headers: null, trusted: s.trusted === true };
+    return { ...stdioEntryOf(s, i), url: null, headers: null, trusted: s.trusted === true, auth: null, oauth: null };
   });
 }
 
@@ -145,6 +162,44 @@ export function guardedFetch({ maxBytes = MAX_HTTP_RESPONSE_BYTES, fetchImpl = f
   };
 }
 
+/** A request to a person server that went without the person's token: `reason` is the proxy's, or signin_required. */
+export class PersonTokenRefused extends Error {
+  constructor(server, reason) {
+    super(`${server}: no token of the session's user (${reason})`);
+    this.server = server;
+    this.reason = reason;
+  }
+}
+
+/**
+ * fetch for a person server: each request carries the token the credential
+ * proxy gives for it (`personToken({ server, url, staleGeneration })`), set
+ * last, so no configured header can stand in for it. A 401 asks once more,
+ * naming the token it refused, and resends; a second 401 is signin_required.
+ * The token is held for the request only.
+ */
+export function personFetch(s, personToken, { base = guardedFetch() } = {}) {
+  const send = (url, init, token) => {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${token}`);
+    return base(url, { ...init, headers });
+  };
+  return async (url, init = {}) => {
+    if (init.body != null && typeof init.body !== "string") throw new Error(`${s.name}: a request body that cannot be resent`);
+    let issued = await personToken({ server: s.name, url: s.url, staleGeneration: null });
+    if (!issued?.ok) throw new PersonTokenRefused(s.name, issued?.reason || "no_token");
+    let res = await send(url, init, issued.access_token);
+    if (res.status !== 401) return res;
+    await res.body?.cancel().catch(() => {});
+    issued = await personToken({ server: s.name, url: s.url, staleGeneration: issued.generation ?? null });
+    if (!issued?.ok) throw new PersonTokenRefused(s.name, issued?.reason || "no_token");
+    res = await send(url, init, issued.access_token);
+    if (res.status !== 401) return res;
+    await res.body?.cancel().catch(() => {});
+    throw new PersonTokenRefused(s.name, "signin_required");
+  };
+}
+
 function withTimeout(promise, ms, what) {
   let timer;
   return Promise.race([
@@ -180,10 +235,14 @@ const REFUSALS = {
  *   isTainted?: () => boolean,
  *   emit?: (kind: "tools"|"call"|"stop"|"egress", record: object) => void,
  *   log?: Function, connect?: (server: object, how: object) => Promise<object>,
- *   platform?: string }} args
+ *   platform?: string,
+ *   personToken?: ((ask: { server: string, url: string, staleGeneration: string|null }) => Promise<object>)|null,
+ *   signinCommand?: (server: string) => string }} args
  *   consult defaults to the DefenseClaw consult the screen uses; a router
  *   check not done by checkDeadlineMs (GAS_ROUTER_CHECK_DEADLINE_MS) is no
  *   answer; connect returns a connected MCP client (tests pass their own).
+ *   personToken asks the credential proxy for one request's token of the
+ *   session's user; signinCommand is what that person runs to sign in.
  */
 export function createOutsideMcp({
   servers,
@@ -196,11 +255,16 @@ export function createOutsideMcp({
   log = () => {},
   connect = null,
   platform = process.platform,
+  personToken = null,
+  signinCommand = (server) => `node scripts/gas_signin.mjs ${server}`,
 }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
   const clients = new Map();
   const tools = new Map();
   const held = new Map();
+  const personServers = servers.filter((s) => s.auth === "person");
+  const signin = new Set(); // person servers whose user has not signed in
+  let personStarted = false;
 
   /** How `s` runs here: remote (HTTP), launcher (contained), none (contain: false) or refused. */
   function containmentOf(s) {
@@ -214,7 +278,7 @@ export function createOutsideMcp({
     if (how.mode === "remote") {
       transport = new StreamableHTTPClientTransport(new URL(s.url), {
         ...(s.headers ? { requestInit: { headers: s.headers } } : {}),
-        fetch: guardedFetch(),
+        fetch: s.auth === "person" ? personFetch(s, personToken) : guardedFetch(),
       });
     } else if (how.mode === "launcher") {
       transport = new LauncherTransport({
@@ -271,7 +335,7 @@ export function createOutsideMcp({
     }
   }
 
-  async function admit(s, t) {
+  async function admit(s, t, person = null) {
     const offered = `${s.name}__${t.name}`;
     if (!OFFERED_RE.test(offered)) return { tool: t.name, offered: null, reason: "name" };
     const digest = definitionDigest(t);
@@ -283,8 +347,28 @@ export function createOutsideMcp({
       const v = await byDeadline((signal) => routerChecks.security(text, { signal }), checkDeadlineMs);
       if (v.reachable && v.flagged) return { tool: t.name, offered: null, digest, reason: "classifier_flag" };
     }
-    tools.set(offered, { server: s.name, name: t.name, description: t.description ?? "", inputSchema: t.inputSchema ?? {}, digest, trusted: s.trusted, withdrawn: null });
+    tools.set(offered, {
+      server: s.name,
+      name: t.name,
+      description: t.description ?? "",
+      inputSchema: t.inputSchema ?? {},
+      digest,
+      trusted: s.trusted,
+      withdrawn: null,
+      ...(person ? { person } : {}),
+    });
     return { tool: t.name, offered, digest };
+  }
+
+  // What a person server's rows say about whose token it is.
+  const personFields = (person) => (person ? { auth: "person", uid: person.uid } : {});
+
+  /** The call's notice when the person's token was not there: it names the server and, when signing in would help, the command. */
+  function personNotice(server, reason) {
+    if (reason === "signin_required") {
+      return `[GAS did not complete this call to ${server}: the session's user is not signed in to it, or the sign-in expired. They sign in on the host with: ${signinCommand(server)}]`;
+    }
+    return `[GAS did not complete this call to ${server}: the session's user's token is not available to this session (${reason}).]`;
   }
 
   async function relist(s, client) {
@@ -299,8 +383,10 @@ export function createOutsideMcp({
     }
   }
 
-  async function start1(s) {
+  /** `person` ({ uid }) is the session's user, for a person server. */
+  async function start1(s, person = null) {
     const how = containmentOf(s);
+    const who = personFields(person);
     if (how.mode === "refused") {
       const containment = { mode: "refused", problems: how.problems };
       emit("tools", { server: s.name, trusted: s.trusted, offered: [], refused: [], containment, error: `not contained: ${how.problems.join("; ")}` });
@@ -317,16 +403,33 @@ export function createOutsideMcp({
         relist(s, client).catch((e) => log(`outside MCP ${s.name}: relist: ${e.message || e}`)),
       );
       const results = [];
-      for (const t of listed) results.push(await admit(s, t));
+      for (const t of listed) results.push(await admit(s, t, person));
       const offered = results.filter((r) => r.offered);
       const refused = results.filter((r) => !r.offered);
-      emit("tools", { server: s.name, trusted: s.trusted, offered, refused, containment });
-      const as = containment.mode === "launcher" ? ` as ${containment.account}, network ${containment.network}` : "";
+      emit("tools", { server: s.name, trusted: s.trusted, ...who, offered, refused, containment });
+      const as = containment.mode === "launcher" ? ` as ${containment.account}, network ${containment.network}` : person ? ` as uid ${person.uid}` : "";
       log(`outside MCP ${s.name}${as}: offering ${offered.map((r) => r.offered).join(", ") || "nothing"}${refused.length ? `; refused ${refused.map((r) => `${r.tool} (${r.reason})`).join(", ")}` : ""}`);
     } catch (e) {
+      if (e instanceof PersonTokenRefused) {
+        const required = e.reason === "signin_required";
+        if (required) signin.add(s.name);
+        emit("tools", { server: s.name, trusted: s.trusted, ...who, offered: [], refused: [], containment: { mode: how.mode, origin: how.origin }, ...(required ? { signin_required: true } : {}), error: e.reason });
+        log(`outside MCP ${s.name}: not offered, ${required ? `uid ${person?.uid} has not signed in to it (${signinCommand(s.name)})` : `no token for uid ${person?.uid}: ${e.reason}`}`);
+        return;
+      }
       const containment = e?.refused ? { mode: "refused", problems: [`the launcher refused it: ${e.refused}`] } : { mode: how.mode };
-      emit("tools", { server: s.name, trusted: s.trusted, offered: [], refused: [], containment, error: String(e?.message || e) });
+      emit("tools", { server: s.name, trusted: s.trusted, ...who, offered: [], refused: [], containment, error: String(e?.message || e) });
       log(`outside MCP ${s.name}: ${e?.message || e}`);
+    }
+  }
+
+  /** The person servers will not connect in this gateway: one row each, with why. */
+  function personUnavailable(reason) {
+    if (personStarted) return;
+    personStarted = true;
+    for (const s of personServers) {
+      emit("tools", { server: s.name, trusted: s.trusted, auth: "person", uid: null, offered: [], refused: [], containment: { mode: "remote", origin: new URL(s.url).origin }, error: reason });
+      log(`outside MCP ${s.name}: not started, ${reason}`);
     }
   }
 
@@ -347,6 +450,7 @@ export function createOutsideMcp({
       offered,
       tool_use_id: typeof toolUseId === "string" && toolUseId ? toolUseId.slice(0, 256) : null,
       tainted,
+      ...personFields(entry?.person),
       args_digest: ingressDigest(argsText),
       args_chars: argsText.length,
       reasons: [],
@@ -384,13 +488,34 @@ export function createOutsideMcp({
       }
       return { content: res.content ?? [], isError: res.isError === true };
     } catch (e) {
+      if (e instanceof PersonTokenRefused) {
+        emit("call", { ...record, decision: "failed", reason: e.reason, latency_ms: Math.round(performance.now() - started) });
+        return { isError: true, content: [{ type: "text", text: personNotice(entry.server, e.reason) }] };
+      }
       emit("call", { ...record, decision: "failed", reason: String(e?.message || e), latency_ms: Math.round(performance.now() - started) });
       return { isError: true, content: [{ type: "text", text: `[the outside server ${entry.server} failed: ${e?.message || e}]` }] };
     }
   }
 
   return {
-    start: () => Promise.all(servers.map(start1)),
+    /** Connects every server but the person servers, which wait for startPerson. */
+    start: () => {
+      for (const s of personServers) log(`outside MCP ${s.name}: signs in per person; connects once the session's user is known`);
+      return Promise.all(servers.filter((s) => s.auth !== "person").map((s) => start1(s)));
+    },
+    /** Connects the person servers as `uid`, the session's user the kernel named, once. Resolves { signin_required }. */
+    startPerson: async ({ uid }) => {
+      if (!personToken) {
+        personUnavailable("no_credential_proxy");
+      } else if (!personStarted) {
+        personStarted = true;
+        await Promise.all(personServers.map((s) => start1(s, { uid })));
+      }
+      return { signin_required: [...signin] };
+    },
+    personUnavailable,
+    /** Person servers not offered because the session's user has not signed in to them. */
+    signinRequired: () => [...signin],
     /** Tools to list: { offered, description, inputSchema, withdrawn }. A
      *  withdrawn tool stays listed, so a harness that cached it gets the
      *  refusal (and the ledger the call) instead of "not found". */
