@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { statSync, readFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -37,8 +37,12 @@ async function waitFor(pred, ms = 2000) {
   }
 }
 
-async function withApprover(fn, { timeoutS = 30, env: extraEnv = {}, approverOpts = {} } = {}) {
+async function withApprover(
+  fn,
+  { timeoutS = 30, env: extraEnv = {}, approverOpts = {}, prepare = null } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), "approver-"));
+  const prepared = prepare ? await prepare(dir) : {};
   const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
   const logPath = join(dir, "decisions.jsonl");
   const approver = await startApprover({
@@ -59,6 +63,7 @@ async function withApprover(fn, { timeoutS = 30, env: extraEnv = {}, approverOpt
     APPROVER_GATEWAY_SOCKET: sockets.gateway,
     GAS_POLICY_ENGINES: "none",
     ...extraEnv,
+    ...prepared,
   };
   const gw = createUnifiedGateway({ env, exec: okExec });
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
@@ -143,6 +148,91 @@ test("a held command waits for the approver; approved, it runs once and its reco
       assert.equal(decided.seq + 1, out.event.command.seq, "the approved run is its own tool call");
     },
     { env: AMD_RULES },
+  );
+});
+
+// The shipped catalog with a push destination on Publish, and replay scores
+// that select the given labels. No GATEWAY_APPROVER, as in production.
+async function publishSetup(dir, { publishApproval = "require_approval", scores }) {
+  const catalog = JSON.parse(readFileSync(new URL("../catalog/deskside.catalog.json", import.meta.url), "utf8"));
+  const publish = catalog.rows.find((row) => row.label === "Publish");
+  publish.approval = publishApproval;
+  publish.egress = [{ audience: "github", scopes: ["repo.push"], repo: "octocat/hello", remote: "origin", ref: "main", repository_id: 1 }];
+  const catalogPath = join(dir, "catalog.json");
+  await writeFile(catalogPath, JSON.stringify(catalog));
+  const questions = Object.fromEntries(catalog.rows.map((row) => [row.label, { noul: scores[row.label] ?? 0.1 }]));
+  const replay = join(dir, "replay.json");
+  await writeFile(replay, JSON.stringify({ replay: true, threshold: 0.7, questions }));
+  return {
+    LEMON_CLASSIFY_MODE: "replay",
+    AXIS_CATALOG: catalogPath,
+    AXIS_JEV_REPLAY: replay,
+    GATEWAY_PUBLISH_REPO: "octocat/hello",
+    GATEWAY_PUBLISH_REMOTE: "origin",
+    GATEWAY_PUBLISH_REF: "main",
+  };
+}
+
+const PUBLISH_ROLE = 4;
+
+async function approveOnly(approver, admin) {
+  await waitFor(() => approver.pending.size === 1);
+  const [held] = (await admin({ op: "list" })).pending;
+  await admin({ op: "approve", approval_id: held.approval_id });
+  return held;
+}
+
+const publishAuthority = (gw) =>
+  (gw.identity.catalogAdmit?.authorities || []).find((a) => a.label === "Publish" && a.mint && a.lease_id);
+
+// The push names another ref than the grant's, so a push the approver
+// released stops at the check after the approver's: publish_mismatch.
+const PUSH_OTHER_REF = "git push origin other";
+
+test("an approved Publish turn's push needs no GATEWAY_APPROVER", async () => {
+  await withApprover(
+    async ({ gw, approver, admin }) => {
+      await gw.classifyRequest(newTurn("push the change"));
+      const held = await approveOnly(approver, admin);
+      assert.equal(held.category, "Publish");
+      await gw.approvalsSettled();
+      const out = await gw.runTool(PUSH_OTHER_REF);
+      assert.equal(out.event.envelope, "WriteCapable");
+      assert.equal(out.event.block_reason, "publish_mismatch", out.mcpText);
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Publish: 0.99 } }) },
+  );
+});
+
+test("an approval that named Publish releases the Publish lease; one that did not, does not", async () => {
+  const pushUnder = async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("fix it and push it"));
+    const held = await approveOnly(approver, admin);
+    assert.equal(held.category, "Remediation");
+    await gw.approvalsSettled();
+    assert.ok(publishAuthority(gw), "the approved turn minted a Publish lease");
+    return { held, out: await gw.runTool(PUSH_OTHER_REF, undefined, null, PUBLISH_ROLE) };
+  };
+  await withApprover(
+    async (ctx) => {
+      const { held, out } = await pushUnder(ctx);
+      assert.deepEqual([...held.labels].sort(), ["Publish", "Remediation"]);
+      assert.equal(out.event.lease_id, publishAuthority(ctx.gw).lease_id);
+      assert.equal(out.event.block_reason, "publish_mismatch", out.mcpText);
+    },
+    { prepare: (dir) => publishSetup(dir, { scores: { Remediation: 0.95, Publish: 0.9 } }) },
+  );
+  // An organisation catalog that lets Publish mint with no approval: the
+  // approver saw only Remediation, so the push is not theirs to have released.
+  await withApprover(
+    async (ctx) => {
+      const { held, out } = await pushUnder(ctx);
+      assert.deepEqual(held.labels, ["Remediation"]);
+      assert.equal(out.event.lease_id, publishAuthority(ctx.gw).lease_id);
+      assert.equal(out.event.block_reason, "egress_refused", out.mcpText);
+      assert.match(out.mcpText, /a push needs an approver/);
+    },
+    { prepare: (dir) => publishSetup(dir, { publishApproval: "allow", scores: { Remediation: 0.95, Publish: 0.9 } }) },
   );
 });
 

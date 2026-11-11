@@ -998,6 +998,7 @@ test("handleRun: AXIS_APPROVER without approver arg does not mint a grant", asyn
     });
     assert.equal(out.ran, false);
     assert.equal(out.event.block_reason, BLOCK_REASON.egress_refused);
+    assert.match(out.mcpText, /a push needs an approver/);
     assert.equal(forwarded, 0);
     sink.close();
   } finally {
