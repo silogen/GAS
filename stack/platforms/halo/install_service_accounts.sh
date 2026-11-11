@@ -72,13 +72,16 @@
 # microVM start it as uid 10000 when --desk-user starts the session: the
 # command --harness-argv names, a JSON array of strings (scripts/tool_gating.env.sh
 # axis_guest_claude_argv prints Claude's), from the Claude harness tree
-# install_microvm.sh packs beside the microVM artifacts (--microvm). The gateway
+# install_microvm.sh packs beside the microVM artifacts (--microvm). Without
+# --harness-argv it is Claude Code with a fixed prompt and GAS's tool lists
+# (default_harness_argv in service_env.sh), which answers and exits. The gateway
 # then binds no TCP port: it serves /run/gas-channel/http.sock, which only gas
 # and gas-sandbox (group gas-channel-socket) can reach, and the helper splices
 # the guest's HTTP to it. host runs Claude Code on this machine as --desk-user,
 # its tool calls in the session microVM (HARNESS_IN_VM=0). A re-run without
 # --harness keeps host if the last install wrote it, and without --harness-argv
-# keeps the last one. --env cannot set HARNESS_IN_VM, HARNESS_ARGV or the
+# keeps the last one it named; a default it wrote becomes the default of the
+# re-run's stack. --env cannot set HARNESS_IN_VM, HARNESS_ARGV or the
 # channel's settings, and the gateway's own start-up check runs before anything
 # changes, whatever --profile.
 #
@@ -365,19 +368,26 @@ done
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
 # A re-run without --harness keeps host if the last install wrote it, and
-# without --harness-argv the argv it wrote.
+# without --harness-argv the argv it wrote, unless that was the default.
 if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
   && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
   installed HARNESS host
 fi
 HARNESS="${HARNESS:-vm}"
+HARNESS_ARGV_DEFAULT=0
 case "$HARNESS" in
   host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
   vm)
-    if [ -z "$HARNESS_ARGV" ] && [ -r "$ETC/gateway.env" ]; then
-      HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$ETC/gateway.env" | tail -1)"
+    given_argv="$HARNESS_ARGV"
+    choose_harness_argv "$STACK" "$ETC/gateway.env" \
+      || die "--harness vm: no --harness-argv, and the default harness could not be made from $STACK/scripts/tool_gating.env.sh (it needs python3); give --harness-argv '<JSON array>', or --harness host"
+    if [ -n "$given_argv" ]; then
+      say "the session microVM starts the harness --harness-argv names"
+    elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
+      say "the session microVM starts the default harness: Claude Code, prompted \"$DEFAULT_HARNESS_PROMPT\" (--harness-argv names another)"
+    else
+      say "the session microVM starts the harness the last install named (--harness-argv names another)"
     fi
-    [ -n "$HARNESS_ARGV" ] || die "--harness vm (the default) needs --harness-argv '<JSON array>', the command the session microVM starts as uid 10000 (e.g. what axis_guest_claude_argv in scripts/tool_gating.env.sh prints). Or --harness host: Claude Code runs on this machine as $DESK_USER, its tool calls in the session microVM"
     refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
     [ -z "$refusal" ] || die "$refusal"
     CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
