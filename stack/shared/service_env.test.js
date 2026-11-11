@@ -28,13 +28,13 @@ const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const envOf = parseEnvFile;
 
 /** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "" } = {}) {
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host", harnessArgv = "", localModel = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
-HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)}
+HARNESS=${q(harness)} HARNESS_ARGV=${q(harnessArgv)} LOCAL_MODEL=${q(localModel)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
@@ -215,6 +215,40 @@ test("an --env setting the broker enforces reaches broker.env too; the gateway's
   const policy = generated({ extra: ["AXIS_POLICY=/etc/gas/policy.yaml"] });
   assert.equal(policy.broker.AXIS_POLICY, "/etc/gas/policy.yaml");
   assert.equal(policy.gateway.AXIS_POLICY, "/etc/gas/policy.yaml");
+});
+
+test("the gateway sends Claude's local model calls to Lemonade as the installer's model; --env still chooses (#148)", { skip }, () => {
+  for (const harness of ["host", "vm"]) {
+    const { gateway } = generated({ harness, harnessArgv: harness === "vm" ? '["/harness/bin/claude"]' : "", localModel: "Qwen3-Coder-30B-A3B-Instruct-GGUF" });
+    assert.deepEqual([gateway.LEMON_TRANSLATE_LOCAL, gateway.LEMON_MODEL], ["1", "Qwen3-Coder-30B-A3B-Instruct-GGUF"], harness);
+  }
+  const unknown = generated();
+  assert.deepEqual([unknown.gateway.LEMON_TRANSLATE_LOCAL, unknown.gateway.LEMON_MODEL], ["1", undefined], "no model known: the gateway's default");
+  const chosen = generated({ localModel: "a", extra: ["LEMON_MODEL=b", "LEMON_TRANSLATE_LOCAL=0"] });
+  assert.deepEqual([chosen.gateway.LEMON_TRANSLATE_LOCAL, chosen.gateway.LEMON_MODEL], ["0", "b"]);
+});
+
+test("extra_env_value is the last --env value for a key, and nothing for none, under set -euo pipefail", { skip }, () => {
+  const value = (extra, key) => {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; EXTRA_ENV=(${extra.map(q).join(" ")}); v="$(extra_env_value ${q(key)})"; printf '[%s]' "$v"`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  assert.equal(value(["AXIS_SELECTOR_MODEL=m1", "X=1", "AXIS_SELECTOR_MODEL=m=2"], "AXIS_SELECTOR_MODEL"), "[m=2]");
+  assert.equal(value(["AXIS_SELECTOR_MODEL_X=m"], "AXIS_SELECTOR_MODEL"), "[]");
+  assert.equal(value([], "LEMON_MODEL"), "[]");
+});
+
+test("lemonade_loaded_model reads model_loaded from Lemonade's health, and is empty when Lemonade is not there", { skip }, () => {
+  const loaded = (curl) => {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; . ${q(SERVICE_ENV)}; NODE=${q(process.execPath)}; curl(){ ${curl}; }; v="$(lemonade_loaded_model http://127.0.0.1:13305)"; printf '[%s]' "$v"`], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  assert.equal(loaded(`echo '{"status":"ok","model_loaded":"Qwen3-Coder-30B-A3B-Instruct-GGUF"}'`), "[Qwen3-Coder-30B-A3B-Instruct-GGUF]");
+  assert.equal(loaded(`echo '{"status":"ok","model_loaded":null}'`), "[]");
+  assert.equal(loaded("echo not-json"), "[]");
+  assert.equal(loaded("return 7"), "[]");
 });
 
 test("--env cannot set GAS_PROFILE; only --profile chooses it", { skip }, () => {
