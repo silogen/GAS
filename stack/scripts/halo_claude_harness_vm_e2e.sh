@@ -476,6 +476,7 @@ want() {
   got="$(printf '%s\n' "$PROFILE" | awk -F '\t' -v check="$1" '$1 == check { print $2 }')"
   printf '%s\n' "$got" | grep -qxE "$2" || die "harness profile: $1 is '$got', not $2"
 }
+want "open fds" "0 1 2"
 want "write in /home/harness" written
 want "write in /tmp" written
 want "write in /dev/shm" EACCES
@@ -498,6 +499,7 @@ want perf_event_open EPERM
 want keyctl EPERM
 want io_uring_setup EPERM
 want userfaultfd EPERM
+want seccomp EPERM
 want "unshare CLONE_NEWUSER" EPERM
 want "mount a tmpfs" EPERM
 want "socket AF_VSOCK" EAFNOSUPPORT

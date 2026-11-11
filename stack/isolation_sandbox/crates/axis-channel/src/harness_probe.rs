@@ -345,12 +345,23 @@ fn landlock_abi() -> String {
     }
 }
 
+/// The fds open in this process, without opening one to list them.
+fn open_fds() -> String {
+    // SAFETY: F_GETFD only asks whether the fd is open.
+    (0..1024)
+        .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+        .map(|fd: libc::c_int| fd.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Each check of the harness profile, in order; the e2e reads them by name.
 fn profile() -> i32 {
     let target = [7_u8; 1];
     let mut lines = Vec::new();
     let mut check = |name: &str, result: String| lines.push(format!("{name}\t{result}"));
     let pid = std::process::id();
+    check("open fds", open_fds());
     for dir in ["/home/harness", "/tmp", "/dev/shm", "/run", "/var/tmp", "/harness", "/etc", "/work/session"] {
         check(&format!("write in {dir}"), outcome(write_file(&format!("{dir}/.harness-probe-{pid}"))));
     }
@@ -432,6 +443,9 @@ fn profile() -> i32 {
     check("io_uring_setup", sys(unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, uring_params.as_ptr()) }));
     // SAFETY: O_CLOEXEC | UFFD_USER_MODE_ONLY.
     check("userfaultfd", sys(unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | 1) }));
+    let allow: u32 = 0x7fff_0000; // SECCOMP_RET_ALLOW
+    // SAFETY: SECCOMP_GET_ACTION_AVAIL reads one u32.
+    check("seccomp", sys(unsafe { libc::syscall(libc::SYS_seccomp, 2, 0, std::ptr::addr_of!(allow)) }));
     // SAFETY: unshare takes flags only.
     check("unshare CLONE_NEWUSER", sys(unsafe { libc::syscall(libc::SYS_unshare, libc::CLONE_NEWUSER) }));
     check(

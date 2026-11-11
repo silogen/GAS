@@ -213,6 +213,7 @@ const REFUSED: &[libc::c_long] = &[
     libc::SYS_chroot,
     libc::SYS_unshare,
     libc::SYS_setns,
+    libc::SYS_seccomp,
     libc::SYS_io_uring_setup,
     libc::SYS_io_uring_enter,
     libc::SYS_io_uring_register,
@@ -735,6 +736,12 @@ unsafe fn apply(
     last_cap: u32,
     gate: RawFd,
 ) -> io::Result<()> {
+    // The runner's vsock streams are not close-on-exec (tokio-vsock passes
+    // O_CLOEXEC to F_SETFL), and seccomp and Landlock do not restrict an
+    // inherited fd: the harness keeps only stdin, stdout and stderr.
+    if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) != 0 {
+        return Err(io::Error::last_os_error());
+    }
     if let Some(user) = user {
         for cap in 0..=last_cap {
             if libc::prctl(libc::PR_CAPBSET_DROP, libc::c_ulong::from(cap), 0, 0, 0) != 0 {
@@ -1008,6 +1015,13 @@ mod tests {
         assert!(!out.contains("EXECUTED") && code != Some(0), "the loader ran a program: {code:?} {out}");
         let (code, out) = run(format!("exec {} 2>/dev/null", sh.display()));
         assert!(code != Some(0), "the harness exec'd its own program again: {code:?} {out}");
+        // SAFETY: a NUL-terminated path; the fd is closed below.
+        let leaked = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(leaked > 2);
+        let (_, out) = run(format!("[ -e /proc/self/fd/{leaked} ] && echo INHERITED || echo CLOSED"));
+        // SAFETY: the fd opened above.
+        unsafe { libc::close(leaked) };
+        assert_eq!(out.trim(), "CLOSED", "an fd the runner held without close-on-exec reached the harness");
         std::fs::remove_dir_all(&root).ok();
     }
 
