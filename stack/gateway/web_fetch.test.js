@@ -20,6 +20,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { createUnifiedGateway } from "./unified_server.js";
 import { createWebFetch } from "./web_fetch.js";
+import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { startApprover } from "../approver/server.js";
 import { requestOnce } from "../approver/protocol.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
@@ -476,6 +477,20 @@ test("a refused fetch gives its place in the session's count back", async () => 
   assert.ok(!(await ws.call({ url: "https://docs.python.org/3/library/asyncio.html" })).isError);
   assert.equal(sent.length, 1);
   assert.match((await ws.call({ url: "https://docs.python.org/3/library/os.html" })).content[0].text, /as many pages as it may/);
+});
+
+test("a URL that escapes past url_chars is refused before the approver, though the model wrote it shorter", async () => {
+  const asked = [];
+  const { ws, sent, records } = fetchOnStandIns({
+    item: { ...WEB_ITEM, pages: "require_approval" },
+    approver: { request: async (a) => (asked.push(a), { decision: "approved", approver: "bob" }) },
+  });
+  const raw = `https://docs.python.org/3/search.html?q=${"é".repeat(700)}&leak=tail`;
+  assert.ok(raw.length < FETCH_LIMITS.url_chars);
+  const out = await ws.call({ url: raw });
+  assert.match(out.content[0].text, /longer than this row allows/);
+  assert.deepEqual([asked.length, sent.length], [0, 0]);
+  assert.deepEqual(records.at(-1).reasons, ["too_long"]);
 });
 
 test("a page approved after its lease ended, or after the turn moved to another lease, is not fetched", async () => {
