@@ -61,9 +61,10 @@ reset_audit_db(){
     "${AUDIT_DB%.db}.wallet.json" "${AUDIT_DB%.db}.state"
 }
 
-PIDS=()
+PIDS=(); DC_STARTED=0
 cleanup(){
   for p in "${PIDS[@]:-}"; do kill "$p" >/dev/null 2>&1 || true; done
+  [ "$DC_STARTED" = 1 ] && bash "$HERE/platforms/halo/start_defenseclaw.sh" --stop >/dev/null 2>&1
 }
 trap cleanup EXIT
 
@@ -72,6 +73,26 @@ export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
 NODE_BIN_DIR="$(dirname "$(ls -t "$NVM_DIR"/versions/node/*/bin/node 2>/dev/null | head -1)" 2>/dev/null)"
 export PATH="$HOME/.local/bin:${NODE_BIN_DIR:-}:$PATH"
+
+# Admission asks DefenseClaw and the AMD rules (GAS_POLICY_ENGINES, both by
+# default), and the connector refuses every command while DefenseClaw does not
+# answer (guard_unavailable). Start it for this run if it isn't answering, and
+# stop it after; the probes ask the DefenseClaw checked here.
+export DEFENSECLAW_URL="${DEFENSECLAW_URL:-http://127.0.0.1:${DC_PORT:-18970}}"
+case ",${GAS_POLICY_ENGINES:-defenseclaw,amd}," in
+  *,defenseclaw,*)
+    if ! curl -sf -m 2 "$DEFENSECLAW_URL/health" >/dev/null 2>&1; then
+      log "DefenseClaw is not answering: starting it (start_defenseclaw.sh)"
+      if ! dc="$(bash "$HERE/platforms/halo/start_defenseclaw.sh" 2>&1)"; then
+        echo "$dc"
+        log "FATAL: DefenseClaw did not start; to run without it: GAS_POLICY_ENGINES=amd bash $0"
+        exit 2
+      fi
+      DC_STARTED=1
+      token="$(sed -n 's/^DEFENSECLAW_TOKEN_FILE=//p' <<<"$dc")"
+      [ -z "$token" ] || export DEFENSECLAW_TOKEN_FILE="$token"
+    fi ;;
+esac
 
 # --- 0. preconditions -----------------------------------------------------
 log "=== Stage 0: preconditions ==="
