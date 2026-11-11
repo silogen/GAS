@@ -6,9 +6,11 @@ SPDX-License-Identifier: MIT
 
 # Planned routes: the registry hop, WebFetch and the service envelope
 
-Nothing in this file is built. It designs three routes that bring something
-into a session from outside it, and the change all three depend on: taint
-that lasts the work, not only the session. Each has its entry under
+WebFetch is built ([`gateway/web_fetch.js`](./gateway/web_fetch.js));
+the registry hop and the service envelope are not. It designs three routes
+that bring something into a session from outside it, and the change all
+three depend on: taint that lasts the work, not only the session. Each has
+its entry under
 [Planned routes](../THREAT_MODEL.md#planned-routes-not-built) in the threat
 model before any of it is built.
 
@@ -390,6 +392,58 @@ taints, reading the documentation drops the session to ExecuteLocal with no
 egress, and the next push waits for the approver. Trusting a site keeps
 developers productive, at the risk of a trusted site serving injected text,
 which the screen and the conditions above limit.
+
+### As built
+
+[`gateway/web_fetch.js`](./gateway/web_fetch.js) and
+[`shared/web_fetch.js`](./shared/web_fetch.js), where the design left room:
+
+- The tool is `web_fetch` on the gateway's `/mcp`. It is offered where a
+  catalog row names sites, and Claude Code's launch then allows it. Claude
+  Code's own `WebFetch` stays disallowed.
+- The catalog item is `{"audience": "web", "sites", "pages"}`, with optional
+  `trusted` and `limits`. `pages` is the green or amber setting, `allow` or
+  `require_approval`; the row's own `approval` still decides whether its
+  turn is held. `trusted` is empty unless the row lists prefixes, each under
+  a site; a host where anyone can publish, and a path that is an issue,
+  forum or blog, cannot be trusted.
+- The check on the URL is DefenseClaw's data rules on the inspect route, as
+  for an outside call's arguments, on the URL as sent and decoded. The
+  policy engines that judge `run` are not asked: they judge commands. A
+  confirm holds the URL for the approver.
+- By default, customer names and other data no rule knows are not detected
+  in URLs. The design gives that to DefenseClaw's LLM judge, but the URL
+  goes to DefenseClaw as a prompt, and the judge reads prompts only with
+  `DC_JUDGE=on` and `DC_JUDGE_PROMPT` set to `regex_judge` or
+  `judge_first`. Even then, a finding that names only rules other than the
+  data rules (`SEC-*`, `ENT-*`, and the AMD private-key and exfiltration
+  rules) counts as clean.
+- The receipt is `axis.fetch.intent`, written before the GET leaves, by the
+  broker when `GAS_BROKER_SOCKET` is set.
+- The approver gets a request of kind `web_fetch`, and `gas-approve list`
+  shows the URL that will leave, up to the row's `url_chars`, with known
+  credential shapes masked and nothing else. A name-based redaction would
+  hide every parameter after `password=` or `TOKEN=`, which is the data
+  this hold exists to show. The ledger keeps the redacted form. Approving
+  it approves that page and clears no taint.
+- A tainted session keeps its web item when the row's only egress is web:
+  `exceedsTaintCap` doesn't count it, so the turn is neither narrowed nor
+  held, and only trusted prefixes are fetched. A row with web and other
+  egress is narrowed to none, so that session fetches nothing.
+- A tainted session may still send data in the URL when fetching trusted
+  prefixes. The design relies on the assumption that an attacker cannot
+  observe those sites' logs.
+- A URL with a credential of a shape GAS knows in it, written as escapes
+  or not, an IP address, a path that hides a slash, a backslash or a dot
+  segment in an escape (`..%2F`, `%5C`, `..;`), a file by extension, or a
+  response that is not UTF-8 text is red, refused in code. An escaped
+  letter, digit, `-`, `.`, `_` or `~` is read as that character, so prefixes
+  and the issue, forum and blog rule match the path the server reads.
+  Plain http is allowed only to this machine, for a local stand-in.
+- `GAS_WORKSPACE_TOOLS` may not name the tool: a page is outside content;
+  trust is the catalog's prefixes, not a workspace listing.
+- Not yet: saving a fetched page to disk with its outside origin, taint
+  that lasts the work (Part G), or the registry hop and the service envelope.
 
 ## The service envelope
 

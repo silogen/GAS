@@ -21,7 +21,10 @@
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
-//      Either carries requester:{uid, user, source}, whose session asks, and
+//   -> {op:"request", approval:{approval_id, kind:"web_fetch", session, turn, url, rule_ids, reason, lease_id}}
+//      url is the page that will leave, up to the fetch row's url_chars, with
+//      known credential shapes masked. The ledger keeps the redacted form.
+//      Each carries requester:{uid, user, source}, whose session asks, and
 //      may carry taint:{taint_id, since_turn, reasons, tools, rule_ids,
 //      evidence:[{tool, source_class, reasons, classifier}]}: untrusted content
 //      the model has seen this session (shared/ingress.js).
@@ -43,6 +46,7 @@ import net from "node:net";
 import { appendFileSync, chmodSync, chownSync, existsSync, unlinkSync } from "node:fs";
 
 import { accountForUid } from "../shared/identity_utils.js";
+import { FETCH_LIMITS } from "../shared/web_fetch.js";
 import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "approve", "deny", "stop"]);
@@ -206,7 +210,7 @@ export async function startApprover({
       send(socket, { type: "error", approval_id: id, error: "duplicate approval_id" });
       return;
     }
-    const kind = a.kind === "command" ? "command" : "turn";
+    const kind = a.kind === "command" || a.kind === "web_fetch" ? a.kind : "turn";
     const approval = {
       approval_id: id,
       kind,
@@ -221,6 +225,14 @@ export async function startApprover({
       ...(kind === "command"
         ? {
             command: str(a.command, 512),
+            rule_ids: strs(a.rule_ids),
+            reason: str(a.reason, 200),
+            lease_id: str(a.lease_id, 64),
+          }
+        : {}),
+      ...(kind === "web_fetch"
+        ? {
+            url: str(a.url, FETCH_LIMITS.url_chars),
             rule_ids: strs(a.rule_ids),
             reason: str(a.reason, 200),
             lease_id: str(a.lease_id, 64),

@@ -1,0 +1,624 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+// WebFetch through the unified gateway (gateway/web_fetch.js): an MCP client
+// calls web_fetch on the gateway's /mcp, the gateway checks the URL and
+// GETs a stand-in site, and DefenseClaw (a stand-in) judges what would leave.
+// The turn's catalog row comes from a model request classified by keyword.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+import { createUnifiedGateway } from "./unified_server.js";
+import { createWebFetch } from "./web_fetch.js";
+import { FETCH_LIMITS } from "../shared/web_fetch.js";
+import { startApprover } from "../approver/server.js";
+import { requestOnce } from "../approver/protocol.js";
+import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
+
+const ipc = (dir, name) =>
+  process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
+const okExec = async () => ({ code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+const AWS_KEY = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
+const RESEARCH = "research the documentation for asyncio";
+const INVESTIGATE = "look at the logs and inspect the trace";
+const PAGE = "<html><title>asyncio</title><p>asyncio is a library to write concurrent code.</p></html>";
+// Every URL its own page: trust is keyed on a page's digest, so one body for
+// every URL would make an untrusted page look like a trusted one.
+const pageAt = (path) => (path === "/library/asyncio.html" ? PAGE : `<html><title>${path}</title><p>The page at ${path}.</p></html>`);
+
+async function waitFor(pred, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!(await pred())) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+}
+
+async function startModel() {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  return { server, url: `http://127.0.0.1:${await listen(server)}` };
+}
+
+async function startSite(answer = () => ({})) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push({ url: req.url, method: req.method, headers: req.headers });
+    const { status = 200, body = pageAt(req.url), type = "text/html", headers = {} } = answer(req);
+    res.writeHead(status, { "content-type": type, ...headers });
+    res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+  });
+  const port = await listen(server);
+  return { server, seen, port, origin: `http://127.0.0.1:${port}` };
+}
+
+function catalogFor(web) {
+  return {
+    source: "test",
+    rows: [
+      { role_id: 0, label: "Investigation", description: "Read logs.", envelope: "ReadOnly", authority_boundary: true, approval: "allow", egress: [] },
+      { role_id: 1, label: "Research", description: "Background reading.", envelope: "ReadOnly", authority_boundary: false, approval: "allow", egress: web ? [web] : [] },
+    ],
+  };
+}
+
+function conversation(userText, calls = []) {
+  const messages = [{ role: "user", content: userText }];
+  for (const c of calls) {
+    messages.push({ role: "assistant", content: [{ type: "tool_use", id: c.id, name: c.tool, input: {} }] });
+    messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: c.id, content: c.text }] });
+  }
+  return { messages };
+}
+
+async function withFetch(fn, { pages = "allow", trusted = null, limits = null, approver: withApprover = false, web = true, answer, env: extra = {} } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "webfetch-"));
+  const held = {};
+  try {
+    const dc = (held.dc = await startFakeDefenseClaw({ mode: "enforce" }));
+    const tokenFile = join(dir, "dc.token");
+    await writeFile(tokenFile, dc.token);
+    const model = (held.model = await startModel());
+    const site = (held.site = await startSite(answer));
+    const item = {
+      audience: "web",
+      sites: [`${site.origin}/`],
+      pages,
+      ...(trusted ? { trusted: trusted.map((p) => (p.startsWith("http") ? p : `${site.origin}${p}`)) } : {}),
+      ...(limits ? { limits } : {}),
+    };
+    const catalogPath = join(dir, "catalog.json");
+    await writeFile(catalogPath, JSON.stringify(catalogFor(web ? item : null)));
+    const env = {
+      AUDIT_DB: join(dir, "audit.db"),
+      AXIS_WORKSPACE: dir,
+      AXIS_STATE_ROOT: join(dir, "state"),
+      AXIS_SESSION: `webfetch-${randomUUID().slice(0, 8)}`,
+      AXIS_USER: "alice",
+      AXIS_CATALOG: catalogPath,
+      GAS_POLICY_ENGINES: "none",
+      LEMON_CLASSIFY: "on",
+      LEMON_CLASSIFY_MODE: "keyword",
+      LEMON_UPSTREAM: model.url,
+      LEMON_TRANSLATE_LOCAL: "0",
+      DEVICE_SAMPLE_INTERVAL_MS: "0",
+      GAS_INGRESS: "on",
+      DEFENSECLAW_CONSULT: "enforce",
+      DEFENSECLAW_CONSULT_FAIL: "closed",
+      DEFENSECLAW_URL: dc.url,
+      DEFENSECLAW_TOKEN_FILE: tokenFile,
+      GATEWAY_MCP_TOKEN: "test-token",
+      ...extra,
+    };
+    let admin = null;
+    if (withApprover) {
+      const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin") };
+      held.approver = await startApprover({ gatewaySocket: sockets.gateway, adminSocket: sockets.admin, timeoutS: 30 });
+      env.APPROVER_GATEWAY_SOCKET = sockets.gateway;
+      admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
+    }
+    const gw = (held.gw = createUnifiedGateway({ env, exec: okExec }));
+    const port = await listen(gw.httpServer);
+    const client = (held.client = new Client({ name: "webfetch-test", version: "0.1.0" }));
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: "Bearer test-token" } } }),
+    );
+    const fetchPage = (url) => client.callTool({ name: "web_fetch", arguments: { url } });
+    const text = (res) => res.content.map((b) => b.text).join("");
+    const rows = (event) => {
+      const db = new Database(env.AUDIT_DB, { readonly: true });
+      const out = db.prepare("SELECT data FROM events WHERE event = ? ORDER BY id").all(event).map((r) => JSON.parse(r.data));
+      db.close();
+      return out;
+    };
+    const turn = async (prompt, calls) => {
+      const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "m", max_tokens: 16, ...conversation(prompt, calls) }),
+      });
+      await res.text();
+      return res.status;
+    };
+    await fn({ gw, client, fetchPage, text, rows, turn, site, dc, admin });
+  } finally {
+    await held.client?.close().catch(() => {});
+    if (held.gw) {
+      await new Promise((r) => held.gw.httpServer.close(r));
+      await held.gw.close();
+    }
+    await held.approver?.close();
+    await held.dc?.close();
+    held.model?.server.close();
+    held.site?.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const offersFetch = async (client) => (await client.listTools()).tools.some((t) => t.name === "web_fetch");
+
+test("web_fetch is offered only when a catalog row names sites", async () => {
+  await withFetch(async ({ client }) => assert.equal(await offersFetch(client), true));
+  await withFetch(async ({ client }) => assert.equal(await offersFetch(client), false), { web: false });
+});
+
+test("a GET from an untainted research turn returns the page as text, with no cookies, and the ledger keeps the digest not the page", async () => {
+  await withFetch(async ({ fetchPage, text, rows, turn, site }) => {
+    assert.equal(await turn(RESEARCH), 200);
+    const res = await fetchPage(`${site.origin}/library/asyncio.html`);
+    assert.ok(!res.isError);
+    assert.equal(text(res), PAGE);
+
+    assert.equal(site.seen.length, 1);
+    const sent = site.seen[0];
+    assert.equal(sent.method, "GET");
+    assert.equal(sent.headers.cookie, undefined);
+    assert.equal(sent.headers.authorization, undefined);
+    assert.match(sent.headers.accept, /text\//);
+
+    const [intent] = rows("axis.fetch.intent");
+    const [done] = rows("axis.fetch");
+    assert.equal(intent.fetch.decision, "admitted");
+    assert.ok(intent.fetch.lease_id);
+    assert.deepEqual([done.fetch.decision, done.fetch.lease_id, done.fetch.host, done.fetch.trusted], ["sent", intent.fetch.lease_id, `127.0.0.1:${site.port}`, false]);
+    assert.equal(done.fetch.url_redacted, `${site.origin}/library/asyncio.html`);
+    assert.match(done.fetch.url_digest, /^sha256:/);
+    assert.match(done.fetch.result_digest, /^sha256:/);
+    assert.doesNotMatch(JSON.stringify(done), /concurrent code/, "the ledger keeps the digest, not the page");
+  });
+});
+
+test("a turn whose catalog rows name no sites sends nothing", async () => {
+  await withFetch(async ({ fetchPage, text, rows, turn, site }) => {
+    await turn(INVESTIGATE);
+    const res = await fetchPage(`${site.origin}/library/asyncio.html`);
+    assert.equal(res.isError, true);
+    assert.match(text(res), /no catalog row of this turn names sites/);
+    assert.equal(site.seen.length, 0);
+    assert.deepEqual(rows("axis.fetch").map((r) => r.fetch.reasons), [["no_fetch"]]);
+    assert.equal(rows("axis.fetch.intent").length, 0);
+  });
+});
+
+test("the red rules refuse a URL before anything is sent or judged, and a key is masked in the record", async () => {
+  await withFetch(async ({ fetchPage, text, rows, turn, site, dc }) => {
+    await turn(RESEARCH);
+    const judged = dc.requests.length;
+    const escapedKey = AWS_KEY.replace("IOSF", "%49OSF");
+    const refused = [
+      [await fetchPage("http://docs.python.org/3/"), /is not https/],
+      [await fetchPage("https://10.0.0.5/x"), /IP address/],
+      [await fetchPage(`${site.origin}/packages/asyncio-1.whl`), /not a file/],
+      [await fetchPage(`${site.origin}/x?key=${AWS_KEY}`), /has a credential in it/],
+      [await fetchPage(`${site.origin}/x?key=${escapedKey}`), /has a credential in it/],
+      [await fetchPage(`${site.origin}/library/..%2F..%2Ftutorial/`), /hides a slash/],
+    ];
+    for (const [res, why] of refused) {
+      assert.equal(res.isError, true);
+      assert.match(text(res), why);
+    }
+    assert.equal(site.seen.length, 0);
+    assert.equal(dc.requests.length, judged, "a red rule refuses before DefenseClaw is asked");
+    const recorded = rows("axis.fetch").map((r) => r.fetch);
+    assert.deepEqual(recorded.map((r) => r.reasons), [["not_https"], ["ip_address"], ["not_text"], ["credential"], ["credential"], ["encoded_path"]]);
+    assert.match(recorded[3].url_redacted, /redacted-aws-key/);
+    assert.match(recorded[4].url_redacted, /redacted-aws-key/, "a key written as escapes is masked too");
+    assert.doesNotMatch(JSON.stringify(recorded), new RegExp(`${AWS_KEY}|${escapedKey}`));
+  });
+});
+
+test("a URL that is not under a site the row names is refused", async () => {
+  await withFetch(async ({ fetchPage, text, rows, turn, site }) => {
+    await turn(RESEARCH);
+    const res = await fetchPage("https://go.dev/doc/");
+    assert.match(text(res), /not one this row names/);
+    assert.equal(site.seen.length, 0);
+    assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["not_listed"]);
+  });
+});
+
+test("DefenseClaw's data rules refuse what no red rule knows, and a confirm holds the URL for the approver", async () => {
+  const sent = [];
+  const records = [];
+  const item = { audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" };
+  let verdict = { producer: "defenseclaw", class: "CRITICAL", verdict: "block", reachable: true, severity: "CRITICAL", rule_ids: ["ENT-CUSTOMER-NAME"] };
+  const approvals = [];
+  const ws = createWebFetch({
+    catalog: { rows: [{ egress: [item] }] },
+    consult: async () => verdict,
+    approver: { request: async (a) => (approvals.push(a), { decision: "approved", approver: "bob" }) },
+    grantOf: () => ({ lease_id: "L1", item }),
+    emit: (phase, record) => records.push({ phase, ...record }),
+    fetchImpl: async (url) => (sent.push(url), new Response(PAGE, { status: 200, headers: { "content-type": "text/html" } })),
+  });
+  const refused = await ws.call({ url: "https://docs.python.org/3/library/acme-corp.html" });
+  assert.match(refused.content[0].text, /carried data that may not leave the box/);
+  assert.deepEqual([sent.length, records.at(-1).reasons, records.at(-1).rule_ids], [0, ["data_rule"], ["ENT-CUSTOMER-NAME"]]);
+
+  verdict = { ...verdict, class: "confirm", verdict: "confirm", severity: "MEDIUM", rule_ids: ["ENT-PROJECT"] };
+  const held = await ws.call({ url: "https://docs.python.org/3/library/nightingale.html" });
+  assert.ok(!held.isError);
+  assert.deepEqual([approvals.length, approvals[0].reason, approvals[0].url], [1, "confirm", "https://docs.python.org/3/library/nightingale.html"]);
+  assert.equal(sent.length, 1);
+  assert.equal(approvals[0].url, sent[0]);
+  assert.deepEqual(records.at(-1).approval.held_for, ["confirm"]);
+});
+
+test("the approver sees the URL that leaves, and the ledger keeps the redacted form", async () => {
+  const stem = "https://docs.python.org/3/library/";
+  const longUrl = `${stem}${"n".repeat(1938 - stem.length)}`;
+  const query = "https://docs.python.org/3/library/asyncio.html?password=hunter2-CustomerAcme&TOKEN=abc123&next=keep";
+  const approvals = [];
+  const ledger = [];
+  const sent = [];
+  const item = { ...WEB_ITEM, pages: "require_approval" };
+  const ws = createWebFetch({
+    catalog: { rows: [{ egress: [item] }] },
+    consult: null,
+    approver: { request: async (a) => (approvals.push({ ...a }), { decision: "approved", approver: "bob" }) },
+    grantOf: () => ({ lease_id: "L1", item }),
+    onApproval: (phase, approval) => ledger.push({ ...approval, phase }),
+    fetchImpl: async (url) => (sent.push(url), new Response(PAGE, { status: 200, headers: { "content-type": "text/html" } })),
+  });
+  assert.ok(!(await ws.call({ url: longUrl })).isError);
+  const kept = () => ledger.filter((e) => e.phase === "pending");
+  assert.equal(approvals[0].url, sent[0]);
+  assert.equal(approvals[0].url.length, 1938);
+  assert.equal(kept()[0].url.length, 512, "the ledger keeps the first 512 characters");
+  assert.ok(approvals[0].url.startsWith(kept()[0].url));
+
+  assert.ok(!(await ws.call({ url: query })).isError);
+  assert.equal(approvals[1].url, sent[1]);
+  assert.match(approvals[1].url, /password=hunter2-CustomerAcme&TOKEN=abc123&next=keep/);
+  assert.equal(kept()[1].url, "https://docs.python.org/3/library/asyncio.html?password=<redacted>");
+  assert.doesNotMatch(kept()[1].url, /TOKEN|CustomerAcme|next=keep/);
+});
+
+test("when the data check does not answer, the URL is refused", async () => {
+  await withFetch(async ({ fetchPage, text, rows, turn, site, dc }) => {
+    await turn(RESEARCH);
+    dc.failWith(503);
+    const res = await fetchPage(`${site.origin}/library/asyncio.html`);
+    assert.match(text(res), /the data check did not answer\. Nothing was sent\./);
+    assert.equal(site.seen.length, 0);
+    assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["rules_unreachable"]);
+  });
+});
+
+test("an untrusted page taints the session; a tainted session keeps its web row and fetches only trusted prefixes", async () => {
+  await withFetch(
+    async ({ gw, fetchPage, text, rows, turn, site }) => {
+      await turn(RESEARCH);
+      const library = await fetchPage(`${site.origin}/library/asyncio.html`);
+      await turn(RESEARCH, [{ id: "toolu_s0", tool: "mcp__axis__web_fetch", text: text(library) }]);
+      assert.equal(gw.identity.taint, null, "the trusted page fetched first does not taint");
+
+      const first = await fetchPage(`${site.origin}/tutorial/index.html`);
+      assert.ok(!first.isError);
+      await turn(RESEARCH, [
+        { id: "toolu_s0", tool: "mcp__axis__web_fetch", text: text(library) },
+        { id: "toolu_s1", tool: "mcp__axis__web_fetch", text: text(first) },
+      ]);
+      assert.ok(gw.identity.taint?.reasons.has("outside_source"));
+      assert.ok(gw.identity.taint.tools.has("mcp__axis__web_fetch"));
+      assert.equal(rows("axis.taint")[0].taint.narrowed, null, "a web row is within a tainted session's cap");
+
+      for (const path of ["/tutorial/index.html", "/library/%69ssues/1"]) {
+        const res = await fetchPage(`${site.origin}${path}`);
+        assert.equal(res.isError, true, path);
+        assert.match(text(res), /fetches only trusted prefixes/);
+        assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["tainted"]);
+      }
+      assert.equal(site.seen.length, 2, "an issue page under a trusted prefix is not trusted, escaped or not");
+
+      const trusted = await fetchPage(`${site.origin}/library/asyncio.html`);
+      assert.ok(!trusted.isError);
+      assert.equal(site.seen.length, 3);
+    },
+    { trusted: ["/library/"] },
+  );
+});
+
+test("a page from a trusted prefix does not taint by origin", async () => {
+  await withFetch(
+    async ({ gw, fetchPage, text, rows, turn, site }) => {
+      await turn(RESEARCH);
+      const first = await fetchPage(`${site.origin}/library/asyncio.html`);
+      assert.ok(!first.isError);
+      await turn(RESEARCH, [{ id: "toolu_s1", tool: "mcp__axis__web_fetch", text: text(first) }]);
+      assert.equal(gw.identity.taint, null);
+      assert.equal(rows("axis.taint").length, 0);
+      assert.equal(rows("axis.fetch").at(-1).fetch.trusted, true);
+    },
+    { trusted: ["/library/"] },
+  );
+});
+
+test("a row whose pages need approval holds every fetch, untainted too", async () => {
+  await withFetch(
+    async ({ fetchPage, text, turn, site, admin }) => {
+      await turn(RESEARCH);
+      const pending = fetchPage(`${site.origin}/library/asyncio.html`);
+      await waitFor(async () => (await admin({ op: "list" })).pending.length === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.deepEqual([held.kind, held.reason, held.taint], ["web_fetch", "row", null]);
+      assert.equal(held.url, `${site.origin}/library/asyncio.html`);
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      assert.equal(held.requester?.uid ?? null, uid, "the approver is told whose session asks, as for a held call");
+      assert.equal(site.seen.length, 0);
+      await admin({ op: "approve", approval_id: held.approval_id });
+      assert.equal(text(await pending), PAGE);
+    },
+    { approver: true, pages: "require_approval" },
+  );
+});
+
+test("a held URL longer than 512 characters, parameters and all, reaches the approver whole", async () => {
+  await withFetch(
+    async ({ fetchPage, text, rows, turn, site, admin }) => {
+      await turn(RESEARCH);
+      const path = `/library/${"n".repeat(1500)}.html?password=hunter2-CustomerAcme&TOKEN=abc123&next=keep`;
+      const url = `${site.origin}${path}`;
+      const pending = fetchPage(url);
+      await waitFor(async () => (await admin({ op: "list" })).pending.length === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+      assert.equal(held.url, url);
+      assert.ok(held.url.length > 512);
+      assert.match(held.url, /TOKEN=abc123&next=keep/);
+      assert.equal(site.seen.length, 0);
+      await admin({ op: "approve", approval_id: held.approval_id });
+      assert.equal(text(await pending), pageAt(path));
+      assert.equal(site.seen.at(-1).url, path);
+      const recorded = rows("axis.approval.pending").at(-1).approval.url;
+      assert.equal(recorded.length, 512);
+      assert.doesNotMatch(recorded, /TOKEN|CustomerAcme|next=keep/);
+    },
+    { approver: true, pages: "require_approval" },
+  );
+});
+
+test("a session fetches no more pages than its row allows", async () => {
+  await withFetch(
+    async ({ fetchPage, text, rows, turn, site }) => {
+      await turn(RESEARCH);
+      assert.ok(!(await fetchPage(`${site.origin}/library/asyncio.html`)).isError);
+      const res = await fetchPage(`${site.origin}/library/asyncio.html`);
+      assert.match(text(res), /as many pages as it may/);
+      assert.equal(site.seen.length, 1);
+      assert.deepEqual(rows("axis.fetch").at(-1).fetch.reasons, ["session_limit"]);
+    },
+    { limits: { per_session: 1 } },
+  );
+});
+
+const WEB_ITEM = { audience: "web", sites: ["https://docs.python.org/3/"], pages: "allow" };
+
+function fetchOnStandIns({ item, grantOf = () => ({ lease_id: "L1", item }), approver = null, consult = null, isTainted = () => false, answer, fetchImpl }) {
+  const sent = [];
+  const records = [];
+  const trusted = [];
+  const ws = createWebFetch({
+    catalog: { rows: [{ egress: [item] }] },
+    consult,
+    approver,
+    isTainted,
+    grantOf,
+    emit: (phase, record) => records.push({ phase, ...record }),
+    onTrusted: (d) => trusted.push(d),
+    fetchImpl: async (url, init) => {
+      sent.push({ url, init });
+      if (fetchImpl) return fetchImpl(url, init);
+      const { status = 200, body = PAGE, type = "text/html", headers = {} } = answer ? answer(url, init) : {};
+      return new Response(body, { status, headers: { "content-type": type, ...headers } });
+    },
+  });
+  return { ws, sent, records, trusted };
+}
+
+test("fetches made at once cannot pass the session's count together", async () => {
+  const held = [];
+  const { ws, sent } = fetchOnStandIns({
+    item: { ...WEB_ITEM, pages: "require_approval", limits: { per_session: 1 } },
+    approver: { request: () => new Promise((resolve) => held.push(resolve)) },
+  });
+  const calls = [ws.call({ url: "https://docs.python.org/3/library/asyncio.html" }), ws.call({ url: "https://docs.python.org/3/library/os.html" })];
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const approve of held) approve({ decision: "approved", approver: "bob" });
+  const [first, second] = await Promise.all(calls);
+  assert.ok(!first.isError);
+  assert.match(second.content[0].text, /as many pages as it may/);
+  assert.deepEqual([held.length, sent.length], [1, 1], "the second fetch never reached the approver");
+});
+
+test("a refused fetch gives its place in the session's count back", async () => {
+  const decisions = ["denied", "approved"];
+  const { ws, sent } = fetchOnStandIns({
+    item: { ...WEB_ITEM, pages: "require_approval", limits: { per_session: 1 } },
+    approver: { request: async () => ({ decision: decisions.shift(), approver: "bob" }) },
+  });
+  assert.match((await ws.call({ url: "https://docs.python.org/3/library/asyncio.html" })).content[0].text, /the approver did not approve the page/);
+  assert.ok(!(await ws.call({ url: "https://docs.python.org/3/library/asyncio.html" })).isError);
+  assert.equal(sent.length, 1);
+  assert.match((await ws.call({ url: "https://docs.python.org/3/library/os.html" })).content[0].text, /as many pages as it may/);
+});
+
+test("a URL that escapes past url_chars is refused before the approver, though the model wrote it shorter", async () => {
+  const asked = [];
+  const { ws, sent, records } = fetchOnStandIns({
+    item: { ...WEB_ITEM, pages: "require_approval" },
+    approver: { request: async (a) => (asked.push(a), { decision: "approved", approver: "bob" }) },
+  });
+  const raw = `https://docs.python.org/3/search.html?q=${"é".repeat(700)}&leak=tail`;
+  assert.ok(raw.length < FETCH_LIMITS.url_chars);
+  const out = await ws.call({ url: raw });
+  assert.match(out.content[0].text, /longer than this row allows/);
+  assert.deepEqual([asked.length, sent.length], [0, 0]);
+  assert.deepEqual(records.at(-1).reasons, ["too_long"]);
+});
+
+test("a page approved after its lease ended, or after the turn moved to another lease, is not fetched", async () => {
+  const item = { ...WEB_ITEM, pages: "require_approval" };
+  let grant = null;
+  let approve = null;
+  const { ws, sent, records } = fetchOnStandIns({
+    item,
+    grantOf: () => grant,
+    approver: { request: () => new Promise((resolve) => (approve = resolve)) },
+  });
+  for (const meanwhile of [null, { lease_id: "L2", item }]) {
+    grant = { lease_id: "L1", item };
+    approve = null;
+    const pending = ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+    await waitFor(async () => approve !== null);
+    grant = meanwhile;
+    approve({ decision: "approved", approver: "bob" });
+    assert.match((await pending).content[0].text, /ended or changed while it waited/);
+    assert.ok(records.at(-1).reasons.includes("lease_changed"));
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(records.filter((r) => r.phase === "intent").length, 0, "no intent is recorded for a URL that did not leave");
+});
+
+test("each redirect is checked again; a hop off the sites is refused and not followed", async () => {
+  const { ws, sent, records } = fetchOnStandIns({
+    item: WEB_ITEM,
+    answer: (url) => {
+      if (String(url).includes("asyncio")) {
+        return { status: 302, body: "", headers: { location: "https://attacker.example/x" } };
+      }
+      return { status: 200, body: "should not be read" };
+    },
+  });
+  const res = await ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(res.content[0].text, /not one this row names/);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(records.filter((r) => r.phase === "intent").length, 1);
+  assert.ok(records.at(-1).reasons.includes("not_listed"));
+});
+
+test("a redirect into a trusted prefix is trusted; out of one, a tainted session refuses it and records the hop", async () => {
+  const item = { ...WEB_ITEM, trusted: ["https://docs.python.org/3/library/"] };
+  const into = fetchOnStandIns({
+    item,
+    answer: (url) => (url.includes("/tutorial/") ? { status: 301, headers: { location: "/3/library/asyncio.html" } } : {}),
+  });
+  assert.ok(!(await into.ws.call({ url: "https://docs.python.org/3/tutorial/asyncio.html" })).isError);
+  assert.deepEqual([into.records.at(-1).trusted, into.trusted.length], [true, 1]);
+
+  const out = fetchOnStandIns({
+    item,
+    isTainted: () => true,
+    answer: (url) => (url.includes("/library/") ? { status: 302, headers: { location: "https://docs.python.org/3/tutorial/" } } : {}),
+  });
+  const res = await out.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(res.content[0].text, /fetches only trusted prefixes/);
+  assert.equal(out.sent.length, 1);
+  assert.deepEqual(out.records.at(-1).reasons, ["rules_off", "tainted"]);
+  assert.deepEqual(out.records.at(-1).hops, [{ from_host: "docs.python.org", to_host: "docs.python.org", status: 302 }]);
+});
+
+test("the data rules read the URL decoded too", async () => {
+  const asked = [];
+  const { ws } = fetchOnStandIns({
+    item: WEB_ITEM,
+    consult: async ({ text }) => (asked.push(text), { producer: "defenseclaw", class: "clean", verdict: "allow", reachable: true, severity: "NONE", rule_ids: [] }),
+  });
+  assert.ok(!(await ws.call({ url: "https://docs.python.org/3/search.html?q=acme%20corp%3A%20q3" })).isError);
+  assert.equal(asked.join("\n"), "https://docs.python.org/3/search.html?q=acme%20corp%3A%20q3\nhttps://docs.python.org/3/search.html?q=acme corp: q3");
+});
+
+test("a page past page_bytes, or one that does not answer in time, fails and is not returned", async () => {
+  const big = fetchOnStandIns({ item: { ...WEB_ITEM, limits: { page_bytes: 1024 } }, answer: () => ({ body: "x".repeat(1025) }) });
+  const res = await big.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(res.content[0].text, /the page passed 1024 bytes/);
+  assert.equal(big.records.at(-1).decision, "failed");
+
+  const slow = fetchOnStandIns({
+    item: { ...WEB_ITEM, limits: { timeout_ms: 50 } },
+    // AbortSignal.timeout's timer does not keep Node 22's event loop alive, and
+    // the test runner cancels a test whose loop empties while it waits.
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const alive = setTimeout(() => {}, 10_000);
+        init.signal.addEventListener("abort", () => {
+          clearTimeout(alive);
+          reject(init.signal.reason);
+        });
+      }),
+  });
+  const late = await slow.ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(late.content[0].text, /the fetch failed: .*timeout/i);
+  assert.equal(slow.records.at(-1).decision, "failed");
+});
+
+test("a 200 that is not text is refused after the GET, and a zip is never read as a page", async () => {
+  const { ws, sent, records } = fetchOnStandIns({
+    item: WEB_ITEM,
+    answer: () => ({ status: 200, body: Buffer.from("PK\u0003\u0004"), type: "application/zip" }),
+  });
+  const res = await ws.call({ url: "https://docs.python.org/3/library/asyncio.html" });
+  assert.match(res.content[0].text, /not a file/);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(records.at(-1).reasons, ["rules_off", "not_text"]);
+});
+
+test("GAS_WORKSPACE_TOOLS naming the fetch tool stops the gateway", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "webfetch-"));
+  try {
+    assert.throws(
+      () =>
+        createUnifiedGateway({
+          env: {
+            AUDIT_DB: join(dir, "audit.db"),
+            AXIS_STATE_ROOT: join(dir, "state"),
+            DEVICE_SAMPLE_INTERVAL_MS: "0",
+            GAS_POLICY_ENGINES: "none",
+            GAS_WORKSPACE_TOOLS: "mcp__axis__run,mcp__axis__web_fetch",
+          },
+          exec: okExec,
+        }),
+      /GAS_WORKSPACE_TOOLS may not name mcp__axis__web_fetch/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

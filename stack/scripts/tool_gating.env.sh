@@ -26,6 +26,12 @@ if [ "${GAS_DELEGATE:-off}" = on ]; then
     *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__delegate" ;;
   esac
 fi
+# The gateway serves web_fetch wherever a catalog row names sites
+# (gateway/web_fetch.js); Claude Code's own WebFetch stays disallowed.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__web_fetch,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
+esac
 
 # Also the gateway's file tools, each a governed call like run
 # (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified

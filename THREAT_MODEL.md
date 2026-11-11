@@ -99,6 +99,7 @@ per-call control that does.
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
 | Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc`, or agent or editor configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, editor configs (`.vscode/`, `.idea/`, `*.code-workspace`, `*.run.xml`) and similar files at any depth. |
 | A malicious outside MCP server | A stdio server registered with `GAS_MCP_SERVERS` runs beside the gateway, as its user and outside every sandbox: it can read the ledger, the keys and the workspace, connect anywhere, and leave processes behind when the gateway stops. | The launcher runs each stdio server as its own account, under its own AXIS policy: read-only its install, its runtime and the system directories, writable only its own state folder, nothing of the workspace, the home or GAS's ledger, keys, catalog and sockets. It has no network unless its entry names hosts, and then only those, through AXIS's proxy, with each decision recorded. It gets only the environment its entry lists, and its own cgroup with limits, which the launcher kills when the gateway stops or loses it. Production refuses a stdio entry that cannot be contained ([`stack/shared/outside_containment.js`](./stack/shared/outside_containment.js), [`stack/mcp_launcher/`](./stack/mcp_launcher/launcherd.mjs)). |
+| A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | Where a catalog row names sites, WebFetch GETs a text page on the host ([`stack/gateway/web_fetch.js`](./stack/gateway/web_fetch.js)): no credentials or cookies, each redirect checked again, the URL judged as data leaving, the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes, and nothing where its row has other egress. A URL that isn't HTTPS, an IP, a credential (escaped or not), a path that hides a separator in an escape, a file, or a response that isn't text is refused in code. Two limits remain: a tainted session may still send data in the URL to a trusted prefix, which relies on an attacker not seeing those sites' logs; and by default nothing detects a customer name in a URL ([`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md#as-built)). |
 
 ## What tool-call isolation does not cover
 
@@ -148,18 +149,18 @@ Tool-call isolation complements session isolation; it does not replace it.
 ## Planned routes (not built)
 
 Designed in [`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md) and listed
-here before any of it is built. None of these is a control yet, so none is in
-the table above; each moves there when it ships.
+here before any of it is built. WebFetch has shipped (the fetch row in
+the table above). The rest are not controls yet.
 
 | Threat | Today | Planned control |
 |---|---|---|
 | Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent, starts untainted and reads them as workspace content. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
 | A package as a way in: a look-alike or known-bad package, a substituted file, or an install script that reaches the network or persists | No route: the session sandbox has no network, so a package can't be fetched for it. | The registry hop admits packages the catalog allows, by name, version and hash, from registries it names. The host resolves and checks every package, wheels only, and the install runs with no network and checks the hashes again. A tainted session gets only what the lockfile at the work's pinned commit pins. |
-| A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | WebFetch admits text from sites the catalog names: GET on the host, the URL judged as data leaving, and the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes. |
 | A long-lived process as a way to persist across calls | The runner kills every tool-uid process after each call, so no dev server or index can stay up. | The service envelope: session-owned, under its own lease and uid, with a receipt and a place in status and the ledger, reachable only from that session's turns, and stopped by taint, revocation, lease expiry or the end of the session. |
 
-The registry hop and WebFetch share one line: neither admits an arbitrary URL
-or a downloaded artifact, and no catalog row can change that.
+The registry hop (planned) and WebFetch (built, above) share one line: neither
+admits an arbitrary URL or a downloaded artifact, and no catalog row can
+change that.
 
 ## Cost
 
