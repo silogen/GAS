@@ -16,7 +16,8 @@
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
-//   - tools:     POST /mcp — MCP over Streamable HTTP
+//   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
+//                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
 // axis.toolcall correlate. The two-process entrypoints remain the decoupled
 // alternative; this is the integrated default.
@@ -76,6 +77,7 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
+import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
@@ -198,6 +200,7 @@ export function createUnifiedGateway({
   };
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
+  cfg.fileTools = fileToolsOn(env);
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   // The agent and conversation every row of this session names (shared/agent_id.js).
@@ -227,6 +230,10 @@ export function createUnifiedGateway({
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
+  if (cfg.fileTools && !exec && !fileToolsRunnable(env)) {
+    cfg.fileTools = false;
+    log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
+  }
   /** The work's lineage once the broker has bound it, else null.
    *  parent_session is the session that started this one when it is a
    *  subagent's (identity.parentSessionId()), null on a top-level session. */
@@ -620,7 +627,8 @@ export function createUnifiedGateway({
   // A command a policy engine held for approval waits here for the
   // approver. Approved, it runs once, as a new tool call under fresh lease
   // checks whose record names the approval; anything else returns the held
-  // call. The approver sees the redacted command; the ledger never does.
+  // call. The approver sees the redacted command (a file call as its shell
+  // form); the ledger never does.
   async function approveHeldCommand(held, runArgs) {
     const engine = runArgs.admissionEngine ?? null;
     const approval = {
@@ -636,7 +644,7 @@ export function createUnifiedGateway({
     };
     emitApproval("pending", approval);
     log(`command seq=${runArgs.seq}: approval ${approval.approval_id} requested (${approval.rule_ids.join(",") || "policy"})`);
-    const d = await approver.request({ ...approval, command: redactCommand(runArgs.command), reason: engine?.reason ?? null });
+    const d = await approver.request({ ...approval, command: redactCommand(runArgs.shell ?? runArgs.command), reason: engine?.reason ?? null });
     let result = held;
     if (d.decision === "approved") {
       result = await handleRun({
@@ -831,17 +839,17 @@ export function createUnifiedGateway({
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
   }
 
-  const runToolName = () => `mcp__${mcpServerName}__run`;
+  const ownToolName = (name = "run") => `mcp__${mcpServerName}__${name}`;
 
   // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
   // calls taints the session before the call that completes it runs: in a
   // turn wider than a tainted session may hold, the turn's lease is retired,
   // so that call is refused (lease_revoked) and the next runs narrowed.
-  function taintForChain(engine, command) {
+  function taintForChain(engine, command, tool = "run") {
     const chains = chainRuleIds(engine?.rule_ids);
     if (!chains.length) return;
     taintSession(identity.session, currentTurn, {
-      tool: runToolName(),
+      tool: ownToolName(tool),
       source_class: SOURCE_CLASS.workspace,
       digest: ingressDigest(redactCommand(command)),
       withheld: false,
@@ -854,9 +862,12 @@ export function createUnifiedGateway({
   // keep state. Its verdict on the result acts as the ingress screen's does: a
   // finding withholds the result from the model and taints the session; a
   // chain the call completed taints it. One llm.ingress row (screen post_run).
-  async function reportRun(out, { callId, command, cwd, prerun, trace, lineage }) {
+  // A file tool call is reported as its check presented it (admission).
+  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage }) {
     const report = await dcSession.ran({
-      command,
+      command: admission?.command ?? command,
+      tool: admission?.tool ?? null,
+      input: admission?.input ?? null,
       toolUseId: callId,
       cwd,
       ran: out.ran === true,
@@ -881,7 +892,7 @@ export function createUnifiedGateway({
       screen: "post_run",
       hook_event: report.event,
       tool_use_id: callId,
-      tool: runToolName(),
+      tool: ownToolName(tool),
       source_class: SOURCE_CLASS.workspace,
       digest: ingressDigest(text),
       chars: text.length,
@@ -1023,7 +1034,23 @@ export function createUnifiedGateway({
     return { claimedRaw: authority, missing: false };
   }
 
-  async function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+  function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    return runGoverned({ command }, execImpl, harness, authority, channelLeaseId);
+  }
+
+  // A file tool call (tool_plane/file_tools.js) goes down run's path.
+  // Arguments the tool cannot take are refused before anything is asked or run.
+  function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    const call = compileFileCall(name, args);
+    if (!call.ok) return Promise.resolve({ ran: false, mcpText: call.text, event: null });
+    return runGoverned(call, execImpl, harness, authority, channelLeaseId);
+  }
+
+  // `spec` is a run call ({ command }) or a compiled file call, which also
+  // names what the policy authority is asked (admission), what the ledger
+  // records (argvRedacted, tool) and what an approver sees (shell).
+  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
+    const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
     await ensureSession();
@@ -1116,15 +1143,19 @@ export function createUnifiedGateway({
             }));
         const callCwd = admissionCwd(stateRoot, call);
         const judged = await admission.judge({
-          command,
+          command: spec.admission?.command ?? command,
+          tool: spec.admission?.tool,
+          input: spec.admission?.input,
+          argvRedacted: spec.argvRedacted,
           identity: call,
           trace,
           cwd: callCwd,
           toolUseId: callId,
         });
-        if (dcSession) taintForChain(judged.admissionEngine, command);
+        if (dcSession) taintForChain(judged.admissionEngine, spec.shell ?? command, spec.tool);
         const runArgs = {
           command,
+          ...(spec.argvRedacted ? { argvRedacted: spec.argvRedacted, toolName: spec.tool, shell: spec.shell } : {}),
           identity: call,
           seq,
           trace,
@@ -1150,7 +1181,16 @@ export function createUnifiedGateway({
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {
-          out = await reportRun(out, { callId, command, cwd: callCwd, prerun: judged.admissionEngine, trace, lineage: call.lineage });
+          out = await reportRun(out, {
+            callId,
+            command,
+            tool: spec.tool,
+            admission: spec.admission,
+            cwd: callCwd,
+            prerun: judged.admissionEngine,
+            trace,
+            lineage: call.lineage,
+          });
         }
         return out;
       },
@@ -1533,6 +1573,24 @@ export function createUnifiedGateway({
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
+    if (cfg.fileTools) {
+      for (const def of fileToolDefinitions(roleHelp)) {
+        mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
+          const out = await runFileTool(
+            def.name,
+            args,
+            exec,
+            {
+              client: clientOf(mcp),
+              toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+            },
+            authority,
+            channelLeaseId,
+          );
+          return { content: [{ type: "text", text: out.mcpText }] };
+        });
+      }
+    }
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
       await ensureSession();
       return {
@@ -1744,7 +1802,7 @@ export function createUnifiedGateway({
   }
 
   return {
-    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     door,
     ledgerReady: ledger.ready, checkpointer: ledger.checkpointer,
     delegate: delegateTask,

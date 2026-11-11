@@ -216,8 +216,13 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  *   resultBodies?: boolean,
+ *   argvRedacted?: string[] | null,
+ *   toolName?: string,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
+ *   A file tool call (file_tools.js) brings the argv the ledger records for it
+ *   (its tool and arguments, contents as digests) and its tool's name; a run
+ *   call records its redacted command as bash -c.
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
@@ -246,8 +251,10 @@ export async function handleRun({
   issueTicket = null,
   syncLease = null,
   resultBodies = true,
+  argvRedacted: recordedArgv = null,
+  toolName = "run",
 }) {
-  const argvRedacted = ["bash", "-c", redactCommand(command)];
+  const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
     policyDigest: policyDigest || identity.lineage?.policy_digest || env.EXPECTED_POLICY_DIGEST || null,
     envelope: identity.lineage?.envelope || null,
@@ -501,6 +508,7 @@ export async function handleRun({
       trace,
       admission: admission.policyAdmission,
       harness,
+      toolName,
       publishScan,
     });
     const durable = emitDurable({
@@ -678,6 +686,7 @@ export async function handleRun({
       admission: admission.policyAdmission,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
+      toolName,
       publishScan: read.scan,
     });
     const durable = emitDurable({
@@ -851,6 +860,7 @@ export async function handleRun({
       admission: admission.policyAdmission,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
+      toolName,
       publishScan: verified.scan,
     });
     const durable = emitDurable({
@@ -912,6 +922,7 @@ export async function handleRun({
     commandId: receipt?.command_id,
     handleId: receipt?.handle_id,
     harness,
+    toolName,
   });
   const durable = emitDurable({
     sqliteSink: sink,

@@ -160,7 +160,7 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     const answer = JSON.parse(out.answer);
     assert.equal(answer.lease, out.lease);
     assert.equal(answer.depth, 1);
-    assert.deepEqual(answer.tools, ["delegate", "run", "session_info"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
+    assert.deepEqual(answer.tools, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "write"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
     assert.equal(answer.runs.length, 1);
     assert.equal(answer.runs[0].isError, false);
     assert.match(answer.runs[0].text, /ran pytest -x/);
@@ -351,7 +351,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     await post(conversation("run the tests"));
     const { client, names } = await tools(port);
     try {
-      assert.deepEqual(names, ["delegate", "run", "session_info"]);
+      assert.deepEqual(names, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "write"]);
       const res = await client.callTool({ name: "delegate", arguments: { task: "run the tests RUN<<pytest -q>>" } });
       assert.equal(res.isError, undefined);
       assert.match(res.content[0].text, /^Sub-agent parent\.sub-\w+ answered/);
@@ -363,7 +363,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     async ({ port }) => {
       const { client, names } = await tools(port);
       await client.close();
-      assert.deepEqual(names, ["run", "session_info"]);
+      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
     },
     { env: { GAS_DELEGATE: "off" } },
   );
@@ -385,7 +385,7 @@ test("a subagent delegates in turn: each level's lease hangs off the turn above 
     assert.deepEqual([two.depth, two.tools.includes("delegate")], [2, true]);
     assert.match(two.delegated[0].text, /answered \(level 3, /);
     const three = answerOf(two.delegated[0].text);
-    assert.deepEqual(three.tools, ["run", "session_info"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
+    assert.deepEqual(three.tools, ["edit", "glob", "grep", "read", "run", "session_info", "write"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
     assert.match(three.runs[0].text, /ran pytest -k two/);
 
     const starts = Object.fromEntries(rows("axis.subagent.start").map((e) => [e.subagent.depth, e.subagent]));
@@ -411,7 +411,7 @@ test("with GAS_DELEGATE_DEPTH=1 a subagent is not offered delegate", async () =>
       const out = await gw.delegate("run the tests DELEGATE[[run the tests]]");
       assert.equal(out.outcome, "answered", out.text);
       const one = JSON.parse(out.answer);
-      assert.deepEqual(one.tools, ["run", "session_info"]);
+      assert.deepEqual(one.tools, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
       assert.deepEqual(one.delegated, [{ text: "delegate is not offered", isError: true }]);
     },
     { env: { GAS_DELEGATE_DEPTH: "1" } },

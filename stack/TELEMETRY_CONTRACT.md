@@ -847,7 +847,10 @@ has a lease.
 | Field | Type | Description |
 |-------|------|-------------|
 | `seq` | integer | 0-based, monotonic per session |
-| `argv_redacted` | string[] | the executed argv with recognised secrets masked as `<redacted>` |
+| `argv_redacted` | string[] | the executed argv with recognised secrets masked as `<redacted>`. For one of the gateway's file tools, the tool and its arguments instead, with each content as its digest and size, e.g. `["write", "src/app.py", "content sha256:… 812 bytes"]` |
+
+`attributes."tool.name"` is `run`, or the file tool's name (`read`, `write`,
+`edit`, `glob`, `grep`).
 
 Only the **redacted** argv is persisted — the raw command is never written to the
 audit DB. AXIS performs no command-string inspection, so `redactCommand()`
@@ -1199,7 +1202,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run` and `mcp__axis__session_info`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |

@@ -158,12 +158,13 @@ export function createDefenseClawSession(
    * How a run call ended. Returns { event, verdict, truncated, scanned } with
    * DefenseClaw's verdict on the call's result, or null when nothing was
    * reported.
-   * @param {{ command: string, toolUseId: string, cwd?: string|null, ran: boolean,
-   *           event: object, result?: object|null, prerun?: object|null, trace?: object|null }} run
-   *   event is the axis.toolcall record; prerun its admission.engine block;
-   *   trace its turn's.
+   * @param {{ command: string, tool?: string|null, input?: object|null, toolUseId: string, cwd?: string|null,
+   *           ran: boolean, event: object, result?: object|null, prerun?: object|null, trace?: object|null }} run
+   *   tool and input name a file tool call as its check did (the Claude Code
+   *   tool and its arguments), null for a run; event is the axis.toolcall
+   *   record; prerun its admission.engine block; trace its turn's.
    */
-  async function ran({ command, toolUseId, cwd = null, ran: didRun, event, result = null, prerun = null, trace = null }) {
+  async function ran({ command, tool = null, input = null, toolUseId, cwd = null, ran: didRun, event, result = null, prerun = null, trace = null }) {
     if (!pairing || ended || !toolUseId) return null;
     if (!didRun && refusedByDefenseClaw(prerun)) return null;
     await start();
@@ -175,6 +176,8 @@ export function createDefenseClawSession(
         trace,
         toolUseId,
         command,
+        tool,
+        input,
         cwd,
         toolResponse: r.response,
         error: name === "PostToolUse" ? null : failureReason(event, result),

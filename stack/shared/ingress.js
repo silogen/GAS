@@ -7,11 +7,11 @@
 // authority is to narrow it. Two things decide what a result does:
 //
 //   source class  where the bytes came from. The workspace tools return the
-//                 user's side: by default the gateway's own (run: the user's
-//                 repo and command output; session_info: the gateway's session
-//                 record) and the harness's bookkeeping (TodoWrite,
-//                 AskUserQuestion, ExitPlanMode: the harness's or the user's
-//                 own words). Anything else (another MCP server, a Q&A
+//                 user's side: by default the gateway's own (run and the file
+//                 tools: the user's repo and command output; session_info:
+//                 the gateway's session record) and the harness's bookkeeping
+//                 (TodoWrite, AskUserQuestion, ExitPlanMode: the harness's or
+//                 the user's own words). Anything else (another MCP server, a Q&A
 //                 service, a web fetch) is outside content: it taints the
 //                 session whatever a detector says about it.
 //   consult       DefenseClaw on the text. block or HIGH/CRITICAL withholds the
@@ -35,12 +35,17 @@ export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "ou
  *  effect outside the harness. */
 export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
 
+/** The gateway's file tools (on unless GAS_FILE_TOOLS=off, gateway/tool_plane/file_tools.js):
+ *  the user's files, read and written under the turn's lease like run. */
+export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"]);
+
 // A subagent's answer is screened like a run result; a subagent that read
 // content that taints it taints the delegating session itself.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
   "mcp__axis__run",
   "mcp__axis__delegate",
   "mcp__axis__session_info",
+  ...FILE_TOOLS.map((t) => `mcp__axis__${t}`),
   ...HARNESS_BOOKKEEPING_TOOLS,
 ]);
 
