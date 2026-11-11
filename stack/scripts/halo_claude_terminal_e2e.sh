@@ -23,13 +23,14 @@
 # answers its first-run screens; a typed prompt makes its run call in the VM,
 # recorded in the ledger; a detach leaves it running, and the next attach gets
 # its screen again. A command typed after `!` (bash mode, `!id`) starts
-# nothing, and Claude Code goes on.
+# nothing, Claude Code goes on, and the client tells the developer why.
 # T3, the same through the session door (GATEWAY_SESSION_DOOR): nothing starts
 # and no terminal opens before the session is started there;
 # `session_door.mjs start --interactive` starts it and puts the terminal on
 # Claude Code's interface, which opens at its prompt with no first-run screen
 # and no marketplace install (axis_guest_claude_tty_argv, the launch's seed); a
-# typed prompt makes its run call; the ledger has the attach (the kernel's uid,
+# typed prompt makes its run call, and after "!id" the refusal reaches the
+# developer through the door; the ledger has the attach (the kernel's uid,
 # the sandbox, the work's root lease, the size) and the detach; revoking the
 # work's lease closes the attached terminal with a notice, and the door refuses
 # the next one.
@@ -366,6 +367,14 @@ sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "rep
     else
       pass "T2: \"!id\" started nothing and Claude Code went on: the harness can start no process (gateway run calls of id: $(gateway_id_calls))"
     fi
+    # Claude Code says only "Interrupted"; the client says why (#116). Claude
+    # Code may draw over the line, so it is looked for in what was written.
+    if grep -aqF 'refused: the harness tried to start a process' "$D/t2c.bin" \
+      && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t2c.bin"; then
+      pass "T2: after \"!id\" the developer was told why: a [gas-terminal] refused line, and the window title"
+    else
+      fail "T2: after \"!id\" nothing told the developer why ($D/t2c.bin)"
+    fi
     echo "  bash mode, the screen's last words: $(python3 -c 'import re, sys
 text = re.sub(r"[\u2500-\u259f]+", " ", sys.stdin.read())
 print(re.sub(r"\s+", " ", text)[-600:])' <<<"$t2c_text")"
@@ -375,6 +384,7 @@ import os, sys
 sandbox = sys.argv[1].encode()
 # The client's own window title is the one OSC on the screen that is not Claude Code's.
 titles = (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-] detaches)\x07" % sandbox,
+          b"\x1b]0;GAS: %s: refused a process start (Ctrl-] detaches)\x07" % sandbox,
           b"\x1b]0;GAS: detached from %s\x07\x1b[23;0t" % sandbox)
 for path in sys.argv[2:]:
     if not os.path.exists(path):
@@ -446,6 +456,12 @@ try {
   {"send": "Use the run tool to echo PONG and then stop.\r"},
   {"check": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${VERIFY3[@]}"), "code": 0, "retry": 240, "timeout": 30},
   {"expect": "PONG", "timeout": 120},
+  {"send": "!"},
+  {"wait": 1},
+  {"send": "id"},
+  {"wait": 1},
+  {"send": "\r"},
+  {"wait": 15},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
 ]
@@ -466,6 +482,13 @@ EOF
 sys.path.insert(0, sys.argv[1])
 from terminal_drive import screen_text
 sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "replace")))' "$HERE" "$D/t3.bin" 2>/dev/null)"
+    # The door relays the helper's frames, the refusal (#116) among them.
+    if grep -aqF 'refused: the harness tried to start a process' "$D/t3.bin" \
+      && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t3.bin"; then
+      pass "T3: after \"!id\" through the door the developer was told why: the refused line and the window title"
+    else
+      fail "T3: after \"!id\" through the door nothing told the developer why ($D/t3.bin)"
+    fi
     if grep -q 'Failed to install Anthropic marketplace' <<<"$t3_text"; then
       fail "T3: Claude Code still tried to install its plugin marketplace"
     else

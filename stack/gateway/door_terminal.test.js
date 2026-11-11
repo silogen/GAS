@@ -115,12 +115,14 @@ test("an attach the broker lets in relays keys and sizes in, the screen out, and
   assert.deepEqual(helper.got, [{ kind: "data", bytes: Buffer.from("ab") }, { kind: "resize", rows: 40, cols: 120 }]);
 
   helper.send({ kind: "data", bytes: Buffer.from("screen") });
+  helper.send({ kind: "refused", count: 2 });
   helper.send({ kind: "report", report: { bytes_out: 6, bytes_in: 2, dropped: { osc: 1 } } });
   helper.send({ kind: "exit", code: 0 });
   helper.close();
   await running;
   await until(() => screen.some((f) => f.kind === "exit"));
-  assert.deepEqual(screen.map((f) => f.kind), ["data", "report", "exit"], "the harness's last frames reach the person before the close");
+  assert.deepEqual(screen.map((f) => f.kind), ["data", "refused", "report", "exit"], "the harness's last frames reach the person before the close");
+  assert.equal(screen.find((f) => f.kind === "refused").count, 2, "a refused process start reaches the person through the door");
   const [, detach] = sink.calls.at(-1);
   assert.deepEqual(detach, {
     session: "s-door",

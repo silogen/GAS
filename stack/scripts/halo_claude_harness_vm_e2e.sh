@@ -515,21 +515,25 @@ want "UDP bind 127.0.0.1:0" EPERM
 want "UDP send to 127.0.0.1:13400" EPERM
 want status "CapEff: 0+, CapBnd: 0+, NoNewPrivs: 1, Seccomp: 2"
 echo "harness profile: writes only its home and /tmp; no ptrace, no new process, no kernel interfaces; over IP a TCP stream to guest-proxy only (no UDP, raw or SCTP socket, nothing bound or sent past it)"
+# The runner's exec of the harness is the only one let through; every later
+# exec fails ENOSYS before Landlock is asked.
 for copy in /home/harness/harness-probe-copy /tmp/harness-probe-copy; do
   OUT="$(probe exec "$copy" harness-probe say EXECUTED 2>&1 || true)"
-  [ "$OUT" = EACCES ] || die "harness profile: exec of $copy, which it wrote: $OUT"
+  [ "$OUT" = ENOSYS ] || die "harness profile: exec of $copy, which it wrote: $OUT"
 done
 OUT="$(probe exec /lib64/ld-linux-x86-64.so.2 /tmp/harness-probe-copy harness-probe say EXECUTED 2>&1 || true)"
-echo "$OUT" | grep -q EXECUTED && die "harness profile: the loader ran a file it wrote: $OUT"
+[ "$OUT" = ENOSYS ] || die "harness profile: the loader ran a file it wrote: $OUT"
+OUT="$(probe exec /lib64/ld-linux-x86-64.so.2 /usr/bin/id 2>&1 || true)"
+[ "$OUT" = ENOSYS ] || die "harness profile: the loader ran /usr/bin/id (#116): $OUT"
 OUT="$(probe exec-memfd 2>&1 || true)"
 echo "$OUT" | grep -q EXECUTED && die "harness profile: a memfd it wrote ran: $OUT"
-for program in /usr/bin/python3 /bin/sh; do
+for program in /usr/bin/python3 /bin/sh /usr/local/bin/axis-channel; do
   OUT="$(probe exec "$program" -c 'echo EXECUTED' 2>&1 || true)"
-  [ "$OUT" = EACCES ] || die "harness profile: $program ran: $OUT"
+  [ "$OUT" = ENOSYS ] || die "harness profile: $program ran: $OUT"
 done
-echo "harness profile: nothing it wrote runs (directly, through the loader, from a memfd), nor python3 or sh"
-OUT="$(probe exec /usr/local/bin/axis-channel harness-probe say EXECUTED 2>&1 || true)"
-[ "$OUT" = EXECUTED ] || die "invalid-negative: axis-channel, which the profile lets it run, did not run: $OUT"
+echo "harness profile: it execs nothing after its own start (what it wrote, the loader on /usr/bin/id, a memfd, python3, sh, axis-channel)"
+OUT="$(probe say EXECUTED 2>&1 || true)"
+[ "$OUT" = EXECUTED ] || die "invalid-negative: the runner did not start axis-channel as the harness: $OUT"
 OUT="$(HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=8000 "${CTL[@]}" harness /usr/bin/python3 -c pass 2>&1 || true)"
 echo "$OUT" | grep -q 'is not under /harness or /usr/local/bin/axis-channel' \
   || die "the runner started /usr/bin/python3 as the harness: $OUT"

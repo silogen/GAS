@@ -6,14 +6,20 @@
 // attach_terminal on the helper's control socket; after its ok line the
 // connection carries frames: a kind byte, a big-endian u32 length and the
 // payload. Keys (DATA) and sizes (RESIZE) go to the helper; the harness's
-// output (DATA, as the helper's filter passed it), its exit (EXIT) and what
-// passed through the terminal (REPORT) come back, and then the end.
+// output (DATA, as the helper's filter passed it), the new processes its
+// profile refused it (REFUSED, a count), its exit (EXIT) and what passed
+// through the terminal (REPORT) come back, and then the end.
 
 import net from "node:net";
 
 import { CONTROL_PROTOCOL_VERSION, SandboxError } from "./isolation_sandbox.js";
 
-export const FRAME = Object.freeze({ DATA: 1, RESIZE: 2, EXIT: 3, REPORT: 4 });
+export const FRAME = Object.freeze({ DATA: 1, RESIZE: 2, EXIT: 3, REPORT: 4, REFUSED: 5 });
+
+/** What the client says when the harness was refused a new process. */
+export const REFUSED_NOTICE =
+  "[gas-terminal] refused: the harness tried to start a process, and in the session VM it can start none: " +
+  "a ! command, a hook or the status line does not run here";
 export const MAX_FRAME = 64 * 1024;
 export const MAX_TTY_SIDE = 1000;
 const MAX_ANSWER_BYTES = 64 * 1024;
@@ -76,6 +82,9 @@ function decode(kind, payload) {
       return { kind: "exit", code: payload.readInt32BE(0) };
     case FRAME.REPORT:
       return { kind: "report", report: JSON.parse(payload.toString("utf8")) };
+    case FRAME.REFUSED:
+      if (payload.length !== 4) throw new SandboxError("protocol", "refused frame needs 4 bytes");
+      return { kind: "refused", count: payload.readUInt32BE(0) };
     case FRAME.RESIZE:
       if (payload.length !== 4) throw new SandboxError("protocol", "resize frame needs 4 bytes");
       return { kind: "resize", rows: payload.readUInt16BE(0), cols: payload.readUInt16BE(2) };
@@ -98,6 +107,11 @@ export function encodeDecoded(frame) {
     }
     case "report":
       return encodeFrame(FRAME.REPORT, Buffer.from(JSON.stringify(frame.report)));
+    case "refused": {
+      const count = Buffer.alloc(4);
+      count.writeUInt32BE(frame.count, 0);
+      return encodeFrame(FRAME.REFUSED, count);
+    }
     default:
       throw new SandboxError("protocol", `unknown terminal frame ${frame.kind}`);
   }
@@ -181,6 +195,7 @@ export function titleSequences(sandboxId) {
   const id = String(sandboxId ?? "").replace(/[^\w.-]/g, "");
   return {
     attach: `\x1b[22;0t\x1b]0;GAS: ${id} (Ctrl-] detaches)\x07`,
+    refused: `\x1b]0;GAS: ${id}: refused a process start (Ctrl-] detaches)\x07`,
     leave: `\x1b]0;GAS: detached from ${id}\x07\x1b[23;0t`,
   };
 }

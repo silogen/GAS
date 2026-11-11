@@ -1675,7 +1675,9 @@ fn spawn_detached_harness(
         .stderr(stderr)
         .process_group(0);
     if let Some(profile) = profile {
-        profile.install(&mut command);
+        profile
+            .install(&mut command)
+            .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
     }
     let child = command
         .spawn()
@@ -1865,7 +1867,9 @@ async fn execute_under(
         .process_group(0)
         .kill_on_drop(true);
     if let Some(profile) = profile {
-        profile.install_async(&mut command);
+        profile
+            .install_async(&mut command, None)
+            .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
     }
     let mut child = command
         .spawn()

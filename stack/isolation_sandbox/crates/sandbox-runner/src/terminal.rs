@@ -41,7 +41,9 @@ use tokio::{
 };
 
 use crate::{
-    connect, harness_profile::Prepared, Channel, RunnerConfig, RunnerError, ToolCommandSpec, Transport, TOOL_PATH,
+    connect,
+    harness_profile::{Prepared, Refusals},
+    Channel, RunnerConfig, RunnerError, ToolCommandSpec, Transport, TOOL_PATH,
 };
 
 const READ_CHUNK: usize = 16 * 1024;
@@ -84,14 +86,15 @@ pub(crate) async fn start(
         .await
         .map_err(|error| RunnerError::Io(format!("terminal hello: {error}")))?;
 
-    let child = spawn(config, spec, &slave, profile)?;
+    let (refused_tx, refused) = mpsc::unbounded_channel();
+    let child = spawn(config, spec, &slave, profile, Some(refused_tx))?;
     drop(slave);
     let pid = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .ok_or_else(|| RunnerError::SpawnFailed("the harness has no pid".into()))?;
     let master = AsyncFd::new(master).map_err(|error| RunnerError::SpawnFailed(format!("pty: {error}")))?;
-    tokio::spawn(relay(child, master, stream, size));
+    tokio::spawn(relay(child, master, stream, size, refused));
     Ok(pid)
 }
 
@@ -133,6 +136,7 @@ fn spawn(
     spec: &ToolCommandSpec,
     slave: &OwnedFd,
     profile: Option<&Prepared>,
+    refused: Option<Refusals>,
 ) -> Result<Child, RunnerError> {
     let stdio = || {
         slave
@@ -165,7 +169,9 @@ fn spawn(
         });
     }
     if let Some(profile) = profile {
-        profile.install_async(&mut command);
+        profile
+            .install_async(&mut command, refused)
+            .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
     }
     command
         .spawn()
@@ -231,7 +237,13 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-async fn relay(mut child: Child, master: AsyncFd<PtyMaster>, stream: Box<dyn Channel>, mut size: TtySize) {
+async fn relay(
+    mut child: Child,
+    master: AsyncFd<PtyMaster>,
+    stream: Box<dyn Channel>,
+    mut size: TtySize,
+    mut refused: mpsc::UnboundedReceiver<()>,
+) {
     let (mut read, mut write) = tokio::io::split(stream);
     // Frames are read whole in a task of their own: a read cancelled half
     // way through a frame would lose its place in the stream.
@@ -245,8 +257,22 @@ async fn relay(mut child: Child, master: AsyncFd<PtyMaster>, stream: Box<dyn Cha
     });
     let mut buf = vec![0_u8; READ_CHUNK];
     let mut output = true;
+    let mut gate = true;
     let exited = loop {
         tokio::select! {
+            // A burst of refusals, one frame.
+            told = refused.recv(), if gate => match told {
+                Some(()) => {
+                    let mut count = 1_u32;
+                    while refused.try_recv().is_ok() {
+                        count = count.saturating_add(1);
+                    }
+                    if write_terminal_frame(&mut write, &TerminalFrame::Refused(count)).await.is_err() {
+                        break None;
+                    }
+                }
+                None => gate = false,
+            },
             read = read_master(&master, &mut buf), if output => match read {
                 Some(n) => {
                     if write_terminal_frame(&mut write, &TerminalFrame::Data(buf[..n].to_vec())).await.is_err() {
@@ -549,7 +575,7 @@ echo "got:$line""#;
             env: std::collections::BTreeMap::from([("OUTSIDE".to_owned(), outside.display().to_string())]),
         };
         let (master, slave) = open_pty(TtySize { rows: 24, cols: 80 }).unwrap();
-        let mut child = spawn(&config, &spec, &slave, Some(&profile)).unwrap();
+        let mut child = spawn(&config, &spec, &slave, Some(&profile), None).unwrap();
         drop(slave);
         let master = AsyncFd::new(master).unwrap();
         let mut seen = String::new();

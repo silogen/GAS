@@ -6,8 +6,9 @@
 //!
 //! When the helper starts a harness with a `tty`, the runner opens a pty for
 //! it, dials the helper on [`TERMINAL_VSOCK_PORT`], sends one
-//! [`TerminalHello`] line and then [`TerminalFrame`]s: the pty's output and
-//! the harness's exit up, keys and the terminal's size down. A client that
+//! [`TerminalHello`] line and then [`TerminalFrame`]s: the pty's output, the
+//! new processes the harness was refused and its exit up, keys and the
+//! terminal's size down. A client that
 //! attaches with [`crate::ControlOperation::AttachTerminal`] speaks the same
 //! frames to the helper once its request is answered, and reads the output
 //! only as the helper's filter passed it.
@@ -61,6 +62,9 @@ pub struct TerminalReport {
     pub bytes_in: u64,
     /// What the filter dropped, counted by kind.
     pub dropped: BTreeMap<String, u64>,
+    /// New processes the harness's profile refused it.
+    #[serde(default)]
+    pub refused: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,12 +78,17 @@ pub enum TerminalFrame {
     Exit(i32),
     /// Helper to client, last: what passed through the terminal.
     Report(TerminalReport),
+    /// Up: the harness was refused this many new processes (a `!` command,
+    /// a hook, the status line) since the last such frame. A count, not
+    /// text: the client says what it means.
+    Refused(u32),
 }
 
 const DATA: u8 = 1;
 const RESIZE: u8 = 2;
 const EXIT: u8 = 3;
 const REPORT: u8 = 4;
+const REFUSED: u8 = 5;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -126,6 +135,7 @@ pub async fn read_terminal_frame(
             Ok(Some(TerminalFrame::Resize(size)))
         }
         EXIT => Ok(Some(TerminalFrame::Exit(i32::from_be_bytes(four(&payload)?)))),
+        REFUSED => Ok(Some(TerminalFrame::Refused(u32::from_be_bytes(four(&payload)?)))),
         REPORT => serde_json::from_slice(&payload)
             .map(|report| Some(TerminalFrame::Report(report)))
             .map_err(|error| invalid(format!("terminal report: {error}"))),
@@ -147,6 +157,7 @@ pub async fn write_terminal_frame(
         }
         TerminalFrame::Exit(code) => (EXIT, Cow::Owned(code.to_be_bytes().to_vec())),
         TerminalFrame::Report(report) => (REPORT, Cow::Owned(serde_json::to_vec(report)?)),
+        TerminalFrame::Refused(count) => (REFUSED, Cow::Owned(count.to_be_bytes().to_vec())),
     };
     if payload.len() > MAX_TERMINAL_FRAME {
         return Err(io::Error::new(
@@ -181,6 +192,7 @@ mod tests {
             bytes_out: 12,
             bytes_in: 3,
             dropped: BTreeMap::from([("osc".to_owned(), 2)]),
+            refused: 1,
         };
         for frame in [
             TerminalFrame::Data(b"hello \x1b[31mred\x1b[0m".to_vec()),
@@ -188,6 +200,7 @@ mod tests {
             TerminalFrame::Resize(TtySize { rows: 40, cols: 120 }),
             TerminalFrame::Exit(0),
             TerminalFrame::Exit(128 + 9),
+            TerminalFrame::Refused(3),
             TerminalFrame::Report(report),
         ] {
             assert_eq!(round_trip(frame.clone()).await, frame);
@@ -212,11 +225,12 @@ mod tests {
         let too_long = u32::try_from(MAX_TERMINAL_FRAME + 1).unwrap().to_be_bytes();
         for bytes in [
             vec![DATA, too_long[0], too_long[1], too_long[2], too_long[3]],
-            vec![9, 0, 0, 0, 0],
+            vec![6, 0, 0, 0, 0],
             vec![RESIZE, 0, 0, 0, 2, 0, 1],
             vec![RESIZE, 0, 0, 0, 4, 0, 0, 0, 80],
             vec![RESIZE, 0, 0, 0, 4, 0x27, 0x11, 0, 80],
             vec![EXIT, 0, 0, 0, 1, 0],
+            vec![REFUSED, 0, 0, 0, 2, 0, 1],
             vec![REPORT, 0, 0, 0, 2, b'{', b'x'],
         ] {
             let (mut a, mut b) = duplex(64);

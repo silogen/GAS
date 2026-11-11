@@ -34,6 +34,7 @@ test("frames read back whole, however the stream is cut", () => {
   const stream = Buffer.concat([
     encodeFrame(FRAME.DATA, Buffer.from("hi \x1b[31mred")),
     resizeFrame({ rows: 40, cols: 120 }),
+    encodeFrame(FRAME.REFUSED, Buffer.from([0, 0, 0, 2])),
     exitFrame(-1),
     encodeFrame(FRAME.REPORT, Buffer.from(JSON.stringify(report))),
     encodeFrame(FRAME.DATA),
@@ -41,6 +42,7 @@ test("frames read back whole, however the stream is cut", () => {
   const want = [
     { kind: "data", bytes: Buffer.from("hi \x1b[31mred") },
     { kind: "resize", rows: 40, cols: 120 },
+    { kind: "refused", count: 2 },
     { kind: "exit", code: -1 },
     { kind: "report", report },
     { kind: "data", bytes: Buffer.alloc(0) },
@@ -58,6 +60,7 @@ test("an oversized or unknown frame is refused, and keys are split to the frame 
   header.writeUInt32BE(MAX_FRAME + 1, 1);
   assert.throws(() => new FrameReader().push(header), /terminal frame of/);
   assert.throws(() => new FrameReader().push(Buffer.from([9, 0, 0, 0, 0])), /unknown terminal frame kind 9/);
+  assert.throws(() => new FrameReader().push(Buffer.from([FRAME.REFUSED, 0, 0, 0, 1, 0])), /refused frame needs 4 bytes/);
   assert.throws(() => encodeFrame(FRAME.DATA, Buffer.alloc(MAX_FRAME + 1)), RangeError);
   const frames = keyFrames(Buffer.alloc(MAX_FRAME * 2 + 1, 0x61));
   assert.equal(frames.length, 3);
@@ -157,6 +160,7 @@ test("the window title names GAS while attached, and the old one comes back on l
   const title = titleSequences("sbx-1a2b");
   assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07");
   assert.equal(title.leave, "\x1b]0;GAS: detached from sbx-1a2b\x07\x1b[23;0t");
+  assert.equal(title.refused, "\x1b]0;GAS: sbx-1a2b: refused a process start (Ctrl-] detaches)\x07");
   // A sandbox id from the helper never brings a sequence of its own.
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
   assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");

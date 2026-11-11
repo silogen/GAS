@@ -18,7 +18,9 @@
 // Ctrl-] detaches, and the harness goes on; attach again to come back. While
 // attached the window title names GAS and the sandbox: the harness cannot set
 // a title, so a screen that says you have left it, under that title, is the
-// harness's. Exits with the harness's exit code when it ends, 0 on a detach, 1
+// harness's. When the harness is refused a new process (a `!` command, a hook,
+// the status line), this says so on a line of its own and in the title.
+// Exits with the harness's exit code when it ends, 0 on a detach, 1
 // when the helper refuses or the terminal closes, 2 when the helper cannot be
 // reached.
 
