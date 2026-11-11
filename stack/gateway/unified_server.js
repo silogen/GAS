@@ -1110,7 +1110,12 @@ export function createUnifiedGateway({
     approver,
     isTainted,
     grantOf: webGrant,
-    approvalContext: () => ({ session: identity.session, turn: currentTurn, taint: taintSummary(identity.taint) }),
+    approvalContext: () => ({
+      session: identity.session,
+      turn: currentTurn,
+      requester: requester(),
+      taint: taintSummary(identity.taint),
+    }),
     emit: (phase, record) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
     onApproval: emitApproval,

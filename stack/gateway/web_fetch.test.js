@@ -382,6 +382,8 @@ test("a row whose pages need approval holds every fetch, untainted too", async (
       const [held] = (await admin({ op: "list" })).pending;
       assert.deepEqual([held.kind, held.reason, held.taint], ["web_fetch", "row", null]);
       assert.equal(held.url, `${site.origin}/library/asyncio.html`);
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      assert.equal(held.requester?.uid ?? null, uid, "the approver is told whose session asks, as for a held call");
       assert.equal(site.seen.length, 0);
       await admin({ op: "approve", approval_id: held.approval_id });
       assert.equal(text(await pending), PAGE);
