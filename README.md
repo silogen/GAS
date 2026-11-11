@@ -223,6 +223,35 @@ boots sandboxes and times them; with a frontier key in `ANTHROPIC_BASE_URL` and
 runs Claude Code with every tool call in one Firecracker VM per session
 ([`stack/isolation_sandbox/`](./stack/isolation_sandbox/README.md)).
 
+**Push a change to GitHub.** The agent never holds a GitHub credential, and a
+push goes out in two steps, from two different leases:
+
+1. **Export, in a turn that can write.** After the agent has written the files
+   (a Remediation turn, say), it runs `export <path> ...` through `run`. That is
+   GAS's own command, not the shell's: the gateway syncs the turn's folder back
+   from the session VM, scans the named files for credentials, and freezes a
+   copy for a later push. Export after the writes, not as the turn's first
+   call: until the turn has run something in the VM there is no folder to sync,
+   and the export is refused.
+2. **`git push`, from the Publish lease.** The push sends what was exported,
+   only to the repository and ref the catalog's Publish row names (the argv's
+   destination is checked against it, never followed), through the credential
+   proxy's GitHub App token. It can come in the same turn as the export, when
+   the turn's approval named Publish as well as Remediation, or in a later turn
+   of the same session.
+
+Publish is held for an approver in the shipped catalog. Under
+`GAS_PROFILE=production` that is the approver service (`gas-approve`): the push
+carries the name of whoever approved its lease there. In dev, `GATEWAY_APPROVER`
+names one instead. A refused push says why: nothing was exported, no approver,
+no destination, a lease that cannot push, no credential proxy.
+
+Setting it up: a GitHub App with Contents read and write on the one repository,
+its ids and key given to `install_service_accounts.sh` (`--github-app-id`,
+`--github-app-installation`, `--github-app-key`), and a catalog whose Publish
+row names that repository with its numeric id. Details in
+[`stack/SETUP.md`](./stack/SETUP.md) (GitHub App publish).
+
 **Functional loop** (the standalone inference proxy and the stdio tool plane):
 `bash stack/platforms/halo/run.sh`.
 
