@@ -37,6 +37,53 @@ test("each provider key shape is found on its line", () => {
     const found = scanFile("src/config.js", `// settings\nconst x = "${value}";\n`);
     assert.deepEqual(found, [{ rule, path: "src/config.js", line: 2 }], rule);
   }
+  const asia = cat("AS", "IA", "Z7Q2X9L4", "M3N8P6R1");
+  assert.deepEqual(scanFile("src/config.js", `// settings\n${asia}\n`), [
+    { rule: "aws_access_key", path: "src/config.js", line: 2 },
+  ]);
+});
+
+test("an AWS secret access key is found after its name, however the name and separator are written", () => {
+  const secret = cat("q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L");
+  const found = [
+    `aws_secret_access_key ${secret}`,
+    `aws_secret_access_key = ${secret}`,
+    `AWS_SECRET_ACCESS_KEY=${secret}`,
+    `  secret_access_key: ${secret}`,
+    `TF_VAR_aws_secret_access_key=${secret}`,
+    `PROD_AWS_SECRET_ACCESS_KEY ${secret}`,
+    `--aws-secret-access-key ${secret}`,
+    `"SecretAccessKey": "${secret}",`,
+    `<SecretAccessKey>${secret}</SecretAccessKey>`,
+  ];
+  for (const line of found) {
+    const rules = scanFile("notes.txt", `# keys\n${line}\n`).map((f) => `${f.rule}@${f.line}`);
+    assert.ok(rules.includes("aws_secret_access_key@2"), line);
+  }
+  const notFound = [
+    secret,
+    `aws_secret_access_key = ${secret}${secret}`,
+    "AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}",
+    `aws_secret_access_key = os.environ["AWS_SECRET_ACCESS_KEY"]`,
+    // No "access", and a name and value on different lines, are not this shape.
+    `AWS_SECRET_KEY ${secret}`,
+    `aws_secret_access_key\n${secret}`,
+  ];
+  for (const line of notFound) {
+    assert.ok(!scanFile("notes.txt", `${line}\n`).some((f) => f.rule === "aws_secret_access_key"), line);
+  }
+});
+
+test("a secret-access-key name followed by a long run of spaces does not stall the scan", () => {
+  const spaces = " ".repeat(50_000);
+  const secret = cat("q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L");
+  const started = performance.now();
+  const bare = scanFile("notes.txt", `aws_secret_access_key${spaces}\n`);
+  const held = scanFile("notes.txt", `aws_secret_access_key${spaces}${secret}\n`);
+  const elapsed = performance.now() - started;
+  assert.ok(!bare.some((f) => f.rule === "aws_secret_access_key"));
+  assert.ok(held.some((f) => f.rule === "aws_secret_access_key"));
+  assert.ok(elapsed < 100, `scan took ${elapsed.toFixed(1)} ms`);
 });
 
 test("private keys are found; public keys and certificates are not", () => {
