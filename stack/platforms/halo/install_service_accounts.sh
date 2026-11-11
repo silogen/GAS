@@ -15,7 +15,8 @@
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog <catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
-#     [--profile production|dev] [--harness host|vm] [--unset KEY]... [--fresh | --upgrade] [--dry-run]
+#     [--profile production|dev] [--harness vm|host] [--harness-argv '<JSON array>'] \
+#     [--unset KEY]... [--fresh | --upgrade] [--dry-run]
 #   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
@@ -59,13 +60,18 @@
 # check off.
 #
 # --harness says where the harness runs. vm, the default, has the session
-# microVM start it; the installed services cannot run that yet (the helper,
-# as gas-sandbox, cannot reach the gateway's channel socket, and the gateway
-# binds no TCP port for the readiness check), so it is refused. host runs
-# Claude Code on this machine as --desk-user, its tool calls in the session
-# microVM (HARNESS_IN_VM=0). A re-run without --harness keeps host if the last
-# install wrote it. --env cannot set HARNESS_IN_VM or HARNESS_ARGV, and the
-# gateway's own start-up check runs before anything changes, whatever --profile.
+# microVM start it as uid 10000 when --desk-user starts the session: the
+# command --harness-argv names, a JSON array of strings (scripts/tool_gating.env.sh
+# axis_guest_claude_argv prints Claude's), from the Claude harness tree
+# install_microvm.sh packs beside the microVM artifacts (--microvm). The gateway
+# then binds no TCP port: it serves /run/gas-channel/http.sock, which only gas
+# and gas-sandbox (group gas-channel-socket) can reach, and the helper splices
+# the guest's HTTP to it. host runs Claude Code on this machine as --desk-user,
+# its tool calls in the session microVM (HARNESS_IN_VM=0). A re-run without
+# --harness keeps host if the last install wrote it, and without --harness-argv
+# keeps the last one. --env cannot set HARNESS_IN_VM, HARNESS_ARGV or the
+# channel's settings, and the gateway's own start-up check runs before anything
+# changes, whatever --profile.
 #
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a --catalog whose github egress row names the repository and
@@ -84,7 +90,9 @@
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
 #                       node_modules, Node, sandbox-helper, the microVM artifacts,
-#                       DefenseClaw and its rule packs, and .gas-ref (the commit)
+#                       DefenseClaw and its rule packs, and .gas-ref (the commit); with
+#                       --harness vm also axis-channel, libaxis_channel.so and the
+#                       Claude harness tree
 #   /etc/gas            root: gateway.env (and gateway.env.previous) and broker.env
 #                       (0600, systemd reads them),
 #                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
@@ -107,8 +115,10 @@
 #   socket groups       one per socket, holding its server and its one client:
 #                       gas-helper-socket (helper; gas), gas-broker-gateway (broker; gas),
 #                       gas-broker-helper (broker; gas-sandbox), gas-broker-proxy (broker;
-#                       gas-cred), gas-ticket-socket (credential proxy; gas). Node cannot
-#                       see a unix-socket caller's uid, so the group is the whole check.
+#                       gas-cred), gas-ticket-socket (credential proxy; gas), and with
+#                       --harness vm gas-channel-socket (gateway's channel; gas-sandbox).
+#                       Node cannot see a unix-socket caller's uid, so the group is the
+#                       whole check.
 #   session door        /run/gas-session/door.sock (gas:gas-session, 0660), where
 #                       --desk-user starts the gateway's session: gas-session holds gas
 #                       and --desk-user, and the gateway reads which uid asked with
@@ -159,7 +169,7 @@ uninstall(){
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC="" PROMOTE=""
 TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
-HARNESS=""
+HARNESS="" HARNESS_ARGV=""
 APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -184,6 +194,7 @@ while [ $# -gt 0 ]; do
     --env) EXTRA_ENV+=("$2"); shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --harness) HARNESS="$2"; shift 2 ;;
+    --harness-argv) HARNESS_ARGV="$2"; shift 2 ;;
     --github-app-id) APP_ID="$2"; shift 2 ;;
     --github-app-installation) APP_INSTALL="$2"; shift 2 ;;
     --github-app-key) APP_KEY="$2"; shift 2 ;;
@@ -309,16 +320,32 @@ done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
-# A re-run without --harness keeps host if the last install wrote it.
+# A re-run without --harness keeps host if the last install wrote it, and
+# without --harness-argv the argv it wrote.
 if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
   && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
   installed HARNESS host
 fi
 HARNESS="${HARNESS:-vm}"
 case "$HARNESS" in
-  host) ;;
-  vm) die "--harness vm (the default): the installed services cannot run the harness in the session microVM yet, so the gateway would not start. Install with --harness host: Claude Code runs on this machine as $DESK_USER, and its tool calls still run in the session microVM (HARNESS_IN_VM=0)" ;;
-  *) die "--harness is host or vm" ;;
+  host) [ -z "$HARNESS_ARGV" ] || die "--harness-argv goes with --harness vm" ;;
+  vm)
+    if [ -z "$HARNESS_ARGV" ] && [ -r "$ETC/gateway.env" ]; then
+      HARNESS_ARGV="$(sed -n "s/^HARNESS_ARGV='\(.*\)'\$/\1/p" "$ETC/gateway.env" | tail -1)"
+    fi
+    [ -n "$HARNESS_ARGV" ] || die "--harness vm (the default) needs --harness-argv '<JSON array>', the command the session microVM starts as uid 10000 (e.g. what axis_guest_claude_argv in scripts/tool_gating.env.sh prints). Or --harness host: Claude Code runs on this machine as $DESK_USER, its tool calls in the session microVM"
+    refusal="$(harness_argv_refusal "$HARNESS_ARGV")"
+    [ -z "$refusal" ] || die "$refusal"
+    CHANNEL_BIN="$(dirname "$HELPER")/axis-channel"
+    for f in "$CHANNEL_BIN" "$(dirname "$HELPER")/libaxis_channel.so"; do
+      [ -s "$f" ] || die "--harness vm: no $f, beside the helper (cargo build --release --bin axis-channel in stack/isolation_sandbox)"
+    done
+    HARNESS_TREE="$MICROVM/claude-harness"
+    for f in claude node; do
+      [ -x "$HARNESS_TREE/bin/$f" ] || die "--harness vm: no $HARNESS_TREE/bin/$f (install_microvm.sh packs the Claude harness tree when claude is on PATH)"
+    done
+    ;;
+  *) die "--harness is vm or host" ;;
 esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
@@ -395,7 +422,7 @@ if [ -n "$servers_src" ] && has_person "$servers_src"; then PERSON=1; fi
 # gas-cred runs for the App, for people's sign-in, or both.
 PROXY=0
 if [ "$CRED" = 1 ] || [ "$PERSON" = 1 ]; then PROXY=1; fi
-SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket"
+SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket gas-channel-socket"
 for g in gas gas-broker gas-sandbox gas-cred $SOCKET_GROUPS; do
   if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx "$g"; then
     die "$DESK_USER is in group $g, so it could reach a GAS service's socket or files (gpasswd -d $DESK_USER $g)"
@@ -404,12 +431,14 @@ done
 for p in "$GW_PORT" "$DC_API_PORT" "$CRED_PORT"; do
   [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1024 ] && [ "$p" -lt 65535 ] || die "port $p: want 1025-65534"
 done
-ports=("$GW_PORT")
+# With --harness vm the gateway binds no TCP port, only its channel socket.
+ports=()
+[ "$HARNESS" = vm ] || ports+=("$GW_PORT")
 [ "$NO_DC" = 1 ] || ports+=("$DC_API_PORT" "$((DC_API_PORT + 1))")
 [ "$CRED" = 0 ] || ports+=("$CRED_PORT")
 # Refused here, before anything changes, unless these services hold the port
 # (they are stopped below).
-for p in "${ports[@]}"; do
+for p in ${ports[@]+"${ports[@]}"}; do
   held="$(ss -ltnpH "sport = :$p" 2>/dev/null)" || true
   for pid in $(printf '%s\n' "$held" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
     owner="$(stat -c %U "/proc/$pid" 2>/dev/null)"
@@ -422,7 +451,7 @@ done
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   case "${kv%%=*}" in
     GAS_PROFILE) chooser="--profile production|dev" ;;
-    *) chooser="--harness host|vm" ;;
+    *) chooser="--harness vm|host and --harness-argv" ;;
   esac
   reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
 done
@@ -546,6 +575,12 @@ if [ "$PROXY" = 1 ]; then
 else
   socket_group gas-broker-proxy gas-broker
 fi
+# The gateway's channel: the helper splices the guest harness's HTTP to it.
+if [ "$HARNESS" = vm ]; then
+  socket_group gas-channel-socket gas gas-sandbox
+elif getent group gas-channel-socket >/dev/null; then
+  socket_group gas-channel-socket gas
+fi
 # The session door's group says who may reach it; the kernel says who asked.
 socket_group gas-session gas "$DESK_USER"
 # The same for the credential proxy's sign-in socket.
@@ -564,7 +599,7 @@ usermod -aG gas-users,gas-audit "$DESK_USER"
 say "stopping the services while their files change"
 systemctl stop gas-gateway.service gas-cred.service gas-sandbox.service gas-policy.service 2>/dev/null || true
 systemctl stop gas-broker.service 2>/dev/null || true
-for p in "${ports[@]}"; do
+for p in ${ports[@]+"${ports[@]}"}; do
   if held="$(ss -ltnpH "sport = :$p" 2>/dev/null)" && [ -n "$held" ]; then
     die "port $p is still in use with the services stopped: $held"
   fi
@@ -585,6 +620,12 @@ install -m 0644 "$MICROVM/rootfs.ext4" "$OPT.new/microvm/rootfs.ext4"
 cc -O2 -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie \
   -Wl,-z,relro,-z,now -o "$OPT.new/bin/gas-peercred" "$STACK/shared/peercred.c"
 echo "$NEW_REF" > "$OPT.new/.gas-ref"
+if [ "$HARNESS" = vm ]; then
+  install -m 0755 "$CHANNEL_BIN" "$OPT.new/bin/axis-channel"
+  install -m 0644 "$(dirname "$HELPER")/libaxis_channel.so" "$OPT.new/bin/libaxis_channel.so"
+  # Dereferenced: the helper (ProtectHome) reads it from here, not the desk user's home.
+  cp -rL "$HARNESS_TREE" "$OPT.new/microvm/claude-harness"
+fi
 if [ "$NO_DC" = 0 ]; then
   install -m 0755 "$DC_TOOLS/bin/defenseclaw-gateway" "$OPT.new/bin/defenseclaw-gateway"
   install -d -m 0755 "$OPT.new/repos/defenseclaw"
@@ -663,6 +704,23 @@ mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 
 # "broker": every exec carries the broker's run receipt, the start gate's
 # probe calls too (scripts/probe_envelope_policies.mjs).
+# --harness vm: the helper splices each VM's harness HTTP to the gateway's
+# channel, and gives it the Claude tree as its read-only harness drive, sized
+# as scripts/halo_claude_harness_vm_e2e.sh sizes it.
+harness_json="" harness_backend=""
+if [ "$HARNESS" = vm ]; then
+  tree_mib="$(du -sm "$OPT/microvm/claude-harness" | cut -f1)"
+  harness_mib=$((tree_mib + 128))
+  [ "$harness_mib" -ge 512 ] || harness_mib=512
+  mem_mib=1024
+  [ "$tree_mib" -le 200 ] || mem_mib=2048
+  harness_json="
+  \"harness_http_unix\": \"$CHANNEL_DIR/http.sock\","
+  harness_backend="
+    \"harness_source\": \"$OPT/microvm/claude-harness\",
+    \"harness_size_mib\": $harness_mib,
+    \"mem_mib\": $mem_mib,"
+fi
 cat > "$ETC/sandbox-helper.json" <<EOF
 {
   "control_socket": "/run/gas-sandbox/helper.sock",
@@ -672,8 +730,8 @@ cat > "$ETC/sandbox-helper.json" <<EOF
   "state_dir": "$SANDBOX/vms",
   "export_root": "$SANDBOX/exports",
   "require_enforcement": true,
-  "profile": "high_assurance",
-  "backend": {
+  "profile": "high_assurance",$harness_json
+  "backend": {$harness_backend
     "kind": "firecracker",
     "firecracker_bin": "$OPT/microvm/firecracker",
     "kernel": "$OPT/microvm/vmlinux",
@@ -840,7 +898,7 @@ After=network.target gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] ||
 [Service]
 User=gas
 Group=gas
-RuntimeDirectory=gas-session
+RuntimeDirectory=gas-session$([ "$HARNESS" != vm ] || echo " ${CHANNEL_DIR#/run/}")
 RuntimeDirectoryMode=0711
 WorkingDirectory=$VAR
 EnvironmentFile=$ETC/gateway.env
@@ -895,8 +953,9 @@ systemctl enable --now gas-broker.service || true
 wait_for gas-broker 150 test -S /run/gas-broker/gateway.sock \
   || not_ready gas-broker "no /run/gas-broker/gateway.sock"
 systemctl enable --now gas-sandbox.service || true
-# The helper binds its socket after it has built the snapshot template, which
-# takes 20 to 30 s on a nested-KVM host: up to two minutes while it runs.
+# The helper binds its socket after it has built the snapshot template (and
+# with --harness vm the harness drive), which takes 20 to 30 s on a nested-KVM
+# host: up to two minutes while it runs.
 wait_for gas-sandbox 600 test -S /run/gas-sandbox/helper.sock \
   || not_ready gas-sandbox "no /run/gas-sandbox/helper.sock"
 if [ "$NO_DC" = 0 ]; then
@@ -910,6 +969,14 @@ if [ "$PROXY" = 1 ]; then
   if ! wait_for gas-cred 75 test -S /run/gas-cred/ticket.sock; then not_ready gas-cred "no /run/gas-cred/ticket.sock"
   elif ! wait_for gas-cred 75 cred_ready; then not_ready gas-cred "no /run/gas-cred/signin.sock"; fi
 fi
+# With --harness vm the gateway serves only its channel socket.
+if [ "$HARNESS" = vm ]; then
+  gw_where="$CHANNEL_DIR/http.sock"
+  gw_ask=(--unix-socket "$gw_where" http://localhost/mcp)
+else
+  gw_where="http://127.0.0.1:$GW_PORT"
+  gw_ask=("$gw_where/mcp")
+fi
 needs=()
 for u in gas-broker gas-sandbox gas-policy; do ! failed "$u" || needs+=("$u"); done
 if [ "${#needs[@]}" -gt 0 ]; then
@@ -918,8 +985,13 @@ if [ "${#needs[@]}" -gt 0 ]; then
   FAILED+=(gas-gateway)
 else
   systemctl enable --now gas-gateway.service || true
-  wait_for gas-gateway 150 curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" \
-    || not_ready gas-gateway "nothing answers on http://127.0.0.1:$GW_PORT/mcp"
+  if ! wait_for gas-gateway 150 curl -s -m 1 -o /dev/null "${gw_ask[@]}"; then
+    not_ready gas-gateway "nothing answers /mcp on $gw_where"
+  elif [ "$HARNESS" = vm ]; then
+    got="$(stat -c '%U %G %a' "$CHANNEL_DIR" "$gw_where" | paste -sd ' ' -)"
+    [ "$got" = "gas gas-channel-socket 710 gas gas-channel-socket 660" ] \
+      || not_ready gas-gateway "$CHANNEL_DIR and its http.sock are '$got', not gas:gas-channel-socket 0710 and 0660"
+  fi
 fi
 if [ "${#FAILED[@]}" -gt 0 ]; then
   echo
@@ -934,9 +1006,18 @@ cat <<EOF
 GAS runs as protected services (GAS_LAYOUT=system), $([ "$MODE" = upgrade ] && echo "upgraded from $OLD_REF to $NEW_REF" || echo "installed from $NEW_REF").
 $(units_state)
   settings    kept: ${kept_keys:-none}$([ "${#NEW_ENV[@]}" -eq 0 ] || echo "; set by --env: $(keys_of "${NEW_ENV[@]}")")
-  gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
+$(if [ "$HARNESS" = vm ]; then
+  echo "  gateway     $gw_where (no TCP port; gas and gas-sandbox only)    logs: journalctl -u gas-gateway -f"
+else
+  echo "  gateway     $gw_where    logs: journalctl -u gas-gateway -f"
+fi)
   ledger      $BROKER/audit.db, written by gas-broker alone    logs: journalctl -u gas-broker -f
-  harness     host: Claude Code runs as $DESK_USER on this machine, its tool calls in the session microVM (HARNESS_IN_VM=0)
+$(if [ "$HARNESS" = vm ]; then
+  echo "  harness     vm: the session microVM starts $(printf '%s' "$HARNESS_ARGV" | cut -c1-60)... as uid 10000"
+  echo "              once $DESK_USER starts the session (HARNESS_IN_VM=1; --harness-argv to change it)"
+else
+  echo "  harness     host: Claude Code runs as $DESK_USER on this machine, its tool calls in the session microVM (HARNESS_IN_VM=0)"
+fi)
 $(if [ "$CRED" = 1 ]; then
   echo "  publish     gas-cred holds the App key for $dest; git hop 127.0.0.1:$CRED_PORT, logs: journalctl -u gas-cred -f"
 else
