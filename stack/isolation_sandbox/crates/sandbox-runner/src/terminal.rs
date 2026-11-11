@@ -165,7 +165,9 @@ fn spawn(
         });
     }
     if let Some(profile) = profile {
-        profile.install_async(&mut command);
+        profile
+            .install_async(&mut command)
+            .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
     }
     command
         .spawn()

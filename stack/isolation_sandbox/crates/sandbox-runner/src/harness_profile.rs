@@ -7,6 +7,10 @@
 //!
 //! - Execute: the harness tree, the ELF loader that runs it, and
 //!   axis-channel. Nothing it writes, and no other program on the rootfs.
+//!   And once only: the runner's exec of the harness is the one exec the
+//!   filter lets through (`exec_gate`); every later exec fails ENOSYS, so the
+//!   loader, which maps whatever readable program it is given, never runs
+//!   one as the harness.
 //! - Write: its home and /tmp, which the guest mounts noexec, so nothing it
 //!   writes is run or mapped executable (through the loader or dlopen
 //!   either); and /dev/null.
@@ -120,6 +124,31 @@ struct NetPortAttr {
     port: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SeccompData {
+    nr: libc::c_int,
+    arch: u32,
+    instruction_pointer: u64,
+    args: [u64; 6],
+}
+
+#[repr(C)]
+struct SeccompNotif {
+    id: u64,
+    pid: u32,
+    flags: u32,
+    data: SeccompData,
+}
+
+#[repr(C)]
+struct SeccompNotifResp {
+    id: u64,
+    val: i64,
+    error: i32,
+    flags: u32,
+}
+
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 const SECCOMP_DATA_NR: u32 = 0;
@@ -127,7 +156,17 @@ const SECCOMP_DATA_ARCH: u32 = 4;
 const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_ERRNO: u32 = 0x0005_0000;
+const RET_USER_NOTIF: u32 = 0x7fc0_0000;
 const RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_SET_MODE_FILTER: u32 = 1;
+const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 1 << 3;
+const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
+/// _IOWR('!', 0, struct seccomp_notif) and _IOWR('!', 1, struct seccomp_notif_resp).
+const SECCOMP_IOCTL_NOTIF_RECV: libc::c_ulong = 0xc050_2100;
+const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xc018_2101;
+/// How long the runner waits for the harness's own exec before it closes the
+/// gate, which then fails that exec too.
+const EXEC_GATE_WAIT_MS: libc::c_int = 30_000;
 const LD_W_ABS: u16 = 0x20;
 const JEQ_K: u16 = 0x15;
 const JGE_K: u16 = 0x35;
@@ -272,34 +311,157 @@ pub fn prepare(paths: &Paths, user: Option<ToolUser>) -> Result<Prepared, String
 }
 
 impl Prepared {
-    /// Applies the profile in `command`'s child, before it execs.
-    pub fn install(&self, command: &mut std::process::Command) {
-        let hook = self.hook();
+    /// Applies the profile in `command`'s child, before it execs. One spawn
+    /// per call: the exec gate lets one exec through.
+    pub fn install(&self, command: &mut std::process::Command) -> io::Result<()> {
+        let hook = self.hook()?;
         // SAFETY: the hook only makes system calls on data built here.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(command, hook);
         }
+        Ok(())
     }
 
     /// The same for a tokio command.
-    pub fn install_async(&self, command: &mut tokio::process::Command) {
-        let hook = self.hook();
+    pub fn install_async(&self, command: &mut tokio::process::Command) -> io::Result<()> {
+        let hook = self.hook()?;
         // SAFETY: as for `install`.
         unsafe {
             command.pre_exec(hook);
         }
+        Ok(())
     }
 
-    fn hook(&self) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    fn hook(&self) -> io::Result<impl FnMut() -> io::Result<()> + Send + Sync + 'static> {
         let ruleset = self.ruleset.as_raw_fd();
         let filter = self.filter.clone();
         let user = self.user;
         let last_cap = self.last_cap;
+        let gate = exec_gate()?;
         // SAFETY: runs in the forked child, the only thread, before exec;
         // `apply` allocates nothing.
         // `filter` asserts its length fits.
         let len = u16::try_from(filter.len()).unwrap_or(u16::MAX);
-        move || unsafe { apply(ruleset, &filter, len, user, last_cap) }
+        Ok(move || unsafe { apply(ruleset, &filter, len, user, last_cap, gate.as_raw_fd()) })
+    }
+}
+
+/// The runner's side of the harness's one exec. A thread takes the seccomp
+/// listener the child sends it before exec, lets the first exec it reports
+/// through (the runner's own, of the harness), and closes it: with no
+/// listener, the kernel fails every later exec ENOSYS. Returns the child's
+/// end of the socket.
+fn exec_gate() -> io::Result<OwnedFd> {
+    let mut fds = [0; 2];
+    // SAFETY: socketpair writes two descriptors into `fds`.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: descriptors socketpair has just returned, owned here.
+    let (runner, child) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    std::thread::Builder::new()
+        .name("harness-exec-gate".into())
+        .spawn(move || {
+            if let Some(listener) = receive_fd(&runner) {
+                let _ = let_one_exec_through(&listener);
+            }
+        })?;
+    Ok(child)
+}
+
+/// The first notification is the child's exec of the harness; it continues.
+/// Anything else, which the filter does not send, is refused.
+fn let_one_exec_through(listener: &OwnedFd) -> io::Result<()> {
+    let mut ready = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, which outlives the call.
+    let polled = unsafe { libc::poll(&raw mut ready, 1, EXEC_GATE_WAIT_MS) };
+    if polled <= 0 || ready.revents & libc::POLLIN == 0 {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "no exec to let through"));
+    }
+    // SAFETY: seccomp_notif is plain data; the kernel wants it zeroed.
+    let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
+    // SAFETY: NOTIF_RECV fills one seccomp_notif, which outlives the call.
+    if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_RECV, &raw mut notif) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let nr = libc::c_long::from(notif.data.nr);
+    let exec = nr == libc::SYS_execve || nr == libc::SYS_execveat;
+    let response = SeccompNotifResp {
+        id: notif.id,
+        val: 0,
+        error: if exec { 0 } else { -libc::EPERM },
+        flags: if exec { SECCOMP_USER_NOTIF_FLAG_CONTINUE } else { 0 },
+    };
+    // SAFETY: NOTIF_SEND reads one seccomp_notif_resp, which outlives the call.
+    if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_SEND, &raw const response) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// One descriptor over `socket` (SCM_RIGHTS), close-on-exec here.
+fn receive_fd(socket: &OwnedFd) -> Option<OwnedFd> {
+    let mut byte = [0_u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut space = [0_u64; 4];
+    // SAFETY: msghdr is plain data; the fields used are set below.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = space.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&space);
+    // SAFETY: `msg` points at buffers that outlive the call.
+    let got = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if got <= 0 {
+        return None;
+    }
+    // SAFETY: CMSG_FIRSTHDR reads `msg`, which recvmsg filled.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    // SAFETY: a non-null cmsg points inside `space`.
+    if cmsg.is_null() || unsafe { (*cmsg).cmsg_level != libc::SOL_SOCKET || (*cmsg).cmsg_type != libc::SCM_RIGHTS } {
+        return None;
+    }
+    // SAFETY: an SCM_RIGHTS message carries one descriptor here, now ours.
+    let fd = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>()) };
+    // SAFETY: a descriptor the kernel has just installed for this process.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The size of one descriptor in an SCM_RIGHTS message.
+const FD_LEN: libc::c_uint = 4;
+
+/// The child's side: sends `fd` over `socket`. Allocates nothing.
+///
+/// # Safety
+/// `socket` and `fd` are open descriptors.
+unsafe fn send_fd(socket: RawFd, fd: RawFd) -> io::Result<()> {
+    let mut byte = [0_u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut space = [0_u64; 4];
+    let mut msg: libc::msghdr = std::mem::zeroed();
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = space.as_mut_ptr().cast();
+    msg.msg_controllen = libc::CMSG_SPACE(FD_LEN) as usize;
+    let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+    (*cmsg).cmsg_level = libc::SOL_SOCKET;
+    (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+    (*cmsg).cmsg_len = libc::CMSG_LEN(FD_LEN) as usize;
+    std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
+    if libc::sendmsg(socket, &raw const msg, libc::MSG_NOSIGNAL) == 1 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -321,18 +483,19 @@ pub fn landlock_abi() -> Result<i64, String> {
 }
 
 fn seccomp_filters() -> Result<(), String> {
-    let action = RET_ERRNO;
-    // SAFETY: SECCOMP_GET_ACTION_AVAIL reads one u32 action.
-    let available = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_GET_ACTION_AVAIL,
-            0u32,
-            std::ptr::addr_of!(action),
-        )
-    };
-    if available != 0 {
-        return Err(format!("no seccomp filters: {}", io::Error::last_os_error()));
+    for (action, what) in [(RET_ERRNO, "seccomp filters"), (RET_USER_NOTIF, "seccomp user notification")] {
+        // SAFETY: SECCOMP_GET_ACTION_AVAIL reads one u32 action.
+        let available = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_GET_ACTION_AVAIL,
+                0u32,
+                std::ptr::addr_of!(action),
+            )
+        };
+        if available != 0 {
+            return Err(format!("no {what}: {}", io::Error::last_os_error()));
+        }
     }
     Ok(())
 }
@@ -476,6 +639,10 @@ fn filter() -> Vec<libc::sock_filter> {
             stmt(RET_K, eperm),
         ],
     );
+    // To the listener, which lets the runner's exec of the harness through
+    // and is then closed: every later exec fails ENOSYS (`exec_gate`).
+    when(&mut filter, libc::SYS_execve, &[stmt(RET_K, RET_USER_NOTIF)]);
+    when(&mut filter, libc::SYS_execveat, &[stmt(RET_K, RET_USER_NOTIF)]);
     filter.push(stmt(RET_K, RET_ALLOW));
     assert!(filter.len() <= BPF_MAXINSNS);
     filter
@@ -506,7 +673,8 @@ fn ok(result: libc::c_long) -> io::Result<()> {
 }
 
 /// The child's side: drop to `user` if there is one, then no_new_privs,
-/// Landlock and seccomp, in that order.
+/// Landlock and seccomp, in that order, and the filter's listener to the
+/// runner's exec gate over `gate`.
 ///
 /// # Safety
 /// Only in a forked child before exec: it changes the calling thread's
@@ -517,6 +685,7 @@ unsafe fn apply(
     len: u16,
     user: Option<ToolUser>,
     last_cap: u32,
+    gate: RawFd,
 ) -> io::Result<()> {
     if let Some(user) = user {
         for cap in 0..=last_cap {
@@ -557,14 +726,22 @@ unsafe fn apply(
         len,
         filter: filter.as_ptr().cast_mut(),
     };
-    ok(libc::prctl(
-        libc::PR_SET_SECCOMP,
-        libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+    let listener = libc::syscall(
+        libc::SYS_seccomp,
+        SECCOMP_SET_MODE_FILTER,
+        SECCOMP_FILTER_FLAG_NEW_LISTENER,
         std::ptr::addr_of!(program),
-        0,
-        0,
-    )
-    .into())
+    );
+    let Ok(listener) = RawFd::try_from(listener) else {
+        return Err(io::Error::last_os_error());
+    };
+    if listener < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The gate holds the only listener once this copy is closed.
+    let sent = send_fd(gate, listener);
+    libc::close(listener);
+    sent
 }
 
 #[cfg(test)]
@@ -634,9 +811,22 @@ mod tests {
         );
         assert_eq!(call(libc::SYS_clone, THREAD | libc::CLONE_NEWUSER as u64, 0), eperm, "a thread in a new namespace");
         assert_eq!(call(libc::SYS_clone, (1 << 32) | libc::SIGCHLD as u64, 0), eperm, "high bits change nothing");
-        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_execve, libc::SYS_futex, libc::SYS_pidfd_open] {
+        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_futex, libc::SYS_pidfd_open] {
             assert_eq!(call(nr, 0, 0), RET_ALLOW, "system call {nr}");
         }
+        for nr in [libc::SYS_execve, libc::SYS_execveat] {
+            assert_eq!(call(nr, 0, 0), RET_USER_NOTIF, "system call {nr} goes to the exec gate");
+        }
+    }
+
+    #[test]
+    fn the_notification_structs_are_the_kernels() {
+        assert_eq!(std::mem::size_of::<SeccompData>(), 64);
+        assert_eq!(std::mem::size_of::<SeccompNotif>(), 80);
+        assert_eq!(std::mem::size_of::<SeccompNotifResp>(), 24);
+        assert_eq!(FD_LEN as usize, std::mem::size_of::<RawFd>());
+        assert_eq!(SECCOMP_IOCTL_NOTIF_RECV, (3 << 30) | (80 << 16) | (0x21 << 8));
+        assert_eq!(SECCOMP_IOCTL_NOTIF_SEND, (3 << 30) | (24 << 16) | (0x21 << 8) | 1);
     }
 
     /// The filter's answer for socket(family, kind, protocol).
@@ -743,7 +933,7 @@ mod tests {
         let run = |script: String| {
             let mut command = std::process::Command::new(&sh);
             command.arg("-c").arg(script).stdin(Stdio::null());
-            prepared.install(&mut command);
+            prepared.install(&mut command).unwrap();
             let out = command.output().unwrap();
             (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
         };
@@ -759,6 +949,25 @@ mod tests {
         assert!(!out.contains("EXECUTED") && code != Some(0), "{code:?} {out}");
         let (code, out) = run("exec /usr/bin/env echo EXECUTED 2>/dev/null".into());
         assert!(!out.contains("EXECUTED") && code != Some(0), "{code:?} {out}");
+        // The loader may be executed, and maps any readable program it is
+        // given; only the exec gate keeps it from running one.
+        let (code, out) =
+            run(format!("exec {ELF_LOADER} {} -c 'echo EXECUTED' 2>/dev/null", sh.display()));
+        assert!(!out.contains("EXECUTED") && code != Some(0), "the loader ran a program: {code:?} {out}");
+        let (code, out) = run(format!("exec {} 2>/dev/null", sh.display()));
+        assert!(code != Some(0), "the harness exec'd its own program again: {code:?} {out}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Without the profile the same exec runs: the test above shows the gate.
+    #[test]
+    fn without_the_profile_the_loader_runs_a_readable_program() {
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let out = std::process::Command::new(ELF_LOADER)
+            .arg(&sh)
+            .args(["-c", "echo EXECUTED"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "EXECUTED");
     }
 }
