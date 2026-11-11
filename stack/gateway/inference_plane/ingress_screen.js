@@ -104,12 +104,14 @@ function screenedText(text, marks = null) {
  *           emit: (ingress: object, ctx: object) => void,
  *           emitClassified?: ((record: object, ctx: object) => void)|null,
  *           onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
- *           onCheck?: ((session: string, check: Promise<void>) => void)|null }} args
+ *           onCheck?: ((session: string, check: Promise<void>) => void)|null,
+ *           trustedOrigin?: ((r: { tool: string|null, digest: string, tool_use_id: string|null }) => boolean)|null }} args
  *   consult defaults to the per-turn DefenseClaw consult; null (or
  *   DEFENSECLAW_CONSULT=off) classes results by source only. classifier
  *   defaults to the router's security check when cfg.routerChecks, else
  *   none: ({ text, signal }) => Promise<{ reachable, flagged, confidence?, pieces?, latency_ms, reason? }>;
- *   `signal` aborts at the deadline.
+ *   `signal` aborts at the deadline. trustedOrigin is a WebFetch page from a
+ *   catalog trusted prefix (gateway/web_fetch.js): it does not taint by origin.
  */
 export function createIngressScreen({
   cfg,
@@ -120,6 +122,7 @@ export function createIngressScreen({
   emitClassified = null,
   onIngress = null,
   onCheck = null,
+  trustedOrigin = null,
 }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
   const classify =
@@ -176,10 +179,12 @@ export function createIngressScreen({
       if (ingress.consult.policy_digest) currentPolicy = ingress.consult.policy_digest;
     }
     ingress.withheld = WITHHOLD_CLASSES.has(ingress.consult?.class);
+    ingress.trusted_origin = Boolean(trustedOrigin?.(r));
     ingress.taint = taintReasons({
       source_class: ingress.source_class,
       consultClass: ingress.consult?.class ?? null,
       truncated: ingress.truncated,
+      trusted_origin: ingress.trusted_origin,
     });
     return ingress;
   }

@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 // Host-side control of the already-booted session sandbox (exec / startHarness).
+// Results end with process.exitCode, not process.exit(): exit drops what a
+// pipe has not taken yet, everything past 64 KiB when its reader lags.
 
 import { controlRequest } from "../isolation_sandbox/client/isolation_sandbox.js";
 
@@ -15,18 +17,14 @@ if (!sock) {
 
 const [op, ...rest] = process.argv.slice(2);
 const listed = await controlRequest(sock, { operation: "list" });
+const sandbox_id = listed.handles?.[0]?.sandbox_id;
+
 if (op === "list") {
   console.log(JSON.stringify(listed));
-  process.exit(0);
-}
-const handle = listed.handles?.[0];
-if (!handle) {
+} else if (!sandbox_id) {
   console.error("no sandbox");
-  process.exit(1);
-}
-const sandbox_id = handle.sandbox_id;
-
-if (op === "exec") {
+  process.exitCode = 1;
+} else if (op === "exec") {
   const command = rest.join(" ");
   const cwd = process.env.GUEST_CWD || undefined;
   const body = await controlRequest(
@@ -46,10 +44,8 @@ if (op === "exec") {
   const r = body.result;
   process.stdout.write(r.stdout || "");
   process.stderr.write(r.stderr || "");
-  process.exit(r.exit_code === 0 ? 0 : r.exit_code || 1);
-}
-
-if (op === "harness") {
+  process.exitCode = r.exit_code === 0 ? 0 : r.exit_code || 1;
+} else if (op === "harness") {
   const wait = process.env.HARNESS_WAIT === "1" || rest.includes("messages-probe") || rest.includes("connect-probe");
   const body = await controlRequest(
     sock,
@@ -64,6 +60,7 @@ if (op === "harness") {
           HOME: "/home/harness",
           CLAUDE_CONFIG_DIR: "/home/harness/.claude",
           PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
+          ...(process.env.HARNESS_API_KEY ? { ANTHROPIC_API_KEY: process.env.HARNESS_API_KEY } : {}),
         },
         wait,
         timeout_ms: wait ? Number(process.env.HARNESS_TIMEOUT_MS || 30_000) : 0,
@@ -74,10 +71,12 @@ if (op === "harness") {
   const r = body.result;
   if (r.stdout) process.stdout.write(r.stdout);
   if (r.stderr) process.stderr.write(r.stderr);
-  if (wait) process.exit(r.exit_code === 0 ? 0 : r.exit_code || 1);
-  console.error(`harness pid=${r.pid} uid=${r.uid}`);
-  process.exit(0);
+  if (wait) {
+    process.exitCode = r.exit_code === 0 ? 0 : r.exit_code || 1;
+  } else {
+    console.error(`harness pid=${r.pid} uid=${r.uid}`);
+  }
+} else {
+  console.error("usage: guest_sandbox_ctl.mjs list|exec <cmd>|harness <argv...>");
+  process.exitCode = 2;
 }
-
-console.error("usage: guest_sandbox_ctl.mjs list|exec <cmd>|harness <argv...>");
-process.exit(2);

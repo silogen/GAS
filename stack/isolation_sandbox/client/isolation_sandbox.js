@@ -27,10 +27,12 @@ const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 const ARCHIVE_TIMEOUT_MS = 330_000;
 
 /** `sha256:<hex>` of what a start_harness runs: argv, env, cwd and MCP config
- *  as `startHarness` sends them. Each field is length-prefixed, so no two
- *  specs share a digest. The helper computes the same (broker.rs
- *  `harness_digest`) and the broker matches the two. */
-export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
+ *  as `startHarness` sends them, whether it runs on a terminal (not the
+ *  terminal's size, which changes while it runs), and the first-run state it
+ *  starts with, if any. Each field is length-prefixed, so no two specs share a
+ *  digest. The helper computes the same (broker.rs `harness_digest`) and the
+ *  broker matches the two. */
+export function harnessDigest({ argv, env = {}, cwd, mcpJson, tty, claudeJson } = {}) {
   const fields = ["harness-v1", String(argv.length), ...argv];
   const keys = Object.keys(env).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   fields.push(String(keys.length));
@@ -39,6 +41,8 @@ export function harnessDigest({ argv, env = {}, cwd, mcpJson } = {}) {
     if (part) fields.push("1", String(part));
     else fields.push("0");
   }
+  if (tty) fields.push("tty");
+  if (claudeJson) fields.push("claude-json", String(claudeJson));
   const hash = createHash("sha256");
   for (const field of fields) {
     const bytes = Buffer.from(field, "utf8");
@@ -291,9 +295,13 @@ export class SessionSandbox {
   /** Spawn uid 10000 in the guest without AXIS. Completions go through guest-proxy.
    *  `wait: true` runs a probe to completion; default detaches the long-lived harness.
    *  `receipt` is the broker's command_id for this start (harnessDigest of the
-   *  same argv, env, cwd and mcpJson); a helper configured with a broker
-   *  redeems it, and refuses the start without one. */
-  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, receipt } = {}) {
+   *  same argv, env, cwd, mcpJson, tty and claudeJson); a helper configured
+   *  with a broker redeems it, and refuses the start without one. `tty`
+   *  ({ rows, cols }) starts a detached harness on a pty, which the sandbox's
+   *  owner reaches with attachTerminal (terminal.js). `claudeJson` is Claude
+   *  Code's first-run state, which the runner writes before the start if
+   *  Claude Code has none there yet. */
+  async startHarness({ argv, env = {}, cwd, wait = false, timeoutMs = 0, mcpJson, claudeJson, receipt, tty } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new SandboxError("invalid_request", "startHarness needs argv");
@@ -310,7 +318,9 @@ export class SessionSandbox {
           timeout_ms: timeoutMs,
           ...(cwd ? { cwd } : {}),
           ...(mcpJson ? { mcp_json: mcpJson } : {}),
+          ...(claudeJson ? { claude_json: claudeJson } : {}),
           ...(receipt ? { receipt } : {}),
+          ...(tty ? { tty: { rows: tty.rows, cols: tty.cols } } : {}),
         },
       },
       { timeoutMs: (wait ? timeoutMs : 15_000) + 15_000 },

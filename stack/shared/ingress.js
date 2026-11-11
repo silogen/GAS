@@ -13,7 +13,9 @@
 //                 (TodoWrite, AskUserQuestion, ExitPlanMode: the harness's or
 //                 the user's own words). Anything else (another MCP server, a Q&A
 //                 service, a web fetch) is outside content: it taints the
-//                 session whatever a detector says about it.
+//                 session whatever a detector says about it, except a
+//                 WebFetch page from a trusted prefix, which taints only
+//                 when the screen flags it.
 //   consult       DefenseClaw on the text. block or HIGH/CRITICAL withholds the
 //                 bytes from the model and taints the session; confirm, no
 //                 answer from a fail-closed consult, or text past the scan
@@ -25,9 +27,12 @@
 //
 // A tainted session keeps each turn at ExecuteLocal or narrower with no egress;
 // a turn that wants more is held for the approver (gateway/unified_server.js),
-// and it may call only outside servers marked trusted (gateway/outside_mcp.js).
+// and it may call only outside servers marked trusted (gateway/outside_mcp.js)
+// and WebFetch only trusted prefixes (gateway/web_fetch.js).
 
 import { createHash } from "node:crypto";
+
+import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
 
@@ -152,6 +157,11 @@ export function ingressConfig(env = {}, { production = false } = {}) {
       .filter(Boolean);
   const listed = list(env.GAS_WORKSPACE_TOOLS);
   const betas = list(env.GAS_FRONTIER_BETAS);
+  const mcpServerName = String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis";
+  const fetchTool = `mcp__${mcpServerName}__${WEB_FETCH_TOOL}`;
+  if (listed.includes(fetchTool)) {
+    throw new Error(`GAS_WORKSPACE_TOOLS may not name ${fetchTool}: a fetched page is outside content; trust is the catalog's trusted prefixes`);
+  }
   return {
     enabled: mode === "on",
     workspaceTools: new Set(listed.length ? listed : DEFAULT_WORKSPACE_TOOLS),
@@ -162,7 +172,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
     refuseUngoverned: ungoverned === "refuse",
     frontierBetas: betas.length ? new Set(betas) : null,
-    mcpServerName: String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis",
+    mcpServerName,
   };
 }
 
@@ -338,10 +348,12 @@ export function sourceClass(tool, workspaceTools) {
   return tool && workspaceTools.has(tool) ? SOURCE_CLASS.workspace : SOURCE_CLASS.outside;
 }
 
-/** Why a result taints the session, in a fixed order. Empty when it does not. */
-export function taintReasons({ source_class, consultClass = null, truncated = false }) {
+/** Why a result taints the session, in a fixed order. Empty when it does not.
+ *  `trusted_origin` is a WebFetch page from a catalog trusted prefix: it does
+ *  not taint by origin; a flagged one still taints. */
+export function taintReasons({ source_class, consultClass = null, truncated = false, trusted_origin = false }) {
   const reasons = [];
-  if (source_class === SOURCE_CLASS.outside) reasons.push("outside_source");
+  if (source_class === SOURCE_CLASS.outside && !trusted_origin) reasons.push("outside_source");
   if (WITHHOLD_CLASSES.has(consultClass)) reasons.push("consult_veto");
   else if (consultClass === "confirm") reasons.push("consult_confirm");
   else if (consultClass === "unreachable") reasons.push("consult_unreachable");
@@ -447,7 +459,11 @@ export function withholdResults(body, results, noticeFor) {
 
 const WITHIN_TAINT_CAP = new Set(["ReadOnly", "ExecuteLocal"]);
 
+// A web item stays on a tainted session's lease: WebFetch then takes only
+// trusted prefixes (gateway/web_fetch.js).
+const keptAfterTaint = (item) => item?.audience === WEB_AUDIENCE;
+
 /** True when an envelope and egress are more than a tainted session may hold. */
 export function exceedsTaintCap({ envelope = null, egress = [] } = {}) {
-  return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.length > 0);
+  return !WITHIN_TAINT_CAP.has(envelope ?? "ReadOnly") || (Array.isArray(egress) && egress.some((e) => !keptAfterTaint(e)));
 }

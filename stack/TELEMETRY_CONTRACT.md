@@ -231,6 +231,7 @@ login user, `sso` = reserved for future auth. Shared logic:
 | `attestation.policy_digest_reason` | string \| omitted | `mismatch` \| `skipped` \| `tpm_unavailable` \| `axis_refused` (the pins matched, but the AXIS that enforces the envelope policies did not load one, or one did not contain: `scripts/probe_envelope_policies.mjs`). With a broker the probe's calls run under throwaway probe leases (principal `gas-policy-probe`, no egress), each with its run receipt; the broker records them as `axis.policy_probe.admitted` and the gate retires them after. |
 | `attestation.lease_limits_digest` | `sha256:<hex>` \| omitted | Digest of the lease limits file (`platforms/halo/lease-limits.yaml`) this session's calls run under; the start gate checks it against its pin. Omitted where leases run without limits (no limits file, or `GAS_LEASE_LIMITS=off`). |
 | `session_door.pid` | integer \| omitted | With a session door: the pid of the process that started the session there, as the kernel gave it with its uid (`identity.uid`). Omitted without a door. |
+| `session_door.session` | string \| omitted | On a subagent's session, which has no door of its own, when the session that delegated to it had its user from the kernel: that session's `identity.session`. The subagent acts as that user (`identity.user_source=kernel`, the same `identity.uid`); the delegating session's own `axis.session_start` names its door's `pid`, or the session it took its user from. Omitted otherwise. |
 | `platform` | object \| omitted | One-shot unprivileged inventory (`shared/platform_snapshot.js`). Linux sysfs/`/proc` only; missing or not readable is **null**. DMI serial/SKU/UUID are strings when the files are world-readable; they are **null without root** on typical boxes. `tpm.present` is “a `/sys/class/tpm/tpm0` node exists”, not EK/AK enrollment identity (AMD-PLT-02). `secure_boot` is the EFI variable when readable. `disk.crypt_mapped` is whether a `CRYPT-*` device-mapper uuid was visible. `rocm` is `/opt/rocm` (or `ROCM_PATH`). Not a SKU capability profile (AMD-PLT-01) and not a supportability verdict (AMD-PLT-05). Same `campaign_id` join as the rest of this row. Also stamped on `llm.session_start` so a standalone proxy still has it. |
 
 ### 3.2 `axis.toolcall`
@@ -568,8 +569,10 @@ when the row was written. Never the content.
 
 ### 3.6 `axis.outside_tools` (unified gateway, `GAS_MCP_SERVERS`)
 
-One row per outside MCP server when the gateway starts, and one per tool it
-withdraws later (`gateway/outside_mcp.js`). `outside` carries `server`,
+One row per outside MCP server when the servers start, and one per tool it
+withdraws later (`gateway/outside_mcp.js`). They start with the gateway, or,
+with a session door (`GATEWAY_SESSION_DOOR`), once the session's user is bound
+there, so the rows name that user (`identity.uid`). `outside` carries `server`,
 `trusted`, `offered` (each `tool`, `offered` name on the gateway's `/mcp`,
 `digest` of its definition), `refused` (each `tool`, `digest`, `reason`:
 `rules`, `rules_unreachable`, `classifier_flag` or `name`, and `rule_ids`), or
@@ -671,6 +674,43 @@ MCP to a pipe of its own.
 }
 ```
 
+### 3.9.1 `axis.fetch.intent`, `axis.fetch` (unified gateway, a catalog `web` row)
+
+WebFetch (`gateway/web_fetch.js`). `axis.fetch.intent` is written once
+every check has passed, before the GET leaves; `axis.fetch` records how
+the call ended, refused calls included, so a URL that left has both.
+`fetch` carries `tool_use_id` (the harness's id for the call; its result's
+`llm.ingress` row has the same id), `tainted` (the session was tainted at the
+call), `lease_id` and `host` (the lease whose `web` item allowed the fetch,
+and the host of the URL), `url_redacted` (the URL's first 512 characters,
+redacted as a command is, §4 `command`; decoded first where its escapes
+hide something redaction masks), `url_digest`, `url_chars`,
+`decision` (`admitted` on the intent; `sent` \| `refused` \| `failed`),
+`reasons` (`no_fetch`, `empty`, `too_long`, `control_chars`, `not_a_url`,
+`credentials`, `credential`, `not_https`, `ip_address`, `encoded_path`, `not_text`,
+`not_listed`, `tainted`, `session_limit`, `data_rule`, `rules_unreachable`,
+`no_approver`, `not_approved` refuse it, the last two after what held it:
+`confirm`, `row`; `lease_changed` refuses one whose lease ended, or whose
+turn moved to another lease, while it was checked or held;
+`too_many_redirects`; `rules_unavailable`, `rules_off` are recorded on a
+URL that went out), `rule_ids` (DefenseClaw's data rules that matched),
+`consult` (`class`, `policy_digest`), `approval` once it was held
+(`approval_id`, `held_for`, `decision`, `approver`), and, once sent,
+`trusted` (the page does not taint by origin), `content_type`, `hops`
+(redirects as `{from_host, to_host, status}`), `result_digest`,
+`result_chars` and `latency_ms`; on `failed`, `reason`. Never the page.
+
+```json
+{
+  "event": "axis.fetch",
+  "fetch": { "tool_use_id": "toolu_01Ab", "tainted": false, "lease_id": "6f1c…", "host": "docs.python.org",
+             "url_redacted": "https://docs.python.org/3/library/asyncio.html", "url_digest": "sha256:…", "url_chars": 48,
+             "decision": "sent", "reasons": [], "rule_ids": [], "consult": { "class": "clean", "policy_digest": "sha256:…" },
+             "trusted": true, "content_type": "text/html", "hops": [], "result_digest": "sha256:…", "result_chars": 1842,
+             "latency_ms": 210 }
+}
+```
+
 ### 3.8 `axis.harness.conversation`
 
 Once per session, when the broker has bound the work-root and the launcher
@@ -713,13 +753,15 @@ takes the approver from the kernel on its admin socket, and refuses an approve
 from the uid whose session asked (`self_approval`); on Windows the approver is
 the name `gas-approve` sends. `approval` carries:
 
-- **pending:** `approval_id`, `kind` (`command` for a held call; absent for a
-  held turn), `session`, `turn`, for a turn `envelope`, `category`, `labels`,
-  `egress`, `held_lease_id`, for a call `seq`, `lease_id`, `rule_ids`,
-  `requester` (whose session asks: `uid`, `user`, and `source`, `kernel` for
-  the session door's user or `gateway_account` for the gateway's own account
-  without a door), and `taint` (the session's taint summary, §3.5),
-  `requested_at`.
+- **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
+  for a held page; absent for a held turn), `session`, `turn`, for a turn
+  `envelope`, `category`, `labels`, `egress`, `held_lease_id`, for a call
+  `seq`, `lease_id`, `rule_ids`, for a page `lease_id`, `url` (the redacted
+  form §3.9.1 keeps; the approver is shown the URL that leaves, up to
+  `url_chars`, with known credential shapes masked), `reason`, `requester`
+  (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
+  door's user or `gateway_account` for the gateway's own account without a
+  door), and `taint` (the session's taint summary, §3.5), `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
   `ran`, or a `block_reason`), `approver`, `approver_uid` and
@@ -732,7 +774,8 @@ the name `gas-approve` sends. `approval` carries:
 A refused approve leaves the request waiting and is in the approver's own log
 (`refused`, with the approver's uid and the reason), not in these rows.
 
-The approver sees the redacted command; these rows never carry it.
+The approver sees the redacted command; these rows never carry it. A held
+page's row carries the redacted URL, not the URL the approver is shown.
 
 ### 3.13 `axis.sandbox_sync_failed`
 
@@ -763,6 +806,20 @@ Written by the broker process itself, in the transaction they record:
 - **`axis.publish_grant`:** a publish grant was refused at mint (liveness).
   `command_id`, `lease_id`, `writer_lease_id`, `publish_lease_id`,
   `walked_depth`, `reached_root`, `admission` (`decision: refuse`, `reason`).
+- **`axis.terminal.attach`:** the broker let a person's terminal onto the
+  session's harness, at the session door (`gateway/door_terminal.js`): the
+  work's root lease and every ancestor are ACTIVE, and the person is the uid
+  the session door read from the kernel when the session started (the lease's
+  `principal_uid`, with `principal_source=kernel`). `identity.session`,
+  `lease_id` (the work's root), `lease_epoch`, `uid`, `sandbox_id`, `size`
+  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row.
+- **`axis.terminal.detach`:** that terminal's end. `identity.session`,
+  `lease_id`, `uid`, `sandbox_id`, `bytes_out` (the harness's screen, after
+  the sandbox helper's filter), `bytes_in` (the person's keys), `dropped`
+  (what the filter dropped, by kind), `reason`: `client_left`,
+  `harness_ended`, `lease_not_active` (the broker no longer confirmed the
+  lease, at the epoch attached; asked every 5 s), `helper_closed` or
+  `gateway_closing`. Never the terminal's content.
 
 ### 3.8 `axis.subagent.{start,end,refused}` (unified gateway, `GAS_DELEGATE=on`)
 
@@ -818,6 +875,15 @@ the asserted one. Lineage fields only once the session has a lease. A start
 the door accepts is the `axis.session_start` that follows, with
 `identity.user_source=kernel`, `identity.uid` and `session_door.pid`.
 
+One row, too, per terminal the door refused (`POST /session/terminal`,
+`gateway/door_terminal.js`), with `refused.route` `terminal`. Its reasons are
+those above, and: `session_not_started`, `no_terminal` (the harness runs
+without one), `session_has_no_work`, the broker's refusals of the attach
+(`not_the_owner`, `owner_not_kernel_named`, `unknown_lease`,
+`lease_not_active`, `parent_not_active`, `lineage_too_deep`, `invalid_attach`,
+`store_unavailable`), `terminal_in_use` (another client is attached to it) and
+`terminal_unavailable` (the sandbox helper refused it otherwise). A terminal
+the door opened is the broker's `axis.terminal.attach` (§3.14).
 ### 3.16 `axis.turn_end` (unified gateway)
 
 Emitted when the next turn revokes the previous turn's lease and everything
@@ -1246,6 +1312,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result, and the kind of finding in plain words when the rule ids name one (a prompt injection, a credential, an attempt to send data out, company or personal data); the rule ids are only here |
+| `trusted_origin` | A `web_fetch` result whose digest is a page the gateway fetched from a catalog trusted prefix (§3.9.1 `trusted`): it does not taint as `outside_source`. False when the harness carried back anything but the page as sent |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below) |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 
@@ -1953,7 +2020,8 @@ sent with it off as well. Every request made in a turn carries that turn's
 | `llm.ingress` with `screen` `post_run` (on) | The run's report, as its `hook_event`: `PostToolUse`, `PostToolUseFailure` or `PermissionDenied`, with what the call returned. None for a call DefenseClaw refused | `tool.activity` `tool_end`, and a `guardrail.evaluation` of the result | `tool_use_id` = `ingress.tool_use_id`; `trace_id`; session id |
 | `axis.taint` (§3.5), reason `defenseclaw_chain` (on) | Nothing of its own: the chain was found on a run's check or report | the `security.finding` of the `chain.*` rule | through the call it was found on: the `chain.*` rule id in `taint.rule_ids` is also in that call's `axis.toolcall` `admission.engine.rule_ids` or its `post_run` row's `consult.rule_ids`, which join as above |
 | `axis.outside_tools` (§3.6), `axis.outside_call` (§3.7) | Each outside tool's definition, and each outside call's arguments, as a message on the inspect route | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id |
-| `axis.approval.*` (§3.12) | Nothing | for a command DefenseClaw held (`confirm`), that call's `enforcement.action`; for a turn the catalog held, none | a held command's `seq` names its `axis.toolcall` in the same session, which joins by `evaluation_id` and `tool_use_id` |
+| `axis.fetch.intent`, `axis.fetch` (§3.9.1) | The URL, as a message on the inspect route, before the GET | `guardrail.evaluation`, then any `security.finding` | `trace_id`; on, also session id; `tool_use_id` joins the page's `llm.ingress` |
+| `axis.approval.*` (§3.12) | Nothing | for a command DefenseClaw held (`confirm`), that call's `enforcement.action`; for a turn the catalog held, none; for a held page, none of its own | a held command's `seq` names its `axis.toolcall` in the same session, which joins by `evaluation_id` and `tool_use_id` |
 | A turn's end (no ledger row of its own) | On: `Stop`, once the next prompt has opened a new turn, or at the session's end | `agent.lifecycle` `turn_end` | the ended turn's `trace_id`; session id |
 | `axis.session_end` (§3.3) | On: `SessionEnd`, with the session's trace | `agent.lifecycle` `session_end` | session id; `trace_id` = the session's trace |
 | `llm.compaction` (§6.9), `axis.harness.conversation` (§3.8) | Nothing | none from GAS | none |

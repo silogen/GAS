@@ -27,7 +27,8 @@ mountpoint -q /dev || mount -t devtmpfs -o nosuid,noexec devtmpfs /dev
 mkdir -p /dev/pts /dev/shm
 mount -t devpts -o nosuid,noexec devpts /dev/pts
 mount -t tmpfs -o nosuid,nodev,noexec tmpfs /dev/shm
-mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+# noexec: the harness writes here too. Tools use their lease's {tmpdir}.
+mount -t tmpfs -o nosuid,nodev,noexec,mode=1777 tmpfs /tmp
 mount -t tmpfs -o nosuid,nodev,noexec,mode=0755 tmpfs /run
 mkdir -m 0700 /run/session-sandbox
 
