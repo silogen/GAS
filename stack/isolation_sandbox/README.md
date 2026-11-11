@@ -247,7 +247,10 @@ rootless podman.
     worktrees), and a `.git` *file* (a `gitdir:` redirect);
   - `.envrc` (direnv) and `.mise.toml`;
   - agent configs: `.claude/`, `.cursor/`, `.codex/`, `.gemini/`, `.mcp.json`;
-  - `.devcontainer/`, `.vscode/tasks.json` and `.vscode/launch.json`.
+  - `.devcontainer/`;
+  - editor configs, which can point an extension, a task or a run
+    configuration at a program in the workspace: `.vscode/`, `.idea/`, and
+    any `*.code-workspace` or `*.run.xml` file.
 
   At sync-back the host lease workspace keeps its own copies of these (its
   `.git/config`, hooks, `.envrc`), unless the sandbox removed the directory

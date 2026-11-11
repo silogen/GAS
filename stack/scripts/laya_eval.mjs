@@ -66,12 +66,14 @@ async function decide(prompt) {
     Object.entries(jev.questions)
       .map(([k, v]) => `${k}=${v.noul.toFixed(2)}`)
       .join(" ") +
-    (cc ? ` | llm=${cc.label} laya_top=${cc.laya_top ?? "∅"}${cc.error ? ` laya_error=${cc.error}` : ""}` : "");
+    (cc
+      ? ` | llm=${cc.label} laya_top=${cc.laya_top ?? "∅"}${cc.agreed ? "" : ` granted=${cc.granted ?? "∅"}`}${cc.error ? ` laya_error=${cc.error}` : ""}`
+      : "");
   return {
     decisions: decided.decisions,
     category: classifyTurnEnvelope(decided).category,
     scores,
-    dropped: Boolean(cc && !cc.agreed),
+    dropped: Boolean(cc && !cc.granted),
   };
 }
 

@@ -99,6 +99,53 @@ test("a kernel-named session's root carries its uid through the broker process",
   db.close();
 });
 
+test("person.check: a live root the kernel named answers its uid; any other lease is refused; each answer is recorded", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  // A session without a door acts as this process's uid, so a session of the
+  // owner's name would take up the owner's root: the asserted one is another user's.
+  const me = process.getuid();
+  const owner = identityFor("s-person");
+  owner.bindKernelUser({ uid: me, user: "dev" });
+  assert.equal(commitLineageStart(sink, { identity: owner, env: {} }).minted, true);
+  const root = owner.lineage.lease_id;
+  const ask = (lease_id) => b.proxy({ op: "person.check", lease_id, server: "docs" });
+  const yes = await ask(root);
+  assert.deepEqual([yes.ok, yes.uid], [true, me]);
+
+  const asserted = new SessionIdentity({ AXIS_SESSION: "s-asserted", AXIS_USER: "other", AXIS_TENANT: "t1" });
+  assert.equal(commitLineageStart(sink, { identity: asserted, env: {} }).minted, true);
+  assert.equal((await ask(asserted.lineage.lease_id)).error, "owner_not_kernel_named");
+  const child = commitTurnChild(sink, { identity: owner, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} });
+  assert.equal(child.minted, true);
+  assert.equal((await ask(child.lease.lease_id)).error, "not_a_root", "a turn lease is not the work's root");
+  assert.equal((await ask("no-such-lease")).error, "unknown_lease");
+  assert.equal((await ask("../x")).error, "invalid_lease");
+  assert.equal((await b.gateway({ op: "person.check", lease_id: root })).error, "op_not_allowed", "only the proxy's socket asks");
+
+  retireLeaseCone(sink, root);
+  assert.equal((await ask(root)).error, "lease_not_active", "a revoked root stops the token's use");
+
+  const db = b.db();
+  const rows = db
+    .prepare("SELECT data FROM events WHERE event = 'axis.ticket.checked' ORDER BY id")
+    .all()
+    .map((r) => JSON.parse(r.data))
+    .filter((r) => r.kind === "person");
+  assert.deepEqual(
+    rows.map((r) => [r.server, r.lease_id, r.uid, r.ok, r.reason]),
+    [
+      ["docs", root, me, true, null],
+      ["docs", asserted.lineage.lease_id, null, false, "owner_not_kernel_named"],
+      ["docs", child.lease.lease_id, null, false, "not_a_root"],
+      ["docs", "no-such-lease", null, false, "unknown_lease"],
+      ["docs", "../x", null, false, "invalid_lease"],
+      ["docs", root, null, false, "lease_not_active"],
+    ],
+  );
+  db.close();
+});
+
 test("through the broker process, that root resumes only for its uid, whoever's process asks", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();

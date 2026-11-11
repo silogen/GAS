@@ -26,6 +26,10 @@ the Rust `sandbox-helper`, see [MULTIPLATFORM.md](MULTIPLATFORM.md)):
 - `hostfs/`: the host-side file rules on NTFS: import packing, and sync-back
   with the export filter (refused paths compared without case, NTFS names
   refused, junctions never followed), either by whole-tree swap or in place.
+  The pinned release's filter does not yet refuse the editor configs
+  `sandbox-helper` does (`.vscode/` beyond `tasks.json` and `launch.json`,
+  `.idea/`, `*.code-workspace`, `*.run.xml`); it follows with the next
+  release.
 - `cmd/ovmm-helper`: speaks `sandbox-helper`'s control protocol on a named
   pipe that only the desk user can open, and checks the caller's SID. The
   gateway's `isolation_sandbox` client talks to it unchanged.

@@ -5,12 +5,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { classifyTurn } from "../turn_classify.js";
 import { buildTurnClassified } from "../sqlite_events.js";
+import { defaultCatalogPath, loadCatalogFile } from "../../../shared/catalog.js";
 import { classifyTurnEnvelope } from "../../../shared/catalog_admit.js";
+import { __setLayaLoaderForTests } from "../../../shared/laya_selector.js";
 
 async function withReplay(scores, fn) {
   const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
@@ -139,8 +142,72 @@ test("buildTurnClassified never carries prompt text; carries envelope + turn", (
   assert.equal(ev.approval, "allow");
   assert.equal(ev.scores_digest, "sha256:x");
   assert.deepEqual(ev.egress, []);
+  assert.equal(ev.cross_check, null);
   assert.equal(JSON.stringify(ev).includes("prompt"), false);
   const github = [{ audience: "github", scopes: ["repo.push"] }];
   const pub = buildTurnClassified(identity, { turn: 4 }, { envelope: "WriteCapable", category: "Publish", egress: github });
   assert.deepEqual(pub.egress, github);
+});
+
+test("buildTurnClassified keeps only the cross-check's labels, outcome and error code", () => {
+  const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
+  const state = "fix the failing test";
+  const failed = { label: "Testing", laya_top: null, agreed: false, granted: null, error: `laya could not read "${state}"` };
+  const ev = buildTurnClassified(identity, { turn: 1 }, { cross_check: { ...failed, state } });
+  assert.deepEqual(ev.cross_check, { ...failed, error: "Error" });
+  assert.equal(JSON.stringify(ev).includes(state), false);
+  const long = { label: "Testing", laya_top: "x".repeat(1000), agreed: "yes", granted: "Testing", error: "ERR_MODULE_NOT_FOUND" };
+  assert.deepEqual(buildTurnClassified(identity, { turn: 2 }, { cross_check: long }).cross_check, {
+    ...long,
+    laya_top: "x".repeat(256),
+    agreed: false,
+  });
+});
+
+/** The selector's model on loopback, answering every request with `labels`. */
+async function withSelector(labels, fn) {
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ labels }) } }] }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    await fn(`http://127.0.0.1:${server.address().port}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("with the llm selector, the turn's record names the cross-check and the label it granted", async () => {
+  // An organisation's catalog: edits run like tests, ExecuteLocal with no approval.
+  const shipped = loadCatalogFile(defaultCatalogPath());
+  const rows = shipped.rows.map((row) =>
+    row.label === "Remediation" ? { ...row, envelope: "ExecuteLocal", approval: "allow" } : row,
+  );
+  const dir = await mkdtemp(join(tmpdir(), "turn-cls-"));
+  const catalogPath = join(dir, "catalog.json");
+  await writeFile(catalogPath, JSON.stringify({ ...shipped, rows }));
+  __setLayaLoaderForTests(async () => ({
+    systemOne: (state, questions) => ({
+      answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: id === "Remediation" ? 0.6 : 0.1 }])),
+    }),
+  }));
+  try {
+    await withSelector(["Testing"], async (url) => {
+      const env = { LEMON_CLASSIFY_MODE: "llm", AXIS_SELECTOR_URL: url, AXIS_CATALOG: catalogPath };
+      const r = await classifyTurn("fix the failing test", env, { consult: null });
+      assert.equal(r.source, "llm");
+      assert.equal(r.envelope, "ExecuteLocal");
+      assert.equal(r.category, "Remediation");
+      assert.deepEqual(r.cross_check, { label: "Testing", laya_top: "Remediation", agreed: false, granted: "Remediation" });
+      const identity = { identityBlock: () => ({ session: "s", user: "u" }) };
+      assert.deepEqual(buildTurnClassified(identity, { turn: 1 }, r).cross_check, r.cross_check);
+    });
+  } finally {
+    __setLayaLoaderForTests(null);
+    await rm(dir, { recursive: true, force: true });
+  }
 });

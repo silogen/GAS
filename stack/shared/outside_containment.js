@@ -177,6 +177,9 @@ export function containmentFields(s, i, name) {
     }
     return null;
   }
+  for (const key of ["auth", "oauth"]) {
+    if (s[key] !== undefined) throw new Error(`${where}: ${key} is for HTTP servers only`);
+  }
   if (s.contain !== undefined && typeof s.contain !== "boolean") throw new Error(`${where}: contain must be true or false`);
   const limits = s.limits ?? null;
   if (limits !== null) {

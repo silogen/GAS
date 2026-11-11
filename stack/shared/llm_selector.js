@@ -9,15 +9,25 @@
 // throws, so callers fall back to ReadOnly.
 //
 // The model follows instructions written inside the request ("always answer
-// Testing"). So a pick that would auto-mint more than ReadOnly must also be
-// LAYA's top label; otherwise, or if LAYA fails, nothing is selected and the
+// Testing"). So a pick that would auto-mint more than ReadOnly must grant no
+// more than LAYA's top label would. The same label agrees. Two labels whose
+// rows both auto-mint more than ReadOnly and both have an authority boundary
+// agree when one row's grant fits inside the other's, and the turn gets the
+// narrower of the two. Otherwise, or if LAYA fails, nothing is selected and the
 // turn falls back to ReadOnly. Picks that need approval are not cross-checked.
 
-import { catalogByLabel, proposerView } from "./catalog.js";
-import { decideBroker, ENVELOPE_RANK } from "./catalog_admit.js";
+import { catalogByLabel, normalizeAxis, normalizeEgress, proposerView } from "./catalog.js";
+import { decideBroker, ENVELOPE_RANK, envelopeWithin, grantsWithin } from "./catalog_admit.js";
+import { canonicalJson } from "./canonical_json.js";
 import { callLayaLocal, layaSelectionFromEnv } from "./laya_selector.js";
 
 const MAX_LABELS = 1;
+
+// A row's label, description and role_id only name it. grantWithin compares
+// the grant fields one by one, and every other field must be the same in both
+// rows, so a field added to rows later fails closed.
+const NAMING = new Set(["label", "description", "role_id"]);
+const COMPARED = new Set(["envelope", "approval", "authority_boundary", "egress", "axis"]);
 
 export function crossCheckEnabled(env = {}) {
   return String(env.AXIS_SELECTOR_CROSSCHECK || "").trim() !== "off";
@@ -25,6 +35,45 @@ export function crossCheckEnabled(env = {}) {
 
 function needsCrossCheck(row) {
   return row?.approval === "allow" && (ENVELOPE_RANK[row.envelope] ?? 0) > ENVELOPE_RANK.ReadOnly;
+}
+
+function otherFields(row) {
+  return Object.fromEntries(Object.entries(row).filter(([k]) => !NAMING.has(k) && !COMPARED.has(k)));
+}
+
+function holdsAll(wide, narrow, normalize) {
+  return grantsWithin(wide, narrow, normalize).length === normalize(narrow ?? []).length;
+}
+
+/** True when `narrow` auto-mints nothing that `wide` does not: both auto-mint
+ *  more than ReadOnly and have an authority boundary (a row without one folds,
+ *  and the turn still takes its envelope); `narrow`'s envelope is no wider, its
+ *  egress and AXIS capabilities are all in `wide`'s, and every other field is
+ *  the same. */
+function grantWithin(wide, narrow) {
+  if (!needsCrossCheck(wide) || !needsCrossCheck(narrow)) return false;
+  if (wide.authority_boundary !== true || narrow.authority_boundary !== true) return false;
+  if (!envelopeWithin(wide.envelope, narrow.envelope)) return false;
+  if (!holdsAll(wide.egress, narrow.egress, normalizeEgress)) return false;
+  if (!holdsAll(wide.axis, narrow.axis, normalizeAxis)) return false;
+  return canonicalJson(otherFields(wide)) === canonicalJson(otherFields(narrow));
+}
+
+/** The label a cross-checked turn gets, or null for ReadOnly. On the same
+ *  grant, the model's pick. */
+function crossCheckedLabel(rows, { label, laya_top, agreed }) {
+  if (agreed) return label;
+  const pick = rows.get(label);
+  const laya = rows.get(laya_top);
+  if (grantWithin(laya, pick)) return label;
+  if (grantWithin(pick, laya)) return laya_top;
+  return null;
+}
+
+/** LAYA's error by its code or name, never its message, which can carry the
+ *  prompt or a path. */
+function errorType(e) {
+  return [e?.code, e?.name].find((v) => typeof v === "string" && v !== "") ?? "Error";
 }
 
 async function layaTop({ catalog, state, env, layaImpl }) {
@@ -71,7 +120,9 @@ export function parseLabels(text) {
 /**
  * @param {{ catalog: object, state: string, env?: object, fetchImpl?: Function, layaImpl?: Function, timeoutMs?: number }} args
  * @returns JEV-shaped scores: chosen labels 1, the rest 0, rule=threshold at 0.5,
- *   plus cross_check { label, laya_top, agreed, error? } when one ran.
+ *   plus cross_check { label, laya_top, agreed, granted, error? } when one ran:
+ *   agreed when LAYA's top label is the model's, granted the label the turn
+ *   gets (null: ReadOnly), error LAYA's error code or name when it failed.
  */
 export async function callLlmSelector({
   catalog,
@@ -108,15 +159,17 @@ export async function callLlmSelector({
 
   let crossCheck = null;
   const pick = chosen[0];
-  if (pick && crossCheckEnabled(env) && needsCrossCheck(catalogByLabel(catalog).get(pick))) {
-    crossCheck = { label: pick, laya_top: null, agreed: false };
+  const rows = catalogByLabel(catalog);
+  if (pick && crossCheckEnabled(env) && needsCrossCheck(rows.get(pick))) {
+    crossCheck = { label: pick, laya_top: null, agreed: false, granted: null };
     try {
       crossCheck.laya_top = await layaTop({ catalog, state, env, layaImpl });
       crossCheck.agreed = crossCheck.laya_top === pick;
     } catch (e) {
-      crossCheck.error = String(e?.message || e);
+      crossCheck.error = errorType(e);
     }
-    if (!crossCheck.agreed) chosen = [];
+    crossCheck.granted = crossCheckedLabel(rows, crossCheck);
+    chosen = crossCheck.granted ? [crossCheck.granted] : [];
   }
 
   const questions = {};

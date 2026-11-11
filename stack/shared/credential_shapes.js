@@ -10,7 +10,20 @@
 // replace or matchAll, never test or exec, which keep state between calls.
 
 export const PROVIDER_KEY_SHAPES = Object.freeze([
-  Object.freeze({ id: "aws_access_key", re: /\bAKIA[0-9A-Z]{16}\b/g, label: "<redacted-aws-key>" }),
+  Object.freeze({ id: "aws_access_key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, label: "<redacted-aws-key>" }),
+  // A secret access key has no prefix of its own: it is the 40 characters after
+  // its name, under any prefix and in any case (TF_VAR_aws_secret_access_key,
+  // "SecretAccessKey"), with or without a separator. The label keeps the name:
+  // replace() expands $1.
+  Object.freeze({
+    id: "aws_secret_access_key",
+    // The spaces after a separator sit inside the optional group. A second
+    // `[ \t]*` outside it backtracks against the first on a long run of
+    // spaces with no key, and redactCommand and the publish scan run on
+    // unbounded text.
+    re: /(secret[_-]?access[_-]?key["']?[ \t]*(?:(?::=|=>|=|:|>)[ \t]*)?["'`]?)(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi,
+    label: "$1<redacted-aws-secret>",
+  }),
   Object.freeze({ id: "github_token", re: /\bgh[pousr]_[A-Za-z0-9._-]{20,}\b/g, label: "<redacted-github-token>" }),
   Object.freeze({ id: "github_pat", re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, label: "<redacted-github-token>" }),
   Object.freeze({ id: "anthropic_key", re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, label: "<redacted-anthropic-key>" }),

@@ -39,7 +39,7 @@ export const GATEWAY_OPS = new Set([
 
 export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem"]);
 
-export const PROXY_OPS = new Set(["health", "ticket.check", "file.check"]);
+export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "person.check"]);
 
 /** Events only the broker writes. An `emit` of one from the gateway is refused. */
 export const BROKER_EVENTS = new Set([

@@ -12,7 +12,7 @@
 // that account: identity.user_source "kernel", identity.uid, and the root
 // lease's principal_uid. Nothing in the session runs before that: model calls
 // and /mcp are refused with session_not_started, and the session microVM's
-// harness starts only after it.
+// harness and the outside MCP servers start only after it.
 //
 // One gateway is one session, so the first caller owns it. The same uid asking
 // again gets the same session; any other is refused, and the refusal is
@@ -46,11 +46,23 @@
 //                         line, then terminal frames. Refused, and recorded,
 //                         before the switch.
 //
+// Both answers list `signin_required` [{ server, command }]: the outside MCP
+// servers ("auth": "person", gateway/outside_mcp.js) whose tools this session
+// does not offer, because its user has not signed in to them, and what they
+// run on the host to sign in.
+//
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may reach the door; the kernel's uid is who they are.
+//
+// One door per path. listen() refuses a path where a door answers, another
+// gateway's session, and a path that holds anything but a socket; a socket no
+// one answers on, a door its gateway left behind, it replaces. close() removes
+// the path only while it is still this door's socket.
 
+import { randomBytes } from "node:crypto";
 import { createServer, request } from "node:http";
-import { chmodSync, chownSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { connect } from "node:net";
+import { chmodSync, chownSync, linkSync, lstatSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -172,6 +184,52 @@ function startAsk(body) {
   return { newWork: ask.new_work === true, resume };
 }
 
+/** Whether `path` is still the file `st` was taken of (its device and inode). */
+function sameFile(path, st) {
+  try {
+    const now = lstatSync(path);
+    return now.dev === st.dev && now.ino === st.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** What answers on the socket at `path`: "live", "stale" (no one listens) or
+ *  "gone". Rejects when it cannot tell. */
+function knock(path, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ path });
+    const timer = setTimeout(() => settle(resolve, "live"), timeoutMs);
+    function settle(fn, value) {
+      clearTimeout(timer);
+      socket.destroy();
+      fn(value);
+    }
+    socket.once("connect", () => settle(resolve, "live"));
+    socket.once("error", (e) => {
+      if (e.code === "ECONNREFUSED") settle(resolve, "stale");
+      else if (e.code === "ENOENT") settle(resolve, "gone");
+      else settle(reject, new Error(`cannot tell whether a session door is live at ${path}: ${e.message}`));
+    });
+  });
+}
+
+/** Clears `path` for a new door: nothing there, or a door left behind, which
+ *  is removed. Throws for a live door and for anything that is not a socket. */
+async function claimDoorPath(path) {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch (e) {
+    if (e.code === "ENOENT") return;
+    throw e;
+  }
+  if (!st.isSocket()) throw new Error(`${path} is not a socket: the session door replaces only a door left behind`);
+  const answer = await knock(path);
+  if (answer === "live") throw new Error(`a session door is live at ${path}: another gateway has that session`);
+  if (answer === "stale" && sameFile(path, st)) unlinkSync(path);
+}
+
 /** The door's settings, or null without GATEWAY_SESSION_DOOR. Throws on a gid that is not one. */
 export function sessionDoorFromEnv(env = process.env) {
   const path = String(env.GATEWAY_SESSION_DOOR || "").trim();
@@ -202,12 +260,14 @@ export function sessionDoorFromEnv(env = process.env) {
  *   terminal?: { open: (who: { peer: object, account: object, size: { rows: number, cols: number } }) =>
  *     Promise<{ ok: false, error: string }|{ ok: true, run: (socket: unknown, head: Buffer) => Promise<void> }> }|null,
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
+ *   signinRequired?: () => { server: string, command: string }[],
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
+ *   link?: (existingPath: string, newPath: string) => void,
  *   ownUid?: number|null,
  *   env?: Record<string, string|undefined>,
- * }} opts  readPeer and lookupAccount replace the kernel and the user database in tests.
+ * }} opts  readPeer, lookupAccount and link replace the kernel, the user database and link() in tests.
  */
 export function createSessionDoor({
   config,
@@ -216,9 +276,11 @@ export function createSessionDoor({
   onBound = () => {},
   terminal = null,
   record = () => {},
+  signinRequired = () => [],
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
+  link = linkSync,
   ownUid = typeof process.getuid === "function" ? process.getuid() : null,
   env = process.env,
 }) {
@@ -230,6 +292,7 @@ export function createSessionDoor({
   let firstAsk = { newWork: false, resume: null };
   let unbound = null; // why the last start bound no work-root
   let server = null;
+  let own = null; // the door's socket at config.path, by device and inode
   let helperDir = null;
   let bin = null;
 
@@ -240,6 +303,7 @@ export function createSessionDoor({
   }
 
   function sessionView() {
+    const signin = signinRequired();
     return {
       session: identity.session,
       user: identity.user,
@@ -248,6 +312,7 @@ export function createSessionDoor({
       lease_id: identity.lineageBound ? identity.lineage.lease_id : null,
       campaign_id: identity.lineageBound ? identity.lineage.campaign_id ?? null : null,
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
+      ...(signin.length ? { signin_required: signin } : {}),
     };
   }
 
@@ -397,14 +462,11 @@ export function createSessionDoor({
     /** What the start that bound the session asked for: { newWork, resume }. */
     firstAsk: () => firstAsk,
     async listen() {
+      const pipe = process.platform === "win32";
+      if (!pipe) await claimDoorPath(config.path);
       if (!readPeer && process.platform === "linux") {
         if (!String(env.GAS_PEERCRED_BIN || "").trim()) helperDir = mkdtempSync(join(tmpdir(), "gas-peercred-"));
         bin = peercredHelper(env, helperDir);
-      }
-      try {
-        unlinkSync(config.path);
-      } catch {
-        /* absent */
       }
       server = createServer((req, res) => {
         handle(req, res).catch((e) => {
@@ -422,13 +484,35 @@ export function createSessionDoor({
           socket.destroy();
         });
       });
+      // The socket is bound under a name of its own, made the door's, then
+      // linked at the door's path, which link() takes only while nothing is
+      // there: a door that appeared since is not replaced. Node removes the
+      // bound name when the server closes, never the door's path. The socket's
+      // device and inode are read from the bound name, before the link: the
+      // door's path can be another's as soon as it is linked.
+      const bound = pipe ? config.path : `${config.path}.${randomBytes(3).toString("hex")}`;
       await new Promise((resolve, reject) => {
         server.once("error", reject);
-        server.listen(config.path, resolve);
+        server.listen(bound, resolve);
       });
-      if (process.platform !== "win32") {
-        if (config.gid !== null) chownSync(config.path, -1, config.gid);
-        chmodSync(config.path, config.gid !== null ? 0o660 : 0o600);
+      if (!pipe) {
+        try {
+          if (config.gid !== null) chownSync(bound, -1, config.gid);
+          chmodSync(bound, config.gid !== null ? 0o660 : 0o600);
+          const st = lstatSync(bound);
+          link(bound, config.path);
+          own = st;
+        } catch (e) {
+          await new Promise((resolve) => server.close(() => resolve()));
+          server = null;
+          throw e.code === "EEXIST" ? new Error(`a session door appeared at ${config.path} while this one started: another gateway has that session`) : e;
+        } finally {
+          try {
+            unlinkSync(bound);
+          } catch {
+            /* removed by close */
+          }
+        }
       }
       log(`session door ${config.path}${config.gid !== null ? ` (gid ${config.gid})` : ""}`);
     },
@@ -437,13 +521,14 @@ export function createSessionDoor({
       terminal?.close?.();
       if (server) await new Promise((resolve) => server.close(() => resolve()));
       server = null;
-      if (process.platform !== "win32") {
+      if (own && sameFile(config.path, own)) {
         try {
           unlinkSync(config.path);
         } catch {
           /* absent */
         }
       }
+      own = null;
       if (helperDir) rmSync(helperDir, { recursive: true, force: true });
       helperDir = null;
     },

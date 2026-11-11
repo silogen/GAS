@@ -16,9 +16,11 @@
 // the harness's own interface, through the door: the broker checks the attach
 // against the work's lease and records it, and Ctrl-] detaches while the
 // harness goes on (scripts/terminal_client.mjs). --door defaults to
-// GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON. Exits 0 on
-// success; 1 when the gateway refuses, or the session started without work
-// (the reason on stderr); 2 when the door cannot be reached. With
+// GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON, and on stderr
+// each outside MCP server the session goes without because you have not
+// signed in to it, with the command that signs you in (scripts/gas_signin.mjs).
+// Exits 0 on success; 1 when the gateway refuses, or the session started
+// without work (the reason on stderr); 2 when the door cannot be reached. With
 // --interactive, as gas_terminal.mjs does once attached.
 
 import { askSessionDoor, openDoorTerminal } from "../gateway/session_door.js";
@@ -55,6 +57,9 @@ try {
   process.exit(2);
 }
 console.log(JSON.stringify(answer.body ?? {}, null, 2));
+for (const s of answer.body?.signin_required ?? []) {
+  console.error(`[session-door] ${s.server}: not offered in this session, you have not signed in to it; sign in with: ${s.command}`);
+}
 if (answer.status !== 200) {
   console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}`);
   process.exit(1);
