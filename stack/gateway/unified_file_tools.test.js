@@ -164,7 +164,10 @@ test("through /mcp for real: write, edit, read, glob and grep in the lease's wor
     assert.equal(await call("read", { file_path: "src/app.py" }), "     1\tdef main():\n     2\t    return 2\n[exit 0]");
     assert.equal(await call("glob", { pattern: "**/*.py" }), "src/app.py\n[exit 0]");
     assert.equal(await call("grep", { pattern: "return", output_mode: "content" }), "src/app.py:2:    return 2\n[exit 0]");
-    assert.equal(await call("read", { file_path: "missing.py" }), "[stderr]\nmissing.py does not exist\n[exit 1]");
+    assert.equal(
+      await call("read", { file_path: "missing.py" }),
+      "[stderr]\nmissing.py does not exist\n[exit 1]\n[envelope ReadOnly: read-only workspace, no network]",
+    );
 
     const lease = gw.identity.lineage.lease_id;
     assert.equal(readFileSync(join(env.AXIS_STATE_ROOT, lease, "src/app.py"), "utf8"), "def main():\n    return 2\n");
