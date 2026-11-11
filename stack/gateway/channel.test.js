@@ -20,6 +20,7 @@ import {
   leaseChannelSock,
   resolveChannelDir,
   shareChannel,
+  channelHttpSock,
 } from "./unified_server.js";
 import { stateRootFromAuditDb } from "../shared/state_namespace.js";
 
@@ -154,6 +155,16 @@ test("shareChannel: with a gid, the group may reach http.sock (dir 0710, socket 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("channelHttpSock: http.sock in the channel dir, or AXIS_CHANNEL_HTTP_SOCK; a gid shares only a dir outside it", () => {
+  const dir = "/run/gas-channel/private";
+  assert.equal(channelHttpSock({}, dir), join(dir, "http.sock"));
+  const pinned = { AXIS_CHANNEL_HTTP_SOCK: "/run/gas-channel/http.sock" };
+  assert.equal(channelHttpSock(pinned, dir), "/run/gas-channel/http.sock");
+  assert.equal(channelHttpSock({ ...pinned, GATEWAY_CHANNEL_GID: "961" }, dir), "/run/gas-channel/http.sock");
+  assert.throws(() => channelHttpSock({ GATEWAY_CHANNEL_GID: "961" }, dir), /axis-channel keeps 0700/);
+  assert.throws(() => channelHttpSock({ AXIS_CHANNEL_HTTP_SOCK: `${dir}/h.sock`, GATEWAY_CHANNEL_GID: "961" }, dir), /axis-channel keeps 0700/);
 });
 
 test("envFlagOn matches wrap/channel flags", () => {

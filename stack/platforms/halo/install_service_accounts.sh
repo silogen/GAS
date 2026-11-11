@@ -1124,9 +1124,12 @@ else
   if ! wait_for gas-gateway 150 curl -s -m 1 -o /dev/null "${gw_ask[@]}"; then
     not_ready gas-gateway "nothing answers /mcp on $gw_where"
   elif [ "$HARNESS" = vm ]; then
-    got="$(stat -c '%U %G %a' "$CHANNEL_DIR" "$gw_where" | paste -sd ' ' -)"
-    [ "$got" = "gas gas-channel-socket 710 gas gas-channel-socket 660" ] \
-      || not_ready gas-gateway "$CHANNEL_DIR and its http.sock are '$got', not gas:gas-channel-socket 0710 and 0660"
+    got="$(stat -c '%U %G %a' "$CHANNEL_DIR" "$gw_where" "$CHANNEL_DIR/private" | paste -sd ' ' -)"
+    if [ "$got" != "gas gas-channel-socket 710 gas gas-channel-socket 660 gas gas 700" ]; then
+      not_ready gas-gateway "$CHANNEL_DIR, its http.sock and private/ are '$got', not gas:gas-channel-socket 0710 and 0660, and gas:gas 0700"
+    elif [ ! -S "$CHANNEL_DIR/private/mint.sock" ]; then
+      not_ready gas-gateway "axis-channel did not bind $CHANNEL_DIR/private/mint.sock"
+    fi
   fi
 fi
 if [ "${#FAILED[@]}" -gt 0 ]; then

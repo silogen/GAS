@@ -397,8 +397,8 @@ test("--harness vm: the gateway serves its channel to gas-channel-socket, and HA
   for (const profile of ["production", "dev"]) {
     const { gateway, gatewayText } = generated({ profile, harness: "vm", harnessArgv: GUEST_ARGV });
     assert.deepEqual(
-      [gateway.HARNESS_IN_VM, gateway.GATEWAY_CHANNEL, gateway.AXIS_CHANNEL_DIR, gateway.GATEWAY_CHANNEL_GID],
-      ["1", "1", "/run/gas-channel", "961"],
+      [gateway.HARNESS_IN_VM, gateway.GATEWAY_CHANNEL, gateway.AXIS_CHANNEL_DIR, gateway.AXIS_CHANNEL_HTTP_SOCK, gateway.GATEWAY_CHANNEL_GID],
+      ["1", "1", "/run/gas-channel/private", "/run/gas-channel/http.sock", "961"],
       profile,
     );
     assert.deepEqual([gateway.AXIS_CHANNEL_BIN, gateway.AXIS_CHANNEL_PRELOAD], ["/opt/gas/bin/axis-channel", "/opt/gas/bin/libaxis_channel.so"]);
@@ -439,9 +439,12 @@ test("--env cannot move the gateway's channel or turn it off; only --harness cho
   const { gateway, gatewayText } = generated({
     harness: "vm",
     harnessArgv: GUEST_ARGV,
-    extra: ["GATEWAY_CHANNEL=0", "AXIS_CHANNEL_DIR=/tmp/elsewhere", "GATEWAY_CHANNEL_GID=0", "GAS_HARNESS_TOOLS=none"],
+    extra: ["GATEWAY_CHANNEL=0", "AXIS_CHANNEL_DIR=/tmp/elsewhere", "AXIS_CHANNEL_HTTP_SOCK=/tmp/http.sock", "GATEWAY_CHANNEL_GID=0", "GAS_HARNESS_TOOLS=none"],
   });
-  assert.deepEqual([gateway.GATEWAY_CHANNEL, gateway.AXIS_CHANNEL_DIR, gateway.GATEWAY_CHANNEL_GID], ["1", "/run/gas-channel", "961"]);
+  assert.deepEqual(
+    [gateway.GATEWAY_CHANNEL, gateway.AXIS_CHANNEL_DIR, gateway.AXIS_CHANNEL_HTTP_SOCK, gateway.GATEWAY_CHANNEL_GID],
+    ["1", "/run/gas-channel/private", "/run/gas-channel/http.sock", "961"],
+  );
   assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
 });
