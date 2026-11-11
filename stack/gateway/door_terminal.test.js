@@ -176,6 +176,26 @@ test("the gateway closing closes an attached terminal, says so, and records why"
   person.destroy();
 });
 
+test("a terminal that opened while the gateway closed ends as soon as it runs, and no later attach opens", async () => {
+  const sink = fakeLedger();
+  const helper = await fakeHelper();
+  const term = createDoorTerminal({ sink, identity, terminalSandbox: async () => SANDBOX, socketPath: "/s", attachHelper: helper.attach });
+  const opened = await term.open({ peer: { uid: 1001 }, size: { rows: 24, cols: 80 } });
+  term.close();
+  const [person, doorSide] = await pair();
+  const running = opened.run(doorSide, Buffer.alloc(0));
+  const attached = await readAnswer(person, { who: "gateway" });
+  // The notice can come in the answer's own chunk.
+  const screen = [...attached.frames];
+  person.on("data", (c) => screen.push(...attached.reader.push(c)));
+  await running;
+  await until(() => screen.length > 0 && helper.gone());
+  assert.match(screen.map((f) => f.bytes?.toString() ?? "").join(""), /the gateway is closing/);
+  assert.equal(sink.calls.at(-1)[1].reason, "gateway_closing");
+  assert.deepEqual(await term.open({ peer: { uid: 1001 }, size: { rows: 24, cols: 80 } }), { ok: false, error: "gateway_closing" });
+  person.destroy();
+});
+
 test("refused: no work, no terminal, not the owner, or the helper's own refusal, which is recorded as an end", async () => {
   const sink = fakeLedger();
   const helper = await fakeHelper();

@@ -192,13 +192,14 @@ const GUEST_API_KEY = "sk-ant-guest-proxy";
 
 /** Claude Code's first-run state for its own interface, which the runner
  *  writes before the start if Claude Code has none there yet: onboarding
- *  done, the guest key (by its last 20 characters, as Claude Code keeps it)
- *  and the working directory accepted, the gateway's MCP server approved. */
-function firstRunState(cwd, mcp) {
+ *  done, the key it is handed (by its last 20 characters, as Claude Code
+ *  keeps it) and the working directory accepted, the gateway's MCP server
+ *  approved. */
+function firstRunState(cwd, mcp, apiKey) {
   return JSON.stringify({
     hasCompletedOnboarding: true,
     theme: "dark",
-    customApiKeyResponses: { approved: [GUEST_API_KEY.slice(-20)], rejected: [] },
+    customApiKeyResponses: { approved: [apiKey.slice(-20)], rejected: [] },
     projects: { [cwd]: { hasTrustDialogAccepted: true, ...(mcp ? { enabledMcpjsonServers: ["axis"] } : {}) } },
   });
 }
@@ -258,6 +259,11 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
       })
     : undefined;
   const cwd = String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness";
+  // Claude -p will not send /v1/messages without a key. The session's token
+  // is the key only when the gateway checks it, since only then does it take
+  // the key off before the call goes upstream. The stand-in is not frontier
+  // authority: the host gateway stamps FRONTIER_AUTH on escalate.
+  const apiKey = modelAuth === "token" && token ? token : GUEST_API_KEY;
   return {
     argv,
     wait,
@@ -265,11 +271,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
     cwd,
     env: {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
-      // Claude -p will not send /v1/messages without a key. The session's token
-      // is the key only when the gateway checks it, since only then does it take
-      // the key off before the call goes upstream. The stand-in is not frontier
-      // authority: the host gateway stamps FRONTIER_AUTH on escalate.
-      ANTHROPIC_API_KEY: modelAuth === "token" && token ? token : GUEST_API_KEY,
+      ANTHROPIC_API_KEY: apiKey,
       CLAUDE_CONFIG_DIR: "/home/harness/.claude",
       HOME: "/home/harness",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -289,7 +291,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
       PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
     },
     mcpJson,
-    ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson)) } : {}),
+    ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson), apiKey) } : {}),
   };
 }
 

@@ -640,6 +640,11 @@ test("HARNESS_TTY starts the harness's own interface on a terminal, detached, an
   assert.deepEqual(JSON.parse(withMcp.claudeJson).projects, {
     "/home/harness/w": { hasTrustDialogAccepted: true, enabledMcpjsonServers: ["axis"] },
   });
+  // Under model auth the key is the session's token, and that is the key approved.
+  const token = "session-token-0123456789abcdefghij";
+  const withAuth = harnessLaunchFromEnv({ HARNESS_ARGV: CLAUDE, ...TTY }, { token, modelAuth: "token" });
+  assert.equal(withAuth.env.ANTHROPIC_API_KEY, token);
+  assert.deepEqual(JSON.parse(withAuth.claudeJson).customApiKeyResponses, { approved: [token.slice(-20)], rejected: [] });
   // The broker receipts the terminal, not its size, and the first-run state.
   assert.equal(harnessDigest(onTty), harnessDigest({ ...onTty, tty: { rows: 1, cols: 1 } }));
   assert.notEqual(harnessDigest(onTty), harnessDigest({ ...onTty, tty: undefined }));

@@ -47,6 +47,7 @@ export function createDoorTerminal({
   attachHelper = attachHelperTerminal,
 }) {
   const attached = new Set();
+  let closing = false;
 
   function relay({ socket, head, helper, lease, sandbox_id, uid }) {
     return new Promise((resolve) => {
@@ -144,6 +145,11 @@ export function createDoorTerminal({
       socket.on("close", left);
       socket.on("error", () => socket.destroy());
       attached.add(closeWith);
+      // Opened while the gateway closed: close() has gone by, so it ends here.
+      if (closing) {
+        closeWith("gateway_closing");
+        return;
+      }
       timer = setInterval(() => {
         if (done || checkTerminal(sink, lease)?.ok) return;
         closeWith("lease_not_active");
@@ -155,10 +161,12 @@ export function createDoorTerminal({
   return {
     /** The gateway is closing: every attached terminal is closed, and its end recorded. */
     close() {
+      closing = true;
       for (const closeWith of [...attached]) closeWith("gateway_closing");
     },
     /** Checks a person's attach and opens the helper's terminal; refuses with an error, or gives what runs it. */
     async open({ peer, size }) {
+      if (closing) return { ok: false, error: "gateway_closing" };
       if (!identity.lineageBound) return { ok: false, error: "session_has_no_work" };
       let sandbox_id = null;
       try {
