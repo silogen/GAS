@@ -144,8 +144,15 @@ fn messages_probe(mut args: impl Iterator<Item = String>) {
         }
     }
     let body = br#"{"model":"claude-sonnet-4.6","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}"#;
+    // The harness's own key, as Claude Code sends it: under the gateway's model
+    // auth that is the session's token.
+    let key = env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty() && !k.contains(&['\r', '\n'][..]))
+        .map(|k| format!("x-api-key: {k}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\n{key}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut stream = TcpStream::connect((host.as_str(), port)).expect("tcp connect");
