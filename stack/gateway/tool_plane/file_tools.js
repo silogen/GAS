@@ -23,9 +23,11 @@
 // workspace) with the call's arguments as one base64 operand. Nothing the
 // model sends is ever shell syntax, so what runs is the call that was judged.
 // Inside the workspace the program follows no symlink (it opens each
-// directory through the one before it), glob and grep skip them, and write
-// and edit change a file with one link only, so the path judged is the file
-// touched. AXIS still decides what the call can reach. grep and glob stop
+// directory through the one before it), glob and grep skip them, read, write
+// and edit take a file with one link only and grep skips one with more, so the
+// path judged is the file touched. A path outside the workspace is opened as
+// named, but refused when what it reaches is in the workspace. AXIS still
+// decides what the call can reach. grep and glob stop
 // after SEARCH_SECONDS with what they have found.
 //
 // What comes back is text only. A file with a NUL byte is refused as binary,
@@ -189,6 +191,20 @@ def failed(e, path):
     return e
 
 
+def outside_only(fd, path):
+    """fd, opened by a path outside the workspace with links followed, when what
+    it reached is outside the workspace too. A link or /proc/self/cwd can lead
+    back in, and there the path judged would not be the file touched."""
+    try:
+        real = os.readlink("/proc/self/fd/%d" % fd)
+    except OSError:
+        real = None
+    if real is None or inside(real, CWD):
+        os.close(fd)
+        raise Refused("%s leads into the workspace, to %s: name that path instead" % (path, shown(real) if real else "a file it cannot name"))
+    return fd
+
+
 def reach(path, create):
     """An open descriptor of the directory path is in, and its last name: each
     directory below the workspace opened through the one before it, none through
@@ -214,12 +230,13 @@ def reach(path, create):
 def opened(path, flags):
     """A descriptor of path. Below the workspace no symlink is followed, the last
     name included; a path outside it is opened as named, and AXIS decides what it
-    reaches."""
+    reaches, so long as that is not in the workspace."""
     if not inside(path, CWD) or path == CWD:
         try:
-            return os.open(path, flags)
+            fd = os.open(path, flags)
         except OSError as e:
             raise failed(e, path)
+        return fd if path == CWD else outside_only(fd, path)
     fd, leaf = reach(path, False)
     try:
         return os.open(leaf, flags | os.O_NOFOLLOW, dir_fd=fd)
@@ -234,15 +251,25 @@ def opened_for_write(path):
     with its directories made on the way; as opened() for what is followed."""
     if not inside(path, CWD) or path == CWD:
         parent = os.path.dirname(path)
+        real = os.path.realpath(parent)
+        if inside(real, CWD):
+            raise Refused("%s leads into the workspace, to %s: name that path instead" % (path, shown(os.path.join(real, os.path.basename(path)))))
         if not os.path.isdir(parent):
             os.makedirs(parent)
         try:
-            try:
-                return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True
-            except FileExistsError:
-                return os.open(path, os.O_RDWR | os.O_NONBLOCK), False
+            pfd = outside_only(os.open(parent, os.O_RDONLY | os.O_DIRECTORY), parent)
         except OSError as e:
             raise failed(e, path)
+        leaf = os.path.basename(path)
+        try:
+            try:
+                return os.open(leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=pfd), True
+            except FileExistsError:
+                return outside_only(os.open(leaf, os.O_RDWR | os.O_NONBLOCK, dir_fd=pfd), path), False
+        except OSError as e:
+            raise failed(e, path)
+        finally:
+            os.close(pfd)
     fd, leaf = reach(path, True)
     try:
         try:
@@ -255,15 +282,17 @@ def opened_for_write(path):
         os.close(fd)
 
 
-def one_link(st, path):
-    """Inside the workspace, write and edit change a regular file with one link
-    only: a write through a hard link changes the file under every name it has."""
-    if not inside(path, CWD):
-        return
-    if not stat.S_ISREG(st.st_mode):
+WRITE_LINKS = "a write through one changes the file under all of them, so the file tools change a file with one link only"
+READ_LINKS = "the path judged is one name of a file that has others, so the file tools read a file with one link only"
+
+
+def one_link(st, path, why=WRITE_LINKS):
+    """read, write and edit take a regular file with one link only: a hard link is
+    the file under another name, which the policy authority did not judge."""
+    if inside(path, CWD) and not stat.S_ISREG(st.st_mode):
         raise Refused("%s is not a regular file" % shown(path))
-    if st.st_nlink > 1:
-        raise Refused("%s has %d hard links: a write through one changes the file under all of them, so the file tools change a file with one link only" % (shown(path), st.st_nlink))
+    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+        raise Refused("%s has %d hard links: %s" % (shown(path), st.st_nlink, why))
 
 
 def encode(text):
@@ -299,6 +328,19 @@ class Lines:
         return "".join(part + "\n" for part in self.parts)
 
 
+def lines_held(f):
+    """Each line of f, cut past what read shows: the rest of a longer line is read
+    by and dropped, so a file with no newline is never held whole."""
+    while True:
+        raw = f.readline(LINE_CHARS * 4 + 4)
+        if not raw:
+            return
+        rest = raw
+        while rest and not rest.endswith(b"\n"):
+            rest = f.readline(1 << 16)
+        yield raw
+
+
 def op_read(a):
     path = target(a["file_path"])
     name = shown(path)
@@ -307,6 +349,11 @@ def op_read(a):
     if stat.S_ISDIR(st.st_mode) or (inside(path, CWD) and not stat.S_ISREG(st.st_mode)):
         os.close(fd)
         raise Refused("%s is a directory: use glob to list it" % name if stat.S_ISDIR(st.st_mode) else "%s is not a regular file" % name)
+    try:
+        one_link(st, path, READ_LINKS)
+    except Refused:
+        os.close(fd)
+        raise
     start = a.get("offset") or 1
     count = a.get("limit") or READ_LINES
     out = Lines()
@@ -316,7 +363,7 @@ def op_read(a):
         if b"\0" in f.read(HEAD_BYTES):
             raise Refused("%s is not a text file: read returns text only" % name)
         f.seek(0)
-        for number, raw in enumerate(f, 1):
+        for number, raw in enumerate(lines_held(f), 1):
             seen = number
             if number < start:
                 continue
@@ -440,7 +487,9 @@ def op_edit(a):
         raise Refused("old_string must be non-empty and differ from new_string")
     with os.fdopen(opened(path, os.O_RDWR | os.O_NONBLOCK), "r+b") as f:
         one_link(os.fstat(f.fileno()), path)
-        data = f.read()
+        data = f.read(DIFF_BYTES + 1)
+        if len(data) > DIFF_BYTES:
+            raise Refused("%s is larger than %d MiB: edit changes smaller files" % (name, DIFF_BYTES >> 20))
         if b"\0" in data:
             raise Refused("%s is not a text file: edit changes text only" % name)
         text = data.decode("utf-8", "surrogateescape")
@@ -658,7 +707,7 @@ def op_grep(a):
                     key = os.path.relpath(path, base) if by_path and path != base else os.path.basename(path)
                     if not only.match(key):
                         continue
-                if st.st_size > GREP_FILE_BYTES:
+                if st.st_size > GREP_FILE_BYTES or st.st_nlink > 1:
                     continue
                 data = contents(dirfd, filename)
                 if data is None or b"\0" in data[:HEAD_BYTES]:

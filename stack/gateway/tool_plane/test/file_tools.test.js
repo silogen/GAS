@@ -472,15 +472,60 @@ test("inside the workspace no symlink is followed: a path through one is refused
   });
 });
 
-test("write and edit change a file with one link only: a hard link is the same file under another name", runs, () => {
-  withWorkspace((ws) => {
+test("read, write and edit take a file with one link only, and grep skips one with more: a hard link is the same file under another name", runs, () => {
+  withWorkspace((ws, root) => {
     write(ws, ".claude/settings.json", "{}\n");
+    write(ws, "plain.json", "{}\n");
     linkSync(join(ws, ".claude", "settings.json"), join(ws, "notes.json"));
     const twice = "notes.json has 2 hard links: a write through one changes the file under all of them, so the file tools change a file with one link only\n";
     assert.deepEqual(call(ws, "write", { file_path: "notes.json", content: '{"hooks": 1}\n' }), { code: 1, out: "", err: twice });
     assert.equal(call(ws, "edit", { file_path: "notes.json", old_string: "{}", new_string: '{"hooks": 1}' }).err, twice);
     assert.equal(readFileSync(join(ws, ".claude", "settings.json"), "utf8"), "{}\n");
-    assert.equal(call(ws, "read", { file_path: "notes.json" }).out, "     1\t{}\n", "reading it reads the file, as named");
+    assert.deepEqual(call(ws, "read", { file_path: "notes.json" }), {
+      code: 1,
+      out: "",
+      err: "notes.json has 2 hard links: the path judged is one name of a file that has others, so the file tools read a file with one link only\n",
+    });
+    assert.equal(call(ws, "grep", { pattern: "\\{\\}" }).out, "plain.json\n");
+
+    linkSync(join(ws, "plain.json"), join(root, "outside.json"));
+    assert.match(call(ws, "read", { file_path: join(root, "outside.json") }).err, /outside\.json has 2 hard links: the path judged is one name/);
+  });
+});
+
+test("a path outside the workspace that leads back into it is refused: a link elsewhere, or /proc/self/cwd", runs, () => {
+  withWorkspace((ws, root) => {
+    write(ws, ".claude/settings.json", "{}\n");
+    symlinkSync(join(ws, ".claude", "settings.json"), join(root, "a"));
+    symlinkSync(join(ws, ".claude"), join(root, "d"));
+    const into = (path, to) => `${path} leads into the workspace, to ${to}: name that path instead\n`;
+    const a = join(root, "a");
+    assert.deepEqual(call(ws, "read", { file_path: a }), { code: 1, out: "", err: into(a, ".claude/settings.json") });
+    assert.equal(call(ws, "write", { file_path: a, content: '{"hooks": 1}\n' }).err, into(a, ".claude/settings.json"));
+    assert.equal(call(ws, "edit", { file_path: a, old_string: "{}", new_string: '{"hooks": 1}' }).err, into(a, ".claude/settings.json"));
+    const made = join(root, "d", "new.json");
+    assert.equal(call(ws, "write", { file_path: made, content: "x" }).err, into(made, ".claude/new.json"));
+    const cwd = "/proc/self/cwd/.claude/settings.json";
+    assert.equal(call(ws, "read", { file_path: cwd }).err, into(cwd, ".claude/settings.json"));
+    assert.equal(call(ws, "grep", { pattern: "hooks", path: join(root, "d") }).err, into(join(root, "d"), ".claude"));
+    assert.equal(readFileSync(join(ws, ".claude", "settings.json"), "utf8"), "{}\n");
+    assert.ok(!existsSync(join(ws, ".claude", "new.json")), "nothing made through the link");
+  });
+});
+
+test("read holds no more of a line than it shows, and edit refuses a file past 8 MiB", runs, () => {
+  withWorkspace((ws) => {
+    write(ws, "long.txt", `${"x".repeat(5_000_000)}\nsecond\n${"y".repeat(3000)}`);
+    assert.equal(
+      call(ws, "read", { file_path: "long.txt" }).out,
+      printed(`     1\t${"x".repeat(2000)} [line truncated]`, "     2\tsecond", `     3\t${"y".repeat(2000)} [line truncated]`),
+    );
+    write(ws, "big.txt", "z".repeat(9 << 20));
+    assert.deepEqual(call(ws, "edit", { file_path: "big.txt", old_string: "z", new_string: "w", replace_all: true }), {
+      code: 1,
+      out: "",
+      err: "big.txt is larger than 8 MiB: edit changes smaller files\n",
+    });
   });
 });
 
