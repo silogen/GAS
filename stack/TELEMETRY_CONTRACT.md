@@ -585,6 +585,15 @@ A withdrawal row has `withdrawn`: `tool`, `offered`, the `digest` offered, the
 \| `removed`). Lineage fields only once the session has a lease. Never a
 definition.
 
+A server whose entry says `"auth": "person"` is reached with the token of the
+session's user (`shared/person_auth.js`), so its row comes once the session
+door has named that user, and carries `auth: "person"` and `uid`, the uid the
+kernel named. When that user has not signed in to it, the row has
+`signin_required: true` and `error: "signin_required"`, and nothing is
+offered. `error` is `needs_session_door` or `no_credential_proxy` when the
+gateway cannot connect a person server at all. Never a token, nor a digest of
+one.
+
 ```json
 {
   "event": "axis.outside_tools",
@@ -611,7 +620,10 @@ tainted at the call), `args_digest`,
 `result_too_large` on one whose result, longer than 1,048,576 characters, was
 not passed on), `rule_ids` (DefenseClaw's data rules that matched), and, once
 sent, `result_digest`, `result_chars`, `is_error`, `latency_ms`. Never the
-arguments or the result.
+arguments or the result. A call to a person server also has `auth: "person"`
+and `uid`; one that went without the person's token is `failed` with `reason`
+the credential proxy's (`signin_required`, `lease_not_active`,
+`uid_mismatch`, ...).
 
 ### 3.8 `axis.outside_stop` (unified gateway, contained `GAS_MCP_SERVERS`)
 
@@ -721,7 +733,11 @@ sandbox was kept with the lease's work in it. `lease_id`, `sandbox`
 Written by the broker process itself, in the transaction they record:
 
 - **`axis.ticket.checked`:** a service asked the broker whether a ticket is
-  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`.
+  good. `kind`, `purpose`, `command_id` or `grant_id`, `ok`, `reason`. Kind
+  `person` is the credential proxy asking before it hands a session a
+  person's token for one request (`broker/checks.js` checkPersonLease):
+  `lease_id` (the session's work-root), `server`, and `uid`, its owner as the
+  kernel named them, when it is live.
 - **`axis.receipt.redeemed`:** the session sandbox redeemed a call's
   pre-exec receipt. `identity.session`, `command_id`, `handle_id`, `lease_id`,
   `lease_epoch`, `policy_digest` (the policy the call runs under).

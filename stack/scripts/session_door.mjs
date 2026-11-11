@@ -13,9 +13,11 @@
 // --new-work starts new work even beside live work of yours in the ledger
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
 // (AXIS_LEASE_ID, for this start). --door defaults to GATEWAY_SESSION_DOOR.
-// Prints the gateway's answer as JSON. Exits 0 on success; 1 when the gateway
-// refuses, or the session started without work (the reason on stderr); 2 when
-// the door cannot be reached.
+// Prints the gateway's answer as JSON, and on stderr each outside MCP server
+// the session goes without because you have not signed in to it, with the
+// command that signs you in (scripts/gas_signin.mjs). Exits 0 on success; 1
+// when the gateway refuses, or the session started without work (the reason
+// on stderr); 2 when the door cannot be reached.
 
 import { askSessionDoor } from "../gateway/session_door.js";
 
@@ -48,6 +50,9 @@ try {
   process.exit(2);
 }
 console.log(JSON.stringify(answer.body ?? {}, null, 2));
+for (const s of answer.body?.signin_required ?? []) {
+  console.error(`[session-door] ${s.server}: not offered in this session, you have not signed in to it; sign in with: ${s.command}`);
+}
 if (answer.status !== 200) {
   console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}`);
   process.exit(1);
