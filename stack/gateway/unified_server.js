@@ -82,7 +82,7 @@ import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
-import { handleRun } from "./tool_plane/run_handler.js";
+import { describeHold, handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
@@ -528,6 +528,7 @@ export function createUnifiedGateway({
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
     if (identity.turnLeaseId) endTurn(turn);
+    identity.held = null;
     const r = mintTurnChild({
       sink,
       identity,
@@ -596,10 +597,26 @@ export function createUnifiedGateway({
   // the current turn: its ReadOnly child is retired and the requested envelope
   // minted, with the held catalog labels. Anything else is recorded and the
   // turn stays ReadOnly. A consult veto is not approvable.
+  // What the turn's calls tell the model while it is held (identity.held,
+  // tool_plane/run_handler.js describeHold) and session_info shows.
+  function holdTurn(turn, cls, state, approvalId = null) {
+    identity.held = {
+      turn,
+      envelope: cls.envelope,
+      category: cls.category ?? null,
+      state,
+      since: Date.now() / 1000,
+      approval_id: approvalId,
+    };
+  }
+
   function requestTurnApproval(turn, heldLeaseId) {
-    if (!approver) return;
     const cls = turnState.get(identity.session, turn);
     if (!cls || cls.category === "consult_veto") return;
+    if (!approver) {
+      holdTurn(turn, cls, "no_approver");
+      return;
+    }
     const approval = {
       approval_id: randomUUID(),
       session: identity.session,
@@ -614,6 +631,7 @@ export function createUnifiedGateway({
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", approval);
+    holdTurn(turn, cls, "pending", approval.approval_id);
     log(`turn ${turn}: approval ${approval.approval_id} requested for ${approval.envelope}`);
     const settled = approver
       .request(approval)
@@ -666,6 +684,10 @@ export function createUnifiedGateway({
           outcome = "mint_failed";
         }
       }
+    }
+    if (identity.held?.approval_id === approval.approval_id) {
+      if (outcome === "approved") identity.held = null;
+      else identity.held.state = outcome;
     }
     emitApproval("decided", {
       approval_id: approval.approval_id,
@@ -1790,6 +1812,9 @@ export function createUnifiedGateway({
       return {
         content: [{ type: "text", text: JSON.stringify({
           ...identity.identityBlock(), turn: currentTurn, tool_calls: identity.seq,
+          held: identity.held
+            ? { ...identity.held, since: new Date(Math.floor(identity.held.since) * 1000).toISOString(), note: describeHold(identity.held) }
+            : null,
           catalog: catalogSessionView(
             identity.catalogAdmit,
             (id) => sink.leases?.()?.get?.(id) ?? null,

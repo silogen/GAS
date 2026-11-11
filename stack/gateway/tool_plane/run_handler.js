@@ -108,9 +108,30 @@ const ENVELOPE_LIMIT = {
   [ENVELOPE.WriteCapable]: "no network",
 };
 
-// `[blocked] <what> under <envelope>, and <taint>: <why>; command was not run`.
+const utc = (at) => (Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null);
+
+/** The current turn's approval hold as the model is told it, or null when the
+ *  turn is not held (identity.held). A held turn acts ReadOnly. Pending is the
+ *  only state worth waiting for: after a denial, an expiry, or with no
+ *  approver set, the turn stays ReadOnly. */
+export function describeHold(held) {
+  if (!held) return null;
+  const asked = `turn ${held.turn} asked for ${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  if (held.state === "pending") {
+    const since = utc(held.since);
+    return `${asked} and is held for approval${since ? ` since ${since}` : ""}: wait for the approver's decision, then try again`;
+  }
+  const why = {
+    no_approver: "which needs an approver's decision, and no approver service is set",
+    denied: "and the approver denied it",
+    expired: "and its approval expired with no decision",
+  }[held.state];
+  return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
+}
+
+// `[blocked] <what> under <envelope>, and <taint>: <why>; <hold>; command was not run`.
 // The prefix up to <what> stays fixed: tests and the model key on it.
-function refusalText(head, { envelope = null, taint = null, limit = null, why = null, hint = null } = {}) {
+function refusalText(head, { envelope = null, taint = null, held = null, limit = null, why = null, hint = null } = {}) {
   let text = head;
   if (limit) {
     text += `: ${envelope ?? "the lease"} ${limit}${taint ? `, because ${taint}` : ""}`;
@@ -119,7 +140,7 @@ function refusalText(head, { envelope = null, taint = null, limit = null, why = 
     if (taint) text += `, and ${taint}`;
     if (why) text += `: ${why}`;
   }
-  return `${text}; ${hint ? `${hint}; ` : ""}command was not run`;
+  return `${text}; ${hint ? `${hint}; ` : ""}${held ? `${held}; ` : ""}command was not run`;
 }
 
 function blockedText(blockReason, admissionDecision, engine = null, extra = {}) {
@@ -175,14 +196,14 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint }, outside = []) {
+function failedRunText(text, result, { envelope, taint, held }, outside = []) {
   if (result?.code === 0) return text;
   const where = outside.length
     ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
       "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
     : "";
   if (!envelope) return `${text}${where}`;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]${where}`;
+  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}]${where}`;
 }
 
 // The same inside the sandbox as outside it, so naming one is no host path.
@@ -340,6 +361,7 @@ export async function handleRun({
   const envelopeAndTaint = (lease = null) => ({
     envelope: identity.lineage?.lease_id ? normalizeEnvelope(lease?.envelope ?? identity.lineage.envelope) : null,
     taint: describeTaint(identity.taint),
+    held: describeHold(identity.held),
   });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;

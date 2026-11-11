@@ -166,8 +166,8 @@ test("an outside result taints the session even when clean: the write turn it ar
       );
       assert.match(
         (await gw.runTool("git push origin main")).mcpText,
-        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); command was not run$/,
-        "a refused push says what took the network away",
+        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); turn \d+ asked for WriteCapable[^;]*, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly; command was not run$/,
+        "a refused push says what took the network away, and that the held turn will not widen",
       );
 
       // GATEWAY_APPROVER no longer pre-authorizes a write turn in this session...
@@ -391,8 +391,8 @@ test("the approver can clear the taint with a written reason; the next result th
       assert.deepEqual([last.reasons, last.retainted_after.reason, last.cleared], [["consult_veto"], "read the answer: plain documentation", null]);
       assert.match(
         (await gw.runTool("git push origin main")).mcpText,
-        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); command was not run$/,
-        "after a clear, refusals name what tainted the session again",
+        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); turn \d+ asked for WriteCapable[^;]* and is held for approval since \S+: wait for the approver's decision, then try again; command was not run$/,
+        "after a clear, refusals name what tainted the session again, and the turn now held for the approver",
       );
     },
     { approver: true },
