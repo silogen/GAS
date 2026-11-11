@@ -1796,7 +1796,7 @@ async fn execute_under(
         .kill_on_drop(true);
     if let Some(profile) = profile {
         profile
-            .install_async(&mut command)
+            .install_async(&mut command, None)
             .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
     }
     let mut child = command

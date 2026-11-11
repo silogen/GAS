@@ -8,9 +8,10 @@
 //! - Execute: the harness tree, the ELF loader that runs it, and
 //!   axis-channel. Nothing it writes, and no other program on the rootfs.
 //!   And once only: the runner's exec of the harness is the one exec the
-//!   filter lets through (`exec_gate`); every later exec fails ENOSYS, so the
+//!   gate lets through (`serve_gate`); every later exec fails ENOSYS, so the
 //!   loader, which maps whatever readable program it is given, never runs
-//!   one as the harness.
+//!   one as the harness. The gate also refuses each new process, and tells
+//!   the runner, which shows it on the harness's terminal.
 //! - Write: its home and /tmp, which the guest mounts noexec, so nothing it
 //!   writes is run or mapped executable (through the loader or dlopen
 //!   either); and /dev/null.
@@ -167,6 +168,8 @@ const SECCOMP_IOCTL_NOTIF_SEND: libc::c_ulong = 0xc018_2101;
 /// How long the runner waits for the harness's own exec before it closes the
 /// gate, which then fails that exec too.
 const EXEC_GATE_WAIT_MS: libc::c_int = 30_000;
+/// The runner logs the new processes the harness was refused at most this often.
+const REFUSAL_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const LD_W_ABS: u16 = 0x20;
 const JEQ_K: u16 = 0x15;
 const JGE_K: u16 = 0x35;
@@ -182,8 +185,8 @@ const CLONE_NEW_ANY: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWPID
     | libc::CLONE_NEWNET) as u32;
 
-/// Refused with EPERM whatever their arguments. fork and vfork are here, and
-/// clone without CLONE_THREAD below, so the harness starts no other process.
+/// Refused with EPERM whatever their arguments. A new process (fork, vfork,
+/// clone without CLONE_THREAD) is refused by the gate instead, which says so.
 const REFUSED: &[libc::c_long] = &[
     libc::SYS_ptrace,
     libc::SYS_process_vm_readv,
@@ -219,8 +222,6 @@ const REFUSED: &[libc::c_long] = &[
     libc::SYS_init_module,
     libc::SYS_finit_module,
     libc::SYS_delete_module,
-    libc::SYS_fork,
-    libc::SYS_vfork,
 ];
 
 /// Where the profile lets the harness execute and write.
@@ -310,11 +311,14 @@ pub fn prepare(paths: &Paths, user: Option<ToolUser>) -> Result<Prepared, String
     })
 }
 
+/// Told once for each new process the gate refuses the harness.
+pub type Refusals = tokio::sync::mpsc::UnboundedSender<()>;
+
 impl Prepared {
     /// Applies the profile in `command`'s child, before it execs. One spawn
-    /// per call: the exec gate lets one exec through.
+    /// per call: the gate lets one exec through.
     pub fn install(&self, command: &mut std::process::Command) -> io::Result<()> {
-        let hook = self.hook()?;
+        let hook = self.hook(None)?;
         // SAFETY: the hook only makes system calls on data built here.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(command, hook);
@@ -322,9 +326,14 @@ impl Prepared {
         Ok(())
     }
 
-    /// The same for a tokio command.
-    pub fn install_async(&self, command: &mut tokio::process::Command) -> io::Result<()> {
-        let hook = self.hook()?;
+    /// The same for a tokio command; each new process refused is told to
+    /// `refused`.
+    pub fn install_async(
+        &self,
+        command: &mut tokio::process::Command,
+        refused: Option<Refusals>,
+    ) -> io::Result<()> {
+        let hook = self.hook(refused)?;
         // SAFETY: as for `install`.
         unsafe {
             command.pre_exec(hook);
@@ -332,12 +341,12 @@ impl Prepared {
         Ok(())
     }
 
-    fn hook(&self) -> io::Result<impl FnMut() -> io::Result<()> + Send + Sync + 'static> {
+    fn hook(&self, refused: Option<Refusals>) -> io::Result<impl FnMut() -> io::Result<()> + Send + Sync + 'static> {
         let ruleset = self.ruleset.as_raw_fd();
         let filter = self.filter.clone();
         let user = self.user;
         let last_cap = self.last_cap;
-        let gate = exec_gate()?;
+        let gate = gate(refused)?;
         // SAFETY: runs in the forked child, the only thread, before exec;
         // `apply` allocates nothing.
         // `filter` asserts its length fits.
@@ -346,12 +355,11 @@ impl Prepared {
     }
 }
 
-/// The runner's side of the harness's one exec. A thread takes the seccomp
-/// listener the child sends it before exec, lets the first exec it reports
-/// through (the runner's own, of the harness), and closes it: with no
-/// listener, the kernel fails every later exec ENOSYS. Returns the child's
-/// end of the socket.
-fn exec_gate() -> io::Result<OwnedFd> {
+/// The runner's side of the filter's notifications. A thread takes the
+/// seccomp listener the child sends it before exec and serves it
+/// (`serve_gate`) for as long as a process holds the filter. Returns the
+/// child's end of the socket.
+fn gate(refused: Option<Refusals>) -> io::Result<OwnedFd> {
     let mut fds = [0; 2];
     // SAFETY: socketpair writes two descriptors into `fds`.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
@@ -360,47 +368,82 @@ fn exec_gate() -> io::Result<OwnedFd> {
     // SAFETY: descriptors socketpair has just returned, owned here.
     let (runner, child) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     std::thread::Builder::new()
-        .name("harness-exec-gate".into())
+        .name("harness-gate".into())
         .spawn(move || {
             if let Some(listener) = receive_fd(&runner) {
-                let _ = let_one_exec_through(&listener);
+                serve_gate(&listener, refused.as_ref());
             }
         })?;
     Ok(child)
 }
 
-/// The first notification is the child's exec of the harness; it continues.
-/// Anything else, which the filter does not send, is refused.
-fn let_one_exec_through(listener: &OwnedFd) -> io::Result<()> {
-    let mut ready = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one pollfd, which outlives the call.
-    let polled = unsafe { libc::poll(&raw mut ready, 1, EXEC_GATE_WAIT_MS) };
-    if polled <= 0 || ready.revents & libc::POLLIN == 0 {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "no exec to let through"));
+/// Answers the filter until no process holds it (the listener hangs up).
+/// The first exec, the runner's own of the harness, continues; every later
+/// exec fails ENOSYS. A new process fails EPERM, and is told to `refused`
+/// and logged, so a person at the harness's terminal learns why a `!`
+/// command, a hook or the status line did nothing. With no exec within
+/// `EXEC_GATE_WAIT_MS` the gate closes, and the kernel fails that exec too.
+fn serve_gate(listener: &OwnedFd, refused: Option<&Refusals>) {
+    let mut started = false;
+    let mut logged: Option<std::time::Instant> = None;
+    let mut unlogged = 0_u64;
+    loop {
+        let mut ready = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = if started { -1 } else { EXEC_GATE_WAIT_MS };
+        // SAFETY: one pollfd, which outlives the call.
+        let polled = unsafe { libc::poll(&raw mut ready, 1, wait) };
+        if polled < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if polled <= 0 || ready.revents & libc::POLLIN == 0 {
+            return;
+        }
+        // SAFETY: seccomp_notif is plain data; the kernel wants it zeroed.
+        let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
+        // SAFETY: NOTIF_RECV fills one seccomp_notif, which outlives the call.
+        if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_RECV, &raw mut notif) } != 0 {
+            // The caller died, or a signal came, between the poll and here.
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT | libc::EINTR) => continue,
+                _ => return,
+            }
+        }
+        let nr = libc::c_long::from(notif.data.nr);
+        let exec = nr == libc::SYS_execve || nr == libc::SYS_execveat;
+        let (error, flags) = if exec && !started {
+            started = true;
+            (0, SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+        } else if exec {
+            (-libc::ENOSYS, 0)
+        } else {
+            if let Some(refused) = refused {
+                let _ = refused.send(());
+            }
+            unlogged += 1;
+            if logged.is_none_or(|at| at.elapsed() >= REFUSAL_LOG_EVERY) {
+                tracing::info!(refused = unlogged, "the harness tried to start a process; refused");
+                unlogged = 0;
+                logged = Some(std::time::Instant::now());
+            }
+            (-libc::EPERM, 0)
+        };
+        let response = SeccompNotifResp {
+            id: notif.id,
+            val: 0,
+            error,
+            flags,
+        };
+        // SAFETY: NOTIF_SEND reads one seccomp_notif_resp, which outlives the call.
+        if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_SEND, &raw const response) } != 0
+            && io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+        {
+            return;
+        }
     }
-    // SAFETY: seccomp_notif is plain data; the kernel wants it zeroed.
-    let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
-    // SAFETY: NOTIF_RECV fills one seccomp_notif, which outlives the call.
-    if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_RECV, &raw mut notif) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let nr = libc::c_long::from(notif.data.nr);
-    let exec = nr == libc::SYS_execve || nr == libc::SYS_execveat;
-    let response = SeccompNotifResp {
-        id: notif.id,
-        val: 0,
-        error: if exec { 0 } else { -libc::EPERM },
-        flags: if exec { SECCOMP_USER_NOTIF_FLAG_CONTINUE } else { 0 },
-    };
-    // SAFETY: NOTIF_SEND reads one seccomp_notif_resp, which outlives the call.
-    if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_SEND, &raw const response) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// One descriptor over `socket` (SCM_RIGHTS), close-on-exec here.
@@ -594,14 +637,19 @@ fn filter() -> Vec<libc::sock_filter> {
     }
     // Its flags are in memory, where seccomp cannot read them: glibc then uses clone.
     when(&mut filter, libc::SYS_clone3, &[stmt(RET_K, errno_ret(libc::ENOSYS))]);
+    // A thread runs; a new process goes to the gate, which refuses it
+    // (`serve_gate`); anything in a new namespace is refused here.
+    when(&mut filter, libc::SYS_fork, &[stmt(RET_K, RET_USER_NOTIF)]);
+    when(&mut filter, libc::SYS_vfork, &[stmt(RET_K, RET_USER_NOTIF)]);
     when(
         &mut filter,
         libc::SYS_clone,
         &[
             stmt(LD_W_ABS, arg(0)),
-            jump(JSET_K, CLONE_NEW_ANY, 2, 0),
+            jump(JSET_K, CLONE_NEW_ANY, 3, 0),
             jump(JSET_K, libc::CLONE_THREAD.unsigned_abs(), 0, 1),
             stmt(RET_K, RET_ALLOW),
+            stmt(RET_K, RET_USER_NOTIF),
             stmt(RET_K, eperm),
         ],
     );
@@ -639,8 +687,8 @@ fn filter() -> Vec<libc::sock_filter> {
             stmt(RET_K, eperm),
         ],
     );
-    // To the listener, which lets the runner's exec of the harness through
-    // and is then closed: every later exec fails ENOSYS (`exec_gate`).
+    // To the gate, which lets the runner's exec of the harness through and
+    // fails every later one ENOSYS (`serve_gate`).
     when(&mut filter, libc::SYS_execve, &[stmt(RET_K, RET_USER_NOTIF)]);
     when(&mut filter, libc::SYS_execveat, &[stmt(RET_K, RET_USER_NOTIF)]);
     filter.push(stmt(RET_K, RET_ALLOW));
@@ -803,14 +851,18 @@ mod tests {
         }
         assert_eq!(call(libc::SYS_clone3, 0, 0), RET_ERRNO | libc::ENOSYS as u32);
         assert_eq!(call(libc::SYS_clone, THREAD, 0), RET_ALLOW, "a thread");
-        assert_eq!(call(libc::SYS_clone, libc::SIGCHLD as u64, 0), eperm, "fork through clone");
+        for nr in [libc::SYS_fork, libc::SYS_vfork] {
+            assert_eq!(call(nr, 0, 0), RET_USER_NOTIF, "system call {nr} goes to the gate");
+        }
+        assert_eq!(call(libc::SYS_clone, libc::SIGCHLD as u64, 0), RET_USER_NOTIF, "fork through clone");
         assert_eq!(
             call(libc::SYS_clone, (libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD) as u64, 0),
-            eperm,
+            RET_USER_NOTIF,
             "posix_spawn's clone"
         );
         assert_eq!(call(libc::SYS_clone, THREAD | libc::CLONE_NEWUSER as u64, 0), eperm, "a thread in a new namespace");
-        assert_eq!(call(libc::SYS_clone, (1 << 32) | libc::SIGCHLD as u64, 0), eperm, "high bits change nothing");
+        assert_eq!(call(libc::SYS_clone, libc::CLONE_NEWNS as u64 | libc::SIGCHLD as u64, 0), eperm, "a process in a new namespace");
+        assert_eq!(call(libc::SYS_clone, (1 << 32) | libc::SIGCHLD as u64, 0), RET_USER_NOTIF, "high bits change nothing");
         for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_futex, libc::SYS_pidfd_open] {
             assert_eq!(call(nr, 0, 0), RET_ALLOW, "system call {nr}");
         }
@@ -959,7 +1011,49 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Without the profile the same exec runs: the test above shows the gate.
+    /// A subshell is a new process: the gate refuses it, and the refusal
+    /// reaches the runner.
+    #[tokio::test]
+    async fn a_new_process_refused_is_told_to_the_runner() {
+        match landlock_abi() {
+            Ok(abi) if abi >= MIN_LANDLOCK_ABI => {}
+            other => {
+                eprintln!("skipping: this kernel cannot apply the profile ({other:?})");
+                return;
+            }
+        }
+        let root = scratch("refusals");
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let paths = Paths {
+            execute: vec![sh.clone(), ELF_LOADER.into()],
+            write: vec![root.clone()],
+            devices: vec!["/dev/null".into()],
+        };
+        let prepared = prepare(&paths, None).unwrap();
+        let (tx, mut refused) = tokio::sync::mpsc::unbounded_channel();
+        let mut command = tokio::process::Command::new(&sh);
+        // dash gives up on a subshell it cannot fork; the line before shows it ran.
+        command.args(["-c", "echo STARTED; (echo FORKED) 2>/dev/null"]).stdin(Stdio::null());
+        prepared.install_async(&mut command, Some(tx)).unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+            .await
+            .expect("the refused fork was never answered")
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains("STARTED") && !out.contains("FORKED"), "{out}");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(5), refused.recv()).await;
+        assert_eq!(told.ok().flatten(), Some(()), "the refusal did not reach the runner");
+        // Once the shell is gone, so is the gate, and with it the sender.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while refused.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the gate outlived the harness");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Without the profile the loader runs a program: the shell test shows
+    /// the gate refusing it.
     #[test]
     fn without_the_profile_the_loader_runs_a_readable_program() {
         let sh = std::fs::canonicalize("/bin/sh").unwrap();

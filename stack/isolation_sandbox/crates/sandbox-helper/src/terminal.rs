@@ -71,6 +71,7 @@ struct Inner {
     filter: crate::term_filter::TermFilter,
     bytes_out: u64,
     bytes_in: u64,
+    refused: u64,
 }
 
 impl Inner {
@@ -79,6 +80,7 @@ impl Inner {
             bytes_out: self.bytes_out,
             bytes_in: self.bytes_in,
             dropped: self.filter.dropped(),
+            refused: self.refused,
         }
     }
 }
@@ -168,6 +170,13 @@ impl Terminal {
         let mut shown = Vec::new();
         inner.filter.feed(bytes, &mut shown);
         (shown, inner.to_client.clone())
+    }
+
+    /// New processes the harness was refused: counted, and to whom to say so.
+    fn refused(&self, count: u32) -> Option<mpsc::Sender<TerminalFrame>> {
+        let mut inner = self.lock();
+        inner.refused += u64::from(count);
+        inner.to_client.clone()
     }
 
     fn end(&self, exit: i32) -> (Option<mpsc::Sender<TerminalFrame>>, TerminalReport) {
@@ -319,6 +328,11 @@ async fn serve_guest(
                     let _ = client.send(TerminalFrame::Data(shown)).await;
                 }
             }
+            Ok(Some(TerminalFrame::Refused(count))) => {
+                if let Some(client) = terminal.refused(count) {
+                    let _ = client.send(TerminalFrame::Refused(count)).await;
+                }
+            }
             Ok(Some(TerminalFrame::Exit(code))) => break code,
             Ok(None) => break -1,
             Ok(Some(frame)) => {
@@ -338,6 +352,7 @@ async fn serve_guest(
         bytes_out = report.bytes_out,
         bytes_in = report.bytes_in,
         dropped = ?report.dropped,
+        refused = report.refused,
         "harness terminal ended"
     );
     if let Some(client) = client {
@@ -489,6 +504,9 @@ mod tests {
         let bigger = TtySize { rows: 50, cols: 200 };
         write_terminal_frame(&mut client, &TerminalFrame::Resize(bigger)).await.unwrap();
         assert_eq!(next(&mut runner).await, TerminalFrame::Resize(bigger));
+        // The runner's count of refused processes reaches the client as is.
+        write_terminal_frame(&mut runner, &TerminalFrame::Refused(2)).await.unwrap();
+        assert_eq!(next(&mut client).await, TerminalFrame::Refused(2));
 
         write_terminal_frame(&mut runner, &TerminalFrame::Exit(3)).await.unwrap();
         assert_eq!(next(&mut client).await, TerminalFrame::Exit(3));
@@ -497,6 +515,7 @@ mod tests {
         };
         assert_eq!(report.bytes_in, 3);
         assert_eq!(report.dropped.get("osc"), Some(&1));
+        assert_eq!(report.refused, 2);
         assert!(read_terminal_frame(&mut client).await.unwrap().is_none(), "the connection ends after the report");
         let ended = terminal.attach(SIZE).await.err().unwrap();
         assert!(ended.to_string().contains("ended (exit 3)"), "{ended}");

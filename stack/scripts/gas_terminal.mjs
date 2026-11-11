@@ -17,7 +17,9 @@
 // Ctrl-] detaches, and the harness goes on; attach again to come back. While
 // attached the window title names GAS and the sandbox: the harness cannot set
 // a title, so a screen that says you have left it, under that title, is the
-// harness's. Exits with the harness's exit code when it ends, 0 on a detach, 1
+// harness's. When the harness is refused a new process (a `!` command, a hook,
+// the status line), this says so on a line of its own and in the title.
+// Exits with the harness's exit code when it ends, 0 on a detach, 1
 // when the helper refuses or the terminal closes, 2 when the helper cannot be
 // reached.
 
@@ -25,12 +27,15 @@ import {
   attachTerminal,
   keyFrames,
   ModeTracker,
+  REFUSED_NOTICE,
   resizeFrame,
   terminalSize,
   titleSequences,
 } from "../isolation_sandbox/client/terminal.js";
 
 const DETACH = 0x1d;
+// One notice for a burst of refusals (a hook, retried; a command's pipeline).
+const NOTICE_EVERY_MS = 2_000;
 
 const [cmd, ...rest] = process.argv.slice(2);
 const valueOf = (flag) => {
@@ -63,6 +68,8 @@ let code = null;
 let detached = false;
 let report = null;
 let done = false;
+let refused = 0;
+let noticed = 0;
 
 process.stdout.write(title.attach);
 process.stderr.write(
@@ -74,6 +81,15 @@ function show(frames) {
     if (frame.kind === "data") {
       modes.push(frame.bytes);
       process.stdout.write(frame.bytes);
+    } else if (frame.kind === "refused") {
+      // Claude Code shows only "Interrupted"; this says why, on a line and
+      // in the title, which the harness cannot set.
+      refused += frame.count;
+      process.stdout.write(title.refused);
+      if (Date.now() - noticed >= NOTICE_EVERY_MS) {
+        noticed = Date.now();
+        process.stderr.write(`\r\n${REFUSED_NOTICE}\r\n`);
+      }
     } else if (frame.kind === "exit") {
       code = frame.code;
     } else if (frame.kind === "report") {
@@ -89,7 +105,10 @@ function leave() {
   process.stdin.pause();
   process.stdout.write(modes.restore() + title.leave);
   const dropped = Object.entries(report?.dropped ?? {}).map(([kind, n]) => `${n} ${kind}`).join(", ");
-  const note = dropped ? `; the filter dropped ${dropped}` : "";
+  const total = report?.refused ?? refused;
+  const note =
+    (dropped ? `; the filter dropped ${dropped}` : "") +
+    (total ? `; the harness was refused ${total} process start${total === 1 ? "" : "s"}` : "");
   if (code !== null) console.error(`\n[gas-terminal] the harness exited with ${code}${note}`);
   else if (detached) console.error("\n[gas-terminal] detached; the harness goes on");
   else console.error(`\n[gas-terminal] the terminal closed${note}`);

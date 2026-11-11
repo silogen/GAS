@@ -23,7 +23,7 @@
 # answers its first-run screens; a typed prompt makes its run call in the VM,
 # recorded in the ledger; a detach leaves it running, and the next attach gets
 # its screen again. A command typed after `!` (bash mode, `!id`) starts
-# nothing, and Claude Code goes on.
+# nothing, Claude Code goes on, and the client tells the developer why.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_terminal_e2e: PASS" at the end.
 set -uo pipefail
@@ -349,6 +349,14 @@ sys.stdout.write(screen_text(open(sys.argv[2], "rb").read().decode("utf-8", "rep
     else
       pass "T2: \"!id\" started nothing and Claude Code went on: the harness can start no process (gateway run calls of id: $(gateway_id_calls))"
     fi
+    # Claude Code says only "Interrupted"; the client says why (#116). Claude
+    # Code may draw over the line, so it is looked for in what was written.
+    if grep -aqF 'refused: the harness tried to start a process' "$D/t2c.bin" \
+      && grep -aqF 'refused a process start (Ctrl-] detaches)' "$D/t2c.bin"; then
+      pass "T2: after \"!id\" the developer was told why: a [gas-terminal] refused line, and the window title"
+    else
+      fail "T2: after \"!id\" nothing told the developer why ($D/t2c.bin)"
+    fi
     echo "  bash mode, the screen's last words: $(python3 -c 'import re, sys
 text = re.sub(r"[\u2500-\u259f]+", " ", sys.stdin.read())
 print(re.sub(r"\s+", " ", text)[-600:])' <<<"$t2c_text")"
@@ -358,6 +366,7 @@ import os, sys
 sandbox = sys.argv[1].encode()
 # The client's own window title is the one OSC on the screen that is not Claude Code's.
 titles = (b"\x1b[22;0t\x1b]0;GAS: %s (Ctrl-] detaches)\x07" % sandbox,
+          b"\x1b]0;GAS: %s: refused a process start (Ctrl-] detaches)\x07" % sandbox,
           b"\x1b]0;GAS: detached from %s\x07\x1b[23;0t" % sandbox)
 for path in sys.argv[2:]:
     if not os.path.exists(path):
