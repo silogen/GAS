@@ -1032,6 +1032,7 @@ export function createUnifiedGateway({
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
   });
+  if (infProxy.ingressPosture?.note) log(infProxy.ingressPosture.note);
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
   if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
@@ -1795,6 +1796,7 @@ export function createUnifiedGateway({
             (id) => sink.leases?.()?.get?.(id) ?? null,
             gatewayCatalog,
           ),
+          ingress: infProxy.ingressPosture,
         }, null, 2) }],
       };
     });
