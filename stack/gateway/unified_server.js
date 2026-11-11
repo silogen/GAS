@@ -27,7 +27,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, chownSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -109,7 +109,7 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { LEASE_ENDED_ON, RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { LEASE_ENDED_ON, RELEASE_ON, channelGidFromEnv, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -2710,6 +2710,20 @@ export function resolveChannelDir(env = process.env) {
   return join(tmpdir(), "axis-channel", id);
 }
 
+/** The channel directory (0710), or once it listens its http.sock (0660), given
+ *  to GATEWAY_CHANNEL_GID: that group can connect to http.sock and to nothing
+ *  else there, the directory's other sockets keeping the gateway's umask
+ *  (UMask=0077 in the installed unit). With no gid the directory is the
+ *  gateway's alone (0700) and the socket stays as listen made it. */
+export function shareChannel(path, gid, { socket = false } = {}) {
+  if (gid === null) {
+    if (!socket) chmodSync(path, 0o700);
+    return;
+  }
+  chownSync(path, -1, gid);
+  chmodSync(path, socket ? 0o660 : 0o710);
+}
+
 function findAxisChannelBin(env) {
   const pinned = String(env.AXIS_CHANNEL_BIN || "").trim();
   if (pinned) return existsSync(pinned) ? pinned : null;
@@ -2755,6 +2769,12 @@ if (invokedAsMain()) {
     }
     if (!findChannelPreload(process.env, bin)) {
       console.error("[gateway] FAIL: GATEWAY_CHANNEL=1 but libaxis_channel.so missing");
+      process.exit(2);
+    }
+    try {
+      channelGidFromEnv(process.env);
+    } catch (e) {
+      console.error(`[gateway] FAIL: ${e.message}`);
       process.exit(2);
     }
   }
@@ -2807,8 +2827,14 @@ if (invokedAsMain()) {
     );
     if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
       const dir = resolveChannelDir(process.env);
+      const gid = channelGidFromEnv(process.env);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      chmodSync(dir, 0o700);
+      try {
+        shareChannel(dir, gid);
+      } catch (e) {
+        console.error(`[gateway] FAIL: channel directory ${dir} for gid ${gid}: ${e.message}`);
+        process.exit(2);
+      }
       const cookieFile = join(dir, "cookie");
       writeFileSync(cookieFile, randomBytes(32).toString("hex"), { mode: 0o600 });
       chmodSync(cookieFile, 0o600);
@@ -2821,6 +2847,12 @@ if (invokedAsMain()) {
       const bin = findAxisChannelBin(process.env);
       const preload = findChannelPreload(process.env, bin);
       gw.httpServer.listen(httpSock, () => {
+        try {
+          shareChannel(httpSock, gid, { socket: true });
+        } catch (e) {
+          console.error(`[gateway] FAIL: ${httpSock} for gid ${gid}: ${e.message}`);
+          process.exit(2);
+        }
         channelChild = spawn(bin, [
           "serve",
           "--http-sock", httpSock,
@@ -2837,7 +2869,7 @@ if (invokedAsMain()) {
         console.error(`[gateway] AXIS_CHANNEL_COOKIE_FILE=${cookieFile}`);
         console.error(`[gateway] AXIS_CHANNEL_PRELOAD=${preload}`);
         console.error(`[gateway] AXIS_CHANNEL_BIN=${bin}`);
-        console.error(`[gateway] helper harness_http_unix=${httpSock}`);
+        console.error(`[gateway] helper harness_http_unix=${httpSock}${gid !== null ? ` (gid ${gid}, 0660)` : ""}`);
         if (limits.cgroups) console.error(`[gateway] lease limits: one cgroup per lease under ${limits.cgroups.root}`);
         if (gw.cfg.mcpTokenMinted) console.error(`[gateway] /mcp bearer token (minted): ${gw.cfg.mcpToken}`);
         else console.error("[gateway] /mcp bearer token: pinned (GATEWAY_MCP_TOKEN or its file)");

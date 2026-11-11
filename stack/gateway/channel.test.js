@@ -5,7 +5,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +19,7 @@ import {
   harnessInVmEnabled,
   leaseChannelSock,
   resolveChannelDir,
+  shareChannel,
 } from "./unified_server.js";
 import { stateRootFromAuditDb } from "../shared/state_namespace.js";
 
@@ -123,6 +126,34 @@ test("leaseChannelSock is per minted lease, not the session http.sock", () => {
   assert.equal(leaseChannelSock(dir, "L103"), join(dir, "lease.L103.sock"));
   assert.equal(leaseChannelSock(dir, "L102"), join(dir, "lease.L102.sock"));
   assert.notEqual(leaseChannelSock(dir, "L103"), join(dir, "http.sock"));
+});
+
+test("shareChannel: with a gid, the group may reach http.sock (dir 0710, socket 0660) and nothing else; without, the dir is the gateway's", { skip: process.platform === "win32" && "unix sockets" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "gw-share-"));
+  const mode = (p) => statSync(p).mode & 0o777;
+  const listen = (path) => new Promise((resolve) => { const s = createServer(); s.listen(path, () => resolve(s)); });
+  try {
+    const gid = process.getgid();
+    const shared = join(root, "shared");
+    await mkdir(shared, { mode: 0o700 });
+    shareChannel(shared, gid);
+    assert.deepEqual([mode(shared), statSync(shared).gid], [0o710, gid]);
+    const http = await listen(join(shared, "http.sock"));
+    const other = await listen(join(shared, "lease.L1.sock"));
+    const otherMode = mode(join(shared, "lease.L1.sock"));
+    shareChannel(join(shared, "http.sock"), gid, { socket: true });
+    assert.deepEqual([mode(join(shared, "http.sock")), statSync(join(shared, "http.sock")).gid], [0o660, gid]);
+    assert.equal(mode(join(shared, "lease.L1.sock")), otherMode, "the other sockets keep listen's mode");
+    http.close();
+    other.close();
+
+    const own = join(root, "own");
+    await mkdir(own, { mode: 0o755 });
+    shareChannel(own, null);
+    assert.equal(mode(own), 0o700);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("envFlagOn matches wrap/channel flags", () => {

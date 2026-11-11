@@ -24,6 +24,7 @@ import {
   sandboxProfile,
   harnessLaunchFromEnv,
   harnessStartReasons,
+  channelGidFromEnv,
   sessionSandboxFromEnv,
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
@@ -808,6 +809,17 @@ test("the guest harness on a terminal is started with its size and first-run sta
   assert.equal(calls.harnessSpecs[0].wait, false);
   assert.equal(calls.harnessSpecs[0].receipt, "harness:s:2");
   assert.ok(logged.some((l) => /pid 9 on a 40x120 terminal in sbx-1: attach with node scripts\/gas_terminal\.mjs attach/.test(l)), logged.join("\n"));
+});
+
+test("GATEWAY_CHANNEL_GID: unset leaves the channel the gateway's; a gid that is not one is a reason not to start", () => {
+  const ok = { HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "1", HARNESS_ARGV: JSON.stringify(["/harness/bin/claude"]), SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock" };
+  assert.equal(channelGidFromEnv({}), null);
+  assert.equal(channelGidFromEnv({ GATEWAY_CHANNEL_GID: " 961 " }), 961);
+  assert.deepEqual(harnessStartReasons({ ...ok, GATEWAY_CHANNEL_GID: "961" }), []);
+  for (const bad of ["gas-channel-socket", "-1", "9.5"]) {
+    assert.throws(() => channelGidFromEnv({ GATEWAY_CHANNEL_GID: bad }), /is not a gid/, bad);
+    assert.deepEqual(harnessStartReasons({ ...ok, GATEWAY_CHANNEL_GID: bad }), [`GATEWAY_CHANNEL_GID ${bad} is not a gid`], bad);
+  }
 });
 
 test("harnessLaunchFromEnv pins guest-proxy and refuses to default a stdio MCP child", () => {
