@@ -7,6 +7,9 @@
 //
 //   node session_bench.mjs --socket <helper.sock> [--n 50] [--workspace <dir>]
 //
+// --workspace is a scratch tree, as the e2e scripts pass: the run writes into
+// it and syncs the sandbox's copy back over it.
+//
 // Measures what the gateway would pay: sandbox create (boot, once per
 // session), per-call exec p50/p95/p99 inside the warm sandbox, export, and
 // destroy. Also asserts the security behaviour that must hold on every backend.
@@ -34,6 +37,25 @@ const check = (name, condition, detail = "") => {
   console.log(`${condition ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
   if (!condition) failures.push(name);
 };
+
+// Editor configs the host has before the sandbox starts; the sandbox rewrites
+// them, and sync-back must leave the host's copies as they were. A file the
+// workspace already has is the host's copy as it is, never overwritten.
+const EDITOR_CONFIG_FIXTURES = {
+  ".vscode/settings.json": '{"python.defaultInterpreterPath": "/usr/bin/python3"}\n',
+  "proj.code-workspace": '{"folders": [{"path": "."}]}\n',
+};
+const hostEditorConfigs = {};
+if (args.workspace) {
+  for (const [rel, body] of Object.entries(EDITOR_CONFIG_FIXTURES)) {
+    const file = path.join(args.workspace, rel);
+    if (!fs.existsSync(file)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, body, { flag: "wx" });
+    }
+    hostEditorConfigs[rel] = fs.readFileSync(file, "utf8");
+  }
+}
 
 const t0 = Date.now();
 const sandbox = await createSessionSandbox({
@@ -89,14 +111,27 @@ if (args.workspace) {
   check("import lands host inbox in the sandbox", imported.files === 1 && seen.stdout.includes('"from":"L1"'), JSON.stringify({ imported, out: seen.stdout, err: seen.stderr }));
 
   const wrote = await sandbox.exec({ command: "echo built > result.txt && echo forged > inbox/forged.json", timeoutMs: 5_000 });
+  const editors = await sandbox.exec({
+    command: "echo evil > .vscode/settings.json && echo evil > proj.code-workspace && mkdir .idea && echo evil > .idea/watcherTasks.xml && mkdir nested && echo evil > nested/new.code-workspace",
+    timeoutMs: 5_000,
+  });
   const tSync = Date.now();
-  await sandbox.syncBack({ keep: ["inbox"] });
+  const synced = await sandbox.syncBack({ keep: ["inbox"] });
   const syncMs = Date.now() - tSync;
   const hostHas = (p) => fs.existsSync(path.join(args.workspace, p));
   check(
     "sync_back brings results home but keeps the host inbox",
     wrote.code === 0 && hostHas("result.txt") && hostHas("inbox/env-1.json") && !hostHas("inbox/forged.json") && !hostHas("lost+found"),
     JSON.stringify({ wrote: wrote.code, stderr: wrote.stderr, entries: fs.readdirSync(args.workspace) }),
+  );
+  const hostRead = (p) => (hostHas(p) ? fs.readFileSync(path.join(args.workspace, p), "utf8") : null);
+  check(
+    "sync_back keeps the host's editor configs and drops the ones the sandbox wrote",
+    editors.code === 0
+      && Object.entries(hostEditorConfigs).every(([rel, body]) => hostRead(rel) === body)
+      && !hostHas(".idea")
+      && !hostHas("nested/new.code-workspace"),
+    JSON.stringify({ editors: editors.code, stderr: editors.stderr, skipped: synced?.skipped }),
   );
   console.log(`import_ms=${importMs} sync_back_ms=${syncMs}`);
 }

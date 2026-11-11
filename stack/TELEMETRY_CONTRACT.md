@@ -363,8 +363,18 @@ treat containment as `admission.decision=refuse`.
 ```
 
 The agent is told `[blocked] admission refused (AMD-EXEC-PIPE: A download piped
-into a shell or interpreter); command was not run`. No `axis.toolcall.intent`
+into a shell or interpreter) under ReadOnly; command was not run`: this row's
+lease has no envelope, so it runs ReadOnly. No `axis.toolcall.intent`
 precedes this row: the broker never committed the call.
+
+Every refusal keeps its `[blocked] <what>` prefix and names the acting lease's
+envelope. One on the lease's state names it (`admission refused (the lease
+expired)`). In a tainted session it names what started the taint in force,
+with the tool and the time (UTC); a push refused for want of egress gives the
+taint as the cause: `[blocked] egress refused: ReadOnly has no network, because
+the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z); command
+was not run`. A command that ran and failed ends with the envelope it ran
+under: `[envelope ExecuteLocal: no network]`. None of this text is in the row.
 
 ### 3.3 `axis.session_end`
 
@@ -1207,7 +1217,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
-| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result; the rule ids are only here |
+| `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result, and the kind of finding in plain words when the rule ids name one (a prompt injection, a credential, an attempt to send data out, company or personal data); the rule ids are only here |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below) |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 

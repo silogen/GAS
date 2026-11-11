@@ -271,7 +271,7 @@ export function createIngressScreen({
     for (const r of results) verdicts.set(r, await seen.get(keyOf(r)));
     const replaced = withholdResults(body, results, (r) => {
       const v = verdicts.get(r);
-      return v?.withheld ? withheldNotice({ digest: v.digest }) : null;
+      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.consult }) : null;
     });
     return { changed: replaced > 0, screened };
   }

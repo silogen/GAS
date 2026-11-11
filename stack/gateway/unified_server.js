@@ -789,6 +789,8 @@ export function createUnifiedGateway({
   // model sees the request carrying it. The taint lasts the session: the
   // content stays in the harness's context, and summaries of it outlive the
   // result. Recorded before the narrowed turn is submitted to the approver.
+  // `began` is the result that started the taint in force, which refusals
+  // name (tool_plane/run_handler.js); the ledger rows do not carry it.
   function taintSession(_session, turn, ingress) {
     if (!identity.taint) {
       identity.taint = {
@@ -805,6 +807,7 @@ export function createUnifiedGateway({
     const t = identity.taint;
     const retainted = t.cleared;
     t.cleared = null;
+    if (!t.began || retainted) t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000 };
     for (const reason of ingress.taint) t.reasons.add(reason);
     if (ingress.tool) t.tools.add(ingress.tool);
     for (const id of ingress.consult?.rule_ids ?? []) t.rule_ids.add(id);
@@ -904,7 +907,7 @@ export function createUnifiedGateway({
     };
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
     if (taint.length) taintSession(identity.session, currentTurn, record);
-    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest }) } : out;
+    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest, consult }) } : out;
   }
 
   // Single place the turn envelope is recorded in memory for the tool plane.
