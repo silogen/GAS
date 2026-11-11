@@ -184,7 +184,7 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
 });
 
 // The same vectors as broker.rs harness_digest_matches_the_client.
-test("harnessDigest binds argv, env, cwd and MCP config, field by field", () => {
+test("harnessDigest binds argv, env, cwd, MCP config and a terminal, field by field", () => {
   const full = {
     argv: ["/harness/bin/claude", "-p", "hi"],
     env: { HOME: "/home/harness", ANTHROPIC_BASE_URL: "http://127.0.0.1:13400" },
@@ -201,6 +201,11 @@ test("harnessDigest binds argv, env, cwd and MCP config, field by field", () => 
     "sha256:abe5f272677392b3431904a66d91096a908666c9a2b45d4cfa7c9d57ada98c6a",
   );
   assert.equal(harnessDigest({ ...full, env: { ...full.env, LD_PRELOAD: "/x.so" } }) === harnessDigest(full), false);
+  const interactive = { ...full, argv: ["/harness/bin/claude"] };
+  assert.equal(harnessDigest(interactive), "sha256:c462c47691b0c4667dc5d556958306f90f0aa3eb210db26e2610d068665c5bdb");
+  const onTty = "sha256:b88bd377f497a53567aed8140af062ce5199a5e38cdd2c73cda79c87343cb31c";
+  assert.equal(harnessDigest({ ...interactive, tty: { rows: 40, cols: 120 } }), onTty);
+  assert.equal(harnessDigest({ ...interactive, tty: { rows: 1, cols: 1 } }), onTty, "the terminal, not its size");
 });
 
 test("helper errors surface with their kind", async () => {

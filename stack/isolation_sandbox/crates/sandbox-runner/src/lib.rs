@@ -10,6 +10,7 @@
 //! `[setpriv --reuid <tool uid> ...] axis run --policy <policy> -- <argv>`,
 //! where the policy is the baked one or the one the caller sent for that
 //! call. The runner decides nothing: the helper and connector upstream do.
+//! The harness runs as its own uid under the profile in `harness_profile`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -84,7 +85,9 @@ const PROBE_TIMEOUT_MS: u64 = 10_000;
 const AXIS_TMPDIR_NAME: &str = ".axis-tmp";
 const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+mod harness_profile;
 mod pack;
+mod terminal;
 
 /// Variables a request may set. Anything else is refused, so loader and
 /// interpreter hooks (`LD_*`, `GCONV_PATH`, `BASH_ENV`, ...) can never reach
@@ -116,6 +119,7 @@ pub const HARNESS_ENV_ALLOW: &[&str] = &[
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
     "CLAUDE_CONFIG_DIR",
+    "COLORTERM",
     "COLUMNS",
     "DISABLE_AUTOUPDATER",
     "HOME",
@@ -545,6 +549,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     validate_token(&token)?;
+    // A harness's terminal says hello with the same token.
+    let terminal_token = token.clone();
     let mut stream = BufReader::new(stream);
     write_frame(
         &mut stream,
@@ -605,7 +611,7 @@ where
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request, &mut harness_pid).await
+            dispatch(config, request, &mut harness_pid, &terminal_token).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -651,6 +657,7 @@ async fn dispatch(
     config: &RunnerConfig,
     request: RunnerRequest,
     harness_pid: &mut Option<i32>,
+    token: &str,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
     if request_id.is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
@@ -728,15 +735,19 @@ async fn dispatch(
             wait,
             timeout_ms,
             mcp_json,
+            tty,
             ..
         } => Reply::Frame(match run_harness(
             config,
-            argv,
-            &cwd,
-            env,
-            wait,
-            timeout_ms,
-            mcp_json.as_deref(),
+            HarnessStart {
+                argv,
+                cwd: &cwd,
+                env,
+                wait,
+                timeout_ms,
+                mcp_json: mcp_json.as_deref(),
+                tty: tty.map(|size| (size, token, request_id.clone())),
+            },
             harness_pid,
         )
         .await
@@ -1392,18 +1403,32 @@ fn validate_harness_argv(argv: &[String], config: &RunnerConfig) -> Result<(), R
     if config.harness_user.is_none() {
         return Ok(());
     }
-    let allowed = program.starts_with(&config.harness_root)
-        || argv[0] == "/usr/local/bin/axis-channel"
-        || program.starts_with("/usr/bin")
-        || program.starts_with("/bin");
+    // What the harness profile lets the harness uid execute, so anything else
+    // is refused here rather than at exec.
+    let allowed = program.starts_with(&config.harness_root) || program == Path::new(harness_profile::AXIS_CHANNEL);
     if !allowed {
         return Err(RunnerError::InvalidRequest(format!(
-            "harness program {} is not under {}, /usr/local/bin/axis-channel, /usr/bin, or /bin",
+            "harness program {} is not under {} or {}",
             program.display(),
-            config.harness_root.display()
+            config.harness_root.display(),
+            harness_profile::AXIS_CHANNEL
         )));
     }
     Ok(())
+}
+
+/// The profile a harness start runs under, or none where the runner has no
+/// harness user (tests). With one, no harness starts without it.
+fn harness_profile(config: &RunnerConfig) -> Result<Option<harness_profile::Prepared>, RunnerError> {
+    let Some(user) = config.harness_user else {
+        return Ok(None);
+    };
+    harness_profile::prepare(
+        &harness_profile::Paths::harness(&config.harness_root, &config.harness_home),
+        Some(user),
+    )
+    .map(Some)
+    .map_err(|error| RunnerError::Rejected(format!("harness_profile_unavailable: {error}")))
 }
 
 fn validate_harness_cwd(cwd: &Path, config: &RunnerConfig) -> Result<(), RunnerError> {
@@ -1441,57 +1466,72 @@ fn write_mcp_json(cwd: &Path, json: &str, owner: Option<ToolUser>) -> Result<(),
     Ok(())
 }
 
-fn harness_command(config: &RunnerConfig, argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
-    let mut command_args = Vec::new();
-    let program = if let Some(user) = config.harness_user {
-        command_args.extend([
-            format!("--reuid={}", user.uid),
-            format!("--regid={}", user.gid),
-            "--clear-groups".into(),
-            "--no-new-privs".into(),
-            "--inh-caps=-all".into(),
-            "--bounding-set=-all".into(),
-            "--".into(),
-        ]);
-        command_args.extend(argv);
-        config.setpriv_path.clone()
-    } else {
-        let program = PathBuf::from(&argv[0]);
-        command_args.extend(argv.into_iter().skip(1));
-        program
-    };
+/// The harness program itself: the uid, the capabilities and the rest come
+/// from its profile, applied in the child before exec.
+fn harness_command(argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
+    let mut argv = argv.into_iter();
     ToolCommandSpec {
-        program,
-        args: command_args,
+        program: argv.next().map(PathBuf::from).unwrap_or_default(),
+        args: argv.collect(),
         cwd,
         env,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_harness(
-    config: &RunnerConfig,
+/// What a `start_harness` asks for.
+struct HarnessStart<'a> {
     argv: Vec<String>,
-    cwd: &str,
+    cwd: &'a str,
     env: BTreeMap<String, String>,
     wait: bool,
     timeout_ms: u64,
-    mcp_json: Option<&str>,
+    mcp_json: Option<&'a str>,
+    /// On a pty: its size, the token its terminal says hello with, and the
+    /// request the terminal answers.
+    tty: Option<(sandbox_protocol::TtySize, &'a str, String)>,
+}
+
+async fn run_harness(
+    config: &RunnerConfig,
+    start: HarnessStart<'_>,
     harness_pid: &mut Option<i32>,
 ) -> Result<HarnessOutcome, RunnerError> {
+    let HarnessStart {
+        argv,
+        cwd,
+        env,
+        wait,
+        timeout_ms,
+        mcp_json,
+        tty,
+    } = start;
     validate_harness_argv(&argv, config)?;
     let cwd = PathBuf::from(cwd);
     validate_harness_cwd(&cwd, config)?;
     validate_environment(&env, &harness_env_allow())?;
     validate_harness_base_url(&env)?;
     validate_harness_path_env(&env, &config.workspace_path)?;
+    if let Some((size, ..)) = &tty {
+        if wait {
+            return Err(RunnerError::InvalidRequest(
+                "a harness on a terminal is detached: wait must be false".into(),
+            ));
+        }
+        if !size.is_valid() {
+            return Err(RunnerError::InvalidRequest(format!(
+                "tty must have 1..={} rows and columns",
+                sandbox_protocol::MAX_TTY_SIDE
+            )));
+        }
+    }
+    let profile = harness_profile(config)?;
     if wait {
         let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
         if let Some(json) = mcp_json {
             write_mcp_json(&cwd, json, config.harness_user)?;
         }
-        let spec = harness_command(config, argv, cwd, env);
-        let output = execute(&spec, config.max_output_bytes, timeout_ms).await?;
+        let spec = harness_command(argv, cwd, env);
+        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref()).await?;
         Ok(HarnessOutcome {
             pid: 0,
             uid: harness_uid(config),
@@ -1516,8 +1556,12 @@ async fn run_harness(
         if let Some(json) = mcp_json {
             write_mcp_json(&cwd, json, config.harness_user)?;
         }
-        let spec = harness_command(config, argv, cwd.clone(), env);
-        let pid = spawn_detached_harness(config, &spec)?;
+        let spec = harness_command(argv, cwd, env);
+        let pid = if let Some((size, token, request_id)) = tty {
+            terminal::start(config, &spec, size, token, &request_id, profile.as_ref()).await?
+        } else {
+            spawn_detached_harness(config, &spec, profile.as_ref())?
+        };
         *harness_pid = Some(pid);
         Ok(HarnessOutcome {
             pid,
@@ -1530,7 +1574,11 @@ async fn run_harness(
     }
 }
 
-fn spawn_detached_harness(config: &RunnerConfig, spec: &ToolCommandSpec) -> Result<i32, RunnerError> {
+fn spawn_detached_harness(
+    config: &RunnerConfig,
+    spec: &ToolCommandSpec,
+    profile: Option<&harness_profile::Prepared>,
+) -> Result<i32, RunnerError> {
     let log = config.harness_home.join("harness.log");
     let stdout = std::fs::OpenOptions::new()
         .create(true)
@@ -1554,6 +1602,11 @@ fn spawn_detached_harness(config: &RunnerConfig, spec: &ToolCommandSpec) -> Resu
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0);
+    if let Some(profile) = profile {
+        profile
+            .install(&mut command)
+            .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
+    }
     let child = command
         .spawn()
         .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
@@ -1710,6 +1763,16 @@ async fn execute(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
+    execute_under(spec, max_output_bytes, timeout_ms, None).await
+}
+
+/// `execute`, with the harness profile applied in the child when there is one.
+async fn execute_under(
+    spec: &ToolCommandSpec,
+    max_output_bytes: usize,
+    timeout_ms: u64,
+    profile: Option<&harness_profile::Prepared>,
+) -> Result<CommandOutput, RunnerError> {
     // AXIS's {tmpdir}: the one scratch directory every lease policy grants.
     let tmpdir = spec.cwd.join(AXIS_TMPDIR_NAME);
     let mut command = Command::new(&spec.program);
@@ -1731,6 +1794,11 @@ async fn execute(
         // whole tool process tree, not just the direct child.
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(profile) = profile {
+        profile
+            .install_async(&mut command, None)
+            .map_err(|error| RunnerError::SpawnFailed(format!("harness exec gate: {error}")))?;
+    }
     let mut child = command
         .spawn()
         .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
@@ -2339,20 +2407,18 @@ mod tests {
             &with_user
         )
         .is_ok());
-        assert!(validate_harness_argv(&["/tmp/claude".into()], &with_user).is_err());
+        assert!(validate_harness_argv(&["/harness/bin/claude".into(), "-p".into()], &with_user).is_ok());
+        // Only what the harness profile lets it execute.
+        for program in ["/tmp/claude", "/home/harness/claude", "/usr/bin/python3", "/bin/sh", "/usr/bin/setpriv"] {
+            assert!(validate_harness_argv(&[program.into()], &with_user).is_err(), "{program}");
+        }
         let command = harness_command(
-            &with_user,
             vec!["/usr/local/bin/axis-channel".into(), "messages-probe".into()],
             PathBuf::from(GUEST_HARNESS_HOME),
             BTreeMap::new(),
         );
-        assert_eq!(command.program, Path::new(DEFAULT_SETPRIV_PATH));
-        assert!(command.args.contains(&"--no-new-privs".to_owned()));
-        assert!(!command.args.iter().any(|arg| arg == "run" || arg == DEFAULT_AXIS_PATH));
-        assert_eq!(
-            command.args[command.args.len() - 2],
-            "/usr/local/bin/axis-channel"
-        );
+        assert_eq!(command.program, Path::new("/usr/local/bin/axis-channel"));
+        assert_eq!(command.args, ["messages-probe"]);
         assert!(write_mcp_json(
             Path::new("/tmp"),
             r#"{"mcpServers":{"axis":{"command":"node"}}}"#,

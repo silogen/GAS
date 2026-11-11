@@ -32,9 +32,10 @@ if [ -b /dev/vdd ]; then
   if mountpoint -q /harness; then umount /harness; fi
   mount -t ext4 -o nosuid,nodev,ro /dev/vdd /harness
 fi
-# CLAUDE_CONFIG_DIR storage. Not a Stage 3 enforcement route.
+# CLAUDE_CONFIG_DIR storage. Not a Stage 3 enforcement route. noexec: what
+# the harness writes is neither run nor mapped executable (its profile).
 if ! mountpoint -q /home/harness; then
-  mount -t tmpfs -o nosuid,nodev,size=64m,mode=0700,uid=10000,gid=10000 tmpfs /home/harness
+  mount -t tmpfs -o nosuid,nodev,noexec,size=64m,mode=0700,uid=10000,gid=10000 tmpfs /home/harness
 fi
 
 umask 077

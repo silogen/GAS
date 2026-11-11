@@ -1,0 +1,185 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+import { SandboxError } from "./isolation_sandbox.js";
+import {
+  FRAME,
+  FrameReader,
+  MAX_FRAME,
+  ModeTracker,
+  attachTerminal,
+  encodeFrame,
+  keyFrames,
+  resizeFrame,
+  terminalSize,
+  titleSequences,
+} from "./terminal.js";
+
+const report = { bytes_out: 9, bytes_in: 3, dropped: { osc: 1 } };
+const exitFrame = (code) => {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(code, 0);
+  return encodeFrame(FRAME.EXIT, b);
+};
+
+test("frames read back whole, however the stream is cut", () => {
+  const stream = Buffer.concat([
+    encodeFrame(FRAME.DATA, Buffer.from("hi \x1b[31mred")),
+    resizeFrame({ rows: 40, cols: 120 }),
+    encodeFrame(FRAME.REFUSED, Buffer.from([0, 0, 0, 2])),
+    exitFrame(-1),
+    encodeFrame(FRAME.REPORT, Buffer.from(JSON.stringify(report))),
+    encodeFrame(FRAME.DATA),
+  ]);
+  const want = [
+    { kind: "data", bytes: Buffer.from("hi \x1b[31mred") },
+    { kind: "resize", rows: 40, cols: 120 },
+    { kind: "refused", count: 2 },
+    { kind: "exit", code: -1 },
+    { kind: "report", report },
+    { kind: "data", bytes: Buffer.alloc(0) },
+  ];
+  for (let cut = 0; cut <= stream.length; cut++) {
+    const reader = new FrameReader();
+    const got = [...reader.push(stream.subarray(0, cut)), ...reader.push(stream.subarray(cut))];
+    assert.deepEqual(got, want, `cut at ${cut}`);
+  }
+});
+
+test("an oversized or unknown frame is refused, and keys are split to the frame limit", () => {
+  const header = Buffer.alloc(5);
+  header.writeUInt8(FRAME.DATA, 0);
+  header.writeUInt32BE(MAX_FRAME + 1, 1);
+  assert.throws(() => new FrameReader().push(header), /terminal frame of/);
+  assert.throws(() => new FrameReader().push(Buffer.from([9, 0, 0, 0, 0])), /unknown terminal frame kind 9/);
+  assert.throws(() => new FrameReader().push(Buffer.from([FRAME.REFUSED, 0, 0, 0, 1, 0])), /refused frame needs 4 bytes/);
+  assert.throws(() => encodeFrame(FRAME.DATA, Buffer.alloc(MAX_FRAME + 1)), RangeError);
+  const frames = keyFrames(Buffer.alloc(MAX_FRAME * 2 + 1, 0x61));
+  assert.equal(frames.length, 3);
+  assert.deepEqual(
+    frames.flatMap((f) => new FrameReader().push(f)).map((f) => f.bytes.length),
+    [MAX_FRAME, MAX_FRAME, 1],
+  );
+});
+
+test("a terminal size stays within what the helper accepts", () => {
+  assert.deepEqual(terminalSize(50, 200), { rows: 50, cols: 200 });
+  assert.deepEqual(terminalSize(undefined, undefined), { rows: 24, cols: 80 });
+  assert.deepEqual(terminalSize(0, 1001), { rows: 24, cols: 80 });
+});
+
+function fakeHelper(onConnection) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-terminal-"));
+  const socketPath = path.join(dir, "helper.sock");
+  const server = net.createServer(onConnection);
+  return new Promise((resolve) =>
+    server.listen(socketPath, () =>
+      resolve({
+        socketPath,
+        close: () => {
+          server.close();
+          fs.rmSync(dir, { recursive: true, force: true });
+        },
+      }),
+    ),
+  );
+}
+
+test("attach sends the size and sandbox, and frames that come with the answer are kept", async () => {
+  let request;
+  const keys = [];
+  const helper = await fakeHelper((socket) => {
+    let buffered = Buffer.alloc(0);
+    const reader = new FrameReader();
+    socket.on("data", (chunk) => {
+      if (!request) {
+        buffered = Buffer.concat([buffered, chunk]);
+        const newline = buffered.indexOf(0x0a);
+        if (newline === -1) return;
+        request = JSON.parse(buffered.subarray(0, newline).toString());
+        const answer = { status: "ok", version: 1, body: { kind: "terminal_attached", sandbox_id: "sbx-1", pid: 7 } };
+        // The answer and the first output in one write, as a TCP-like stream may deliver them.
+        socket.write(Buffer.concat([Buffer.from(JSON.stringify(answer) + "\n"), encodeFrame(FRAME.DATA, Buffer.from("$ "))]));
+        chunk = buffered.subarray(newline + 1);
+      }
+      for (const frame of reader.push(chunk)) {
+        keys.push(frame);
+        if (frame.kind === "data") socket.end(Buffer.concat([exitFrame(0), encodeFrame(FRAME.REPORT, Buffer.from(JSON.stringify(report)))]));
+      }
+    });
+  });
+  try {
+    const attached = await attachTerminal(helper.socketPath, { sandboxId: "sbx-1", size: { rows: 30, cols: 100 } });
+    assert.deepEqual(request.op, { operation: "attach_terminal", size: { rows: 30, cols: 100 }, sandbox_id: "sbx-1" });
+    assert.equal(attached.sandboxId, "sbx-1");
+    assert.equal(attached.pid, 7);
+    assert.deepEqual(attached.frames, [{ kind: "data", bytes: Buffer.from("$ ") }]);
+    attached.socket.write(resizeFrame({ rows: 31, cols: 101 }));
+    for (const f of keyFrames(Buffer.from("ls\r"))) attached.socket.write(f);
+    const rest = await new Promise((resolve) => {
+      const frames = [];
+      attached.socket.on("data", (chunk) => frames.push(...attached.reader.push(chunk)));
+      attached.socket.on("end", () => resolve(frames));
+    });
+    assert.deepEqual(rest, [{ kind: "exit", code: 0 }, { kind: "report", report }]);
+    assert.deepEqual(keys, [{ kind: "resize", rows: 31, cols: 101 }, { kind: "data", bytes: Buffer.from("ls\r") }]);
+  } finally {
+    helper.close();
+  }
+});
+
+test("a refusal reaches the caller with the helper's kind and reason", async () => {
+  const helper = await fakeHelper((socket) => {
+    socket.once("data", () =>
+      socket.end(
+        JSON.stringify({ status: "error", version: 1, error: { kind: "rejected", message: "another client is attached to this terminal" } }) + "\n",
+      ),
+    );
+  });
+  try {
+    await assert.rejects(attachTerminal(helper.socketPath), (e) => {
+      assert.ok(e instanceof SandboxError);
+      assert.equal(e.kind, "rejected");
+      assert.match(e.message, /another client/);
+      return true;
+    });
+  } finally {
+    helper.close();
+  }
+});
+
+test("the window title names GAS while attached, and the old one comes back on leaving", () => {
+  const title = titleSequences("sbx-1a2b");
+  assert.equal(title.attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07");
+  assert.equal(title.leave, "\x1b]0;GAS: detached from sbx-1a2b\x07\x1b[23;0t");
+  assert.equal(title.refused, "\x1b]0;GAS: sbx-1a2b: refused a process start (Ctrl-] detaches)\x07");
+  // A sandbox id from the helper never brings a sequence of its own.
+  const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
+  assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
+});
+
+test("the modes output leaves changed are undone on leaving, even when a sequence is cut", () => {
+  const modes = new ModeTracker();
+  modes.push(Buffer.from("\x1b[?25l\x1b[?2004h\x1b[?10"));
+  modes.push(Buffer.from("49h text \x1b[?1000;1006h\x1b[?1000l"));
+  assert.deepEqual([...modes.modes].sort((a, b) => a[0] - b[0]), [
+    [25, false],
+    [1000, false],
+    [1006, true],
+    [1049, true],
+    [2004, true],
+  ]);
+  assert.equal(modes.restore(), "\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?1006l\x1b[?25h");
+  // Modes back to usual need nothing.
+  const quiet = new ModeTracker();
+  quiet.push(Buffer.from("\x1b[?2004h\x1b[?2004l\x1b[?7l\x1b[?7h"));
+  assert.equal(quiet.restore(), "\x1b[0m");
+});

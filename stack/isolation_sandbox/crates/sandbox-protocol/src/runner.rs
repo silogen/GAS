@@ -6,11 +6,15 @@
 //!
 //! The runner dials the helper, sends [`RunnerHello`] once, then serves
 //! [`RunnerRequest`]s sequentially. [`RunnerResponse::ExportReady`] is followed
-//! by `bytes` of a tar archive, and so is [`RunnerRequest::Import`].
+//! by `bytes` of a tar archive, and so is [`RunnerRequest::Import`]. A harness
+//! started with a `tty` has its terminal on a second connection
+//! ([`crate::terminal`]).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+use crate::TtySize;
 
 pub const RUNNER_PROTOCOL_VERSION: u16 = 1;
 
@@ -135,8 +139,9 @@ pub enum RunnerRequest {
         version: u16,
         request_id: String,
     },
-    /// Spawn as `GUEST_HARNESS_UID` without AXIS. `wait`: run to completion
-    /// (probe / DAC). Otherwise detach (long-lived Claude).
+    /// Spawn as `GUEST_HARNESS_UID` under the runner's harness profile
+    /// (Landlock and seccomp), not AXIS. `wait`: run to completion (probe /
+    /// DAC). Otherwise detach (long-lived Claude).
     StartHarness {
         version: u16,
         request_id: String,
@@ -149,6 +154,10 @@ pub enum RunnerRequest {
         timeout_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mcp_json: Option<String>,
+        /// Detached only: start the harness on a pty of this size, its
+        /// controlling terminal, relayed on `TERMINAL_VSOCK_PORT`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty: Option<TtySize>,
     },
 }
 
@@ -334,15 +343,25 @@ mod tests {
             wait: true,
             timeout_ms: 15_000,
             mcp_json: None,
+            tty: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("start_harness"), "{json}");
+        assert!(!json.contains("tty"), "{json}");
         assert_eq!(
             serde_json::from_str::<RunnerRequest>(&json).unwrap(),
             request
         );
         assert_eq!(GUEST_HARNESS_UID, 10_000);
         assert_ne!(GUEST_HARNESS_UID, GUEST_TOOL_UID);
+
+        let on_a_tty = r#"{"operation":"start_harness","version":1,"request_id":"r2",
+            "argv":["/harness/bin/claude"],"cwd":"/home/harness","env":{},"tty":{"rows":40,"cols":120}}"#;
+        let RunnerRequest::StartHarness { tty, wait, .. } = serde_json::from_str(on_a_tty).unwrap() else {
+            panic!("expected start_harness");
+        };
+        assert_eq!(tty, Some(TtySize { rows: 40, cols: 120 }));
+        assert!(!wait);
     }
 
     #[test]
