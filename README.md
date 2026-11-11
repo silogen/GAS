@@ -168,10 +168,27 @@ and `FRONTIER_AUTH_HEADER` to its header (e.g. `Ocp-Apim-Subscription-Key`).
 A frontier pick with no frontier key is served by Lemonade and recorded as
 `tier=local`.
 
-**Run the gateway yourself.** `bash stack/gateway/run_unified.sh` with the
-settings above as environment; its header lists every variable. It refuses to
-start if a policy does not match its committed pin. Point Claude Code at it
-as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does.
+**Run the gateway yourself.** From a checkout, with the harness in the
+session microVM (the default), after `npm ci` in `stack/` and
+`install_microvm.sh`:
+
+```bash
+source stack/platforms/halo/env.sh
+bash stack/platforms/halo/run_vm_gateway.sh                    # Claude Code on a terminal in the VM
+bash stack/platforms/halo/run_vm_gateway.sh --prompt "<task>"  # one claude -p run
+```
+
+It starts a sandbox helper of its own, sets the harness command, sends
+Claude's model calls to the model Lemonade has loaded (`LEMON_MODEL` names
+another), runs the gateway with `GAS_LAYOUT=user`, and prints the command that
+attaches to the terminal. Ctrl-C stops it all. DefenseClaw judges each `run`
+by default, so it first checks that the DefenseClaw at `DEFENSECLAW_URL`
+takes `DEFENSECLAW_TOKEN_FILE` (`start_defenseclaw.sh` below), and stops if
+not; `GAS_POLICY_ENGINES=amd` judges with the AMD rules only. Underneath it runs
+`bash stack/gateway/run_unified.sh`, whose header lists every variable; the
+gateway refuses to start if a policy does not match its committed pin. With
+`HARNESS_IN_VM=0` instead, `run_unified.sh` alone serves a Claude Code on the
+host, pointed at it as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does.
 For `LEMON_ROUTER=on`, start the router first:
 `bash stack/platforms/halo/start_router.sh` prints `SEMANTIC_ROUTER_URL`
 (`--stop` to stop).
