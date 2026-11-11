@@ -250,6 +250,13 @@ def opened_for_write(path):
     """A descriptor of path for reading and writing, and whether it was made now,
     with its directories made on the way; as opened() for what is followed."""
     if not inside(path, CWD) or path == CWD:
+        # Where the name leads is judged before anything is opened to read or
+        # write: AXIS may refuse those opens, and its refusal would hide this one.
+        if path != CWD:
+            try:
+                os.close(outside_only(os.open(path, os.O_PATH), path))
+            except OSError:
+                pass
         parent = os.path.dirname(path)
         real = os.path.realpath(parent)
         if inside(real, CWD):
@@ -265,9 +272,6 @@ def opened_for_write(path):
             try:
                 return os.open(leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=pfd), True
             except FileExistsError:
-                # Where the name leads is judged before it is opened to write: AXIS
-                # may refuse that open, and its refusal would hide this one.
-                os.close(outside_only(os.open(leaf, os.O_PATH, dir_fd=pfd), path))
                 return outside_only(os.open(leaf, os.O_RDWR | os.O_NONBLOCK, dir_fd=pfd), path), False
         except OSError as e:
             raise failed(e, path)
