@@ -457,6 +457,15 @@ export function createUnifiedGateway({
     return s;
   }
 
+  // Boots the session sandbox once the session has its work-root, which starts
+  // the guest harness under HARNESS_IN_VM: nothing else would, as the harness
+  // is what makes the calls that would otherwise boot it.
+  async function warmSessionSandbox() {
+    if (sandboxing.executor && (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))) {
+      await sandboxing.executor.warm();
+    }
+  }
+
   // Session start, parity with the stdio connector's ensureSessionStarted:
   //   (1) mint the work-root lease + remember it in the wallet;
   //   (2) stamp D0 gating/chokepoint attestation on axis.session_start;
@@ -503,13 +512,7 @@ export function createUnifiedGateway({
             }),
           });
         }
-        if (
-          sandboxing.executor &&
-          s?.ok &&
-          (envFlagOn(env.SANDBOX_PREWARM) || envFlagOn(env.HARNESS_IN_VM))
-        ) {
-          await sandboxing.executor.warm();
-        }
+        if (s?.ok) await warmSessionSandbox();
         if (!identity.catalogAdmit) {
           if (sessionAdmitSkippedForClassify(env)) {
             identity.catalogAdmit = {
@@ -1289,7 +1292,7 @@ export function createUnifiedGateway({
       // A later start that finds no work-root asks again, as a call would, with its own ask.
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
-        if (!first && !identity.lineageBound) startLineage({ newWork, resume });
+        if (!first && !identity.lineageBound && startLineage({ newWork, resume })?.ok) await warmSessionSandbox();
         await startPersonServers();
         return lineageStart;
       },
@@ -2375,11 +2378,26 @@ export function resolveChannelDir(env = process.env) {
   return join(tmpdir(), "axis-channel", id);
 }
 
-/** The channel directory (0710), or once it listens its http.sock (0660), given
- *  to GATEWAY_CHANNEL_GID: that group can connect to http.sock and to nothing
- *  else there, the directory's other sockets keeping the gateway's umask
- *  (UMask=0077 in the installed unit). With no gid the directory is the
- *  gateway's alone (0700) and the socket stays as listen made it. */
+/** Where the channel's HTTP socket listens: AXIS_CHANNEL_HTTP_SOCK, else
+ *  http.sock in the channel directory. Under GATEWAY_CHANNEL_GID its directory
+ *  is shared with that group, so it must not be the channel directory, which
+ *  axis-channel wants 0700 (its mint socket, cookie and lease sockets). */
+export function channelHttpSock(env, dir) {
+  const pinned = String(env.AXIS_CHANNEL_HTTP_SOCK || "").trim();
+  const sock = pinned || join(dir, "http.sock");
+  if (channelGidFromEnv(env) !== null && resolve(dirname(sock)) === resolve(dir)) {
+    throw new Error(
+      `GATEWAY_CHANNEL_GID shares ${dirname(sock)}, the channel directory axis-channel keeps 0700; ` +
+        "set AXIS_CHANNEL_HTTP_SOCK outside it",
+    );
+  }
+  return sock;
+}
+
+/** The HTTP socket's directory (0710), or once it listens the socket (0660),
+ *  given to GATEWAY_CHANNEL_GID: that group can connect to it and to nothing
+ *  else there. With no gid the directory is the gateway's alone (0700) and the
+ *  socket stays as listen made it. */
 export function shareChannel(path, gid, { socket = false } = {}) {
   if (gid === null) {
     if (!socket) chmodSync(path, 0o700);
@@ -2437,7 +2455,7 @@ if (invokedAsMain()) {
       process.exit(2);
     }
     try {
-      channelGidFromEnv(process.env);
+      channelHttpSock(process.env, resolveChannelDir(process.env));
     } catch (e) {
       console.error(`[gateway] FAIL: ${e.message}`);
       process.exit(2);
@@ -2493,17 +2511,21 @@ if (invokedAsMain()) {
     if (envFlagOn(process.env.GATEWAY_CHANNEL)) {
       const dir = resolveChannelDir(process.env);
       const gid = channelGidFromEnv(process.env);
+      const httpSock = channelHttpSock(process.env, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      try {
-        shareChannel(dir, gid);
-      } catch (e) {
-        console.error(`[gateway] FAIL: channel directory ${dir} for gid ${gid}: ${e.message}`);
-        process.exit(2);
+      chmodSync(dir, 0o700);
+      if (resolve(dirname(httpSock)) !== resolve(dir)) {
+        try {
+          mkdirSync(dirname(httpSock), { recursive: true, mode: 0o700 });
+          shareChannel(dirname(httpSock), gid);
+        } catch (e) {
+          console.error(`[gateway] FAIL: ${dirname(httpSock)} for gid ${gid}: ${e.message}`);
+          process.exit(2);
+        }
       }
       const cookieFile = join(dir, "cookie");
       writeFileSync(cookieFile, randomBytes(32).toString("hex"), { mode: 0o600 });
       chmodSync(cookieFile, 0o600);
-      const httpSock = join(dir, "http.sock");
       const mintSock = join(dir, "mint.sock");
       const wrapPid = join(dir, "wrap.pid");
       for (const p of [httpSock, mintSock]) {

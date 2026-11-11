@@ -12,8 +12,9 @@
 # uid_of and gid_of.
 
 # The gateway's channel with --harness vm: the sandbox helper (gas-sandbox,
-# group gas-channel-socket) connects to http.sock there. A systemd
-# RuntimeDirectory of the gateway's unit.
+# group gas-channel-socket) connects to http.sock there; private/ (0700, the
+# gateway's) holds axis-channel's mint socket, cookie and lease sockets. A
+# systemd RuntimeDirectory of the gateway's unit.
 CHANNEL_DIR=/run/gas-channel
 
 # The line gateway_env writes before the --env settings. A re-run keeps every
@@ -41,7 +42,7 @@ broker_owned(){
 reserved_env(){
   case "${1%%=*}" in
     GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
-    GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR) return 0 ;;
+    GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -116,7 +117,8 @@ gateway_env(){
     vm)
       echo "HARNESS_IN_VM=1"
       echo "GATEWAY_CHANNEL=1"
-      echo "AXIS_CHANNEL_DIR=$CHANNEL_DIR"
+      echo "AXIS_CHANNEL_DIR=$CHANNEL_DIR/private"
+      echo "AXIS_CHANNEL_HTTP_SOCK=$CHANNEL_DIR/http.sock"
       echo "GATEWAY_CHANNEL_GID=$(gid_of gas-channel-socket)"
       echo "AXIS_CHANNEL_BIN=$OPT/bin/axis-channel"
       echo "AXIS_CHANNEL_PRELOAD=$OPT/bin/libaxis_channel.so"
