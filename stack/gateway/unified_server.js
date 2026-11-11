@@ -26,7 +26,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -554,6 +554,22 @@ export function createUnifiedGateway({
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildApprovalEvent(identity, kind, approval) });
   }
 
+  // Whose session asks: the user the session door's kernel check named, else
+  // the account this gateway runs as. The approver refuses that uid's approve.
+  function requester() {
+    if (identity.userSource === "kernel" && Number.isInteger(identity.uid)) {
+      return { uid: identity.uid, user: identity.user, source: "kernel" };
+    }
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    let user = null;
+    try {
+      user = userInfo().username;
+    } catch {
+      /* no account name for this uid */
+    }
+    return { uid, user, source: uid === null ? null : "gateway_account" };
+  }
+
   // A held turn acts ReadOnly while the approver decides. Approved and still
   // the current turn: its ReadOnly child is retired and the requested envelope
   // minted, with the held catalog labels. Anything else is recorded and the
@@ -571,6 +587,7 @@ export function createUnifiedGateway({
       labels: (cls.decisions || []).filter((d) => APPROVABLE.has(d.reason)).map((d) => d.label),
       egress: cls.egress ?? [],
       held_lease_id: heldLeaseId,
+      requester: requester(),
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
@@ -620,6 +637,8 @@ export function createUnifiedGateway({
       decision: d.decision,
       outcome,
       approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
@@ -641,6 +660,7 @@ export function createUnifiedGateway({
       seq: runArgs.seq,
       lease_id: held.event.lease_id ?? null,
       rule_ids: engine?.rule_ids ?? [],
+      requester: requester(),
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
@@ -666,6 +686,8 @@ export function createUnifiedGateway({
       decision: d.decision,
       outcome: d.decision !== "approved" ? d.decision : result.ran ? "ran" : result.event.block_reason,
       approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       run_seq: result === held ? null : result.event.command?.seq ?? null,
@@ -686,6 +708,8 @@ export function createUnifiedGateway({
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
     emitApproval("stop", {
       approver: msg.approver ?? null,
+      approver_uid: msg.approver_uid ?? null,
+      approver_source: msg.approver_source ?? null,
       reason: msg.reason ?? null,
       revoked,
       sandbox_killed: killed,

@@ -705,20 +705,29 @@ session lineage fields.
 
 ### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.stop`
 
-The approver (`approver/`), never a self-approval in production. `approval`
-carries:
+The approver (`approver/`), never a self-approval in production. On Linux it
+takes the approver from the kernel on its admin socket, and refuses an approve
+from the uid whose session asked (`self_approval`); on Windows the approver is
+the name `gas-approve` sends. `approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; absent for a
   held turn), `session`, `turn`, for a turn `envelope`, `category`, `labels`,
-  `egress`, `held_lease_id`, for a call `seq`, `lease_id`, `rule_ids`, and
-  `taint` (the session's taint summary, §3.5), `requested_at`.
+  `egress`, `held_lease_id`, for a call `seq`, `lease_id`, `rule_ids`,
+  `requester` (whose session asks: `uid`, `user`, and `source`, `kernel` for
+  the session door's user or `gateway_account` for the gateway's own account
+  without a door), and `taint` (the session's taint summary, §3.5),
+  `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
-  `ran`, or a `block_reason`), `approver`, `reason`, `latency_ms`, and the
-  `lease_id` an approved turn was minted, or `run_seq`, the approved call's
-  `command.seq`.
-- **stop:** `approver`, `reason`, `revoked` (the lease ids retired),
-  `sandbox_killed`.
+  `ran`, or a `block_reason`), `approver`, `approver_uid` and
+  `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
+  `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
+  the approved call's `command.seq`.
+- **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
+  `revoked` (the lease ids retired), `sandbox_killed`.
+
+A refused approve leaves the request waiting and is in the approver's own log
+(`refused`, with the approver's uid and the reason), not in these rows.
 
 The approver sees the redacted command; these rows never carry it.
 
