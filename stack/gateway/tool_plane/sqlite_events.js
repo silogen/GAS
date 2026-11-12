@@ -18,6 +18,7 @@
 //   axis.toolcall       { event, time, identity, policy,
 //                         campaign_id, node_id, parent_node_id, lease_id,
 //                         lease_epoch, actor, principal,
+//                         attributes{"tool.name": run | a file tool},
 //                         command{seq, argv_redacted},
 //                         decision, outcome, block_reason, sandbox_hint,
 //                         admission{decision, reason, policy_digest, approver, evidence[]},
@@ -244,6 +245,7 @@ export function buildToolCall({
   commandId = null,
   handleId = null,
   harness = null,
+  toolName = "run",
   publishScan = null,
 }) {
   assertJointDisposition({
@@ -270,7 +272,7 @@ export function buildToolCall({
     ...lineage,
     attributes: {
       "axis.turn": trace?.turn ?? null,
-      "tool.name": "run",
+      "tool.name": toolName,
     },
     identity: identity.identityBlock(),
     policy: policyBlock(identity),
@@ -487,6 +489,14 @@ export function buildOutsideStopEvent(identity, record) {
  *  server that names hosts: the host and port it asked for, allowed or not. */
 export function buildOutsideEgressEvent(identity, record) {
   return outsideEvent("axis.outside_egress", identity, "egress", record);
+}
+
+/** axis.fetch.intent, written before a GET leaves, and axis.fetch, how
+ *  the call ended, refused ones included (gateway/web_fetch.js). The URL
+ *  redacted as a command is, with its digest; the page's digest and size,
+ *  never the text. */
+export function buildFetchEvent(identity, phase, record) {
+  return outsideEvent(phase === "intent" ? "axis.fetch.intent" : "axis.fetch", identity, "fetch", record);
 }
 
 export const SUBAGENT_EVENTS = Object.freeze(["start", "end", "refused"]);

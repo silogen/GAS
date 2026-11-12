@@ -368,8 +368,11 @@ export function systemLayoutProblems(env = process.env, io = hostIo()) {
 
 /**
  * The credential proxy as install_service_accounts.sh runs it (gas-cred): only
- * its account and root can read the App key or replace its ticket socket, and
- * no account but the gateway's shares the socket's group.
+ * its account and root can read the App key or people's tokens, or replace its
+ * sockets; no account but the gateway's shares the ticket socket's group; and
+ * only root could change the server list that says where a person's token
+ * goes, or the helper that names who signs in. Without an App key it holds
+ * people's tokens alone (CREDENTIAL_PERSON_STORE).
  */
 export function credentialProxyLayoutProblems(env = process.env, io = hostIo()) {
   if (io.platform !== "linux") return [`the system layout is Linux only (this is ${io.platform})`];
@@ -386,11 +389,13 @@ export function credentialProxyLayoutProblems(env = process.env, io = hostIo()) 
     if (!inside(real, code)) rootOnlyPath(io, real, "CATALOG_PATH", out);
   }
   const key = String(env.GITHUB_APP_PRIVATE_KEY_FILE || "").trim();
-  if (!key) out.add("GITHUB_APP_PRIVATE_KEY_FILE unset");
-  else {
+  const store = String(env.CREDENTIAL_PERSON_STORE || "").trim();
+  if (!key && !store) out.add("GITHUB_APP_PRIVATE_KEY_FILE unset");
+  else if (key) {
     ancestorsRootOnly(io, resolve(key), "GITHUB_APP_PRIVATE_KEY_FILE", out);
     ownedPrivate(io, resolve(key), uid, "GITHUB_APP_PRIVATE_KEY_FILE", out);
   }
+  if (store) personLayout(io, env, uid, store, out);
   const sock = String(env.CREDENTIAL_TICKET_SOCK || "").trim();
   if (!sock) out.add("CREDENTIAL_TICKET_SOCK unset: the gateway could not find the ticket socket");
   else ownSocketDir(io, sock, uid, "CREDENTIAL_TICKET_SOCK", out);
@@ -398,6 +403,23 @@ export function credentialProxyLayoutProblems(env = process.env, io = hostIo()) 
   if (gid === null) out.add("CREDENTIAL_TICKET_GID unset: the gateway's account could not open the ticket socket");
   else groupOnly(io, gid, new Set([uid, gateway]), "CREDENTIAL_TICKET_GID", out);
   return out.list;
+}
+
+/** Per-person sign-in (shared/person_signin.js): the token store, the sign-in socket and what decides them. */
+function personLayout(io, env, uid, store, out) {
+  const dir = dirname(resolve(store));
+  ancestorsRootOnly(io, dir, "CREDENTIAL_PERSON_STORE", out);
+  ownedPrivate(io, dir, uid, "CREDENTIAL_PERSON_STORE", out, { dir: true });
+  if (io.lstat(resolve(store))) ownedPrivate(io, resolve(store), uid, "CREDENTIAL_PERSON_STORE", out);
+  const sock = String(env.CREDENTIAL_SIGNIN_SOCK || "").trim();
+  if (!sock) out.add("CREDENTIAL_SIGNIN_SOCK unset: people could not find the sign-in socket");
+  else ownSocketDir(io, sock, uid, "CREDENTIAL_SIGNIN_SOCK", out);
+  const helper = String(env.GAS_PEERCRED_BIN || "").trim();
+  if (!helper) out.add("GAS_PEERCRED_BIN unset: the proxy would build its own helper to read who signs in");
+  else rootOnlyPath(io, helper, "GAS_PEERCRED_BIN", out);
+  const servers = String(env.GAS_MCP_SERVERS || "").trim();
+  if (!servers) out.add("GAS_MCP_SERVERS unset: no server to sign in to");
+  else if (!servers.startsWith("[")) rootOnlyPath(io, servers, "GAS_MCP_SERVERS", out);
 }
 
 const BROKER_SOCKETS = [

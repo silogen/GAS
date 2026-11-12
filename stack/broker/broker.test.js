@@ -20,6 +20,8 @@ import { startBrokerProcess } from "./test_support.js";
 import { writeSoftwareKey } from "../shared/ledger_signer.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import {
+  attachTerminal,
+  checkTerminal,
   commitCatalogChildren,
   commitHarnessStart,
   commitLineageStart,
@@ -29,6 +31,7 @@ import {
   commitRunAdmit,
   commitTurnChild,
   consumePublishGrant,
+  detachTerminal,
   freezePublishExport,
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
@@ -115,6 +118,53 @@ test("a kernel-named session's root carries its uid through the broker process",
   const db = b.db();
   const row = db.prepare("SELECT principal_user, principal_uid, principal_source FROM leases WHERE lease_id = ?").get(identity.lineage.lease_id);
   assert.deepEqual({ ...row }, { principal_user: "dev", principal_uid: 1001, principal_source: "kernel" });
+  db.close();
+});
+
+test("person.check: a live root the kernel named answers its uid; any other lease is refused; each answer is recorded", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  // A session without a door acts as this process's uid, so a session of the
+  // owner's name would take up the owner's root: the asserted one is another user's.
+  const me = process.getuid();
+  const owner = identityFor("s-person");
+  owner.bindKernelUser({ uid: me, user: "dev" });
+  assert.equal(commitLineageStart(sink, { identity: owner, env: {} }).minted, true);
+  const root = owner.lineage.lease_id;
+  const ask = (lease_id) => b.proxy({ op: "person.check", lease_id, server: "docs" });
+  const yes = await ask(root);
+  assert.deepEqual([yes.ok, yes.uid], [true, me]);
+
+  const asserted = new SessionIdentity({ AXIS_SESSION: "s-asserted", AXIS_USER: "other", AXIS_TENANT: "t1" });
+  assert.equal(commitLineageStart(sink, { identity: asserted, env: {} }).minted, true);
+  assert.equal((await ask(asserted.lineage.lease_id)).error, "owner_not_kernel_named");
+  const child = commitTurnChild(sink, { identity: owner, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} });
+  assert.equal(child.minted, true);
+  assert.equal((await ask(child.lease.lease_id)).error, "not_a_root", "a turn lease is not the work's root");
+  assert.equal((await ask("no-such-lease")).error, "unknown_lease");
+  assert.equal((await ask("../x")).error, "invalid_lease");
+  assert.equal((await b.gateway({ op: "person.check", lease_id: root })).error, "op_not_allowed", "only the proxy's socket asks");
+
+  retireLeaseCone(sink, root);
+  assert.equal((await ask(root)).error, "lease_not_active", "a revoked root stops the token's use");
+
+  const db = b.db();
+  const rows = db
+    .prepare("SELECT data FROM events WHERE event = 'axis.ticket.checked' ORDER BY id")
+    .all()
+    .map((r) => JSON.parse(r.data))
+    .filter((r) => r.kind === "person");
+  assert.deepEqual(
+    rows.map((r) => [r.server, r.lease_id, r.uid, r.ok, r.reason]),
+    [
+      ["docs", root, me, true, null],
+      ["docs", asserted.lineage.lease_id, null, false, "owner_not_kernel_named"],
+      ["docs", child.lease.lease_id, null, false, "not_a_root"],
+      ["docs", "no-such-lease", null, false, "unknown_lease"],
+      ["docs", "../x", null, false, "invalid_lease"],
+      ["docs", root, null, false, "lease_not_active"],
+    ],
+  );
   db.close();
 });
 
@@ -220,6 +270,62 @@ test("a harness receipt starts one harness, for its session and digest, while it
   const db = b.db();
   const events = db.prepare("SELECT event FROM events WHERE event LIKE 'axis.harness.%' ORDER BY id").all().map((r) => r.event);
   assert.deepEqual(events, ["axis.harness.intent", "axis.harness.redeemed", "axis.harness.intent"]);
+  db.close();
+});
+
+test("a terminal attaches only for the session's kernel-named owner while the work's root lives, and both ends are recorded", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const identity = identityFor("s-tty");
+  identity.bindKernelUser({ uid: 1001, user: "dev" });
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).minted, true);
+  const root = identity.lineage.lease_id;
+  const sandbox_id = "sbx-0123456789abcdef";
+  const ask = (over = {}) => attachTerminal(sink, { identity, uid: 1001, sandbox_id, rows: 40, cols: 120, ...over });
+
+  assert.equal(ask({ uid: 2002 }).reason, "not_the_owner");
+  assert.equal(ask({ rows: 0 }).reason, "invalid_attach");
+  assert.equal(ask({ sandbox_id: "../x" }).reason, "invalid_attach");
+  const attached = ask();
+  assert.equal(attached.ok, true, attached.reason);
+  assert.equal(attached.lease_id, root);
+  assert.equal(checkTerminal(sink, attached).ok, true);
+  // A turn's lease ends with the turn: a terminal is attached under the work's root.
+  const child = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], env: {} });
+  identity.bindLease(child.lease);
+  assert.equal(ask().lease_id, root);
+  const detached = detachTerminal(sink, {
+    identity,
+    lease_id: root,
+    uid: 1001,
+    sandbox_id,
+    bytes_out: 3876,
+    bytes_in: 6,
+    dropped: { csi_query: 2, "not a kind": 1 },
+    reason: "client_left",
+  });
+  assert.equal(detached.ok, true, detached.reason);
+  // Revoked: the attached terminal's next check fails, and no new attach is let in.
+  retireLeaseCone(sink, root);
+  assert.equal(checkTerminal(sink, attached).reason, "lease_not_active");
+  assert.equal(ask().reason, "lease_not_active");
+  assert.equal((await b.gateway({ op: "emit", event: { event: "axis.terminal.attach", time: 1 } })).error, "broker_event");
+  assert.equal((await b.gateway({ op: "emit", event: { event: "axis.terminal.detach", time: 1 } })).error, "broker_event");
+  assert.equal((await b.helper({ op: "terminal.attach" })).error, "op_not_allowed");
+
+  // A session the door did not start has no owner the kernel named to attach for.
+  const plain = identityFor("s-plain");
+  commitLineageStart(sink, { identity: plain, env: {} });
+  assert.equal(attachTerminal(sink, { identity: plain, uid: 1001, sandbox_id, rows: 40, cols: 120 }).reason, "owner_not_kernel_named");
+
+  const db = b.db();
+  const rows = db
+    .prepare("SELECT event, data FROM events WHERE event LIKE 'axis.terminal.%' ORDER BY id")
+    .all()
+    .map((r) => ({ ...JSON.parse(r.data), event: r.event }));
+  assert.deepEqual(rows.map((r) => r.event), ["axis.terminal.attach", "axis.terminal.attach", "axis.terminal.detach"]);
+  assert.deepEqual([rows[0].uid, rows[0].lease_id, rows[0].sandbox_id, rows[0].size], [1001, root, sandbox_id, { rows: 40, cols: 120 }]);
+  assert.deepEqual([rows[2].bytes_out, rows[2].bytes_in, rows[2].dropped, rows[2].reason], [3876, 6, { csi_query: 2 }, "client_left"]);
   db.close();
 });
 

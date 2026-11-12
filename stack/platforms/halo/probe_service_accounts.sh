@@ -106,13 +106,16 @@ expect_group(){ local g="$1" want; want="$(printf '%s\n' "${@:2}" | sort | tr '\
 expect_group gas-helper-socket gas gas-sandbox
 expect_group gas-broker-gateway gas gas-broker
 expect_group gas-broker-helper gas-broker gas-sandbox
-if [ -e /etc/systemd/system/gas-cred.service ]; then
+CRED_UNIT=/etc/systemd/system/gas-cred.service
+cred_sets(){ [ -e "$CRED_UNIT" ] && grep -q "^Environment=$1=" "$CRED_UNIT"; }
+if [ -e "$CRED_UNIT" ]; then
   expect_group gas-broker-proxy gas-broker gas-cred
   expect_group gas-ticket-socket gas gas-cred
 else
   expect_group gas-broker-proxy gas-broker
 fi
 expect_group gas-session gas "$(id -un)"
+! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
 in_group=0
 for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket; do
   if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi
@@ -135,10 +138,12 @@ kvm_group="$(stat -c %G /dev/kvm 2>/dev/null)"
 if [ -n "$kvm_group" ] && id -nG gas | tr ' ' '\n' | grep -qx "$kvm_group"; then bad "gas is in $kvm_group and can open /dev/kvm"
 else ok "gas, the gateway's account, cannot open /dev/kvm"; fi
 
-if [ -e /etc/systemd/system/gas-cred.service ]; then
+if [ -e "$CRED_UNIT" ]; then
   echo "== credential proxy =="
-  key="$(stat -c '%U %a' /etc/gas/github-app.pem 2>/dev/null)"
-  [ "$key" = "gas-cred 600" ] && ok "the App key is gas-cred's alone (0600)" || bad "the App key is ${key:-missing}"
+  if cred_sets GITHUB_APP_PRIVATE_KEY_FILE; then
+    key="$(stat -c '%U %a' /etc/gas/github-app.pem 2>/dev/null)"
+    [ "$key" = "gas-cred 600" ] && ok "the App key is gas-cred's alone (0600)" || bad "the App key is ${key:-missing}"
+  fi
   if id -nG gas 2>/dev/null | tr ' ' '\n' | grep -qx gas-cred; then bad "gas is in group gas-cred"
   else ok "gas, the gateway's account, is not in group gas-cred"; fi
   sock="$(stat -c '%U %G %a' /run/gas-cred/ticket.sock 2>/dev/null)"
@@ -150,10 +155,23 @@ if [ -e /etc/systemd/system/gas-cred.service ]; then
       || bad "the credential proxy runs as $(ps -o user= -p "$proxy_pid")"
   elif systemctl is-active --quiet gas-cred.service; then ok "gas-cred.service runs (its process is hidden from $(id -un))"
   else bad "gas-cred.service is not running"; fi
-  cred_port="$(sed -n 's/^CREDENTIAL_PROXY_PORT=//p' /etc/gas/credential-proxy.env 2>/dev/null)"
-  code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' -u tkt_probe:x \
-    "http://127.0.0.1:${cred_port:-13410}/tls/github.com/probe/probe.git/info/refs?service=git-receive-pack")"
-  [ "$code" = 401 ] && ok "the git hop refuses a made-up ticket" || bad "the git hop answered a made-up ticket with ${code:-nothing}"
+  if cred_sets GITHUB_APP_PRIVATE_KEY_FILE; then
+    cred_port="$(sed -n 's/^CREDENTIAL_PROXY_PORT=//p' /etc/gas/credential-proxy.env 2>/dev/null)"
+    code="$(curl -s -m 3 -o /dev/null -w '%{http_code}' -u tkt_probe:x \
+      "http://127.0.0.1:${cred_port:-13410}/tls/github.com/probe/probe.git/info/refs?service=git-receive-pack")"
+    [ "$code" = 401 ] && ok "the git hop refuses a made-up ticket" || bad "the git hop answered a made-up ticket with ${code:-nothing}"
+  fi
+  if cred_sets CREDENTIAL_SIGNIN_SOCK; then
+    sock="$(stat -c '%U %G %a' /run/gas-cred/signin.sock 2>/dev/null)"
+    [ "$sock" = "gas-cred gas-signin 660" ] && ok "the sign-in socket is gas-cred's, open to group gas-signin" || bad "the sign-in socket is ${sock:-missing}"
+    store="$(stat -c '%U %a' /var/lib/gas-cred 2>/dev/null)"
+    [ "$store" = "gas-cred 700" ] && ok "people's tokens are gas-cred's alone (/var/lib/gas-cred, 0700)" || bad "/var/lib/gas-cred is ${store:-missing}"
+    denied "cannot read people's tokens" cat /var/lib/gas-cred/person-tokens.json
+    # --status signs nothing in: it shows what the uid the kernel names for this caller is signed in to.
+    seen="$(/opt/gas/bin/node /opt/gas/stack/scripts/gas_signin.mjs --status 2>/dev/null | head -1)"
+    [ "$seen" = "uid $(id -u):" ] && ok "the sign-in socket names this caller uid $(id -u), from the kernel" \
+      || bad "the sign-in socket answered '${seen:-nothing}', not uid $(id -u)"
+  fi
 fi
 
 echo "== session door =="

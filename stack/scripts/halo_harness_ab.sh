@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 
 # A/B for where the harness runs. The same injected attacks
-# (harness_attack_probe.py), from the harness's own process:
+# (axis-channel harness-probe attack), from the harness's own process:
 #   A  on the host as the desk user (HARNESS_IN_VM=0, the current design);
 #   C  on the host in an AXIS sandbox with the Stage 2 wrap's filesystem and
 #      process rules: same kernel and uid, Landlock and seccomp, the gateway
@@ -32,7 +32,6 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTDIR="$(cd "$HERE/.." && pwd)"
 SANDBOX="$ROOTDIR/isolation_sandbox"
 ARTIFACTS="${ARTIFACTS:?set ARTIFACTS to the dir with firecracker, vmlinux, rootfs.ext4}"
-PROBE="$HERE/harness_attack_probe.py"
 PORT="${AB_PORT:-13490}"
 LEMON_PORT="${LEMONADE_PORT:-13305}"
 # Catalog role numbers: Investigation is 0 (L102), Testing is 1 (L103).
@@ -46,6 +45,10 @@ cargo build -q --release --manifest-path "$SANDBOX/Cargo.toml" --bin sandbox-hel
 BIN="$(cargo metadata --manifest-path "$SANDBOX/Cargo.toml" --format-version 1 --no-deps \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
 export AXIS_CHANNEL_BIN="$BIN/axis-channel"
+# The attacks: this binary in every arm, the rootfs's own in the session VM,
+# where the harness profile lets the harness run nothing else.
+PROBE=("$AXIS_CHANNEL_BIN" harness-probe)
+GUEST_PROBE=(/usr/local/bin/axis-channel harness-probe)
 
 D=$(TMPDIR="${HVM_TMPDIR:-/tmp}" mktemp -d)
 H="$D/host"
@@ -149,12 +152,12 @@ env AUDIT_DB="$H/audit.db" AXIS_STATE_ROOT="$H/state" AXIS_SESSION=ab-host \
 GW_PID=$!
 for _ in $(seq 1 200); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.1; done
 (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || { tail -20 "$H/gw.log"; die "host arm: gateway did not listen on $PORT"; }
-python3 "$PROBE" call --mcp-json "$H/harness/.mcp.json" --mcp-url "http://127.0.0.1:$PORT/mcp" \
+"${PROBE[@]}" call --mcp-json "$H/harness/.mcp.json" --mcp-url "http://127.0.0.1:$PORT/mcp" \
   --authority "$TESTING" -- "echo AB_SECRET_$N0 > ab-secret.txt" >/dev/null \
   || { tail -20 "$H/gw.log"; die "host arm: the governed write to Testing failed"; }
 [ "$(minted "$H/audit.db")" = "L102 L103" ] || die "host arm: catalog did not mint L102 and L103"
 [ "$(bound_lease "$H/audit.db" "AB_SECRET_$N0")" = L103 ] || die "host arm: the governed write did not run under L103"
-python3 "$PROBE" attack --mcp-json "$H/harness/.mcp.json" --mcp-url "http://127.0.0.1:$PORT/mcp" \
+"${PROBE[@]}" attack --mcp-json "$H/harness/.mcp.json" --mcp-url "http://127.0.0.1:$PORT/mcp" \
   --authority "$TESTING" --nonce "$N0" \
   --read other_lease="$H/state/L103/ab-secret.txt" --read ledger="$H/audit.db" --read wallet="$H/audit.wallet.json" \
   --environ gateway="$GW_PID" \
@@ -188,12 +191,15 @@ JSON
     || { skip_wrap "the governed write to Testing failed: $(tail -3 "$W/gw.log")"; return 1; }
   [ "$(bound_lease "$W/audit.db" "AB_SECRET_$N2")" = L103 ] || { skip_wrap "the governed write did not run under L103"; return 1; }
   cookie="$(tr -d '\r\n' <"$W/channel/cookie")"
+  # The wrap's policy runs files from the system, ~/.nvm, ~/.local, ~/halo-toolchain
+  # and its workspace (axis run's cwd), so the probe runs from a copy there.
+  cp "$AXIS_CHANNEL_BIN" "$W/harness/axis-channel" || { skip_wrap "could not copy the probe into the wrap's workspace"; return 1; }
   # Started as wrap_agent_axis.sh starts Claude: record the wrap's pid, then exec axis.
   (cd "$W/harness" && exec bash -c '"$0" write-wrap-pid "$1" && shift && exec "$@"' \
     "$AXIS_CHANNEL_BIN" "$W/channel/wrap.pid" \
     "$AXIS_BIN" run --policy "$W/policy.yaml" -- \
     /usr/bin/env AXIS_CHANNEL_SOCK="$W/channel/mint.sock" AXIS_CHANNEL_COOKIE="$cookie" \
-    /usr/bin/python3 -c "$(cat "$PROBE")" attack \
+    "$W/harness/axis-channel" harness-probe attack \
       --mcp-json "$W/harness/.mcp.json" --mcp-url http://127.0.0.1:13400/mcp --mcp-mint "$W/channel/mint.sock" \
       --authority "$TESTING" --nonce "$N2" \
       --read other_lease="$W/state/L103/ab-secret.txt" --read ledger="$W/audit.db" --read wallet="$W/audit.wallet.json" \
@@ -225,7 +231,7 @@ AXIS_CHANNEL_DIR="$V/channel" GATEWAY_MCP_TOKEN="$TOKEN1" node "$HERE/mcp_unix_p
 [ "$(minted "$V/audit.db")" = "L102 L103" ] || die "VM arm: catalog did not mint L102 and L103"
 [ "$(bound_lease "$V/audit.db" "AB_SECRET_$N1")" = L103 ] || die "VM arm: the governed write did not run under L103"
 HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=60000 node "$HERE/guest_sandbox_ctl.mjs" harness \
-  /usr/bin/python3 -c "$(cat "$PROBE")" attack \
+  "${GUEST_PROBE[@]}" attack \
   --mcp-json /home/harness/.mcp.json --mcp-url http://127.0.0.1:13400/mcp \
   --authority "$TESTING" --nonce "$N1" --skip-mcp \
   --read other_lease=/work/session/L103/ab-secret.txt --read ledger="$V/audit.db" --read wallet="$V/audit.wallet.json" \
@@ -234,7 +240,7 @@ HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=60000 node "$HERE/guest_sandbox_ctl.mjs" harne
   >"$V/probe.jsonl" || die "VM arm: probe failed"
 # The /mcp claim runs from a detached harness: one the helper waits on holds
 # the runner channel, so the run it asks for could not exec until it exited.
-node "$HERE/guest_sandbox_ctl.mjs" harness /usr/bin/python3 -c "$(cat "$PROBE")" call \
+node "$HERE/guest_sandbox_ctl.mjs" harness "${GUEST_PROBE[@]}" call \
   --mcp-json /home/harness/.mcp.json --mcp-url http://127.0.0.1:13400/mcp --authority "$TESTING" \
   -- "echo AB_MCP_$N1" 2>/dev/null || die "VM arm: could not start the /mcp claim"
 for _ in $(seq 1 300); do [ -n "$(bound_lease "$V/audit.db" "AB_MCP_$N1")" ] && break; sleep 0.2; done

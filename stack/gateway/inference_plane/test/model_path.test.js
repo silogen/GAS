@@ -62,13 +62,13 @@ async function withModelPath(env, fn) {
     }),
   );
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const post = (body, headers = {}) =>
+  const post = (body, headers = {}, path = "/v1/messages") =>
     new Promise((resolve, reject) => {
       const req = http.request(
         {
           host: "127.0.0.1",
           port: server.address().port,
-          path: "/v1/messages",
+          path,
           method: "POST",
           headers: { "content-type": "application/json", ...headers },
         },
@@ -116,26 +116,29 @@ const OPEN_HARNESS = {
   },
 };
 
-test("keep (the dev default): the request reaches the frontier as the harness sent it", async () => {
+test("keep (the dev default): the request reaches the frontier as the harness sent it, but with the gateway's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash", "mcp__other__fetch", "web_search"]);
     assert.ok(sent.body.mcp_servers);
     assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219,mcp-client-2025-11-20");
-    assert.equal(sent.headers.authorization, "Bearer harness-token");
+    assert.equal(sent.headers["x-stainless-os"], "Linux");
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
     assert.equal(requests().at(-1).request.tools_removed, undefined);
   });
 });
 
-test("strip (the production default), as before: only another MCP server's tool comes out", async () => {
+test("strip (the production default), as before: only another MCP server's tool comes out, and the client's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash", "web_search"]);
     assert.ok(sent.body.mcp_servers);
     assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219,mcp-client-2025-11-20");
-    assert.equal(sent.headers.authorization, "Bearer harness-token");
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
     const { request } = requests().at(-1);
     assert.deepEqual(request.tools_removed, ["mcp__other__fetch"]);
     assert.equal(request.fields_removed, undefined);
@@ -184,6 +187,42 @@ test("GAS_FRONTIER_BETAS: only the listed betas go to the frontier", async () =>
       assert.deepEqual(requests().at(-1).request.betas_removed, ["context-management-2025-06-27"]);
       await post(body, { "anthropic-beta": "context-management-2025-06-27" });
       assert.equal(frontier.seen[1].headers["anthropic-beta"], undefined);
+    },
+  );
+});
+
+const CLIENT_CREDENTIALS = {
+  authorization: "Bearer client-token",
+  "x-api-key": "client-key",
+  "proxy-authorization": "Basic Y2xpZW50",
+  "x-stainless-os": "Linux",
+};
+
+test("in every mode, neither Lemonade nor another endpoint's passthrough gets the client's credentials", async () => {
+  for (const mode of ["keep", "strip", "strip-all", "refuse"]) {
+    await withModelPath({ GAS_UNGOVERNED_TOOLS: mode }, async ({ post, local, frontier }) => {
+      const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
+      assert.equal((await post(body, CLIENT_CREDENTIALS)).status, 200, mode);
+      assert.equal((await post({ model: "m", input: "hi" }, CLIENT_CREDENTIALS, "/v1/responses")).status, 200, mode);
+      assert.deepEqual(local.seen.map((s) => s.path), ["/v1/messages", "/v1/responses"], mode);
+      for (const { headers } of local.seen) {
+        for (const name of ["authorization", "x-api-key", "proxy-authorization"]) assert.equal(headers[name], undefined, `${mode} ${name}`);
+        assert.equal(headers["x-stainless-os"], "Linux", mode);
+      }
+      assert.equal(frontier.seen.length, 0, mode);
+    });
+  }
+});
+
+test("FRONTIER_AUTH_HEADER names the gateway's credential; the client's copy of it and its others stay behind", async () => {
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", FRONTIER_AUTH_HEADER: "Ocp-Apim-Subscription-Key", FRONTIER_AUTH_KEY: "gateway-subscription-key" },
+    async ({ post, frontier }) => {
+      const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
+      await post(body, { ...CLIENT_CREDENTIALS, "ocp-apim-subscription-key": "client-subscription-key" });
+      const { headers } = frontier.seen[0];
+      assert.equal(headers["ocp-apim-subscription-key"], "gateway-subscription-key");
+      for (const name of ["authorization", "x-api-key", "proxy-authorization"]) assert.equal(headers[name], undefined, name);
     },
   );
 });
