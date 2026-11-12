@@ -222,9 +222,8 @@ if [ "$MODE" = upgrade ]; then
   installed TPM_HANDLE "$(env_last "$OLD_BROKER" LEDGER_TPM_HANDLE)"
   installed GW_PORT "$(env_last "$OLD_GW" GATEWAY_PORT)"
   old_dc="$(env_last "$OLD_GW" DEFENSECLAW_URL)"
-  if [ -n "$DC_TOOLS" ]; then installed NO_DC 0
-  elif [ -n "$old_dc" ]; then installed NO_DC 0; installed DC_API_PORT "${old_dc##*:}"
-  else installed NO_DC 1; fi
+  [ -z "$old_dc" ] || installed DC_API_PORT "${old_dc##*:}"
+  if [ -n "$DC_TOOLS" ] || [ -n "$old_dc" ]; then installed NO_DC 0; else installed NO_DC 1; fi
   if [ "$(env_last "$OLD_GW" GAS_PROFILE)" = production ]; then installed PROFILE production; else installed PROFILE dev; fi
   if [ "${#APPROVERS[@]}" -eq 0 ] && [ -n "$(env_last "$OLD_GW" APPROVER_GATEWAY_SOCKET)" ]; then
     for u in $(getent group gas-approvers | cut -d: -f4 | tr ',' ' '); do
@@ -481,7 +480,7 @@ if [ "$PROFILE" = production ]; then
   gateway_env "$catalog_check" "$check/defenseclaw.token" "$servers_check" > "$check/gateway.env"
   if ! reasons="$("$NODE" "$STACK/scripts/production_env_check.mjs" "$check/gateway.env")"; then
     rm -rf "$check"
-    die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev"
+    die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev$([ "${#KEPT[@]}" -eq 0 ] || echo ". A setting kept from $OLD_GW ($(keys_of "${KEPT[@]}")) changes with --env KEY=VALUE, or goes with --unset KEY")"
   fi
   rm -rf "$check"
 fi
