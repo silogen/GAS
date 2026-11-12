@@ -179,7 +179,8 @@ fi
 say "claude $(claude --version)"
 
 # --- Go, Rust, AXIS, npm deps, unit tests, AXIS smoke ---------------------------
-( cd "$ROOT/stack" && bash "$HALO_DIR/setup.sh" )
+( cd "$ROOT/stack" && bash "$HALO_DIR/setup.sh" ) \
+  || { echo "FATAL: setup.sh (Go, Rust, AXIS, npm deps, unit tests, AXIS smoke) failed; see above" >&2; exit 1; }
 
 # --- optional components --------------------------------------------------------
 skipped=() failed=()
