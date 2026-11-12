@@ -18,6 +18,7 @@ import net from "node:net";
 import Database from "better-sqlite3";
 
 import { createUnifiedGateway } from "./unified_server.js";
+import { askSessionDoor, holdLine } from "./session_door.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
@@ -40,7 +41,7 @@ async function waitFor(pred, ms = 2000) {
 
 async function withApprover(
   fn,
-  { timeoutS = 30, env: extraEnv = {}, approverOpts = {}, prepare = null } = {},
+  { timeoutS = 30, env: extraEnv = {}, approverOpts = {}, prepare = null, gwOpts = {} } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "approver-"));
   const prepared = prepare ? await prepare(dir) : {};
@@ -66,7 +67,7 @@ async function withApprover(
     ...extraEnv,
     ...prepared,
   };
-  const gw = createUnifiedGateway({ env, exec: okExec });
+  const gw = createUnifiedGateway({ env, exec: okExec, ...gwOpts });
   const admin = (msg) => requestOnce(sockets.admin, { approver: "bob", ...msg });
   const approvalRows = () => {
     const db = new Database(env.AUDIT_DB, { readonly: true });
@@ -367,6 +368,55 @@ test("an edit the held lease denies waits for the approver too; approved, it run
     assert.equal(out.event.envelope, "WriteCapable");
     assert.equal(calls.length, 2);
   });
+});
+
+test("the session's user sees the hold at the session door, not through the model: pending, the call waiting, who approved it, and gone with the next turn", async () => {
+  const doorAt =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\gas-test-door-${randomUUID().slice(0, 8)}`
+      : join(tmpdir(), `gas-door-${randomUUID().slice(0, 8)}.sock`);
+  const sessionDoor = {
+    readPeer: () => ({ uid: 1001, gid: 1001, pid: 4242 }),
+    lookupAccount: (uid) => (uid === 1001 ? { name: "alice", uid } : null),
+  };
+  await withApprover(
+    async ({ gw, approver, admin }) => {
+      await gw.door.listen();
+      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+      const held = async () => (await askSessionDoor(gw.door.path)).body.held ?? null;
+      assert.equal(await held(), null);
+
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await waitFor(() => approver.pending.size === 1);
+      const pending = await held();
+      assert.deepEqual(
+        [pending.state, pending.envelope, pending.category, pending.waiting, pending.decided_by],
+        ["pending", "WriteCapable", "Remediation", 0, null],
+      );
+      assert.match(pending.note, /held for approval/);
+      assert.match(holdLine(pending), /^turn \d+ asks for WriteCapable \(Remediation\): held for approval since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+
+      const { exec, calls } = deniedThenOk();
+      const run = gw.runTool("touch notes.md", exec);
+      await waitFor(() => calls.length === 1);
+      let waiting = await held();
+      for (let i = 0; i < 100 && waiting.waiting !== 1; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+        waiting = await held();
+      }
+      assert.match(holdLine(waiting), /; 1 call waiting for the decision$/);
+
+      await admin({ op: "approve", approval_id: pending.approval_id });
+      await run;
+      const approved = await held();
+      assert.deepEqual([approved.state, approved.decided_by, approved.waiting, approved.note], ["approved", "bob", 0, null]);
+      assert.match(holdLine(approved), /^turn \d+: WriteCapable \(Remediation\) approved by bob at \S+Z$/);
+
+      await gw.classifyRequest(newTurn("run the tests"));
+      assert.equal(await held(), null, "a turn that asks for something else does not carry it");
+    },
+    { env: { GATEWAY_SESSION_DOOR: doorAt, GAS_LAYOUT: "user" }, gwOpts: { sessionDoor } },
+  );
 });
 
 test("a denied write that waited is told the approver denied it, not to wait", async () => {

@@ -363,6 +363,10 @@ export function createUnifiedGateway({
   const superseded = new Map();
   // The current held turn's approval: its id, held lease and decision (waitOnHold).
   let holdDecision = null;
+  // The current turn's hold once approved, for its user at the session door
+  // (holdView): what was approved, by whom and when.
+  let approvedHold = null;
+  let holdWaiting = 0;
   const holdWaitMs = Math.max(0, Number(env.GAS_HOLD_WAIT_S ?? 120) || 0) * 1000;
   // The last approved turn's grant (carryTo): its approval, turn, envelope,
   // category, egress, the lease it minted, and when.
@@ -576,6 +580,7 @@ export function createUnifiedGateway({
     }
     if (identity.turnLeaseId) endTurn(turn);
     identity.held = null;
+    approvedHold = null;
     const r = mintTurnChild({
       sink,
       identity,
@@ -672,6 +677,7 @@ export function createUnifiedGateway({
   // What the turn's calls tell the model while it is held (identity.held,
   // tool_plane/run_handler.js describeHold) and session_info shows.
   function holdTurn(turn, cls, state, approvalId = null) {
+    approvedHold = null;
     identity.held = {
       turn,
       envelope: cls.envelope,
@@ -679,6 +685,27 @@ export function createUnifiedGateway({
       state,
       since: Date.now() / 1000,
       approval_id: approvalId,
+    };
+  }
+
+  // The current turn's hold as its user sees it at the session door, without
+  // the model: unresolved, as the model is told it, with the calls waiting
+  // for the decision; approved, until a turn that does not carry it.
+  function holdView() {
+    const h = identity.held ?? approvedHold;
+    if (!h) return null;
+    const iso = (s) => (Number.isFinite(s) ? new Date(Math.floor(s) * 1000).toISOString().replace(".000Z", "Z") : null);
+    return {
+      turn: h.turn,
+      envelope: h.envelope,
+      category: h.category ?? null,
+      state: h.state,
+      approval_id: h.approval_id ?? null,
+      since: iso(h.since),
+      decided_by: h.decided_by ?? null,
+      decided_at: iso(h.decided_at),
+      waiting: h.state === "pending" ? holdWaiting : 0,
+      note: identity.held ? describeHold(identity.held) : null,
     };
   }
 
@@ -736,13 +763,16 @@ export function createUnifiedGateway({
     if (out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
     const before = describeHold(identity.held);
     let timer;
+    holdWaiting += 1;
     const outcome = await Promise.race([
       hold.settled,
       new Promise((r) => {
         timer = setTimeout(() => r("waiting"), holdWaitMs);
         timer.unref?.();
       }),
-    ]);
+    ]).finally(() => {
+      holdWaiting -= 1;
+    });
     clearTimeout(timer);
     if (outcome === "approved") return rerun();
     const after = identity.held?.approval_id === hold.approval_id ? describeHold(identity.held) : null;
@@ -796,8 +826,13 @@ export function createUnifiedGateway({
       }
     }
     if (identity.held?.approval_id === approval.approval_id) {
-      if (outcome === "approved") identity.held = null;
-      else identity.held.state = outcome;
+      const decided = { decided_by: d.approver ?? null, decided_at: d.decided_at ?? Date.now() / 1000 };
+      if (outcome === "approved") {
+        approvedHold = { ...identity.held, ...decided, state: "approved" };
+        identity.held = null;
+      } else {
+        Object.assign(identity.held, decided, { state: outcome });
+      }
     }
     emitApproval("decided", {
       approval_id: approval.approval_id,
@@ -878,6 +913,7 @@ export function createUnifiedGateway({
     identity.turnLeaseId = null;
     grant = null;
     holdDecision = null;
+    approvedHold = null;
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
     emitApproval("stop", {
       approver: msg.approver ?? null,
@@ -1204,6 +1240,7 @@ export function createUnifiedGateway({
         : null,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
+      hold: holdView,
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
     });
   }

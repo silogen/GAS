@@ -54,6 +54,14 @@
 // does not offer, because its user has not signed in to them, and what they
 // run on the host to sign in.
 //
+// Both answers also carry `held` while the current turn is held for an
+// approver, or was approved and is still the current turn: { turn, envelope,
+// category, state (pending, approved, denied, expired, no_approver, stale,
+// epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
+// waiting (calls waiting for the decision), note (what the model is told) }.
+// So the session's user sees the hold without the model; holdLine words it
+// (scripts/session_door.mjs status | watch).
+//
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may reach the door; the kernel's uid is who they are.
 //
@@ -86,6 +94,28 @@ export const DOOR_REFUSALS = Object.freeze([
   "user_mismatch",
   "session_belongs_to_another_user",
 ]);
+
+/** A session's `held` in one line, for its user. */
+export function holdLine(held) {
+  if (!held) return "no turn is held for approval";
+  const what = `${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  const by = `${held.decided_by ? ` by ${held.decided_by}` : ""}${held.decided_at ? ` at ${held.decided_at}` : ""}`;
+  switch (held.state) {
+    case "pending": {
+      const n = held.waiting || 0;
+      const waiting = n ? `; ${n} call${n === 1 ? "" : "s"} waiting for the decision` : "";
+      return `turn ${held.turn} asks for ${what}: held for approval${held.since ? ` since ${held.since}` : ""}${waiting}`;
+    }
+    case "approved":
+      return `turn ${held.turn}: ${what} approved${by}`;
+    case "denied":
+      return `turn ${held.turn}: ${what} denied${by}: the turn stays ReadOnly`;
+    case "no_approver":
+      return `turn ${held.turn} asks for ${what}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+    default:
+      return `turn ${held.turn}: ${what} not approved (${held.state})${by}: the turn stays ReadOnly`;
+  }
+}
 
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
@@ -264,6 +294,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *     Promise<{ ok: false, error: string }|{ ok: true, run: (socket: unknown, head: Buffer) => Promise<void> }> }|null,
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
+ *   hold?: () => object|null, // the current turn's hold, for `held`
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -280,6 +311,7 @@ export function createSessionDoor({
   terminal = null,
   record = () => {},
   signinRequired = () => [],
+  hold = () => null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -307,6 +339,7 @@ export function createSessionDoor({
 
   function sessionView() {
     const signin = signinRequired();
+    const held = hold();
     return {
       session: identity.session,
       user: identity.user,
@@ -316,6 +349,7 @@ export function createSessionDoor({
       campaign_id: identity.lineageBound ? identity.lineage.campaign_id ?? null : null,
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
       ...(signin.length ? { signin_required: signin } : {}),
+      ...(held ? { held } : {}),
     };
   }
 

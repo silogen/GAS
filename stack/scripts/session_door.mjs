@@ -9,6 +9,13 @@
 //
 //   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--interactive] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
+//   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
+//   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
+//
+// status and watch show the hold as the gateway keeps it, not as the model
+// tells it: what the turn asked for, since when, how many calls wait for the
+// decision, and who approved or denied it. watch asks every S seconds
+// (default 1) and exits 0 once the gateway is gone.
 //
 // show prints the session's state only to the account that started it; anyone
 // else learns only that it started.
@@ -25,7 +32,7 @@
 // without work (the reason on stderr); 2 when the door cannot be reached. With
 // --interactive, as gas_terminal.mjs does once attached.
 
-import { askSessionDoor, openDoorTerminal } from "../gateway/session_door.js";
+import { askSessionDoor, holdLine, openDoorTerminal } from "../gateway/session_door.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { runTerminal, sizeNow } from "./terminal_client.mjs";
 
@@ -38,17 +45,59 @@ const door = (valueOf("--door") ?? process.env.GATEWAY_SESSION_DOOR ?? "").trim(
 const newWork = rest.includes("--new-work");
 const resume = valueOf("--resume");
 const interactive = rest.includes("--interactive");
+const interval = Number(valueOf("--interval") ?? 1);
 if (
-  (cmd !== "start" && cmd !== "show") ||
+  !["start", "show", "status", "watch"].includes(cmd) ||
   !door ||
   ((newWork || resume !== null || interactive) && cmd !== "start") ||
   (newWork && resume !== null) ||
-  resume === ""
+  resume === "" ||
+  !(interval > 0)
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--interactive] [--door PATH] | show [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--interactive] [--door PATH] | show [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
+}
+
+const lineOf = (answer) =>
+  answer.status !== 200
+    ? `refused: ${answer.body?.error ?? `HTTP ${answer.status}`}`
+    : answer.body?.started
+      ? holdLine(answer.body.held)
+      : "the session has not started";
+
+if (cmd === "status") {
+  try {
+    const answer = await askSessionDoor(door, { timeoutMs: 10_000 });
+    console.log(lineOf(answer));
+    process.exit(answer.status === 200 ? 0 : 1);
+  } catch (e) {
+    console.error(`[session-door] ${door}: ${e.message || e}`);
+    process.exit(2);
+  }
+}
+
+if (cmd === "watch") {
+  let last = null;
+  let seen = false;
+  for (;;) {
+    let line;
+    try {
+      line = lineOf(await askSessionDoor(door, { timeoutMs: 10_000 }));
+      seen = true;
+    } catch (e) {
+      if (seen) {
+        console.log(`${new Date().toISOString().slice(11, 19)} the gateway is gone`);
+        process.exit(0);
+      }
+      console.error(`[session-door] ${door}: ${e.message || e}`);
+      process.exit(2);
+    }
+    if (line !== last) console.log(`${new Date().toISOString().slice(11, 19)} ${line}`);
+    last = line;
+    await new Promise((r) => setTimeout(r, interval * 1000));
+  }
 }
 
 let answer;
