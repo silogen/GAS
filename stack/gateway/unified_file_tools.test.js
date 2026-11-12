@@ -99,14 +99,14 @@ async function withGateway(extraEnv, fn, { exec = okExec, approvals = undefined 
 
 const text = (res) => res.content.map((b) => b.text).join("");
 
-test("on by default; GAS_FILE_TOOLS=off: /mcp offers run and session_info, and no file tool", async () => {
+test("on by default; GAS_FILE_TOOLS=off: /mcp offers run, session_info and the shipped catalog's web_fetch, and no file tool", async () => {
   await withGateway({ GAS_FILE_TOOLS: undefined }, async ({ gw }) => {
     assert.equal(gw.cfg.fileTools, true);
   });
   await withGateway({ GAS_FILE_TOOLS: "off" }, async ({ gw, mcp }) => {
     assert.equal(gw.cfg.fileTools, false);
     const names = (await (await mcp()).listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["run", "session_info"]);
+    assert.deepEqual(names, ["run", "session_info", "web_fetch"]);
   });
   assert.throws(
     () => createUnifiedGateway({ env: { AXIS_SESSION: "x", GAS_POLICY_ENGINES: "none", GAS_FILE_TOOLS: "maybe" } }),
@@ -117,7 +117,7 @@ test("on by default; GAS_FILE_TOOLS=off: /mcp offers run and session_info, and n
 test("/mcp offers read, write, edit, glob and grep beside run", async () => {
   await withGateway({}, async ({ mcp }) => {
     const tools = (await (await mcp()).listTools()).tools;
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
     const read = tools.find((t) => t.name === "read");
     assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ["authority", "file_path", "limit", "offset"]);
     assert.deepEqual(read.inputSchema.required, ["file_path"]);
