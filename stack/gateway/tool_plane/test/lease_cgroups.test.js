@@ -179,10 +179,16 @@ test("release says whether the lease's cgroup emptied, once for every caller; qu
     assert.equal(cgroups.idle("../escape"), false);
 
     // Its files stay, as a cgroup whose processes outlive the kill does.
+    populated("L1", 1);
     const stuck = cgroups.release("L1");
     assert.equal(await cgroups.quiet("L1"), false);
     assert.equal(await stuck, false);
     assert.equal(await cgroups.release("L1"), false);
+    // The processes end after the release gave up: quiet follows the cgroup,
+    // not the release's first answer, or the work could never run again.
+    populated("L1", 0);
+    assert.equal(await cgroups.quiet("L1"), true);
+    assert.equal(await cgroups.release("L1"), false, "a release still says what it found");
 
     cgroups.procsFor("L2", SET);
     for (const f of readdirSync(join(root, "lease-L2"))) rmSync(join(root, "lease-L2", f));

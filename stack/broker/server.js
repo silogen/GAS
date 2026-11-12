@@ -189,6 +189,7 @@ export async function startBroker({
         trace: args.trace && typeof args.trace === "object" ? { trace_id: args.trace.trace_id ?? null } : null,
         policyWouldDeny: args.policyWouldDeny === true,
         guardUnavailable: args.guardUnavailable === true,
+        workspaceNotSeeded: str(args.workspaceNotSeeded),
         requireApproval: args.requireApproval === true,
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),

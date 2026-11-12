@@ -177,12 +177,16 @@ export class LeaseCgroups {
     return this.#released.get(id);
   }
 
-  /** Whether `leaseId`'s commands have ended, without ending them: the
-   *  answer of its release once one started, else whether it is idle. */
-  quiet(leaseId) {
+  /** Whether `leaseId`'s commands have ended, without ending them: once a
+   *  release started, its answer or, when that was no, whether the cgroup is
+   *  idle now. Processes that outlived the release's wait end later, and a
+   *  no that stayed would refuse every later turn of the work. */
+  async quiet(leaseId) {
     const id = safeLeaseId(leaseId);
-    if (!id) return Promise.resolve(false);
-    return this.#released.get(id) ?? Promise.resolve(this.idle(id));
+    if (!id) return false;
+    const released = this.#released.get(id);
+    if (!released) return this.idle(id);
+    return (await released) || this.idle(id);
   }
 
   async #remove(dir) {

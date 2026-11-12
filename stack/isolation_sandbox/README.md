@@ -430,7 +430,8 @@ command runs changes.
   Each lease release is an `axis.sandbox_release` ledger event.
 - **Behind the VM.** From a lease's first import until its directory comes
   back, `<state root>.in-sandbox/<lease_id>` says the host copy may lack what
-  the VM wrote; an approver stop, which discards it, removes it too. It
+  the VM wrote; an approver stop, which discards it, removes it too, and so
+  does a first import that fails, before any command has run. It
   outlives the VM and the gateway: a lease still marked after its VM is gone
   runs nothing (`sandbox_lost`) and seeds no later turn (`source_lost`; that
   turn's calls are blocked, `workspace_not_seeded`). To continue from the

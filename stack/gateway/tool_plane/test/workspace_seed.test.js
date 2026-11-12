@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { createWorkspaceSeeder, holdsNoWork, readHead, unseededReason, writeHead } from "../workspace_seed.js";
-import { SANDBOX_LOST } from "../session_sandbox.js";
+import { inSandboxDir, SANDBOX_LOST } from "../session_sandbox.js";
 
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "workspace-seed-"));
@@ -189,6 +189,62 @@ test("the head the sandbox ran is synced back before the copy; one that did not 
     assert.equal(busy.source_synced, null);
     assert.equal(readHead(t.stateRoot, root), "T4");
     assert.match(unseededReason(busy), /^source_busy: .*still running/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a head whose sandbox's files never came back stays the head after a restart, however its lease ended", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2", "T3"]) t.mint(id, root);
+    await t.seeder().ensure(t.call("T1"));
+    t.write("T1", "notes.txt", "only in the sandbox\n");
+    // The gateway that ran T1 retired it, its sync-back failed, and it died:
+    // the new seeder has no retired set, only the mark T1's sandbox left.
+    t.sink.applyLeaseCommand({ command_id: "retire:T1", op: LEASE_OP.revoke, lease_id: "T1" });
+    mkdirSync(inSandboxDir(t.stateRoot), { recursive: true });
+    writeFileSync(join(inSandboxDir(t.stateRoot), "T1"), "{}\n");
+
+    const lost = await t.seeder().ensure(t.call("T2"));
+    assert.equal(lost.refused, "source_lost");
+    assert.equal(holdsNoWork(join(t.stateRoot, "T2")), true);
+    assert.equal(readHead(t.stateRoot, root), "T1", "the head does not move to a lease with no files");
+    assert.match(unseededReason(lost), /^source_lost: .*AXIS_NEW_WORK/);
+
+    // Once an operator removes the mark, the host's copy is the work's latest.
+    rmSync(join(inSandboxDir(t.stateRoot), "T1"));
+    const refused = await t.seeder().ensure(t.call("T3"));
+    assert.equal(refused.refused, "source_not_active", "a revoked head with no mark is still not seeded from");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a seed that throws leaves its lease without the work's files, and nothing runs on it", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2", "T3"]) t.mint(id, root);
+    const executor = { settle: async () => ({ current: true, inSandbox: true }) };
+    const s = t.seeder(executor);
+    await s.ensure(t.call("T1"));
+    executor.settle = async () => {
+      throw new Error("settle exploded");
+    };
+
+    const refused = await s.ensure(t.call("T2"));
+    assert.equal(refused.refused, "copy_failed");
+    assert.match(refused.sync_error, /settle exploded/);
+    assert.match(unseededReason(refused), /^copy_failed: /);
+    assert.equal(readHead(t.stateRoot, root), "T1");
+    assert.deepEqual(t.records.at(-1), { lease_id: "T2", refused: "copy_failed", sync_error: "settle exploded" });
+
+    // An approval's replacement lease takes the same path.
+    const superseded = await s.supersede("T2", { lineage: { lease_id: "T3" } });
+    assert.equal(superseded.refused, "copy_failed");
+    assert.match(unseededReason(superseded), /^copy_failed: /);
   } finally {
     await t.cleanup();
   }

@@ -116,6 +116,7 @@ function refusedAdmit(args, { authorityStoreOk = false, crossLeaseState = false 
       auditRequired: auditRequired(env),
       policyWouldDeny: args?.policyWouldDeny === true || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable: args?.guardUnavailable === true,
+      workspaceNotSeeded: Boolean(args?.workspaceNotSeeded),
       requireApproval: args?.requireApproval === true || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       crossLeaseState,
       policyDigest: args?.policyDigest ?? null,

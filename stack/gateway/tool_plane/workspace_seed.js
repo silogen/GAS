@@ -29,9 +29,10 @@
 // sandbox is gone before it did, also across a gateway restart (source_lost,
 // from `<state root>.in-sandbox/`, session_sandbox.js), one on host AXIS whose
 // commands outlived its retirement (source_busy, lease_cgroups.js), and a copy
-// that failed all leave the head where it was, and every call on the lease
-// they did not seed is refused (workspace_not_seeded, `unseededReason`). The
-// next turn tries again; after source_lost that fails until an operator
+// or a seed that failed (copy_failed) all leave the head where it was, and
+// every call on the lease they did not seed is refused (workspace_not_seeded,
+// `unseededReason`). The next turn tries again; after source_lost that fails
+// until an operator
 // removes the head's in-sandbox mark, to continue from the host's copy (or one
 // recovered from the helper's export_root), or AXIS_NEW_WORK mints a new root,
 // whose work has no head.
@@ -52,6 +53,7 @@ import {
   closeSync,
   constants,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -66,7 +68,7 @@ import { join, resolve } from "node:path";
 
 import { LEASE_STATE } from "../../shared/lease_authority.js";
 import { safeLeaseId, workspacePath } from "../../shared/state_namespace.js";
-import { SANDBOX_LOST } from "./session_sandbox.js";
+import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 
 /** Top-level names of a lease directory that a seed never copies: a call
  *  cut short leaves AXIS's exclusive `.axis-tmp`, which would fail every
@@ -247,7 +249,29 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     if (!row) return "unknown_source";
     if (rootOf(get, head) !== root || (row.campaign_id && row.campaign_id !== root)) return "cross_work";
     if (row.state === LEASE_STATE.ACTIVE) return null;
-    return head !== root && retired.has(head) ? null : "source_not_active";
+    if (head !== root && retired.has(head)) return null;
+    // Retired by a gateway that is gone: its in-sandbox mark says whether its
+    // directory ever came back, which the retired set cannot after a restart.
+    return inSandbox(head) ? "source_lost" : "source_not_active";
+  }
+
+  /** A sandbox holds `leaseId`'s directory, which the host may lack. */
+  function inSandbox(leaseId) {
+    const id = safeLeaseId(leaseId);
+    return Boolean(id) && existsSync(join(inSandboxDir(stateRoot), id));
+  }
+
+  /** A seed that threw: the lease has not been given the work's files, so no
+   *  call runs on it, as after a copy that failed. */
+  function failed(identity, target, e) {
+    log(`workspace seed for ${target}: ${e.message}`);
+    const seedRecord = { lease_id: target, refused: "copy_failed", sync_error: e.message };
+    try {
+      record(identity, seedRecord);
+    } catch (recordError) {
+      log(`workspace seed record for ${target}: ${recordError.message}`);
+    }
+    return seedRecord;
   }
 
   async function seed(identity, target) {
@@ -324,10 +348,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         const before = seeded.get(leaseId) ?? Promise.resolve(null);
         seeded.set(
           target,
-          before.then(() => seed(identity, target)).catch((e) => {
-            log(`workspace seed for ${target}: ${e.message}`);
-            return null;
-          }),
+          before.then(() => seed(identity, target)).catch((e) => failed(identity, target, e)),
         );
       }
       return seeded.get(target);
@@ -339,10 +360,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (!seeded.has(target)) {
         seeded.set(
           target,
-          seed(identity, target).catch((e) => {
-            log(`workspace seed for ${target}: ${e.message}`);
-            return null;
-          }),
+          seed(identity, target).catch((e) => failed(identity, target, e)),
         );
       }
       return seeded.get(target);

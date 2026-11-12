@@ -17,6 +17,8 @@ import Database from "better-sqlite3";
 import { createUnifiedGateway } from "./unified_server.js";
 import { commitLineageStart } from "./tool_plane/broker.js";
 import { conversationsDir, readBinding } from "../shared/work_conversation.js";
+import { startBrokerProcess } from "../broker/test_support.js";
+import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 
 const newTurn = (text) => ({ messages: [{ role: "user", content: text }] });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -388,6 +390,98 @@ test("sandbox: after a gateway that ran the work dies, its next session does not
     await resumed?.close();
     await dead.close();
     for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox, with the broker: a turn whose previous turn did not sync back runs nothing", async (t) => {
+  const broker = await startBrokerProcess(t);
+  // The broker's ledger is the only one: the gateway has no AUDIT_DB of its own.
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock", GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    await gw.runTool("write notes.txt hello from turn 1");
+    helper.fail.sync = true;
+    await gw.classifyRequest(newTurn("run the tests"));
+    const refused = await gw.runTool("write other.txt from turn 2");
+    assert.deepEqual([refused.ran, refused.event.decision, refused.event.block_reason], [false, "block", "workspace_not_seeded"]);
+    assert.match(refused.mcpText, /: source_not_synced: .*another sha256.*command was not run/);
+    assert.equal(helper.calls.some((c) => c.op === "exec" && c.cwd === refused.event.lease_id), false, "nothing ran on turn 2's lease");
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a sync-back that failed and a gateway that died after it still leave the next session no stale lease to run on", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helpers = [emulatedHelper(f.env.AXIS_STATE_ROOT), emulatedHelper(f.env.AXIS_STATE_ROOT)];
+  const dead = createUnifiedGateway({ env: { ...f.env }, createSandbox: helpers[0].create });
+  let resumed = null;
+  try {
+    await dead.classifyRequest(newTurn("run the build"));
+    const t1 = (await dead.runTool("write notes.txt only in the sandbox")).event.lease_id;
+    const root = dead.identity.lineage.campaign_id;
+    const head = () => JSON.parse(readFileSync(join(`${f.env.AXIS_STATE_ROOT}.heads`, `${root}.json`), "utf8")).lease_id;
+    helpers[0].fail.sync = true;
+    await dead.classifyRequest(newTurn("run the tests"));
+    assert.equal((await dead.runTool("read notes.txt")).event.block_reason, "workspace_not_seeded");
+    assert.equal(head(), t1);
+    // No close: the process died with turn 1's files only in its sandbox.
+    resumed = createUnifiedGateway({
+      env: { ...f.env, AXIS_SESSION: "uni-work-2", AXIS_LEASE_ID: root },
+      createSandbox: helpers[1].create,
+    });
+    await resumed.classifyRequest(newTurn("run the tests again"));
+    const refused = await resumed.runTool("read notes.txt");
+    assert.deepEqual([refused.ran, refused.event.block_reason], [false, "workspace_not_seeded"]);
+    assert.match(refused.mcpText, /: source_lost: .*AXIS_NEW_WORK/);
+    assert.equal(helpers[1].calls.some((c) => c.op === "exec"), false);
+    assert.equal(head(), t1, "the head stays on the lease whose files are in the lost sandbox");
+    const seed = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual([seed.source_lease_id, seed.refused, seed.head_advanced], [t1, "source_lost", false]);
+  } finally {
+    await resumed?.close();
+    await dead.close();
+    for (const h of helpers) h.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a first import that fails is tried again on the lease's next call, not read as a lost sandbox", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  let failNext = true;
+  const create = async () => {
+    const sandbox = await helper.create();
+    const importPath = sandbox.importPath;
+    sandbox.importPath = async (path) => {
+      if (failNext && !path.endsWith("/inbox")) {
+        failNext = false;
+        throw new Error("pack failed: transient");
+      }
+      return importPath(path);
+    };
+    return sandbox;
+  };
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const first = await gw.runTool("write a.txt one");
+    assert.equal(first.result.code, 125, "the call whose import failed is refused by the sandbox");
+    assert.match(first.result.stderr, /pack failed: transient/);
+    const lease = first.event.lease_id;
+    assert.equal(existsSync(join(inSandboxDir(f.env.AXIS_STATE_ROOT), lease)), false, "no command ran, so no mark");
+
+    const second = await gw.runTool("write b.txt two");
+    assert.equal(second.ran, true, "the next call imports again and runs");
+    assert.equal(helper.calls.filter((c) => c.op === "import" && c.path.endsWith(lease)).length >= 1, true);
+  } finally {
+    await gw.close();
+    helper.cleanup();
     await f.cleanup();
   }
 });

@@ -529,8 +529,17 @@ export class SessionSandboxExecutor {
       await sandbox.importPath(`${dir}/inbox`);
       this.leases.set(leaseId, { dir, inboxSeen: inbox });
     } else if (!seen) {
+      const heldBefore = this.#held(leaseId);
       this.#hold(leaseId);
-      await sandbox.importPath(dir);
+      try {
+        await sandbox.importPath(dir);
+      } catch (e) {
+        // No command has run: the host copy is still the lease's only copy,
+        // so a transient failure must not leave a mark that reads as a lost
+        // sandbox. A mark an earlier sandbox left stays: its copy may be ahead.
+        if (!heldBefore) this.#handBack(leaseId);
+        throw e;
+      }
       this.leases.set(leaseId, { dir, inboxSeen: inbox });
     } else if (inbox !== seen.inboxSeen) {
       await sandbox.importPath(`${dir}/inbox`);
