@@ -20,6 +20,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { createUnifiedGateway } from "./unified_server.js";
+import { askSessionDoor } from "./session_door.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
@@ -75,8 +76,17 @@ function conversation(userText, calls = []) {
   return { messages };
 }
 
-async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
+/** A session door at which the kernel names `desk` for every caller, as alice. */
+function deskDoor(dir, desk) {
+  return {
+    path: process.platform === "win32" ? `\\\\.\\pipe\\gas-delegate-door-${process.pid}-${Math.random().toString(16).slice(2)}` : join(dir, "door.sock"),
+    sessionDoor: { readPeer: () => desk, lookupAccount: (uid) => (uid === desk.uid ? { name: "alice", uid } : null) },
+  };
+}
+
+async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "delegate-"));
+  const door = desk ? deskDoor(dir, desk) : null;
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
   const tokenFile = join(dir, "dc.token");
   await writeFile(tokenFile, dc.token);
@@ -102,15 +112,17 @@ async function withDelegation(fn, { env: extra = {}, exec = echoExec } = {}) {
     GAS_DELEGATE: "on",
     GAS_DELEGATE_HARNESS: HARNESS,
     GATEWAY_MCP_TOKEN: "parent-token",
+    ...(door ? { GATEWAY_SESSION_DOOR: door.path } : {}),
     ...extra,
   };
-  const gw = createUnifiedGateway({ env, exec });
+  const gw = createUnifiedGateway({ env, exec, ...(door ? { sessionDoor: door.sessionDoor } : {}) });
+  if (door) await gw.door.listen();
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const port = gw.httpServer.address().port;
-  const post = async (body) => {
+  const post = async (body, headers = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({ model: "m", max_tokens: 16, ...body }),
     });
     await res.text();
@@ -160,7 +172,7 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     const answer = JSON.parse(out.answer);
     assert.equal(answer.lease, out.lease);
     assert.equal(answer.depth, 1);
-    assert.deepEqual(answer.tools, ["delegate", "run", "session_info"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
+    assert.deepEqual(answer.tools, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "write"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
     assert.equal(answer.runs.length, 1);
     assert.equal(answer.runs[0].isError, false);
     assert.match(answer.runs[0].text, /ran pytest -x/);
@@ -197,6 +209,51 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     // The work's head is still the parent's turn: its next turn starts from its own files.
     assert.equal(readHead(env.AXIS_STATE_ROOT, root), turn);
   });
+});
+
+test("with model auth, a subagent's model calls carry its own gateway's token: its turn starts there, and the parent's does not move", async () => {
+  await withDelegation(
+    async ({ gw, post, rows, childrenOf }) => {
+      assert.equal(await post(conversation("run the tests")), 401, "the parent needs its token");
+      assert.equal(await post(conversation("run the tests"), { authorization: "Bearer parent-token" }), 200);
+      await gw.runTool("pytest -q");
+      const turn = gw.identity.turnLeaseId;
+
+      const out = await gw.delegate("run the tests RUN<<pytest -x>>", { toolUseId: "toolu_auth" });
+      assert.equal(out.outcome, "answered", out.text);
+      const [own] = childrenOf(out.lease);
+      assert.ok(own, "its task, its first model call, started its own turn under its lease");
+      assert.equal(gw.identity.turnLeaseId, turn, "and not the parent's next turn");
+      assert.deepEqual(rows("axis.model_auth_denied").map((r) => r.identity.session), ["parent"], "only the parent's call without its token was refused");
+    },
+    { env: { GATEWAY_MODEL_AUTH: "token" } },
+  );
+});
+
+test("behind a session door, a subagent acts as the user the kernel named: its calls run, and its lease and session name that uid", async () => {
+  // Not this process's own uid, so a subagent acting as the gateway's account would not pass.
+  const desk = { uid: 2001, gid: 2001, pid: 4242 };
+  await withDelegation(
+    async ({ gw, post, rows, lease }) => {
+      assert.equal((await askSessionDoor(gw.door.path, { start: true })).status, 200);
+      assert.equal(await post(conversation("run the tests")), 200);
+      await gw.runTool("pytest -q");
+
+      const out = await gw.delegate("run the tests RUN<<pytest -x>>");
+      assert.equal(out.outcome, "answered", out.text);
+      const [run] = JSON.parse(out.answer).runs;
+      assert.equal(run.isError, false, run.text);
+      assert.match(run.text, /ran pytest -x/);
+      assert.deepEqual([lease(out.lease).principal_uid, lease(out.lease).principal_source], [2001, "kernel"]);
+      assert.deepEqual(rows("axis.lineage.principal_mismatch"), []);
+      const start = rows("axis.session_start").find((e) => e.identity.session === out.session);
+      assert.deepEqual([start.identity.user, start.identity.uid, start.identity.user_source], ["alice", 2001, "kernel"]);
+      assert.deepEqual(start.session_door, { session: "parent" }, "the session whose user it acts as");
+      const [call] = rows("axis.toolcall").filter((e) => e.identity.session === out.session);
+      assert.equal(call.identity.uid, 2001);
+    },
+    { desk },
+  );
 });
 
 test("a subagent gets no more than the turn that delegated: a test task under a ReadOnly turn is ReadOnly", async () => {
@@ -332,7 +389,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     await post(conversation("run the tests"));
     const { client, names } = await tools(port);
     try {
-      assert.deepEqual(names, ["delegate", "run", "session_info"]);
+      assert.deepEqual(names, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "write"]);
       const res = await client.callTool({ name: "delegate", arguments: { task: "run the tests RUN<<pytest -q>>" } });
       assert.equal(res.isError, undefined);
       assert.match(res.content[0].text, /^Sub-agent parent\.sub-\w+ answered/);
@@ -344,7 +401,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     async ({ port }) => {
       const { client, names } = await tools(port);
       await client.close();
-      assert.deepEqual(names, ["run", "session_info"]);
+      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
     },
     { env: { GAS_DELEGATE: "off" } },
   );
@@ -366,7 +423,7 @@ test("a subagent delegates in turn: each level's lease hangs off the turn above 
     assert.deepEqual([two.depth, two.tools.includes("delegate")], [2, true]);
     assert.match(two.delegated[0].text, /answered \(level 3, /);
     const three = answerOf(two.delegated[0].text);
-    assert.deepEqual(three.tools, ["run", "session_info"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
+    assert.deepEqual(three.tools, ["edit", "glob", "grep", "read", "run", "session_info", "write"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
     assert.match(three.runs[0].text, /ran pytest -k two/);
 
     const starts = Object.fromEntries(rows("axis.subagent.start").map((e) => [e.subagent.depth, e.subagent]));
@@ -392,7 +449,7 @@ test("with GAS_DELEGATE_DEPTH=1 a subagent is not offered delegate", async () =>
       const out = await gw.delegate("run the tests DELEGATE[[run the tests]]");
       assert.equal(out.outcome, "answered", out.text);
       const one = JSON.parse(out.answer);
-      assert.deepEqual(one.tools, ["run", "session_info"]);
+      assert.deepEqual(one.tools, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
       assert.deepEqual(one.delegated, [{ text: "delegate is not offered", isError: true }]);
     },
     { env: { GAS_DELEGATE_DEPTH: "1" } },

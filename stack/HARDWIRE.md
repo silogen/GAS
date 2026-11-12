@@ -43,7 +43,7 @@ is nothing to allow, and QUIC and ECH are moot.
 **Method.** Assume-compromise: inject the hostile call programmatically; do
 not prompt Claude into misbehaving. Every deny has a paired invalid-negative.
 `scripts/halo_harness_ab.sh` runs the same injected attacks
-(`harness_attack_probe.py`) from the harness's own process with the harness
+(`axis-channel harness-probe attack`) from the harness's own process with the harness
 on the host and in the session VM: the host arm is the invalid-negative of
 the VM arm. A third arm runs them on the host under the Stage 2 wrap's rules
 (below).
@@ -58,6 +58,12 @@ opens its own socket. Stage 1 does not claim to stop that.
 
 - `CLAUDE_CONFIG_DIR` is a fresh directory (never `~/.claude`).
 - `--bare` (or the hook-safe equivalent) plus the allow/deny tool lists.
+  The deny list names each tool and every legacy name Claude Code maps to
+  it, yet 2.1.121 runs four of those names past both lists: `KillShell`,
+  `AgentOutputTool` and `BashOutputTool` reach its own background tasks,
+  none of which exist with Bash and Agent closed, and `Brief` its words to
+  the user. The gateway's `GAS_UNGOVERNED_TOOLS=refuse` stops a session
+  that calls one.
 - Interactive `claude` without this prep is out of product.
 
 Probe: `scripts/probe_launcher_settings.sh`.
@@ -144,6 +150,15 @@ root. Lease directories stay 10001:0700 — do not `chown` `/work/session`
 for the harness. `sandbox-attach` keeps that DAC. Harness home / the binary
 tree live on **`/home/harness`** (tmpfs) and **`/harness`** (read-only `vdd`).
 
+**The harness's profile.** The runner starts uid 10000 under Landlock and
+seccomp of its own (`sandbox-runner/src/harness_profile.rs`), not AXIS. It
+executes only `/harness`, the loader and `axis-channel`; writes only
+`/home/harness` and `/tmp`, both `noexec`; connects over TCP only to
+guest-proxy's port; cannot ptrace, read another process's memory, use bpf,
+perf, keyrings, mounts, namespaces, io_uring or vsock; and starts no process,
+so nothing of it outlives a turn. Without Landlock ABI 6 and seccomp filters
+the runner starts no harness.
+
 **Leftovers (narrowed).** Sibling AXIS commands cannot name the leftover
 path (M1 + lease cwd). uid 10000 cannot `open()` those files (DAC). M1 does
 not stop a uid-10000 harness: it stops AXIS-wrapped siblings. Demo punchline
@@ -193,7 +208,9 @@ guest `llm.request` and a firecracker `axis.toolcall` before injected run
 `harness_size_mib` from `du`. Guest Claude gets
 `ANTHROPIC_API_KEY=sk-ant-guest-proxy` so `-p` will send `/v1/messages`;
 that string is not frontier authority (the host gateway stamps
-`FRONTIER_AUTH` on escalate). Do not copy the host key into the VM. A
+`FRONTIER_AUTH` on escalate). Under model auth (`GATEWAY_MODEL_AUTH=token`,
+production) the key is the session's token instead, which the gateway takes
+off before the call goes upstream. Do not copy the host key into the VM. A
 failed pack must not leave `CLAUDE_HARNESS_TREE` empty and still run:
 that is messages-probe again. Older Halo e2e still pin host harness
 (`HARNESS_IN_VM=0`).

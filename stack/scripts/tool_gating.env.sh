@@ -26,11 +26,38 @@ if [ "${GAS_DELEGATE:-off}" = on ]; then
     *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__delegate" ;;
   esac
 fi
+# The gateway serves web_fetch wherever a catalog row names sites
+# (gateway/web_fetch.js); Claude Code's own WebFetch stays disallowed.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__web_fetch,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
+esac
+
+# Also the gateway's file tools, each a governed call like run
+# (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified
+# gateway serves them under the same setting. Claude Code's own Read, Write,
+# Edit, Glob and Grep stay disallowed below.
+# shellcheck disable=SC2034
+AXIS_FILE_TOOLS="mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep"
+if [ "${GAS_FILE_TOOLS:-on}" != off ]; then
+  for _t in ${AXIS_FILE_TOOLS//,/ }; do
+    case ",$AXIS_ALLOWED_TOOLS," in
+      *",$_t,"*) ;;
+      *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$_t" ;;
+    esac
+  done
+  unset _t
+fi
 
 # Disallow every built-in that can touch the machine or spawn a subagent that
-# would bypass the connector. Keep in sync with claude_job.sh historically.
+# would bypass the connector, by its name and by each legacy name Claude Code
+# maps to it (CLAUDE_CODE_LEGACY_TOOL_NAMES in shared/ingress.js). Claude Code
+# 2.1.121 still runs KillShell, AgentOutputTool, BashOutputTool and Brief past
+# this list and --tools alike; they reach only its own background tasks (none
+# exist with Bash and Agent closed) and its words to the user, and the
+# gateway's GAS_UNGOVERNED_TOOLS=refuse stops a session that calls one.
 # shellcheck disable=SC2034
-AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate}"
+AXIS_DISALLOWED_TOOLS="${AXIS_DISALLOWED_TOOLS:-Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate}"
 
 # Known-good Claude Code pin (warn only — pin is not proof of gating).
 # shellcheck disable=SC2034
@@ -234,5 +261,27 @@ argv += ["--mcp-config", "/home/harness/.mcp.json",
   "--permission-mode", "acceptEdits"]
 print(json.dumps(argv, ensure_ascii=False))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS" "$memory" "$session" "$timeout" \
     "${isolation[@]}" ${AXIS_PERMISSION_PROMPT[@]+"${AXIS_PERMISSION_PROMPT[@]}"})" || return 2
+  export HARNESS_ARGV
+}
+
+# HARNESS_ARGV for HARNESS_IN_VM=1 with HARNESS_TTY=1: the same claude and
+# tool lists without a prompt, so it starts Claude Code's own interface, in
+# the permission mode the developer names (default: default), never
+# bypassPermissions. --strict-mcp-config: the gateway's server, from
+# --mcp-config, is its only one, and it does not take the .mcp.json the runner
+# writes in its working directory for a project's, to approve.
+#   axis_guest_claude_tty_argv [<permission mode>]
+axis_guest_claude_tty_argv() {
+  local mode="${1:-default}"
+  if [ "$mode" = "bypassPermissions" ]; then
+    echo "[gating] FAIL: the harness's own interface never runs in bypassPermissions" >&2
+    return 2
+  fi
+  HARNESS_ARGV="$(python3 -c 'import json, sys
+mode, allowed, disallowed = sys.argv[1:4]
+print(json.dumps(["/harness/bin/claude",
+  "--bare", "--mcp-config", "/home/harness/.mcp.json", "--strict-mcp-config",
+  "--allowedTools", allowed, "--disallowedTools", disallowed,
+  "--permission-mode", mode]))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
   export HARNESS_ARGV
 }

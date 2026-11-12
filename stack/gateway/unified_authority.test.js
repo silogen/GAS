@@ -253,3 +253,81 @@ test("in-flight Testing finishes after revoke; next admit is lease_revoked (not 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+function classifiedEnv(dir, session, extra = {}) {
+  return {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: session,
+    AXIS_USER: "alice",
+    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_CATALOG: CATALOG,
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+    LEMON_CLASSIFY: "on",
+    LEMON_CLASSIFY_MODE: "keyword",
+    GAS_POLICY_ENGINES: "none",
+    ...extra,
+  };
+}
+
+test("a classified Testing turn keeps its own row on the turn lease, and a revoked child refuses", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-turn-row-"));
+  const gw = createUnifiedGateway({ env: classifiedEnv(dir, "turn-row"), exec: okExec });
+  try {
+    await gw.classifyRequest({ messages: [{ role: "user", content: "run the pytest suite and build the project" }] });
+    const turnLease = gw.identity.turnLeaseId;
+    assert.ok(turnLease);
+    assert.notEqual(turnLease, "L103");
+
+    const claim = await gw.runTool("echo notes", undefined, null, 1);
+    assert.equal(claim.ran, true);
+    assert.equal(claim.event.lease_id, turnLease, "the turn's own row acts on the turn lease");
+    assert.ok(claim.mcpText.includes("SECRET_FROM_TESTING"), "the turn lease returns its output");
+
+    const channel = await gw.runTool("echo ON_L103", undefined, null, 1, "L103");
+    assert.equal(channel.ran, true);
+    assert.equal(channel.event.lease_id, "L103", "the lease channel stays on its minted child");
+    assert.equal(channel.mcpText.includes("SECRET_FROM_TESTING"), false, "a child returns hashes, not output");
+
+    const revoked = gw.sink.applyLeaseCommand({ command_id: "revoke:L103:turn", op: LEASE_OP.revoke, lease_id: "L103" });
+    assert.equal(revoked.ok, true);
+
+    const afterClaim = await gw.runTool("echo SHOULD_STOP", undefined, null, 1);
+    assert.equal(afterClaim.ran, false);
+    assert.equal(afterClaim.event.block_reason, "lease_revoked");
+    assert.equal(afterClaim.event.lease_id, "L103");
+    const afterChannel = await gw.runTool("echo SHOULD_STOP", undefined, null, 1, "L103");
+    assert.equal(afterChannel.ran, false);
+    assert.equal(afterChannel.event.block_reason, "lease_revoked");
+    assert.equal(afterChannel.event.lease_id, "L103");
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HARNESS_IN_VM classified turn: the lease channel stays on its child", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-turn-row-vm-"));
+  const gw = createUnifiedGateway({
+    env: classifiedEnv(dir, "turn-row-vm", { HARNESS_IN_VM: "1" }),
+    exec: okExec,
+  });
+  try {
+    await gw.classifyRequest({ messages: [{ role: "user", content: "run the pytest suite and build the project" }] });
+    const channel = await gw.runTool("echo ON_L103", undefined, null, 1, "L103");
+    assert.equal(channel.ran, true);
+    assert.equal(channel.event.lease_id, "L103");
+    assert.equal(channel.mcpText.includes("SECRET_FROM_TESTING"), false);
+    const revoked = gw.sink.applyLeaseCommand({ command_id: "revoke:L103:vm", op: LEASE_OP.revoke, lease_id: "L103" });
+    assert.equal(revoked.ok, true);
+    const after = await gw.runTool("echo SHOULD_STOP", undefined, null, 1, "L103");
+    assert.equal(after.ran, false);
+    assert.equal(after.event.block_reason, "lease_revoked");
+    assert.equal(after.event.lease_id, "L103");
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

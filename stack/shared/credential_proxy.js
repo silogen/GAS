@@ -32,6 +32,13 @@
 // a fetch ticket reaches only upload-pack; a push ticket reaches only
 // receive-pack, and its one ref update must be the grant's repo, ref, old tip
 // and new commit.
+//
+// Per-person sign-in to outside MCP servers (shared/person_signin.js) adds a
+// sign-in socket, where the kernel names the person signing in, and
+// /person-token on the ticket socket, which gives the gateway one request's
+// access token of the person whose session it is, once the broker says the
+// session's root lease is live and that person's. Without an App the proxy
+// runs for sign-in alone, with no git hop.
 
 import http from "node:http";
 import https from "node:https";
@@ -599,8 +606,36 @@ function ticketSockPath() {
   return join(tmpdir(), `gas-cred-${randomBytes(8).toString("hex")}.sock`);
 }
 
-function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gid = null } = {}) {
-  const path = fixedPath || ticketSockPath();
+/** A person's access token for one request of the gateway's (shared/person_signin.js tokenFor). */
+async function handlePersonToken(req, res, person) {
+  if (req.method !== "POST") {
+    sendJson(res, 405, { ok: false, reason: "method" });
+    return;
+  }
+  if (!person) {
+    sendJson(res, 404, { ok: false, reason: "not_found" });
+    return;
+  }
+  let json;
+  try {
+    json = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+  } catch {
+    sendJson(res, 400, { ok: false, reason: "bad_body" });
+    return;
+  }
+  const out = await person.tokenFor({
+    server: json.server,
+    url: json.url,
+    lease_id: json.lease_id,
+    uid: json.uid,
+    session: typeof json.session === "string" ? json.session : null,
+    stale_generation: typeof json.stale_generation === "string" ? json.stale_generation : null,
+  });
+  sendJson(res, out.ok ? 200 : 403, out);
+}
+
+/** Listens on a unix socket open to `gid` (0660) or to this account alone (0600). */
+function listenSocket(server, path, gid, what) {
   if (process.platform !== "win32") {
     try {
       unlinkSync(path);
@@ -608,8 +643,52 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
       /* fresh */
     }
   }
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      if (process.platform === "win32") {
+        resolve({ server, path });
+        return;
+      }
+      try {
+        // Its own uid: open to the socket's group, nobody else. Giving the
+        // socket that group needs this account to be in it.
+        if (Number.isInteger(gid)) chownSync(path, -1, gid);
+        chmodSync(path, Number.isInteger(gid) ? 0o660 : 0o600);
+      } catch (err) {
+        server.close(() => reject(new Error(`${what} ${path}: ${err.code || err.message}`)));
+        return;
+      }
+      resolve({ server, path });
+    });
+  });
+}
+
+function closeSocket(held) {
+  return new Promise((done) => {
+    held.server.close(() => {
+      if (process.platform !== "win32") {
+        try {
+          unlinkSync(held.path);
+        } catch {
+          /* already gone */
+        }
+      }
+      done();
+    });
+  });
+}
+
+function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gid = null, person = null } = {}) {
+  const path = fixedPath || ticketSockPath();
   const server = http.createServer((req, res) => {
     const url = String(req.url || "");
+    if (url === "/person-token" || url.startsWith("/person-token?")) {
+      handlePersonToken(req, res, person).catch(() => {
+        if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
+      });
+      return;
+    }
     if (
       url === INVALIDATE_INSTALLATION_TOKEN_PATH ||
       url.startsWith(`${INVALIDATE_INSTALLATION_TOKEN_PATH}?`)
@@ -638,29 +717,78 @@ function listenTicket(vault, { minter, broker = null, path: fixedPath = null, gi
     }
     sendJson(res, 404, { ok: false, reason: "not_found" });
   });
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(path, () => {
-      if (process.platform === "win32") {
-        resolve({ server, path });
+  return listenSocket(server, path, gid, "ticket socket");
+}
+
+const MAX_SIGNIN_BODY = 16 * 1024;
+
+/**
+ * The sign-in socket (scripts/gas_signin.mjs): the kernel names the caller,
+ * and the caller signs in, looks or signs out as that uid only. Root, this
+ * account and the gateway's are refused: none is a person.
+ */
+function signinServer(signin, { peerOf = () => null, ownUid = null, gatewayUid = null, log = () => {} }) {
+  const refusalFor = (peer) => {
+    if (!peer || !Number.isInteger(peer.uid) || peer.uid < 0) return "peer_unreadable";
+    if (peer.uid === 0) return "peer_is_root";
+    if (ownUid !== null && peer.uid === ownUid) return "peer_is_the_proxy";
+    if (gatewayUid !== null && peer.uid === gatewayUid) return "peer_is_the_gateway";
+    return null;
+  };
+  const bodyOf = async (req) => {
+    const chunks = [];
+    let size = 0;
+    for await (const c of req) {
+      size += c.length;
+      if (size > MAX_SIGNIN_BODY) return null;
+      chunks.push(c);
+    }
+    try {
+      const json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      return json && typeof json === "object" && !Array.isArray(json) ? json : null;
+    } catch {
+      return null;
+    }
+  };
+  return http.createServer((req, res) => {
+    (async () => {
+      const url = String(req.url || "").split("?")[0];
+      const peer = peerOf(req.socket);
+      const why = refusalFor(peer);
+      if (why) {
+        log(`person sign-in: refused uid ${peer?.uid ?? "?"} (pid ${peer?.pid ?? "?"}): ${why}`);
+        sendJson(res, 403, { ok: false, reason: why });
         return;
       }
-      try {
-        // Its own uid: open to the gateway's group, nobody else. Giving the
-        // socket that group needs this account to be in it.
-        if (Number.isInteger(gid)) chownSync(path, -1, gid);
-        chmodSync(path, Number.isInteger(gid) ? 0o660 : 0o600);
-      } catch (err) {
-        server.close(() => reject(new Error(`ticket socket ${path}: ${err.code || err.message}`)));
-        return;
+      const uid = peer.uid;
+      if (url === "/signin/status") {
+        if (req.method !== "GET") return sendJson(res, 405, { ok: false, reason: "method" });
+        return sendJson(res, 200, { ok: true, uid, servers: signin.status(uid) });
       }
-      resolve({ server, path });
+      if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "method" });
+      const body = await bodyOf(req);
+      if (!body) return sendJson(res, 400, { ok: false, reason: "bad_body" });
+      let out;
+      if (url === "/signin/start") out = await signin.start(uid, body.server);
+      else if (url === "/signin/finish") out = await signin.finish(uid, body.signin_id, { redirect: body.redirect ?? null });
+      else if (url === "/signout") out = signin.signout(uid, body.server);
+      else return sendJson(res, 404, { ok: false, reason: "not_found" });
+      return sendJson(res, out.ok ? 200 : 403, { ...out, uid });
+    })().catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { ok: false, reason: "proxy_failed" });
     });
   });
 }
 
-export function startCredentialProxy({
-  secret,
+/**
+ * The credential proxy. `secret` is the GitHub App installation token the git
+ * hop swaps tickets for; `person` ({ signin: shared/person_signin.js
+ * PersonSignin, sockPath, sockGid, peerOf, ownUid, gatewayUid, log }) adds the
+ * sign-in socket and the ticket socket's /person-token. With person and no
+ * secret there is no git hop: url is null.
+ */
+export async function startCredentialProxy({
+  secret = null,
   handle = GITHUB_CREDENTIAL_HANDLE,
   host = "127.0.0.1",
   port = 0,
@@ -671,15 +799,55 @@ export function startCredentialProxy({
   broker = null,
   ticketSockPath: fixedTicketSock = null,
   ticketSockGid = null,
+  person = null,
 } = {}) {
   const vault = new CredentialVault({ ttlMs });
-  const put = vault.put(handle, secret);
-  if (!put.ok) {
-    return Promise.reject(new Error(put.reason || "invalid_handle"));
+  const gitHop = secret !== null || !person;
+  if (gitHop) {
+    const put = vault.put(handle, secret);
+    if (!put.ok) throw new Error(put.reason || "invalid_handle");
   }
+  const gitServer = gitHop ? gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn }) : null;
+  if (gitServer) {
+    await new Promise((resolve, reject) => {
+      gitServer.once("error", reject);
+      gitServer.listen(port, host, resolve);
+    });
+  }
+  const held = [];
+  const closeAll = async () => {
+    for (const h of held.reverse()) await closeSocket(h);
+    held.length = 0;
+    if (gitServer) await new Promise((done) => gitServer.close(() => done()));
+  };
+  try {
+    held.push(await listenTicket(vault, { minter, broker, path: fixedTicketSock, gid: ticketSockGid, person: person?.signin ?? null }));
+    if (person) {
+      const server = signinServer(person.signin, person);
+      held.push(await listenSocket(server, person.sockPath || signinSockPath(), person.sockGid ?? null, "sign-in socket"));
+    }
+  } catch (err) {
+    await closeAll();
+    throw err;
+  }
+  return {
+    url: gitServer ? `http://${host}:${gitServer.address().port}` : null,
+    ticketSock: held[0].path,
+    signinSock: held[1]?.path ?? null,
+    handle: gitHop ? handle : null,
+    close: closeAll,
+  };
+}
+
+function signinSockPath() {
+  if (process.platform === "win32") return `\\\\.\\pipe\\gas-signin-${randomBytes(8).toString("hex")}`;
+  return join(tmpdir(), `gas-signin-${randomBytes(8).toString("hex")}.sock`);
+}
+
+function gitHopServer(vault, { minter, handle, requestUpstream, broker, pipeUpstreamFn }) {
   // With a broker every ticket carries a scope, and the hop requires one.
   const hop = { minter, handle, requestUpstream, requireScope: Boolean(broker) };
-  const gitServer = http.createServer((req, res) => {
+  return http.createServer((req, res) => {
     if (req.method === "CONNECT") {
       res.writeHead(405);
       res.end();
@@ -699,38 +867,6 @@ export function startCredentialProxy({
         }
       });
     }
-  });
-  return new Promise((resolve, reject) => {
-    gitServer.once("error", reject);
-    gitServer.listen(port, host, () => {
-      listenTicket(vault, { minter, broker, path: fixedTicketSock, gid: ticketSockGid }).then(
-        (ticket) => {
-          const addr = gitServer.address();
-          const url = `http://${host}:${addr.port}`;
-          resolve({
-            url,
-            ticketSock: ticket.path,
-            handle,
-            close: () =>
-              new Promise((done) => {
-                ticket.server.close(() => {
-                  if (process.platform !== "win32") {
-                    try {
-                      unlinkSync(ticket.path);
-                    } catch {
-                      /* already gone */
-                    }
-                  }
-                  gitServer.close(() => done());
-                });
-              }),
-          });
-        },
-        (err) => {
-          gitServer.close(() => reject(err));
-        },
-      );
-    });
   });
 }
 
@@ -806,6 +942,59 @@ export function revokeTicketHttp(ticketSock, ticket) {
 
 export function invalidateInstallationTokenHttp(ticketSock) {
   return ticketRequest(ticketSock, INVALIDATE_INSTALLATION_TOKEN_PATH, {});
+}
+
+// A token request may wait for a refresh at the authorization server.
+const PERSON_TOKEN_TIMEOUT_MS = 45_000;
+
+/**
+ * The gateway's ask for one request's access token (/person-token):
+ * { server, url, lease_id, uid, session, stale_generation? }. Resolves
+ * { ok, access_token, generation, expires_at } or { ok: false, reason };
+ * never rejects.
+ */
+export function personTokenHttp(ticketSock, ask, { timeoutMs = PERSON_TOKEN_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const sock = String(ticketSock || "").trim();
+    if (!sock) {
+      resolve({ ok: false, reason: "no_proxy" });
+      return;
+    }
+    const body = JSON.stringify(ask);
+    const req = http.request(
+      {
+        socketPath: sock,
+        path: "/person-token",
+        method: "POST",
+        agent: false,
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let json = {};
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          } catch {
+            /* not JSON */
+          }
+          resolve(
+            res.statusCode === 200 && json.ok === true && typeof json.access_token === "string"
+              ? json
+              : { ok: false, reason: typeof json.reason === "string" ? json.reason : "proxy_refused" },
+          );
+        });
+      },
+    );
+    req.on("error", () => resolve({ ok: false, reason: "no_proxy" }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, reason: "no_proxy" });
+    });
+    req.end(body);
+  });
 }
 
 export async function resolveApplyTicket(handle, env, { issueTicket, testSeam = false, scope = null } = {}) {

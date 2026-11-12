@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { isNamedHuman } from "./effect_grant.js";
 import { parseSpecifiers, parseVersion } from "./registry/pep440.js";
 import { isValidName, normalizeName } from "./registry/requirements.js";
+import { WEB_AUDIENCE, normalizeWebEgress } from "./web_fetch.js";
 
 /** Numeric GitHub repo id from the catalog row. Same rules as github_app_token. */
 function parseRepositoryId(value) {
@@ -262,6 +263,7 @@ export function normalizeEgress(raw) {
       if (audience === "sql") throw new Error("catalog sql egress needs slot, dest_root, and statement");
       if (audience === "mail") throw new Error("catalog mail egress needs slot, from, and to");
       if (audience === "registry") throw new Error("catalog registry egress needs slot, index, and installer");
+      if (audience === WEB_AUDIENCE) throw new Error("catalog web egress needs sites and pages");
       out.push({ audience, scopes: [] });
       continue;
     }
@@ -328,6 +330,10 @@ export function normalizeEgress(raw) {
     }
     if (audience === "registry") {
       out.push(normalizeRegistry(item, scopes));
+      continue;
+    }
+    if (audience === WEB_AUDIENCE) {
+      out.push({ audience, scopes, ...normalizeWebEgress(item) });
       continue;
     }
     const dest = audience === "github" ? githubDestFields(item) : {};

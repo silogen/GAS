@@ -173,12 +173,50 @@ export function envFlagOn(value) {
   return /^(1|true|on|yes)$/i.test(String(value || "").trim());
 }
 
+/** HARNESS_TTY_ROWS and HARNESS_TTY_COLS, each 1..1000: the pty the harness
+ *  starts on, until a client attaches and sends its own size. */
+function harnessTerminalSize(env) {
+  const side = (name, dflt) => {
+    const raw = String(env[name] ?? "").trim();
+    if (!raw) return dflt;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error(`${name} must be a whole number from 1 to 1000, got ${raw}`);
+    return n;
+  };
+  return { rows: side("HARNESS_TTY_ROWS", 40), cols: side("HARNESS_TTY_COLS", 120) };
+}
+
+// Claude -p will not send /v1/messages without a key. This is not frontier
+// authority: the host gateway stamps FRONTIER_AUTH on escalate.
+const GUEST_API_KEY = "sk-ant-guest-proxy";
+
+/** Claude Code's first-run state for its own interface, which the runner
+ *  writes before the start if Claude Code has none there yet: onboarding
+ *  done, the key it is handed (by its last 20 characters, as Claude Code
+ *  keeps it) and the working directory accepted, the gateway's MCP server
+ *  approved. */
+function firstRunState(cwd, mcp, apiKey) {
+  return JSON.stringify({
+    hasCompletedOnboarding: true,
+    theme: "dark",
+    customApiKeyResponses: { approved: [apiKey.slice(-20)], rejected: [] },
+    projects: { [cwd]: { hasTrustDialogAccepted: true, ...(mcp ? { enabledMcpjsonServers: ["axis"] } : {}) } },
+  });
+}
+
 /** Guest harness launch for `HARNESS_IN_VM=1`. `HARNESS_ARGV` is what the VM
  *  starts as uid 10000: the RO-drive `claude` (scripts/tool_gating.env.sh
  *  axis_guest_claude_argv), or a probe the caller names. There is no default;
  *  an unnamed harness is refused, not replaced by a probe. MCP is HTTP to the
- *  same origin; no stdio child. */
-export function harnessLaunchFromEnv(env = process.env) {
+ *  same origin; no stdio child. `token` is the session's (the unified gateway
+ *  passes its own, however it was set): MCP carries it, and with `modelAuth`
+ *  "token" so do the harness's model calls. `HARNESS_TTY=1` starts it detached
+ *  on a pty, the harness's own interface, which the sandbox's owner attaches to
+ *  (scripts/gas_terminal.mjs, or the session door); a `-p` run has no
+ *  interface to attach to. On a terminal Claude Code starts at its prompt:
+ *  its first-run state seeded, its IDE auto-connect and its plugin
+ *  marketplace's install off. */
+export function harnessLaunchFromEnv(env = process.env, { token = String(env.GATEWAY_MCP_TOKEN || "").trim(), modelAuth = "off" } = {}) {
   const raw = String(env.HARNESS_ARGV || "").trim();
   if (!raw) throw new Error("HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts");
   let argv;
@@ -191,7 +229,24 @@ export function harnessLaunchFromEnv(env = process.env) {
     throw new Error("HARNESS_ARGV must be a JSON array of strings");
   }
   const wait = envFlagOn(env.HARNESS_WAIT);
-  const token = String(env.GATEWAY_MCP_TOKEN || "").trim();
+  const tty = envFlagOn(env.HARNESS_TTY) ? harnessTerminalSize(env) : null;
+  if (tty && wait) throw new Error("HARNESS_TTY=1 starts the harness detached, on a terminal: unset HARNESS_WAIT");
+  if (tty && argv.some((a) => a === "-p" || a === "--print")) {
+    throw new Error("HARNESS_TTY=1 starts the harness's own interface: HARNESS_ARGV must not be a -p run");
+  }
+  const bypass = (a, i) =>
+    /^--(allow-)?dangerously-skip-permissions$/.test(a) ||
+    a === "--permission-mode=bypassPermissions" ||
+    (a === "--permission-mode" && argv[i + 1] === "bypassPermissions");
+  if (tty && argv.some(bypass)) {
+    throw new Error("HARNESS_TTY=1: the harness's own interface never runs in bypassPermissions");
+  }
+  if (tty && String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() !== "refuse") {
+    throw new Error(
+      "HARNESS_TTY=1 needs GAS_UNGOVERNED_TOOLS=refuse: a person types to the harness's own interface, " +
+        "so its model calls stop at a tool the gateway did not offer",
+    );
+  }
   const mcpJson = token
     ? JSON.stringify({
         mcpServers: {
@@ -203,29 +258,44 @@ export function harnessLaunchFromEnv(env = process.env) {
         },
       })
     : undefined;
+  const cwd = String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness";
+  // Claude -p will not send /v1/messages without a key. The session's token
+  // is the key only when the gateway checks it, since only then does it take
+  // the key off before the call goes upstream. The stand-in is not frontier
+  // authority: the host gateway stamps FRONTIER_AUTH on escalate.
+  const apiKey = modelAuth === "token" && token ? token : GUEST_API_KEY;
   return {
     argv,
     wait,
     timeoutMs: wait ? Number(env.HARNESS_TIMEOUT_MS || 30_000) : 0,
-    cwd: String(env.HARNESS_CWD || "/home/harness").trim() || "/home/harness",
+    cwd,
     env: {
       ANTHROPIC_BASE_URL: "http://127.0.0.1:13400",
-      // Claude -p will not send /v1/messages without a key. This is not
-      // frontier authority: the host gateway stamps FRONTIER_AUTH on escalate.
-      ANTHROPIC_API_KEY: "sk-ant-guest-proxy",
+      ANTHROPIC_API_KEY: apiKey,
       CLAUDE_CONFIG_DIR: "/home/harness/.claude",
       HOME: "/home/harness",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
-      CI: "1",
+      // CI tells a CLI nobody is at the keyboard, which is so only without a
+      // terminal. The two Claude Code settings are for its interface alone,
+      // and a runner before them refuses them.
+      ...(tty
+        ? {
+            TERM: String(env.HARNESS_TERM || "").trim() || "xterm-256color",
+            COLORTERM: "truecolor",
+            CLAUDE_CODE_AUTO_CONNECT_IDE: "false",
+            CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+          }
+        : { CI: "1" }),
       PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
     },
     mcpJson,
+    ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson), apiKey) } : {}),
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -250,7 +320,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         onRelease,
         onSyncFailed,
         harnessInVm,
-        harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env) : null,
+        harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
         authorizeHarness,
       })
     : null;
@@ -448,6 +518,13 @@ export class SessionSandboxExecutor {
       await sandbox.importPath(`${dir}/inbox`);
       seen.inboxSeen = inbox;
     }
+  }
+
+  /** The sandbox whose harness runs on a terminal, once it has started; null
+   *  when the harness runs without one. */
+  async terminalSandbox() {
+    if (this.closing || !this.harnessInVm || !this.harnessLaunch?.tty) return null;
+    return (await this.#sandbox())?.handle?.sandbox_id ?? null;
   }
 
   /** Boots the session sandbox ahead of its first call. Returns its
@@ -771,7 +848,13 @@ export class SessionSandboxExecutor {
           // Detach: a wait=true probe inside ensureSession deadlocks on /v1/messages.
           const launch = { ...(this.harnessLaunch || harnessLaunchFromEnv()), wait: false, timeoutMs: 0 };
           const receipt = await this.#harnessReceipt(checked, launch);
-          await checked.startHarness({ ...launch, receipt });
+          const started = await checked.startHarness({ ...launch, receipt });
+          if (launch.tty) {
+            this.log(
+              `guest harness pid ${started?.pid ?? "?"} on a ${launch.tty.rows}x${launch.tty.cols} terminal in ` +
+                `${checked.handle?.sandbox_id}: attach with node scripts/gas_terminal.mjs attach`,
+            );
+          }
         }
         return checked;
       });

@@ -12,7 +12,9 @@
 #
 # Point Claude Code at it:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:${GATEWAY_PORT:-13400}
-#   claude -p "..." --mcp-config gateway/mcp.json --allowedTools mcp__axis__run ...
+#   export ANTHROPIC_AUTH_TOKEN="$GATEWAY_MCP_TOKEN"   # with GATEWAY_MODEL_AUTH=token
+#   claude -p "..." --mcp-config gateway/mcp.json \
+#     --allowedTools mcp__axis__run,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep ...
 #
 # Config (env; sensible defaults shown):
 #   GATEWAY_PORT          13400            listen port (inference + /mcp)
@@ -39,8 +41,9 @@
 #   AXIS_SELECTOR_MODEL   -                Lemonade model id for llm; production requires it
 #                                          (measured: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M)
 #   GAS_PROFILE           (unset)          production → refuse replay/keyword/self-approval,
-#                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off and
-#                                          GAS_LEASE_LIMITS=off; require catalog pin +
+#                                          fewer than both GAS_POLICY_ENGINES, GAS_INGRESS=off,
+#                                          GAS_LEASE_LIMITS=off and GATEWAY_MODEL_AUTH=off;
+#                                          require catalog pin +
 #                                          SANDBOX_SOCKET + DEFENSECLAW_CONSULT=enforce
 #   GAS_LEASE_LIMITS      on               each lease runs in its own cgroup with its
 #                                          envelope's limits (platforms/halo/lease-limits.yaml);
@@ -60,10 +63,14 @@
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
 #   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, delegate, session_info,
-#                                          submit_plan, ask_user, permission) and the
-#                                          harness's TodoWrite, AskUserQuestion,
-#                                          EnterPlanMode, ExitPlanMode: results trusted
-#                                          as the user's side
+#                                          submit_plan, ask_user, permission, the file
+#                                          tools) and the harness's TodoWrite,
+#                                          AskUserQuestion, EnterPlanMode, ExitPlanMode:
+#                                          results trusted as the user's side
+#   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
+#                                          each down run's path (lease, verdict, receipt,
+#                                          AXIS under the turn's envelope); text only.
+#                                          off: not served
 #   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;
 #                                          a plan approved through the approver mints the
 #                                          turn's execution lease, bound to its digest
@@ -127,6 +134,9 @@
 #   GATEWAY_MCP_TOKEN     (minted)         bearer token required on /mcp; printed at
 #                                          startup if not set — put it in the client's
 #                                          mcp.json Authorization header
+#   GATEWAY_MODEL_AUTH    off (production token)  token: model calls need GATEWAY_MCP_TOKEN
+#                                          too (ANTHROPIC_AUTH_TOKEN); without it 401 and
+#                                          axis.model_auth_denied, and no turn moves
 #   GATEWAY_MCP_TOKEN_FILE -               the same token from a file (the service reads
 #                                          its systemd credential mcp-token instead)
 #   GATEWAY_SESSION_DOOR  (unset)          unix socket where the session's user starts it

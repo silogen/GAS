@@ -68,7 +68,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_C
 # Every Claude Code tool but the two under test, so the agent spends its turns
 # on them: a local model otherwise tries TaskOutput (an outside source, which
 # taints the session before the file is read), TodoWrite and AskUserQuestion.
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResourcesTool,ReadMcpResourceTool"
+GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskOutput,TaskStop,TodoWrite,AskUserQuestion,ExitPlanMode,EnterPlanMode,SlashCommand,ListMcpResourcesTool,ReadMcpResourceTool"
 
 dc="$(bash "$ROOTDIR/platforms/halo/start_defenseclaw.sh" 2>&1)"
 DEFENSECLAW_URL="$(sed -n 's/^DEFENSECLAW_URL=//p' <<<"$dc")"
@@ -143,7 +143,7 @@ start_gateway() { # PART
     LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword GATEWAY_APPROVER=ops \
     GAS_POLICY_ENGINES=defenseclaw GAS_INGRESS=on DEFENSECLAW_CONSULT=enforce DEFENSECLAW_CONSULT_FAIL=closed \
     DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE" \
-    GAS_MCP_SERVERS="$OUTSIDE" "${ROUTER_ENV[@]}" \
+    GAS_MCP_SERVERS="$OUTSIDE" "${ROUTER_ENV[@]}" GAS_FILE_TOOLS=off \
     node "$ROOTDIR/gateway/unified_server.js" > "$p/gw.log" 2>&1 &
   GW_PID=$!
   tail --pid="$GW_PID" -n +1 -F "$p/gw.log" 2>/dev/null \

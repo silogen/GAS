@@ -42,6 +42,6 @@ MAXTURNS="${MAXTURNS:-2}"
 # Inference-only: disallow every tool so this is a pure completion (the point is
 # the LLM traffic through the proxy, not tool use).
 exec timeout "${CC_TIMEOUT:-300}" claude -p "$PROMPT" \
-  --disallowedTools "Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,WebFetch,WebSearch,Skill,Workflow" \
+  --disallowedTools "Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,SendUserMessage,Brief" \
   --max-turns "$MAXTURNS" \
   --output-format stream-json --verbose
