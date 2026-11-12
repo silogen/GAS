@@ -45,6 +45,13 @@
 //                         sandbox helper's attach_terminal carries: one answer
 //                         line, then terminal frames. Refused, and recorded,
 //                         before the switch.
+//   POST /session/project          the developer's checkout, as frames
+//                         (shared/project_tree.js), into the work-root's
+//                         directory before its first turn (gateway/project_door.js).
+//   GET  /session/project/manifest the work head's files that may leave it.
+//   POST /session/project/files    {"paths": [...]}: those files, as frames.
+//                         The three, for the uid that started the session only;
+//                         a refusal is recorded (route "project").
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
 // servers ("auth": "person", gateway/outside_mcp.js) whose tools this session
@@ -70,9 +77,12 @@ import { LAYOUT, layoutMode } from "../shared/gas_layout.js";
 import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
+import { readFrames, writeFrames } from "../shared/project_tree.js";
 
 const MAX_BODY = 1024;
+const MAX_PATHS_BODY = 64 * 1024 * 1024;
 export const TERMINAL_UPGRADE = "gas-terminal";
+export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
 
 export const DOOR_REFUSALS = Object.freeze([
@@ -163,6 +173,76 @@ export function openDoorTerminal(path, { rows, cols, timeoutMs = 120_000 } = {})
     });
     req.on("error", reject);
     req.end();
+  });
+}
+
+/** One request to a door's project route. `send(req)` writes the body and
+ *  ends it; `onResponse(res)` reads a 200 answer. Rejects with the door's
+ *  refusal as the error's code. */
+function projectRequest(path, { method, route, type = null, send = (req) => req.end(), onResponse, timeoutMs = 600_000 }) {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { socketPath: path, agent: false, method, path: route, headers: type ? { "content-type": type } : {} },
+      (res) => {
+        if (res.statusCode === 200) {
+          Promise.resolve(onResponse(res)).then(resolve, reject);
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let body = null;
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            /* not JSON */
+          }
+          const code = body?.error ?? `HTTP ${res.statusCode}`;
+          reject(Object.assign(new Error(body?.detail ? `${code}: ${body.detail}` : code), { status: res.statusCode, code }));
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`the session door did not answer within ${timeoutMs} ms`)));
+    req.on("error", reject);
+    Promise.resolve(send(req)).catch((e) => req.destroy(e));
+  });
+}
+
+const jsonOf = async (res) => {
+  const chunks = [];
+  for await (const c of res) chunks.push(c);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+};
+
+/** Sends the files `rels` below `checkout` to the door's work-root. Resolves
+ *  the gateway's answer { lease_id, files, bytes, digest, skipped }. */
+export function sendProject(path, checkout, rels) {
+  return projectRequest(path, {
+    method: "POST",
+    route: "/session/project",
+    type: FRAMES_TYPE,
+    send: async (req) => {
+      await writeFrames(req, checkout, rels);
+      req.end();
+    },
+    onResponse: jsonOf,
+  });
+}
+
+/** The work head's files that may leave it: { root, lease_id, files }. */
+export function projectManifest(path) {
+  return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
+}
+
+/** Fetches `paths` from the work head; each frame goes to `onFile` / `onGone` (readFrames). */
+export function fetchProjectFiles(path, paths, onFile, onGone) {
+  const body = JSON.stringify({ paths });
+  return projectRequest(path, {
+    method: "POST",
+    route: "/session/project/files",
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: (res) => readFrames(res, { onFile, onGone }),
   });
 }
 
@@ -259,6 +339,8 @@ export function sessionDoorFromEnv(env = process.env) {
  *   // open() refuses with an error, or gives what runs the switched connection.
  *   terminal?: { open: (who: { peer: object, account: object, size: { rows: number, cols: number } }) =>
  *     Promise<{ ok: false, error: string }|{ ok: true, run: (socket: unknown, head: Buffer) => Promise<void> }> }|null,
+ *   // The developer's checkout (gateway/project_door.js), or null without one.
+ *   project?: ReturnType<typeof import("./project_door.js").createProjectDoor>|null,
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
  *   log?: (...args: unknown[]) => void,
@@ -275,6 +357,7 @@ export function createSessionDoor({
   start,
   onBound = () => {},
   terminal = null,
+  project = null,
   record = () => {},
   signinRequired = () => [],
   log = () => {},
@@ -326,15 +409,71 @@ export function createSessionDoor({
     return null;
   }
 
-  async function readBody(req) {
+  async function readBody(req, max = MAX_BODY) {
     const chunks = [];
     let size = 0;
     for await (const c of req) {
       size += c.length;
-      if (size > MAX_BODY) return null;
+      if (size > max) return null;
       chunks.push(c);
     }
     return Buffer.concat(chunks).toString("utf8").trim();
+  }
+
+  const PROJECT_ROUTES = {
+    "/session/project": "POST",
+    "/session/project/manifest": "GET",
+    "/session/project/files": "POST",
+  };
+
+  async function handleProject(req, res, url, reply) {
+    const peer = peerOf(req.socket);
+    const account = peer && Number.isInteger(peer.uid) && peer.uid >= 0 ? lookupAccount(peer.uid) : null;
+    if (req.method !== PROJECT_ROUTES[url]) return reply(405, { error: "method_not_allowed" });
+    const why = refusalFor(peer, account) ?? (!startedBy ? "session_not_started" : !project ? "no_project" : null);
+    if (why) {
+      const r = { reason: why, route: "project", peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
+      log(`session door refused a project request from uid ${r.peer_uid ?? "?"} (pid ${r.peer_pid ?? "?"}): ${why}`);
+      try {
+        record(r);
+      } catch (e) {
+        log("session door record failed:", e.message || e);
+      }
+      req.resume();
+      return reply(403, { error: why });
+    }
+    const refused = (e) => {
+      if (!["no_work", "work_started", "work_not_empty", "bad_frames"].includes(e?.code)) throw e;
+      log(`session ${identity.session}: project ${url} refused: ${e.message}`);
+      req.resume();
+      return reply(e.code === "bad_frames" ? 400 : 409, { error: e.code, detail: e.message });
+    };
+    if (url === "/session/project") {
+      try {
+        return reply(200, await project.receive(req));
+      } catch (e) {
+        return refused(e);
+      }
+    }
+    if (url === "/session/project/manifest") {
+      try {
+        return reply(200, await project.manifest());
+      } catch (e) {
+        return refused(e);
+      }
+    }
+    const body = await readBody(req, MAX_PATHS_BODY);
+    let paths;
+    try {
+      paths = JSON.parse(body ?? "").paths;
+    } catch {
+      paths = null;
+    }
+    if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
+    if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    res.writeHead(200, { "content-type": FRAMES_TYPE });
+    await project.send(paths, res);
+    res.end();
   }
 
   async function handle(req, res) {
@@ -344,6 +483,7 @@ export function createSessionDoor({
       res.end(text);
     };
     const url = (req.url || "").split("?")[0];
+    if (PROJECT_ROUTES[url]) return handleProject(req, res, url, reply);
     if (url !== "/session" && url !== "/session/start") return reply(404, { error: "not_found" });
     const body = await readBody(req);
     const peer = peerOf(req.socket);

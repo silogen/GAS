@@ -730,6 +730,14 @@ sizes and content hashes copied), `skipped`, `refused` (why nothing was copied
 when a source was named), `sync_error` when the source could not be synced
 first. Lineage fields of the acting lease. Never content.
 
+### 3.9.2 `axis.project_in`, `axis.project_out`
+
+A developer's checkout came into the work-root at the session door, or files
+of the work head went out to it (`gateway/project_door.js`). `lease_id` (the
+work-root for `in`, the head lease for `out`), `files`, `bytes`, `digest` (of
+the names, sizes and content hashes moved), and for `in` `skipped`. Lineage
+fields of the session. Never content.
+
 ### 3.10 `axis.catalog.admit`
 
 Session or turn admission of catalog roles (`tool_plane/catalog_session.js`):

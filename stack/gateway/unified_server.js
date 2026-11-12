@@ -53,8 +53,10 @@ import {
   buildSubagentEvent,
   buildTurnEnd,
   buildModelAuthDenied,
+  buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createProjectDoor } from "./project_door.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   createRefusalLog,
@@ -1052,6 +1054,18 @@ export function createUnifiedGateway({
             terminalSandbox: () => sandboxing.executor.terminalSandbox(),
             socketPath: sandboxing.executor.socketPath,
             log,
+          })
+        : null,
+      // The developer's checkout in and out of the work (GAS #103).
+      project: stateRoot
+        ? createProjectDoor({
+            stateRoot,
+            identity,
+            executor: sandboxing.executor,
+            record: (direction, moved) =>
+              emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildProjectTransfer(identity, direction, moved) }),
+            log,
+            env,
           })
         : null,
       record: (refused) =>

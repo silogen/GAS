@@ -34,6 +34,9 @@
 //   axis.workspace_seed { lineage, source_lease_id, source_synced, files,
 //                         bytes, digest, skipped[], refused } — a turn lease
 //                         started from its work's files (names and hashes)
+//   axis.project_in / axis.project_out { lineage, lease_id, files, bytes,
+//                         digest, skipped[] (in only) } — a developer's checkout
+//                         into the work-root, or work head files out to it
 //   axis.harness.conversation { lineage, harness, conversation_id, resumed }
 //                         — the harness conversation a work continues (an id)
 //   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound,
@@ -414,6 +417,26 @@ export function buildWorkspaceSeed(identity, seed) {
     skipped: seed.skipped ?? [],
     refused: seed.refused ?? null,
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
+  };
+}
+
+/** project_in / project_out — a developer's checkout came into the work-root
+ *  at the session door, or files of the work head went out to it
+ *  (gateway/project_door.js). Counts and a digest of names, sizes and hashes,
+ *  never content. */
+export function buildProjectTransfer(identity, direction, moved) {
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: direction === "in" ? "axis.project_in" : "axis.project_out",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    lease_id: moved.lease_id,
+    identity: identity.identityBlock(),
+    files: moved.files ?? 0,
+    bytes: moved.bytes ?? 0,
+    digest: moved.digest ?? null,
+    ...(direction === "in" ? { skipped: moved.skipped ?? [] } : {}),
   };
 }
 
