@@ -698,8 +698,11 @@ URL that went out), `rule_ids` (DefenseClaw's data rules that matched),
 `consult` (`class`, `policy_digest`), `approval` once it was held
 (`approval_id`, `held_for`, `decision`, `approver`), and, once sent,
 `trusted` (the page does not taint by origin), `content_type`, `hops`
-(redirects as `{from_host, to_host, status}`), `result_digest`,
-`result_chars` and `latency_ms`; on `failed`, `reason`. Never the page.
+(redirects as `{from_host, to_host, status}`), `result_digest` and
+`result_chars` (of the text returned, which is what `trusted` is keyed on),
+`page_chars` and `cut: true` when the page was longer than `result_chars`
+allows and was cut, and `latency_ms`; on `failed`, `reason` (what the site or
+the network said; the model is told only GAS's own wording). Never the page.
 
 ```json
 {
@@ -1333,7 +1336,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
 | `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result, and the kind of finding in plain words when the rule ids name one (a prompt injection, a credential, an attempt to send data out, company or personal data); the rule ids are only here. Also when `class` is `unreachable` because no answer came in time (`reason` "DefenseClaw did not answer within N ms", asked once more first, or DefenseClaw's "HTTP 504"): the notice says the result could not be checked and that the call already ran, so it is not to be repeated |
-| `trusted_origin` | A `web_fetch` result whose digest is a page the gateway fetched from a catalog trusted prefix (§3.9.1 `trusted`): it does not taint as `outside_source`. False when the harness carried back anything but the page as sent |
+| `trusted_origin` | A `web_fetch` result whose digest is one the gateway returned as not tainting: a page from a catalog trusted prefix as returned (§3.9.1 `trusted`), or GAS's own refusal or failure message. It does not taint as `outside_source`. False when the harness carried back anything but the text as sent |
 | `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below). A result withheld for want of a timely answer has neither `consult_unreachable` nor `unscanned`, and has `consult_confirm` when another of its pieces matched a rule |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 
