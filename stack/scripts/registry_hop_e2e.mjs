@@ -57,6 +57,7 @@ export const IMPORT_REQUESTS = `.venv/bin/python -c 'import requests; print("E2E
 const ENV_DROPPED = [
   "AXIS_LEASE_ID", "AXIS_NEW_WORK", "AXIS_TASK", "CLAUDE_CONFIG_DIR", "GAS_CONVERSATIONS_DIR", "GAS_HARNESS_CONVERSATION_ID",
   "GAS_HARNESS_LAUNCH", "GAS_PLAN_FIRST", "GAS_PLANNING", "GAS_PROJECT_MEMORY", "GAS_PROJECT_MEMORY_REF", "GAS_REGISTRY_CACHE",
+  "GAS_POLICY_AUTHORITY", "ADMISSION_ENGINE", "ADMISSION_MODE",
 ];
 
 let OUT = "";
@@ -237,7 +238,7 @@ async function openSession(name, { catalog, approver, repo, launch = null, conve
     LEMON_CLASSIFY: "on",
     LEMON_CLASSIFY_MODE: "keyword",
     APPROVER_GATEWAY_SOCKET: approver.socket,
-    GAS_POLICY_AUTHORITY: "amd",
+    GAS_POLICY_ENGINES: "amd",
     ADMISSION_RULES: RULES,
     GAS_REGISTRY_HOP: "on",
     HARNESS_IN_VM: "0",
