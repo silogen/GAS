@@ -171,6 +171,18 @@ export class BrokerRemote {
     return r?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable, command_id: null };
   }
 
+  attachTerminal(args = {}) {
+    return this.#write("terminal.attach", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
+  }
+
+  checkTerminal(args = {}) {
+    return this.ledger.call("terminal.check", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
+  }
+
+  detachTerminal(args = {}) {
+    return this.#write("terminal.detach", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
+  }
+
   commitTurnChild({ identity, envelope, approval = null, approver = null, parent_lease_id = null, egress = [], catalog = null, category = null, subagent = false, ttl_sec = null, env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {

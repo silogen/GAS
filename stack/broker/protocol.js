@@ -23,6 +23,9 @@ export const GATEWAY_OPS = new Set([
   "commitLineageComplete",
   "commitRunAdmit",
   "commitHarnessStart",
+  "terminal.attach",
+  "terminal.check",
+  "terminal.detach",
   "commitTurnChild",
   "commitCatalogChildren",
   "retireLeaseCone",
@@ -36,7 +39,7 @@ export const GATEWAY_OPS = new Set([
 
 export const HELPER_OPS = new Set(["health", "receipt.redeem", "harness.redeem"]);
 
-export const PROXY_OPS = new Set(["health", "ticket.check", "file.check"]);
+export const PROXY_OPS = new Set(["health", "ticket.check", "file.check", "person.check"]);
 
 /** Events only the broker writes. An `emit` of one from the gateway is refused. */
 export const BROKER_EVENTS = new Set([
@@ -45,6 +48,8 @@ export const BROKER_EVENTS = new Set([
   "axis.receipt.redeemed",
   "axis.harness.intent",
   "axis.harness.redeemed",
+  "axis.terminal.attach",
+  "axis.terminal.detach",
   "axis.ticket.checked",
   "broker.authority_manifest",
   "axis.policy_probe.admitted",

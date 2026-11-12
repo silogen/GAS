@@ -13,7 +13,8 @@
 # Point Claude Code at it:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:${GATEWAY_PORT:-13400}
 #   export ANTHROPIC_AUTH_TOKEN="$GATEWAY_MCP_TOKEN"   # with GATEWAY_MODEL_AUTH=token
-#   claude -p "..." --mcp-config gateway/mcp.json --allowedTools mcp__axis__run ...
+#   claude -p "..." --mcp-config gateway/mcp.json \
+#     --allowedTools mcp__axis__run,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep ...
 #
 # Config (env; sensible defaults shown):
 #   GATEWAY_PORT          13400            listen port (inference + /mcp)
@@ -61,9 +62,14 @@
 #                                          model sees it; a vetoed result is withheld, and
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
-#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__delegate,mcp__axis__session_info,TodoWrite,AskUserQuestion,ExitPlanMode
+#   GAS_WORKSPACE_TOOLS   mcp__axis__run,mcp__axis__delegate,mcp__axis__session_info, the file tools,
+#                         TodoWrite,AskUserQuestion,ExitPlanMode
 #                                          the gateway's own tools and the harness's
 #                                          bookkeeping: results trusted as the user's side
+#   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
+#                                          each down run's path (lease, verdict, receipt,
+#                                          AXIS under the turn's envelope); text only.
+#                                          off: not served
 #   GAS_DELEGATE          off              on: serve delegate, a governed subagent per call on a
 #                                          lease minted under the turn (gateway/subagent.js)
 #   GAS_DELEGATE_HARNESS  scripts/subagent_claude.sh   what a subagent runs in; prints its answer

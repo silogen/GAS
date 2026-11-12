@@ -18,4 +18,5 @@ workspace = true
 libc = "0.2"
 nix = { workspace = true, features = ["socket", "uio", "user", "fs"] }
 thiserror.workspace = true
+serde_json.workspace = true
 sandbox-protocol.workspace = true

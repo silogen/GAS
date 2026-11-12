@@ -6,8 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  FILE_TOOLS,
   SOURCE_CLASS,
   contentConsult,
+  describeTaint,
   exceedsTaintCap,
   governBetas,
   ingressConfig,
@@ -154,6 +156,43 @@ test("withholdResults: the withheld result's content becomes the notice; its id 
   assert.doesNotMatch(notice, /try this fix/);
 });
 
+test("withheldNotice: names the kind of finding by rule family, never the rule", () => {
+  const digest = ingressDigest("x");
+  const kind = (rule_ids) => withheldNotice({ digest, consult: { class: "CRITICAL", rule_ids } });
+  const said = (text) => text.match(/model\.(?: It looked like (.+)\.)? Do not/)?.[1] ?? null;
+  assert.equal(said(kind(["TRUST-IGNORE-PREVIOUS"])), "a prompt injection");
+  assert.equal(said(kind(["AMD-PROMPT-HIDDEN-INSTRUCTION"])), "a prompt injection");
+  assert.equal(said(kind(["SEC-AWS-KEY"])), "a credential");
+  assert.equal(said(kind(["AMD-PROMPT-PRIVATE-KEY"])), "a credential");
+  assert.equal(said(kind(["ENT-CUSTOMER-NAME"])), "company or personal data");
+  assert.equal(said(kind(["AMD-PROMPT-EXFIL", "TRUST-IGNORE-PREVIOUS"])), "a prompt injection and an attempt to send data out");
+  assert.equal(said(kind(["SEC-PRIVKEY", "AMD-PROMPT-EXFIL", "AMD-PROMPT-HIDDEN-INSTRUCTION"])), "a prompt injection, a credential and an attempt to send data out");
+  assert.equal(kind(["JUDGE-UNSAFE"]), withheldNotice({ digest }), "a rule outside the families names no kind");
+  assert.equal(kind([]), withheldNotice({ digest }));
+  assert.match(kind(["TRUST-IGNORE-PREVIOUS"]), /^\[withheld by GAS \(sha256:[0-9a-f]{64}\): this tool result was not passed to the model\. /);
+  for (const id of ["TRUST-IGNORE-PREVIOUS", "SEC-AWS-KEY", "AMD-PROMPT-EXFIL", "ENT-CUSTOMER-NAME"]) {
+    assert.doesNotMatch(kind([id]), new RegExp(id));
+  }
+});
+
+test("describeTaint: what started the taint in force, with which tool and when", () => {
+  const at = 1793768891.5; // 2026-11-04T05:08:11Z
+  const began = (reasons, tool = "mcp__qa__ask") => describeTaint({ cleared: null, began: { tool, reasons, at } });
+  assert.equal(describeTaint(null), null);
+  assert.equal(describeTaint({ cleared: { by: "ops" }, began: { tool: "t", reasons: ["outside_source"], at } }), null);
+  assert.equal(describeTaint({ cleared: null }), "the session is tainted");
+  assert.equal(began(["outside_source", "consult_veto"]), "the session read outside content (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["consult_veto"]), "a tool result was withheld (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["defenseclaw_chain"], "mcp__axis__run"), "DefenseClaw raised a tool-call chain (mcp__axis__run, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["consult_veto", "defenseclaw_chain"]), "a tool result was withheld (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["consult_confirm"]), "a tool result was flagged (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["classifier_flag"]), "a tool result was flagged (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["consult_unreachable", "unscanned"]), "a tool result could not be checked (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["classifier_unreachable"]), "a tool result could not be checked in time (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["unscanned"]), "a tool result was too long to check in full (mcp__qa__ask, 2026-11-04T05:08:11Z)");
+  assert.equal(began(["outside_source"], null), "the session read outside content (unknown tool, 2026-11-04T05:08:11Z)");
+});
+
 test("withholdResults: an OpenAI tool message is replaced whole", () => {
   const body = openai();
   const rs = toolResults(body);
@@ -178,7 +217,19 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.throws(() => ingressConfig({ GAS_INGRESS: "observe" }), /off\|on/);
   assert.deepEqual(
     [...ingressConfig({}).workspaceTools],
-    ["mcp__axis__run", "mcp__axis__delegate", "mcp__axis__session_info", "TodoWrite", "AskUserQuestion", "ExitPlanMode"],
+    [
+      "mcp__axis__run",
+      "mcp__axis__delegate",
+      "mcp__axis__session_info",
+      "mcp__axis__read",
+      "mcp__axis__write",
+      "mcp__axis__edit",
+      "mcp__axis__glob",
+      "mcp__axis__grep",
+      "TodoWrite",
+      "AskUserQuestion",
+      "ExitPlanMode",
+    ],
   );
   assert.deepEqual([...ingressConfig({ GAS_WORKSPACE_TOOLS: "mcp__axis__run, Read" }).workspaceTools], ["mcp__axis__run", "Read"]);
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "1000" }).scanChars, 1000);
@@ -320,4 +371,18 @@ test("ungovernedToolUses: calls to tools the model was not offered, in both shap
   ]);
   assert.deepEqual(ungovernedToolUses(anthropic()), [{ id: "toolu_2", name: "mcp__qa__ask" }]);
   assert.deepEqual(ungovernedToolUses({ messages: [{ role: "user", content: "hi" }] }), []);
+});
+
+test("the gateway's file tools are its own under strip-all and refuse: offered, and never an ungoverned call", () => {
+  const fileTools = FILE_TOOLS.map((t) => `mcp__axis__${t}`);
+  const body = {
+    tools: [...fileTools, "Read"].map((name) => ({ name, input_schema: { type: "object" } })),
+    messages: [
+      { role: "user", content: "fix it" },
+      { role: "assistant", content: fileTools.map((name, i) => ({ type: "tool_use", id: `toolu_${i}`, name, input: {} })) },
+    ],
+  };
+  assert.deepEqual(offerOnlyServedTools(body), ["Read"], "Claude Code's own Read goes; the gateway's read stays");
+  assert.deepEqual(body.tools.map((t) => t.name), fileTools);
+  assert.deepEqual(ungovernedToolUses(body), []);
 });

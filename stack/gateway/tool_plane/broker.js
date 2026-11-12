@@ -30,7 +30,13 @@ import {
   LEASE_OP,
   LEASE_STATE,
 } from "../../shared/lease_authority.js";
-import { HARNESS_RECEIPT_PREFIX, liveLease } from "../../broker/checks.js";
+import {
+  HARNESS_RECEIPT_PREFIX,
+  attachTerminal as attachTerminalChecked,
+  checkTerminal as checkTerminalChecked,
+  detachTerminal as detachTerminalChecked,
+  liveLease,
+} from "../../broker/checks.js";
 import { capMintToEnvelope, capMintToLease, envelopeWithin, grantsWithin } from "../../shared/catalog_admit.js";
 import { normalizeAxis, normalizeEgress } from "../../shared/catalog.js";
 import { subagentLimits } from "../../shared/subagent_limits.js";
@@ -688,6 +694,41 @@ export function commitHarnessStart(sink, { identity, harness_sha256 } = {}) {
     });
     return { ok: true, reason: null, command_id };
   });
+}
+
+/** The lease a terminal is attached under: the work's root, which every turn's lease is under. */
+function terminalLease(identity) {
+  return identity?.lineage?.campaign_id || identity?.lineage?.lease_id || null;
+}
+
+/**
+ * A person's terminal onto the session's harness, through the session door:
+ * the broker checks the work's root lease is live and that `uid` is the owner
+ * the kernel named when the session started, and records axis.terminal.attach
+ * (broker/checks.js). Without a broker process the same check runs here.
+ *
+ * @returns {{ok:boolean, reason:string|null, lease_id?:string, lease_epoch?:number}}
+ */
+export function attachTerminal(sink, { identity, uid, sandbox_id, rows, cols } = {}) {
+  const args = { session: identity?.session, lease_id: terminalLease(identity), uid, sandbox_id, rows, cols };
+  if (sink?.brokerRemote) return sink.brokerRemote.attachTerminal(args);
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return { ok: false, reason: LEASE_CODE.store_unavailable };
+  return attachTerminalChecked(sink, args);
+}
+
+/** Whether an attached terminal may stay: its lease still lives at the epoch it was attached at. */
+export function checkTerminal(sink, { lease_id, lease_epoch } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.checkTerminal({ lease_id, lease_epoch });
+  if (!sink?.ok?.()) return { ok: false, reason: LEASE_CODE.store_unavailable };
+  return checkTerminalChecked(sink, { lease_id, lease_epoch });
+}
+
+/** The end of an attach, recorded: bytes each way, the filter's drops by kind, and why. */
+export function detachTerminal(sink, { identity, lease_id, uid, sandbox_id, bytes_out, bytes_in, dropped, reason } = {}) {
+  const args = { session: identity?.session, lease_id, uid, sandbox_id, bytes_out, bytes_in, dropped, reason };
+  if (sink?.brokerRemote) return sink.brokerRemote.detachTerminal(args);
+  if (!sink?.ok?.() || typeof sink.runInWriteTx !== "function") return { ok: false, reason: LEASE_CODE.store_unavailable };
+  return detachTerminalChecked(sink, args);
 }
 
 /**
