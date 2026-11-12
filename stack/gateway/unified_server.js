@@ -92,11 +92,17 @@ import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
 import { RELEASE_ON, harnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
-import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
+import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
 import { sessionHarness } from "../shared/agent_id.js";
-import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
+import {
+  hostLeaseSettler,
+  leaseCgroupsForProcess,
+  leaseLimitsDigest,
+  leaseLimitsFor,
+  runInLeaseCgroup,
+} from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
@@ -347,7 +353,7 @@ export function createUnifiedGateway({
   const seeder = createWorkspaceSeeder({
     sink,
     stateRoot,
-    executor: sandboxing.executor,
+    executor: sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups),
     record: (who, seed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
     log,
@@ -1270,7 +1276,8 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
+        const unseeded =
+          turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.
@@ -1335,6 +1342,7 @@ export function createUnifiedGateway({
           env,
           stateRoot,
           ...judged,
+          workspaceNotSeeded: unseeded,
           harness,
           exec: runExec,
           approver: env.GATEWAY_APPROVER || leaseApprover.get(call.lineage?.lease_id) || null,
@@ -1422,6 +1430,8 @@ export function createUnifiedGateway({
         own.delete(leaseId);
         return leaseCgroups.release(leaseId);
       },
+      idle: (leaseId) => leaseCgroups.idle(leaseId),
+      quiet: (leaseId) => leaseCgroups.quiet(leaseId),
       async close() {
         await Promise.all([...own].map((id) => leaseCgroups.release(id)));
         own.clear();
@@ -1459,7 +1469,8 @@ export function createUnifiedGateway({
     const timeoutMs = subagentTimeout(delegation);
     if (!timeoutMs) return refuse("no_time_left", { deadline_ms: delegation.deadline });
     // The subagent starts from this turn's files as they are now.
-    await seeder.ensure(identity.forCall());
+    const seeded = await seeder.ensure(identity.forCall());
+    if (unseededReason(seeded)) return refuse("parent_not_synced", { sync_error: seeded.sync_error ?? seeded.refused });
     if (sandboxing.executor) {
       const synced = await sandboxing.executor.syncLease(parentLease);
       if (!synced.ok && synced.reason !== "not_imported") return refuse("parent_not_synced", { sync_error: synced.reason });

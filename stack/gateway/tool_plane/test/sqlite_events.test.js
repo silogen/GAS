@@ -158,12 +158,17 @@ test("workspace_seed and harness.conversation carry ids, counts and digests only
     bytes: 11,
     digest: "sha256:ab",
     skipped: ["link (symlink)"],
+    head_before: "L-turn1",
+    head_advanced: true,
   });
   assert.equal(seed.event, "axis.workspace_seed");
   assert.equal(seed.lease_id, "L-turn2");
   assert.equal(seed.source_lease_id, "L-turn1");
   assert.equal(seed.source_synced, true);
   assert.equal(seed.refused, null);
+  assert.deepEqual([seed.head_before, seed.head_advanced], ["L-turn1", true]);
+  const refused = buildWorkspaceSeed(id(), { lease_id: "L-turn3", refused: "source_lost", sync_error: "sandbox_lost" });
+  assert.deepEqual([refused.head_before, refused.head_advanced, refused.sync_error], [null, false, "sandbox_lost"]);
   assert.deepEqual(
     Object.keys(seed).filter((k) => /content|text|body/.test(k)),
     [],

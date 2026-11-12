@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 import {
   LeaseCgroups,
+  hostLeaseSettler,
   leaseCgroupsForProcess,
   leaseLimitsDigest,
   leaseLimitsFor,
@@ -159,6 +160,41 @@ test("release kills what is left in the lease's cgroup, then removes it; close r
     await cgroups.close();
     assert.equal(existsSync(l3) || existsSync(l4), false);
   }));
+
+test("release says whether the lease's cgroup emptied, once for every caller; quiet never kills", () =>
+  withDir(async (root) => {
+    const cgroups = new LeaseCgroups(root);
+    const populated = (id, n) => writeFileSync(join(root, `lease-${id}`, "cgroup.events"), `populated ${n}\nfrozen 0\n`);
+    cgroups.procsFor("L1", SET);
+    populated("L1", 1);
+    assert.equal(cgroups.idle("L1"), false);
+    assert.equal(await cgroups.quiet("L1"), false);
+    assert.equal(existsSync(join(root, "lease-L1", "cgroup.kill")), false);
+    populated("L1", 0);
+    assert.equal(cgroups.idle("L1"), true);
+    assert.equal(cgroups.idle("never-made"), true);
+    assert.equal(cgroups.idle("../escape"), false);
+
+    // Its files stay, as a cgroup whose processes outlive the kill does.
+    const stuck = cgroups.release("L1");
+    assert.equal(await cgroups.quiet("L1"), false);
+    assert.equal(await stuck, false);
+    assert.equal(await cgroups.release("L1"), false);
+
+    cgroups.procsFor("L2", SET);
+    for (const f of readdirSync(join(root, "lease-L2"))) rmSync(join(root, "lease-L2", f));
+    assert.equal(await cgroups.release("L2"), true);
+    assert.equal(await cgroups.quiet("L2"), true);
+  }));
+
+test("hostLeaseSettler: a lease whose commands outlived its release is source_busy", async () => {
+  const quiet = { value: false };
+  const settler = hostLeaseSettler(() => ({ quiet: async () => quiet.value }));
+  assert.deepEqual(await settler.settle("L1"), { current: false, inSandbox: false, error: "source_busy" });
+  quiet.value = true;
+  assert.deepEqual(await settler.settle("L1"), { current: true, inSandbox: false });
+  assert.deepEqual(await hostLeaseSettler(() => null).settle("L1"), { current: true, inSandbox: false });
+});
 
 test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets none or they are off", () =>
   withDir((dir) => {

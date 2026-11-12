@@ -38,10 +38,16 @@ import {
   buildHarnessConversation,
 } from "./sqlite_events.js";
 import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
-import { createWorkspaceSeeder } from "./workspace_seed.js";
+import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
 import { sessionHarness } from "../../shared/agent_id.js";
-import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
+import {
+  hostLeaseSettler,
+  leaseCgroupsForProcess,
+  leaseLimitsDigest,
+  leaseLimitsFor,
+  runInLeaseCgroup,
+} from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
@@ -140,7 +146,7 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
 const seeder = createWorkspaceSeeder({
   sink,
   stateRoot,
-  executor: sandboxing.executor,
+  executor: sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups),
   record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
   log,
   headKey: identity.presentedLeaseId,
@@ -328,7 +334,8 @@ server.tool(
         seq,
       },
       async ({ resolved, bound }) => {
-    if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
+    const unseeded =
+      turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Every lease runs under its own envelope policy, verified against its
     // committed pin (H0 per policy; a missing pin is NOT a silent pass). A lease
@@ -371,6 +378,7 @@ server.tool(
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
         : null,
       resultBodies: !(bound && resolved.reason === "catalog_allow"),
+      workspaceNotSeeded: unseeded,
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,

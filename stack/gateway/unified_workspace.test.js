@@ -55,6 +55,8 @@ function emulatedHelper(stateRoot) {
       },
     };
   };
+  /** `fail.sync`: every sync-back fails, as a corrupt export does. */
+  const fail = { sync: false };
   let n = 0;
   const create = async () => {
     const id = `sbx-${++n}`;
@@ -74,6 +76,7 @@ function emulatedHelper(stateRoot) {
       },
       syncBack: async ({ path, keep }) => {
         calls.push({ op: "sync_back", id, path });
+        if (fail.sync) throw new Error("extract: archive arrived with another sha256");
         if (gate) {
           const held = gate;
           held.reach();
@@ -96,7 +99,7 @@ function emulatedHelper(stateRoot) {
       },
     };
   };
-  return { create, calls, hold, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
+  return { create, calls, hold, fail, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
 }
 
 async function fixture(extra = {}) {
@@ -317,6 +320,74 @@ test("sandbox: an idle sandbox is synced back and destroyed before the helper co
   } finally {
     await gw.close();
     helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: a turn whose previous turn did not sync back runs nothing; once it syncs, the next turn has its files", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helper = emulatedHelper(f.env.AXIS_STATE_ROOT);
+  const gw = createUnifiedGateway({ env: { ...f.env }, createSandbox: helper.create });
+  try {
+    await gw.classifyRequest(newTurn("run the build"));
+    const t1 = (await gw.runTool("write notes.txt hello from turn 1")).event.lease_id;
+    const root = gw.identity.lineage.campaign_id;
+    const head = () => JSON.parse(readFileSync(join(`${f.env.AXIS_STATE_ROOT}.heads`, `${root}.json`), "utf8")).lease_id;
+
+    helper.fail.sync = true;
+    await gw.classifyRequest(newTurn("run the tests"));
+    const refused = await gw.runTool("write other.txt from turn 2");
+    const t2 = refused.event.lease_id;
+    assert.deepEqual([refused.ran, refused.event.decision, refused.event.block_reason], [false, "block", "workspace_not_seeded"]);
+    assert.match(refused.mcpText, /^\[blocked\] workspace not seeded.*: source_not_synced: .*another sha256.*command was not run/);
+    assert.equal(helper.calls.some((c) => c.op === "exec" && c.cwd === t2), false, "nothing ran on turn 2's lease");
+    assert.equal(head(), t1);
+    const seed = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual(
+      [seed.lease_id, seed.source_lease_id, seed.refused, seed.head_before, seed.head_advanced],
+      [t2, t1, "source_not_synced", t1, false],
+    );
+    assert.match(seed.sync_error, /another sha256/);
+
+    helper.fail.sync = false;
+    await gw.classifyRequest(newTurn("run the tests again"));
+    const read = await gw.runTool("read notes.txt");
+    assert.equal(read.result.stdout, "hello from turn 1\n");
+    const reseeded = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual([reseeded.source_lease_id, reseeded.head_before, reseeded.head_advanced], [t1, t1, true]);
+    assert.equal(head(), read.event.lease_id);
+  } finally {
+    await gw.close();
+    helper.cleanup();
+    await f.cleanup();
+  }
+});
+
+test("sandbox: after a gateway that ran the work dies, its next session does not copy the stale host files", async () => {
+  const f = await fixture({ SANDBOX_SOCKET: "/nonexistent/helper.sock" });
+  const helpers = [emulatedHelper(f.env.AXIS_STATE_ROOT), emulatedHelper(f.env.AXIS_STATE_ROOT)];
+  const dead = createUnifiedGateway({ env: { ...f.env }, createSandbox: helpers[0].create });
+  let resumed = null;
+  try {
+    await dead.classifyRequest(newTurn("run the build"));
+    const t1 = (await dead.runTool("write notes.txt only in the sandbox")).event.lease_id;
+    const root = dead.identity.lineage.campaign_id;
+    // No close: the process died with turn 1 still in its sandbox.
+    resumed = createUnifiedGateway({
+      env: { ...f.env, AXIS_SESSION: "uni-work-2", AXIS_LEASE_ID: root },
+      createSandbox: helpers[1].create,
+    });
+    await resumed.classifyRequest(newTurn("run the tests"));
+    const refused = await resumed.runTool("read notes.txt");
+    assert.equal(refused.event.block_reason, "workspace_not_seeded");
+    assert.match(refused.mcpText, /: source_lost: .*AXIS_NEW_WORK/);
+    assert.equal(helpers[1].calls.some((c) => c.op === "exec"), false);
+    const seed = f.events("axis.workspace_seed").at(-1);
+    assert.deepEqual([seed.source_lease_id, seed.refused, seed.sync_error], [t1, "source_lost", "sandbox_lost"]);
+  } finally {
+    await resumed?.close();
+    await dead.close();
+    for (const h of helpers) h.cleanup();
     await f.cleanup();
   }
 });

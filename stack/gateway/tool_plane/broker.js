@@ -104,6 +104,7 @@ function blockedAdmit(env, extra = {}) {
     auditRequired: auditRequired(env),
     policyWouldDeny: extra.policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
     guardUnavailable: extra.guardUnavailable === true,
+    workspaceNotSeeded: Boolean(extra.workspaceNotSeeded),
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
@@ -450,6 +451,7 @@ export function commitRunAdmit(sink, args) {
     stateRoot = null,
     policyWouldDeny = false,
     guardUnavailable = false,
+    workspaceNotSeeded = null,
     requireApproval = false,
     policyDigest = null,
     approver = null,
@@ -460,6 +462,7 @@ export function commitRunAdmit(sink, args) {
   const flags = {
     policyWouldDeny,
     guardUnavailable,
+    workspaceNotSeeded,
     requireApproval,
     policyDigest,
     approver,
@@ -577,6 +580,7 @@ export function commitRunAdmit(sink, args) {
       policyWouldDeny:
         policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       leaseRevoked: false,

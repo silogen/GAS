@@ -10,7 +10,9 @@ import path from "node:path";
 
 import {
   DEFAULT_IDLE_CLOSE_MS,
+  SANDBOX_LOST,
   SessionSandboxExecutor,
+  inSandboxDir,
   SANDBOX_REFUSED_CODE,
   idleCloseMsFromEnv,
   callLimits,
@@ -295,7 +297,7 @@ test("a sandbox that cannot start fails closed as sandbox_error and is retried",
   assert.equal(only(calls, "exec").length, 0);
 });
 
-test("a lost sandbox releases its leases without sync-back; the next call boots a new one", async () => {
+test("a lost sandbox releases its leases without sync-back; they stay behind, the next lease boots a new one", async () => {
   const root = stateRoot();
   const fake = fakeFactory();
   const { ex, calls, released } = executor(root, {}, fake);
@@ -317,9 +319,55 @@ test("a lost sandbox releases its leases without sync-back; the next call boots 
   );
   assert.equal(only(calls, "sync_back").length, 0);
   lose = false;
+  // L2's host copy lacks what the lost sandbox wrote: it neither runs on it
+  // nor seeds another lease from it.
+  const stale = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(stale.code, SANDBOX_REFUSED_CODE);
+  assert.match(stale.stderr, /refused \(sandbox_lost\)/);
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  const other = await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  assert.equal(other.sandboxId, "sbx-2");
+  // An operator chose to continue from the host's copy.
+  fs.rmSync(path.join(inSandboxDir(root), "L2"));
   const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
   assert.equal(again.sandboxId, "sbx-2");
-  assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-2", "L2"]]);
+  assert.deepEqual(only(calls, "import").map((c) => c.slice(1)), [["sbx-1", "L2"], ["sbx-2", "L3"], ["sbx-2", "L2"]]);
+});
+
+test("a lease is marked in-sandbox until its directory comes back, across a gateway restart", async () => {
+  const root = stateRoot();
+  const marked = (id) => fs.existsSync(path.join(inSandboxDir(root), id));
+  const { ex } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  assert.equal(marked("L2"), true);
+  assert.equal(fs.statSync(inSandboxDir(root)).mode & 0o777, 0o700);
+  assert.deepEqual(await ex.settle("L2"), { current: true, inSandbox: true });
+  assert.equal(marked("L2"), false);
+  assert.equal(marked("L3"), true);
+
+  // The gateway restarted while L3 ran: the new process does not know it,
+  // but its mark says the host copy may be behind.
+  const { ex: restarted } = executor(root);
+  assert.deepEqual(await restarted.settle("L3"), { current: false, inSandbox: true, error: SANDBOX_LOST });
+  assert.deepEqual(await restarted.settle("L2"), { current: true, inSandbox: false });
+});
+
+test("approver stop hands the stopped leases back; one whose sync-back failed earlier stays behind", async () => {
+  const root = stateRoot();
+  const marked = (id) => fs.existsSync(path.join(inSandboxDir(root), id));
+  const { ex } = executor(root);
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+  await ex.exec({ command: "true", workspace: ensureLeaseWorkspace(root, "L3"), lease: L3, env: {} });
+  const sandbox = await ex.ready;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("rejected", "export_too_many");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.equal(await ex.stop(), true);
+  assert.equal(marked("L3"), false);
+  assert.equal(marked("L2"), true);
+  assert.deepEqual(await ex.settle("L2"), { current: false, inSandbox: true, error: SANDBOX_LOST });
 });
 
 test("a call failing for its own reasons keeps the sandbox", async () => {

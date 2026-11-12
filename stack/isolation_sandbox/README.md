@@ -428,6 +428,14 @@ command runs changes.
   destroys the VM. A VM the helper lost is released too (`sandbox_lost`): the
   next call boots a new one. A command already running is not interrupted.
   Each lease release is an `axis.sandbox_release` ledger event.
+- **Behind the VM.** From a lease's first import until its directory comes
+  back, `<state root>.in-sandbox/<lease_id>` says the host copy may lack what
+  the VM wrote; an approver stop, which discards it, removes it too. It
+  outlives the VM and the gateway: a lease still marked after its VM is gone
+  runs nothing (`sandbox_lost`) and seeds no later turn (`source_lost`; that
+  turn's calls are blocked, `workspace_not_seeded`). To continue from the
+  host copy (or one recovered from the helper's `export_root`), an operator
+  removes the mark; `AXIS_NEW_WORK` starts anew.
 - **One call at a time.** Calls of a session run in order, in its one VM.
 - **Fail closed.** A VM that cannot start, is `not_enforcing`, or was lost,
   and any other failure, returns an `AXIS:`-stamped refusal (exit 125), which

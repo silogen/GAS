@@ -11,7 +11,8 @@ import { join } from "node:path";
 
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
-import { createWorkspaceSeeder, holdsNoWork, readHead, writeHead } from "../workspace_seed.js";
+import { createWorkspaceSeeder, holdsNoWork, readHead, unseededReason, writeHead } from "../workspace_seed.js";
+import { SANDBOX_LOST } from "../session_sandbox.js";
 
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "workspace-seed-"));
@@ -43,18 +44,26 @@ async function setup() {
   return { sink, stateRoot, records, mint, write, read, seeder, call, cleanup };
 }
 
-test("a turn lease starts with the previous turn's files; inbox, tmp and links stay behind", async () => {
+test("a turn lease starts with the previous turn's files; inbox, tmp, .axis-tmp and links stay behind", async () => {
   const t = await setup();
   try {
     const root = t.mint("R");
     t.mint("T1", root);
     t.mint("T2", root);
     const s = t.seeder();
-    assert.deepEqual(await s.ensure(t.call("T1")), { lease_id: "T1", source_lease_id: null, source_synced: null });
+    assert.deepEqual(await s.ensure(t.call("T1")), {
+      lease_id: "T1",
+      source_lease_id: null,
+      source_synced: null,
+      head_before: null,
+      head_advanced: true,
+    });
     t.write("T1", "notes.txt", "hello\n");
     t.write("T1", "src/app.py", "print(1)\n");
     t.write("T1", "inbox/env-1.json", "{}");
     t.write("T1", "tmp/scratch", "x");
+    // What a call cut short leaves: AXIS creates it exclusively for each call.
+    t.write("T1", ".axis-tmp/scratch", "x");
     if (process.platform !== "win32") symlinkSync("/etc/passwd", join(t.stateRoot, "T1", "link"));
 
     const seed = await s.ensure(t.call("T2"));
@@ -65,6 +74,7 @@ test("a turn lease starts with the previous turn's files; inbox, tmp and links s
     assert.equal(t.read("T2", "src/app.py"), "print(1)\n");
     assert.equal(t.read("T2", "inbox/env-1.json"), null);
     assert.equal(t.read("T2", "tmp/scratch"), null);
+    assert.equal(existsSync(join(t.stateRoot, "T2", ".axis-tmp")), false);
     if (process.platform !== "win32") {
       assert.equal(existsSync(join(t.stateRoot, "T2", "link")), false);
       assert.deepEqual(seed.skipped, ["link (symlink)"]);
@@ -125,11 +135,11 @@ test("a seed copies, never links: revoking or deleting one lease's directory lea
   }
 });
 
-test("the head the sandbox ran is synced back before the copy; one that did not sync seeds nothing", async () => {
+test("the head the sandbox ran is synced back before the copy; one that did not sync seeds nothing and stays the head", async () => {
   const t = await setup();
   try {
     const root = t.mint("R");
-    for (const id of ["T1", "T2", "T3"]) t.mint(id, root);
+    for (const id of ["T1", "T2", "T3", "T4", "T5", "T6"]) t.mint(id, root);
     const order = [];
     const executor = {
       settle: async (leaseId, { reason }) => {
@@ -153,6 +163,32 @@ test("the head the sandbox ran is synced back before the copy; one that did not 
     assert.equal(refused.sync_error, "export_too_many");
     assert.equal(refused.source_synced, false);
     assert.equal(holdsNoWork(join(t.stateRoot, "T3")), true);
+    // Nothing runs on T3, and T2 stays the head the next turn is seeded from.
+    assert.match(unseededReason(refused), /^source_not_synced: .*export_too_many/);
+    assert.equal(readHead(t.stateRoot, root), "T2");
+    assert.equal(unseededReason(seed), null);
+
+    executor.settle = async () => ({ current: true, inSandbox: true });
+    const retried = await s.ensure(t.call("T4"));
+    assert.equal(retried.source_lease_id, "T2");
+    assert.equal(t.read("T4", "built.txt"), "from the sandbox\n");
+    assert.equal(readHead(t.stateRoot, root), "T4");
+
+    // T4's sandbox is gone before T4 came back: its host copy is not copied.
+    executor.settle = async () => ({ current: false, inSandbox: true, error: SANDBOX_LOST });
+    const lost = await s.ensure(t.call("T5"));
+    assert.equal(lost.refused, "source_lost");
+    assert.equal(holdsNoWork(join(t.stateRoot, "T5")), true);
+    assert.equal(readHead(t.stateRoot, root), "T4");
+    assert.match(unseededReason(lost), /^source_lost: .*AXIS_NEW_WORK/);
+
+    // On host AXIS: T4's commands outlived its retirement.
+    executor.settle = async () => ({ current: false, inSandbox: false, error: "source_busy" });
+    const busy = await s.ensure(t.call("T6"));
+    assert.equal(busy.refused, "source_busy");
+    assert.equal(busy.source_synced, null);
+    assert.equal(readHead(t.stateRoot, root), "T4");
+    assert.match(unseededReason(busy), /^source_busy: .*still running/);
   } finally {
     await t.cleanup();
   }
@@ -197,7 +233,13 @@ test("a new work starts empty while another work has files", async () => {
     const fresh = t.mint("RNEW");
     t.mint("N1", fresh);
     const seed = await s.ensure(t.call("N1"));
-    assert.deepEqual(seed, { lease_id: "N1", source_lease_id: null, source_synced: null });
+    assert.deepEqual(seed, {
+      lease_id: "N1",
+      source_lease_id: null,
+      source_synced: null,
+      head_before: null,
+      head_advanced: true,
+    });
     assert.equal(holdsNoWork(join(t.stateRoot, "N1")), true);
   } finally {
     await t.cleanup();
