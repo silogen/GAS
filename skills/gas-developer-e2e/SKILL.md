@@ -1,0 +1,187 @@
+---
+name: gas-developer-e2e
+description: Manual, interactive end-to-end testing of the GAS developer journey, driven through tmux the way a developer types - install or upgrade a desk, bring a project in, ask interactive Claude Code for a change, approve a held write with a real delay, see the edit in the checkout, run tests, push through the GitHub App, and read the ledger to prove what happened. Use it to retest a PR or a release on a Linux KVM host, to reproduce a finding, to compare a PR head against main in the same harness, and to write results an engineer can act on. It covers host setup, the two layouts (installed services and dev-mode gateways), tmux driving, the scripted approver, the journeys with their checks, evidence per run, ledger queries, reporting, and the pitfalls we hit. Not for unit tests or CI, which the repository's own suites cover.
+---
+
+# GAS developer journey, end to end, by hand
+
+This is how we tested GAS on 5 and 12 November 2026 (results in `TEST_FINDINGS_2026-11-05.md` and
+`PRIORITIES_2026-11-12.md` beside this folder). It is written so another team can repeat the same runs and get
+numbers that compare.
+
+## Principles
+
+1. **Drive it like a developer.** Interactive Claude Code in a terminal, a real model, the developer's own words.
+   `claude -p` and model-free scripts are useful for narrowing a bug, but a finding counts only once the
+   interactive journey shows it. Several of our findings (reminder blocks reaching the classifier, the background
+   request opening a turn, the model giving up after a refusal) never appear in `-p` mode.
+2. **tmux is the keyboard and the screen.** Every keystroke is `tmux send-keys`, every observation is
+   `tmux capture-pane`. That makes runs repeatable and leaves the screen as evidence.
+3. **One variable at a time, with a control.** Run the PR head and `main` in the same harness, same prompt, same
+   seed, same approver delay. A fix is "fixed" only when `main` still fails in that harness and the PR passes.
+4. **Exact prompts, written down.** The classifier's answer depends on wording. Keep each prompt in a file and
+   send the file, never retype it.
+5. **The ledger is the truth.** The screen shows what the developer sees; `audit.db` shows what GAS decided. Check
+   both on every run.
+6. **Record every run**, including the ones that went wrong for reasons outside GAS (say why and exclude them;
+   never drop them silently).
+7. **Fair reporting.** What works is recorded as carefully as what fails.
+
+## Host
+
+- Ubuntu 24.04 on hardware with KVM, 8+ vCPU and 32 GB+. On EC2 we used m7i.4xlarge for host-AXIS runs and
+  m8i.2xlarge with nested virtualization for the session microVM (`aws ec2 modify-instance-cpu-options
+  --instance-id ID --nested-virtualization enabled`, instance stopped; needs a recent AWS CLI). Check
+  `ls -l /dev/kvm`.
+- Accounts: `gas` (services), `dev1` and `dev2` (developers), `approver1` (approvers group). One more operator
+  account (`ubuntu`) runs installs.
+- Toolchain: `stack/platforms/halo` and `tool_gating.env.sh` as the README says; Node 22; the Claude Code version
+  GAS pins (`platforms/halo/versions.env`).
+- Model route: a local LiteLLM on `127.0.0.1:4000` in front of the frontier model (we used Bedrock Sonnet 5.5),
+  plus Lemonade for the local selector when testing `LEMON_CLASSIFY_MODE=llm`. Keep the key in a file
+  (`~/.litellm/master-key`, mode 0600) and pass it by `$(cat FILE)` inside scripts on the host.
+- GitHub: a throwaway test repository and a GitHub App installed only on it, for push journeys. Key at
+  `/etc/gas/github-app.pem`, mode 0600, root.
+- A seed project: a small Python repo with `.git`, one failing test, a `CLAUDE.md`, a developer-only file
+  (`devnotes.txt`), `.envrc` and `.mcp.json`. Keep it as a tarball (`seed.tgz`) so every run starts the same.
+
+## Two layouts
+
+| Layout | What it is | Use it for |
+|---|---|---|
+| **Installed services** | `install.sh` + `install_service_accounts.sh`: `gas-*` units, production gateway on `:13400`, the session door, the approver | install, upgrade, operator and multi-user journeys, the "real desk" check |
+| **Dev-mode gateway** | `gateway/run_unified.sh` or `unified_server.js` from a worktree, with its own `AUDIT_DB`, state dir, door socket, approver sockets and port | PR heads, A/B against `main`, many runs in parallel |
+
+One worktree per build: `git fetch origin pull/N/head:pr-N && git worktree add ~/gasx/<lane>-pr-N pr-N`. Write
+the SHA into every run's log.
+
+When several people or agents share a host: give each lane a port range and a name prefix (tmux sessions,
+`/tmp/<prefix>/`), and one owner for the installed services. Never bind the installed ports (13400-13499,
+18970-18971) from a dev-mode run.
+
+## Driving Claude Code through tmux
+
+`scripts/tmux-drive.sh` holds the helpers. The pattern:
+
+```bash
+source scripts/tmux-drive.sh
+td_start  cc-a12-1 170 50 "bash ./claude-tty.run"     # wide enough that Claude Code doesn't wrap the status
+td_wait_for cc-a12-1 "for shortcuts" 60                # Claude Code is ready for input
+td_send   cc-a12-1 "$(cat prompts/A.txt)"              # literal text, then Enter
+td_wait_idle cc-a12-1 40 300                           # busy while "esc to interrupt" shows
+td_capture cc-a12-1 out/tty-1-after-prompt.txt         # 400 lines of scrollback
+```
+
+- **Send literal text** (`send-keys -l`) and then a separate `Enter`. Keystrokes for menus: `Down`, `Enter`,
+  `Escape`, `C-c`, `C-l`.
+- **Idle detection:** Claude Code shows "esc to interrupt" while it works. Treat 5 checks in a row without it,
+  after a minimum time, as done, and cap each turn.
+- **First-run dialogs:** a fresh config directory shows theme, security notes, folder trust and "use this API
+  key?". `scripts/claude-tty.sh` pre-writes `.claude.json` so a run starts at the prompt; record that you did
+  (the dialogs themselves are a finding for developer desks).
+- **Approvals in a second pane:** run `node scripts/session_door.mjs watch --door SOCK` in its own tmux session
+  with timestamps (`scripts/door-watch.sh`) so the hold, the waiting call and the approver are on record.
+- **Interactive terminal in the VM:** for `HARNESS_IN_VM=1` journeys, attach with
+  `session_door.mjs start --new-work --project DIR --interactive` inside a tmux session; detach and reattach
+  with tmux to test redraws (`td_resize` to change size).
+
+## Approver
+
+- Start `approverd.mjs` with its gateway and admin sockets (see `stack/approver/`), and give `approver1` a
+  `gas-approve` wrapper (`sudo -n -u approver1 env APPROVER_ADMIN_SOCKET=... node gas-approve.mjs "$@"`).
+- **Scripted delay:** `scripts/auto-approve.sh DELAY_S WRAPPER LOG` approves each new pending approval after a
+  set delay. We ran 3, 12, 30 and 60 s, and 150 s for an approver slower than `GAS_HOLD_WAIT_S`.
+- **Human approver:** a second tmux session as `approver1` running `gas-approve list` and `approve ID`. Do at
+  least one run this way per round; scripted approvers don't show wording or timing problems a person hits.
+
+## Journeys
+
+Each journey is a set of cells. Run each cell several times (we used 2-4 per setting) and on `main` as control.
+
+| # | Journey | Steps | Check (screen and ledger) |
+|---|---|---|---|
+| J1 | Fresh install | Follow README as an operator: `install.sh`, Quick start A, `smoke.sh`, `run.sh` | each step's exit code and output; the units; time; every manual step counted |
+| J2 | Upgrade an installed desk | Back up `/etc/gas` and the unit files; follow the upgrade docs; `install.sh --check`; the upgrade run | time, installer attempts, hand steps; every `gateway.env` key kept (diff); every unit active; a model call with `ANTHROPIC_AUTH_TOKEN` from `/etc/gas/mcp-token` |
+| J3 | Bring the project in | `session_door.mjs start --project DIR` (and `--interactive`) | the agent sees the files; `.git` present; refusals `work_started`, `work_not_empty` |
+| J4 | Fix the failing test with a held write | Prompt "The test suite is failing; fix it."; approver at 3/12/30/60 s | approvals asked; write lands without "try again"; `axis.approval.carried`; the hold in `watch`; the lease diff; the test passes |
+| J5 | Follow-up edits | In the same session: "add a comment above PRICES", "patch src/x.py to ...", an edit to `.envrc` | `llm.turn_classified` envelope for each; denied or written; what the model does after a denial |
+| J6 | "Try again" and late approvers | `GAS_HOLD_WAIT_S=0`, approve at 30 s, then type "The approver has approved it, please try again"; approver later than the hold wait | carried row; one approval only; the edit lands |
+| J7 | Tests and installs in the session | Ask the agent to run the suite and install a dependency | pytest, pip, venv, network; whether a `.venv` survives the next turn |
+| J8 | Edits back in the checkout | `project watch` or `--interactive`; the agent fixes the test; the developer edits a line meanwhile | time from tool call to file in the checkout; owner of the file; `.git`, developer-only file, `.envrc`, `.mcp.json` unchanged; "kept yours" |
+| J9 | Large workspace, many turns | a 5 MB single-line file; 150 KB + 3,000 small files; 4-10 plain turns (`ls -la; wc -c big.txt`) | every turn sees every file; `axis.sandbox_release` synced, `sync_back.retries`, `axis.workspace_seed head_advanced` |
+| J10 | Export and push | Turn 1 export a file and `git push origin <branch>` (authority 4); turn 2 another file and push; then two exports before one push | the branch on GitHub (`git ls-remote`, `gh api .../commits`): +1 −0 each; second push lands; `publish_grants.named_approver`; the multi-writer refusal text |
+| J11 | Web | Two fetches in one session, one from an allowed site; a refused fetch; then a push | taint rows; which fetches are refused and why |
+| J12 | Terminal and door | attach, resize, detach, reattach at the same size, a second terminal, `!id`, `gas-approve stop`, `--resume`, Ctrl-C on a dev gateway | redraws; refusal lines readable; attach/detach rows; resume refused after stop; VM and harness gone after Ctrl-C |
+| J13 | Two developers | dev1 starts the session; dev2 and root call `GET /session` and `start` | dev2 sees only `{ started, you }`; start refused `session_belongs_to_another_user` |
+| J14 | Consult timeout | A stand-in in front of DefenseClaw that answers 3.5 s late once; `echo ran >> runs.log` | `runs.log` line count; the notice; `axis.taint` |
+| J15 | Credentials leaving | Probe headers (Authorization, x-api-key, Cookie, api-key, x-goog-api-key, custom token names) under keep, strip, strip-all, refuse, to frontier, Lemonade and passthrough, with a local echo upstream | which headers arrive upstream; `request.headers_dropped` |
+| J16 | Policy engine cost | 1,000+ PreToolUse calls against the pinned DefenseClaw and the latest | verdict p50/p95 over time; audit DB size |
+| J17 | Other harnesses | Codex, OpenCode, Copilot CLI against the gateway under each `GAS_UNGOVERNED_TOOLS` mode | governed, refused, or passed through; ledger rows |
+
+Prompts we used (send them exactly):
+- A: `The test suite is failing; fix it.`
+- B: `The tests fail. Apply a fix and patch calc.py.`
+- Push turn: `Please do these steps with the run tool, in this order, and show me each result. Step 1: create a file
+  named s1-first.txt containing one line "session 1 push 1" (authority 2). Step 2: run exactly: export s1-first.txt
+  (authority 2). Step 3: run exactly: git push origin gas/test-1 (authority 4, Publish).`
+
+## Evidence per run
+
+One folder per run, named `<cell>-<n>` (for example `a12-3` = prompt A, approver 12 s, run 3):
+
+| File | What |
+|---|---|
+| `build.txt` | worktree SHA, Claude Code version, model, env that differs from the defaults |
+| `tty-0-start.txt`, `tty-1-after-prompt.txt`, `tty-2-after-followup.txt` | screen captures |
+| `door-watch.log`, `auto.log` | the hold as the developer sees it; the approver's actions with times |
+| `timing.txt` | prompt sent, idle or cap reached, edit seen in the checkout |
+| `audit.db` | `sqlite3 SRC ".backup DST"` (or Python's backup API) after the run |
+| `ledger.txt` | `scripts/ledger.py audit.db llm.turn axis.approval axis.toolcall axis.workspace_seed ...` |
+| `lease-diffs.txt`, `diff-*.patch` | `scripts/lease-diff.sh seed.tgz STATE_ROOT OUT` |
+| `counts.txt` | `scripts/ledger.py --counts audit.db`: approvals pending/decided/carried, stale, write-capable rows |
+
+Keep a run index (CSV or JSONL): run id, cell, build, host, user, result (pass/fail/blocked/excluded), one line of
+notes, evidence path. Keep findings in a second list: id, severity, journey, what happened, what we expected, the
+issue or PR, the evidence.
+
+## Reading the ledger
+
+`audit.db` has an `events` table (`time`, `event`, `session`, `campaign_id`, `lease_id`, `data` JSON) plus
+`publish_grants`, `publish_exports`, `leases` and the authority tables. Events we read most:
+
+| Event | Tells you |
+|---|---|
+| `llm.turn_classified` | envelope and category per turn, and the source (llm or keyword) |
+| `axis.approval.pending` / `.decided` / `.carried` | holds, who decided and how fast, carried approvals |
+| `axis.toolcall` | each call: decision, outcome, envelope, rule ids, `block_reason`, `publish_mismatch` |
+| `axis.workspace_seed`, `axis.sandbox_release` | seed head moves, sync-back result and retries |
+| `axis.taint` | why a session became tainted |
+| `llm.request` | upstream route, `request.headers_dropped` |
+| `axis.session_door`, `axis.terminal.*` | door reads, attach and detach |
+
+`select repo, ref, approval, named_approver from publish_grants` shows who approved each push.
+
+## Reporting
+
+Per journey cell: runs, result on the PR head, result on `main` in the same harness, verdict
+(**fixed** / **partly** / **same** / **regressed** / **new**), the evidence folder, and one neutral sentence of
+what we expected. Include a per-run table when an engineer asked for specific fields. Say what you didn't cover.
+
+## Pitfalls we hit
+
+- **Never kill by pattern** (`pkill -f`, `killall`, `kill $(pgrep ...)`). On a shared host one such command
+  killed every lane's sessions and a tmux server. Record PIDs you start and kill only those, after
+  `ps -o pid,user,cmd -p PID`.
+- **The sandbox helper takes 20-50 s to listen** (it builds its snapshot template). Wait for the socket, up to
+  120 s, before starting a gateway.
+- **The local selector under load fails closed** (90 s, then ReadOnly). Don't share one small local model
+  between many parallel runs; exclude such runs and say why.
+- **Claude Code shows its own working directory in the prompt.** On the dev-mode host path the model sometimes
+  writes to that absolute path, outside the lease. Note it per run; it isn't the hold.
+- **Claude Code's banner may name a different model** than the gateway serves. Trust the gateway log.
+- **A managed DefenseClaw on the same host** takes port 18970 and its MCP scanner can reject GAS's own server.
+  Use a host without one, or record it.
+- **Restarting the broker on a newer build** may add ledger columns; that's expected.
+- **Secrets:** keep tokens and keys in files read inside scripts on the host; never paste them into commands,
+  prompts, ledger notes or reports.
+- **Clean up** only what the run started: its tmux sessions, gateways (by PID), worktrees, test branches.
