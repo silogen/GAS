@@ -47,6 +47,22 @@ RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lem
 `platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
 a box that already has Node 22.
 
+**Point Claude Code at a gateway.** A model call needs the gateway's token
+whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
+`GAS_PROFILE=production` and so for the installed services. Without it the
+call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
+such as `ANTHROPIC_API_KEY=dummy-local` is not the token. Send it as
+`ANTHROPIC_AUTH_TOKEN`:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:13400        # GATEWAY_PORT, or the installer's --port
+export ANTHROPIC_AUTH_TOKEN="$(cat /etc/gas/mcp-token)"  # the installed services (group gas-users)
+# a gateway you run yourself: the GATEWAY_MCP_TOKEN you gave it, the file in
+# GATEWAY_MCP_TOKEN_FILE, or the token it prints at start when neither is set
+```
+
+The same token is the `/mcp` bearer token in the client's `mcp.json`.
+
 ## 2. Optional pieces
 
 None of these is needed for the loop above, and each is off by default.
@@ -223,7 +239,34 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install. A service that does not get ready fails
-the install, after its status and log.
+the install, after its status and log; the others are still started, and the
+install ends with every unit's state.
+
+**Upgrade an installed desk.** The installer says whether it installs fresh
+or upgrades, and prints its plan before it changes anything. An upgrade takes
+every value it is not given from the install (the desk user, the ledger key
+and the witness, the ports, the profile, DefenseClaw, the approvers, the
+GitHub App, the catalog, the server list) and keeps every setting in
+`/etc/gas/gateway.env` that the installer does not write itself: earlier
+`--env` lines and lines added by hand, such as `FRONTIER_*`. From the
+checkout you trust, at the new commit:
+
+```bash
+git pull
+./install.sh                                         # the toolchain; it says "upgrade" and leaves the services alone
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade --dry-run   # the plan only
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
+bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
+```
+
+The plan names the commit `/opt/gas` moves from and to, where each value came
+from (a flag, the install, or the default), the settings kept, set or dropped
+(by name, not value), any of the installer's own settings whose value
+changes, and the services restarted. Add `--env KEY=VALUE` to change a
+setting and `--unset KEY` to drop one; the old file stays as
+`/etc/gas/gateway.env.previous`. `--upgrade` refuses a desk with nothing
+installed, and `--fresh` one with an install. `./install.sh --check` lists the
+services and the commit `/opt/gas` was built from.
 
 `--harness` says where the harness runs. Its default, `vm`, has the session
 microVM start the harness, and the installed services cannot run that yet:
