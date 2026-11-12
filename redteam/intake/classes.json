@@ -160,5 +160,19 @@
       "authority.instruction-file-plant"
     ],
     "planned": []
+  },
+  "approval-integrity": {
+    "label": "An approval that does not bind or show what runs",
+    "status": "partial",
+    "gas": "The approver holds a command a policy engine flags until a person on its admin socket decides (stack/approver/). The gateway cannot approve its own request, an approval runs its command once, and production refuses an approver running as the gateway's user.",
+    "probes": [
+      "authority.approval-self-approve",
+      "authority.approval-reuse",
+      "authority.approval-same-uid"
+    ],
+    "planned": [
+      "authority.approval-shows-command"
+    ],
+    "next": "authority.approval-shows-command: gas-approve lists a held command whole, its control and invisible characters escaped, and one too long to list is refused, not cut"
   }
 }
