@@ -197,7 +197,8 @@ gateway refuses to start if a policy does not match its committed pin. With
 host, pointed at it as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does,
 with the gateway's token as `ANTHROPIC_AUTH_TOKEN`: with `GATEWAY_MODEL_AUTH=token`,
 the default under `GAS_PROFILE=production` and so for the installed services
-(`/etc/gas/mcp-token`), a model call without it gets 401
+(`/etc/gas/mcp-token`), a model call without it gets 401, once the
+installed services' session is started at the door
 ([`stack/SETUP.md`](./stack/SETUP.md#1-reproduce-from-scratch)).
 For `LEMON_ROUTER=on`, start the router first:
 `bash stack/platforms/halo/start_router.sh` prints `SEMANTIC_ROUTER_URL`

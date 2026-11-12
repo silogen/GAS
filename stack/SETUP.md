@@ -51,8 +51,10 @@ a box that already has Node 22.
 whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
 `GAS_PROFILE=production` and so for the installed services. Without it the
 call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
-such as `ANTHROPIC_API_KEY=dummy-local` is not the token. Send it as
-`ANTHROPIC_AUTH_TOKEN`:
+such as `ANTHROPIC_API_KEY=dummy-local` is not the token. On the installed
+services every model call, with the token or without, gets 403
+`session_not_started` until the desk user starts the session at the door
+("Who the session is for", below). Send the token as `ANTHROPIC_AUTH_TOKEN`:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:13400        # GATEWAY_PORT, or the installer's --port
