@@ -4,7 +4,9 @@
 
 //! Client <-> `sandbox-helper` control protocol: one JSON line request and one
 //! JSON line response per Unix socket connection. The helper identifies the
-//! caller by kernel peer credentials, never by a field in the request.
+//! caller by kernel peer credentials, never by a field in the request. The
+//! one exception is [`ControlOperation::AttachTerminal`]: after its `ok`
+//! response the connection carries terminal frames ([`crate::terminal`]).
 //! `import_archive` and `fetch_archive` also carry a tar: after the request
 //! line until the caller closes its side, or after the response line.
 
@@ -12,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CallLimits, EnforcementReport};
+use crate::{CallLimits, EnforcementReport, TtySize};
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
 
@@ -89,10 +91,22 @@ pub struct HarnessSpec {
     /// Written to `<cwd>/.mcp.json` as the harness user (HTTP MCP, no stdio child).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_json: Option<String>,
+    /// Claude Code's first-run state, written to `$CLAUDE_CONFIG_DIR/.claude.json`
+    /// as the harness user when that file does not exist yet, so its own
+    /// interface opens at its prompt: onboarding done, the guest key and the
+    /// working directory accepted. Only those keys (the runner refuses others).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_json: Option<String>,
     /// The broker's harness receipt. A helper configured with a broker
     /// redeems it before it starts anything, and refuses without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<String>,
+    /// Detached only: start the harness on a pty of this size, which the
+    /// sandbox's owner then reaches with `attach_terminal`. Not part of the
+    /// receipt's digest: it changes who can see and type to the harness, not
+    /// what the harness runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<TtySize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -149,6 +163,16 @@ pub enum ControlOperation {
     },
     /// Handles owned by the caller.
     List,
+    /// Attach to the terminal of a harness started with a `tty`, one client
+    /// at a time. Without `sandbox_id`, the caller's only sandbox with one.
+    /// After the `ok` response the connection carries terminal frames: keys
+    /// and sizes from the client, filtered output, the exit and a report
+    /// from the helper.
+    AttachTerminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox_id: Option<String>,
+        size: TtySize,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -252,6 +276,7 @@ pub enum ControlResult {
     Destroyed,
     HarnessStarted { result: HarnessResult },
     Listed { handles: Vec<SandboxHandle> },
+    TerminalAttached { sandbox_id: String, pid: i32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -357,6 +382,39 @@ mod tests {
         assert_eq!(spec.sandbox_id, "sbx-1");
         assert!(spec.wait);
         assert_eq!(spec.timeout_ms, 15_000);
+        assert_eq!(spec.tty, None);
+    }
+
+    #[test]
+    fn a_terminal_is_asked_for_by_size_and_attached_by_the_owner() {
+        let start = r#"{"version":1,"op":{"operation":"start_harness","spec":{
+            "sandbox_id":"sbx-1","argv":["/harness/bin/claude"],"tty":{"rows":40,"cols":120},
+            "claude_json":"{\"theme\":\"dark\"}"}}}"#;
+        let ControlOperation::StartHarness { spec } = serde_json::from_str::<ControlRequest>(start).unwrap().op else {
+            panic!("expected start_harness");
+        };
+        assert_eq!(spec.tty, Some(TtySize { rows: 40, cols: 120 }));
+        assert_eq!(spec.claude_json.as_deref(), Some(r#"{"theme":"dark"}"#));
+
+        let attach = r#"{"version":1,"op":{"operation":"attach_terminal","size":{"rows":24,"cols":80}}}"#;
+        let ControlOperation::AttachTerminal { sandbox_id, size } =
+            serde_json::from_str::<ControlRequest>(attach).unwrap().op
+        else {
+            panic!("expected attach_terminal");
+        };
+        assert_eq!(sandbox_id, None);
+        assert_eq!(size, TtySize { rows: 24, cols: 80 });
+        // The helper reads the caller from the kernel; a uid in the request is refused.
+        let claimed = r#"{"version":1,"op":{"operation":"attach_terminal","size":{"rows":24,"cols":80},"uid":0}}"#;
+        assert!(serde_json::from_str::<ControlRequest>(claimed).is_err());
+
+        let attached = ControlResponse::ok(ControlResult::TerminalAttached {
+            sandbox_id: "sbx-1".into(),
+            pid: 42,
+        });
+        let encoded = serde_json::to_string(&attached).unwrap();
+        assert!(encoded.contains(r#""kind":"terminal_attached""#), "{encoded}");
+        assert_eq!(serde_json::from_str::<ControlResponse>(&encoded).unwrap(), attached);
     }
 
     #[test]

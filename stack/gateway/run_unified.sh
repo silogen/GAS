@@ -13,7 +13,8 @@
 # Point Claude Code at it:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:${GATEWAY_PORT:-13400}
 #   export ANTHROPIC_AUTH_TOKEN="$GATEWAY_MCP_TOKEN"   # with GATEWAY_MODEL_AUTH=token
-#   claude -p "..." --mcp-config gateway/mcp.json --allowedTools mcp__axis__run ...
+#   claude -p "..." --mcp-config gateway/mcp.json \
+#     --allowedTools mcp__axis__run,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep ...
 #
 # Config (env; sensible defaults shown):
 #   GATEWAY_PORT          13400            listen port (inference + /mcp)
@@ -62,10 +63,14 @@
 #                                          outside or flagged content taints the session
 #                                          (turns capped at ExecuteLocal, no egress)
 #   GAS_WORKSPACE_TOOLS   the gateway's own tools (run, delegate, session_info,
-#                                          submit_plan, ask_user, permission) and the
-#                                          harness's TodoWrite, AskUserQuestion,
-#                                          EnterPlanMode, ExitPlanMode: results trusted
-#                                          as the user's side
+#                                          submit_plan, ask_user, permission, the file
+#                                          tools) and the harness's TodoWrite,
+#                                          AskUserQuestion, EnterPlanMode, ExitPlanMode:
+#                                          results trusted as the user's side
+#   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
+#                                          each down run's path (lease, verdict, receipt,
+#                                          AXIS under the turn's envelope); text only.
+#                                          off: not served
 #   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;
 #                                          a plan approved through the approver mints the
 #                                          turn's execution lease, bound to its digest

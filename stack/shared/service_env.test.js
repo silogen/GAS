@@ -33,25 +33,46 @@ const envOf = (text) =>
       .map((m) => [m[1], m[2]]),
   );
 
-/** broker_env and gateway_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token" } = {}) {
+/** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
-TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=0 CRED_PORT=13410
+TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
 broker_env
 echo ---
-gateway_env ${q(catalog)} ${q(token)}
+gateway_env ${q(catalog)} ${q(token)} ${q(servers)}
+echo ---
+cred_env
 `;
   const r = spawnSync("bash", ["-c", script], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  const [broker, gateway] = r.stdout.split("---\n");
-  return { broker: envOf(broker), gateway: envOf(gateway), gatewayText: gateway };
+  const [broker, gateway, credential] = r.stdout.split("---\n");
+  return { broker: envOf(broker), gateway: envOf(gateway), gatewayText: gateway, cred: envOf(credential) };
 }
+
+test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
+  const personOnly = generated({ person: 1, servers: "/etc/gas/mcp-servers.json" });
+  assert.equal(personOnly.gateway.GAS_MCP_SERVERS, "/etc/gas/mcp-servers.json");
+  assert.equal(personOnly.gateway.GATEWAY_CREDENTIAL_TICKET_SOCK, "/run/gas-cred/ticket.sock");
+  assert.equal(personOnly.gateway.GAS_SIGNIN_SOCK, "/run/gas-cred/signin.sock");
+  assert.equal(personOnly.gateway.GATEWAY_CREDENTIAL_PROXY, undefined, "no App, no git hop");
+  assert.equal(personOnly.cred.GAS_MCP_SERVERS, personOnly.gateway.GAS_MCP_SERVERS);
+  assert.deepEqual(
+    [personOnly.cred.CREDENTIAL_PERSON_STORE, personOnly.cred.CREDENTIAL_SIGNIN_SOCK, personOnly.cred.CREDENTIAL_SIGNIN_GID, personOnly.cred.GAS_PEERCRED_BIN],
+    ["/var/lib/gas-cred/person-tokens.json", "/run/gas-cred/signin.sock", "961", "/opt/gas/bin/gas-peercred"],
+  );
+  assert.equal(personOnly.cred.GITHUB_APP_PRIVATE_KEY_FILE, undefined);
+  const app = generated({ cred: 1 });
+  assert.deepEqual([app.gateway.GATEWAY_CREDENTIAL_PROXY, app.gateway.GATEWAY_CREDENTIAL_TICKET_SOCK], ["http://127.0.0.1:13410", "/run/gas-cred/ticket.sock"]);
+  assert.deepEqual([app.cred.GITHUB_APP_PRIVATE_KEY_FILE, app.cred.CATALOG_PATH, app.cred.CREDENTIAL_SIGNIN_SOCK], ["/etc/gas/github-app.pem", "/etc/gas/catalog.json", undefined]);
+  assert.equal(app.gateway.GAS_SIGNIN_SOCK, undefined);
+  assert.equal(generated().gateway.GATEWAY_CREDENTIAL_TICKET_SOCK, undefined, "neither: no proxy");
+});
 
 test("by default the broker and the gateway both run the production profile, the gateway with DefenseClaw's consult", { skip }, () => {
   const { broker, gateway } = generated();
@@ -178,6 +199,11 @@ test("the generated gateway settings pass the production check once it has the s
 
     const amdOnly = check({ noDc: 1, extra: selector });
     assert.ok(amdOnly.reasons.some((r) => r.startsWith("GAS_POLICY_ENGINES=amd")), amdOnly.reasons.join("; "));
+
+    const servers = join(dir, "mcp-servers.json");
+    writeFileSync(servers, JSON.stringify([{ name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "person", oauth: { authorization_server: "https://github.com/login/oauth", scopes: ["repo"] } }]));
+    assert.deepEqual(check({ servers, person: 1, extra: selector }).reasons, laya, "a person server, with the door and the ticket socket the installer writes");
+    assert.ok(check({ servers, person: 0, extra: selector }).reasons.some((r) => /needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)), "and refused without the proxy");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

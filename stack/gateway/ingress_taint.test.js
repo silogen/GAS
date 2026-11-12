@@ -164,6 +164,11 @@ test("an outside result taints the session even when clean: the write turn it ar
         narrowed.event.admission.evidence.some((e) => e.kind === "ingress" && e.digest === ingress.ingress.digest),
         "the next command cites the content that tainted the session",
       );
+      assert.match(
+        (await gw.runTool("git push origin main")).mcpText,
+        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); command was not run$/,
+        "a refused push says what took the network away",
+      );
 
       // GATEWAY_APPROVER no longer pre-authorizes a write turn in this session...
       await post(withNewTurn(conversation(FIX, calls), "now apply the same fix to the second file"));
@@ -384,6 +389,11 @@ test("the approver can clear the taint with a written reason; the next result th
       assert.equal((await gw.runTool("echo again")).event.envelope, "ReadOnly", "a new tainting result takes the clear back");
       const last = rows("axis.taint").at(-1).taint;
       assert.deepEqual([last.reasons, last.retainted_after.reason, last.cleared], [["consult_veto"], "read the answer: plain documentation", null]);
+      assert.match(
+        (await gw.runTool("git push origin main")).mcpText,
+        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); command was not run$/,
+        "after a clear, refusals name what tainted the session again",
+      );
     },
     { approver: true },
   );

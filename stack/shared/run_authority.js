@@ -132,7 +132,11 @@ function holdReason(row) {
  * Map a PIP claim to a derived catalog child.
  * Selection failure → fallbackLease (the turn envelope) when provided, else
  * the narrowest ACTIVE minted child (not the root) + mismatch.
- * In-range ordinal of a minted child, including REVOKED → honor the map.
+ * In-range ordinal of a minted child, including REVOKED → honor the map,
+ * except the row fallbackLease.label names, the turn's own, and only while
+ * that row's minted child is still ACTIVE: then the turn lease. A channel
+ * does not pass the label, so it stays on its child. A child that is no
+ * longer ACTIVE stays that child, and the call is refused.
  */
 export function resolveRunAuthority({
   claimedRaw,
@@ -197,6 +201,25 @@ export function resolveRunAuthority({
       fallback,
       leaseGet,
     });
+  }
+
+  // The turn lease was minted for this row too, with its envelope and egress,
+  // and it holds the work; the catalog child beside it is not seeded with the
+  // work. A claim for the turn's own row acts on the turn lease, as an
+  // unbound call does, while that child is still ACTIVE. Once it is revoked
+  // the claim stays on the child, so the refusal is the child's.
+  const child = typeof leaseGet === "function" ? leaseGet(minted.lease_id) : null;
+  const childActive = (child?.state ?? LEASE_STATE.ACTIVE) === LEASE_STATE.ACTIVE;
+  if (childActive && fallback?.lease_id && fallbackLease?.label === row.label) {
+    return {
+      bind: true,
+      claimed_role_id: parsed.claimed,
+      derived_role_id: parsed.claimed,
+      derived_lease_id: fallback.lease_id,
+      mismatch: null,
+      lease: leaseForBind(fallback, leaseGet),
+      reason: "turn_row",
+    };
   }
 
   return {

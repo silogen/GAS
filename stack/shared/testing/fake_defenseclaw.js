@@ -60,6 +60,16 @@ const RESULT_EVENTS = new Set(["PostToolUse", "PostToolUseFailure", "PermissionD
 
 export const FAKE_CONTENT_HASH = "9fd502895366d8e1495643ebdef6bc319b5c41267c26892d262a1213801f090c";
 
+// What the rules read: a Bash call's command, a message's content, and for a
+// file tool call (Read, Write, Edit, Glob, Grep) its string arguments, the
+// path and the content, as DefenseClaw's own rules for those tools read them.
+function judgedText(tool, input, content) {
+  if (tool && tool !== "Bash" && input && typeof input === "object") {
+    return Object.values(input).filter((v) => typeof v === "string").join("\n");
+  }
+  return String(input?.command ?? content ?? "");
+}
+
 /** The agent identity the fake derives for every caller, and the instance id
  *  of a session under it: "agt-" and "ais-" with 16 hex digits, as
  *  DefenseClaw's are. */
@@ -67,14 +77,14 @@ export const FAKE_AGENT_IDENTITY = "agt-3f9c0a1b2c3d4e5f";
 export const fakeInstanceId = (session) =>
   `ais-${createHash("sha256").update(`${FAKE_AGENT_IDENTITY}\0${session}`).digest("hex").slice(0, 16)}`;
 
-/** What a hook event is judged on: the command, the prompt, or the result. */
+/** What a hook event is judged on: the call (judgedText), the prompt, or the result. */
 function hookText(body) {
   const event = body?.hook_event_name;
   if (event === "UserPromptSubmit") return String(body.prompt ?? "");
   if (RESULT_EVENTS.has(event)) {
     return [body.tool_response === undefined ? "" : JSON.stringify(body.tool_response), body.error ?? ""].join("\n");
   }
-  return String(body?.tool_input?.command ?? "");
+  return judgedText(body?.tool_name, body?.tool_input);
 }
 
 const AGENT_GATEWAY_FIELDS = new Set([
@@ -230,7 +240,7 @@ export async function startFakeDefenseClaw({
           ? (typeof input === "string" ? input : input?.command)
           : hook
             ? hookText(parsed)
-            : (parsed?.args?.command ?? parsed?.content)) ?? "",
+            : judgedText(parsed?.tool, parsed?.args, parsed?.content)) ?? "",
       );
       if (!hook && command.length > scanCapChars) return send(504, { error: "scan timeout" });
       const hits = RULES.filter((r) => r.re.test(command));

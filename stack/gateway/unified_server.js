@@ -16,7 +16,8 @@
 //
 // Transports on one HTTP server:
 //   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
-//   - tools:     POST /mcp — MCP over Streamable HTTP
+//   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
+//                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
 // axis.toolcall correlate. The two-process entrypoints remain the decoupled
 // alternative; this is the integrated default.
@@ -25,7 +26,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -48,12 +49,14 @@ import {
   buildOutsideCallEvent,
   buildOutsideStopEvent,
   buildOutsideEgressEvent,
+  buildFetchEvent,
   buildSessionDoorRefused,
   buildSubagentEvent,
   buildTurnEnd,
   buildModelAuthDenied,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createDoorTerminal } from "./door_terminal.js";
 import {
   PLAN_NEEDS,
   answerPermission,
@@ -84,10 +87,15 @@ import {
   subagentTimeout,
 } from "./subagent.js";
 import { createOutsideMcp, outsideServersFromEnv } from "./outside_mcp.js";
+import { createWebFetch } from "./web_fetch.js";
+import { FETCH_LIMITS, WEB_AUDIENCE, WEB_FETCH_TOOL, isWebFetchTool } from "../shared/web_fetch.js";
+import { credentialTicketSock, personTokenHttp } from "../shared/credential_proxy.js";
+import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
+import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
@@ -181,7 +189,10 @@ function approvedDecisions(decisions) {
  * `sessionDoor` the session door's kernel and user database (readPeer,
  * lookupAccount, ownUid; session_door.js). `inheritedTaint` (a taint summary
  * and the delegating session) starts a subagent's gateway tainted, as the
- * session that delegated to it is.
+ * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
+ * user the kernel named for the delegating session, and that session) starts
+ * a subagent's gateway as that user, so it acts as the uid its lease names;
+ * it is never read from env.
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -191,6 +202,7 @@ export function createUnifiedGateway({
   leaseCgroups = null,
   sessionDoor = {},
   inheritedTaint = null,
+  kernelUser = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -214,8 +226,10 @@ export function createUnifiedGateway({
   };
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
+  cfg.fileTools = fileToolsOn(env);
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
+  if (kernelUser) identity.bindKernelUser(kernelUser);
   // The agent and conversation every row of this session names (shared/agent_id.js).
   const sessionIds = sessionHarness({ env, auditDb: env.AUDIT_DB, user: identity.user });
   if (inheritedTaint) {
@@ -243,6 +257,10 @@ export function createUnifiedGateway({
   const stopExpiryWatcher = startExpiryWatcher(() => sink.leases());
   const turnState = new TurnEnvelopeState();
   const log = createDebugLog({ path: debugLogPath(cfg.auditDb, env), prefix: "[gateway]", session: identity.session });
+  if (cfg.fileTools && !exec && !fileToolsRunnable(env)) {
+    cfg.fileTools = false;
+    log(`file tools not offered: calls run on host AXIS here, and it has no ${PYTHON} (GAS_FILE_TOOLS=off silences this)`);
+  }
   /** The work's lineage once the broker has bound it, else null.
    *  parent_session is the session that started this one when it is a
    *  subagent's (identity.parentSessionId()), null on a top-level session. */
@@ -354,6 +372,8 @@ export function createUnifiedGateway({
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
+  // A turn's held lease an approval replaced → the lease it minted instead.
+  const superseded = new Map();
   const leaseServers = [];
   // GAS_PLANNING=on serves the planning tools (gateway/planning.js);
   // GAS_PLAN_FIRST=on also starts every turn ReadOnly, so a turn acts only
@@ -361,6 +381,10 @@ export function createUnifiedGateway({
   const planFirst = String(env.GAS_PLAN_FIRST || "").trim() === "on";
   const planning = planFirst || String(env.GAS_PLANNING || "").trim() === "on";
   const planDir = plansDir(cfg.auditDb, env);
+  // A push needs a named approver, and production has no GATEWAY_APPROVER.
+  // Only a lease the approver service released has one here: the approved
+  // turn's, and the catalog leases whose labels that approval named.
+  const leaseApprover = new Map();
 
   let currentTurn = 0;
   let classifyCounter = 0;
@@ -404,6 +428,7 @@ export function createUnifiedGateway({
     if (!sessionStart) {
       sessionStart = (async () => {
         if (door) await door.bound;
+        startOutside();
         const gating_attested = gatingAttestedFromEnv(env);
         const chokepoint = resolveChokepoint(env);
         const extra = {};
@@ -413,6 +438,7 @@ export function createUnifiedGateway({
         if (limitsDigest) extra.lease_limits_digest = limitsDigest;
         if (harnessLaunch) extra.harness_launch = harnessLaunch;
         if (door) extra.session_door = { pid: door.startedBy().pid };
+        else if (kernelUser) extra.session_door = { session: kernelUser.session };
         // Bind first, then emit: session_start is the campaign bookend.
         const s = startLineage(door?.firstAsk());
         if (s && !s.ok) {
@@ -500,7 +526,10 @@ export function createUnifiedGateway({
   // Revoking a lease also ends whatever its commands still run (lease_cgroups.js).
   function retire(leaseId) {
     const revoked = retireLeaseCone(sink, leaseId);
-    for (const id of revoked) void leaseCgroups?.release(id);
+    for (const id of revoked) {
+      void leaseCgroups?.release(id);
+      leaseApprover.delete(id);
+    }
     return revoked;
   }
 
@@ -580,6 +609,22 @@ export function createUnifiedGateway({
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildApprovalEvent(identity, kind, approval) });
   }
 
+  // Whose session asks: the user the session door's kernel check named, else
+  // the account this gateway runs as. The approver refuses that uid's approve.
+  function requester() {
+    if (identity.userSource === "kernel" && Number.isInteger(identity.uid)) {
+      return { uid: identity.uid, user: identity.user, source: "kernel" };
+    }
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    let user = null;
+    try {
+      user = userInfo().username;
+    } catch {
+      /* no account name for this uid */
+    }
+    return { uid, user, source: uid === null ? null : "gateway_account" };
+  }
+
   // A held turn acts ReadOnly while the approver decides. Approved and not
   // stale (staleDecision): its ReadOnly child is retired and the requested envelope
   // minted, with the held catalog labels. Anything else is recorded and the
@@ -597,6 +642,7 @@ export function createUnifiedGateway({
       labels: (cls.decisions || []).filter((d) => APPROVABLE.has(d.reason)).map((d) => d.label),
       egress: cls.egress ?? [],
       held_lease_id: heldLeaseId,
+      requester: requester(),
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
@@ -610,9 +656,20 @@ export function createUnifiedGateway({
     settled.finally(() => approvalsInFlight.delete(settled));
   }
 
+  function rememberApproved(approval, turnLeaseId, approverName) {
+    const who = String(approverName || "").trim();
+    if (!who) return;
+    leaseApprover.set(turnLeaseId, who);
+    const named = new Set(approval.labels || []);
+    for (const a of identity.catalogAdmit?.authorities || []) {
+      if (a.mint && a.lease_id && named.has(a.label)) leaseApprover.set(a.lease_id, who);
+    }
+  }
+
   function applyApprovalDecision(approval, cls, d) {
     let outcome = d.decision;
     let leaseId = null;
+    let seeding = null;
     if (d.decision === "approved") {
       if (staleDecision(approval)) {
         outcome = "stale";
@@ -633,7 +690,10 @@ export function createUnifiedGateway({
           identity.turnLeaseId = r.lease.lease_id;
           leaseId = r.lease.lease_id;
           clearTaint(approval, d);
+          superseded.set(approval.held_lease_id, leaseId);
+          seeding = seeder.supersede(approval.held_lease_id, identity.forCall());
           admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
+          rememberApproved(approval, leaseId, d.approver);
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
         } else {
           outcome = "mint_failed";
@@ -646,16 +706,20 @@ export function createUnifiedGateway({
       decision: d.decision,
       outcome,
       approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
     });
+    return seeding;
   }
 
   // A command a policy engine held for approval waits here for the
   // approver. Approved, it runs once, as a new tool call under fresh lease
   // checks whose record names the approval; anything else returns the held
-  // call. The approver sees the redacted command; the ledger never does.
+  // call. The approver sees the redacted command (a file call as its shell
+  // form); the ledger never does.
   async function approveHeldCommand(held, runArgs) {
     const engine = runArgs.admissionEngine ?? null;
     const approval = {
@@ -666,12 +730,13 @@ export function createUnifiedGateway({
       seq: runArgs.seq,
       lease_id: held.event.lease_id ?? null,
       rule_ids: engine?.rule_ids ?? [],
+      requester: requester(),
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", approval);
     log(`command seq=${runArgs.seq}: approval ${approval.approval_id} requested (${approval.rule_ids.join(",") || "policy"})`);
-    const d = await approver.request({ ...approval, command: redactCommand(runArgs.command), reason: engine?.reason ?? null });
+    const d = await approver.request({ ...approval, command: redactCommand(runArgs.shell ?? runArgs.command), reason: engine?.reason ?? null });
     let result = held;
     if (d.decision === "approved") {
       result = await handleRun({
@@ -691,6 +756,8 @@ export function createUnifiedGateway({
       decision: d.decision,
       outcome: d.decision !== "approved" ? d.decision : result.ran ? "ran" : result.event.block_reason,
       approver: d.approver ?? null,
+      approver_uid: d.approver_uid ?? null,
+      approver_source: d.approver_source ?? null,
       reason: d.reason ?? null,
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       run_seq: result === held ? null : result.event.command?.seq ?? null,
@@ -832,6 +899,8 @@ export function createUnifiedGateway({
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
     emitApproval("stop", {
       approver: msg.approver ?? null,
+      approver_uid: msg.approver_uid ?? null,
+      approver_source: msg.approver_source ?? null,
       reason: msg.reason ?? null,
       revoked,
       sandbox_killed: killed,
@@ -851,6 +920,20 @@ export function createUnifiedGateway({
   // An approver's clear lifts that until the next result that taints.
   function isTainted() {
     return Boolean(identity.taint && !identity.taint.cleared);
+  }
+
+  // The web item this turn holds (gateway/web_fetch.js): on its lease, or
+  // on one of its catalog children, while that lease is active.
+  function webGrant() {
+    const leases = sink.leases?.();
+    const ids = [identity.turnLeaseId, ...(identity.catalogAdmit?.authorities ?? []).map((a) => a?.lease_id)];
+    for (const id of ids) {
+      const lease = id ? leases?.get?.(id) : null;
+      if (lease?.state !== LEASE_STATE.ACTIVE) continue;
+      const item = (lease.egress ?? []).find((e) => e?.audience === WEB_AUDIENCE);
+      if (item) return { lease_id: id, item };
+    }
+    return null;
   }
 
   function turnSource() {
@@ -954,6 +1037,8 @@ export function createUnifiedGateway({
   // model sees the request carrying it. The taint lasts the session: the
   // content stays in the harness's context, and summaries of it outlive the
   // result. Recorded before the narrowed turn is submitted to the approver.
+  // `began` is the result that started the taint in force, which refusals
+  // name (tool_plane/run_handler.js); the ledger rows do not carry it.
   function taintSession(_session, turn, ingress) {
     if (!identity.taint) {
       identity.taint = {
@@ -972,6 +1057,7 @@ export function createUnifiedGateway({
     t.generation = (t.generation ?? 0) + 1;
     const retainted = t.cleared;
     t.cleared = null;
+    if (!t.began || retainted) t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000 };
     for (const reason of ingress.taint) t.reasons.add(reason);
     if (ingress.tool) t.tools.add(ingress.tool);
     for (const id of ingress.consult?.rule_ids ?? []) t.rule_ids.add(id);
@@ -1028,17 +1114,17 @@ export function createUnifiedGateway({
     }
   }
 
-  const runToolName = () => `mcp__${mcpServerName}__run`;
+  const ownToolName = (name = "run") => `mcp__${mcpServerName}__${name}`;
 
   // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
   // calls taints the session before the call that completes it runs: in a
   // turn wider than a tainted session may hold, the turn's lease is retired,
   // so that call is refused (lease_revoked) and the next runs narrowed.
-  function taintForChain(engine, command) {
+  function taintForChain(engine, command, tool = "run") {
     const chains = chainRuleIds(engine?.rule_ids);
     if (!chains.length) return;
     taintSession(identity.session, currentTurn, {
-      tool: runToolName(),
+      tool: ownToolName(tool),
       source_class: SOURCE_CLASS.workspace,
       digest: ingressDigest(redactCommand(command)),
       withheld: false,
@@ -1051,9 +1137,12 @@ export function createUnifiedGateway({
   // keep state. Its verdict on the result acts as the ingress screen's does: a
   // finding withholds the result from the model and taints the session; a
   // chain the call completed taints it. One llm.ingress row (screen post_run).
-  async function reportRun(out, { callId, command, cwd, prerun, trace, lineage }) {
+  // A file tool call is reported as its check presented it (admission).
+  async function reportRun(out, { callId, command, tool = "run", admission = null, cwd, prerun, trace, lineage }) {
     const report = await dcSession.ran({
-      command,
+      command: admission?.command ?? command,
+      tool: admission?.tool ?? null,
+      input: admission?.input ?? null,
       toolUseId: callId,
       cwd,
       ran: out.ran === true,
@@ -1078,7 +1167,7 @@ export function createUnifiedGateway({
       screen: "post_run",
       hook_event: report.event,
       tool_use_id: callId,
-      tool: runToolName(),
+      tool: ownToolName(tool),
       source_class: SOURCE_CLASS.workspace,
       digest: ingressDigest(text),
       chars: text.length,
@@ -1090,7 +1179,7 @@ export function createUnifiedGateway({
     };
     emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildLlmIngress(identity, trace, record, lineage) });
     if (taint.length) taintSession(identity.session, currentTurn, record);
-    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest }) } : out;
+    return withheld ? { ...out, mcpText: withheldNotice({ digest: record.digest, consult }) } : out;
   }
 
   // Single place the turn envelope is recorded in memory for the tool plane.
@@ -1113,6 +1202,7 @@ export function createUnifiedGateway({
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
+  const trustedFetchDigests = new Set();
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1122,6 +1212,7 @@ export function createUnifiedGateway({
     onIngressClassified: noteClassified,
     onSystemPrompt: checkSystemMemory,
     onAuditedRequest: ensureSession,
+    trustedOrigin: (r) => isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") && trustedFetchDigests.has(r.digest),
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
@@ -1129,6 +1220,7 @@ export function createUnifiedGateway({
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
+  if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
 
   const doorConfig = sessionDoorFromEnv(env);
   if (doorConfig) {
@@ -1142,11 +1234,27 @@ export function createUnifiedGateway({
       start: async ({ newWork = false, resume = null, first = false } = {}) => {
         await ensureSession();
         if (!first && !identity.lineageBound) startLineage({ newWork, resume });
+        await startPersonServers();
         return lineageStart;
       },
-      onBound: (who) => infProxy.identity.adoptKernelUser(who),
+      onBound: (who) => {
+        infProxy.identity.adoptKernelUser(who);
+        if (personServers.length) personReady = ensureSession().then(() => startPersonServers());
+      },
+      // The harness's terminal reaches its person only through the door,
+      // each attach checked by the broker against the work's lease.
+      terminal: sandboxing.executor?.harnessLaunch?.tty
+        ? createDoorTerminal({
+            sink,
+            identity,
+            terminalSandbox: () => sandboxing.executor.terminalSandbox(),
+            socketPath: sandboxing.executor.socketPath,
+            log,
+          })
+        : null,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
+      signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
     });
   }
 
@@ -1169,6 +1277,25 @@ export function createUnifiedGateway({
     stop: buildOutsideStopEvent,
     egress: buildOutsideEgressEvent,
   };
+  // A person server ("auth": "person") is reached with the token of the
+  // session's user, which the credential proxy gives for one request at a
+  // time under the session's work-root: only once the door has named that
+  // user and the session has its root.
+  const personServers = outsideServers.filter((s) => s.auth === "person");
+  const ticketSock = credentialTicketSock(env);
+  function personToken({ server, url, staleGeneration = null }) {
+    if (identity.userSource !== "kernel" || !Number.isInteger(identity.uid) || !identity.lineageBound) {
+      return Promise.resolve({ ok: false, reason: "no_verified_user" });
+    }
+    return personTokenHttp(ticketSock, {
+      server,
+      url,
+      lease_id: identity.lineage.campaign_id || identity.lineage.lease_id,
+      uid: identity.uid,
+      session: identity.session,
+      ...(staleGeneration ? { stale_generation: staleGeneration } : {}),
+    });
+  }
   const outside = createOutsideMcp({
     servers: outsideServers,
     env: sessionEnv,
@@ -1182,13 +1309,64 @@ export function createUnifiedGateway({
         event: outsideEvents[kind](identity, record),
       }),
     log,
+    personToken: personServers.length && ticketSock ? personToken : null,
+    signinCommand: (server) => signinCommandFor(server, env),
   });
-  const outsideReady = outsideServers.length
-    ? outside
-        .start()
-        .then(() => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`)))
-        .catch((e) => log("outside MCP servers:", e.message || e))
-    : Promise.resolve();
+
+  // WebFetch (gateway/web_fetch.js): offered when a catalog row names sites.
+  const webFetch = createWebFetch({
+    env: sessionEnv,
+    catalog: gatewayCatalog,
+    approver,
+    isTainted,
+    grantOf: webGrant,
+    approvalContext: () => ({
+      session: identity.session,
+      turn: currentTurn,
+      requester: requester(),
+      taint: taintSummary(identity.taint),
+    }),
+    emit: (phase, record) =>
+      emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
+    onApproval: emitApproval,
+    onTrusted: (digest) => trustedFetchDigests.add(digest),
+    log,
+  });
+  const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));
+  // With a session door they start once its user is bound there (ensureSession):
+  // none is launched or connected to, and no tool list is screened or recorded,
+  // before someone the kernel named has started the session. close() waits for
+  // a start under way and starts none after it.
+  let outsideStart = null;
+  let outsideClosed = false;
+  function startOutside() {
+    outsideStart ??=
+      outsideClosed || !outsideServers.length
+        ? Promise.resolve()
+        : outside
+            .start()
+            .then(trustOutside)
+            .catch((e) => log("outside MCP servers:", e.message || e));
+    return outsideStart;
+  }
+  if (!door) startOutside();
+  // /mcp waits for the person servers' connect as for the others'.
+  let personReady = Promise.resolve();
+  let personAttempt = null;
+  if (personServers.length && !doorConfig) outside.personUnavailable("needs_session_door");
+  else if (personServers.length && !ticketSock) outside.personUnavailable("no_credential_proxy");
+  function startPersonServers() {
+    if (personAttempt) return personAttempt;
+    if (!personServers.length || !door || !ticketSock || identity.userSource !== "kernel" || !identity.lineageBound) {
+      return Promise.resolve();
+    }
+    personAttempt = outside
+      .startPerson({ uid: identity.uid })
+      .then(trustOutside)
+      .catch((e) => log("outside MCP person servers:", e.message || e));
+    personReady = personAttempt;
+    return personAttempt;
+  }
 
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
@@ -1221,7 +1399,23 @@ export function createUnifiedGateway({
     return { claimedRaw: authority, missing: false };
   }
 
-  async function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+  function runTool(command, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    return runGoverned({ command }, execImpl, harness, authority, channelLeaseId);
+  }
+
+  // A file tool call (tool_plane/file_tools.js) goes down run's path.
+  // Arguments the tool cannot take are refused before anything is asked or run.
+  function runFileTool(name, args, execImpl = exec, harness = null, authority = undefined, channelLeaseId = undefined) {
+    const call = compileFileCall(name, args);
+    if (!call.ok) return Promise.resolve({ ran: false, mcpText: call.text, event: null });
+    return runGoverned(call, execImpl, harness, authority, channelLeaseId);
+  }
+
+  // `spec` is a run call ({ command }) or a compiled file call, which also
+  // names what the policy authority is asked (admission), what the ledger
+  // records (argvRedacted, tool) and what an approver sees (shell).
+  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId, again = false) {
+    const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
     await ensureSession();
@@ -1248,7 +1442,7 @@ export function createUnifiedGateway({
       };
     }
     const call = identity.forCall();
-    return withCatalogBind(
+    const out = await withCatalogBind(
       {
         identity: call,
         sink,
@@ -1266,6 +1460,10 @@ export function createUnifiedGateway({
               policy_digest: call.lineage.policy_digest,
               egress: call.lineage.egress,
               axis: call.lineage.axis,
+              // A lease channel is bound to its minted child. Passing the turn's
+              // label would send that channel onto the turn lease whenever the
+              // turn was classified as the same row.
+              label: channelLeaseId ? null : (turnState.get(identity.session, currentTurn)?.category ?? null),
             }
           : null,
       },
@@ -1314,15 +1512,19 @@ export function createUnifiedGateway({
             }));
         const callCwd = admissionCwd(stateRoot, call);
         const judged = await admission.judge({
-          command,
+          command: spec.admission?.command ?? command,
+          tool: spec.admission?.tool,
+          input: spec.admission?.input,
+          argvRedacted: spec.argvRedacted,
           identity: call,
           trace,
           cwd: callCwd,
           toolUseId: callId,
         });
-        if (dcSession) taintForChain(judged.admissionEngine, command);
+        if (dcSession) taintForChain(judged.admissionEngine, spec.shell ?? command, spec.tool);
         const runArgs = {
           command,
+          ...(spec.argvRedacted ? { argvRedacted: spec.argvRedacted, toolName: spec.tool, shell: spec.shell } : {}),
           identity: call,
           seq,
           trace,
@@ -1333,7 +1535,7 @@ export function createUnifiedGateway({
           ...judged,
           harness,
           exec: runExec,
-          approver: env.GATEWAY_APPROVER || null,
+          approver: env.GATEWAY_APPROVER || leaseApprover.get(call.lineage?.lease_id) || null,
           syncLease: sandboxing.executor
             ? (leaseId) => sandboxing.executor.syncLease(leaseId)
             : null,
@@ -1348,11 +1550,27 @@ export function createUnifiedGateway({
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {
-          out = await reportRun(out, { callId, command, cwd: callCwd, prerun: judged.admissionEngine, trace, lineage: call.lineage });
+          out = await reportRun(out, {
+            callId,
+            command,
+            tool: spec.tool,
+            admission: spec.admission,
+            cwd: callCwd,
+            prerun: judged.admissionEngine,
+            trace,
+            lineage: call.lineage,
+          });
         }
         return out;
       },
     );
+    // The turn's approval replaced its held lease while this call was on it:
+    // nothing ran, and the call runs once more on the lease the approval minted.
+    const replacedBy = superseded.get(out?.event?.lease_id);
+    if (!again && out?.ran === false && out.event.block_reason === "lease_revoked" && replacedBy && replacedBy === identity.turnLeaseId) {
+      return runGoverned(spec, execImpl, harness, authority, channelLeaseId, true);
+    }
+    return out;
   }
 
   // A fresh McpServer answers each /mcp request, so the one running a tool
@@ -1555,6 +1773,7 @@ export function createUnifiedGateway({
         approvals: null,
         leaseCgroups: subagentCgroups(),
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
+        kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });
       await new Promise((ok, fail) => {
         sub.httpServer.once("error", fail);
@@ -1704,6 +1923,8 @@ export function createUnifiedGateway({
     mcp.tool(
       "run",
       "Run a shell command inside an AXIS sandbox under the current turn's envelope policy. " +
+        "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
+        "`git push` of this work, and runs in a turn that can write, not in the turn that pushes. " +
         `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
       {
         command: z.string(),
@@ -1729,6 +1950,24 @@ export function createUnifiedGateway({
         return { content: [{ type: "text", text: out.mcpText }] };
       },
     );
+    if (cfg.fileTools) {
+      for (const def of fileToolDefinitions(roleHelp)) {
+        mcp.tool(def.name, def.description, def.shape, async ({ authority, ...args }, extra) => {
+          const out = await runFileTool(
+            def.name,
+            args,
+            exec,
+            {
+              client: clientOf(mcp),
+              toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+            },
+            authority,
+            channelLeaseId,
+          );
+          return { content: [{ type: "text", text: out.mcpText }] };
+        });
+      }
+    }
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
       await ensureSession();
       return {
@@ -1789,6 +2028,25 @@ export function createUnifiedGateway({
             signal: extra?.signal ?? null,
           });
           return { content: [{ type: "text", text: out.text }], ...(out.ok ? {} : { isError: true }) };
+        },
+      );
+    }
+    if (webFetch.offered) {
+      mcp.tool(
+        WEB_FETCH_TOOL,
+        "Fetch a text page you can name by URL: documentation, an API reference, release notes. " +
+          "GET only, from sites this work's catalog names, with no credentials and no cookies. " +
+          "The URL leaves this machine: never put secrets, credentials, or customer names in it. " +
+          `At most ${FETCH_LIMITS.page_bytes} bytes of text.`,
+        { url: z.string().describe("The https URL of a text page, on a site this work may fetch.") },
+        async ({ url }, extra) => {
+          await ensureSession();
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return webFetch.call({ url }, {
+            toolUseId: extra?._meta?.["claudecode/toolUseId"] ?? null,
+            trace: infProxy.traceState.ensure(),
+          });
         },
       );
     }
@@ -1878,7 +2136,8 @@ export function createUnifiedGateway({
         const chunks = [];
         for await (const c of req) chunks.push(c);
         const bodyBuf = Buffer.concat(chunks);
-        await outsideReady;
+        await startOutside();
+        await personReady;
         const mcp = makeMcpServer(channelLeaseId);
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         let body;
@@ -1951,6 +2210,8 @@ export function createUnifiedGateway({
     leaseServers.length = 0;
     deviceSampler.stop();
     approver?.close();
+    outsideClosed = true;
+    await outsideStart;
     await outside.close();
     try { infProxy.shutdown(); } catch { /* best-effort */ }
     if (sandboxing.executor) {
@@ -1972,14 +2233,15 @@ export function createUnifiedGateway({
   }
 
   return {
-    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, ensureSession, bindLeaseChannels, close, deviceSampler,
+    httpServer, cfg, sink, identity, turnState, classifyRequest, runTool, runFileTool, ensureSession, bindLeaseChannels, close, deviceSampler,
     submitPlan, askUser, permissionPrompt,
     door,
     ledgerReady: ledger.ready, checkpointer: ledger.checkpointer,
     delegate: delegateTask,
     sandbox: sandboxing.executor, getTurn: () => currentTurn,
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
-    outsideReady: () => outsideReady,
+    outsideReady: () => outsideStart ?? Promise.resolve(),
+    personReady: () => personReady,
   };
 }
 

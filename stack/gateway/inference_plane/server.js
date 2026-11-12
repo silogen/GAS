@@ -104,6 +104,7 @@ function parseJsonEnv(v) {
  *   lineageOf?: (() => { campaign_id?: string, lease_id?: string }|null)|null,
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
+ *   trustedOrigin?: ((r: object) => boolean)|null,  // WebFetch trusted prefix (gateway/web_fetch.js)
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -119,6 +120,7 @@ export function createInferenceProxy({
   lineageOf = null,
   harnessOf = null,
   harnessInVm = false,
+  trustedOrigin = null,
 } = {}) {
   assertSessionSeam(env);
   const cfg = {
@@ -199,6 +201,7 @@ export function createInferenceProxy({
         env,
         onIngress,
         onCheck: onIngressCheck,
+        trustedOrigin,
         emit: (record, { identity: who, trace, lineage, requestSeq }) =>
           theSink.emit(buildLlmIngress(who, trace, record, lineage, requestSeq)),
         emitClassified: (record, { identity: who, trace, lineage, requestSeq }) => {
@@ -228,11 +231,15 @@ export function createInferenceProxy({
   // model path. Credentials and routing come only from the gateway
   // (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS).
   const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"]);
+  // A client's own credentials reach no upstream, in any mode: a frontier call
+  // carries the gateway's (FRONTIER_AUTH_*), and Lemonade takes none.
+  const CLIENT_CREDENTIALS = new Set(["authorization", "proxy-authorization", "x-api-key", cfg.frontierAuthHeader.toLowerCase()]);
 
   function forwardReqHeaders(req, only = null) {
     const h = {};
     for (const [k, v] of Object.entries(req.headers)) {
       const key = k.toLowerCase();
+      if (CLIENT_CREDENTIALS.has(key)) continue;
       if (only ? only.has(key) : !STRIP_REQ.has(key)) h[k] = v;
     }
     h["accept-encoding"] = "identity";
