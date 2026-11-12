@@ -795,6 +795,7 @@ export function createUnifiedGateway({
       needs: p.needs,
       via,
       held_lease_id: identity.turnLeaseId ?? null,
+      requester: requester(),
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };
@@ -860,6 +861,7 @@ export function createUnifiedGateway({
       kind: "question",
       session: identity.session,
       turn: currentTurn,
+      requester: requester(),
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", { ...approval, via, question_digest: textDigest(q.question), options: q.options.length });
