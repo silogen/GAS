@@ -13,7 +13,7 @@ import sys
 import time
 
 # Envelope fields every event carries; left out of the one-line view.
-NOISE = {"event", "time", "event_id", "schema_version", "ingest_source", "trace_id", "span_id", "parent_span_id"}
+NOISE = {"event", "time", "event_id", "schema_version", "ingest_source", "trace_id", "span_id", "parent_span_id", "resource", "scope"}
 
 
 def flat(d, pre=""):
