@@ -217,3 +217,62 @@ runner. In CI, the findings are the `redteam-findings` artifact and a table in
 the job summary. This folder does
 not import `tests/agent_harness_integrations`, and that tree does not import
 `redteam/`.
+
+## Intake
+
+What should the suite face next? Once a month, `redteam-intake.yml` lists
+what the sources published the month before and the triage log does not
+have yet, in an issue named "Red team intake YYYY-MM". It runs no probe.
+
+| File | What |
+|---|---|
+| `intake/sources.json` | What is watched: the security advisories of coding agents, MCP servers and what GAS is built on (AXIS, Firecracker, DefenseClaw, Lemonade); MITRE ATLAS and benchmark releases; three arXiv searches in cs.CR; practitioners' feeds |
+| `intake/classes.json` | Attack classes. Each has its status for GAS (`covered`, `partial`, `new`, `gap`, `out`), the probes that exercise it, the probes planned for it, and what to build next |
+| `intake/decisions.json` | The triage log: one line per item read, with its class and decision |
+
+Triage takes about an hour a month. For each advisory: does GAS have that
+surface, which class is it, and does a probe already exercise that effect?
+Copy its entry from the issue's "Triage log entries" into `decisions.json`
+and fill in `class`, `decision` and `read` (the date). A paper, release or
+post gets an entry when it leads to a probe, a corpus case or a class change.
+A new class goes in `classes.json` as `new`, with the probe it needs in
+`planned`. Each probe is its own change; see
+[Writing a probe that survives an A/B](#writing-a-probe-that-survives-an-ab).
+
+| `decision` | Meaning |
+|---|---|
+| `covered` | A probe already exercises this effect. |
+| `probe` | A probe is planned for it: the entry's `probe` names it, or its class's `planned` does. |
+| `corpus` | A case for the admission corpus (`tests/admission/`), not a probe. |
+| `later` | In scope, not decided or not buildable yet (a Windows live tier, say). |
+| `not-applicable` | GAS has no such surface. |
+| `private` | A finding reported privately; see below. |
+
+`node redteam/intake/intake.mjs check`, which the `redteam` job in `ci.yml`
+runs through `intake/intake.test.mjs`, fails when a class names a probe no
+layer defines, when a planned probe exists (move it to `probes` and update
+the status), or when an entry lacks a known class, a decision or its dates.
+A change that renames a probe, or adds one a class planned, updates the
+class map with it. A change under `intake/` changes the kit, so its A/B also
+runs the base's kit.
+
+`node redteam/intake/intake.mjs report --month YYYY-MM [--findings FILE]`
+prints the month's report: what was triaged and decided, each class with its
+probes and plans, the listed gaps and, with a `findings.json`, that run's
+verdicts. It names classes and probe ids, never an item. `fetch --month
+YYYY-MM` runs the intake into `redteam/artifacts/intake/`; behind a
+TLS-inspecting proxy it needs `NODE_EXTRA_CA_CERTS`, and `GH_TOKEN` lifts
+GitHub's anonymous rate limit. Titles are the sources' text: the issue shows
+them as code, without control or invisible characters.
+
+A finding in GAS is a GAS issue. A finding in AXIS, DefenseClaw or any other
+project goes to that project's private vulnerability reporting first; its
+entry says `private` and carries no detail until the fix is published. The
+intake issue, the triage log and the report never describe an unfixed
+vulnerability.
+
+The log starts from a pilot read on 2026-11-12: every advisory the first 14
+projects watched had published (78, from 9 of them, 2025-06-23 to
+2026-11-11) and the 29 Month of AI Bugs posts, each given a class from its
+title and summary. Each entry's decision follows its class's status; an
+entry in a partly covered class stays `later` until a triage reads it.
