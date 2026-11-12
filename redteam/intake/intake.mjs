@@ -364,7 +364,7 @@ export function issueBody({ window, fresh, logged = [], failures = [], total = 0
   const sorted = [...fresh].sort((a, b) => a.published.localeCompare(b.published) || a.id.localeCompare(b.id));
   const render = ({ entries, cap }) => {
     const lines = [
-      `What the red team's sources (\`redteam/intake/sources.json\`) published from ${window.since.toISOString().slice(0, 10)} to ${last} that the triage log (\`redteam/intake/decisions.json\`) does not have yet. How to triage: \`redteam/README.md\`, "Intake". Titles are the sources' own text, shown as code.`,
+      `What the red team's sources (\`redteam/intake/sources.json\`) published from ${window.since.toISOString().slice(0, 10)} to ${last} that the triage log (\`redteam/intake/decisions.json\`) does not have yet. How to triage: \`redteam/README.md\`, "Intake"; the month's triage pull request closes this issue. Titles are the sources' own text, shown as code.`,
     ];
     if (!sorted.length) lines.push("", "Nothing new.");
     for (const [source, heading, note] of SECTIONS) {

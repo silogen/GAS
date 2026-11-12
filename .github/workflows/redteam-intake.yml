@@ -9,8 +9,8 @@ name: Red team intake
 # YYYY-MM". The sources (redteam/intake/sources.json) are the security
 # advisories of coding agents, MCP servers and what GAS is built on,
 # framework and benchmark releases, arXiv, and practitioners' feeds; the
-# triage log is redteam/intake/decisions.json. Triage is by hand
-# (redteam/README.md, "Intake").
+# triage log is redteam/intake/decisions.json. The month's triage is a pull
+# request that closes the issue (redteam/README.md, "Intake").
 #
 # Schedule and workflow_dispatch only, so this runs the default branch's
 # code, never a pull request's. The fetch job reads public sources; its token
