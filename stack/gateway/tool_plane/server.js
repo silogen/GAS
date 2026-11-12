@@ -286,7 +286,8 @@ server.tool(
     "(Landlock + seccomp + netns). Returns the command's stdout/stderr and " +
     "exit code. Every call is recorded as an audit event in the local SQLite " +
     "database. `export <path> ...` is GAS's own command, not the shell's: it hands those files to " +
-    "a later `git push` of this work, and runs in a turn that can write, not in the turn that pushes. " +
+    "a later `git push` of this work, which changes only those paths on the branch, and runs in a " +
+    "turn that can write, not in the turn that pushes. " +
     "Pass authority as a catalog role_id " +
     `integer (${roleHelp || "see catalog"}).`,
   {

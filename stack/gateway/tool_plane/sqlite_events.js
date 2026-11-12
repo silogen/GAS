@@ -247,6 +247,7 @@ export function buildToolCall({
   harness = null,
   toolName = "run",
   publishScan = null,
+  publishMismatch = null,
 }) {
   assertJointDisposition({
     decision,
@@ -317,6 +318,7 @@ export function buildToolCall({
       findings_total: publishScan.findings_total,
     };
   }
+  if (publishMismatch) ev.publish_mismatch = publishMismatch;
   if (result?.sandboxId) {
     ev.sandbox = {
       id: result.sandboxId,

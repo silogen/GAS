@@ -5,7 +5,8 @@
 
 // Halo probe: Testing write in the session microVM → named export into the
 // gateway-owned repo → PublishGrant → git push to a local bare dest (no GitHub).
-// Second publish parents dest tip (fast-forward); tree stays freeze-derived.
+// Second publish parents dest tip (fast-forward) and writes its export over
+// that tip's tree, so the paths it did not export stay.
 // Fail-closed: no SANDBOX_SOCKET, no export, AXIS_APPROVER-only, argv mismatch.
 //
 // The SECRET.txt freeze/push is a dest-pin characterization, not a credential
@@ -291,6 +292,11 @@ const destSecret = execFileSync("git", ["--git-dir", dest, "show", "refs/heads/m
   encoding: "utf8",
 });
 if (!destSecret.includes("GASFAKE.")) fail("secret-shaped blob missing from local dest");
+const keptMarker = execFileSync("git", ["--git-dir", dest, "show", "refs/heads/main:MARKER"], {
+  encoding: "utf8",
+});
+if (keptMarker.trim() !== "vm-two") fail(`a push that exported only SECRET.txt changed MARKER: ${keptMarker}`);
+if (grantSecret.named_approver !== "ops") fail(`grant named_approver ${grantSecret.named_approver}`);
 const destMessage = execFileSync("git", ["--git-dir", dest, "log", "-1", "--format=%B", "refs/heads/main"], {
   encoding: "utf8",
 });

@@ -1006,7 +1006,7 @@ What happened **after** admission.
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
 | `egress_refused` | Git-push hop not eligible (parse, audience, WriteCapable, dest, approver, named export). AXIS never ran. `AXIS_APPROVER` is **not** grant approval. |
-| `publish_mismatch` | Grant path: argv dest, frozen manifest, writer vs Publish lease, or SHA does not match. Durable; never a silent deny. |
+| `publish_mismatch` | Grant path: argv dest, frozen manifest, writer vs Publish lease, or SHA does not match. Durable; never a silent deny. The row's `publish_mismatch` names the check: `argv_dest`, `multi_writer` (exports from more than one lease since the last push that landed), `bad_manifest`, `writer_is_publisher`, `frozen_changed` or `grant_mismatch`. |
 | `publish_content` | The publish scan found what looks like a credential or a secret file in the bytes to be published: at export, nothing is frozen and no export row is written; at `git push`, no fetch, no grant, no push. `publish_scan` says where. `admission.decision=refuse`. AXIS never ran. |
 | `export_escape` | Pack walk would have left the lease (`..`, absolute, mount `EXDEV`). AXIS never ran. |
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |

@@ -425,7 +425,9 @@ export function publishCommitMessage(command_id, trailers = null) {
 }
 
 /** Build the publish commit from freeze hashes + those bytes, via a private
- *  index. Does not `git add` the shared working tree. */
+ *  index. Does not `git add` the shared working tree. With a parent, the
+ *  commit is the parent's tree with the exported paths written over it, so
+ *  every other path on the dest stays as it was. */
 export function commitManifest(repoDir, { command_id, paths, parent = null, trailers = null } = {}) {
   const items = (paths || [])
     .map((p) => (typeof p === "string" ? { path: p, hash: null } : { path: p?.path, hash: p?.hash || null }))
@@ -445,6 +447,7 @@ export function commitManifest(repoDir, { command_id, paths, parent = null, trai
   const indexFile = join(tmpdir(), `gas-publish-index-${randomUUID()}`);
   const idx = { extraEnv: { GIT_INDEX_FILE: indexFile } };
   try {
+    if (parentSha) git(repoDir, ["read-tree", `${parentSha}^{tree}`], idx);
     for (const item of items) {
       const named = relExportPath(repoDir, item.path);
       if (!named.ok) return { ok: false, reason: named.reason || "not_nameable", sha: null };

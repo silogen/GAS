@@ -259,7 +259,7 @@ function plantDestTip(repo, { name = "old.txt", body = "remote\n" } = {}) {
   return sha;
 }
 
-test("commitManifest parents dest tip; tree stays freeze-derived", async () => {
+test("commitManifest parents dest tip and writes the export over its tree", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pub-parent-"));
   try {
     const ws = join(dir, "L-TEST");
@@ -285,7 +285,29 @@ test("commitManifest parents dest tip; tree stays freeze-derived", async () => {
     assert.equal(parent, destTip);
     const tree = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", "HEAD"], { encoding: "utf8" });
     assert.match(tree, /MARKER/);
-    assert.equal(tree.includes("old.txt"), false);
+    assert.match(tree, /old\.txt/, "a path the export did not name stays on the dest");
+    const changed = execFileSync("git", ["-C", repo, "diff", "--name-status", destTip, "HEAD"], { encoding: "utf8" });
+    assert.equal(changed.trim(), "A\tMARKER");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("commitManifest over a dest tip replaces only the exported path's bytes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-over-"));
+  try {
+    const ws = join(dir, "L-TEST");
+    const repo = join(dir, "publish-repo");
+    await mkdir(ws, { recursive: true });
+    await writeFile(join(ws, "old.txt"), "changed\n");
+    assert.equal(ensurePublishRepo(repo, {}).ok, true);
+    const destTip = plantDestTip(repo);
+    const copied = copyExportPaths({ workspace: ws, paths: ["old.txt"], repoDir: repo });
+    const built = commitManifest(repo, { command_id: "C-OVER", paths: copied.copied, parent: destTip });
+    assert.equal(built.ok, true);
+    const changed = execFileSync("git", ["-C", repo, "diff", "--name-status", destTip, "HEAD"], { encoding: "utf8" });
+    assert.equal(changed.trim(), "M\told.txt");
+    assert.equal(execFileSync("git", ["-C", repo, "show", "HEAD:old.txt"], { encoding: "utf8" }), "changed\n");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -570,6 +592,49 @@ test("ledger records export intent before freeze hashes", async () => {
     assert.equal(frozen.writer_lease_id, "L-TEST");
     assert.equal(frozen.manifest[0].hash, hash);
     assert.ok(frozen.frozen_at > 0);
+  } finally {
+    sink.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("campaign export leaves out what a landed push carried, not what a stale one did", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-carried-"));
+  const sink = new SqliteEventSink({ dbPath: join(dir, "audit.db") });
+  try {
+    mintCampaignLeases(sink, ["L-TEST", "L-TEST2"]);
+    const first = [{ path: "first.txt", hash: "sha256:" + "1".repeat(64) }];
+    assert.equal(sink.recordPublishExport({ command_id: "E1", lease_id: "L-TEST", paths: ["first.txt"] }).ok, true);
+    assert.equal(sink.freezePublishExport("E1", first).ok, true);
+    const grantFor = (command_id, commit) => ({
+      command_id,
+      publish_lease_id: "L-PUB",
+      writer_lease_id: "L-TEST",
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      named_approver: "alice@amd.com",
+      manifest: first,
+      commit_sha: commit.repeat(40),
+      precondition: ZERO_OID,
+    });
+    assert.equal(sink.recordPublishGrant(grantFor("P1", "a")).ok, true);
+    assert.equal(sink.publishGrant("P1").named_approver, "alice@amd.com");
+    assert.equal(sink.consumePublishGrant("P1", { status: APPLY_STATUS.stale }).ok, true);
+    assert.deepEqual(sink.campaignPublishExport("L-ROOT").manifest, first, "a stale push carried nothing");
+
+    assert.equal(sink.recordPublishGrant(grantFor("P2", "b")).ok, true);
+    assert.equal(sink.consumePublishGrant("P2", { status: APPLY_STATUS.applied }).ok, true);
+    assert.equal(sink.campaignPublishExport("L-ROOT").reason, "no_export");
+
+    const second = [{ path: "second.txt", hash: "sha256:" + "2".repeat(64) }];
+    assert.equal(sink.recordPublishExport({ command_id: "E2", lease_id: "L-TEST2", paths: ["second.txt"] }).ok, true);
+    assert.equal(sink.freezePublishExport("E2", second).ok, true);
+    const next = sink.campaignPublishExport("L-ROOT");
+    assert.equal(next.ok, true);
+    assert.equal(next.writer_lease_id, "L-TEST2");
+    assert.deepEqual(next.manifest, second);
   } finally {
     sink.close();
     await rm(dir, { recursive: true, force: true });
