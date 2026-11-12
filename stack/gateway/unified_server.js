@@ -1395,6 +1395,7 @@ export function createUnifiedGateway({
         currentTurn: () => currentTurn,
         taintSummary,
         emitApproval,
+        requester,
         runTool,
         fetchImpl: registryFetch,
         log,

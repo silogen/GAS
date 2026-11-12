@@ -61,6 +61,7 @@ export function createRegistryTool({
   currentTurn,
   taintSummary,
   emitApproval,
+  requester = () => null,
   runTool,
   fetchImpl = undefined,
   log = () => {},
@@ -150,6 +151,7 @@ export function createRegistryTool({
       registry: registry.slot,
       stage,
       packages: items.map((i) => ({ name: i.name, class: i.class ?? "amber", why: i.why ?? null, required_by: i.required_by ?? null })),
+      requester: requester(),
       taint: taintSummary(identity.taint),
       requested_at: Date.now() / 1000,
     };

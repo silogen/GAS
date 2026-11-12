@@ -14,6 +14,7 @@ import {
   exceedsTaintCap,
   governBetas,
   ingressConfig,
+  narrowForTaint,
   isActionRule,
   ingressDigest,
   offerOnlyServedTools,
@@ -249,6 +250,15 @@ test("a tainted session keeps one egress: a registry claim narrowed to the work'
   assert.equal(exceedsTaintCap({ envelope: "WriteCapable", egress: [{ ...registry, scopes: ["lockfile"] }] }), true);
   assert.deepEqual(egressForTaint([registry, { audience: "github", repo: "o/r" }]), [{ ...registry, scopes: ["lockfile"] }]);
   assert.deepEqual(egressForTaint(null), []);
+});
+
+test("a tainted session keeps its web items beside the narrowed registry claim, and nothing else", () => {
+  const registry = { audience: "registry", slot: "pypi", scopes: [] };
+  const web = { audience: "web", scopes: [], sites: ["https://docs.example/"], pages: "allow" };
+  assert.equal(exceedsTaintCap({ envelope: "ExecuteLocal", egress: [web, { ...registry, scopes: ["lockfile"] }] }), false);
+  assert.deepEqual(egressForTaint([web, registry, { audience: "github", repo: "o/r" }]), [web, { ...registry, scopes: ["lockfile"] }]);
+  assert.deepEqual(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, registry] })?.egress, [web, { ...registry, scopes: ["lockfile"] }]);
+  assert.equal(narrowForTaint({ envelope: "ExecuteLocal", egress: [web, { audience: "github", repo: "o/r" }] }), null);
 });
 
 test("ingressConfig: off in dev and on in production by default; workspace tools and scan limit from env", () => {
