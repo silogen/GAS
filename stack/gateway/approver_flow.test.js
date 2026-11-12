@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { statSync, readFileSync } from "node:fs";
+import { statSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ import { createUnifiedGateway } from "./unified_server.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -394,6 +395,99 @@ test("Claude Code's background request (no tools, after the conversation offered
     assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
     assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
   });
+});
+
+const FIX = "apply the fix and patch the production file";
+const carriedRows = (approvalRows) => approvalRows().filter((r) => r.event === "axis.approval.carried");
+
+test("approved, a \"try again\" that asks for no more keeps the approved lease, and the carry is recorded", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    const first = await gw.classifyRequest(newTurn(FIX));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    const approved = await gw.runTool("echo approved");
+    assert.equal(approved.event.envelope, "WriteCapable");
+
+    const next = await gw.classifyRequest(newTurn("try again"));
+    assert.equal(next.turn, first.turn + 1);
+    const after = await gw.runTool("echo again");
+    assert.equal(after.event.envelope, "WriteCapable");
+    assert.equal(after.event.lease_id, approved.event.lease_id);
+    assert.equal(approver.pending.size, 0, "no new approval");
+    const [carried] = carriedRows(approvalRows);
+    assert.deepEqual(
+      [carried.approval_id, carried.state, carried.from_turn, carried.turn, carried.envelope, carried.lease_id],
+      [id, "approved", first.turn, next.turn, "WriteCapable", approved.event.lease_id],
+    );
+  });
+});
+
+test("while pending, a \"try again\" keeps the hold, and the approval applies to it instead of going stale", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn(FIX));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    await gw.classifyRequest(newTurn("try again"));
+    assert.equal(gw.identity.held?.approval_id, id);
+    assert.equal(carriedRows(approvalRows)[0].state, "pending");
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
+    assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+  });
+});
+
+test("approved, a turn of another category, or any turn with carry off, ends the approved lease as before", async () => {
+  for (const [prompt, env] of [["investigate the logs", {}], ["try again", { GAS_APPROVAL_CARRY_S: "0" }]]) {
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      await gw.classifyRequest(newTurn(prompt));
+      const after = await gw.runTool("echo next");
+      assert.equal(after.event.envelope, "ReadOnly", prompt);
+      assert.notEqual(after.event.lease_id, approved.event.lease_id);
+      assert.deepEqual(carriedRows(approvalRows), []);
+    }, { env });
+  }
+});
+
+test("a change to the catalog the approval was asked under: the decision mints nothing, and an approved grant does not carry", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "epoch-"));
+  const catalog = join(dir, "catalog.json");
+  const original = readFileSync(defaultCatalogPath(), "utf8");
+  try {
+    writeFileSync(catalog, original);
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      writeFileSync(catalog, `${original}\n`);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "epoch_changed");
+      assert.equal((await gw.runTool("echo x")).event.envelope, "ReadOnly");
+    }, { env: { AXIS_CATALOG: catalog } });
+
+    writeFileSync(catalog, original);
+    await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
+      writeFileSync(catalog, `${original}\n`);
+      await gw.classifyRequest(newTurn("try again"));
+      assert.equal((await gw.runTool("echo next")).event.envelope, "ReadOnly");
+      assert.deepEqual(carriedRows(approvalRows), []);
+    }, { env: { AXIS_CATALOG: catalog } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("without tools offered first, a tool-less request is still a turn (as before)", async () => {

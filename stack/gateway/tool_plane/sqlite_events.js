@@ -522,9 +522,9 @@ export function buildSubagentEvent(identity, kind, subagent) {
   };
 }
 
-export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "stop"]);
+export const APPROVAL_EVENTS = Object.freeze(["pending", "decided", "carried", "stop"]);
 
-/** axis.approval.{pending,decided,stop}. `approval` carries ids, the requested
+/** axis.approval.{pending,decided,carried,stop}. `approval` carries ids, the requested
  *  envelope and labels, the decision, the approver name, and latency; never the prompt. */
 export function buildApprovalEvent(identity, kind, approval) {
   if (!APPROVAL_EVENTS.includes(kind)) throw new Error(`unknown approval event ${kind}`);

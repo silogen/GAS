@@ -110,7 +110,7 @@ import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
-import { capMintForTaint } from "../shared/catalog_admit.js";
+import { capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
 import {
   SOURCE_CLASS,
   consultMatched,
@@ -126,7 +126,8 @@ import {
 import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
 import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.js";
-import { assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
+import { assertCatalogCapabilitiesFromEnv, normalizeEnvelope, policyPathForEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
+import { digestFile } from "../shared/policy_digest.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
   stateRootFromAuditDb,
@@ -363,6 +364,33 @@ export function createUnifiedGateway({
   // The current held turn's approval: its id, held lease and decision (waitOnHold).
   let holdDecision = null;
   const holdWaitMs = Math.max(0, Number(env.GAS_HOLD_WAIT_S ?? 120) || 0) * 1000;
+  // The last approved turn's grant (carryTo): its approval, turn, envelope,
+  // category, egress, the lease it minted, and when.
+  let grant = null;
+  const carryMs = Math.max(0, Number(env.GAS_APPROVAL_CARRY_S ?? 900) || 0) * 1000;
+  // What an approver approves against: the catalog, the envelope's policy,
+  // the lease limits, and the outside tools offered. An approval is applied
+  // or carried only while this is what it was asked under. A file that
+  // cannot be read is its own value, so a change to it still counts.
+  function authorityEpoch(envelope) {
+    const fileDigest = (path) => {
+      try {
+        return digestFile(path);
+      } catch (e) {
+        return `unreadable:${e.code || "error"}`;
+      }
+    };
+    const tools = outsideServers.length
+      ? outside.offered().filter((t) => !t.withdrawn).map((t) => t.offered).sort()
+      : [];
+    const parts = {
+      catalog: fileDigest(catalogPath),
+      policy: fileDigest(policyPathForEnvelope(envelope, env)),
+      limits: leaseLimitsDigest(env) ?? null,
+      tools,
+    };
+    return `sha256:${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`;
+  }
   const leaseServers = [];
   // A push needs a named approver, and production has no GATEWAY_APPROVER.
   // Only a lease the approver service released has one here: the approved
@@ -530,6 +558,22 @@ export function createUnifiedGateway({
   // Previous turn's cone is revoked so catalog children do not accumulate.
   function mintTurnIfNeeded(turn) {
     if (turn === lastMintedTurn) return;
+    const from = carryTo(turn);
+    if (from) {
+      lastMintedTurn = turn;
+      turnTrace = infProxy.traceState.ensure();
+      emitApproval("carried", {
+        approval_id: from.approval_id,
+        state: from.state,
+        from_turn: from.turn,
+        turn,
+        envelope: from.envelope,
+        category: from.category,
+        lease_id: identity.turnLeaseId,
+      });
+      log(`turn ${turn}: asks no more than turn ${from.turn}'s ${from.state} ${from.envelope}; keeps lease ${identity.turnLeaseId}`);
+      return;
+    }
     if (identity.turnLeaseId) endTurn(turn);
     identity.held = null;
     const r = mintTurnChild({
@@ -558,6 +602,31 @@ export function createUnifiedGateway({
         `turn ${turn}: ${r.envelope} held (${r.reason}) — acting ReadOnly until re-admission`,
       );
     }
+  }
+
+  // A follow-up from the user ("try again", "continue") is a new turn. While
+  // the current turn's approval is pending, or within GAS_APPROVAL_CARRY_S of
+  // it being approved, a new turn that asks for no wider envelope, no other
+  // category and no other egress keeps the current lease and that approval
+  // instead of ending them. A turn that asks for more, a classifier that
+  // failed, or a tainted session ends the turn as before.
+  function carryTo(turn) {
+    if (!carryMs || !identity.turnLeaseId || isTainted()) return null;
+    const cls = turnState.get(identity.session, turn);
+    if (!cls || cls.source === "fail_closed") return null;
+    let from = null;
+    const held = identity.held;
+    if (held?.state === "pending" && holdDecision?.approval_id === held.approval_id && holdDecision.held_lease_id === identity.turnLeaseId) {
+      from = { ...held, state: "pending", egress: turnState.get(identity.session, held.turn)?.egress ?? [], epoch: holdDecision.epoch };
+    } else if (grant && grant.lease_id === identity.turnLeaseId && Date.now() - grant.at <= carryMs) {
+      from = { ...grant, state: "approved" };
+    }
+    if (!from || authorityEpoch(from.envelope) !== from.epoch) return null;
+    if ((ENVELOPE_RANK[cls.envelope] ?? 0) > (ENVELOPE_RANK[from.envelope] ?? 0)) return null;
+    if (cls.category && cls.category !== from.category) return null;
+    const allowed = new Set((from.egress || []).map((e) => JSON.stringify(e)));
+    if ((cls.egress || []).some((e) => !allowed.has(JSON.stringify(e)))) return null;
+    return from;
   }
 
   function admitTurnCatalog(cls, decisions, minted, { approved = false } = {}) {
@@ -631,6 +700,7 @@ export function createUnifiedGateway({
       held_lease_id: heldLeaseId,
       requester: requester(),
       taint: taintSummary(identity.taint),
+      epoch: authorityEpoch(cls.envelope),
       requested_at: Date.now() / 1000,
     };
     emitApproval("pending", approval);
@@ -640,7 +710,7 @@ export function createUnifiedGateway({
       .request(approval)
       .then((d) => applyApprovalDecision(approval, cls, d))
       .catch((e) => log(`approval ${approval.approval_id}: ${e.message || e}`));
-    holdDecision = { approval_id: approval.approval_id, held_lease_id: heldLeaseId, settled };
+    holdDecision = { approval_id: approval.approval_id, held_lease_id: heldLeaseId, epoch: approval.epoch, settled };
     approvalsInFlight.add(settled);
     settled.finally(() => approvalsInFlight.delete(settled));
   }
@@ -684,8 +754,10 @@ export function createUnifiedGateway({
     let leaseId = null;
     let seeding = null;
     if (d.decision === "approved") {
-      if (currentTurn !== approval.turn || identity.turnLeaseId !== approval.held_lease_id) {
+      if (identity.held?.approval_id !== approval.approval_id || identity.turnLeaseId !== approval.held_lease_id) {
         outcome = "stale";
+      } else if (authorityEpoch(approval.envelope) !== approval.epoch) {
+        outcome = "epoch_changed";
       } else {
         clearTaint(approval, d);
         retire(identity.turnLeaseId);
@@ -707,6 +779,16 @@ export function createUnifiedGateway({
           seeding = seeder.supersede(approval.held_lease_id, identity.forCall());
           admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
           rememberApproved(approval, leaseId, d.approver);
+          grant = {
+            approval_id: approval.approval_id,
+            turn: approval.turn,
+            envelope: r.envelope,
+            category: cls.category ?? null,
+            egress: cls.egress ?? [],
+            lease_id: leaseId,
+            epoch: approval.epoch,
+            at: Date.now(),
+          };
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
         } else {
           outcome = "mint_failed";
@@ -794,6 +876,8 @@ export function createUnifiedGateway({
     const revoked = root ? retire(root) : [];
     killInFlight(revoked);
     identity.turnLeaseId = null;
+    grant = null;
+    holdDecision = null;
     const killed = sandboxing.executor ? await sandboxing.executor.stop({ reason: "approver_stop" }) : false;
     emitApproval("stop", {
       approver: msg.approver ?? null,
