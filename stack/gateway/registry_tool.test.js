@@ -17,7 +17,7 @@ import { join } from "node:path";
 
 import { normalizeEgress } from "../shared/catalog.js";
 import { openRepository, pinPath, writePin } from "../shared/project_memory.js";
-import { FACTS_COMMAND, INSTALLED_MARKER } from "../shared/registry/hop.js";
+import { FACTS_COMMAND, FACTS_MARKER, INSTALLED_MARKER } from "../shared/registry/hop.js";
 import { fakeIndex, sha256Hex, wheel } from "../shared/registry/test_fixtures.js";
 import { ensureLeaseWorkspace } from "../shared/state_namespace.js";
 import { harnessConfigDir } from "../shared/work_conversation.js";
@@ -95,7 +95,8 @@ async function world(fn, { tainted = false, scopes = [], judge = async () => ({}
       runTool: async (command, _exec, _harness, _authority, leaseId) => {
         runs.push({ command, leaseId });
         if (command === FACTS_COMMAND) {
-          return { ran: true, result: { code: 0, stdout: JSON.stringify({ version: [3, 12, 3], machine: "x86_64", libc: "glibc 2.39", release: "6.1" }) } };
+          const facts = `${FACTS_MARKER}${JSON.stringify({ version: [3, 12, 3], machine: "x86_64", libc: "glibc 2.39", release: "6.1" })}`;
+          return { ran: true, result: { code: 0, stdout: facts, stdoutRaw: `[axis] trace: exec\n${facts}\n[axis] trace: exit 0\n` } };
         }
         const drop = /--find-links (\S+) /.exec(command)[1];
         const lines = readFileSync(join(ensureLeaseWorkspace(stateRoot, leaseId ?? identity.turnLeaseId), drop, "requirements.txt"), "utf8").trim().split("\n");

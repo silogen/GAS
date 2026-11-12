@@ -22,16 +22,23 @@ const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9._/-]{1,200}$/;
 const ENVIRONMENT = /^\.venv(?:-[A-Za-z0-9._-]{1,64})?$/;
 const REPORT = ".axis-tmp/gas-install-report.json";
 export const INSTALLED_MARKER = "GAS-INSTALLED ";
+export const FACTS_MARKER = "GAS-FACTS ";
 
 /** Run in the sandbox once per session: the interpreter the hop resolves for. */
 export const FACTS_COMMAND =
   `python3 -c 'import json, os, platform, sys; ` +
-  `print(json.dumps({"version": list(sys.version_info[:3]), "machine": platform.machine(), "libc": os.confstr("CS_GNU_LIBC_VERSION"), "release": platform.release()}))'`;
+  `print("${FACTS_MARKER}" + json.dumps({"version": list(sys.version_info[:3]), "machine": platform.machine(), "libc": os.confstr("CS_GNU_LIBC_VERSION"), "release": platform.release()}))'`;
 
-/** The sandbox's facts from FACTS_COMMAND's output, or null. */
+/** The sandbox's facts from FACTS_COMMAND's output, or null. The raw stream
+ *  also carries the sandbox's own lines (tracing), before and after. */
 export function parseFacts(stdout) {
+  const line = String(stdout || "")
+    .split("\n")
+    .reverse()
+    .find((l) => l.startsWith(FACTS_MARKER));
+  if (!line) return null;
   try {
-    const f = JSON.parse(String(stdout || "").trim().split("\n").pop());
+    const f = JSON.parse(line.slice(FACTS_MARKER.length));
     const libc = /(\d+)\.(\d+)/.exec(f.libc || "");
     if (!Array.isArray(f.version) || f.version.length < 2 || !f.machine || !libc) return null;
     return { version: f.version.map(Number), machine: String(f.machine), glibc: [Number(libc[1]), Number(libc[2])], release: String(f.release || "") };

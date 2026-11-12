@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 import { normalizeEgress } from "../catalog.js";
 import { createRegistryFetcher } from "./fetch.js";
-import { INSTALLED_MARKER, installCommand, parseFacts, runRegistryHop } from "./hop.js";
+import { FACTS_MARKER, INSTALLED_MARKER, installCommand, parseFacts, runRegistryHop } from "./hop.js";
 import { createIndexClient } from "./index_client.js";
 import { createQuarantine } from "./quarantine.js";
 import { refuse } from "./refusal.js";
@@ -200,11 +200,15 @@ test("the install command and the sandbox's facts", () => {
   const cmd = installCommand({ drop: "inbox/registry/r2", installer: "pip-26.3-py3-none-any.whl", environment: "env/py", sdists: ["onlysource"] });
   assert.match(cmd, /--only-binary :all: --no-binary onlysource --no-build-isolation --require-hashes/);
   assert.match(cmd, /test -x env\/py\/bin\/python \|\| python3 -m venv --without-pip env\/py/);
-  assert.deepEqual(parseFacts('{"version": [3, 12, 3], "machine": "x86_64", "libc": "glibc 2.39", "release": "6.1"}'), {
-    version: [3, 12, 3],
-    machine: "x86_64",
-    glibc: [2, 39],
-    release: "6.1",
-  });
-  assert.equal(parseFacts("not json"), null);
+  const facts = `${FACTS_MARKER}{"version": [3, 12, 3], "machine": "x86_64", "libc": "glibc 2.39", "release": "6.1"}`;
+  const want = { version: [3, 12, 3], machine: "x86_64", glibc: [2, 39], release: "6.1" };
+  assert.deepEqual(parseFacts(facts), want);
+  assert.deepEqual(
+    parseFacts(`[axis] trace: lease l1 exec\n${facts}\n[axis] trace: exit 0 in 41 ms\n`),
+    want,
+    "the sandbox's tracing lines around the facts",
+  );
+  assert.equal(parseFacts(facts.slice(FACTS_MARKER.length)), null, "a line without the marker is not the probe's");
+  assert.equal(parseFacts(`${FACTS_MARKER}not json`), null);
+  assert.equal(parseFacts(""), null);
 });
