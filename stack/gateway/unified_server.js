@@ -82,7 +82,7 @@ import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
-import { describeHold, handleRun } from "./tool_plane/run_handler.js";
+import { describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
@@ -360,6 +360,9 @@ export function createUnifiedGateway({
   const approvalsInFlight = new Set();
   // A turn's held lease an approval replaced → the lease it minted instead.
   const superseded = new Map();
+  // The current held turn's approval: its id, held lease and decision (waitOnHold).
+  let holdDecision = null;
+  const holdWaitMs = Math.max(0, Number(env.GAS_HOLD_WAIT_S ?? 120) || 0) * 1000;
   const leaseServers = [];
   // A push needs a named approver, and production has no GATEWAY_APPROVER.
   // Only a lease the approver service released has one here: the approved
@@ -637,6 +640,7 @@ export function createUnifiedGateway({
       .request(approval)
       .then((d) => applyApprovalDecision(approval, cls, d))
       .catch((e) => log(`approval ${approval.approval_id}: ${e.message || e}`));
+    holdDecision = { approval_id: approval.approval_id, held_lease_id: heldLeaseId, settled };
     approvalsInFlight.add(settled);
     settled.finally(() => approvalsInFlight.delete(settled));
   }
@@ -649,6 +653,30 @@ export function createUnifiedGateway({
     for (const a of identity.catalogAdmit?.authorities || []) {
       if (a.mint && a.lease_id && named.has(a.label)) leaseApprover.set(a.lease_id, who);
     }
+  }
+
+  // A call on the held lease that fell short of it (shortOfEnvelope) waits
+  // up to GAS_HOLD_WAIT_S for the approver instead of failing at once: a
+  // person takes longer to decide than the model takes to write. Approved,
+  // it runs once more, as a new tool call on the minted lease. Decided
+  // otherwise, its note says so; still pending, it returns as it was.
+  async function waitOnHold(out, rerun) {
+    const hold = holdDecision;
+    if (!holdWaitMs || !hold || identity.held?.state !== "pending" || identity.held.approval_id !== hold.approval_id) return out;
+    if (out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    const before = describeHold(identity.held);
+    let timer;
+    const outcome = await Promise.race([
+      hold.settled,
+      new Promise((r) => {
+        timer = setTimeout(() => r("waiting"), holdWaitMs);
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (outcome === "approved") return rerun();
+    const after = identity.held?.approval_id === hold.approval_id ? describeHold(identity.held) : null;
+    return after && after !== before ? { ...out, mcpText: out.mcpText.replace(before, after) } : out;
   }
 
   function applyApprovalDecision(approval, cls, d) {
@@ -701,7 +729,9 @@ export function createUnifiedGateway({
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
     });
-    return seeding;
+    // Settled once the approved lease has its workspace, so a call waitOnHold
+    // runs again finds it there.
+    return seeding ? seeding.then(() => outcome) : outcome;
   }
 
   // A command a policy engine held for approval waits here for the
@@ -1207,7 +1237,7 @@ export function createUnifiedGateway({
   // Programmatic/test entry point: classify a request body directly (the real
   // path is infProxy.handle). Mirrors the proxy's classify step.
   async function classifyRequest(reqBody) {
-    if (env.LEMON_CLASSIFY === "off" || !reqBody || !isNewUserTurn(reqBody)) {
+    if (env.LEMON_CLASSIFY === "off" || !reqBody || infProxy.sideRequest(reqBody) || !isNewUserTurn(reqBody)) {
       return { classified: false, turn: currentTurn };
     }
     await ensureSession();
@@ -1250,7 +1280,13 @@ export function createUnifiedGateway({
   // `spec` is a run call ({ command }) or a compiled file call, which also
   // names what the policy authority is asked (admission), what the ledger
   // records (argvRedacted, tool) and what an approver sees (shell).
-  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId, again = false) {
+  async function runGoverned(spec, execImpl, harness, authority, channelLeaseId) {
+    const once = () => runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId);
+    const out = await once();
+    return channelLeaseId ? out : waitOnHold(out, once);
+  }
+
+  async function runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, again = false) {
     const { command } = spec;
     harness = { ...(harness ?? {}), ...sessionIds };
     identity.harness = harness;
@@ -1404,7 +1440,7 @@ export function createUnifiedGateway({
     // nothing ran, and the call runs once more on the lease the approval minted.
     const replacedBy = superseded.get(out?.event?.lease_id);
     if (!again && out?.ran === false && out.event.block_reason === "lease_revoked" && replacedBy && replacedBy === identity.turnLeaseId) {
-      return runGoverned(spec, execImpl, harness, authority, channelLeaseId, true);
+      return runGovernedOnce(spec, execImpl, harness, authority, channelLeaseId, true);
     }
     return out;
   }

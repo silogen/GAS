@@ -395,7 +395,7 @@ test("the approver can clear the taint with a written reason; the next result th
         "after a clear, refusals name what tainted the session again, and the turn now held for the approver",
       );
     },
-    { approver: true },
+    { approver: true, env: { GAS_HOLD_WAIT_S: "0" } },
   );
 });
 

@@ -54,6 +54,7 @@ import {
   historyOf,
   isCompactionRequest,
   isNewUserTurn,
+  offersTools,
   parseAnthropicSSE,
 } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
@@ -325,6 +326,19 @@ export function createInferenceProxy({
     return null;
   }
 
+  // Once the session has offered the model tools, a request that offers none
+  // is the harness asking beside the conversation (Claude Code's background
+  // requests on its small model). It cannot call a tool, so it opens no turn
+  // and is not the conversation's history. A compaction request is never one.
+  let toolsOffered = false;
+  function sideRequest(body) {
+    if (offersTools(body)) {
+      toolsOffered = true;
+      return false;
+    }
+    return toolsOffered && !isCompactionRequest(body);
+  }
+
   async function handle(req, res) {
     const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
     const url = req.url || "/";
@@ -369,8 +383,9 @@ export function createInferenceProxy({
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
-    const compaction = reqBody ? compactionStep(reqBody) : null;
-    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction;
+    const side = Boolean(reqBody) && sideRequest(reqBody);
+    const compaction = reqBody && !side ? compactionStep(reqBody) : null;
+    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction && !side;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
     if (newTurn && typeof onNewTurn === "function") {
       try {
@@ -730,6 +745,7 @@ export function createInferenceProxy({
     identity,
     traceState,
     sessionTrace,
+    sideRequest,
     sink: theSink,
     frontierReady,
     telemetry: () => ({ ...telemetry }),

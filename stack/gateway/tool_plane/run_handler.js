@@ -129,6 +129,17 @@ export function describeHold(held) {
   return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
+const DENIED = /Permission denied|Read-only file system|Operation not permitted/;
+
+/** Did this call fail, or was it refused, for want of its lease's power (a
+ *  write the sandbox denied, a push the envelope cannot make)? Such a call
+ *  can succeed once its held turn is approved; any other failure would not. */
+export function shortOfEnvelope(out) {
+  if (!out?.ran) return Object.hasOwn(EGRESS_LIMIT, out?.egressCause ?? "");
+  const r = out.result;
+  return Boolean(r) && r.code !== 0 && !r.timedOut && DENIED.test(`${r.stderr ?? ""}\n${r.stdout ?? ""}`);
+}
+
 // `[blocked] <what> under <envelope>, and <taint>: <why>; <hold>; command was not run`.
 // The prefix up to <what> stays fixed: tests and the model key on it.
 function refusalText(head, { envelope = null, taint = null, held = null, limit = null, why = null, hint = null } = {}) {
@@ -624,6 +635,7 @@ export async function handleRun({
       event,
       durable,
       receipt: null,
+      ...(egressCause ? { egressCause } : {}),
       mcpText: blockedText(
         classified.block_reason,
         admission.policyAdmission.decision,

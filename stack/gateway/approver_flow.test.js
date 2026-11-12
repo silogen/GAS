@@ -302,6 +302,106 @@ test("while a turn waits for its approver, a failed call says it is held and to 
     const after = await gw.runTool("false", deniedWrite);
     assert.equal(after.event.envelope, "WriteCapable");
     assert.doesNotMatch(after.mcpText, /held for approval|asked for/);
+  }, { env: { GAS_HOLD_WAIT_S: "0" } });
+});
+
+// First call denied as the ReadOnly sandbox denies a write, later calls succeed.
+const deniedThenOk = () => {
+  const calls = [];
+  const exec = async (cmd) => {
+    calls.push(cmd);
+    return calls.length === 1 ? deniedWrite() : okExec();
+  };
+  return { exec, calls };
+};
+
+test("a write the held lease denies waits for the approver; approved, it runs again on the minted lease", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls } = deniedThenOk();
+    let settled = false;
+    const run = gw.runTool("touch notes.md", exec).finally(() => { settled = true; });
+    await waitFor(() => calls.length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(settled, false, "the denied write waits for the decision");
+
+    await admin({ op: "approve", approval_id: id });
+    const out = await run;
+    assert.equal(out.ran, true);
+    assert.equal(out.result.code, 0);
+    assert.equal(out.event.envelope, "WriteCapable");
+    assert.equal(calls.length, 2);
+    const decided = approvalRows().find((r) => r.event === "axis.approval.decided");
+    assert.equal(decided.outcome, "approved");
+    assert.equal(out.event.lease_id, decided.lease_id);
+    assert.doesNotMatch(out.mcpText, /held for approval|asked for/);
+  });
+});
+
+test("a denied write that waited is told the approver denied it, not to wait", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls } = deniedThenOk();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+    await admin({ op: "deny", approval_id: id, reason: "not today" });
+    const out = await run;
+    assert.equal(calls.length, 1, "not run again");
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.match(out.mcpText, /and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.doesNotMatch(out.mcpText, /wait for/);
+  });
+});
+
+test("while held, a failure that is not a denied write does not wait, and a wait that runs out returns the held note", async () => {
+  await withApprover(async ({ gw, approver }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const noMatch = async () => ({ code: 1, stdout: "", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+    const t0 = Date.now();
+    const grep = await gw.runTool("grep -r nothing .", noMatch);
+    assert.equal(grep.result.code, 1);
+    assert.ok(Date.now() - t0 < 300, "returned without waiting");
+    assert.equal(approver.pending.size, 1);
+
+    const out = await gw.runTool("touch notes.md", deniedWrite);
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.match(out.mcpText, HELD);
+  }, { env: { GAS_HOLD_WAIT_S: "0.2" } });
+});
+
+test("Claude Code's background request (no tools, after the conversation offered some) opens no turn, so the held turn's approval still applies", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    const tools = [{ name: "mcp__axis__run", input_schema: { type: "object" } }];
+    const first = await gw.classifyRequest({ tools, messages: [{ role: "user", content: "apply the fix and patch the production file" }] });
+    assert.equal(first.classified, true);
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+
+    const side = await gw.classifyRequest({
+      messages: [{ role: "user", content: "Write a 5-10 word title for: apply the fix and patch the production file" }],
+    });
+    assert.equal(side.classified, false);
+    assert.equal(side.turn, first.turn);
+    assert.equal(approver.pending.size, 1, "no second approval");
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
+    assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+  });
+});
+
+test("without tools offered first, a tool-less request is still a turn (as before)", async () => {
+  await withApprover(async ({ gw }) => {
+    const first = await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    const second = await gw.classifyRequest(newTurn("investigate the logs"));
+    assert.equal(second.classified, true);
+    assert.equal(second.turn, first.turn + 1);
   });
 });
 
