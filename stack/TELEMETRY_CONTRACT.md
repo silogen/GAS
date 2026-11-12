@@ -633,7 +633,9 @@ its result's `llm.ingress` row has the same id), `tainted` (the session was
 tainted at the call), `args_digest`,
 `args_chars`, `decision` (`sent` \| `refused` \| `failed`), `reasons`
 (`tainted` for a server not marked trusted in a tainted session, `data_rule`,
-`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it;
+`rules_unreachable`, `withdrawn`, `unknown_tool`, `too_large` refuse it, and
+`not_granted` for a tool offered after the turn's lease was granted when the
+turn could not be admitted again with it;
 `rules_unavailable`, `rules_off` are recorded on a call that went out;
 `result_too_large` on one whose result, longer than 1,048,576 characters, was
 not passed on), `rule_ids` (DefenseClaw's data rules that matched), and, once
@@ -811,23 +813,23 @@ the name `gas-approve` sends. `approval` carries:
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
   door's user or `gateway_account` for the gateway's own account without a
-  door), `taint` (the session's taint summary, §3.5), for a turn `epoch` (a
-  digest of what the approval is asked under: the catalog file, the
-  envelope's policy file, the lease limits and the outside tools offered),
-  and `requested_at`.
+  door), `taint` (the session's taint summary, §3.5), for a turn `epoch` (the
+  id of the authority epoch the held lease was granted under, its
+  `authority_epoch` in `leases`, §17), and `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `epoch_changed`
-  when the turn's `epoch` is no longer the gateway's, `taint_changed` when
-  the session's taint is no longer the `taint` the approver was shown (the
-  turn is then asked again, with the current taint), `mint_failed`, `ran`,
+  when the ledger's writer says what holds now is no longer within the held
+  lease's epoch, `taint_changed` when the session's taint is no longer the
+  `taint` the approver was shown (the turn is then asked again, with the
+  current taint), `mint_failed`, `ran`,
   or a `block_reason`), `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
   the approved call's `command.seq`.
 - **carried:** a new turn kept the current turn's lease and approval instead
   of ending them: it asked for no wider envelope, no other category and no
-  other egress, the session is not tainted, its classifier did not fail, the
-  `epoch` is unchanged, and the approval is pending or was approved within
+  other egress, the session is not tainted, its classifier did not fail, what
+  holds now is within the lease's epoch, and the approval is pending or was approved within
   `GAS_APPROVAL_CARRY_S`. `approval_id`, `state` (`pending` \| `approved`),
   `from_turn` (the turn that asked), `turn`, `envelope`, `category`,
   `lease_id`.
@@ -873,7 +875,15 @@ Written by the broker process itself, in the transaction they record:
   kernel named them, when it is live.
 - **`axis.receipt.redeemed`:** the session sandbox redeemed a call's
   pre-exec receipt. `identity.session`, `command_id`, `handle_id`, `lease_id`,
-  `lease_epoch`, `policy_digest` (the policy the call runs under).
+  `lease_epoch`, `policy_digest` (the policy the call runs under). A receipt
+  whose lease's authority epoch files part no longer holds is refused
+  (`authority_changed`), with no row.
+- **`axis.authority.changed`:** a run admit found that what its lease was
+  granted under no longer holds (§17, authority epoch), revoked the lease and
+  refused the call (`block_reason=authority_changed`). `lease_id`,
+  `campaign_id`, `lease_epoch`, `seq`, `reason` (`files_changed` \|
+  `tools_added`), `granted` and `current` (epoch ids), `added` (up to 16 tool
+  ids, for `tools_added`), `revoked`.
 - **`axis.harness.intent`:** the broker issued a receipt to start the
   session's harness in its sandbox, under the lease the session is bound to.
   `identity`, `command_id`, `handle_id`, `lease_id`, `campaign_id`,
@@ -1093,6 +1103,7 @@ What happened **after** admission.
 | `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
+| `authority_changed` | What the lease was granted under no longer holds (§17, authority epoch): the catalog, a policy, the AXIS capabilities, the lease limits or the admission rules changed, or an outside tool is offered that was not. The admit revoked the lease (`axis.authority.changed`). The writer does not mint another lease until it restarts, because it would still grant what it loaded, and the call stays refused. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
@@ -2184,7 +2195,8 @@ joining COMPLETED (`op: join`), or EXPIRED (`op: expire`) · `admission` key
 gate), `lease_id`, `parent_lease_id`, `epoch`, `state`, `spec_id`, `prev_hash`,
 `payload_sha256`, plus `payload` (canonical JSON: campaign_id, envelope,
 policy_digest, egress, axis, cred_ref, principal_*, expiry and `ttl_sec` on
-mint/hop, and a subagent's `subagent_depth` on its hop; grant digests on
+mint/hop, a subagent's `subagent_depth` on its hop, and `authority_epoch` on
+a lease that has one; grant digests on
 admission), `record` (the exact L4Record bytes) and
 `head` (`SHA-256(prev_hash ‖ record)`). Written in the same transaction as the
 STATE change. The per-call `renew` that fences an admit changes nothing and
@@ -2204,12 +2216,35 @@ written for its readers; checkpoints cover `authority_log`.
 
 **STATE vs log.** The lease authority replays the log and compares every row
 it acts on (lease and parent: epoch, state, parent, campaign_id, envelope,
-policy_digest, egress, axis, cred_ref, subagent_depth, principal_*, expiry). The expiry it
+policy_digest, egress, axis, cred_ref, subagent_depth, authority_epoch, principal_*, expiry). The expiry it
 expects is the latest of the log's (mint, touch) and the intents' for that
 lease, ordered by `(log seq, event id)`. A row that disagrees refuses
 (`block_reason=ledger_state_mismatch`). A grant row whose fixed columns or apply
 outcome disagree reads as absent, so nothing publishes on it. At open,
 `sink.integrity()` reports every mismatch; production refuses to start on one.
+
+**Authority epoch** (`shared/authority_epoch.js`). The ledger's writer (the
+broker process, or the gateway when it opens `AUDIT_DB` itself) stamps every
+turn's lease with what it was granted under, `leases.authority_epoch` (JSON
+`{files, tools}`); a catalog child inherits its parent's. `files` is one
+digest of the files the writer loaded at start, over the catalog
+(`AXIS_CATALOG`), the policy of every envelope, the AXIS capabilities, the
+lease limits and the admission rules (`ADMISSION_RULES`); a file it cannot
+read counts as its own value. `tools` is the outside MCP tools the gateway
+reports offering, each `name@digest` of its definition. Every run admit checks
+the lease's stamp against the files as they are now: the same `files`, and no
+tool offered that was not (a withdrawn tool is fine). Otherwise it refuses
+`authority_changed`, revokes the lease and writes `axis.authority.changed`.
+The writer then does not mint another lease until it restarts. It still holds
+what it loaded, and a new lease would carry that grant under the new digest.
+The sandbox helper's redeem checks `files` (it knows no tools). The gateway
+asks the writer (`currentAuthorityEpoch`) before it applies or carries an
+approval, and asks the same before an outside call to a tool the turn's stamp
+does not name. Not covered: `outsideGranted` checks only the tool part of the
+stamp; the admission rules path is resolved in both `authority_epoch.js` and
+`admission/factory.js`; `GAS_POLICY_ENGINES` and the gateway's own tools.
+The work-root and leases minted before this column have no stamp and are not
+checked.
 
 **Checkpoints** (`ledger_checkpoints`, `shared/ledger_checkpoint.js`).
 `authority_log` (record bytes by seq), `events` (stored `data` by id) and

@@ -46,6 +46,7 @@ import { isMainThread } from "node:worker_threads";
 import { authorityConfigured, loadAuthority } from "../shared/authority_manifest.js";
 import { checkAuthorityFiles } from "../shared/authority_files.js";
 import { capMintToEnvelope, childGrantsFromCatalog, turnGrantFromCatalog } from "../shared/catalog_admit.js";
+import { authorityFiles } from "../shared/authority_epoch.js";
 import { brokerProductionGuard, isProduction, loadPinnedCatalog } from "../shared/gas_profile.js";
 import { startLedgerChecks } from "../shared/ledger_checkpoint.js";
 import { SqliteSink } from "../shared/sqlite_sink.js";
@@ -202,6 +203,9 @@ export async function startBroker({
     // The manifest's rollback floor is read from the ledger, so the ledger is vouched for first.
     acceptAuthority(sink, env, log);
     catalog = loadPinnedCatalog(env, { log });
+    // What this process grants under. A later edit of a file is seen on admit
+    // and redeems, and no new lease is minted until this process restarts.
+    sink.loadedAuthorityFiles = authorityFiles(env);
   } catch (e) {
     await ledger?.checkpointer?.halt();
     await sink.close();
@@ -260,6 +264,7 @@ export async function startBroker({
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),
         evidence: Array.isArray(args.evidence) ? args.evidence : [],
+        tools: Array.isArray(args.tools) ? args.tools : [],
       });
       return { ok: true, result, identity: identityPatch(identity) };
     },
@@ -317,6 +322,7 @@ export async function startBroker({
         category,
         subagent,
         ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
+        tools: Array.isArray(args.tools) ? args.tools : [],
         env: callEnv(env, args.env),
       });
       if (approval_id && !approvalRefused && result?.minted && !result.held) {
@@ -324,6 +330,10 @@ export async function startBroker({
       }
       return { ok: true, result: approvalRefused && result ? { ...result, approval_refused: approvalRefused } : result };
     },
+    currentAuthorityEpoch: ({ args = {} }) => ({
+      ok: true,
+      result: writers.currentAuthorityEpoch(sink, { tools: Array.isArray(args.tools) ? args.tools : [], env }),
+    }),
     commitCatalogChildren: ({ args = {} }) => {
       const parent = str(args.parent_lease_id);
       // A catalog child is never wider than the lease it is minted under.

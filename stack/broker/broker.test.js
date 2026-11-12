@@ -7,7 +7,7 @@
 
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,10 +32,13 @@ import {
   commitRunAdmit,
   commitTurnChild,
   consumePublishGrant,
+  currentAuthorityEpoch,
   detachTerminal,
   freezePublishExport,
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
+import { authorityEpoch, parseStamp, toolId } from "../shared/authority_epoch.js";
+import { defaultCatalogPath } from "../shared/catalog.js";
 import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
@@ -109,6 +112,86 @@ test("the gateway admits through the broker process and the helper redeems the r
   const events = db.prepare("SELECT event FROM events ORDER BY id").all().map((r) => r.event);
   assert.deepEqual(events, ["axis.toolcall.intent", "axis.receipt.redeemed"]);
   db.close();
+});
+
+test("the broker stamps a turn's lease from its own files, answers the epoch, and refuses the lease's call once they change", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-epoch-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const catalog = join(dir, "catalog.json");
+  const original = readFileSync(defaultCatalogPath(), "utf8");
+  writeFileSync(catalog, `${original}\n`);
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: catalog });
+  const sink = b.ledger();
+  const QA = toolId("qa__ask", { description: "Ask QA", inputSchema: { type: "object" } });
+  const identity = identityFor("s-epoch");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  const minted = commitTurnChild(sink, { identity, envelope: ENVELOPE.ExecuteLocal, egress: [], tools: [QA], env: {} });
+  assert.equal(minted.minted, true);
+  const db = b.db();
+  const stamp = parseStamp(db.prepare("SELECT authority_epoch FROM leases WHERE lease_id = ?").get(minted.lease.lease_id).authority_epoch);
+  db.close();
+  assert.deepEqual([stamp.id, stamp.tools], [minted.epoch, [QA]]);
+  const current = currentAuthorityEpoch(sink, { tools: [QA] });
+  assert.equal(current.id, minted.epoch);
+  assert.notEqual(current.files, authorityEpoch({ env: {} }).files, "the broker's catalog, not the gateway's");
+
+  const call = identity.forCall();
+  call.bindLease(minted.lease);
+  const run = (seq, tools) => commitRunAdmit(sink, { identity: call, seq, env: {}, argvRedacted: ["true"], evidence: [], tools });
+  assert.equal(run(0, [QA]).admission.run, true);
+  writeFileSync(catalog, original);
+  const refused = run(1, [QA]);
+  assert.equal(refused.admission.block_reason, "authority_changed");
+  const db2 = b.db();
+  const events = db2.prepare("SELECT event FROM events ORDER BY id").all().map((r) => r.event);
+  const state = db2.prepare("SELECT state FROM leases WHERE lease_id = ?").get(minted.lease.lease_id).state;
+  db2.close();
+  assert.ok(events.includes("axis.authority.changed"));
+  assert.notEqual(state, "ACTIVE");
+  const other = b.ledger();
+  other.emit({ event: "axis.authority.changed", time: 3, identity: { session: "s-epoch" }, lease_id: "x" });
+  assert.equal(other.ok(), false, "only the broker writes it");
+});
+
+test("a catalog narrowed on disk does not re-mint the old grant under the new digest", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-epoch-narrow-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const catalog = join(dir, "catalog.json");
+  const text = JSON.stringify({
+    rows: [role(0, "Build", ENVELOPE.ExecuteLocal, "allow", [])],
+  });
+  writeFileSync(catalog, text);
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: catalog });
+  const sink = b.ledger();
+  const identity = identityFor("s-narrow");
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  const minted = commitTurnChild(sink, {
+    identity,
+    envelope: ENVELOPE.ExecuteLocal,
+    category: "Build",
+    egress: [],
+    env: {},
+  });
+  assert.equal(minted.minted, true);
+  assert.equal(minted.envelope, ENVELOPE.ExecuteLocal);
+  writeFileSync(catalog, text.replaceAll("ExecuteLocal", "ReadOnly"));
+  const call = identity.forCall();
+  call.bindLease(minted.lease);
+  const refused = commitRunAdmit(sink, { identity: call, seq: 0, env: {}, argvRedacted: ["true"], evidence: [] });
+  assert.equal(refused.admission.block_reason, "authority_changed");
+  const again = commitTurnChild(sink, {
+    identity,
+    envelope: ENVELOPE.ExecuteLocal,
+    category: "Build",
+    egress: [],
+    env: {},
+  });
+  assert.equal(again.minted, false);
+  assert.equal(again.reason, "authority_changed");
+  const db = b.db();
+  const turns = db.prepare("SELECT envelope FROM leases WHERE envelope IS NOT NULL").all();
+  db.close();
+  assert.deepEqual(turns.map((r) => r.envelope), [ENVELOPE.ExecuteLocal]);
 });
 
 test("a kernel-named session's root carries its uid through the broker process", { skip: process.platform === "win32" }, async (t) => {

@@ -85,6 +85,7 @@ export const BLOCK_REASON = {
   conflicting_intent: "conflicting_intent",
   principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
+  authority_changed: "authority_changed",
   lease_expired: "lease_expired",
   lease_completed: "lease_completed",
   lease_completing: "lease_completing",
@@ -300,6 +301,7 @@ function infraAdmission(reason, evidence = []) {
  *   workspaceNotSeeded?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
+ *   authorityChanged?: boolean,
  *   leaseExpired?: boolean,
  *   leaseCompleted?: boolean,
  *   leaseCompleting?: boolean,
@@ -323,6 +325,7 @@ export function planAdmission({
   workspaceNotSeeded = false,
   requireApproval = false,
   leaseRevoked = false,
+  authorityChanged = false,
   leaseExpired = false,
   leaseCompleted = false,
   leaseCompleting = false,
@@ -391,6 +394,21 @@ export function planAdmission({
         reason: "principal_mismatch",
         policy_digest: policyDigest,
         approver: null,
+      }),
+    };
+  }
+  if (authorityChanged) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.authority_changed,
+      policyAdmission: buildPolicyAdmission({
+        decision: ADMISSION_DECISION.refuse,
+        reason: "authority_changed",
+        policy_digest: policyDigest,
+        approver: null,
+        evidence,
       }),
     };
   }

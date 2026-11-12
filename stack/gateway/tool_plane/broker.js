@@ -43,6 +43,7 @@ import { subagentLimits } from "../../shared/subagent_limits.js";
 import { ENVELOPE_CODE, safeLeaseId } from "../../shared/state_namespace.js";
 import { ENVELOPE, normalizeEnvelope, selectPolicyForLease } from "../../shared/envelope_policy.js";
 import { rowCapabilities } from "../../shared/axis_capabilities.js";
+import { authorityEpoch, authorityFiles, epochWithin, parseStamp, stampText } from "../../shared/authority_epoch.js";
 import {
   auditRequired,
   envFlag,
@@ -108,6 +109,7 @@ function blockedAdmit(env, extra = {}) {
     requireApproval:
       extra.requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
     leaseRevoked: extra.leaseRevoked === true,
+    authorityChanged: extra.authorityChanged === true,
     leaseExpired: extra.leaseExpired === true,
     leaseCompleted: extra.leaseCompleted === true,
     leaseCompleting: extra.leaseCompleting === true,
@@ -456,6 +458,7 @@ export function commitRunAdmit(sink, args) {
     policyDigest = null,
     approver = null,
     evidence = [],
+    tools = [],
   } = args;
   const command_id = runCommandId(identity.session, seq, identity.runNonce);
   const lease_id = identity.lineage.lease_id;
@@ -543,6 +546,43 @@ export function commitRunAdmit(sink, args) {
     }
     bindDerivedCampaign(identity, renew.lease, sink);
     identity.lineage.lease_epoch = renew.lease.lease_epoch;
+
+    // The lease runs only under the authority it was granted under. Changed,
+    // it is revoked here, so nothing else (a receipt, a child) runs on it either.
+    const granted = parseStamp(renew.lease.authority_epoch);
+    if (granted) {
+      const current = authorityEpoch({ tools, env, files: authorityFiles(env) });
+      const within = epochWithin(granted, current);
+      if (!within.ok) {
+        const revoke = sink.applyLeaseNested({
+          command_id: `revoke:authority:${lease_id}:${renew.lease.lease_epoch}`,
+          op: LEASE_OP.revoke,
+          lease_id,
+        });
+        sink.insertEvent({
+          event: "axis.authority.changed",
+          time: Date.now() / 1000,
+          lease_id,
+          campaign_id: identity.lineage.campaign_id,
+          lease_epoch: renew.lease.lease_epoch,
+          seq,
+          reason: within.reason,
+          granted: granted.id,
+          current: current.id,
+          ...(within.added ? { added: within.added } : {}),
+          revoked: revoke.ok === true,
+        });
+        return {
+          authorityStoreOk: true,
+          leaseRevoked: false,
+          authorityChanged: within.reason,
+          staleEpoch: false,
+          crossLeaseState: false,
+          receipt: null,
+          admission: blockedAdmit(env, { ...flags, authorityChanged: true }),
+        };
+      }
+    }
 
     let crossLeaseState = false;
     if (shareRequest) {
@@ -774,6 +814,7 @@ export function commitTurnChild(sink, {
   category = null,
   subagent = false,
   ttl_sec = null,
+  tools = [],
   env = process.env,
 } = {}) {
   if (sink?.brokerRemote) {
@@ -790,6 +831,7 @@ export function commitTurnChild(sink, {
       category,
       subagent,
       ttl_sec,
+      tools,
       env,
     });
   }
@@ -837,6 +879,15 @@ export function commitTurnChild(sink, {
   const axis = held || capped ? [] : within(rowCapabilities(catalog, category, effective), above?.axis, normalizeAxis);
   // Fail-closed policy selection for the EFFECTIVE envelope (don't trust a caller digest).
   const sel = selectPolicyForLease({ envelope: effective, axis }, env);
+  // The files the writer loaded, when it recorded them. A mint after one of
+  // them changed on disk would stamp the new digest and still grant what was
+  // loaded, so it is refused until the writer restarts.
+  const loaded = sink.loadedAuthorityFiles ?? null;
+  if (loaded && authorityFiles(env) !== loaded) {
+    return { minted: false, held: true, lease: null, reason: "authority_changed" };
+  }
+  // The epoch this lease is granted under; every admit and redeem on it checks it.
+  const epoch = authorityEpoch({ tools, env, files: loaded });
   const lease_id = randomUUID();
   const mint = sink.applyLeaseCommand({
     command_id: `mint:${lease_id}`,
@@ -847,6 +898,7 @@ export function commitTurnChild(sink, {
     policy_digest: sel.policyDigest,
     egress: held || capped ? [] : within(egress, above?.egress, normalizeEgress),
     axis: sel.axis ?? [],
+    authority_epoch: stampText(epoch),
     ...(depth ? { subagent_depth: depth } : {}),
     ...(Number.isInteger(ttl_sec) && ttl_sec > 0 ? { ttl_sec } : {}),
   });
@@ -867,8 +919,23 @@ export function commitTurnChild(sink, {
     envelope: sel.envelope,
     policyDigest: sel.policyDigest,
     policyReason: sel.verified ? null : sel.reason,
+    epoch: epoch.id,
     lease: mint.lease,
   };
+}
+
+/** The authority epoch now, as this ledger's writer reads it, for the tools
+ *  the gateway offers (shared/authority_epoch.js): { id, files, tools }. */
+export function currentAuthorityEpoch(sink, { tools = [], env = process.env } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.currentAuthorityEpoch({ tools });
+  return authorityEpoch({ tools, env, files: authorityFiles(env) });
+}
+
+/** Is the epoch now within `granted` (a { files, tools } the writer issued)? */
+export function authorityEpochWithin(sink, { granted, tools = [], env = process.env } = {}) {
+  if (!granted) return { ok: true, reason: null };
+  const current = currentAuthorityEpoch(sink, { tools, env });
+  return current ? epochWithin(granted, current) : { ok: false, reason: "store_unavailable" };
 }
 
 /**

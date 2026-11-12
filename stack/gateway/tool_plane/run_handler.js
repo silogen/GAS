@@ -210,6 +210,11 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   if (blockReason === BLOCK_REASON.principal_mismatch) {
     return say("[blocked] this lease is another account's work");
   }
+  if (blockReason === BLOCK_REASON.authority_changed) {
+    return say("[blocked] authority changed", {
+      why: "the catalog, a policy or the tools offered changed since this turn was granted, so its lease was revoked; the gateway admits the turn again under the new ones, retry",
+    });
+  }
   if (blockReason === "policy" || Object.hasOwn(LEASE_STATE, blockReason)) {
     const state = LEASE_STATE[blockReason];
     return say(`[blocked] admission refused${state ? ` (${state})` : ""}`);
@@ -373,6 +378,7 @@ export async function handleRun({
   resultBodies = true,
   argvRedacted: recordedArgv = null,
   toolName = "run",
+  authorityTools = [],
 }) {
   const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
@@ -539,6 +545,7 @@ export async function handleRun({
         policyDigest,
         approver,
         evidence,
+        tools: authorityTools,
       })
     : null;
 

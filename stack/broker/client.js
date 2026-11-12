@@ -184,7 +184,7 @@ export class BrokerRemote {
     return this.#write("terminal.detach", args)?.result ?? { ok: false, reason: LEASE_CODE.store_unavailable };
   }
 
-  commitTurnChild({ identity, envelope, approval = null, approver = null, approval_id = null, parent_lease_id = null, egress = [], catalog = null, category = null, subagent = false, ttl_sec = null, env = {} } = {}) {
+  commitTurnChild({ identity, envelope, approval = null, approver = null, approval_id = null, parent_lease_id = null, egress = [], catalog = null, category = null, subagent = false, ttl_sec = null, tools = [], env = {} } = {}) {
     const r = this.#write("commitTurnChild", {
       args: {
         identity: identityToWire(identity),
@@ -198,10 +198,16 @@ export class BrokerRemote {
         category,
         subagent: subagent === true,
         ttl_sec,
+        tools,
         env: gatewayEnv(env),
       },
     });
     return r?.result ?? { minted: false, held: true, lease: null, reason: LEASE_CODE.store_unavailable };
+  }
+
+  /** The epoch as the broker reads it now, or null when it cannot be asked. */
+  currentAuthorityEpoch({ tools = [] } = {}) {
+    return this.ledger.call("currentAuthorityEpoch", { args: { tools } })?.result ?? null;
   }
 
   commitCatalogChildren({ parent_lease_id, decisions, leaseIdFor = null, maxEnvelope = null, presented_lease_id = null } = {}) {

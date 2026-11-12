@@ -59,7 +59,14 @@ export const SANDBOX_REFUSED_CODE = 125;
 /** Pack-walk refusals the gateway stamps as block_reason, not a tar error. */
 export const PACK_BLOCK_REASONS = new Set(["export_escape", "export_symlink", "export_too_many"]);
 /** Refusals after which the lease can never run again: release it. */
-export const RELEASE_ON = new Set(["lease_revoked", "lease_expired", "lease_completed", "stale_epoch", "unknown_lease"]);
+export const RELEASE_ON = new Set([
+  "lease_revoked",
+  "authority_changed",
+  "lease_expired",
+  "lease_completed",
+  "stale_epoch",
+  "unknown_lease",
+]);
 /** The refusals after which a lease never runs again. A stale epoch is not
  *  one: the lease stays ACTIVE, and runs again once it is granted anew. */
 export const LEASE_ENDED_ON = new Set([...RELEASE_ON].filter((reason) => reason !== "stale_epoch"));

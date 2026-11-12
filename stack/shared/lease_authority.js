@@ -98,7 +98,7 @@ export function isResumable(row) {
 
 const LEASE_COLUMNS =
   "lease_id, parent_lease_id, campaign_id, lease_epoch, state, expiry, envelope, policy_digest, egress, axis, cred_ref, " +
-  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth";
+  "principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, authority_epoch";
 
 const OPS = new Set(Object.values(LEASE_OP));
 
@@ -203,6 +203,7 @@ function snapshot(row) {
     principal_uid: row.principal_uid ?? null,
     principal_source: row.principal_source ?? null,
     subagent_depth: row.subagent_depth ?? null,
+    authority_epoch: row.authority_epoch ?? null,
   };
 }
 
@@ -334,7 +335,8 @@ export function migrateLeaseAuthority(db) {
       egress           TEXT,
       axis             TEXT,
       cred_ref         TEXT,
-      subagent_depth   INTEGER
+      subagent_depth   INTEGER,
+      authority_epoch  TEXT
     );
     CREATE TABLE IF NOT EXISTS lease_commands (
       command_id       TEXT PRIMARY KEY,
@@ -386,6 +388,11 @@ export function migrateLeaseAuthority(db) {
   // How deep a subagent's lease delegates; null on every other lease.
   if (!cols.includes("subagent_depth")) {
     db.exec("ALTER TABLE leases ADD COLUMN subagent_depth INTEGER");
+  }
+  // The authority epoch a turn's lease was granted under (shared/authority_epoch.js),
+  // as JSON; a child inherits it. Null on the work-root and on older leases.
+  if (!cols.includes("authority_epoch")) {
+    db.exec("ALTER TABLE leases ADD COLUMN authority_epoch TEXT");
   }
   const after = db.prepare("PRAGMA table_info(leases)").all().map((r) => r.name);
   for (const col of ["principal_user", "principal_tenant", "principal_workspace"]) {
@@ -590,11 +597,11 @@ export class LeaseAuthority {
       INSERT INTO leases (
         lease_id, parent_lease_id, campaign_id, lease_epoch, created_at, state, expiry,
         envelope, policy_digest, egress, axis, cred_ref,
-        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth
+        principal_user, principal_tenant, principal_workspace, principal_uid, principal_source, authority_version, subagent_depth, authority_epoch
       ) VALUES (
         @lease_id, @parent_lease_id, @campaign_id, @lease_epoch, @created_at, @state, @expiry,
         @envelope, @policy_digest, @egress, @axis, @cred_ref,
-        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @authority_version, @subagent_depth
+        @principal_user, @principal_tenant, @principal_workspace, @principal_uid, @principal_source, @authority_version, @subagent_depth, @authority_epoch
       )
     `);
     this.#updateLease = db.prepare(`
@@ -1117,6 +1124,8 @@ export class LeaseAuthority {
       payload.cred_ref = raw.cred_ref ?? null;
       // Only on a subagent's lease, so every other record's bytes are as before.
       if (raw.subagent_depth != null) payload.subagent_depth = raw.subagent_depth;
+      // Likewise only on a lease with an epoch.
+      if (raw.authority_epoch != null) payload.authority_epoch = raw.authority_epoch;
       payload.principal_user = raw.principal_user ?? null;
       payload.principal_tenant = raw.principal_tenant ?? null;
       payload.principal_workspace = raw.principal_workspace ?? null;
@@ -1262,6 +1271,7 @@ export class LeaseAuthority {
         cmd.principal_workspace ?? parent?.principal_workspace ?? null,
       authority_version: this.#authorityVersion,
       subagent_depth: subagentDepthOf(cmd),
+      authority_epoch: typeof cmd.authority_epoch === "string" ? cmd.authority_epoch : parent?.authority_epoch ?? null,
     });
     this.#appendLog(cmd);
     return okResult(this.get(lease_id));

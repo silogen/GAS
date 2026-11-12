@@ -30,7 +30,7 @@ import { DEFAULT_ENVELOPE, normalizeEnvelope } from "../../shared/envelope_polic
  *   policyDigest?: string|null, reason?: string
  * }}
  */
-export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, approval_id = null, catalog = null }) {
+export function mintTurnChild({ sink, identity, turn, env = process.env, envelopeSource = null, approver = null, approval_id = null, catalog = null, tools = [] }) {
   // A session its start did not bind has no root; a claimed campaign id is not one.
   if (!identity?.lineageBound) return { acted: false, reason: "unbound" };
   const resolve =
@@ -56,6 +56,7 @@ export function mintTurnChild({ sink, identity, turn, env = process.env, envelop
     egress: cls.egress ?? [],
     catalog,
     category: cls.category ?? null,
+    tools,
     env,
   });
 

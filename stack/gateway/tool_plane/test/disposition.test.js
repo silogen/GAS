@@ -44,8 +44,10 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.ledger_state_mismatch, "ledger_state_mismatch");
   assert.equal(BLOCK_REASON.principal_mismatch, "principal_mismatch");
   assert.equal(BLOCK_REASON.workspace_not_seeded, "workspace_not_seeded");
+  assert.equal(BLOCK_REASON.authority_changed, "authority_changed");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
+    "authority_changed",
     "conflicting_intent",
     "cross_lease_state",
     "egress_refused",

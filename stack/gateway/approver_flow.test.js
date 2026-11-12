@@ -627,6 +627,47 @@ test("a change to the catalog the approval was asked under: the decision mints n
   }
 });
 
+test("a catalog change under an approved lease: the writer revokes it at the next call, and the turn is admitted again and asks again", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "epoch-"));
+  const catalog = join(dir, "catalog.json");
+  const original = readFileSync(defaultCatalogPath(), "utf8");
+  try {
+    writeFileSync(catalog, original);
+    await withApprover(async ({ gw, env, approver, admin, approvalRows }) => {
+      await gw.classifyRequest(newTurn(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      const approved = await gw.runTool("echo approved");
+      assert.equal(approved.event.envelope, "WriteCapable");
+
+      writeFileSync(catalog, `${original}\n`);
+      const after = await gw.runTool("echo after");
+      assert.equal(after.ran, true, "run once more on the re-admitted lease");
+      assert.equal(after.event.envelope, "ReadOnly");
+      assert.notEqual(after.event.lease_id, approved.event.lease_id);
+      const db = new Database(env.AUDIT_DB, { readonly: true });
+      const changed = db.prepare("SELECT data FROM events WHERE event = 'axis.authority.changed'").all().map((r) => JSON.parse(r.data));
+      const refused = db
+        .prepare("SELECT data FROM events WHERE event = 'axis.toolcall'")
+        .all()
+        .map((r) => JSON.parse(r.data))
+        .filter((e) => e.block_reason === "authority_changed");
+      db.close();
+      assert.deepEqual(changed.map((c) => [c.lease_id, c.reason]), [[approved.event.lease_id, "files_changed"]]);
+      assert.equal(refused.length, 1);
+      await waitFor(() => approver.pending.size === 1);
+      assert.equal(approvalRows().filter((r) => r.event === "axis.approval.pending").length, 2, "asked again");
+
+      await admin({ op: "approve", approval_id: [...approver.pending.keys()][0] });
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo again")).event.envelope, "WriteCapable");
+    }, { env: { AXIS_CATALOG: catalog, GAS_HOLD_WAIT_S: "0" } });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("without tools offered first, a tool-less request is still a turn (as before)", async () => {
   await withApprover(async ({ gw }) => {
     const first = await gw.classifyRequest(newTurn("apply the fix and patch the production file"));

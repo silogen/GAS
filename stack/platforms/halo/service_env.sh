@@ -23,7 +23,7 @@ env_last(){ sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; }
 broker_owned(){
   case "${1%%=*}" in
     GAS_DELEGATE_DEPTH|GAS_DELEGATE_MAX_CHILDREN|GAS_DELEGATE_MAX_LIVE) return 0 ;;
-    AXIS_LEASE_TTL_SEC|AXIS_POLICY|AXIS_POLICY_DIR|BROKER_RECEIPT_TTL_S|LEDGER_*) return 0 ;;
+    AXIS_LEASE_TTL_SEC|AXIS_POLICY|AXIS_POLICY_DIR|ADMISSION_RULES|BROKER_RECEIPT_TTL_S|LEDGER_*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -52,8 +52,9 @@ authority_env(){
 
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
-# $1: the catalog the gateway pins (empty for none): the broker mints the
-# catalog's children from the same one.
+# $1: the catalog the gateway pins (empty for none): the broker mints from
+# this file, and stamps each turn's lease with the digest of what it loaded
+# (shared/authority_epoch.js).
 broker_env(){
   local catalog="${1:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."

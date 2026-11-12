@@ -9,6 +9,7 @@
 // the time of asking, so a lease revoked after admission stops the exec, the
 // push or the write.
 
+import { authorityFiles, epochWithin, parseStamp } from "../shared/authority_epoch.js";
 import { egressHasAudience } from "../shared/catalog.js";
 import { EFFECT_TYPE, grantExpired } from "../shared/effect_grant.js";
 import {
@@ -106,6 +107,11 @@ export function redeemReceipt(
     if (!live.ok) return refuse(live.reason);
     if (Number(live.row.lease_epoch) !== Number(handle.lease_epoch)) return refuse("stale_epoch");
     if (!entitledPolicyDigests(live.row, env).has(digest)) return refuse("policy_not_entitled");
+    // The files the lease was granted under are still these (the tools are checked at admit).
+    const stamp = parseStamp(live.row.authority_epoch);
+    if (stamp && !epochWithin(stamp, { files: authorityFiles(env), tools: [] }, { checkTools: false }).ok) {
+      return refuse("authority_changed");
+    }
     if (!sink.redeemReceiptNested({ command_id: cid, policy_digest: digest, at: now })) {
       return refuse("receipt_spent");
     }

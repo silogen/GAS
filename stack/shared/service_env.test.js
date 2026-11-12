@@ -239,6 +239,15 @@ test("an --env setting the broker enforces reaches broker.env too; the gateway's
   assert.equal(policy.gateway.AXIS_POLICY, "/etc/gas/policy.yaml");
 });
 
+test("the broker reads the catalog the gateway pins, since it stamps each turn's lease with its digest", { skip }, () => {
+  const pinned = generated({ catalog: "/etc/gas/catalog.json" });
+  assert.equal(pinned.broker.AXIS_CATALOG, "/etc/gas/catalog.json");
+  assert.equal(pinned.gateway.AXIS_CATALOG, "/etc/gas/catalog.json");
+  const none = generated();
+  assert.equal(none.broker.AXIS_CATALOG, undefined);
+  assert.equal(generated({ extra: ["ADMISSION_RULES=/etc/gas/rules.yaml"] }).broker.ADMISSION_RULES, "/etc/gas/rules.yaml");
+});
+
 test("--env cannot set GAS_PROFILE; only --profile chooses it", { skip }, () => {
   for (const extra of [["GAS_PROFILE=dev"], ["GAS_PROFILE="], ["GAS_PROFILE=production"]]) {
     const { broker, gateway } = generated({ extra });
