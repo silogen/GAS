@@ -129,7 +129,7 @@ export function describeHold(held) {
   return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
-const DENIED = /Permission denied|Read-only file system|Operation not permitted/;
+const DENIED = /permission denied|read-only file system|operation not permitted/i;
 
 /** Did this call fail, or was it refused, for want of its lease's power (a
  *  write the sandbox denied, a push the envelope cannot make)? Such a call

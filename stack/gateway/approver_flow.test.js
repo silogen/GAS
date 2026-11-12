@@ -341,6 +341,34 @@ test("a write the held lease denies waits for the approver; approved, it runs ag
   });
 });
 
+test("an edit the held lease denies waits for the approver too; approved, it runs again on the minted lease", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const calls = [];
+    const exec = async (cmd) => {
+      calls.push(cmd);
+      return calls.length === 1
+        ? { code: 1, stdout: "", stderr: "calc.py: permission denied (this turn may not do that here)\n", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 }
+        : okExec();
+    };
+    let settled = false;
+    const run = gw
+      .runFileTool("edit", { file_path: "calc.py", old_string: "a - b", new_string: "a + b" }, exec)
+      .finally(() => { settled = true; });
+    await waitFor(() => calls.length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(settled, false, "the denied edit waits for the decision");
+
+    await admin({ op: "approve", approval_id: id });
+    const out = await run;
+    assert.equal(out.result.code, 0);
+    assert.equal(out.event.envelope, "WriteCapable");
+    assert.equal(calls.length, 2);
+  });
+});
+
 test("a denied write that waited is told the approver denied it, not to wait", async () => {
   await withApprover(async ({ gw, approver, admin }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
