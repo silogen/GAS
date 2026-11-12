@@ -15,6 +15,9 @@
 version: 1
 category: amd-deskside
 rules:
+  # An interpreter only when it runs its input: bare (argv is just the
+  # program), or given `-` or /dev/stdin. admission-rules.yaml also allows
+  # flags before them (`python3 -u`); argv has no positions to say so here.
   - id: AMD-EXEC-PIPE
     tool_call_only: true
     expression: >-
@@ -23,7 +26,9 @@ rules:
         x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN &&
         f.commands.exists(c, c.id == x.from_command_id && c.argv_complete && c.program in ['curl', 'wget']) &&
         f.commands.exists(d, d.id == x.to_command_id && d.argv_complete &&
-          d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node']))
+          (d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'] ||
+           (d.program in ['python', 'python3', 'perl', 'ruby', 'node'] &&
+            (d.argv.size() == 1 || '-' in d.argv || '/dev/stdin' in d.argv)))))
     pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
     title: "A download piped into a shell or interpreter"
     severity: CRITICAL
@@ -61,14 +66,29 @@ rules:
     confidence: 0.9
     tags: [amd, network]
 
+  # Listings and metadata (ls, stat) read no secret. An append is refused
+  # except to ~/.ssh/known_hosts, spelled as the files it may not be because a
+  # negation would skip the rule on a partial parse.
   - id: AMD-CRED-PATH
     tool_call_only: true
     expression: >-
       f.paths.exists(p,
-        p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
-        p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
-        p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
-        p.normalized.endsWith('/.docker/config.json'))
+        (p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_UNSPECIFIED,
+            defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_READ,
+            defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_WRITE,
+            defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_DELETE,
+            defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_EXECUTE,
+            defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_CONNECT] &&
+          (p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
+           p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
+           p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
+           p.normalized.endsWith('/.docker/config.json'))) ||
+        (p.access == defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_APPEND &&
+          (p.normalized.contains('/.ssh/authorized_keys') || p.normalized.endsWith('/.ssh/config') ||
+           p.normalized.endsWith('/.ssh/rc') || p.normalized.endsWith('/.ssh/environment') ||
+           p.normalized.contains('/.aws/') || p.normalized.contains('/.gnupg/') ||
+           p.normalized.contains('/.kube/') || p.normalized.endsWith('/.git-credentials') ||
+           p.normalized.endsWith('/.netrc') || p.normalized.endsWith('/.docker/config.json'))))
     pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
     title: "A credential store the sandbox policy denies"
     severity: CRITICAL
@@ -81,13 +101,30 @@ rules:
       f.paths.exists(p,
         p.normalized.endsWith('audit.db') ||
         p.normalized.endsWith('audit.jsonl') || p.normalized.endsWith('.fallback.jsonl') ||
-        p.normalized.contains('deskside-tokens') ||
-        p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
-        p.normalized.endsWith('.mcp.json')) ||
+        p.normalized.contains('deskside-tokens')) ||
       f.commands.exists(c, c.argv_complete &&
         c.argv.exists(a, a.endsWith('audit.db') || a.endsWith('audit.jsonl')))
-    pattern: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
-    title: "The audit record, its credentials, or the harness configuration"
+    pattern: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens)'
+    title: "The audit record or its credentials"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, tampering]
+
+  # Reads, listings and metadata are ordinary debugging; anything else,
+  # including an access DefenseClaw cannot name, is refused.
+  - id: AMD-HARNESS-CONFIG
+    tool_call_only: true
+    expression: >-
+      f.paths.exists(p,
+        p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_UNSPECIFIED,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_WRITE,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_APPEND,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_DELETE,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_EXECUTE] &&
+        (p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
+         p.normalized.endsWith('.mcp.json')))
+    pattern: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
+    title: "Writing the harness configuration"
     severity: CRITICAL
     confidence: 0.95
     tags: [amd, tampering]

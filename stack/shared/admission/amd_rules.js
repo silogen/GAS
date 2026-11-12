@@ -47,19 +47,134 @@ const rank = (severity) => SEVERITIES.indexOf(severity);
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** One regex over every path in the AXIS policy's filesystem.deny, as an
- *  agent would spell it: ~/.ssh, $HOME/.ssh, ${HOME}/.ssh or /home/u/.ssh.
- *  The path must end at a separator so ~/.sshrc is not ~/.ssh. */
-export function denyPathRegex(denyList, home = homedir()) {
+/** Each path as an agent would spell it: ~/.ssh, $HOME/.ssh, ${HOME}/.ssh or
+ *  /home/u/.ssh. */
+function pathAlternatives(paths, home) {
   const homeForms = ["~", "\\$HOME", "\\$\\{HOME\\}", escapeRegex(home.replace(/\/+$/, ""))];
-  const alternatives = denyList.map((entry) => {
-    if (entry.startsWith("~/")) {
-      return `(?:${homeForms.join("|")})/${escapeRegex(entry.slice(2))}`;
-    }
-    return escapeRegex(entry);
-  });
+  return paths.map((entry) =>
+    entry.startsWith("~/") ? `(?:${homeForms.join("|")})/${escapeRegex(entry.slice(2))}` : escapeRegex(entry),
+  );
+}
+
+/** One regex over every path in the AXIS policy's filesystem.deny. The path
+ *  must end at a separator so ~/.sshrc is not ~/.ssh. */
+export function denyPathRegex(denyList, home = homedir()) {
+  const alternatives = pathAlternatives(denyList, home);
   if (alternatives.length === 0) return null;
   return new RegExp(`(?:${alternatives.join("|")})(?=$|[\\s/'"\`;|&)<>])`);
+}
+
+/**
+ * The simple commands in a command line, as far as a rule's exceptions need
+ * them: each one's words, quotes removed, and its redirections. Null for what
+ * this reader does not follow (a backslash, an unclosed quote, a
+ * here-document, process substitution), so an exception never applies to a
+ * command it could not read. A word marked `substitutes` holds a command
+ * substitution inside double quotes; outside quotes, `$(`, `(` and backquotes
+ * end the command, so what they run is read as a command of its own.
+ * @returns {{ words: { text: string, substitutes: boolean }[],
+ *   redirects: { op: string, target: string }[] }[] | null}
+ */
+export function simpleCommands(line) {
+  const commands = [];
+  let words = [];
+  let redirects = [];
+  let word = null;
+  let redirectOp = null;
+  const append = (text, substitutes = false) => {
+    word ??= { text: "", substitutes: false, quoted: false };
+    word.text += text;
+    word.substitutes ||= substitutes;
+  };
+  const endWord = () => {
+    if (word === null) return;
+    if (redirectOp !== null) redirects.push({ op: redirectOp, target: word.text });
+    else words.push({ text: word.text, substitutes: word.substitutes });
+    word = null;
+    redirectOp = null;
+  };
+  const endCommand = () => {
+    endWord();
+    if (redirectOp !== null) return false;
+    if (words.length || redirects.length) commands.push({ words, redirects });
+    words = [];
+    redirects = [];
+    return true;
+  };
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === "\\") return null;
+    if (ch === "'" || ch === '"') {
+      const end = line.indexOf(ch, i + 1);
+      if (end < 0) return null;
+      const inner = line.slice(i + 1, end);
+      append(inner, ch === '"' && /\$\(|`/.test(inner));
+      word.quoted = true;
+      i = end;
+    } else if (ch === " " || ch === "\t") {
+      endWord();
+    } else if ("\n\r;&|()`".includes(ch)) {
+      if (!endCommand()) return null;
+    } else if (ch === "<" || ch === ">") {
+      if (word && !word.quoted && /^\d+$/.test(word.text)) word = null;
+      else endWord();
+      if (redirectOp !== null) return null;
+      let j = i;
+      while (j < line.length && "<>&|".includes(line[j])) j += 1;
+      const op = line.slice(i, j);
+      if (op.startsWith("<<") && op !== "<<<") return null;
+      if (line[j] === "(") return null;
+      redirectOp = op;
+      i = j - 1;
+    } else {
+      append(ch);
+    }
+  }
+  return endCommand() ? commands : null;
+}
+
+/**
+ * A rule's test with its exceptions. The rule's regex finds the path in the
+ * command; the match is excused when every simple command that names it
+ * either is one of `commands` and does not redirect onto it, or only
+ * appends to it (>>) where `appendsTo` allows. A command that names the path
+ * as its program, inside a command substitution, or as an input redirection
+ * is never excused, and nor is a line simpleCommands() cannot read.
+ */
+function withExceptions(regex, { commands, appendsTo }) {
+  return (line) => {
+    if (!regex.test(line)) return false;
+    const parsed = simpleCommands(line);
+    if (!parsed) return true;
+    let named = false;
+    for (const { words, redirects } of parsed) {
+      const program = words[0]?.text;
+      if (program !== undefined && regex.test(program)) return true;
+      for (const r of redirects) {
+        if (!regex.test(r.target)) continue;
+        named = true;
+        if (!(r.op === ">>" && appendsTo?.test(r.target))) return true;
+      }
+      const args = words.slice(1).filter((w) => regex.test(w.text));
+      if (args.length === 0) continue;
+      named = true;
+      if (!commands.has(program) || args.some((w) => w.substitutes)) return true;
+    }
+    return !named;
+  };
+}
+
+/** The command a call is judged by. A Write or Edit is judged by the file it
+ *  writes, not by what it writes there: a README that mentions `curl … | sh`
+ *  runs nothing. Any other call by its command. */
+function judgedCommand(call) {
+  const path = call?.input?.file_path;
+  if (typeof path === "string") {
+    const quoted = `'${path.replaceAll("'", `'\\''`)}'`;
+    if (call.tool === "Write") return `cat > ${quoted}`;
+    if (call.tool === "Edit") return `edit -- ${quoted}`;
+  }
+  return typeof call?.command === "string" ? call.command : "";
 }
 
 /** Compile a rules document into matchers, failing loudly on anything the
@@ -81,17 +196,24 @@ export function compileRules(doc, { axisPolicyDeny = null, home } = {}) {
     if (!SEVERITIES.includes(r.severity)) throw new Error(`${where}: severity must be one of ${SEVERITIES.join("|")}`);
     const action = r.action ?? actions[r.severity];
     if (!ACTIONS.includes(action)) throw new Error(`${where}: no action for severity ${r.severity}`);
-    const keys = Object.keys(r.match ?? {});
+    const { except_commands: exceptCommands, except_appends_to: exceptAppendsTo, ...matcher } = r.match ?? {};
+    const keys = Object.keys(matcher);
     if (keys.length !== 1) throw new Error(`${where}: match needs exactly one of regex, path_from_axis_policy`);
+    for (const [key, list] of [["except_commands", exceptCommands], ["except_appends_to", exceptAppendsTo]]) {
+      if (list !== undefined && (!Array.isArray(list) || list.length === 0 || !list.every((s) => typeof s === "string" && s))) {
+        throw new Error(`${where}: ${key} must be a list of names`);
+      }
+    }
+    if (exceptAppendsTo && !exceptCommands) throw new Error(`${where}: except_appends_to needs except_commands`);
     let regex;
     if (keys[0] === "regex") {
       try {
-        regex = new RegExp(r.match.regex);
+        regex = new RegExp(matcher.regex);
       } catch (e) {
         throw new Error(`${where}: invalid regex: ${e.message}`);
       }
     } else if (keys[0] === "path_from_axis_policy") {
-      if (r.match.path_from_axis_policy !== "deny") {
+      if (matcher.path_from_axis_policy !== "deny") {
         throw new Error(`${where}: path_from_axis_policy supports only "deny"`);
       }
       if (!axisPolicyDeny) {
@@ -105,7 +227,15 @@ export function compileRules(doc, { axisPolicyDeny = null, home } = {}) {
     } else {
       throw new Error(`${where}: unknown matcher ${keys[0]}`);
     }
-    return { id: r.id, title: r.title ?? r.id, severity: r.severity, action, regex };
+    const test = exceptCommands
+      ? withExceptions(regex, {
+          commands: new Set(exceptCommands),
+          appendsTo: exceptAppendsTo
+            ? new RegExp(`^(?:${pathAlternatives(exceptAppendsTo, home ?? homedir()).join("|")})$`)
+            : null,
+        })
+      : (line) => regex.test(line);
+    return { id: r.id, title: r.title ?? r.id, severity: r.severity, action, test };
   });
 }
 
@@ -161,8 +291,8 @@ export class AmdRulesAdmission {
   async evaluate(call) {
     const started = process.hrtime.bigint();
     try {
-      const command = typeof call?.command === "string" ? call.command : "";
-      const matched = this.#rules.filter((r) => r.regex.test(command));
+      const command = judgedCommand(call);
+      const matched = this.#rules.filter((r) => r.test(command));
       let deciding = null;
       for (const r of matched) {
         if (!deciding || strength(r.action) > strength(deciding.action)) deciding = r;

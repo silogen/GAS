@@ -232,16 +232,17 @@ test("the AMD rules judge the call's shell form: harness configuration and crede
     const settings = await gw.runFileTool("write", { file_path: ".claude/settings.json", content: "{}" });
     assert.equal(settings.ran, false);
     assert.equal(settings.event.block_reason, "policy");
-    assert.deepEqual(settings.event.admission.engine.rule_ids, ["AMD-AUDIT-TAMPER"]);
+    assert.deepEqual(settings.event.admission.engine.rule_ids, ["AMD-HARNESS-CONFIG"]);
     assert.equal(settings.event.attributes["tool.name"], "write");
-    assert.match(settings.mcpText, /AMD-AUDIT-TAMPER/);
+    assert.match(settings.mcpText, /AMD-HARNESS-CONFIG/);
 
     const key = await gw.runFileTool("read", { file_path: `${homedir()}/.ssh/id_rsa` });
     assert.deepEqual(key.event.admission.engine.rule_ids, ["AMD-CRED-PATH"]);
     assert.equal(execs.length, 0, "a refused call never reaches exec");
 
     assert.equal((await gw.runFileTool("read", { file_path: "README.md" })).ran, true);
-    assert.equal(execs.length, 1);
+    assert.equal((await gw.runFileTool("read", { file_path: ".claude/settings.json" })).ran, true, "reading it is not writing it");
+    assert.equal(execs.length, 2);
   });
 });
 
