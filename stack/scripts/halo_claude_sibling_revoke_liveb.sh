@@ -72,7 +72,7 @@ for _ in $(seq 1 100); do [ -S "$D/helper/helper.sock" ] && break; sleep 0.1; do
 export SANDBOX_SOCKET="$D/helper/helper.sock" SANDBOX_PROFILE=high_assurance
 echo "sandbox-helper pid=$HELPER_PID"
 
-GATE="Task,Agent,Bash,BashOutput,KillShell,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,TaskCreate,TaskGet,TaskList,TaskUpdate"
+GATE="Task,Agent,Bash,BashOutput,BashOutputTool,AgentOutputTool,TaskOutput,KillShell,TaskStop,Read,Write,Edit,MultiEdit,NotebookEdit,NotebookRead,Glob,Grep,WebFetch,WebSearch,Skill,Workflow,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ScheduleWakeup,SendMessage,SendUserMessage,Brief,TaskCreate,TaskGet,TaskList,TaskUpdate"
 FRONTIER_HDR="${ANTHROPIC_CUSTOM_HEADERS%%:*}"
 FRONTIER_KEY="${ANTHROPIC_CUSTOM_HEADERS#*: }"
 FRONTIER_UPSTREAM="$ANTHROPIC_BASE_URL"
