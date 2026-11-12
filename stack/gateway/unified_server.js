@@ -81,7 +81,7 @@ import { credentialTicketSock, personTokenHttp } from "../shared/credential_prox
 import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
@@ -101,7 +101,7 @@ import {
   leaseCgroupsForProcess,
   leaseLimitsDigest,
   leaseLimitsFor,
-  runInLeaseCgroup,
+  runHostLeaseCall,
 } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
@@ -217,6 +217,7 @@ export function createUnifiedGateway({
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
   cfg.fileTools = fileToolsOn(env);
+  const hostCalls = new HostLeaseCalls();
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   if (kernelUser) identity.bindKernelUser(kernelUser);
@@ -1311,10 +1312,12 @@ export function createUnifiedGateway({
               signal: ctx.signal,
               limits,
               host: () =>
-                runInLeaseCgroup({
+                runHostLeaseCall({
+                  calls: hostCalls,
                   leaseCgroups,
                   leaseId: call.lineage.lease_id,
                   values: limits.values,
+                  tmpdir: leaseTmp,
                   run: (cgroupProcs) =>
                     runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
                 }),

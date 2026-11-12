@@ -262,6 +262,16 @@ export function runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) {
 }
 
 /**
+ * A lease's host AXIS call (runInLeaseCgroup) as one of `calls`
+ * (HostLeaseCalls, axis.js), so the `.axis-tmp` a call cut short leaves goes
+ * once no call of the lease runs and its cgroup, where it has one, is empty.
+ */
+export function runHostLeaseCall({ calls, leaseCgroups, leaseId, values, tmpdir, run }) {
+  const idle = values && leaseCgroups ? () => leaseCgroups.idle(leaseId) : () => true;
+  return calls.run({ leaseId, tmpdir, idle, call: () => runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) });
+}
+
+/**
  * The workspace seeder's `executor` where calls run on host AXIS, whose lease
  * directories are the host's: a lease is current once its commands ended
  * (`cgroups()`'s LeaseCgroups; always without one). Its commands are never

@@ -15,6 +15,8 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { lstatSync, rmSync, unlinkSync } from "node:fs";
+import { basename } from "node:path";
 
 import { PROVIDER_KEY_SHAPES } from "../../shared/credential_shapes.js";
 
@@ -86,6 +88,91 @@ export function buildAxisArgv({ axisBin, policy, command, env }) {
     return [axisBin, "--socket", socket, "run", "--policy", policy, "--", "bash", "-c", wrapped];
   }
   return [axisBin, "run", "--policy", policy, "--", "bash", "-c", wrapped];
+}
+
+/** AXIS creates `{tmpdir}` exclusively and removes it on a clean stop. A call
+ *  cut short leaves it, and every later call of the lease fails with EEXIST.
+ *  Only once no call of the lease runs (HostLeaseCalls); a link the tool left
+ *  there is unlinked, not followed. */
+export function clearAxisTmpdir(tmpdir) {
+  if (typeof tmpdir !== "string" || basename(tmpdir) !== ".axis-tmp") return;
+  try {
+    if (lstatSync(tmpdir).isDirectory()) rmSync(tmpdir, { recursive: true, force: true });
+    else unlinkSync(tmpdir);
+  } catch {
+    // Nothing there, or nothing this process may remove: the next call says so.
+  }
+}
+
+/** A killed `axis run`'s sandboxed command outlives it by about a second
+ *  (AXIS's parent-death monitor ends it); measured on Halo, AXIS 0.4.0. */
+export const AXIS_ORPHAN_GRACE_MS = 2000;
+
+/**
+ * The host AXIS calls this gateway runs, per lease. Calls of one lease may
+ * overlap, and each AXIS holds the lease's `.axis-tmp` while it runs. When the
+ * last running call of a lease returns and its `.axis-tmp` is still there (a
+ * call was cut short), it is removed once the cut call's command is gone:
+ * after `graceMs`, and once `idle()` (the lease's cgroup is empty, where it
+ * has one) says so within `settleMs`. The lease's next call waits for that,
+ * so it neither fails on the leftover nor loses its own.
+ */
+export class HostLeaseCalls {
+  #running = new Map();
+  #clearing = new Map();
+
+  constructor({ graceMs = AXIS_ORPHAN_GRACE_MS, settleMs = 5000, pollMs = 100 } = {}) {
+    this.graceMs = graceMs;
+    this.settleMs = settleMs;
+    this.pollMs = pollMs;
+  }
+
+  /** Runs `call()` as a call of `leaseId`, whose `.axis-tmp` is `tmpdir`. */
+  async run({ leaseId, tmpdir, idle = () => true, call }) {
+    await this.#clearing.get(leaseId);
+    this.#running.set(leaseId, (this.#running.get(leaseId) ?? 0) + 1);
+    try {
+      return await call();
+    } finally {
+      const left = this.#running.get(leaseId) - 1;
+      if (left) this.#running.set(leaseId, left);
+      else this.#running.delete(leaseId);
+      if (!left && tmpdir && !this.#clearing.has(leaseId) && present(tmpdir)) {
+        const cleared = this.#clear(leaseId, tmpdir, idle).finally(() => this.#clearing.delete(leaseId));
+        this.#clearing.set(leaseId, cleared);
+      }
+    }
+  }
+
+  /** Settles once a pending removal of `leaseId`'s `.axis-tmp` is done. */
+  cleared(leaseId) {
+    return this.#clearing.get(leaseId) ?? Promise.resolve();
+  }
+
+  async #clear(leaseId, tmpdir, idle) {
+    await sleep(this.graceMs);
+    for (let waited = 0; ; waited += this.pollMs) {
+      if (this.#running.has(leaseId)) return;
+      if (idle()) {
+        clearAxisTmpdir(tmpdir);
+        return;
+      }
+      if (waited >= this.settleMs) return;
+      await sleep(this.pollMs);
+    }
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Whether anything, a link included, is at `path`. */
+function present(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `argv` started in the cgroup whose cgroup.procs is `procs`: the shell joins

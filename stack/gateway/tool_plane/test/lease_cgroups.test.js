@@ -18,9 +18,12 @@ import {
   leaseLimitsDigest,
   leaseLimitsFor,
   ownCgroupPath,
+  runHostLeaseCall,
   runInLeaseCgroup,
 } from "../lease_cgroups.js";
+import { HostLeaseCalls } from "../axis.js";
 import { leaseLimitsPath } from "../../../shared/lease_limits.js";
+import { tmpPath } from "../../../shared/state_namespace.js";
 import { digestFile } from "../../../shared/policy_digest.js";
 
 const PID = 4242;
@@ -185,6 +188,58 @@ test("release says whether the lease's cgroup emptied, once for every caller; qu
     for (const f of readdirSync(join(root, "lease-L2"))) rmSync(join(root, "lease-L2", f));
     assert.equal(await cgroups.release("L2"), true);
     assert.equal(await cgroups.quiet("L2"), true);
+  }));
+
+test("a host lease's leftover .axis-tmp goes once its cgroup empties, and its next call waits for that", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const idle = { value: false };
+    const cgroups = { procsFor: () => "/cg/lease-L1/cgroup.procs", idle: () => idle.value };
+    const calls = new HostLeaseCalls({ graceMs: 5, settleMs: 200, pollMs: 5 });
+    const cut = () => {
+      mkdirSync(tmp, { recursive: true });
+      writeFileSync(join(tmp, "scratch"), "x");
+      return { code: 124 };
+    };
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: cgroups, leaseId: "L1", values: SET, tmpdir: tmp, run });
+
+    await call(cut);
+    assert.equal(existsSync(tmp), true, "the cut call's command may still run in the cgroup");
+    setTimeout(() => (idle.value = true), 30);
+    let seen = null;
+    await call(() => (seen = existsSync(tmp)));
+    assert.equal(seen, false, "the next call starts once the leftover is gone");
+
+    // The leftover of a lease whose cgroup never empties stays: its command still writes there.
+    idle.value = false;
+    await call(cut);
+    await calls.cleared("L1");
+    assert.equal(existsSync(tmp), true);
+  }));
+
+test("without a cgroup, a host lease's leftover .axis-tmp goes once no call of the lease runs", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const calls = new HostLeaseCalls({ graceMs: 5 });
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: tmp, run });
+    let release;
+    const running = call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return new Promise((resolve) => (release = resolve));
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    // An overlapping call fails on the running one's tmpdir, which stays.
+    await call(() => ({ code: 125 }));
+    await calls.cleared("L1");
+    assert.equal(existsSync(tmp), true);
+    release({ code: 124 });
+    await running;
+    await calls.cleared("L1");
+    assert.equal(existsSync(tmp), false);
+
+    // A clean stop removes its own; nothing is left to wait for.
+    await call(() => ({ code: 0 }));
+    assert.equal(existsSync(tmp), false);
   }));
 
 test("hostLeaseSettler: a lease whose commands outlived its release is source_busy", async () => {

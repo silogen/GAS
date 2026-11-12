@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
 import { createDebugLog, debugLogPath } from "./debug_log.js";
 import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
@@ -46,7 +46,7 @@ import {
   leaseCgroupsForProcess,
   leaseLimitsDigest,
   leaseLimitsFor,
-  runInLeaseCgroup,
+  runHostLeaseCall,
 } from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
@@ -193,6 +193,7 @@ if (limits.required && !limits.cgroups) {
   process.exit(2);
 }
 const leaseCgroups = limits.cgroups;
+const hostCalls = new HostLeaseCalls();
 
 async function ensureSessionStarted() {
   if (identity.start()) {
@@ -389,10 +390,12 @@ server.tool(
           signal: ctx.signal,
           limits,
           host: () =>
-            runInLeaseCgroup({
+            runHostLeaseCall({
+              calls: hostCalls,
               leaseCgroups,
               leaseId: call.lineage.lease_id,
               values: limits.values,
+              tmpdir: leaseTmp,
               run: (cgroupProcs) =>
                 runInSandbox({
                   axisBin: cfg.axisBin,
