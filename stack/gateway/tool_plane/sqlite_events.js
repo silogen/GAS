@@ -28,7 +28,7 @@
 //                         sandbox?{id, backend, assurance, reported_by} }
 //   axis.sandbox_release { lineage, sandbox{id, backend, assurance}, reason,
 //                         synced, sync_error,
-//                         sync_back{files, bytes, skipped[]} | null }
+//                         sync_back{files, bytes, skipped[], retries[]} | null }
 //   axis.sandbox_sync_failed { lineage, sandbox, reason, sync_error } — the
 //                         sandbox was kept with the lease's work in it
 //   axis.workspace_seed { lineage, source_lease_id, source_synced, files,
@@ -332,7 +332,9 @@ export function buildToolCall({
  *  sandbox (and, at session end, the sandbox destroyed). `sync_back` is
  *  measured by the host helper, not reported by the guest: `skipped` lists
  *  entries it refused to copy to the host (links, devices, git internals,
- *  .envrc, agent configs, conflicts). null when sync-back failed. */
+ *  .envrc, agent configs, conflicts); `retries` the exports before the one
+ *  that held that arrived corrupt, each with the digest the runner sent and
+ *  the one the helper read. null when sync-back failed. */
 export function buildAuthorityMismatch(identity, {
   seq = null,
   claimed_role_id = null,
@@ -354,13 +356,22 @@ export function buildAuthorityMismatch(identity, {
   };
 }
 
+function exportRetries(retries) {
+  if (!Array.isArray(retries)) return [];
+  return retries.map((r) => ({
+    runner_sha256: typeof r?.runner_sha256 === "string" ? r.runner_sha256 : null,
+    received_sha256: typeof r?.received_sha256 === "string" ? r.received_sha256 : null,
+    error: typeof r?.error === "string" ? r.error.slice(0, 512) : null,
+  }));
+}
+
 export function buildSandboxRelease(identity, { leaseId, sandboxId, backend, assurance, reason, synced, syncError }) {
   return {
     ...sandboxLeaseEvent("axis.sandbox_release", identity, { leaseId, sandboxId, backend, assurance, reason }),
     synced: Boolean(synced),
     sync_error: synced ? null : syncError || "sync_failed",
     sync_back: synced
-      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [] }
+      ? { files: synced.files, bytes: synced.bytes, skipped: synced.skipped ?? [], retries: exportRetries(synced.retries) }
       : null,
   };
 }

@@ -257,7 +257,15 @@ rootless podman.
   that held them. The sandbox can neither change nor add them.
   Entries a hostile archive makes conflict (a duplicate name, a file where a
   directory is expected) are skipped. Everything skipped is listed in the
-  result. A sync-back that fails leaves the host tree as it was.
+  result. A sync-back that fails leaves the host tree as it was. The runner
+  sends the archive's sha256 with its size; an archive that arrives with
+  another digest, or does not extract, is exported again, up to three times;
+  the result's `retries` (and the lease's `axis.sandbox_release`) names each
+  one asked for again, with both digests. The digest is runner protocol 2:
+  the helper refuses a guest image built for protocol 1 before it serves a
+  session (at startup, when it boots its snapshot template, else when a
+  sandbox boots), so a helper upgrade needs the rootfs rebuilt from the same
+  tree (`install_microvm.sh` rebuilds it when the crates change).
 - **A terminal is drawn on the host.** A harness on a terminal writes bytes that
   the developer's terminal emulator obeys, and an emulator can write the
   clipboard (OSC 52), show a link whose target is not its text (OSC 8), or

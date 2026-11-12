@@ -509,8 +509,14 @@ reached; nothing is synced back). `sync_back` is measured by the host helper,
 not reported by the guest; `skipped` lists the entries it refused to copy to
 the host (links, devices, `.git` entries other than objects/refs/logs/index/HEAD,
 a `.git` file, `.envrc`, `.mise.toml`, `.devcontainer/`, agent configs such as
-`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `null` when
-sync-back failed or was not possible. Carries the §10 lineage fields. When a
+`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `retries`
+lists the exports before the one that held that arrived corrupt and were asked
+for again (at most two): `runner_sha256` (the digest the runner sent),
+`received_sha256` (of the bytes the helper read; the same when the archive
+arrived whole but did not extract) and `error`; empty when the first export
+held. `null` when sync-back failed or was not possible; `sync_error` then
+carries the last attempt's error, with both digests when they differed.
+Carries the §10 lineage fields. When a
 call ran in a session sandbox, its `axis.toolcall` also carries
 `sandbox: { id, backend, assurance, reported_by: "sandbox" }`.
 
@@ -524,7 +530,7 @@ from the helper's handle, not from the guest.
   "lease_id": "L103",
   "sandbox": { "id": "sbx-3806373a0525278e", "backend": "firecracker", "assurance": "high" },
   "reason": "session_end",
-  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"] }
+  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"], "retries": [] }
 }
 ```
 

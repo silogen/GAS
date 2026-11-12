@@ -103,7 +103,7 @@ test("authority_mismatch records claimed vs derived role, never uses the claim a
   assert.equal(e.lease_id, "lease-stamp");
 });
 
-test("sandbox_release names the released lease, the sandbox and what sync-back refused", () => {
+test("sandbox_release names the released lease, the sandbox, what sync-back refused and the exports it asked for again", () => {
   const e = buildSandboxRelease(id(), {
     leaseId: "L-child",
     sandboxId: "sbx-1",
@@ -115,9 +115,16 @@ test("sandbox_release names the released lease, the sandbox and what sync-back r
   assert.equal(e.event, "axis.sandbox_release");
   assert.equal(e.lease_id, "L-child");
   assert.deepEqual(e.sandbox, { id: "sbx-1", backend: "container", assurance: "low" });
-  assert.deepEqual(e.sync_back, { files: 2, bytes: 30, skipped: [".envrc (refused)"] });
+  assert.deepEqual(e.sync_back, { files: 2, bytes: 30, skipped: [".envrc (refused)"], retries: [] });
   assert.equal(e.synced, true);
   assert.equal(e.sync_error, null);
+  const retry = { runner_sha256: "aa", received_sha256: "bb", error: "extract: archive arrived as sha256 bb, the runner sent aa" };
+  const retried = buildSandboxRelease(id(), {
+    sandboxId: "sbx-1",
+    reason: "session_end",
+    synced: { files: 2, bytes: 30, skipped: [], retries: [retry, { runner_sha256: 7, error: "x".repeat(600) }] },
+  });
+  assert.deepEqual(retried.sync_back.retries, [retry, { runner_sha256: null, received_sha256: null, error: "x".repeat(512) }]);
   const lost = buildSandboxRelease(id(), { sandboxId: "sbx-1", reason: "sandbox_lost", synced: null, syncError: "sandbox_lost" });
   assert.equal(lost.lease_id, "lease-stamp");
   assert.equal(lost.sync_back, null);
