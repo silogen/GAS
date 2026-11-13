@@ -167,7 +167,7 @@ test("plan first: the turn plans ReadOnly; the approved plan mints its execution
       const shown = (await admin({ op: "show", approval_id: listed.approval_id })).approval;
       assert.deepEqual([shown.plan, shown.plan_digest], [text, digestOf(text)], "shown whole, with its digest");
       assert.match((await admin({ op: "answer", approval_id: listed.approval_id, answer: "ok" })).error, /only a question is answered/);
-      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id, plan_digest: shown.plan_digest }), { type: "ok" });
+      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id, plan_digest: shown.plan_digest }), { type: "ok", approver: "bob" });
 
       const r = await submitted;
       assert.deepEqual([r.outcome, r.envelope, r.approver, r.plan_digest], ["approved", "WriteCapable", "bob", digestOf(text)]);
@@ -326,7 +326,7 @@ test("a question goes to a person and comes back as their answer; the ledger kee
     assert.deepEqual([q.kind, q.question, q.options, q.header], ["question", "Which release branch should I compare against?", ["release-7", "release-8"], "Branch"]);
     assert.match((await admin({ op: "approve", approval_id: q.approval_id })).error, /a question is answered/);
     assert.match((await admin({ op: "answer", approval_id: q.approval_id, answer: "" })).error, /needs text/);
-    assert.deepEqual(await admin({ op: "answer", approval_id: q.approval_id, answer: "compare against release-7" }), { type: "ok" });
+    assert.deepEqual(await admin({ op: "answer", approval_id: q.approval_id, answer: "compare against release-7" }), { type: "ok", approver: "bob" });
     assert.deepEqual(await asked, { decision: "answered", answer: "compare against release-7", approver: "bob" });
 
     const [pending, decided] = approvals();
@@ -409,6 +409,7 @@ async function servedTools(extra, fn = async () => {}) {
     GAS_POLICY_ENGINES: "none",
     GATEWAY_MCP_TOKEN: "test-token",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
+    GAS_FILE_TOOLS: "off",
     ...extra,
   };
   const gw = createUnifiedGateway({ env, exec: okExec });

@@ -142,7 +142,7 @@ try {
   } else if (cmd === "stop") {
     console.log(`stop sent to ${reply.delivered} gateway connection(s)`);
   } else if (cmd === "answer") {
-    console.log(`answered ${arg} as ${approver}`);
+    console.log(`answered ${arg} as ${reply.approver ?? approver}`);
   } else {
     const cleared = msg.clear_taint ? " and cleared the session's taint" : "";
     console.log(`${cmd === "approve" ? "approved" : "denied"} ${arg}${cleared} as ${reply.approver ?? approver}`);
