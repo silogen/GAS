@@ -20,9 +20,10 @@
 # Requires: patched axis (AXIS_BIN or on PATH), Node 22, codex (CODEX_BIN or on
 # PATH), a Responses upstream. Optional: GAS_RESPONSES_UPSTREAM
 # (http://127.0.0.1:13305), GAS_RESPONSES_PATH (/api/v1/responses),
-# GAS_RESPONSES_MODEL (gpt-oss-120b-Q4_K_M), GATEWAY_PORT (a free one from
-# 13460), GAS_POLICY_ENGINES (amd), CODEX_PROVIDER_EXTRA (lines added to the
-# provider's table, e.g. 'namespace_tools = false').
+# GAS_RESPONSES_MODEL (gpt-oss-120b-Q4_K_M), GAS_RESPONSES_NAMESPACES (expand:
+# Lemonade drops Codex's mcp__axis namespace, and Codex 0.162 and later cannot
+# send flat names), GATEWAY_PORT (a free one from 13460), GAS_POLICY_ENGINES
+# (amd), CODEX_PROVIDER_EXTRA (lines added to the provider's table).
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
@@ -61,6 +62,7 @@ GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}" GAS_HARNESS=codex GAS_UNGOVERNED
 GAS_RESPONSES_UPSTREAM="${GAS_RESPONSES_UPSTREAM:-http://127.0.0.1:13305}" \
 GAS_RESPONSES_PATH="${GAS_RESPONSES_PATH:-/api/v1/responses}" \
 GAS_RESPONSES_MODEL="${GAS_RESPONSES_MODEL:-gpt-oss-120b-Q4_K_M}" \
+GAS_RESPONSES_NAMESPACES="${GAS_RESPONSES_NAMESPACES:-expand}" \
   node "$ROOTDIR/gateway/unified_server.js" > "$D/gw.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
@@ -109,7 +111,7 @@ process.stdout.write(r?r.lease_id:""); db.close();});' 2>/dev/null)
 echo "root=$ROOT"
 E2E_ROOT="$ROOT" node "$ROOTDIR/scripts/verify_claude_perturn.mjs"
 rc=$?
-(cd "$ROOTDIR" && AUDIT_DB="$AUDIT_DB" node -e '
+(cd "$ROOTDIR" && AUDIT_DB="$AUDIT_DB" NAMESPACES="${GAS_RESPONSES_NAMESPACES:-expand}" node -e '
 import("better-sqlite3").then(({default:D})=>{
   const db=new D(process.env.AUDIT_DB,{readonly:true});
   const rows=db.prepare("SELECT data FROM events WHERE event=? ORDER BY id").all("llm.request").map((r)=>JSON.parse(r.data));
@@ -125,6 +127,10 @@ import("better-sqlite3").then(({default:D})=>{
     [rows.every((r)=>r.decision!=="refused"), "no model call was refused"],
     [statuses.every((s)=>s<400), `the upstream answered every call (status ${statuses.join(", ")})`],
   ];
+  if (process.env.NAMESPACES === "expand") {
+    const expanded = rows.filter((r)=>(r.request?.namespaces_expanded??[]).includes("mcp__axis")).length;
+    checks.push([expanded===rows.length, `GAS\x27s namespace went up as plain functions (${expanded} of ${rows.length})`]);
+  }
   let failed=0;
   console.log("\ncodex checks:");
   for(const [ok,m] of checks){ if(!ok) failed+=1; console.log(`  ${ok?"OK  ":"FAIL"} ${m}`); }

@@ -50,6 +50,7 @@ import {
 import { extractResponseJson, parseAnthropicSSE } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
 import { wireFor, wirePaths, wiresInForce } from "./wires.js";
+import { expandNamespaces, namespaceRestorer, restoreNamespaces } from "./responses.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
@@ -164,8 +165,12 @@ export function createInferenceProxy({
       authHeader: String(env.GAS_RESPONSES_AUTH_HEADER || "authorization").trim().toLowerCase(),
       authKey: env.GAS_RESPONSES_AUTH_KEY || "",
       model: env.GAS_RESPONSES_MODEL || "",
+      namespaces: String(env.GAS_RESPONSES_NAMESPACES || "keep").trim(),
     },
   };
+  if (!["keep", "expand"].includes(cfg.responses.namespaces)) {
+    throw new Error(`GAS_RESPONSES_NAMESPACES must be keep|expand, got ${cfg.responses.namespaces}`);
+  }
   if (cfg.responses.upstream && !/^https?:\/\/[^/]+/.test(cfg.responses.upstream)) {
     throw new Error(`GAS_RESPONSES_UPSTREAM must be an http(s) URL, got ${cfg.responses.upstream}`);
   }
@@ -614,18 +619,23 @@ export function createInferenceProxy({
       }
     }
 
+    // A namespace the upstream takes no namespaces for goes up as plain
+    // functions, after every check ran on the request as the harness sent it.
+    let namespaceAliases = null;
     if (viaResponses) {
       if (responsesAuth) fwdHeaders[cfg.responses.authHeader] = responsesAuth;
-      if (cfg.responses.model) {
+      if (cfg.responses.model || cfg.responses.namespaces === "expand") {
         try {
           const obj = JSON.parse(forwardBuf.toString("utf8") || "{}");
-          obj.model = cfg.responses.model;
+          if (cfg.responses.model) obj.model = cfg.responses.model;
+          if (cfg.responses.namespaces === "expand") namespaceAliases = expandNamespaces(obj);
           fwdBody = Buffer.from(JSON.stringify(obj));
         } catch {
           /* non-JSON body: forward as-is */
         }
       }
     }
+    const namespacesExpanded = namespaceAliases?.size ? [...new Set([...namespaceAliases.values()].map((a) => a.namespace))] : [];
 
     // LOCAL-tier Anthropic->OpenAI translation (opt-in). Only when NOT escalating.
     const translate = cfg.translateLocal && !escalate && !viaResponses;
@@ -667,6 +677,7 @@ export function createInferenceProxy({
         gpu: gpuBlock(gpuStart, onLocalGpu ? sampleGpu() : null, durationMs),
         lineage: requestLineage(),
         toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
+        namespacesExpanded,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -707,9 +718,25 @@ export function createInferenceProxy({
       res.write(clientBody);
       res.end();
       raw = clientBody;
+    } else if (namespacesExpanded.length && !upstreamIsSSE) {
+      const text = await upstream.text().catch(() => "");
+      let body = text;
+      try {
+        body = JSON.stringify(restoreNamespaces(JSON.parse(text), namespaceAliases));
+      } catch {
+        /* not JSON: hand it on as it came */
+      }
+      res.writeHead(upstream.status, resHeaders);
+      res.end(body);
+      raw = body;
+      try {
+        parsed = extractResponseJson(JSON.parse(raw || "{}"));
+      } catch {
+        /* best-effort */
+      }
     } else {
       res.writeHead(upstream.status, resHeaders);
-      raw = await streamAndCollect(upstream, res);
+      raw = await streamAndCollect(upstream, res, namespacesExpanded.length ? namespaceRestorer(namespaceAliases) : null);
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -736,6 +763,7 @@ export function createInferenceProxy({
       routing: routed, trace, gpu,
       lineage: requestLineage(),
       toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
+      namespacesExpanded,
     });
   }
 
@@ -759,26 +787,36 @@ export function createInferenceProxy({
     }));
   }
 
-  async function streamAndCollect(upstream, res) {
+  // `rewriter` ({ push(text), end() }, responses.js namespaceRestorer) hands
+  // back what to write in place of what came.
+  async function streamAndCollect(upstream, res, rewriter = null) {
     const chunks = [];
     if (!upstream.body) {
-      const txt = await upstream.text().catch(() => "");
+      let txt = await upstream.text().catch(() => "");
+      if (rewriter) txt = rewriter.push(txt) + rewriter.end();
       if (txt) res.write(txt);
       res.end();
       return txt;
     }
     const reader = upstream.body.getReader();
+    const decoder = rewriter ? new TextDecoder() : null;
+    const send = (out) => {
+      if (!out) return;
+      const buf = Buffer.from(out);
+      chunks.push(buf);
+      res.write(buf);
+    };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        const buf = Buffer.from(value);
-        chunks.push(buf);
-        res.write(buf);
+        if (rewriter) send(rewriter.push(decoder.decode(value, { stream: true })));
+        else send(Buffer.from(value));
       }
     } catch {
       /* client/upstream hangup: end with what we have */
     }
+    if (rewriter) send(rewriter.push(decoder.decode()) + rewriter.end());
     res.end();
     return Buffer.concat(chunks).toString("utf8");
   }

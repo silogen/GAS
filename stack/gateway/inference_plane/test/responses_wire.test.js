@@ -13,7 +13,15 @@ import http from "node:http";
 
 import { createInferenceProxy } from "../server.js";
 import { createIngressScreen } from "../ingress_screen.js";
-import { firstResponsesText, isNewResponsesTurn, readResponsesRequest, responsesHistory } from "../responses.js";
+import {
+  expandNamespaces,
+  firstResponsesText,
+  isNewResponsesTurn,
+  namespaceRestorer,
+  readResponsesRequest,
+  responsesHistory,
+  restoreNamespaces,
+} from "../responses.js";
 import { RESPONSES_SHAPE, joinNamespace } from "../../../shared/responses_shape.js";
 import { HARNESS_PROFILES, toolNaming } from "../../../shared/harness_profile.js";
 import { ingressConfig, offerOnlyServedTools, ungovernedToolUses, withholdResults } from "../../../shared/ingress.js";
@@ -109,14 +117,14 @@ test("the screen on a Responses result: GAS's run is the user's side, a finding 
 
 // ---- the proxy, in front of a stand-in Responses upstream --------------------
 
-function responsesUpstream() {
+function responsesUpstream(call = { name: "run", namespace: "mcp__axis" }) {
   const seen = [];
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       seen.push({ path: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
-      const item = { type: "function_call", id: "fc_1", call_id: "call_up", name: "run", namespace: "mcp__axis", arguments: "{}", status: "completed" };
+      const item = { type: "function_call", id: "fc_1", call_id: "call_up", ...call, arguments: "{}", status: "completed" };
       const response = { id: "resp_up", object: "response", status: "completed", output: [item], usage: { input_tokens: 7, output_tokens: 3 } };
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { ...response, status: "in_progress", output: [] } })}\n\n`);
@@ -127,8 +135,8 @@ function responsesUpstream() {
   return new Promise((done) => server.listen(0, "127.0.0.1", () => done({ server, seen, url: `http://127.0.0.1:${server.address().port}` })));
 }
 
-async function withResponses(env, fn) {
-  const up = await responsesUpstream();
+async function withResponses(env, fn, { call } = {}) {
+  const up = await responsesUpstream(call);
   const lemonade = await responsesUpstream();
   const events = [];
   const proxy = createInferenceProxy({
@@ -234,6 +242,74 @@ test("GAS_RESPONSES_MODEL and GAS_RESPONSES_AUTH_HEADER: the upstream's model na
     assert.equal(requests()[0].request.model, "gpt-5.1-codex");
     assert.deepEqual([requests()[0].attributes["gen_ai.provider.name"], requests()[0].attributes.execution_location], ["responses", "deskside"]);
   });
+});
+
+test("expandNamespaces: plain functions going up, the calls coming back in their namespace, and only those", () => {
+  const body = {
+    tools: [
+      { type: "function", name: "request_user_input" },
+      { type: "namespace", name: "mcp__axis", tools: [{ type: "function", name: "run", description: "Run" }, { type: "function", name: "read" }] },
+      { type: "function", name: "mcp__other__x" },
+      { type: "namespace", name: "mcp__other", tools: [{ type: "function", name: "x" }] },
+    ],
+    input: [
+      ...prompt(),
+      { type: "function_call", call_id: "c1", name: "run", namespace: "mcp__axis", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "ok" },
+    ],
+    tool_choice: { type: "function", name: "read", namespace: "mcp__axis" },
+  };
+  const aliases = expandNamespaces(body);
+  assert.deepEqual([...aliases.keys()], ["mcp__axis__run", "mcp__axis__read"]);
+  assert.deepEqual(
+    body.tools.map((t) => [t.type, t.name]),
+    [["function", "request_user_input"], ["function", "mcp__axis__run"], ["function", "mcp__axis__read"], ["function", "mcp__other__x"], ["namespace", "mcp__other"]],
+    "a flat name that would collide stays in its namespace",
+  );
+  assert.equal(body.tools[1].description, "Run");
+  assert.deepEqual([body.input[3].name, "namespace" in body.input[3]], ["mcp__axis__run", false]);
+  assert.deepEqual(body.tool_choice, { type: "function", name: "mcp__axis__read" });
+
+  const item = { type: "function_call", call_id: "c2", name: "mcp__axis__run", arguments: "{}" };
+  assert.deepEqual(restoreNamespaces({ type: "response.output_item.done", item }, aliases).item, { ...item, name: "run", namespace: "mcp__axis" });
+  assert.deepEqual(restoreNamespaces({ object: "response", output: [item] }, aliases).output[0].namespace, "mcp__axis");
+  const done = restoreNamespaces({ type: "response.completed", response: { output: [item, { ...item, name: "mcp__other__x" }] } }, aliases);
+  assert.deepEqual(done.response.output.map((i) => [i.name, i.namespace]), [["run", "mcp__axis"], ["mcp__other__x", undefined]], "a name the expansion did not make is left alone");
+
+  const restorer = namespaceRestorer(aliases);
+  const event = `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item })}\n\n`;
+  const out = restorer.push(event.slice(0, 40)) + restorer.push(event.slice(40)) + restorer.push("data: [DONE]\n\n") + restorer.end();
+  const [first] = out.split("\n\n");
+  assert.equal(first.split("\n")[0], "event: response.output_item.done");
+  assert.deepEqual(JSON.parse(first.split("\n")[1].slice(6)).item.namespace, "mcp__axis");
+  assert.match(out, /data: \[DONE\]\n\n$/);
+});
+
+test("GAS_RESPONSES_NAMESPACES=expand: an upstream with no namespaces sees GAS's tools flat, and Codex gets its call in mcp__axis", async () => {
+  await withResponses(
+    { GAS_UNGOVERNED_TOOLS: "strip-all", GAS_RESPONSES_NAMESPACES: "expand" },
+    async ({ post, up, requests }) => {
+      const r = await post({ model: "gpt-5", stream: true, tools: codexTools(), input: called() });
+      assert.equal(r.status, 200);
+      const [sent] = up.seen;
+      assert.deepEqual(sent.body.tools.map((t) => [t.type, t.name]), [["function", "request_user_input"], ["function", "mcp__axis__run"], ["function", "mcp__axis__read"]]);
+      const call = sent.body.input.find((i) => i.type === "function_call");
+      assert.deepEqual([call.name, call.namespace], ["mcp__axis__run", undefined]);
+      const items = r.text
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => JSON.parse(l.slice(5)))
+        .flatMap((e) => [e.item, ...(e.response?.output ?? [])])
+        .filter((i) => i?.type === "function_call");
+      assert.ok(items.length >= 2);
+      for (const i of items) assert.deepEqual([i.name, i.namespace], ["run", "mcp__axis"]);
+      const [row] = requests();
+      assert.deepEqual(row.request.namespaces_expanded, ["mcp__axis"]);
+      assert.deepEqual(row.result.tool_use_ids, ["call_up"]);
+    },
+    { call: { name: "mcp__axis__run" } },
+  );
+  assert.throws(() => createInferenceProxy({ env: { GAS_RESPONSES_NAMESPACES: "flatten" }, sink: { emit() {}, close() {} } }), /keep\|expand/);
 });
 
 test("without GAS_RESPONSES_UPSTREAM a governed mode still refuses the Responses API, and says how to govern it", async () => {
