@@ -160,9 +160,39 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint }) {
-  if (result?.code === 0 || !envelope) return text;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]`;
+function failedRunText(text, result, { envelope, taint }, outside = []) {
+  if (result?.code === 0) return text;
+  const where = outside.length
+    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
+      "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
+    : "";
+  if (!envelope) return `${text}${where}`;
+  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]${where}`;
+}
+
+// The same inside the sandbox as outside it, so naming one is no host path.
+const SYSTEM_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/tmp", "/var/tmp", "/run"];
+const ABSOLUTE_PATH = /(?<![\w.~$-])\/[^\s'"`;|&<>(){}$*?]+/g;
+
+/**
+ * The absolute paths in `command` that its failure names in `stderr` and that
+ * are outside the call's workspace (`workspace`, or any directory named for
+ * `leaseId`, as the session sandbox names it) and the system directories:
+ * most often the harness's own working directory, which the sandbox lacks.
+ */
+export function outsidePaths(command, stderr, { workspace = null, leaseId = null } = {}) {
+  const text = String(stderr || "");
+  if (!text) return [];
+  const found = [];
+  for (const raw of String(command || "").match(ABSOLUTE_PATH) ?? []) {
+    const path = raw.replace(/[/.,:]+$/, "");
+    if (!path || found.includes(path) || !text.includes(path)) continue;
+    if (SYSTEM_ROOTS.some((root) => path === root || path.startsWith(`${root}/`))) continue;
+    if (workspace && (path === workspace || path.startsWith(`${workspace}/`))) continue;
+    if (leaseId && path.split("/").includes(leaseId)) continue;
+    found.push(path);
+  }
+  return found;
 }
 
 function leaseForEgress(sink, identity) {
@@ -987,6 +1017,11 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: failedRunText(formatToolResult(result, { bodies: resultBodies }), result, ranUnder),
+    mcpText: failedRunText(
+      formatToolResult(result, { bodies: resultBodies }),
+      result,
+      ranUnder,
+      result?.code === 0 ? [] : outsidePaths(command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id }),
+    ),
   };
 }
