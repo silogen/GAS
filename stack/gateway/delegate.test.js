@@ -592,6 +592,37 @@ test("in a session sandbox, a subagent starts from the delegating turn's files t
   );
 });
 
+test(
+  "on host AXIS without lease limits, a subagent does not start from files a command of the turn is still writing",
+  { skip: process.platform === "win32" && "the stand-in for axis is a shell script" },
+  async () => {
+    const bin = await mkdtemp(join(tmpdir(), "delegate-axis-"));
+    const axis = join(bin, "axis");
+    // Runs the command AXIS was given, without a sandbox: what this test needs is host calls.
+    await writeFile(axis, '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+    try {
+      await withDelegation(
+        async ({ gw, post, rows }) => {
+          await post(conversation("run the tests"));
+          assert.equal((await gw.runTool("echo v1 > app.py")).ran, true);
+          const turn = gw.identity.turnLeaseId;
+          const writing = gw.runTool("sleep 1; echo v2 > app.py");
+          await new Promise((r) => setTimeout(r, 200));
+          const out = await gw.delegate("run the tests RUN<<cat app.py>>");
+          const seed = rows("axis.workspace_seed").find((r) => r.source_lease_id === turn && r.lease_id !== turn);
+          assert.ok(seed, out.text);
+          assert.equal(seed.refused, "source_busy", "the turn's command was still running");
+          assert.doesNotMatch(out.answer ?? "", /v1/, "the subagent ran nothing on a copy taken mid-write");
+          assert.equal((await writing).ran, true);
+        },
+        { exec: null, env: { AXIS_BIN: axis, GAS_LEASE_LIMITS: "off" } },
+      );
+    } finally {
+      await rm(bin, { recursive: true, force: true });
+    }
+  },
+);
+
 test("changes come back level by level: what a subagent takes from its own subagent reaches the turn above it", async () => {
   await withDelegation(
     async ({ gw, env, post }) => {

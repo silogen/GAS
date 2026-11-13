@@ -185,8 +185,9 @@ function approvedDecisions(decisions) {
  * user the kernel named for the delegating session, and that session) starts
  * a subagent's gateway as that user, so it acts as the uid its lease names;
  * it is never read from env. `settleParent` (a subagent's gateway: settles
- * the delegating turn's lease, AXIS_PARENT_LEASE_ID, in the delegating
- * session's sandbox, which alone knows what that lease left there).
+ * the delegating turn's lease, AXIS_PARENT_LEASE_ID, where the delegating
+ * session runs it: in its sandbox, which alone knows what that lease left
+ * there, or on host AXIS, whose calls of that lease only it knows).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -1611,7 +1612,7 @@ export function createUnifiedGateway({
         createSandbox,
         approvals: null,
         leaseCgroups: subagentCgroups(),
-        settleParent: sandboxing.executor ? (id) => sandboxing.executor.settle(id, { keep: true }) : null,
+        settleParent: (id) => ownSettler.settle(id, { keep: true }),
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
         kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });
