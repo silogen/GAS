@@ -48,8 +48,8 @@ query($owner: String!, $name: String!, $number: Int!) {
       commits(last: 1) { nodes { commit { statusCheckRollup {
         contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { conclusion status checkSuite { workflowRun { workflow { name } } } }
-          ... on StatusContext { state }
+          ... on CheckRun { name databaseId conclusion status checkSuite { workflowRun { workflow { name } } } }
+          ... on StatusContext { context state }
         } }
       } } } }
     }
@@ -58,10 +58,20 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 # Reduce the check rollup to one of NONE / FAILURE / PENDING / SUCCESS, then
 # emit the pull request as five tab-separated fields.
+#
+# The rollup keeps every run of a check on the head commit: a run cancelled
+# because a newer one started (CI's cancel-in-progress) or re-run stays there
+# beside the run that replaced it. Only the newest run of each check counts,
+# as in GitHub's checks tab, or one cancelled run would keep pr/blocked on a
+# pull request until its next push.
 REDUCE='
   def checks:
     [ (.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [])[]
       | select((.checkSuite.workflowRun.workflow.name // "") != $self) ]
+    | group_by(if .__typename == "CheckRun"
+               then ["check", .checkSuite.workflowRun.workflow.name // "", .name]
+               else ["status", .context] end)
+    | map(max_by(.databaseId // 0))
     | if length == 0 then "NONE"
       elif any(.[]; (.conclusion // .state // "")
                     | IN("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
