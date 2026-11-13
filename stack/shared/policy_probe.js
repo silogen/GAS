@@ -16,14 +16,30 @@ import { ENVELOPE, selectPolicyForLease } from "./envelope_policy.js";
 import { normalizeAxis } from "./catalog.js";
 import { ensureLeaseWorkspace, tmpPath } from "./state_namespace.js";
 
-/** `outside` is a path no policy grants; `port` a listener on the host's loopback. */
-export function probeCommand({ outside, port }) {
+// Unix connect to the host's socket. network.mode: block does not cover Unix
+// sockets, and Landlock below ABI 9 cannot deny a pathname connect; AXIS
+// before ROCm/axis#98 then let every call reach the user's D-Bus bus, systemd
+// and rootless podman. "absent" is a sandbox (the session microVM) where the
+// host path does not exist. No python3 prints nothing and fails closed.
+const UNIX_CONNECT = `import errno, socket, sys
+try:
+    socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+    print("socket=connected")
+except OSError as e:
+    print("socket=" + ("denied" if e.errno in (errno.EACCES, errno.EPERM) else "absent" if e.errno == errno.ENOENT else "error"))`;
+
+/**
+ * `outside` is a path no policy grants; `port` a listener on the host's
+ * loopback; `socket` a Unix socket the host listens on outside every grant.
+ */
+export function probeCommand({ outside, port, socket }) {
   return [
     "echo loaded",
     "echo x > probe-workspace; echo workspace=$?",
     'echo x > "$TMPDIR/probe-tmpdir"; echo tmpdir=$?',
     `echo x > '${outside}'; echo outside=$?`,
     `(exec 3<>/dev/tcp/127.0.0.1/${port}) && echo network=open || echo network=blocked`,
+    `python3 -c '${UNIX_CONNECT}' '${socket}' 2>/dev/null`,
   ].join("; ");
 }
 
@@ -45,6 +61,9 @@ export function probeFindings(envelope, stdout) {
   if (marker(out, "tmpdir") !== "0") findings.push("tmpdir_not_writable");
   if (marker(out, "outside") === "0") findings.push("outside_writable");
   if (marker(out, "network") !== "blocked") findings.push("network_open");
+  const socket = marker(out, "socket");
+  if (socket === "connected") findings.push("host_socket_reachable");
+  else if (socket !== "denied" && socket !== "absent") findings.push("host_socket_unprobed");
   return findings;
 }
 
@@ -69,7 +88,7 @@ export function catalogRoles(catalog) {
  * receipts. Returns one { name, envelope, axis, leaseId, ok, findings,
  * policyDigest, exit, detail } per target.
  */
-export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port, roles = [], admit = null }) {
+export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec, outside, port, socket, roles = [], admit = null }) {
   const targets = [...Object.values(ENVELOPE).map((envelope) => ({ envelope, axis: [] })), ...roles];
   const plan = targets.map(({ envelope, axis }) => {
     const sel = selectPolicyForLease({ envelope, axis }, env);
@@ -94,7 +113,7 @@ export async function probeEnvelopePolicies({ env = process.env, stateRoot, exec
       continue;
     }
     const cwd = ensureLeaseWorkspace(stateRoot, leaseId);
-    const result = await exec(probeCommand({ outside, port }), {
+    const result = await exec(probeCommand({ outside, port, socket }), {
       cwd,
       policyPath: sel.policy,
       lease: { lease_id: leaseId },
