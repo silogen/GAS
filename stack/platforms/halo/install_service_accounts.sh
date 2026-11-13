@@ -447,7 +447,16 @@ installed_catalog=""
 installed_servers=""
 [ ! -s "$SERVERS" ] || installed_servers="$SERVERS"
 gateway_env "$installed_catalog" "$ETC/defenseclaw.token" "$installed_servers" > "$ETC/gateway.env.new"
-chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
+chmod 0600 "$ETC/gateway.env.new"
+# The file is written whole each time, so a line added by hand is not carried
+# over: keep the old file, and name the settings the new one lacks.
+if [ -f "$ETC/gateway.env" ]; then
+  keys(){ sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$1" | sort -u; }
+  dropped="$(comm -23 <(keys "$ETC/gateway.env") <(keys "$ETC/gateway.env.new") | tr '\n' ' ')"
+  install -m 0600 "$ETC/gateway.env" "$ETC/gateway.env.previous"
+  [ -z "$dropped" ] || echo "not in the new gateway.env (pass each with --env KEY=VALUE to keep it): ${dropped% }; the old file is $ETC/gateway.env.previous"
+fi
+mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 
 # "broker": every exec carries the broker's run receipt, the start gate's
 # probe calls too (scripts/probe_envelope_policies.mjs).
@@ -670,8 +679,9 @@ for _ in $(seq 1 150); do
 done
 [ -S /run/gas-broker/gateway.sock ] || not_ready gas-broker "no /run/gas-broker/gateway.sock"
 systemctl enable --now gas-sandbox.service
-# The helper binds its socket after it has built the snapshot template.
-for _ in $(seq 1 100); do
+# The helper binds its socket after it has built the snapshot template, which
+# takes 20 to 30 s on a nested-KVM host: up to two minutes while it runs.
+for _ in $(seq 1 600); do
   [ -S /run/gas-sandbox/helper.sock ] && break
   systemctl is-active --quiet gas-sandbox.service || break
   sleep 0.2
