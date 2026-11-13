@@ -292,7 +292,9 @@ server.tool(
   "Run a shell command on the local machine inside an AXIS sandbox " +
     "(Landlock + seccomp + netns). Returns the command's stdout/stderr and " +
     "exit code. Every call is recorded as an audit event in the local SQLite " +
-    "database. `export <path> ...` is GAS's own command, not the shell's: it hands those files to " +
+    "database. Each call runs in this work's workspace, its current directory, which is not the harness's own " +
+    "working directory and moves with each turn: give paths relative to the current directory. " +
+    "`export <path> ...` is GAS's own command, not the shell's: it hands those files to " +
     "a later `git push` of this work, and runs in a turn that can write, not in the turn that pushes. " +
     "Pass authority as a catalog role_id " +
     `integer (${roleHelp || "see catalog"}).`,

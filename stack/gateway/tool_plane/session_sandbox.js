@@ -184,6 +184,25 @@ export function envFlagOn(value) {
   return /^(1|true|on|yes)$/i.test(String(value || "").trim());
 }
 
+/** Why a gateway started with `env` would refuse to start: what HARNESS_IN_VM=1
+ *  needs and does not have. Empty with HARNESS_IN_VM=0 (the harness on the
+ *  host). An unset HARNESS_IN_VM or GATEWAY_CHANNEL is on, as the gateway's
+ *  product defaults make it. The gateway's start and install_service_accounts.sh
+ *  (scripts/harness_env_check.mjs) both ask this. */
+export function harnessStartReasons(env = process.env) {
+  const flag = (v) => String(v || "").trim();
+  if (/^(0|false|off|no)$/i.test(flag(env.HARNESS_IN_VM))) return [];
+  const reasons = [];
+  if (flag(env.GATEWAY_CHANNEL) && !envFlagOn(env.GATEWAY_CHANNEL)) reasons.push("HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1");
+  if (!flag(env.SANDBOX_SOCKET)) reasons.push("HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper");
+  try {
+    harnessLaunchFromEnv(env);
+  } catch (e) {
+    reasons.push(e.message);
+  }
+  return reasons;
+}
+
 /** HARNESS_TTY_ROWS and HARNESS_TTY_COLS, each 1..1000: the pty the harness
  *  starts on, until a client attaches and sends its own size. */
 function harnessTerminalSize(env) {

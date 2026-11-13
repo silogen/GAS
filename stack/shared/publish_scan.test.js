@@ -47,6 +47,8 @@ test("an AWS secret access key is found after its name, however the name and sep
   const secret = cat("q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L");
   const found = [
     `aws_secret_access_key ${secret}`,
+    `aws_secret_access_key${secret}`,
+    `AWS_SECRET_ACCESS_KEY${secret}`,
     `aws_secret_access_key = ${secret}`,
     `AWS_SECRET_ACCESS_KEY=${secret}`,
     `  secret_access_key: ${secret}`,
@@ -63,6 +65,9 @@ test("an AWS secret access key is found after its name, however the name and sep
   const notFound = [
     secret,
     `aws_secret_access_key = ${secret}${secret}`,
+    `aws_secret_access_key${secret}${secret}`,
+    // An identifier that goes on in letters after the name is not a key.
+    cat("getSecretAccessKey", "FromTheEnvironmentOrTheSharedProfileName"),
     "AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}",
     `aws_secret_access_key = os.environ["AWS_SECRET_ACCESS_KEY"]`,
     // No "access", and a name and value on different lines, are not this shape.

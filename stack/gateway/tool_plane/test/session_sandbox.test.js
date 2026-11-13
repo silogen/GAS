@@ -21,6 +21,7 @@ import {
   routeExec,
   sandboxProfile,
   harnessLaunchFromEnv,
+  harnessStartReasons,
   sessionSandboxFromEnv,
 } from "../session_sandbox.js";
 import { classifyToolCall } from "../disposition.js";
@@ -649,6 +650,20 @@ test("HARNESS_IN_VM names its harness: no HARNESS_ARGV is refused, not replaced 
   assert.deepEqual(probe.argv, PROBE.argv);
   assert.equal(probe.wait, false);
   assert.equal(probe.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:13400");
+});
+
+test("harnessStartReasons: nothing with the harness on the host; in the VM, every setting it lacks, an unset one on as the gateway defaults it", () => {
+  const argv = JSON.stringify(["/harness/bin/claude", "-p", "hi"]);
+  const sock = "/run/gas-sandbox/helper.sock";
+  for (const off of ["0", "off", "false", "no"]) assert.deepEqual(harnessStartReasons({ HARNESS_IN_VM: off }), [], off);
+  assert.deepEqual(harnessStartReasons({ HARNESS_ARGV: argv, SANDBOX_SOCKET: sock }), [], "unset HARNESS_IN_VM and GATEWAY_CHANNEL are on");
+  assert.deepEqual(harnessStartReasons({ HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "1", HARNESS_ARGV: argv, SANDBOX_SOCKET: sock }), []);
+  assert.deepEqual(harnessStartReasons({ SANDBOX_SOCKET: sock }), ["HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts"]);
+  assert.deepEqual(harnessStartReasons({ HARNESS_IN_VM: "1", GATEWAY_CHANNEL: "0", HARNESS_ARGV: "[]" }), [
+    "HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1",
+    "HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper",
+    "HARNESS_ARGV must be a JSON array of strings",
+  ]);
 });
 
 test("HARNESS_TTY starts the harness's own interface on a terminal, detached, and says who it's for", () => {

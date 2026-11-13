@@ -91,7 +91,7 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -1739,6 +1739,8 @@ export function createUnifiedGateway({
     mcp.tool(
       "run",
       "Run a shell command inside an AXIS sandbox under the current turn's envelope policy. " +
+        "Each call runs in this work's workspace, its current directory, which is not the harness's own " +
+        "working directory and moves with each turn: give paths relative to the current directory. " +
         "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
         "`git push` of this work, and runs in a turn that can write, not in the turn that pushes. " +
         `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
@@ -2101,19 +2103,9 @@ if (invokedAsMain()) {
   }
   applyProductHarnessDefaults(process.env);
   if (harnessInVmEnabled(process.env)) {
-    const hostHarness = "HARNESS_IN_VM=0 keeps the harness on the host";
-    if (!envFlagOn(process.env.GATEWAY_CHANNEL)) {
-      console.error(`[gateway] FAIL: HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1 (${hostHarness})`);
-      process.exit(2);
-    }
-    if (!String(process.env.SANDBOX_SOCKET || "").trim()) {
-      console.error(`[gateway] FAIL: HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper (${hostHarness})`);
-      process.exit(2);
-    }
-    try {
-      harnessLaunchFromEnv(process.env);
-    } catch (e) {
-      console.error(`[gateway] FAIL: ${e.message} (${hostHarness})`);
+    const reasons = harnessStartReasons(process.env);
+    if (reasons.length) {
+      console.error(`[gateway] FAIL: ${reasons.join("; ")} (HARNESS_IN_VM=0 keeps the harness on the host)`);
       process.exit(2);
     }
     process.env.SANDBOX_PREWARM = "1";
