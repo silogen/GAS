@@ -161,10 +161,9 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (fetchTool) {
     throw new Error(`GAS_WORKSPACE_TOOLS may not name ${fetchTool}: a fetched page is outside content; trust is the catalog's trusted prefixes`);
   }
-  const defaults = toolNaming({ profile: harness, server: "axis" });
   return {
     enabled: mode === "on",
-    workspaceTools: new Set(listed.length ? listed : [...WORKSPACE_GATEWAY_TOOLS.flatMap(defaults.names), ...harness.bookkeeping]),
+    workspaceTools: new Set(listed.length ? listed : [...WORKSPACE_GATEWAY_TOOLS.flatMap(naming.names), ...harness.bookkeeping]),
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),

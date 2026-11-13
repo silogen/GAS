@@ -1673,7 +1673,7 @@ export function createUnifiedGateway({
     if (childTaint.length) {
       taintSession(identity.session, currentTurn, {
         taint: ["subagent_tainted"],
-        tool: "mcp__axis__delegate",
+        tool: ownToolName("delegate"),
         source_class: "subagent",
         digest: ingressDigest(answer),
         withheld: false,

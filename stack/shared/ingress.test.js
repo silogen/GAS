@@ -293,6 +293,12 @@ test("ingressConfig: off in dev and on in production by default; workspace tools
   assert.equal(ingressConfig({ GAS_INGRESS_SCAN_CHARS: "nope" }).scanChars, 262144);
 });
 
+test("the default workspace tools are the gateway's under GAS_MCP_SERVER_NAME, not axis's", () => {
+  const tools = ingressConfig({ GAS_MCP_SERVER_NAME: "gas" }).workspaceTools;
+  assert.ok(tools.has("mcp__gas__run") && tools.has("mcp__gas__read") && tools.has("TodoWrite"));
+  assert.equal(tools.has("mcp__axis__run"), false);
+});
+
 test("ingressConfig: ungoverned tools are kept in dev and stripped in production; strip-all and refuse only when set", () => {
   const modes = (env, opts) => {
     const c = ingressConfig(env, opts);
