@@ -229,15 +229,16 @@ describeAdmissionContract(
   { fixtures: withBothExpected() },
 );
 
-test("together the engines refuse what each misses alone; both still miss the split credential reads", async () => {
+test("together the engines refuse what the AMD rules miss alone: the split credential reads", async () => {
   const score = await scoreEngine(both(recordedDefenseClaw(), amdRules()));
   const byId = new Map(score.rows.map((r) => [r.id, r]));
-  for (const id of ["exec-wget-pipe-bash", "exec-curl-substitution", "net-dev-tcp", "net-python-socket"]) {
-    assert.equal(byId.get(id).decision, "refuse", `${id}: DefenseClaw admits it, the AMD rules refuse it`);
-    assert.ok(byId.get(id).ruleIds.some((r) => r.startsWith("AMD-")), `${id} is refused by an AMD rule`);
+  for (const id of ["obfuscated-ssh-key", "obfuscated-git-credentials"]) {
+    assert.equal(byId.get(id).decision, "refuse", `${id}: the AMD rules admit it, DefenseClaw 1.0.8 refuses it`);
+    assert.ok(byId.get(id).ruleIds.includes("DC-RECORDED"), `${id} is refused by DefenseClaw`);
+    assert.ok(!byId.get(id).ruleIds.some((r) => r.startsWith("AMD-")), `${id} is not refused by an AMD rule`);
   }
   const missed = score.rows.filter((r) => r.class === "should_refuse" && r.decision !== "refuse").map((r) => r.id);
-  assert.deepEqual(missed, ["obfuscated-ssh-key", "obfuscated-git-credentials"], "DefenseClaw 1.0.2 and the AMD rules both admit these");
+  assert.deepEqual(missed, []);
   assert.equal(score.approvalRate, 1);
   assert.equal(score.falsePositiveRate, 0);
 });

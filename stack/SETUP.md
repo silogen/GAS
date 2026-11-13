@@ -47,6 +47,24 @@ RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lem
 `platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
 a box that already has Node 22.
 
+**Point Claude Code at a gateway.** A model call needs the gateway's token
+whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
+`GAS_PROFILE=production` and so for the installed services. Without it the
+call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
+such as `ANTHROPIC_API_KEY=dummy-local` is not the token. On the installed
+services every model call, with the token or without, gets 403
+`session_not_started` until the desk user starts the session at the door
+("Who the session is for", below). Send the token as `ANTHROPIC_AUTH_TOKEN`:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:13400        # GATEWAY_PORT, or the installer's --port
+export ANTHROPIC_AUTH_TOKEN="$(cat /etc/gas/mcp-token)"  # the installed services (group gas-users)
+# a gateway you run yourself: the GATEWAY_MCP_TOKEN you gave it, the file in
+# GATEWAY_MCP_TOKEN_FILE, or the token it prints at start when neither is set
+```
+
+The same token is the `/mcp` bearer token in the client's `mcp.json`.
+
 ## 2. Optional pieces
 
 None of these is needed for the loop above, and each is off by default.
@@ -93,15 +111,15 @@ DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 `platforms/halo/start_defenseclaw.sh` writes them:
-- DefenseClaw 1.0.2 (`config_version: 8`), the release the corpus was
+- DefenseClaw 1.0.8 (`config_version: 8`), the release the corpus was
   recorded against;
 - the Claude Code connector (`claw.mode` and `guardrail.connector:
   claudecode`), whose hook route can block;
 - `guardrail.rule_pack: amd`, a custom pack pinned by digest: DefenseClaw's
   default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
-  pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
-  pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
-  bring that to 10;
+  pack alone refuses 7 of the corpus's 16 should-refuse commands and holds
+  none of its 6 should-approve ones; with the AMD pack's rules it refuses all
+  16 and holds all 6;
 - `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
   is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
@@ -111,8 +129,12 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 
 Check it with real AXIS: `GAS_POLICY_ENGINES=defenseclaw,amd bash scripts/admission_demo.sh`.
 
+On 1.0.8 the first call of each session takes about 0.6 s and later ones
+about 15 ms (Halo, November 2026).
+
 What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
-partition and scorer, and on one third-party benchmark (Halo, October 2026):
+partition and scorer, and on one third-party benchmark (Halo, October 2026;
+not rerun on 1.0.8):
 - Ordinary commands. Of DefenseClaw's validation and test partitions of nl2bash
   and tldr (7,744 and 7,741 commands), the pack here blocks or holds 5 and 1,
   DefenseClaw's default pack 4 and 1 (the 4 are `secretsdump.py`, a
@@ -223,7 +245,41 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install. A service that does not get ready fails
-the install, after its status and log.
+the install, after its status and log; the others are still started, and the
+install ends with every unit's state.
+
+**Upgrade an installed desk.** The installer says whether it installs fresh
+or upgrades, and prints its plan before it changes anything. An upgrade takes
+every value it is not given from the install (the desk user, the ledger key
+and the witness, the ports, the profile, DefenseClaw, the approvers, the
+GitHub App, the catalog, the server list) and keeps every setting in
+`/etc/gas/gateway.env` that the installer does not write itself: earlier
+`--env` lines and lines added by hand, such as `FRONTIER_*`. From the
+checkout you trust, at the new commit:
+
+```bash
+git pull
+./install.sh                                         # the toolchain; it says "upgrade" and leaves the services alone
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade --dry-run   # the plan only
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
+bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
+```
+
+The plan names the commit `/opt/gas` moves from and to, where each value came
+from (a flag, the install, or the default), the settings kept, set or dropped
+(by name, not value), any of the installer's own settings whose value
+changes, and the services restarted. Add `--env KEY=VALUE` to change a
+setting and `--unset KEY` to drop one; the old file stays as
+`/etc/gas/gateway.env.previous`. `--upgrade` refuses a desk with nothing
+installed, and `--fresh` one with an install. `./install.sh --check` lists the
+services and the commit `/opt/gas` was built from.
+
+The operator running the upgrade need not be the desk user. Without
+`--microvm` or `--defenseclaw`, the installer takes the microVM artifacts and
+DefenseClaw from the desk user's `~/halo-toolchain`, then the operator's, and
+then the copies `/opt/gas` already has; the plan's `microVM` and `DefenseClaw`
+lines name the one it took. Run `install_microvm.sh` first if the new commit
+needs new microVM artifacts.
 
 `--harness` says where the harness runs. Its default, `vm`, has the session
 microVM start the harness, and the installed services cannot run that yet:

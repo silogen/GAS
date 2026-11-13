@@ -62,15 +62,16 @@ async function withModelPath(env, fn) {
     }),
   );
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const post = (body, headers = {}, path = "/v1/messages") =>
+  const send = (method, path, body, headers = {}) =>
     new Promise((resolve, reject) => {
+      const data = body === undefined ? undefined : JSON.stringify(body);
       const req = http.request(
         {
           host: "127.0.0.1",
           port: server.address().port,
           path,
-          method: "POST",
-          headers: { "content-type": "application/json", ...headers },
+          method,
+          headers: { "content-type": "application/json", ...(data ? { "content-length": Buffer.byteLength(data) } : {}), ...headers },
         },
         (res) => {
           let text = "";
@@ -79,10 +80,11 @@ async function withModelPath(env, fn) {
         },
       );
       req.on("error", reject);
-      req.end(JSON.stringify(body));
+      req.end(data);
     });
+  const post = (body, headers = {}, path = "/v1/messages") => send("POST", path, body, headers);
   try {
-    await fn({ post, local, frontier, requests: () => events.filter((e) => e.event === "llm.request") });
+    await fn({ post, send, local, frontier, requests: () => events.filter((e) => e.event === "llm.request") });
   } finally {
     proxy.shutdown();
     await Promise.all([server, local.server, frontier.server].map(close));
@@ -214,9 +216,10 @@ test("in every mode, no upstream gets the client's credentials, under any name: 
         const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
         const headers = { ...CLIENT_CREDENTIALS, ...ALLOWED, "x-stainless-os": "Linux" };
         assert.equal((await post(body, headers)).status, 200, mode);
-        assert.equal((await post({ model: "m", input: "hi" }, headers, "/v1/responses")).status, 200, mode);
+        const passed = mode === "keep";
+        assert.equal((await post({ model: "m", input: "hi" }, headers, "/v1/responses")).status, passed ? 200 : 404, mode);
         const seen = [...frontier.seen, ...local.seen];
-        assert.equal(seen.length, 2, mode);
+        assert.deepEqual(seen.map((s) => s.path).sort(), passed ? ["/v1/messages", "/v1/responses"] : ["/v1/messages"], mode);
         assert.equal(frontier.seen.length, force === "1" ? 1 : 0, mode);
         for (const { path, headers: got } of seen) {
           const where = `${mode} ${force} ${path}`;
@@ -259,6 +262,46 @@ test("GAS_FORWARD_HEADERS adds a name to the allow-list, and refuses a credentia
   for (const value of ["cookie", "Authorization", "x-litellm-api-key", "x-client-token", "x-session-id", "ocp-apim-subscription-key", "host", "content-length", "bad header"]) {
     assert.throws(() => createInferenceProxy({ env: { GAS_FORWARD_HEADERS: value, FRONTIER_AUTH_HEADER: "Ocp-Apim-Subscription-Key" }, sink: { emit() {}, close() {} } }), /GAS_FORWARD_HEADERS refused/, value);
   }
+});
+
+test("strip, strip-all and refuse: a model call the gateway cannot govern, such as the Responses API, is refused and recorded, not passed through", async () => {
+  for (const mode of ["strip", "strip-all", "refuse"]) {
+    await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: mode }, async ({ post, send, local, frontier, requests }) => {
+      const codex = { model: "gpt-5", input: "run ls -la", tools: [{ type: "function", name: "shell" }] };
+      const refused = await post(codex, {}, "/v1/responses");
+      assert.equal(refused.status, 404, mode);
+      assert.equal(refused.body.error.type, "not_found_error", mode);
+      assert.match(refused.body.error.message, /\/v1\/messages and \/v1\/chat\/completions only; POST \/v1\/responses is not forwarded/, mode);
+      assert.equal((await post({ model_name: "x" }, {}, "/api/v1/pull")).status, 404, mode);
+      assert.equal((await send("DELETE", "/api/v1/delete", { model_name: "x" })).status, 404, mode);
+      assert.deepEqual([...local.seen, ...frontier.seen], [], mode);
+      assert.deepEqual(
+        requests().map((e) => [e.decision, e.result.status, e.request.endpoint]),
+        [
+          ["block", 404, "/v1/responses"],
+          ["block", 404, "/api/v1/pull"],
+          ["block", 404, "/api/v1/delete"],
+        ],
+        mode,
+      );
+
+      // What the gateway governs still goes up, and so do reads and count_tokens.
+      assert.equal((await post({ model: "m", messages: [{ role: "user", content: "hi" }] })).status, 200, mode);
+      assert.equal((await post({ model: "m", messages: [] }, {}, "/v1/messages/count_tokens")).status, 200, mode);
+      assert.equal((await send("GET", "/v1/models")).status, 200, mode);
+      assert.deepEqual(frontier.seen.map((s) => s.path), ["/v1/messages"], mode);
+      assert.deepEqual(local.seen.map((s) => s.path), ["/v1/messages/count_tokens", "/v1/models"], mode);
+    });
+  }
+});
+
+test("keep (ungoverned): a Responses API call still passes through, without the client's credentials and unrecorded", async () => {
+  await withModelPath({}, async ({ post, local, requests }) => {
+    assert.equal((await post({ model: "gpt-5", input: "hi" }, CLIENT_CREDENTIALS, "/v1/responses")).status, 200);
+    assert.deepEqual(local.seen.map((s) => s.path), ["/v1/responses"]);
+    assert.equal(local.seen[0].headers.authorization, undefined);
+    assert.deepEqual(requests(), []);
+  });
 });
 
 test("FRONTIER_AUTH_HEADER names the gateway's credential; the client's copy of it and its others stay behind", async () => {

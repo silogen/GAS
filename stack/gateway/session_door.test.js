@@ -118,8 +118,30 @@ test("the first caller owns the session; the same uid gets it again; another uid
     assert.deepEqual(refused, [{ reason: "session_belongs_to_another_user", peer_uid: 1002, peer_pid: 5151, peer_user: "bob" }]);
     assert.equal(identity.uid, 1001);
     r = await ask(false);
-    assert.equal(r.body.started, true);
-    assert.deepEqual(r.body.you, { uid: 1002, user: "bob" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { started: true, you: { uid: 1002, user: "bob" } }, "another uid sees that it started, not whose it is");
+  });
+});
+
+test("once started, only the uid that started the session reads its state", async () => {
+  await withDoor(async ({ kernel, ask }) => {
+    kernel.set({ uid: 1001, gid: 1001, pid: 4242 });
+    assert.equal((await ask(true)).status, 200);
+
+    let r = await ask(false);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, {
+      started: true, session: "s-door", user: "alice", uid: 1001, user_source: "kernel", lease_id: null, campaign_id: null,
+      you: { uid: 1001, user: "alice" },
+    });
+
+    kernel.set({ uid: 0, gid: 0, pid: 1 });
+    r = await ask(false);
+    assert.deepEqual(r.body, { started: true, you: { uid: 0, user: "root" } });
+
+    kernel.set(null);
+    r = await ask(false);
+    assert.deepEqual(r.body, { started: true, you: { uid: null, user: null } });
   });
 });
 

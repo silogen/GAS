@@ -1941,7 +1941,8 @@ export function createUnifiedGateway({
         "Each call runs in this work's workspace, its current directory, which is not the harness's own " +
         "working directory and moves with each turn: give paths relative to the current directory. " +
         "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
-        "`git push` of this work, and runs in a turn that can write, not in the turn that pushes. " +
+        "`git push` of this work, which changes only those paths on the branch, and runs in a turn " +
+        "that can write, not in the turn that pushes. " +
         `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
       {
         command: z.string(),
