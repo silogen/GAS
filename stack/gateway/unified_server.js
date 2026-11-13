@@ -82,7 +82,7 @@ import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
-import { describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
+import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
@@ -1187,7 +1187,10 @@ export function createUnifiedGateway({
   async function recordTurn(_session, turn, cls) {
     turnState.set(identity.session, turn, cls);
     currentTurn = turn;
-    log(`turn ${turn}: classified ${cls.envelope} (${cls.category || "?"})`);
+    // A timed-out classification narrows this turn to ReadOnly without a hold;
+    // the developer and the model are told why (run_handler describeClassification).
+    identity.classification = cls.timed_out ? { turn } : null;
+    log(`turn ${turn}: classified ${cls.envelope} (${cls.category || (cls.timed_out ? "timed out" : "?")})`);
     await ensureSession();
     await awaitChecks();
     mintTurnIfNeeded(turn);
@@ -1251,6 +1254,7 @@ export function createUnifiedGateway({
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
       hold: holdView,
+      classification: () => (identity.classification ? describeClassification(identity.classification) : null),
       signinRequired: () => outside.signinRequired().map((server) => ({ server, command: signinCommandFor(server, env) })),
     });
   }
@@ -1982,6 +1986,7 @@ export function createUnifiedGateway({
           held: identity.held
             ? { ...identity.held, since: new Date(Math.floor(identity.held.since) * 1000).toISOString(), note: describeHold(identity.held) }
             : null,
+          classification: identity.classification ? describeClassification(identity.classification) : null,
           catalog: catalogSessionView(
             identity.catalogAdmit,
             (id) => sink.leases?.()?.get?.(id) ?? null,

@@ -295,6 +295,7 @@ export function sessionDoorFromEnv(env = process.env) {
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
  *   hold?: () => object|null, // the current turn's hold, for `held`
+ *   classification?: () => string|null, // a timed-out classification, for `classification`
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -312,6 +313,7 @@ export function createSessionDoor({
   record = () => {},
   signinRequired = () => [],
   hold = () => null,
+  classification = () => null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -340,6 +342,7 @@ export function createSessionDoor({
   function sessionView() {
     const signin = signinRequired();
     const held = hold();
+    const note = classification();
     return {
       session: identity.session,
       user: identity.user,
@@ -350,6 +353,7 @@ export function createSessionDoor({
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
       ...(signin.length ? { signin_required: signin } : {}),
       ...(held ? { held } : {}),
+      ...(note ? { classification: note } : {}),
     };
   }
 

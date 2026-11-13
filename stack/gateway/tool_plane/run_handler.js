@@ -129,6 +129,13 @@ export function describeHold(held) {
   return `${asked}, ${why ?? `and the approval did not widen it (${held.state})`}: the turn stays ReadOnly`;
 }
 
+/** The current turn's classification timed out, so it runs ReadOnly without a
+ *  hold (identity.classification). Null when the classifier answered. */
+export function describeClassification(classification) {
+  if (!classification) return null;
+  return `turn ${classification.turn}: classification did not answer in time, so this turn is ReadOnly`;
+}
+
 const DENIED = /permission denied|read-only file system|operation not permitted/i;
 
 /** Did this call fail, or was it refused, for want of its lease's power (a
@@ -207,14 +214,14 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
   return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
 }
 
-function failedRunText(text, result, { envelope, taint, held }, outside = []) {
+function failedRunText(text, result, { envelope, taint, held, classification = null }, outside = []) {
   if (result?.code === 0) return text;
   const where = outside.length
     ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
       "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
     : "";
   if (!envelope) return `${text}${where}`;
-  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}]${where}`;
+  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}${held ? `; ${held}` : ""}${classification ? `; ${classification}` : ""}]${where}`;
 }
 
 // The same inside the sandbox as outside it, so naming one is no host path.
@@ -373,6 +380,7 @@ export async function handleRun({
     envelope: identity.lineage?.lease_id ? normalizeEnvelope(lease?.envelope ?? identity.lineage.envelope) : null,
     taint: describeTaint(identity.taint),
     held: describeHold(identity.held),
+    classification: describeClassification(identity.classification),
   });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;
