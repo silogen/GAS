@@ -547,8 +547,10 @@ export class SessionSandboxExecutor {
     const inbox = treeFingerprint(join(this.stateRoot, dir, "inbox"));
     const seen = this.leases.get(leaseId);
     if (!seen && this.unsynced.has(leaseId)) {
-      this.unsynced.delete(leaseId);
+      // Until the inbox is in, the lease stays unsynced, so a failure here
+      // neither loses track of its sandbox copy nor lets close() destroy it.
       await sandbox.importPath(`${dir}/inbox`);
+      this.unsynced.delete(leaseId);
       this.leases.set(leaseId, { dir, inboxSeen: inbox });
     } else if (!seen) {
       const heldBefore = this.#held(leaseId);
@@ -669,9 +671,14 @@ export class SessionSandboxExecutor {
 
   /** Before another lease copies this lease's directory: releases it with
    *  sync-back if this sandbox ran it. `current` is false when the sandbox
-   *  holds work of the lease that did not reach the host. */
-  settle(leaseId, { reason = "turn_end" } = {}) {
+   *  holds work of the lease that did not reach the host. With `keep`, a
+   *  lease the sandbox runs is synced back but not released: it may run on. */
+  settle(leaseId, { reason = "turn_end", keep = false } = {}) {
     return this.#serial(async () => {
+      if (this.leases.has(leaseId) && keep) {
+        const synced = await this.#syncLease(leaseId);
+        return synced.ok ? { current: true, inSandbox: true } : { current: false, inSandbox: true, error: synced.reason };
+      }
       if (this.leases.has(leaseId)) {
         const { synced, error } = await this.#releaseLease(leaseId, reason);
         return synced ? { current: true, inSandbox: true } : { current: false, inSandbox: true, error };

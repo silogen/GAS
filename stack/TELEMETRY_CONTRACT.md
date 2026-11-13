@@ -737,9 +737,10 @@ when a source was named), `sync_error` when the source could not be synced
 first, `head_before` (the work's head as this seed found it, null before the
 first) and `head_advanced` (whether the head now names this lease). Lineage
 fields of the acting lease. Never content. A source that did not sync
-(`source_not_synced`), whose sandbox is gone before it did
-(`source_lost`, `sync_error` `sandbox_lost`), whose host AXIS commands
-outlived its retirement (`source_busy`) or that could not be copied, or
+(`source_not_synced`), whose sandbox is gone before it did, also when the
+gateway was restarted on host AXIS (`source_lost`, `sync_error`
+`sandbox_lost`), whose host AXIS calls or commands still run
+(`source_busy`) or that could not be copied, or
 whose seed failed (`copy_failed`, with `sync_error` the failure) stays the
 work's head, so the next turn's lease is seeded
 from it again, and the calls of this lease are blocked

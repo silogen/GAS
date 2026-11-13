@@ -281,6 +281,29 @@ test("hostLeaseSettler: a lease whose commands outlived its release is source_bu
   assert.deepEqual(await hostLeaseSettler(() => null).settle("L1"), { current: true, inSandbox: false });
 });
 
+test("hostLeaseSettler without a cgroup: a running call is source_busy, a cut call's leftover is waited for", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const calls = new HostLeaseCalls({ graceMs: 30 });
+    const settler = hostLeaseSettler(() => null, () => calls);
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: tmp, run });
+    let release;
+    const running = call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return new Promise((resolve) => (release = resolve));
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(await settler.settle("L1"), { current: false, inSandbox: false, error: "source_busy" });
+
+    release({ code: 124 });
+    await running;
+    calls.end("L1");
+    const started = Date.now();
+    assert.deepEqual(await settler.settle("L1"), { current: true, inSandbox: false });
+    assert.ok(Date.now() - started >= 25, "the cut call's command had its grace before the copy");
+    assert.equal(existsSync(tmp), false);
+  }));
+
 test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets none or they are off", () =>
   withDir((dir) => {
     assert.deepEqual(leaseLimitsFor({ AXIS_POLICY_DIR: dir }, "ReadOnly"), { values: null, refused: null });

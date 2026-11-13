@@ -487,6 +487,35 @@ test("a released lease whose sync failed keeps its sandbox copy and is retried b
   assert.equal(only(calls, "destroy").length, 1);
 });
 
+test("an unsynced lease whose inbox import fails stays unsynced, and close keeps its sandbox", async () => {
+  const root = stateRoot();
+  const { ex, calls } = executor(root);
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  const sandbox = await ex.ready;
+  const realSync = sandbox.syncBack;
+  const realImport = sandbox.importPath;
+  sandbox.syncBack = async () => {
+    throw new SandboxError("unavailable", "helper busy");
+  };
+  await ex.release("L2", { reason: "lease_revoked" });
+  sandbox.importPath = async () => {
+    throw new SandboxError("timeout", "import timed out");
+  };
+  const refused = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.notEqual(refused.code, 0);
+  assert.deepEqual([...ex.unsynced.keys()], ["L2"]);
+
+  sandbox.importPath = realImport;
+  const again = await ex.exec({ command: "true", workspace: w2, lease: L2, env: {} });
+  assert.equal(again.code, 0);
+  assert.deepEqual(only(calls, "import").map((c) => c[2]), ["L2", "L2/inbox"], "the sandbox copy is kept, not re-imported");
+  await ex.release("L2", { reason: "lease_revoked" });
+  await ex.close();
+  assert.equal(only(calls, "destroy").length, 0, "a lease that never synced keeps the sandbox");
+  sandbox.syncBack = realSync;
+});
+
 test("settle syncs back and releases a lease the sandbox ran; a lease it never ran is the host's", async () => {
   const root = stateRoot();
   const { ex, calls, released } = executor(root);

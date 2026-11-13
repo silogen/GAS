@@ -284,14 +284,19 @@ export function runHostLeaseCall({ calls, leaseCgroups, leaseId, values, tmpdir,
 
 /**
  * The workspace seeder's `executor` where calls run on host AXIS, whose lease
- * directories are the host's: a lease is current once its commands ended
- * (`cgroups()`'s LeaseCgroups; always without one). Its commands are never
+ * directories are the host's: a lease is current once no call of it runs
+ * (`calls()`'s HostLeaseCalls, after a cut call's leftover is cleared) and
+ * its commands ended (`cgroups()`'s LeaseCgroups). Its commands are never
  * ended here: a retired lease's were when it was retired. A lease whose
- * commands outlived that is source_busy, not copied.
+ * calls or commands outlived that is source_busy, not copied. Without a
+ * cgroup, a command a call that returned left running is not seen.
  */
-export function hostLeaseSettler(cgroups) {
+export function hostLeaseSettler(cgroups, calls = () => null) {
   return {
     async settle(leaseId) {
+      const hostCalls = calls();
+      await hostCalls?.cleared(leaseId);
+      if (hostCalls?.running(leaseId)) return { current: false, inSandbox: false, error: "source_busy" };
       const leaseCgroups = cgroups();
       if (!leaseCgroups) return { current: true, inSandbox: false };
       if (!(await leaseCgroups.quiet(leaseId))) return { current: false, inSandbox: false, error: "source_busy" };

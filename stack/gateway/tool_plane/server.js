@@ -146,7 +146,7 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
 const seeder = createWorkspaceSeeder({
   sink,
   stateRoot,
-  executor: sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups),
+  executor: sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups, () => hostCalls),
   record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
   log,
   headKey: identity.presentedLeaseId,

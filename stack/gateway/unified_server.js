@@ -182,7 +182,9 @@ function approvedDecisions(decisions) {
  * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
  * user the kernel named for the delegating session, and that session) starts
  * a subagent's gateway as that user, so it acts as the uid its lease names;
- * it is never read from env.
+ * it is never read from env. `settleParent` (a subagent's gateway: settles
+ * the delegating turn's lease, AXIS_PARENT_LEASE_ID, in the delegating
+ * session's sandbox, which alone knows what that lease left there).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -193,6 +195,7 @@ export function createUnifiedGateway({
   sessionDoor = {},
   inheritedTaint = null,
   kernelUser = null,
+  settleParent = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -351,10 +354,15 @@ export function createUnifiedGateway({
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
   // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).
+  const ownSettler = sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups, () => hostCalls);
+  const parentLeaseId = String(env.AXIS_PARENT_LEASE_ID || "").trim() || null;
   const seeder = createWorkspaceSeeder({
     sink,
     stateRoot,
-    executor: sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups),
+    executor:
+      settleParent && parentLeaseId
+        ? { settle: (id, opts) => (id === parentLeaseId ? settleParent(id) : ownSettler.settle(id, opts)) }
+        : ownSettler,
     record: (who, seed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
     log,
@@ -1590,6 +1598,7 @@ export function createUnifiedGateway({
         createSandbox,
         approvals: null,
         leaseCgroups: subagentCgroups(),
+        settleParent: sandboxing.executor ? (id) => sandboxing.executor.settle(id, { keep: true }) : null,
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
         kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });

@@ -154,6 +154,11 @@ export class HostLeaseCalls {
     }
   }
 
+  /** Whether a call of `leaseId` is running. */
+  running(leaseId) {
+    return this.#running.has(leaseId);
+  }
+
   /** Settles once a pending removal of `leaseId`'s `.axis-tmp` is done. */
   cleared(leaseId) {
     return this.#clearing.get(leaseId) ?? Promise.resolve();
