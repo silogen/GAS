@@ -208,7 +208,7 @@ export async function startFakeDefenseClaw({
       const agentGateway = req.url === "/api/v1/agent-gateway/hook";
       const hook = req.url === "/api/v1/claude-code/hook" || agentGateway;
       if ((req.url !== "/api/v1/inspect/tool" && !hook) || req.method !== "POST") return send(404, { error: "not found" });
-      if (hanging) return; // never answer
+      if (hanging === true) return; // never answer
       // On the hook socket the kernel names the caller; a token means nothing there.
       if (!socketPath && req.headers.authorization !== `Bearer ${token}`) return send(401, { error: "unauthorized" });
       if (!req.headers["x-defenseclaw-client"]) return send(403, { error: "missing X-DefenseClaw-Client" });
@@ -221,6 +221,7 @@ export async function startFakeDefenseClaw({
       }
       const record = { url: req.url, body: parsed, headers: req.headers };
       requests.push(record);
+      if (hook && hanging && parsed?.hook_event_name === hanging) return;
       if (agentGateway) {
         const broken = agentGatewayContractError(parsed);
         if (broken) return send(400, { error: `agent-gateway event refused: ${broken}`, code: broken });
@@ -306,8 +307,9 @@ export async function startFakeDefenseClaw({
     failWith: (status) => {
       failure = status;
     },
-    hang: () => {
-      hanging = true;
+    /** Stop answering: every request, or only hook events named `event`. */
+    hang: (event = null) => {
+      hanging = event ?? true;
     },
     /** Hook requests by event name, in arrival order. */
     hookEvents: () =>
