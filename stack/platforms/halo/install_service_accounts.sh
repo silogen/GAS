@@ -10,6 +10,7 @@
 #
 #   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
 #     --desk-user <user> --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+#     --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
@@ -54,6 +55,15 @@
 # desk user nor the gateway's account can read the key or the proxy's memory,
 # and only gas can ask it for tickets. Without an App there is no publish.
 #
+# The broker and the gateway trust the catalog and the policies only as a
+# signed authority manifest names them (shared/authority_manifest.js), and the
+# broker, always production, mints nothing without one. --authority-manifest is
+# the manifest, with its .sig beside it, and --authority-anchors the keys that
+# may sign it; scripts/sign_authority_manifest.mjs makes both, over the catalog
+# and the policies as this install will have them. The installer checks the
+# signature before anything changes, and a re-run without the two keeps the
+# installed pair; --env cannot set GAS_AUTHORITY_MANIFEST or GAS_AUTHORITY_ANCHORS.
+#
 # --mcp-servers is the GAS_MCP_SERVERS list (gateway/outside_mcp.js), kept as
 # /etc/gas/mcp-servers.json for the gateway and the credential proxy alike; a
 # re-run keeps it, and --mcp-servers none removes it. An
@@ -71,7 +81,9 @@
 #                       in --ledger-key is removed), mcp-token (root:gas-users, 0640),
 #                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
 #                       the --github-app-key file is removed), credential-proxy.env,
-#                       catalog.json and its pin, mcp-servers.json
+#                       catalog.json and its pin, mcp-servers.json; authority/ and trust/
+#                       (root, 0755): authority.manifest.json and its .sig, and
+#                       authority-anchors.json (root, 0644)
 #   /var/lib/gas-broker gas-broker, 0700: the ledger; only the broker writes it
 #   /var/lib/gas        gas, 0700: the gateway's wallet and state tree
 #   /var/lib/gas-sandbox gas-sandbox, 0700: the microVMs' disks and the snapshot template
@@ -133,13 +145,13 @@ uninstall(){
   systemctl daemon-reload
   rm -rf "$OPT"
   echo "removed the gas-gateway, gas-cred, gas-policy, gas-sandbox and gas-broker units and $OPT"
-  echo "kept: $ETC (with the App key), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
+  echo "kept: $ETC (with the App key and the authority manifest), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
 TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970 PROFILE=production
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
-HARNESS=""
+HARNESS="" MANIFEST_SRC="" ANCHORS_SRC=""
 APPROVERS=() EXTRA_ENV=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -166,6 +178,8 @@ while [ $# -gt 0 ]; do
     --catalog) CATALOG="$2"; shift 2 ;;
     --cred-port) CRED_PORT="$2"; shift 2 ;;
     --mcp-servers) SERVERS_FILE="$2"; shift 2 ;;
+    --authority-manifest) MANIFEST_SRC="$2"; shift 2 ;;
+    --authority-anchors) ANCHORS_SRC="$2"; shift 2 ;;
     *) die "unknown option $1 (see the header of $0)" ;;
   esac
 done
@@ -236,6 +250,25 @@ else
 fi
 CRED_PORT="${CRED_PORT:-$(saved CREDENTIAL_PROXY_PORT)}"
 CRED_PORT="${CRED_PORT:-13410}"
+# The broker, always production, mints only under a signed authority manifest,
+# and the gateway trusts the catalog and the policies only as it names them. A
+# re-run without the options keeps the installed pair.
+AUTHORITY_MANIFEST="$ETC/authority/authority.manifest.json"
+AUTHORITY_ANCHORS="$ETC/trust/authority-anchors.json"
+if [ -n "$MANIFEST_SRC$ANCHORS_SRC" ]; then
+  [ -n "$MANIFEST_SRC" ] && [ -n "$ANCHORS_SRC" ] || die "--authority-manifest and --authority-anchors go together"
+elif [ -s "$AUTHORITY_MANIFEST" ] && [ -s "$AUTHORITY_ANCHORS" ]; then
+  MANIFEST_SRC="$AUTHORITY_MANIFEST" ANCHORS_SRC="$AUTHORITY_ANCHORS"
+else
+  die "--authority-manifest <manifest.json> (its .sig beside it) and --authority-anchors <anchors.json> are required: the broker mints only under a signed authority manifest (scripts/sign_authority_manifest.mjs)"
+fi
+[ -s "$MANIFEST_SRC" ] && [ -s "$MANIFEST_SRC.sig" ] || die "no signed manifest at $MANIFEST_SRC (and $MANIFEST_SRC.sig)"
+[ -s "$ANCHORS_SRC" ] || die "no trust anchors at $ANCHORS_SRC"
+"$NODE" --input-type=module -e "
+  import { loadAuthority } from '$STACK/shared/authority_manifest.js';
+  const a = loadAuthority({ GAS_AUTHORITY_MANIFEST: process.argv[1], GAS_AUTHORITY_ANCHORS: process.argv[2] });
+  if (!a.ok) { console.error(a.error || a.reason); process.exit(1); }" "$MANIFEST_SRC" "$ANCHORS_SRC" \
+  || die "$MANIFEST_SRC is not a manifest $ANCHORS_SRC verifies"
 if [ -n "$CATALOG" ]; then
   [ -s "$CATALOG" ] || die "no catalog at $CATALOG"
   "$NODE" --input-type=module -e "import { loadCatalogFile } from '$STACK/shared/catalog.js'; loadCatalogFile(process.argv[1]);" "$CATALOG" \
@@ -311,6 +344,7 @@ gid_of(){ getent group "$1" | cut -d: -f3; }
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   case "${kv%%=*}" in
     GAS_PROFILE) chooser="--profile production|dev" ;;
+    GAS_AUTHORITY_*) chooser="--authority-manifest and --authority-anchors" ;;
     *) chooser="--harness host|vm" ;;
   esac
   reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use $chooser"
@@ -339,7 +373,12 @@ if [ "$PROFILE" = production ]; then
   : > "$check/defenseclaw.token"
   servers_check=""
   if [ -n "$servers_src" ]; then servers_check="$check/mcp-servers.json"; cp "$servers_src" "$servers_check"; fi
-  gateway_env "$catalog_check" "$check/defenseclaw.token" "$servers_check" > "$check/gateway.env"
+  # Root's copies in root's folder, as the anchors will be once installed.
+  cp "$MANIFEST_SRC" "$check/authority.manifest.json"; cp "$MANIFEST_SRC.sig" "$check/authority.manifest.json.sig"
+  cp "$ANCHORS_SRC" "$check/authority-anchors.json"
+  chmod 0644 "$check/authority.manifest.json" "$check/authority.manifest.json.sig" "$check/authority-anchors.json"
+  AUTHORITY_MANIFEST="$check/authority.manifest.json" AUTHORITY_ANCHORS="$check/authority-anchors.json" \
+    gateway_env "$catalog_check" "$check/defenseclaw.token" "$servers_check" > "$check/gateway.env"
   if ! reasons="$("$NODE" "$STACK/scripts/production_env_check.mjs" "$check/gateway.env")"; then
     rm -rf "$check"
     die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev"
@@ -442,6 +481,17 @@ else
   fi
 fi
 [ "$(realpath "$WITNESS_PUB")" = "$ETC/witness-key.pub.pem" ] || install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
+# Root's alone, in folders only root can change: production refuses anchors
+# anyone else could have written (shared/authority_manifest.js).
+install -d -o root -g root -m 0755 "$ETC/authority" "$ETC/trust"
+if [ "$(realpath "$MANIFEST_SRC")" != "$AUTHORITY_MANIFEST" ]; then
+  install -o root -g root -m 0644 "$MANIFEST_SRC.sig" "$AUTHORITY_MANIFEST.sig.new"
+  install -o root -g root -m 0644 "$MANIFEST_SRC" "$AUTHORITY_MANIFEST.new"
+  mv "$AUTHORITY_MANIFEST.sig.new" "$AUTHORITY_MANIFEST.sig"; mv "$AUTHORITY_MANIFEST.new" "$AUTHORITY_MANIFEST"
+fi
+[ "$(realpath "$ANCHORS_SRC")" = "$AUTHORITY_ANCHORS" ] || install -o root -g root -m 0644 "$ANCHORS_SRC" "$AUTHORITY_ANCHORS"
+chown root:root "$AUTHORITY_MANIFEST" "$AUTHORITY_MANIFEST.sig" "$AUTHORITY_ANCHORS"
+chmod 0644 "$AUTHORITY_MANIFEST" "$AUTHORITY_MANIFEST.sig" "$AUTHORITY_ANCHORS"
 token(){ [ -s "$1" ] || (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$1"); }
 token "$ETC/mcp-token"; chown root:gas-users "$ETC/mcp-token"; chmod 0640 "$ETC/mcp-token"
 if [ "$NO_DC" = 0 ]; then token "$ETC/defenseclaw.token"; chown gas:gas "$ETC/defenseclaw.token"; chmod 0600 "$ETC/defenseclaw.token"; fi
