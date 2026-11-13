@@ -763,8 +763,10 @@ the name `gas-approve` sends. `approval` carries:
   door's user or `gateway_account` for the gateway's own account without a
   door), and `taint` (the session's taint summary, §3.5), `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
-  (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
-  `ran`, or a `block_reason`), `approver`, `approver_uid` and
+  (`approved` \| `denied` \| `expired`, or `unavailable` when the approver
+  could not be reached or refused the request, `reason` saying why),
+  `outcome` (`stale`, `mint_failed`, `ran`, or a `block_reason`),
+  `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
   the approved call's `command.seq`.
@@ -772,7 +774,10 @@ the name `gas-approve` sends. `approval` carries:
   `revoked` (the lease ids retired), `sandbox_killed`.
 
 A refused approve leaves the request waiting and is in the approver's own log
-(`refused`, with the approver's uid and the reason), not in these rows.
+(`refused`, with the approver's uid and the reason), not in these rows. A held
+command longer than the approver lists whole (4,096 characters) is refused
+before it waits: the approver's log has `refused` with `command_too_long`, and
+the decided row has `unavailable` and the command stays blocked.
 
 The approver sees the redacted command; these rows never carry it. A held
 page's row carries the redacted URL, not the URL the approver is shown.

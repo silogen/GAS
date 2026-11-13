@@ -17,10 +17,14 @@
 // of the approvers group can open it. On Linux the approver service takes the
 // approver from the kernel, not from the name sent here, and refuses an
 // approve from the session that asked; on Windows it records this name.
+//
+// A held command is listed whole. One holding a control or invisible
+// character is listed quoted, with those characters escaped (show.js).
 
 import { userInfo } from "node:os";
 
 import { requestOnce } from "./protocol.js";
+import { hasUnshown, shown } from "./show.js";
 
 const socketPath = process.env.APPROVER_ADMIN_SOCKET || "/run/gas-approver/admin.sock";
 const [cmd, arg, ...rest] = process.argv.slice(2);
@@ -51,9 +55,9 @@ function printTaint(t, id) {
   if (!t) return;
   const rules = t.rule_ids?.length ? ` [${t.rule_ids.join(",")}]` : "";
   const since = Number.isInteger(t.since_turn) ? ` since turn ${t.since_turn}` : "";
-  console.log(`    tainted${since}: ${t.reasons.join(", ")} from ${t.tools.join(", ") || "unknown tool"}${rules}`);
+  console.log(`    tainted${since}: ${t.reasons.join(", ")} from ${t.tools.map(shown).join(", ") || "unknown tool"}${rules}`);
   for (const e of t.evidence ?? []) {
-    console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
+    console.log(`      ${e.tool ? shown(e.tool) : "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
   }
   console.log(`    clear with: gas-approve approve ${id} --clear-taint "<why this content is safe>"`);
 }
@@ -80,7 +84,8 @@ try {
       if (p.kind === "command") {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : "policy";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} command [${rules}] waiting ${age(p.requested_at)}`);
-        console.log(`    $ ${p.command}`);
+        console.log(`    $ ${shown(p.command)}`);
+        if (hasUnshown(p.command)) console.log("    (quoted: it holds control or invisible characters, shown escaped)");
         printRequester(p.requester);
         printTaint(p.taint, p.approval_id);
         continue;
@@ -88,7 +93,7 @@ try {
       if (p.kind === "web_fetch") {
         const rules = p.rule_ids?.length ? p.rule_ids.join(",") : p.reason || "fetch";
         console.log(`${p.approval_id}  session=${p.session} turn=${p.turn} fetch [${rules}] waiting ${age(p.requested_at)}`);
-        console.log(`    ${p.url}`);
+        console.log(`    ${shown(p.url)}`);
         printTaint(p.taint, p.approval_id);
         continue;
       }

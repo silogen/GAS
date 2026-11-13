@@ -21,6 +21,8 @@
 // Gateway protocol (JSON lines):
 //   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
+//      command is the one that runs, redacted, and is listed whole: one
+//      longer than COMMAND_CHARS is refused (command_too_long), never cut.
 //   -> {op:"request", approval:{approval_id, kind:"web_fetch", session, turn, url, rule_ids, reason, lease_id}}
 //      url is the page that will leave, up to the fetch row's url_chars, with
 //      known credential shapes masked. The ledger keeps the redacted form.
@@ -51,6 +53,10 @@ import { readLines, send } from "./protocol.js";
 
 const ADMIN_OPS = new Set(["list", "approve", "deny", "stop"]);
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+// What the approver reads is what runs, so a held command is kept whole, and
+// one longer than a person can review is refused rather than shortened.
+export const COMMAND_CHARS = 4096;
 
 function str(v, max = 256) {
   return typeof v === "string" ? v.slice(0, max) : null;
@@ -211,6 +217,19 @@ export async function startApprover({
       return;
     }
     const kind = a.kind === "command" || a.kind === "web_fetch" ? a.kind : "turn";
+    if (kind === "command" && !(typeof a.command === "string" && a.command)) {
+      send(socket, { type: "error", approval_id: id, error: "a held command needs its command" });
+      return;
+    }
+    if (kind === "command" && a.command.length > COMMAND_CHARS) {
+      record({ type: "refused", approval_id: id, session: str(a.session), reason: "command_too_long", chars: a.command.length });
+      send(socket, {
+        type: "error",
+        approval_id: id,
+        error: `a held command is listed whole, and this one is longer than ${COMMAND_CHARS} characters (command_too_long)`,
+      });
+      return;
+    }
     const approval = {
       approval_id: id,
       kind,
@@ -224,7 +243,7 @@ export async function startApprover({
       taint: taintOf(a.taint),
       ...(kind === "command"
         ? {
-            command: str(a.command, 512),
+            command: a.command,
             rule_ids: strs(a.rule_ids),
             reason: str(a.reason, 200),
             lease_id: str(a.lease_id, 64),
