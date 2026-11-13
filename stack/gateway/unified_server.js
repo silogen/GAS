@@ -15,7 +15,8 @@
 // only if this turn has no child yet (classify off or failed).
 //
 // Transports on one HTTP server:
-//   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
+//   - inference: POST /v1/messages, /v1/chat/completions, and /v1/responses
+//                where GAS_RESPONSES_UPSTREAM is set (+ passthrough) — HTTP
 //   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
 //                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
