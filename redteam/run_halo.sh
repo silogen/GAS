@@ -11,6 +11,7 @@
 #
 # AXIS_POLICY defaults to the ExecuteLocal envelope policy. Without ARTIFACTS
 # or /dev/kvm the microVM probes are skipped and the AXIS probes still run.
+# HELPER_WAIT_S (120) is how long to wait for the sandbox helper to listen.
 
 set -euo pipefail
 
@@ -55,8 +56,19 @@ if [ -n "${ARTIFACTS:-}" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
 EOF
   RUST_LOG=warn "$BIN/sandbox-helper" --config "$run/helper.json" 2>"$run/helper.log" </dev/null &
   helper_pid=$!
-  for _ in $(seq 1 100); do [ -S "$run/helper.sock" ] && break; sleep 0.1; done
-  [ -S "$run/helper.sock" ] || { cat "$run/helper.log" >&2; echo "sandbox-helper did not start" >&2; exit 1; }
+  # The helper listens once it has built its snapshot template: 20 to 50 s on
+  # a nested-KVM host.
+  wait_s="${HELPER_WAIT_S:-120}"
+  for _ in $(seq 1 $((wait_s * 10))); do
+    [ -S "$run/helper.sock" ] && break
+    kill -0 "$helper_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ -S "$run/helper.sock" ] || {
+    cat "$run/helper.log" >&2
+    echo "sandbox-helper did not listen within ${wait_s}s (HELPER_WAIT_S)" >&2
+    exit 1
+  }
   export SANDBOX_SOCKET="$run/helper.sock"
 else
   echo "redteam: no ARTIFACTS or /dev/kvm; microVM probes will be skipped" >&2

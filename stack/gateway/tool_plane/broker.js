@@ -1065,10 +1065,10 @@ export function freezePublishExport(sink, command_id, paths) {
   return sink.freezePublishExport(command_id, paths);
 }
 
-export function campaignPublishExport(sink, campaign_id) {
-  if (sink?.brokerRemote) return sink.brokerRemote.campaignPublishExport(campaign_id);
+export function campaignPublishExport(sink, campaign_id, repo = "") {
+  if (sink?.brokerRemote) return sink.brokerRemote.campaignPublishExport(campaign_id, repo);
   if (typeof sink?.campaignPublishExport !== "function") {
     return { ok: false, reason: "no_ledger", writer_lease_id: null, manifest: [] };
   }
-  return sink.campaignPublishExport(campaign_id);
+  return sink.campaignPublishExport(campaign_id, repo);
 }

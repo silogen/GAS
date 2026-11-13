@@ -10,6 +10,13 @@
 # BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
 # CRED_PORT, PERSON, HARNESS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
 
+# The line gateway_env writes before the --env settings. A re-run keeps every
+# setting below it, and every line whose key the installer never writes.
+KEPT_MARK="# Kept across re-runs: the --env settings, and lines added below this one."
+
+# $1: an env file; $2: a key. Its value as systemd reads it (the last line).
+env_last(){ sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1; }
+
 # A --env setting the broker enforces from its own environment: it goes to
 # broker.env as well as gateway.env, or the broker would keep its default.
 broker_owned(){
@@ -102,10 +109,47 @@ gateway_env(){
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
   [ "${PERSON:-0}" = 0 ] || echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"
+  echo "$KEPT_MARK"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
     echo "$kv"
   done
+}
+
+# Every key gateway_env writes itself, in any configuration.
+installer_keys(){
+  (
+    # shellcheck disable=SC2034 # gateway_env reads them
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host
+    for NO_DC in 0 1; do gateway_env catalog token servers; done
+  ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
+}
+
+# $1: the gateway.env an earlier install wrote. The settings a re-run keeps,
+# one KEY=VALUE per key with its last value, as systemd reads it: every line
+# below KEPT_MARK, and every line whose key the installer does not write. A
+# file from before KEPT_MARK has its --env lines after the installer's own, so
+# there a key written twice keeps its last line, and a GAS_MCP_SERVERS other
+# than $ETC/mcp-servers.json was an --env line too.
+kept_env(){
+  [ -r "$1" ] || return 0
+  awk -v mark="$KEPT_MARK" -v owned="$(installer_keys | tr '\n' ' ')" -v servers="$ETC/mcp-servers.json" '
+    BEGIN { n = split(owned, o, " "); for (i = 1; i <= n; i++) own[o[i]] = 1 }
+    $0 == mark { below = 1; marked = 1; next }
+    /^[A-Za-z_][A-Za-z0-9_]*=/ {
+      k = substr($0, 1, index($0, "=") - 1)
+      if (!(k in seen)) keys[++count] = k
+      seen[k]++; last[k] = $0
+      if (below) mine[k] = 1
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        k = keys[i]
+        if (!(k in own) || (k in mine) \
+            || (!marked && seen[k] > 1) \
+            || (!marked && k == "GAS_MCP_SERVERS" && last[k] != k "=" servers)) print last[k]
+      }
+    }' "$1"
 }
 
 # The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):

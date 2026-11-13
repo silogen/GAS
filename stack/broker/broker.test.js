@@ -444,13 +444,41 @@ test("a fetch ticket needs a frozen export from a live writer; a push ticket a l
     commit_sha: sha,
   });
 
-  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "applied" }).ok, true);
+  // A stale push spends the grant and leaves its export for a retry.
+  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "stale" }).ok, true);
   assert.equal((await b.proxy({ op: "ticket.check", purpose: "push", command_id: pub.command_id })).error, "grant_spent");
+  assert.equal((await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).ok, true);
 
   retireLeaseCone(sink, writer.lease_id);
   assert.equal(
     (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
     "writer_lease_not_active",
+  );
+});
+
+test("a push that landed carried its export: the next fetch has none", async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const { root, writer, publisher, pub, paths } = publishSetup(sink, "s-landed");
+  assert.equal(
+    commitPublishGrant(sink, {
+      command_id: pub.command_id,
+      publish_lease_id: publisher.lease_id,
+      writer_lease_id: writer.lease_id,
+      repo: "amd/foo",
+      remote: "origin",
+      ref: "main",
+      approval: "approved",
+      manifest: paths,
+      commit_sha: "c".repeat(40),
+      precondition: "0".repeat(40),
+    }).ok,
+    true,
+  );
+  assert.equal(consumePublishGrant(sink, pub.command_id, { status: "applied" }).ok, true);
+  assert.equal(
+    (await b.proxy({ op: "ticket.check", purpose: "fetch", command_id: pub.command_id, campaign_id: root })).error,
+    "no_export",
   );
 });
 

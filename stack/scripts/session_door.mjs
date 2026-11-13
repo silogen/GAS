@@ -10,6 +10,8 @@
 //   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--interactive] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
 //
+// show prints the session's state only to the account that started it; anyone
+// else learns only that it started.
 // --new-work starts new work even beside live work of yours in the ledger
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on

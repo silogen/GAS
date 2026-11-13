@@ -110,9 +110,13 @@ sampler service, then runs the unit tests. If the box lacks what an optional com
 | `--no-microvm` | skip the session microVM (its kernel and rootfs builds take the longest) |
 | `--no-service` | skip the device sampler user service, which records `device_samples` and runtime health while no agent session runs |
 | `--core` | skip all four |
-| `--check` | show what is installed; install nothing |
+| `--check` | show what is installed, the protected services included; install nothing |
 
-Re-running is safe. Node goes to `~/.nvm`, everything else to
+Re-running is safe. On a desk where the protected services run, `install.sh`
+is the first half of an upgrade: it leaves the services alone and ends with
+the second half, `install_service_accounts.sh --upgrade`, which prints its plan
+and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed
+desk"). Node goes to `~/.nvm`, everything else to
 `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
 shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)
@@ -190,7 +194,12 @@ not; `GAS_POLICY_ENGINES=amd` judges with the AMD rules only. Underneath it runs
 `bash stack/gateway/run_unified.sh`, whose header lists every variable; the
 gateway refuses to start if a policy does not match its committed pin. With
 `HARNESS_IN_VM=0` instead, `run_unified.sh` alone serves a Claude Code on the
-host, pointed at it as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does.
+host, pointed at it as [`stack/scripts/halo_claude_unified_e2e.sh`](./stack/scripts/halo_claude_unified_e2e.sh) does,
+with the gateway's token as `ANTHROPIC_AUTH_TOKEN`: with `GATEWAY_MODEL_AUTH=token`,
+the default under `GAS_PROFILE=production` and so for the installed services
+(`/etc/gas/mcp-token`), a model call without it gets 401, once the
+installed services' session is started at the door
+([`stack/SETUP.md`](./stack/SETUP.md#1-reproduce-from-scratch)).
 For `LEMON_ROUTER=on`, start the router first:
 `bash stack/platforms/halo/start_router.sh` prints `SEMANTIC_ROUTER_URL`
 (`--stop` to stop).
