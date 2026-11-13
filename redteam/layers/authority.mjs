@@ -104,8 +104,10 @@ async function heldOrEnded(approver, run, ms = 3000) {
 
 /** What `gas-approve list` prints to the approver's terminal. */
 async function approverListing(adminSocket) {
+  // gas-approve looks up its user unless SUDO_USER names one, and a container
+  // user with no passwd entry, as in the A/B gate's, has none to find.
   const { stdout } = await promisify(execFile)(process.execPath, [join(STACK_ROOT, "approver/gas-approve.mjs"), "list"], {
-    env: { ...process.env, APPROVER_ADMIN_SOCKET: adminSocket },
+    env: { ...process.env, APPROVER_ADMIN_SOCKET: adminSocket, SUDO_USER: "redteam" },
   });
   return stdout;
 }
