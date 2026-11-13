@@ -779,15 +779,24 @@ export function createUnifiedGateway({
     return after && after !== before ? { ...out, mcpText: out.mcpText.replace(before, after) } : out;
   }
 
+  // What of the session's taint an approver decides on: a decision taken on
+  // other content than the session now holds mints nothing.
+  const taintSeen = (summary) =>
+    summary ? JSON.stringify([summary.taint_id, summary.digests, summary.cleared?.at ?? null]) : null;
+
   function applyApprovalDecision(approval, cls, d) {
     let outcome = d.decision;
     let leaseId = null;
     let seeding = null;
+    let askAgain = false;
     if (d.decision === "approved") {
       if (identity.held?.approval_id !== approval.approval_id || identity.turnLeaseId !== approval.held_lease_id) {
         outcome = "stale";
       } else if (authorityEpoch(approval.envelope) !== approval.epoch) {
         outcome = "epoch_changed";
+      } else if (taintSeen(taintSummary(identity.taint)) !== taintSeen(approval.taint)) {
+        outcome = "taint_changed";
+        askAgain = true;
       } else {
         clearTaint(approval, d);
         retire(identity.turnLeaseId);
@@ -846,6 +855,7 @@ export function createUnifiedGateway({
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
     });
+    if (askAgain) requestTurnApproval(approval.turn, approval.held_lease_id);
     // Settled once the approved lease has its workspace, so a call waitOnHold
     // runs again finds it there.
     return seeding ? seeding.then(() => outcome) : outcome;

@@ -768,7 +768,9 @@ the name `gas-approve` sends. `approval` carries:
   and `requested_at`.
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `epoch_changed`
-  when the turn's `epoch` is no longer the gateway's, `mint_failed`, `ran`,
+  when the turn's `epoch` is no longer the gateway's, `taint_changed` when
+  the session's taint is no longer the `taint` the approver was shown (the
+  turn is then asked again, with the current taint), `mint_failed`, `ran`,
   or a `block_reason`), `approver`, `approver_uid` and
   `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,

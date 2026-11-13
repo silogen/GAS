@@ -278,6 +278,35 @@ test("the approver gets the narrowed turn again with the taint, and can still gr
   );
 });
 
+test("an approval given on a taint the session no longer has mints nothing, and the turn is asked again with the current taint", async () => {
+  await withGateway(
+    async ({ gw, post, approver, admin, rows }) => {
+      await post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [first] = (await admin({ op: "list" })).pending;
+      assert.equal(first.taint, null);
+
+      await post(conversation(FIX, [{ id: "toolu_1", tool: "mcp__axis__run", text: POISON }]));
+      assert.equal(approver.pending.size, 1, "the taint narrows the held turn without a second request");
+      await admin({ op: "approve", approval_id: first.approval_id });
+      await waitFor(() => approver.pending.size === 1 && !approver.pending.has(first.approval_id));
+      assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
+      const decided = rows("axis.approval.decided").at(-1).approval;
+      assert.deepEqual([decided.approval_id, decided.outcome, decided.lease_id], [first.approval_id, "taint_changed", null]);
+
+      const [again] = (await admin({ op: "list" })).pending;
+      assert.equal(again.turn, first.turn);
+      assert.deepEqual([again.taint.reasons, again.taint.rule_ids], [["consult_veto"], ["TRUST-IGNORE-PREVIOUS"]]);
+      await admin({ op: "approve", approval_id: again.approval_id });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal(rows("axis.approval.decided").at(-1).approval.outcome, "approved");
+      assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
+    },
+    { approver: true },
+  );
+});
+
 test("a result that arrives with a new turn (the gateway restarted mid-session) taints before that turn is minted", async () => {
   await withGateway(
     async ({ gw, post, rows }) => {
