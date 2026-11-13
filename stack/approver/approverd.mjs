@@ -11,7 +11,13 @@
 //   APPROVER_LOG             /var/log/gas-approver/decisions.jsonl
 //   APPROVER_GATEWAY_GID     group of the gateway socket (the gateway's group)
 //   APPROVER_ADMIN_GID       group of the admin socket (approvers; never the gateway user)
-//   GATEWAY_UID              refuse to start under this uid
+//   APPROVER_REQUESTER_SOCKET  /run/gas-approver/requester.sock: the developer answers
+//                            their session's questions and decides its plans (gas-ask);
+//                            unset, there is none. Linux only: the kernel names who asks
+//   APPROVER_REQUESTER_GID   group of the requester socket (the session door's)
+//   APPROVER_SELF_APPROVE    off (default), ExecuteLocal or WriteCapable: the most a
+//                            developer may approve for their own session's plan
+//   GATEWAY_UID              refuse to start under this uid, and never a requester
 //   GAS_PEERCRED_BIN         the helper that reads an admin connection's uid from the
 //                            kernel; without it, one is built in a private directory
 //
@@ -25,7 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
-import { startApprover } from "./server.js";
+import { SELF_APPROVE, startApprover } from "./server.js";
 
 const env = process.env;
 const gid = (v) => (String(v ?? "").trim() === "" ? null : Number(v));
@@ -48,12 +54,27 @@ if (process.platform === "linux") {
   readPeer = (socket) => readPeerCred(socket, bin);
 }
 
+const requesterSocket = String(env.APPROVER_REQUESTER_SOCKET || "").trim() || null;
+if (requesterSocket && !readPeer) {
+  console.error("[approver] FAIL: APPROVER_REQUESTER_SOCKET needs the kernel to name who asks, which only Linux does here");
+  process.exit(2);
+}
+const selfApprove = String(env.APPROVER_SELF_APPROVE || "off").trim();
+if (!SELF_APPROVE.includes(selfApprove)) {
+  console.error(`[approver] FAIL: APPROVER_SELF_APPROVE is ${SELF_APPROVE.join(", ")}, not ${selfApprove}`);
+  process.exit(2);
+}
+
 const timeoutS = Number(env.APPROVER_TIMEOUT_S || 600);
 const approver = await startApprover({
   gatewaySocket: env.APPROVER_GATEWAY_SOCKET || "/run/gas-approver/gateway.sock",
   adminSocket: env.APPROVER_ADMIN_SOCKET || "/run/gas-approver/admin.sock",
   gatewayGid: gid(env.APPROVER_GATEWAY_GID),
   adminGid: gid(env.APPROVER_ADMIN_GID),
+  requesterSocket,
+  requesterGid: gid(env.APPROVER_REQUESTER_GID),
+  selfApprove,
+  gatewayUid: gatewayUid ? Number(gatewayUid) : null,
   timeoutS: Number.isFinite(timeoutS) && timeoutS > 0 ? timeoutS : 600,
   logPath: env.APPROVER_LOG || "/var/log/gas-approver/decisions.jsonl",
   readPeer,

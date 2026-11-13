@@ -768,10 +768,12 @@ session lineage fields.
 
 ### 3.12 `axis.approval.pending`, `axis.approval.decided`, `axis.approval.stop`
 
-The approver (`approver/`), never a self-approval in production. On Linux it
-takes the approver from the kernel on its admin socket, and refuses an approve
-from the uid whose session asked (`self_approval`); on Windows the approver is
-the name `gas-approve` sends. `approval` carries:
+The approver (`approver/`). On Linux it takes the approver from the kernel on
+its admin socket, and refuses an approve from the uid whose session asked
+(`self_approval`); on Windows the approver is the name `gas-approve` sends.
+The one approval by the session's own user is a plan on the requester socket,
+within `APPROVER_SELF_APPROVE` (off by default), recorded with
+`approver_role` `requester`. `approval` carries:
 
 - **pending:** `approval_id`, `kind` (`command` for a held call; `web_fetch`
   for a held page; absent for a held turn), `session`, `turn`, for a turn
@@ -781,11 +783,16 @@ the name `gas-approve` sends. `approval` carries:
   `url_chars`, with known credential shapes masked), `reason`, `requester`
   (whose session asks: `uid`, `user`, and `source`, `kernel` for the session
   door's user or `gateway_account` for the gateway's own account without a
-  door), and `taint` (the session's taint summary, §3.5), `requested_at`.
+  door), and `taint` (the session's taint summary, §3.5), `requested_at`. A
+  plan also carries `classified` (what the user's request was classified as)
+  and `held` (whether the turn was held for a person), from which the approver
+  decides whether its requester may approve it (`APPROVER_SELF_APPROVE`).
 - **decided:** `approval_id`, `kind`, `turn` or `seq`, `decision`
   (`approved` \| `denied` \| `expired`), `outcome` (`stale`, `mint_failed`,
   `ran`, or a `block_reason`), `approver`, `approver_uid` and
-  `approver_source` (`kernel` \| `claimed`; null when expired), `reason`,
+  `approver_source` (`kernel` \| `claimed`; null when expired), for a plan or
+  a question `approver_role` (`requester` for the developer whose session
+  asked, on the approver's requester socket; `approver` otherwise), `reason`,
   `latency_ms`, and the `lease_id` an approved turn was minted, or `run_seq`,
   the approved call's `command.seq`.
 - **stop:** `approver`, `approver_uid`, `approver_source`, `reason`,
