@@ -91,7 +91,7 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { LEASE_ENDED_ON, RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -1361,7 +1361,7 @@ export function createUnifiedGateway({
         }
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
-          hostCalls.end(out.event.lease_id);
+          if (LEASE_ENDED_ON.has(out.event.block_reason)) hostCalls.end(out.event.lease_id);
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {

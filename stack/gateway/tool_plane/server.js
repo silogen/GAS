@@ -37,7 +37,7 @@ import {
   buildWorkspaceSeed,
   buildHarnessConversation,
 } from "./sqlite_events.js";
-import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
+import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
 import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
 import { sessionHarness } from "../../shared/agent_id.js";
@@ -417,7 +417,7 @@ server.tool(
           reason: out.event.block_reason,
         });
       }
-      hostCalls.end(out.event.lease_id);
+      if (LEASE_ENDED_ON.has(out.event.block_reason)) hostCalls.end(out.event.lease_id);
       await leaseCgroups?.release(out.event.lease_id);
     }
     log(
