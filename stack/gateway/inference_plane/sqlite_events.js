@@ -99,6 +99,24 @@ function routingBlock(r) {
   };
 }
 
+const ERROR_TYPE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+/** The llm selector's cross-check, shaped for the audit record: its labels,
+ *  whether they agreed, and LAYA's error by its code or name. Anything else in
+ *  `error`, a message among them, is recorded as "Error". */
+function crossCheckBlock(cc) {
+  if (!cc || typeof cc !== "object") return null;
+  const label = (v) => (typeof v === "string" && v !== "" ? v.slice(0, 256) : null);
+  const error = typeof cc.error === "string" && ERROR_TYPE.test(cc.error) ? cc.error : "Error";
+  return {
+    label: label(cc.label),
+    laya_top: label(cc.laya_top),
+    agreed: cc.agreed === true,
+    granted: label(cc.granted),
+    ...(cc.error ? { error } : {}),
+  };
+}
+
 // Session lifecycle events carry a SESSION-SCOPED trace (not a per-turn trace):
 // per-turn traces cover the request/toolcall events, but session_start/end
 // bracket the whole session, so they share one session trace_id, each get their
@@ -135,7 +153,8 @@ export function buildLlmSessionEnd(identity, trace, telemetry = null, lineage = 
  *  classifies the prompt. On the unified daemon the broker mints the turn child
  *  in that classify callback, before inference. The two-process connector still
  *  reads this row on the first tool call. Privacy: never carries prompt text —
- *  only the envelope/category/approval and a digest of the JEV scores. */
+ *  only the envelope/category/approval, the cross-check's labels and error code,
+ *  and a digest of the JEV scores. */
 export function buildTurnClassified(identity, trace, classification = {}) {
   return {
     event: "llm.turn_classified",
@@ -154,6 +173,7 @@ export function buildTurnClassified(identity, trace, classification = {}) {
     egress: Array.isArray(classification.egress) ? classification.egress : [],
     scores_digest: classification.scores_digest ?? null,
     source: classification.source ?? null,
+    cross_check: crossCheckBlock(classification.cross_check),
     task_digest: classification.task_digest ?? null,
     task_source: classification.task_source ?? null,
     consult: classification.consult ?? null,
@@ -262,6 +282,7 @@ export function buildLlmRequest({
   serverSideRemoved = [],
   fieldsRemoved = [],
   betasRemoved = [],
+  headersDropped = [],
   ungovernedToolUses = [],
 }) {
   const spanId = newSpanId();
@@ -310,6 +331,7 @@ export function buildLlmRequest({
       ...(serverSideRemoved.length ? { server_side_removed: serverSideRemoved } : {}),
       ...(fieldsRemoved.length ? { fields_removed: fieldsRemoved } : {}),
       ...(betasRemoved.length ? { betas_removed: betasRemoved } : {}),
+      ...(headersDropped.length ? { headers_dropped: headersDropped } : {}),
       ...(ungovernedToolUses.length ? { ungoverned_tool_uses: ungovernedToolUses } : {}),
     },
     decision,

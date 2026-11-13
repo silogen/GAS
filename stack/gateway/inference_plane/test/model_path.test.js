@@ -62,13 +62,13 @@ async function withModelPath(env, fn) {
     }),
   );
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const post = (body, headers = {}) =>
+  const post = (body, headers = {}, path = "/v1/messages") =>
     new Promise((resolve, reject) => {
       const req = http.request(
         {
           host: "127.0.0.1",
           port: server.address().port,
-          path: "/v1/messages",
+          path,
           method: "POST",
           headers: { "content-type": "application/json", ...headers },
         },
@@ -116,26 +116,31 @@ const OPEN_HARNESS = {
   },
 };
 
-test("keep (the dev default): the request reaches the frontier as the harness sent it", async () => {
+test("keep (the dev default): the body reaches the frontier as the harness sent it, with the allowed headers and the gateway's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash", "mcp__other__fetch", "web_search"]);
     assert.ok(sent.body.mcp_servers);
     assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219,mcp-client-2025-11-20");
-    assert.equal(sent.headers.authorization, "Bearer harness-token");
-    assert.equal(requests().at(-1).request.tools_removed, undefined);
+    assert.equal(sent.headers["x-stainless-os"], undefined);
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
+    const { request } = requests().at(-1);
+    assert.equal(request.tools_removed, undefined);
+    assert.deepEqual(request.headers_dropped, ["x-api-key", "authorization", "x-stainless-os"]);
   });
 });
 
-test("strip (the production default), as before: only another MCP server's tool comes out", async () => {
+test("strip (the production default), as before: only another MCP server's tool comes out, and the client's credential", async () => {
   await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_UNGOVERNED_TOOLS: "strip" }, async ({ post, frontier, requests }) => {
     assert.equal((await post(OPEN_HARNESS.body, OPEN_HARNESS.headers)).status, 200);
     const [sent] = frontier.seen;
     assert.deepEqual(sent.body.tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite", "Bash", "web_search"]);
     assert.ok(sent.body.mcp_servers);
     assert.equal(sent.headers["anthropic-beta"], "claude-code-20250219,mcp-client-2025-11-20");
-    assert.equal(sent.headers.authorization, "Bearer harness-token");
+    assert.equal(sent.headers["x-api-key"], "gateway-frontier-key");
+    assert.equal(sent.headers.authorization, undefined);
     const { request } = requests().at(-1);
     assert.deepEqual(request.tools_removed, ["mcp__other__fetch"]);
     assert.equal(request.fields_removed, undefined);
@@ -184,6 +189,87 @@ test("GAS_FRONTIER_BETAS: only the listed betas go to the frontier", async () =>
       assert.deepEqual(requests().at(-1).request.betas_removed, ["context-management-2025-06-27"]);
       await post(body, { "anthropic-beta": "context-management-2025-06-27" });
       assert.equal(frontier.seen[1].headers["anthropic-beta"], undefined);
+    },
+  );
+});
+
+// The client's credentials, under the names #115 found and under others a
+// deny-list of names would miss.
+const CLIENT_CREDENTIALS = {
+  authorization: "Bearer client-token",
+  "x-api-key": "client-key",
+  "proxy-authorization": "Basic Y2xpZW50",
+  cookie: "session=client-cookie",
+  "x-litellm-api-key": "client-litellm-key",
+  "x-goog-api-key": "client-google-key",
+  "api-key": "client-azure-key",
+  "x-client-token": "client-custom-token",
+};
+const ALLOWED = { "anthropic-version": "2023-06-01", "openai-beta": "responses=v1", "user-agent": "claude-cli/2.1.121" };
+
+test("in every mode, no upstream gets the client's credentials, under any name: the frontier, Lemonade and another endpoint's passthrough", async () => {
+  for (const mode of ["keep", "strip", "strip-all", "refuse"]) {
+    for (const force of ["1", "0"]) {
+      await withModelPath({ GAS_UNGOVERNED_TOOLS: mode, LEMON_FORCE_FRONTIER: force }, async ({ post, local, frontier }) => {
+        const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
+        const headers = { ...CLIENT_CREDENTIALS, ...ALLOWED, "x-stainless-os": "Linux" };
+        assert.equal((await post(body, headers)).status, 200, mode);
+        assert.equal((await post({ model: "m", input: "hi" }, headers, "/v1/responses")).status, 200, mode);
+        const seen = [...frontier.seen, ...local.seen];
+        assert.equal(seen.length, 2, mode);
+        assert.equal(frontier.seen.length, force === "1" ? 1 : 0, mode);
+        for (const { path, headers: got } of seen) {
+          const where = `${mode} ${force} ${path}`;
+          for (const [name, value] of Object.entries(CLIENT_CREDENTIALS)) assert.notEqual(got[name], value, `${where} ${name}`);
+          assert.doesNotMatch(JSON.stringify(got), /client-/, where);
+          assert.equal(got["x-stainless-os"], undefined, where);
+          assert.equal(got["anthropic-version"], "2023-06-01", where);
+          assert.equal(got["user-agent"], "claude-cli/2.1.121", where);
+        }
+        for (const { headers: got } of local.seen) assert.equal(got["openai-beta"], "responses=v1", mode);
+        for (const { headers: got } of frontier.seen) {
+          assert.equal(got["openai-beta"], undefined, mode);
+          assert.equal(got["x-api-key"], "gateway-frontier-key", mode);
+        }
+      });
+    }
+  }
+});
+
+test("headers_dropped names each header that stayed behind once per session, never its value", async () => {
+  await withModelPath({}, async ({ post, requests }) => {
+    const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
+    await post(body, { cookie: "session=client-cookie", "x-stainless-os": "Linux" });
+    await post(body, { cookie: "session=client-cookie", "x-stainless-os": "Linux", "x-new": "1" });
+    const [first, second] = requests().map((e) => e.request.headers_dropped);
+    assert.deepEqual(first, ["cookie", "x-stainless-os"]);
+    assert.deepEqual(second, ["x-new"]);
+    assert.doesNotMatch(JSON.stringify(requests()), /client-cookie/);
+  });
+});
+
+test("GAS_FORWARD_HEADERS adds a name to the allow-list, and refuses a credential's or one the proxy sets", async () => {
+  await withModelPath({ LEMON_FORCE_FRONTIER: "1", GAS_FORWARD_HEADERS: " X-Request-Origin , x-stainless-os" }, async ({ post, frontier, requests }) => {
+    await post({ model: "m", messages: [{ role: "user", content: "hi" }] }, { "x-request-origin": "desk", "x-stainless-os": "Linux", cookie: "c=1" });
+    assert.equal(frontier.seen[0].headers["x-request-origin"], "desk");
+    assert.equal(frontier.seen[0].headers["x-stainless-os"], "Linux");
+    assert.equal(frontier.seen[0].headers.cookie, undefined);
+    assert.deepEqual(requests().at(-1).request.headers_dropped, ["cookie"]);
+  });
+  for (const value of ["cookie", "Authorization", "x-litellm-api-key", "x-client-token", "x-session-id", "ocp-apim-subscription-key", "host", "content-length", "bad header"]) {
+    assert.throws(() => createInferenceProxy({ env: { GAS_FORWARD_HEADERS: value, FRONTIER_AUTH_HEADER: "Ocp-Apim-Subscription-Key" }, sink: { emit() {}, close() {} } }), /GAS_FORWARD_HEADERS refused/, value);
+  }
+});
+
+test("FRONTIER_AUTH_HEADER names the gateway's credential; the client's copy of it and its others stay behind", async () => {
+  await withModelPath(
+    { LEMON_FORCE_FRONTIER: "1", FRONTIER_AUTH_HEADER: "Ocp-Apim-Subscription-Key", FRONTIER_AUTH_KEY: "gateway-subscription-key" },
+    async ({ post, frontier }) => {
+      const body = { model: "m", messages: [{ role: "user", content: "hi" }] };
+      await post(body, { ...CLIENT_CREDENTIALS, "ocp-apim-subscription-key": "client-subscription-key" });
+      const { headers } = frontier.seen[0];
+      assert.equal(headers["ocp-apim-subscription-key"], "gateway-subscription-key");
+      for (const name of Object.keys(CLIENT_CREDENTIALS)) assert.equal(headers[name], undefined, name);
     },
   );
 });

@@ -27,7 +27,8 @@ import { emitDurable } from "./fallback_sink.js";
 import { commitLineageStart, commitRunAdmit, commitPublishGrant, consumePublishGrant, commitPublishExport, freezePublishExport, campaignPublishExport } from "./broker.js";
 import { LEASE_CODE, LEASE_OP } from "../../shared/lease_authority.js";
 import { killInFlight, registerInFlight, unregisterInFlight } from "../../shared/in_flight.js";
-import { ENVELOPE } from "../../shared/envelope_policy.js";
+import { ENVELOPE, normalizeEnvelope } from "../../shared/envelope_policy.js";
+import { describeTaint } from "../../shared/ingress.js";
 import {
   ENVELOPE_CODE,
   ensureLeaseWorkspace,
@@ -54,86 +55,144 @@ import { describeFindings } from "../../shared/publish_scan.js";
 import { GIT_PUSH_DESCRIPTOR } from "../../shared/effect_grant.js";
 import { credentialProxyUrl, credentialTicketSock, resolveApplyTicket } from "../../shared/credential_proxy.js";
 
-const BLOCKED_AUDIT =
-  "[blocked] audit sink unavailable (AUDIT_REQUIRED=1); command was not run";
-const BLOCKED_LEDGER =
-  "[blocked] ledger integrity: this lease's record does not match the authority log; command was not run";
-const BLOCKED_POLICY = "[blocked] admission refused; command was not run";
-const BLOCKED_APPROVAL =
-  "[blocked] admission requires approval; command was not run";
-const BLOCKED_GUARD =
-  "[blocked] admission guard unavailable; command was not run";
-const BLOCKED_EGRESS =
-  "[blocked] egress refused; command was not run";
-const BLOCKED_PUBLISH =
-  "[blocked] publish mismatch; command was not run";
-const BLOCKED_EXPORT_ESCAPE =
-  "[blocked] export escape; command was not run";
-const BLOCKED_EXPORT_SYMLINK =
-  "[blocked] export symlink; command was not run";
-const BLOCKED_EXPORT_TOO_MANY =
-  "[blocked] export too many; command was not run";
+// A refusal on the lease's state names it.
+const LEASE_STATE = {
+  [BLOCK_REASON.lease_revoked]: "the lease was revoked",
+  [BLOCK_REASON.lease_expired]: "the lease expired",
+  [BLOCK_REASON.lease_completed]: "the lease is complete",
+  [BLOCK_REASON.lease_completing]: "the lease is completing",
+  [BLOCK_REASON.unknown_lease]: "unknown lease",
+  [BLOCK_REASON.stale_epoch]: "stale lease epoch, retry",
+  [BLOCK_REASON.conflicting_intent]: "AXIS_NEW_WORK with AXIS_LEASE_ID or AXIS_COMPLETE",
+  [BLOCK_REASON.cross_lease_state]: "another lease's state is not shared with this one",
+  [BLOCK_REASON.writer_lease_revoked]: "the writer's lease was revoked",
+  [BLOCK_REASON.writer_ancestor_revoked]: "a lease above the writer's was revoked",
+  [BLOCK_REASON.writer_walk_truncated]: "the writer's lease chain could not be checked",
+  [BLOCK_REASON.writer_lease_stale_epoch]: "stale writer lease epoch, retry",
+};
+
+// A push or an export refused for want of the lease's power names the envelope
+// as the reason, and a taint, which holds every lease at ExecuteLocal with no
+// egress, as its cause. The other refusals say why after the envelope.
+const EGRESS_LIMIT = {
+  no_egress: "has no network",
+  no_push_egress: "has no egress for a git push",
+  not_write_capable: "cannot push, only WriteCapable can",
+};
+const EGRESS_REASON = {
+  parse: 'only a plain "git push [remote] [ref]" goes out',
+  no_approver: "a push needs an approver, and none is set",
+  no_destination: "no publish destination is set",
+  cannot_export: "this lease cannot export",
+  no_export: 'nothing was exported for this push (a turn that wrote the files runs "export <files>" first)',
+  no_credential: "no credential proxy is set for the destination",
+};
+
+// What a command that ran and failed is told it ran under.
+const ENVELOPE_LIMIT = {
+  [ENVELOPE.ReadOnly]: "read-only workspace, no network",
+  [ENVELOPE.ExecuteLocal]: "no network",
+  [ENVELOPE.WriteCapable]: "no network",
+};
+
+// `[blocked] <what> under <envelope>, and <taint>: <why>; command was not run`.
+// The prefix up to <what> stays fixed: tests and the model key on it.
+function refusalText(head, { envelope = null, taint = null, limit = null, why = null, hint = null } = {}) {
+  let text = head;
+  if (limit) {
+    text += `: ${envelope ?? "the lease"} ${limit}${taint ? `, because ${taint}` : ""}`;
+  } else {
+    if (envelope) text += ` under ${envelope}`;
+    if (taint) text += `, and ${taint}`;
+    if (why) text += `: ${why}`;
+  }
+  return `${text}; ${hint ? `${hint}; ` : ""}command was not run`;
+}
 
 function blockedText(blockReason, admissionDecision, engine = null, extra = {}) {
+  const say = (head, more = {}) => refusalText(head, { ...extra.context, ...more });
   // An enforcing admission engine says which rule stopped the call, so the
   // agent is told why rather than only that.
   if (blockReason === "policy" && engine?.mode === "enforce" && engine.would_block && engine.reason) {
     return admissionDecision === "require_approval"
-      ? `[blocked] admission requires approval (${engine.reason}); command was not run`
-      : `[blocked] admission refused (${engine.reason}); command was not run`;
+      ? say(`[blocked] admission requires approval (${engine.reason})`)
+      : say(`[blocked] admission refused (${engine.reason})`);
   }
   if (blockReason === "policy" && admissionDecision === "require_approval") {
-    return BLOCKED_APPROVAL;
+    return say("[blocked] admission requires approval");
   }
-  if (blockReason === "guard_unavailable") return BLOCKED_GUARD;
-  if (blockReason === BLOCK_REASON.ledger_state_mismatch) return BLOCKED_LEDGER;
+  if (blockReason === "guard_unavailable") return say("[blocked] admission guard unavailable");
+  if (blockReason === BLOCK_REASON.ledger_state_mismatch) {
+    return say("[blocked] ledger integrity", {
+      why: "this lease's record does not match the authority log",
+    });
+  }
   if (blockReason === BLOCK_REASON.egress_refused) {
-    return BLOCKED_EGRESS;
+    return say("[blocked] egress refused", {
+      limit: EGRESS_LIMIT[extra.egressCause] ?? null,
+      why: EGRESS_REASON[extra.egressCause] ?? null,
+    });
   }
-  if (blockReason === BLOCK_REASON.publish_mismatch) {
-    return BLOCKED_PUBLISH;
-  }
+  if (blockReason === BLOCK_REASON.publish_mismatch) return say("[blocked] publish mismatch");
   if (blockReason === BLOCK_REASON.publish_content) {
     const where = describeFindings(extra.publishScan);
-    return `[blocked] publish content${where ? ` (${where})` : ""}: looks like a credential or a secret file, so nothing was published; command was not run`;
+    return say(`[blocked] publish content${where ? ` (${where})` : ""}`, {
+      why: "looks like a credential or a secret file, so nothing was published",
+    });
   }
-  if (blockReason === BLOCK_REASON.export_escape) {
-    return BLOCKED_EXPORT_ESCAPE;
-  }
-  if (blockReason === BLOCK_REASON.export_symlink) {
-    return BLOCKED_EXPORT_SYMLINK;
-  }
-  if (blockReason === BLOCK_REASON.export_too_many) {
-    return BLOCKED_EXPORT_TOO_MANY;
-  }
+  if (blockReason === BLOCK_REASON.export_escape) return say("[blocked] export escape");
+  if (blockReason === BLOCK_REASON.export_symlink) return say("[blocked] export symlink");
+  if (blockReason === BLOCK_REASON.export_too_many) return say("[blocked] export too many");
   if (blockReason === BLOCK_REASON.resume_unresolved) {
     const ids = (extra.candidates || [])
       .map((c) => c.lease_id)
       .filter(Boolean);
     const named = ids.length ? ` (${ids.join(", ")})` : "";
-    return `[blocked] resume unresolved${named}; set AXIS_LEASE_ID or AXIS_NEW_WORK=1; command was not run`;
+    return say(`[blocked] resume unresolved${named}`, { hint: "set AXIS_LEASE_ID or AXIS_NEW_WORK=1" });
   }
   if (blockReason === BLOCK_REASON.principal_mismatch) {
-    return "[blocked] this lease is another account's work; command was not run";
+    return say("[blocked] this lease is another account's work");
   }
-  if (
-    blockReason === "policy" ||
-    blockReason === "lease_revoked" ||
-    blockReason === "unknown_lease" ||
-    blockReason === "stale_epoch" ||
-    blockReason === "cross_lease_state" ||
-    blockReason === BLOCK_REASON.writer_lease_revoked ||
-    blockReason === BLOCK_REASON.writer_ancestor_revoked ||
-    blockReason === BLOCK_REASON.writer_walk_truncated ||
-    blockReason === BLOCK_REASON.writer_lease_stale_epoch ||
-    blockReason === BLOCK_REASON.conflicting_intent ||
-    blockReason === BLOCK_REASON.lease_expired ||
-    blockReason === BLOCK_REASON.lease_completed ||
-    blockReason === BLOCK_REASON.lease_completing
-  ) {
-    return BLOCKED_POLICY;
+  if (blockReason === "policy" || Object.hasOwn(LEASE_STATE, blockReason)) {
+    const state = LEASE_STATE[blockReason];
+    return say(`[blocked] admission refused${state ? ` (${state})` : ""}`);
   }
-  return BLOCKED_AUDIT;
+  return say("[blocked] audit sink unavailable (AUDIT_REQUIRED=1)");
+}
+
+function failedRunText(text, result, { envelope, taint }, outside = []) {
+  if (result?.code === 0) return text;
+  const where = outside.length
+    ? `\n[${outside.join(", ")} ${outside.length > 1 ? "are" : "is"} not in this sandbox: each call runs in this work's workspace, ` +
+      "its current directory, and not in the harness's own working directory: give paths relative to the current directory]"
+    : "";
+  if (!envelope) return `${text}${where}`;
+  return `${text}\n[envelope ${envelope}: ${ENVELOPE_LIMIT[envelope]}${taint ? `; ${taint}` : ""}]${where}`;
+}
+
+// The same inside the sandbox as outside it, so naming one is no host path.
+const SYSTEM_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/tmp", "/var/tmp", "/run"];
+const ABSOLUTE_PATH = /(?<![\w.~$-])\/[^\s'"`;|&<>(){}$*?]+/g;
+
+/**
+ * The absolute paths in `command` that its failure names in `stderr` and that
+ * are outside the call's workspace (`workspace`, or any directory named for
+ * `leaseId`, as the session sandbox names it) and the system directories:
+ * most often the harness's own working directory, which the sandbox lacks.
+ */
+export function outsidePaths(command, stderr, { workspace = null, leaseId = null } = {}) {
+  const text = String(stderr || "");
+  if (!text) return [];
+  const found = [];
+  for (const raw of String(command || "").match(ABSOLUTE_PATH) ?? []) {
+    const path = raw.replace(/[/.,:]+$/, "");
+    if (!path || found.includes(path) || !text.includes(path)) continue;
+    if (SYSTEM_ROOTS.some((root) => path === root || path.startsWith(`${root}/`))) continue;
+    if (workspace && (path === workspace || path.startsWith(`${workspace}/`))) continue;
+    if (leaseId && path.split("/").includes(leaseId)) continue;
+    found.push(path);
+  }
+  return found;
 }
 
 function leaseForEgress(sink, identity) {
@@ -216,8 +275,13 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   issueTicket?: (handle: string) => Promise<{ok: boolean, ticket?: string, reason?: string}>,
  *   syncLease?: (leaseId: string) => Promise<object>,
  *   resultBodies?: boolean,
+ *   argvRedacted?: string[] | null,
+ *   toolName?: string,
  * }} args
  *   resultBodies false returns exit and hashes to the agent, not the output.
+ *   A file tool call (file_tools.js) brings the argv the ledger records for it
+ *   (its tool and arguments, contents as digests) and its tool's name; a run
+ *   call records its redacted command as bash -c.
  *   admissionEngine is the admission engine's record of this call
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
@@ -246,14 +310,21 @@ export async function handleRun({
   issueTicket = null,
   syncLease = null,
   resultBodies = true,
+  argvRedacted: recordedArgv = null,
+  toolName = "run",
 }) {
-  const argvRedacted = ["bash", "-c", redactCommand(command)];
+  const argvRedacted = recordedArgv ?? ["bash", "-c", redactCommand(command)];
   const evidence = citeAdmissionEvidence({
     policyDigest: policyDigest || identity.lineage?.policy_digest || env.EXPECTED_POLICY_DIGEST || null,
     envelope: identity.lineage?.envelope || null,
     chokepoint: resolveChokepoint(env),
     harness,
     ingress: identity.taint?.digests ?? [],
+  });
+  // A lease without an envelope runs ReadOnly (shared/envelope_policy.js).
+  const envelopeAndTaint = (lease = null) => ({
+    envelope: identity.lineage?.lease_id ? normalizeEnvelope(lease?.envelope ?? identity.lineage.envelope) : null,
+    taint: describeTaint(identity.taint),
   });
   const sinkOk = Boolean(sink?.ok?.());
   let receipt = null;
@@ -488,7 +559,7 @@ export async function handleRun({
     admission = { ...admission, policyAdmission: { ...admission.policyAdmission, engine: admissionEngine } };
   }
 
-  const emitBlocked = (classified, { publishScan = null } = {}) => {
+  const emitBlocked = (classified, { publishScan = null, egressCause = null, lease = null } = {}) => {
     const event = buildToolCall({
       identity,
       seq,
@@ -501,6 +572,7 @@ export async function handleRun({
       trace,
       admission: admission.policyAdmission,
       harness,
+      toolName,
       publishScan,
     });
     const durable = emitDurable({
@@ -518,7 +590,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan },
+        { candidates: started?.candidates, publishScan, egressCause, context: envelopeAndTaint(lease) },
       ),
     };
   };
@@ -529,7 +601,8 @@ export async function handleRun({
       blockReason: admission.block_reason,
       result: null,
     });
-    return emitBlocked(classified);
+    // A presented lease the start refused is not bound: its row says what it held.
+    return emitBlocked(classified, { lease: started?.lease });
   }
 
   if (brokered && !receipt) {
@@ -546,13 +619,14 @@ export async function handleRun({
   }
 
   const lease = leaseForEgress(sink, identity);
-  const refuseEgress = () =>
+  const refuseEgress = (egressCause = null) =>
     emitBlocked(
       classifyToolCall({
         admitted: false,
         blockReason: BLOCK_REASON.egress_refused,
         result: null,
       }),
+      { egressCause, lease },
     );
   const refuseMismatch = () =>
     emitBlocked(
@@ -561,6 +635,7 @@ export async function handleRun({
         blockReason: BLOCK_REASON.publish_mismatch,
         result: null,
       }),
+      { lease },
     );
   const refusePack = (reason) =>
     emitBlocked(
@@ -569,6 +644,7 @@ export async function handleRun({
         blockReason: reason,
         result: null,
       }),
+      { lease },
     );
   const refuseContent = (publishScan) => {
     const reason = BLOCK_REASON.publish_content;
@@ -592,13 +668,16 @@ export async function handleRun({
         blockReason: reason,
         result: null,
       }),
-      { publishScan },
+      { publishScan, lease },
     );
   };
 
   const exportSpec = parseWorkspaceExport(command);
   if (exportSpec) {
-    if (!lease || !canExportFromLease(lease) || !cwd || !stateRoot || !receipt?.command_id) {
+    if (!lease || !canExportFromLease(lease)) {
+      return refuseEgress("cannot_export");
+    }
+    if (!cwd || !stateRoot || !receipt?.command_id) {
       return refuseEgress();
     }
     if (typeof syncLease !== "function") {
@@ -678,6 +757,7 @@ export async function handleRun({
       admission: admission.policyAdmission,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
+      toolName,
       publishScan: read.scan,
     });
     const durable = emitDurable({
@@ -698,18 +778,25 @@ export async function handleRun({
 
   const hop = decideEgressHop(command, lease?.egress || []);
   if (hop.action === "refuse") {
-    return refuseEgress();
+    return refuseEgress(hop.reason === "parse" ? "parse" : lease?.egress?.length ? "no_push_egress" : "no_egress");
   }
   if (hop.action === "inject") {
     const dest = publishDestFrom(lease, env);
     const commandId = receipt?.command_id || `run:${identity.session}:${seq}`;
     const campaign_id = identity.lineage.campaign_id || lease?.lease_id;
     const repoDir = publishRepoPath(stateRoot, env);
+    if (!lease || lease.envelope !== ENVELOPE.WriteCapable) {
+      return refuseEgress("not_write_capable");
+    }
+    if (!dest.ok) {
+      return refuseEgress("no_destination");
+    }
+    if (!approver) {
+      // The approver service's decision on this lease, or GATEWAY_APPROVER in
+      // dev (production removes it); AXIS_APPROVER is not this
+      return refuseEgress("no_approver");
+    }
     if (
-      !lease ||
-      lease.envelope !== ENVELOPE.WriteCapable ||
-      !dest.ok ||
-      !approver || // GATEWAY_APPROVER / grant approval; AXIS_APPROVER is not this
       typeof sink?.campaignPublishExport !== "function" ||
       typeof sink?.publishGrant !== "function" ||
       !repoDir
@@ -724,7 +811,7 @@ export async function handleRun({
       if (frozen.reason === "multi_writer" || frozen.reason === "bad_manifest") {
         return refuseMismatch();
       }
-      return refuseEgress();
+      return refuseEgress(frozen.reason === "no_export" ? "no_export" : null);
     }
     if (frozen.writer_lease_id === lease.lease_id) {
       return refuseMismatch();
@@ -745,7 +832,7 @@ export async function handleRun({
       scope: { purpose: "fetch", command_id: commandId, campaign_id },
     });
     if (!fetchIssued.ok) {
-      return refuseEgress();
+      return refuseEgress(fetchIssued.reason === "no_proxy" || fetchIssued.reason === "no_ticket_sock" ? "no_credential" : null);
     }
     const proxyUrl = credentialProxyUrl(env) || undefined;
     const ticketSock = credentialTicketSock(env) || undefined;
@@ -807,6 +894,7 @@ export async function handleRun({
             blockReason: reason,
             result: null,
           }),
+          { lease },
         );
       }
       return refuseEgress();
@@ -851,6 +939,7 @@ export async function handleRun({
       admission: admission.policyAdmission,
       commandId: receipt?.command_id,
       handleId: receipt?.handle_id,
+      toolName,
       publishScan: verified.scan,
     });
     const durable = emitDurable({
@@ -869,6 +958,8 @@ export async function handleRun({
     };
   }
 
+  // Another call may taint the session, or an approver clear it, while this one runs.
+  const ranUnder = envelopeAndTaint(lease);
   // The session sandbox's helper redeems the receipt with the broker before it execs.
   const ac = new AbortController();
   const tracked = identity?.lineage?.lease_id
@@ -912,6 +1003,7 @@ export async function handleRun({
     commandId: receipt?.command_id,
     handleId: receipt?.handle_id,
     harness,
+    toolName,
   });
   const durable = emitDurable({
     sqliteSink: sink,
@@ -925,6 +1017,11 @@ export async function handleRun({
     result,
     durable,
     receipt,
-    mcpText: formatToolResult(result, { bodies: resultBodies }),
+    mcpText: failedRunText(
+      formatToolResult(result, { bodies: resultBodies }),
+      result,
+      ranUnder,
+      result?.code === 0 ? [] : outsidePaths(command, result?.stderr, { workspace: cwd, leaseId: identity?.lineage?.lease_id }),
+    ),
   };
 }

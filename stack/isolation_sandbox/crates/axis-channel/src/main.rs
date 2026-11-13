@@ -17,9 +17,13 @@ use std::time::Duration;
 use axis_channel::mint::{parse_cookie_hex, recv_minted_fd, serve_mint, write_wrap_pid, MintServer};
 use sandbox_protocol::HARNESS_VSOCK_PORT;
 
+mod harness_attack;
+mod harness_probe;
+mod terminal_probe;
+
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  axis-channel serve --http-sock PATH --mint-sock PATH --cookie-file PATH --wrap-pid-file PATH\n  axis-channel write-wrap-pid PATH\n  axis-channel mint --mint-sock PATH --cookie HEX\n  axis-channel tcp-get [--host 127.0.0.1] [--port 13400]\n  axis-channel messages-probe [--host 127.0.0.1] [--port 13400]\n  axis-channel connect-probe --host HOST --port PORT [--timeout-ms 3000]\n  axis-channel guest-proxy [--listen 127.0.0.1:13400] [--vsock-cid 2] [--vsock-port {HARNESS_VSOCK_PORT}]"
+        "usage:\n  axis-channel serve --http-sock PATH --mint-sock PATH --cookie-file PATH --wrap-pid-file PATH\n  axis-channel write-wrap-pid PATH\n  axis-channel mint --mint-sock PATH --cookie HEX\n  axis-channel tcp-get [--host 127.0.0.1] [--port 13400]\n  axis-channel messages-probe [--host 127.0.0.1] [--port 13400]\n  axis-channel connect-probe --host HOST --port PORT [--timeout-ms 3000]\n  axis-channel guest-proxy [--listen 127.0.0.1:13400] [--vsock-cid 2] [--vsock-port {HARNESS_VSOCK_PORT}]\n  axis-channel harness-probe open|cat|write|env|post|exec|exec-memfd|procs|profile|say|attack|call|completions ...\n  axis-channel terminal-probe --hostile HEX,... --allowed HEX,..."
     );
     std::process::exit(2);
 }
@@ -38,6 +42,8 @@ fn main() {
         "tcp-get" => tcp_get(args),
         "messages-probe" => messages_probe(args),
         "connect-probe" => connect_probe(args),
+        "harness-probe" => std::process::exit(harness_probe::main(args)),
+        "terminal-probe" => std::process::exit(terminal_probe::main(args)),
         _ => usage(),
     }
 }
@@ -138,8 +144,15 @@ fn messages_probe(mut args: impl Iterator<Item = String>) {
         }
     }
     let body = br#"{"model":"claude-sonnet-4.6","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}"#;
+    // The harness's own key, as Claude Code sends it: under the gateway's model
+    // auth that is the session's token.
+    let key = env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty() && !k.contains(&['\r', '\n'][..]))
+        .map(|k| format!("x-api-key: {k}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\n{key}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut stream = TcpStream::connect((host.as_str(), port)).expect("tcp connect");

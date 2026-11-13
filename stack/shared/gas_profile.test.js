@@ -225,3 +225,13 @@ test("production refuses an outside stdio server it cannot contain, or one that 
   const http = productionGuard(servers([{ name: "docs", url: "https://docs.example/mcp" }]));
   assert.ok(!http.reasons.some((r) => r.includes("GAS_MCP_SERVERS")), "an HTTP server runs nothing here");
 });
+
+test("production refuses a person server without the session door or the credential proxy", () => {
+  const github = { name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "person", oauth: { authorization_server: "https://github.com/login/oauth", scopes: ["repo"] } };
+  const env = { GAS_PROFILE: "production", AUDIT_DB: "/srv/gw/audit.db", GAS_MCP_SERVERS: JSON.stringify([github]) };
+  const reasons = productionGuard(env).reasons;
+  assert.ok(reasons.some((r) => /GAS_MCP_SERVERS github: "auth": "person" needs GATEWAY_SESSION_DOOR/.test(r)));
+  assert.ok(reasons.some((r) => /GAS_MCP_SERVERS github: "auth": "person" needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)));
+  const wired = productionGuard({ ...env, GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_CREDENTIAL_TICKET_SOCK: "/run/gas-cred/ticket.sock" });
+  assert.ok(!wired.reasons.some((r) => r.includes("auth")), wired.reasons.join("; "));
+});

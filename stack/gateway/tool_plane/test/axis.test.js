@@ -127,6 +127,32 @@ test("redactCommand masks credentials in HTTP headers, -u and URLs", () => {
   assert.equal(redactCommand("tar -uf a.tar b"), "tar -uf a.tar b");
 });
 
+test("redactCommand masks an AWS secret access key after its name, and ASIA key ids", () => {
+  const secret = ["q8Zt3Lm9", "Xv2R/7Nb", "5Kc1Hd4P", "aB3cD6eF", "9Gh2Jk8L"].join("");
+  assert.equal(
+    redactCommand(`aws configure set aws_secret_access_key ${secret}`),
+    "aws configure set aws_secret_access_key <redacted-aws-secret>",
+  );
+  assert.equal(
+    redactCommand(`echo '{"SecretAccessKey": "${secret}"}'`),
+    `echo '{"SecretAccessKey": "<redacted-aws-secret>"}'`,
+  );
+  assert.equal(redactCommand(`deploy --aws-secret-access-key ${secret}`), "deploy --aws-secret-access-key <redacted-aws-secret>");
+  assert.equal(redactCommand(`echo aws_secret_access_key${secret}`), "echo aws_secret_access_key<redacted-aws-secret>");
+  const identifier = "getSecretAccessKeyFromTheEnvironmentOrTheSharedProfileName";
+  assert.equal(redactCommand(`node -e ${identifier}`), `node -e ${identifier}`);
+  const asia = ["AS", "IA", "Z7Q2X9L4", "M3N8P6R1"].join("");
+  assert.equal(redactCommand(`echo ${asia}`), "echo <redacted-aws-key>");
+  const spaces = " ".repeat(50_000);
+  const started = performance.now();
+  const bare = redactCommand(`aws_secret_access_key${spaces}`);
+  const held = redactCommand(`aws_secret_access_key${spaces}${secret}`);
+  const elapsed = performance.now() - started;
+  assert.equal(bare, `aws_secret_access_key${spaces}`);
+  assert.equal(held, `aws_secret_access_key${spaces}<redacted-aws-secret>`);
+  assert.ok(elapsed < 100, `redact took ${elapsed.toFixed(1)} ms`);
+});
+
 test("runInSandbox normalizes exit code and strips logs via injected execFile", async () => {
   const fakeExec = (bin, args, opts, cb) => {
     assert.equal(bin, "axis");

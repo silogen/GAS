@@ -26,6 +26,28 @@ if [ "${GAS_DELEGATE:-off}" = on ]; then
     *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__delegate" ;;
   esac
 fi
+# The gateway serves web_fetch wherever a catalog row names sites
+# (gateway/web_fetch.js); Claude Code's own WebFetch stays disallowed.
+case ",$AXIS_ALLOWED_TOOLS," in
+  *,mcp__axis__web_fetch,*) ;;
+  *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,mcp__axis__web_fetch" ;;
+esac
+
+# Also the gateway's file tools, each a governed call like run
+# (gateway/tool_plane/file_tools.js), unless GAS_FILE_TOOLS=off: the unified
+# gateway serves them under the same setting. Claude Code's own Read, Write,
+# Edit, Glob and Grep stay disallowed below.
+# shellcheck disable=SC2034
+AXIS_FILE_TOOLS="mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep"
+if [ "${GAS_FILE_TOOLS:-on}" != off ]; then
+  for _t in ${AXIS_FILE_TOOLS//,/ }; do
+    case ",$AXIS_ALLOWED_TOOLS," in
+      *",$_t,"*) ;;
+      *) AXIS_ALLOWED_TOOLS="$AXIS_ALLOWED_TOOLS,$_t" ;;
+    esac
+  done
+  unset _t
+fi
 
 # Disallow every built-in that can touch the machine or spawn a subagent that
 # would bypass the connector. Keep in sync with claude_job.sh historically.
@@ -52,12 +74,15 @@ axis_isolation_flags() {
 }
 
 # Never let ~/.claude/settings.json be the config dir. Product launches must
-# call this; interactive `claude` without it is out of product.
+# call this; interactive `claude` without it is out of product. The sealed
+# directory starts with the first-run theme and welcome answered, as
+# shared/harness_config.js seeds one; nothing that grants trust is.
 axis_seal_config() {
   if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
     # shellcheck disable=SC2034
     AXIS_SEALED_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/cc-config.XXXXXX")"
     export CLAUDE_CONFIG_DIR="$AXIS_SEALED_CONFIG"
+    (umask 077 && printf '{\n  "hasCompletedOnboarding": true,\n  "theme": "dark"\n}\n' > "$AXIS_SEALED_CONFIG/.claude.json")
   fi
 }
 
@@ -113,5 +138,27 @@ print(json.dumps(["/harness/bin/claude", "-p", prompt,
   "--bare", "--mcp-config", "/home/harness/.mcp.json",
   "--allowedTools", allowed, "--disallowedTools", disallowed,
   "--permission-mode", "acceptEdits"]))' "$1" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
+  export HARNESS_ARGV
+}
+
+# HARNESS_ARGV for HARNESS_IN_VM=1 with HARNESS_TTY=1: the same claude and
+# tool lists without a prompt, so it starts Claude Code's own interface, in
+# the permission mode the developer names (default: default), never
+# bypassPermissions. --strict-mcp-config: the gateway's server, from
+# --mcp-config, is its only one, and it does not take the .mcp.json the runner
+# writes in its working directory for a project's, to approve.
+#   axis_guest_claude_tty_argv [<permission mode>]
+axis_guest_claude_tty_argv() {
+  local mode="${1:-default}"
+  if [ "$mode" = "bypassPermissions" ]; then
+    echo "[gating] FAIL: the harness's own interface never runs in bypassPermissions" >&2
+    return 2
+  fi
+  HARNESS_ARGV="$(python3 -c 'import json, sys
+mode, allowed, disallowed = sys.argv[1:4]
+print(json.dumps(["/harness/bin/claude",
+  "--bare", "--mcp-config", "/home/harness/.mcp.json", "--strict-mcp-config",
+  "--allowedTools", allowed, "--disallowedTools", disallowed,
+  "--permission-mode", mode]))' "$mode" "$AXIS_ALLOWED_TOOLS" "$AXIS_DISALLOWED_TOOLS")" || return 2
   export HARNESS_ARGV
 }

@@ -9,11 +9,15 @@
 //! * [`runner`]: host `sandbox-helper` <-> in-sandbox `sandbox-runner`, a
 //!   long-lived stream (vsock for microVMs, Unix socket for dev) carrying
 //!   newline-delimited JSON frames, with raw tar payloads for export/import.
+//! * [`terminal`]: an interactive harness's pty, runner -> helper -> one
+//!   attached client, in binary frames.
 
 pub mod control;
 pub mod framing;
 pub mod runner;
+pub mod terminal;
 
 pub use control::*;
 pub use framing::{read_json_line, write_json_line};
 pub use runner::*;
+pub use terminal::*;

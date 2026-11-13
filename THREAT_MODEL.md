@@ -92,13 +92,16 @@ per-call control that does.
 | Threat | With session isolation only | Per-call control in GAS |
 |---|---|---|
 | Persistence across calls | A call that runs untrusted code (for example `pytest` on repository code) leaves a background process, an `LD_PRELOAD`, or a shadowed `git` on `PATH`, and it waits for a later call that has more authority. | `axis run` destroys its sandbox when the command exits. The runner kills every tool-uid process after each call, including `cmd &` and `setsid`. `LD_*`, `GCONV_PATH` and `BASH_ENV` never reach a tool. |
+| A harness that acts outside its tools | The harness runs in the session VM with its own tools off, but the guest kernel does not hold it to that: as uid 10000 it can write a program to its home or `/tmp` and run it, directly, through the loader or from a memfd; ptrace its own processes and read their memory; use user namespaces and mount inside them, io_uring, perf, keyrings and vsock; and leave a process that outlives the turn, holding the session's MCP token. A person at the harness's terminal can do as much through Claude Code's bash mode: a command typed after `!` is run by Claude Code itself, without the model, outside the gateway, and the launch's `--disallowedTools Bash` does not stop it. | The runner starts every uid-10000 process under a guest-kernel profile ([`harness_profile.rs`](./stack/isolation_sandbox/crates/sandbox-runner/src/harness_profile.rs)). Landlock lets it execute only the harness tree, the ELF loader and `axis-channel`, and write only its home and `/tmp`, which are mounted `noexec`, so nothing it writes runs or is mapped executable. It may connect over TCP only to guest-proxy's port and bind nothing, and its signals and abstract sockets reach only its own processes. seccomp refuses ptrace, `process_vm_readv` and `process_vm_writev`, bpf, `perf_event_open`, keyrings, mounts, new namespaces, io_uring, userfaultfd, kexec and modules, every socket but unix and, over IP, a TCP stream (Landlock's network rules are TCP's, so a UDP, raw or SCTP socket would bind and send past them), any memfd not sealed non-executable, and every new process: it gets threads only, so nothing it starts can outlive a turn. The runner's exec of the harness is the only exec it lets through (by seccomp user notification); every later one fails, so the loader, which maps any readable program it is handed, runs none. Where the kernel has no Landlock ABI 6 or no seccomp filters, no harness starts. A harness on a terminal runs under the same profile, so a command typed after `!` starts nothing. |
+| Control sequences from the harness to the developer's terminal | A harness on a terminal writes bytes the developer's terminal emulator obeys, on the host: it can write the clipboard (OSC 52), show a link whose target is not its text (OSC 8), set the window title and have it typed back, answer queries into whatever reads the terminal next, or draw a fake "detached" screen and prompt. | The sandbox helper passes the pty's output through an allow-list in the shape of the VT500-series parser ([`term_filter.rs`](./stack/isolation_sandbox/crates/sandbox-helper/src/term_filter.rs)): text and what a TUI draws with pass; every OSC, DCS, APC, PM and SOS string, every query, C1 controls and any sequence with a number over 9999 are dropped whole. While attached, the client owns the window title, which the harness cannot set. Only the sandbox's owner attaches, by kernel uid, one client at a time, and only the runner's hello opens the terminal's port. |
 | Privilege accumulation | The session boundary must allow the union of what every call needs, so an untrusted test run gets the same network and credentials as the push. | Each call runs under its lease's envelope (`ReadOnly`, `ExecuteLocal`, `WriteCapable`), each mapped to its own digest-pinned AXIS policy and resource limits. Unknown envelopes resolve to `ReadOnly`. `WriteCapable` without an approver is downgraded. |
 | Exfiltration of data read earlier | A secret read in call N is sent out by call M because the session shares one network policy. | Every envelope policy keeps the sandbox's network blocked. A lease's egress claim is carried out on the host by the gateway's egress hop (the parsed git push), which checks audience, envelope, destination and approver. A tainted session gets no egress at all. |
 | Advisory guard decisions | A guard approves call N, but whatever the approved command spawns outlives the decision and acts during later calls. | DefenseClaw's verdict, the receipt and AXIS enforcement are all per call: no receipt means AXIS is never called, and nothing the call starts survives it. A per-call decision is therefore binding. |
 | Lost attribution | Effects of a lingering process cannot be tied to the call that started it, so revocation must be all or nothing. | Every effect maps to exactly one receipt and one ledger outcome, which is what makes selective revocation possible ([`CAPABILITY_DEMO.md`](./CAPABILITY_DEMO.md)). |
 | Escape from the session sandbox | One boundary between the tool and the guest kernel, so a kernel bug or misconfiguration is enough. | Per-call seccomp and Landlock shrink the kernel surface inside the microVM, so an escape needs to defeat two layers. With the `container` backend or host AXIS, per-call AXIS is the main boundary. |
-| Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc` or agent configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json` and similar files at any depth. |
+| Workspace poisoning of the host | A tool writes `.git` hooks, `.envrc`, or agent or editor configs that run on the host later. | Sync-back writes only regular files and directories into a fresh tree, and refuses `.git` internals other than objects and refs, `.envrc`, `.mise.toml`, `.claude/`, `.cursor/`, `.mcp.json`, editor configs (`.vscode/`, `.idea/`, `*.code-workspace`, `*.run.xml`) and similar files at any depth. |
 | A malicious outside MCP server | A stdio server registered with `GAS_MCP_SERVERS` runs beside the gateway, as its user and outside every sandbox: it can read the ledger, the keys and the workspace, connect anywhere, and leave processes behind when the gateway stops. | The launcher runs each stdio server as its own account, under its own AXIS policy: read-only its install, its runtime and the system directories, writable only its own state folder, nothing of the workspace, the home or GAS's ledger, keys, catalog and sockets. It has no network unless its entry names hosts, and then only those, through AXIS's proxy, with each decision recorded. It gets only the environment its entry lists, and its own cgroup with limits, which the launcher kills when the gateway stops or loses it. Production refuses a stdio entry that cannot be contained ([`stack/shared/outside_containment.js`](./stack/shared/outside_containment.js), [`stack/mcp_launcher/`](./stack/mcp_launcher/launcherd.mjs)). |
+| A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | Where a catalog row names sites, WebFetch GETs a text page on the host ([`stack/gateway/web_fetch.js`](./stack/gateway/web_fetch.js)): no credentials or cookies, each redirect checked again, the URL judged as data leaving, the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes, and nothing where its row has other egress. A URL that isn't HTTPS, an IP, a credential (escaped or not), a path that hides a separator in an escape, a file, or a response that isn't text is refused in code. Two limits remain: a tainted session may still send data in the URL to a trusted prefix, which relies on an attacker not seeing those sites' logs; and by default nothing detects a customer name in a URL ([`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md#as-built)). |
 
 ## What tool-call isolation does not cover
 
@@ -135,29 +138,39 @@ per-call control that does.
 - **Shared tool uid.** Leases in one session sandbox share the sandbox's tool
   uid, so calls run one at a time and the per-call process kill is what keeps
   them apart.
+- **What the harness profile does not cover.** The profile holds the
+  harness's own process in the guest kernel; it is not a governance control.
+  Claude Code is a JavaScript runtime, so code it is given still runs inside
+  that process. It reads what DAC lets it read: the read-only rootfs,
+  `/harness` and its own home, never the lease folders or the runner's
+  one-time token. It reaches the model and `/mcp` through guest-proxy with the
+  session's MCP token, and the gateway, not the profile, decides what each
+  call may do. A compromised guest kernel defeats it, as it would AXIS.
 - **Weaker backends.** The `container` backend shares the host kernel
   (`assurance: low`). `SANDBOX_PROFILE=high_assurance` refuses it.
 - **The Claude Code hook.** It only logs and runs in the agent's own process
   tree, so it is not a control, even though it calls DefenseClaw. The
-  `mcp__axis__run` connector is the only way commands run.
+  `mcp__axis__run` connector is the only way commands run; the gateway's file
+  tools (on unless `GAS_FILE_TOOLS=off`) take the same path, each call under
+  the turn's lease with a verdict and a receipt.
 
 Tool-call isolation complements session isolation; it does not replace it.
 
 ## Planned routes (not built)
 
 Designed in [`stack/PLANNED_ROUTES.md`](./stack/PLANNED_ROUTES.md) and listed
-here before any of it is built. None of these is a control yet, so none is in
-the table above; each moves there when it ships.
+here before any of it is built. WebFetch has shipped (the fetch row in
+the table above). The rest are not controls yet.
 
 | Threat | Today | Planned control |
 |---|---|---|
 | Laundering through a later session | Taint lasts the session. A session that read outside content can write files and end, and a session resumed on the same work, or a sub-agent, starts untainted and reads them as workspace content. | Taint belongs to the work, the root lease: a session on a tainted work starts tainted, and a session that can't hold taint refuses to start on it. An approver's clear lifts only what the approver was shown, and a later tainting row, in any session, taints the work again. |
 | A package as a way in: a look-alike or known-bad package, a substituted file, or an install script that reaches the network or persists | No route: the session sandbox has no network, so a package can't be fetched for it. | The registry hop admits packages the catalog allows, by name, version and hash, from registries it names. The host resolves and checks every package, wheels only, and the install runs with no network and checks the hashes again. A tainted session gets only what the lockfile at the work's pinned commit pins. |
-| A fetch as a way out or in: a URL that carries data out, or a page that carries instructions | No route: the session sandbox has no network. | WebFetch admits text from sites the catalog names: GET on the host, the URL judged as data leaving, and the page screened and tainting unless its prefix is trusted. A tainted session fetches only trusted prefixes. |
 | A long-lived process as a way to persist across calls | The runner kills every tool-uid process after each call, so no dev server or index can stay up. | The service envelope: session-owned, under its own lease and uid, with a receipt and a place in status and the ledger, reachable only from that session's turns, and stopped by taint, revocation, lease expiry or the end of the session. |
 
-The registry hop and WebFetch share one line: neither admits an arbitrary URL
-or a downloaded artifact, and no catalog row can change that.
+The registry hop (planned) and WebFetch (built, above) share one line: neither
+admits an arbitrary URL or a downloaded artifact, and no catalog row can
+change that.
 
 ## Cost
 

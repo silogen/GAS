@@ -24,6 +24,7 @@ host (trusted)                                    microVM per session (untrusted
 │ sandbox-helper  ─────────────┼── vsock 10240 ─▶│ /work/session  (vdb, 10001:0700) │
 │   create, exec, startHarness │                 │ /harness (vdd, ro, uid 10000)    │
 │   import, sync_back, destroy │◀─ vsock 10241 ──│ guest-proxy :13400 (a wire)      │
+│   attach_terminal (filtered) │◀─ vsock 10242 ──│ harness pty (the runner relays)  │
 │ firecracker (VMM, no NIC)    │                 │ harness uid 10000, tools 10001   │
 └──────────────────────────────┘                 └──────────────────────────────────┘
 ```
@@ -35,6 +36,29 @@ NIC. Completions leave only through that vsock. The helper does not parse HTTP.
 Product default is `HARNESS_IN_VM=1` (harness uid 10000 in this VM).
 `HARNESS_IN_VM=0` keeps host Claude (older Halo e2e, SWE `claude_job.sh`).
 
+A harness started with a `tty` (`startHarness({ tty })`; the gateway's
+`HARNESS_TTY=1`) runs on a pty in the guest, as its controlling terminal
+(the runner makes it a session leader on the pty before its profile applies):
+the harness's own interface, not a `-p` run. The runner dials vsock CID 2 port `TERMINAL_VSOCK_PORT` (10242) and relays
+the pty in frames (`sandbox-protocol`'s `terminal.rs`): output and the exit up,
+keys and sizes down. The sandbox's owner attaches with `attach_terminal` on the
+control socket (`client/terminal.js`; `scripts/gas_terminal.mjs attach` from a
+terminal), one client at a time, and reads the output only as the helper's
+filter passed it. A detach leaves the harness running; the next client gets
+its modes set again and a redraw. A backend without the port (containers)
+refuses a start with a `tty`. A person whose session the gateway's session
+door started attaches through that door instead: the gateway attaches here as
+the sandbox's owner and relays, once the broker has checked the attach against
+the work's lease (`gateway/door_terminal.js`).
+
+A start may carry `claude_json`, Claude Code's first-run state (onboarding
+done, the guest key and the working directory accepted). Before the start the
+runner writes it to `$CLAUDE_CONFIG_DIR/.claude.json`, under the harness home,
+as the harness user, if no such file is there yet: a real directory (a symlink
+the harness left is replaced), the file created and never opened. Keys other
+than that state (`mcpServers`, hooks) are refused. The broker's receipt covers
+it, as it covers the rest of the start.
+
 The gateway decides, the helper executes, the runner and AXIS contain.
 Neither the helper nor the runner evaluates a lease or a policy: the gateway
 sends the policy text with each call, and the runner only writes it where the
@@ -45,10 +69,11 @@ tool cannot change it.
 | Component | Runs | Does | Does not |
 |---|---|---|---|
 | `client/isolation_sandbox.js` | in the gateway | `createSessionSandbox`, `exec`, `startHarness`, `bindInfo`, `importPath`, `syncBack`, `exportWorkspace`, `close`; `exec` returns the same shape as `runInSandbox` | write audit events (the gateway does) |
-| `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
-| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 without AXIS, streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request |
+| `client/terminal.js` | in a terminal client | `attachTerminal`, the terminal's frames, the modes to undo on leaving | draw anything the helper did not pass |
+| `sandbox-helper` | host, as its own account (`gas-sandbox` in the installed services) | identifies callers by kernel uid (`SO_PEERCRED`); boots one VM per `create`; forwards `exec` / `startHarness`; relays a harness's terminal to the sandbox's owner through an allow-list filter (`term_filter.rs`); packs the read-only harness drive; reaps idle and orphaned VMs (not while a detached harness is alive); verifies kernel/rootfs sha256 | read leases, choose policies, trust anything the VM says, open the gateway's state tree |
+| `sandbox-runner` | inside the VM | probes AXIS, authenticates with a one-time token, runs each call as `setpriv … axis run --policy <P> -- argv` (`<P>` the baked policy or the call's), with the call's limits when it carries some, kills every uid-10001 process when the call ends, `startHarness` as uid 10000 under the harness profile (Landlock and seccomp, not AXIS; on a pty it relays, with a `tty`), streams exports | accept an image, a uid, or a `cwd` outside the workspace from a request; start a harness it cannot confine |
 | `guest/` | build time | rootfs (runner, AXIS, `axis-channel` guest-proxy, fixed policy, canary), `sandbox-init`, kernel requirements | contain secrets or network tools |
-| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241 | parse HTTP, sit with the ledger |
+| `axis-channel` | host mint + guest proxy | mints SCM_RIGHTS HTTP fds; in-guest listens `127.0.0.1:13400` and dials vsock 10241; `harness-probe` checks the harness profile from inside it (Halo e2e) | parse HTTP, sit with the ledger |
 
 ## What a sandbox costs
 
@@ -135,8 +160,10 @@ rootless podman.
   vsock that Firecracker forwards to a Unix socket in a 0700 directory. The helper
   opens that parent `O_DIRECTORY|O_NOFOLLOW`, verifies mode 0700 and our uid,
   then **bind-to-temp-then-rename** (`bind_private` — `bind(2)` has no flags).
-  It accepts exactly one connection, then deletes the listener. The helper that
-  terminates vsock is a host-side TCB component; see [`../HARDWIRE.md`](../HARDWIRE.md).
+  On the runner's port it accepts exactly one connection, then deletes the
+  listener. The terminal port stays open for a harness started on a terminal
+  (below). The helper that terminates vsock is a host-side TCB component; see
+  [`../HARDWIRE.md`](../HARDWIRE.md).
 - **Authenticated runner.** A 256-bit token reaches the guest on its own read-only
   block device, which only root can read. It is not passed on the kernel command
   line, because any process can read that. The runner reads the token, deletes it,
@@ -157,6 +184,35 @@ rootless podman.
   list. Lease directories stay `10001:0700`, so uid 10000 cannot `open()`
   leftovers (DAC). Sibling AXIS commands still cannot name the leftover path
   (M1). Guest root can still see guest copies; that is the VM-vs-host cut.
+- **The harness's profile.** The runner starts every uid-10000 process
+  (`startHarness`, detached or waited for) under a guest-kernel profile it
+  applies in the child before exec (`crates/sandbox-runner/src/harness_profile.rs`).
+  The child drops to uid 10000 with groups cleared, `no_new_privs` set and every
+  capability dropped, as tools do, then:
+  - Landlock: it may execute only `/harness`, the ELF loader and `axis-channel`,
+    and write only `/home/harness` and `/tmp`, which `sandbox-attach` and
+    `sandbox-init` mount `noexec`, so nothing it writes runs, through the
+    loader or `dlopen` either; TCP may only connect to guest-proxy's port, and
+    nothing binds; signals and abstract unix sockets reach only its own
+    processes. Reads stay with DAC.
+  - seccomp: no new process (threads only), no ptrace, `process_vm_readv` or
+    `process_vm_writev`, `process_madvise`, `pidfd_getfd`, `kcmp`, bpf,
+    `perf_event_open`, keyrings, mounts, namespaces, io_uring, userfaultfd,
+    kexec or modules; sockets only `AF_UNIX`, and over `AF_INET` and
+    `AF_INET6` a TCP stream (`SOCK_STREAM`, protocol 0 or TCP, with or
+    without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`), since Landlock's network
+    rules are TCP's: no UDP, raw, SCTP or MPTCP socket to bind or send past
+    them; a memfd only with `MFD_NOEXEC_SEAL`.
+
+  `startHarness` refuses any other program up front, and refuses to start at
+  all (`harness_profile_unavailable`) where the kernel has no Landlock ABI 6 or
+  no seccomp filters. Claude Code 2.1.317 runs nothing besides itself and starts
+  no process. 2.1.121's start-up checks (`git`, `npm`, an IDE check through
+  `ps`, its own `rg`) are refused. A harness on a terminal runs under it too,
+  made a session leader on its pty first. So a command a person types after
+  `!` in Claude Code's interface, which Claude Code runs itself, without the
+  model, and which the launch's `--disallowedTools Bash` does not stop, starts
+  nothing.
 - **Per-call policy.** A call may carry AXIS policy text. The runner writes it
   to `/run/axis-call-policy/call-<sha256>.yaml`. It creates that directory
   0755 before any tool runs and checks before every write that it still owns it
@@ -191,7 +247,10 @@ rootless podman.
     worktrees), and a `.git` *file* (a `gitdir:` redirect);
   - `.envrc` (direnv) and `.mise.toml`;
   - agent configs: `.claude/`, `.cursor/`, `.codex/`, `.gemini/`, `.mcp.json`;
-  - `.devcontainer/`, `.vscode/tasks.json` and `.vscode/launch.json`.
+  - `.devcontainer/`;
+  - editor configs, which can point an extension, a task or a run
+    configuration at a program in the workspace: `.vscode/`, `.idea/`, and
+    any `*.code-workspace` or `*.run.xml` file.
 
   At sync-back the host lease workspace keeps its own copies of these (its
   `.git/config`, hooks, `.envrc`), unless the sandbox removed the directory
@@ -199,6 +258,32 @@ rootless podman.
   Entries a hostile archive makes conflict (a duplicate name, a file where a
   directory is expected) are skipped. Everything skipped is listed in the
   result. A sync-back that fails leaves the host tree as it was.
+- **A terminal is drawn on the host.** A harness on a terminal writes bytes that
+  the developer's terminal emulator obeys, and an emulator can write the
+  clipboard (OSC 52), show a link whose target is not its text (OSC 8), or
+  answer a query by typing into whatever reads the terminal next (a title
+  reported back, DECRQSS). The helper therefore passes the pty's output through
+  an allow-list (`term_filter.rs`, in the shape of the VT500-series parser):
+  text, and what a TUI draws with (SGR, the cursor, erasing and scrolling, the
+  alternate screen, bracketed paste, synchronized output, focus and mouse
+  reporting). Every other sequence is dropped whole and counted, never
+  rewritten: every OSC, DCS, APC, PM and SOS string, every query, C1 controls
+  raw or as UTF-8, invalid UTF-8, and any sequence carrying a number over 9999
+  (no screen needs one, and emulators have mishandled huge counts). A sequence
+  split across reads is judged as one, and only whole units go on.
+  - What the filter passes still draws anything, a fake "detached" screen
+    included. So the client (`scripts/gas_terminal.mjs`) owns the window
+    title while attached ("GAS: <sandbox> (Ctrl-] detaches)"), which the
+    harness cannot set, and gives the old title back when it leaves.
+  - Any guest process can dial the terminal port. A connection is the
+    terminal only if its hello carries the runner's one-time token, compared
+    in constant time, and the request id of the start waiting for it; any
+    other connection is dropped.
+  - The harness never holds the pty's master (it is opened close-on-exec),
+    and its keys and sizes come only from the attached client, which must be
+    the sandbox's owner by kernel uid, one at a time.
+  - When the host's end closes, the runner hangs up the pty, which ends the
+    harness's session.
 - **Ownership.** A sandbox belongs to the uid that created it. Any other uid gets
   `not_found`. The workspace source must be below `workspace_roots` and owned by
   the caller. With `import_archive` and `fetch_archive` the helper never opens
@@ -236,6 +321,10 @@ the jail.
   server and query it, even within one call.
 - Leases of one session share one tool uid, so their calls run one at a time.
   Running them in parallel needs a uid per lease.
+- A harness's terminal belongs to the sandbox's owner, the gateway's account.
+  A developer whose uid differs (installed services) cannot attach directly.
+  A client that attaches late gets the harness's modes and a redraw, not its
+  scrollback.
 - Per-call limits need a cgroup v2 the runner can write. The Firecracker guest
   has one; the container backend mounts it read-only, so there a call that
   carries limits is refused, and a platform with lease limits needs the
@@ -286,7 +375,8 @@ command runs changes.
   `startHarness` is held to the same: the gateway asks the broker for a
   harness receipt (`commitHarnessStart`, under the session's live lease) and
   the helper redeems it (`harness.redeem`) against the sha256 of the argv,
-  env, cwd and MCP config it is about to start (`harness_digest`). Without
+  env, cwd and MCP config it is about to start, and of whether it starts on
+  a terminal, not the terminal's size (`harness_digest`). Without
   `broker`, execs and harness starts need no receipt
   (`platforms/halo/install_broker.sh`).
 - **Per session.** One VM per agent session, booted on its first admitted

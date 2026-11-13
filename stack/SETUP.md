@@ -209,8 +209,10 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --harness host \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
+  [--mcp-servers <servers.json>] \
   [--promote "$AUDIT_DB"]      # move an existing ledger in (stop its gateway first)
 bash platforms/halo/probe_service_accounts.sh   # as the desk user: what it can no longer reach
 ```
@@ -222,6 +224,16 @@ DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install. A service that does not get ready fails
 the install, after its status and log.
+
+`--harness` says where the harness runs. Its default, `vm`, has the session
+microVM start the harness, and the installed services cannot run that yet:
+the sandbox helper, as `gas-sandbox`, cannot reach the gateway's channel
+socket, and in that mode the gateway binds no TCP port. So the installer
+refuses it, and `--harness host` is the mode to install: Claude Code runs on
+the desk as `--desk-user`, its tool calls in the session microVM
+(`HARNESS_IN_VM=0`). A re-run keeps `host`. Whatever `--profile`, the
+installer asks the gateway's own start-up check about the harness settings
+first, and `--env` cannot set `HARNESS_IN_VM` or `HARNESS_ARGV`.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
@@ -240,6 +252,22 @@ gateway's account, with a key or socket directory another account could
 change, or with anyone but the gateway in the ticket socket's group. Without
 an App, `sudo bash /opt/gas/stack/platforms/halo/probe_credential_proxy.sh`
 checks the same separation with a made-up token and a pretend GitHub.
+
+`--mcp-servers` installs the outside MCP server list (`GAS_MCP_SERVERS`) as
+`/etc/gas/mcp-servers.json`, which the gateway and the credential proxy both
+read. When it has an HTTP server with `"auth": "person"`, `gas-cred` runs
+with or without an App and holds each person's tokens for it in
+`/var/lib/gas-cred`. The desk user signs in once per server, before the
+session that uses it:
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_signin.mjs github   # a device code, or a URL and a pasted address
+/opt/gas/bin/node /opt/gas/stack/scripts/gas_signin.mjs --status
+```
+
+The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
+`gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
+from the kernel, as the session door does.
 `--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6), and so does
 an install over one whose gateway still had the ledger: the ledger goes to
 the broker, the wallet and state tree to the gateway, and the old path is left

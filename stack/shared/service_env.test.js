@@ -19,6 +19,7 @@ import { subagentLimits } from "./subagent_limits.js";
 
 const SERVICE_ENV = fileURLToPath(new URL("../platforms/halo/service_env.sh", import.meta.url));
 const CHECK = fileURLToPath(new URL("../scripts/production_env_check.mjs", import.meta.url));
+const HARNESS_CHECK = fileURLToPath(new URL("../scripts/harness_env_check.mjs", import.meta.url));
 const skip = process.platform === "win32" ? "the installed services are Linux" : false;
 
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
@@ -33,25 +34,47 @@ const envOf = (text) =>
       .map((m) => [m[1], m[2]]),
   );
 
-/** broker_env and gateway_env as the installer runs them (set -euo pipefail). */
-function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token" } = {}) {
+/** broker_env, gateway_env and cred_env as the installer runs them (set -euo pipefail). */
+function generated({ profile = "production", noDc = 0, extra = [], catalog = "", token = "/etc/gas/defenseclaw.token", cred = 0, person = 0, servers = "", harness = "host" } = {}) {
   const script = `
 set -euo pipefail
 . ${q(SERVICE_ENV)}
 uid_of(){ echo 990; }
 gid_of(){ echo 961; }
+HARNESS=${q(harness)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
-TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=0 CRED_PORT=13410
+TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
 broker_env
 echo ---
-gateway_env ${q(catalog)} ${q(token)}
+gateway_env ${q(catalog)} ${q(token)} ${q(servers)}
+echo ---
+cred_env
 `;
   const r = spawnSync("bash", ["-c", script], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  const [broker, gateway] = r.stdout.split("---\n");
-  return { broker: envOf(broker), gateway: envOf(gateway), gatewayText: gateway };
+  const [broker, gateway, credential] = r.stdout.split("---\n");
+  return { broker: envOf(broker), gateway: envOf(gateway), gatewayText: gateway, cred: envOf(credential) };
 }
+
+test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
+  const personOnly = generated({ person: 1, servers: "/etc/gas/mcp-servers.json" });
+  assert.equal(personOnly.gateway.GAS_MCP_SERVERS, "/etc/gas/mcp-servers.json");
+  assert.equal(personOnly.gateway.GATEWAY_CREDENTIAL_TICKET_SOCK, "/run/gas-cred/ticket.sock");
+  assert.equal(personOnly.gateway.GAS_SIGNIN_SOCK, "/run/gas-cred/signin.sock");
+  assert.equal(personOnly.gateway.GATEWAY_CREDENTIAL_PROXY, undefined, "no App, no git hop");
+  assert.equal(personOnly.cred.GAS_MCP_SERVERS, personOnly.gateway.GAS_MCP_SERVERS);
+  assert.deepEqual(
+    [personOnly.cred.CREDENTIAL_PERSON_STORE, personOnly.cred.CREDENTIAL_SIGNIN_SOCK, personOnly.cred.CREDENTIAL_SIGNIN_GID, personOnly.cred.GAS_PEERCRED_BIN],
+    ["/var/lib/gas-cred/person-tokens.json", "/run/gas-cred/signin.sock", "961", "/opt/gas/bin/gas-peercred"],
+  );
+  assert.equal(personOnly.cred.GITHUB_APP_PRIVATE_KEY_FILE, undefined);
+  const app = generated({ cred: 1 });
+  assert.deepEqual([app.gateway.GATEWAY_CREDENTIAL_PROXY, app.gateway.GATEWAY_CREDENTIAL_TICKET_SOCK], ["http://127.0.0.1:13410", "/run/gas-cred/ticket.sock"]);
+  assert.deepEqual([app.cred.GITHUB_APP_PRIVATE_KEY_FILE, app.cred.CATALOG_PATH, app.cred.CREDENTIAL_SIGNIN_SOCK], ["/etc/gas/github-app.pem", "/etc/gas/catalog.json", undefined]);
+  assert.equal(app.gateway.GAS_SIGNIN_SOCK, undefined);
+  assert.equal(generated().gateway.GATEWAY_CREDENTIAL_TICKET_SOCK, undefined, "neither: no proxy");
+});
 
 test("by default the broker and the gateway both run the production profile, the gateway with DefenseClaw's consult", { skip }, () => {
   const { broker, gateway } = generated();
@@ -178,7 +201,49 @@ test("the generated gateway settings pass the production check once it has the s
 
     const amdOnly = check({ noDc: 1, extra: selector });
     assert.ok(amdOnly.reasons.some((r) => r.startsWith("GAS_POLICY_ENGINES=amd")), amdOnly.reasons.join("; "));
+
+    const servers = join(dir, "mcp-servers.json");
+    writeFileSync(servers, JSON.stringify([{ name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "person", oauth: { authorization_server: "https://github.com/login/oauth", scopes: ["repo"] } }]));
+    assert.deepEqual(check({ servers, person: 1, extra: selector }).reasons, laya, "a person server, with the door and the ticket socket the installer writes");
+    assert.ok(check({ servers, person: 0, extra: selector }).reasons.some((r) => /needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)), "and refused without the proxy");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** What the gateway's start-up check says about this gateway.env text. */
+function harnessCheck(text) {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-harness-"));
+  try {
+    const file = join(dir, "gateway.env");
+    writeFileSync(file, text);
+    const r = spawnSync(process.execPath, [HARNESS_CHECK, file], { encoding: "utf8" });
+    return { code: r.status, reasons: r.stdout.split("\n").filter(Boolean) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("--harness host keeps the harness on the host, and the gateway starts", { skip }, () => {
+  for (const profile of ["production", "dev"]) {
+    const { gateway, gatewayText } = generated({ profile, harness: "host" });
+    assert.equal(gateway.HARNESS_IN_VM, "0", profile);
+    assert.equal(gateway.HARNESS_ARGV, undefined, profile);
+    assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] }, profile);
+  }
+});
+
+test("a gateway.env without a harness mode is refused for the missing HARNESS_ARGV, as the gateway refuses it (#107)", { skip }, () => {
+  const old = generated({ harness: "" });
+  assert.equal(old.gateway.HARNESS_IN_VM, undefined);
+  assert.deepEqual(harnessCheck(old.gatewayText), { code: 1, reasons: ["HARNESS_IN_VM=1 needs HARNESS_ARGV, the harness the session VM starts"] });
+});
+
+test("--env cannot set HARNESS_IN_VM or HARNESS_ARGV; only --harness chooses them", { skip }, () => {
+  const argv = JSON.stringify(["/harness/bin/claude", "-p", "hi"]);
+  const { gateway, gatewayText } = generated({ harness: "host", extra: ["HARNESS_IN_VM=1", `HARNESS_ARGV=${argv}`, "GAS_HARNESS_TOOLS=none"] });
+  assert.equal(gateway.HARNESS_IN_VM, "0");
+  assert.equal(gateway.HARNESS_ARGV, undefined);
+  assert.equal(gateway.GAS_HARNESS_TOOLS, "none");
+  assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
 });

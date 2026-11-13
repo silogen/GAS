@@ -168,6 +168,84 @@ export function redeemHarness(
   return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
 }
 
+const TERMINAL_SIDE = (n) => Number.isInteger(n) && n >= 1 && n <= 1000;
+const TERMINAL_ENDS = new Set(["client_left", "harness_ended", "lease_not_active", "helper_closed", "gateway_closing"]);
+
+/**
+ * The gateway's ask before a person's terminal reaches the session's harness
+ * (the session door's terminal). The lease and every ancestor must be ACTIVE,
+ * and the person must be the one the kernel named when the session started:
+ * the lease's principal_uid, read by the session door. The check and the
+ * axis.terminal.attach event are one write.
+ */
+export function attachTerminal(sink, { session, lease_id, uid, sandbox_id, rows, cols } = {}, { now = Date.now() / 1000 } = {}) {
+  const sid = typeof session === "string" ? session : "";
+  const lid = typeof lease_id === "string" ? safeLeaseId(lease_id) : null;
+  const sandbox = typeof sandbox_id === "string" && /^sbx-[0-9a-f]{1,32}$/.test(sandbox_id) ? sandbox_id : null;
+  if (!sid || !lid || !Number.isInteger(uid) || uid < 0 || !sandbox || !TERMINAL_SIDE(rows) || !TERMINAL_SIDE(cols)) {
+    return refuse("invalid_attach");
+  }
+  const out = sink.runInWriteTx(() => {
+    const live = liveLease(sink, lid);
+    if (!live.ok) return refuse(live.reason);
+    if (live.row.principal_uid == null || live.row.principal_source !== "kernel") return refuse("owner_not_kernel_named");
+    if (Number(live.row.principal_uid) !== uid) return refuse("not_the_owner");
+    sink.insertEvent({
+      event: "axis.terminal.attach",
+      time: now,
+      identity: { session: sid },
+      lease_id: lid,
+      lease_epoch: live.row.lease_epoch,
+      uid,
+      sandbox_id: sandbox,
+      size: { rows, cols },
+    });
+    return { ok: true, reason: null, lease_id: lid, lease_epoch: live.row.lease_epoch };
+  });
+  return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
+}
+
+/** Whether an attached terminal may stay: its lease still lives, at the epoch it was attached at. */
+export function checkTerminal(sink, { lease_id, lease_epoch } = {}) {
+  const lid = typeof lease_id === "string" ? safeLeaseId(lease_id) : null;
+  if (!lid) return refuse("invalid_attach");
+  const live = liveLease(sink, lid);
+  if (!live.ok) return refuse(live.reason);
+  if (Number(live.row.lease_epoch) !== Number(lease_epoch)) return refuse("stale_epoch");
+  return { ok: true, reason: null };
+}
+
+/**
+ * The end of an attach: the bytes each way, what the sandbox helper's filter
+ * dropped, by kind, and why it ended. One axis.terminal.detach event; never
+ * the terminal's content.
+ */
+export function detachTerminal(sink, { session, lease_id, uid, sandbox_id, bytes_out, bytes_in, dropped, reason } = {}, { now = Date.now() / 1000 } = {}) {
+  const sid = typeof session === "string" ? session : "";
+  const lid = typeof lease_id === "string" ? safeLeaseId(lease_id) : null;
+  if (!sid || !lid || !Number.isInteger(uid) || uid < 0 || typeof sandbox_id !== "string") return refuse("invalid_detach");
+  const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : null);
+  const kinds = Object.entries(dropped && typeof dropped === "object" && !Array.isArray(dropped) ? dropped : {})
+    .filter(([kind, n]) => /^[a-z0-9_]{1,32}$/.test(kind) && count(n) !== null)
+    .slice(0, 16);
+  const out = sink.runInWriteTx(() => {
+    sink.insertEvent({
+      event: "axis.terminal.detach",
+      time: now,
+      identity: { session: sid },
+      lease_id: lid,
+      uid,
+      sandbox_id: sandbox_id.slice(0, 64),
+      bytes_out: count(bytes_out),
+      bytes_in: count(bytes_in),
+      dropped: Object.fromEntries(kinds),
+      reason: TERMINAL_ENDS.has(reason) ? reason : "client_left",
+    });
+    return { ok: true, reason: null };
+  });
+  return typeof out?.ok === "boolean" ? out : refuse("store_unavailable");
+}
+
 /**
  * The credential proxy's question before it issues a ticket.
  *   fetch: the asking run (command_id) was admitted under a lease that is
@@ -221,6 +299,26 @@ export function checkTicket(sink, { purpose, command_id, campaign_id } = {}, { n
     };
   }
   return refuse("invalid_scope");
+}
+
+/**
+ * The credential proxy's question before it hands a session a person's token
+ * for an outside MCP server (shared/person_signin.js): the lease is a
+ * work-root, it is ACTIVE, and the kernel named its owner at a session door
+ * (principal_source kernel). The answer is that owner's uid; the proxy gives
+ * out only that uid's token. A root carries no session, so which session
+ * presents it is the gateway's word, as the uid it records is.
+ */
+export function checkPersonLease(sink, { lease_id } = {}) {
+  const lid = safeLeaseId(lease_id);
+  if (!lid) return refuse("invalid_lease");
+  const live = liveLease(sink, lid);
+  if (!live.ok) return refuse(live.reason);
+  if (live.row.parent_lease_id) return refuse("not_a_root");
+  if (live.row.principal_source !== "kernel" || !Number.isInteger(live.row.principal_uid)) {
+    return refuse("owner_not_kernel_named");
+  }
+  return { ok: true, reason: null, uid: live.row.principal_uid };
 }
 
 /**

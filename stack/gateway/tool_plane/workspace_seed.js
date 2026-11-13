@@ -263,6 +263,26 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     retired(leaseId) {
       if (leaseId) retired.add(leaseId);
     },
+    /** An approval replaced `leaseId`, its turn's held lease, with the lease
+     *  `identity` acts on now. That lease takes the work over as soon as
+     *  whatever seeded the held one has settled: a later session refuses a
+     *  revoked head, and the approved lease may never run a call. */
+    supersede(leaseId, identity) {
+      if (leaseId) retired.add(leaseId);
+      const target = safeLeaseId(identity?.lineage?.lease_id);
+      if (!target) return Promise.resolve(null);
+      if (!seeded.has(target)) {
+        const before = seeded.get(leaseId) ?? Promise.resolve(null);
+        seeded.set(
+          target,
+          before.then(() => seed(identity, target)).catch((e) => {
+            log(`workspace seed for ${target}: ${e.message}`);
+            return null;
+          }),
+        );
+      }
+      return seeded.get(target);
+    },
     /** Seeds the call's lease once; every call of that lease waits for it. */
     ensure(identity) {
       const target = safeLeaseId(identity?.lineage?.lease_id);

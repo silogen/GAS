@@ -14,7 +14,8 @@
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
-#     [--catalog <catalog.json>] [--cred-port 13410] [--profile production|dev]
+#     [--catalog <catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
+#     [--profile production|dev] [--harness host|vm]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
@@ -38,11 +39,28 @@
 # GAS_PROFILE: only --profile does, or a later line would turn the production
 # check off.
 #
+# --harness says where the harness runs. vm, the default, has the session
+# microVM start it; the installed services cannot run that yet (the helper,
+# as gas-sandbox, cannot reach the gateway's channel socket, and the gateway
+# binds no TCP port for the readiness check), so it is refused. host runs
+# Claude Code on this machine as --desk-user, its tool calls in the session
+# microVM (HARNESS_IN_VM=0). A re-run without --harness keeps host if the last
+# install wrote it. --env cannot set HARNESS_IN_VM or HARNESS_ARGV, and the
+# gateway's own start-up check runs before anything changes, whatever --profile.
+#
 # Publishing to GitHub needs a GitHub App: its id, its installation id and its
 # private key, and a --catalog whose github egress row names the repository and
 # its repository_id. The credential proxy then runs as gas-cred: neither the
 # desk user nor the gateway's account can read the key or the proxy's memory,
 # and only gas can ask it for tickets. Without an App there is no publish.
+#
+# --mcp-servers is the GAS_MCP_SERVERS list (gateway/outside_mcp.js), kept as
+# /etc/gas/mcp-servers.json for the gateway and the credential proxy alike; a
+# re-run keeps it, and --mcp-servers none removes it. An
+# HTTP server in it with "auth": "person" is reached with the token of whoever
+# started the session: the desk user signs in to it once, on the host
+# (scripts/gas_signin.mjs), and gas-cred keeps the tokens in /var/lib/gas-cred,
+# with or without an App.
 #
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
@@ -53,12 +71,13 @@
 #                       in --ledger-key is removed), mcp-token (root:gas-users, 0640),
 #                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
 #                       the --github-app-key file is removed), credential-proxy.env,
-#                       catalog.json and its pin
+#                       catalog.json and its pin, mcp-servers.json
 #   /var/lib/gas-broker gas-broker, 0700: the ledger; only the broker writes it
 #   /var/lib/gas        gas, 0700: the gateway's wallet and state tree
 #   /var/lib/gas-sandbox gas-sandbox, 0700: the microVMs' disks and the snapshot template
 #   /var/lib/gas-audit  gas-broker:gas-audit, 2750: read-only ledger snapshots
 #   /var/lib/gas-policy gas-policy, 0700: DefenseClaw's home
+#   /var/lib/gas-cred   gas-cred, 0700: people's tokens for "auth": "person" servers
 #   accounts            gas (gateway), gas-broker (the broker: the ledger's only writer;
 #                       joins the TPM group), gas-sandbox (sandbox helper and its
 #                       Firecracker VMMs; joins the kvm group), gas-policy (DefenseClaw),
@@ -75,8 +94,12 @@
 #                       and --desk-user, and the gateway reads which uid asked with
 #                       SO_PEERCRED through /opt/gas/bin/gas-peercred (built here from
 #                       stack/shared/peercred.c). The session is that account's.
+#   sign-in             /run/gas-cred/signin.sock (gas-cred:gas-signin, 0660), with a person
+#                       server: gas-signin holds gas-cred and --desk-user, and the proxy
+#                       reads who signs in the same way
 #   units               gas-broker, gas-sandbox, gas-policy, gas-gateway, gas-cred with an
-#                       App, and gas-approver (install_approver.sh) when --approver is given
+#                       App or a person server, and gas-approver (install_approver.sh)
+#                       when --approver is given
 #
 # The sandbox helper cannot open the gateway's state tree: the gateway packs a
 # lease directory itself and sends the tar, and applies the sandbox's tar at
@@ -115,7 +138,8 @@ uninstall(){
 
 DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
 TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970 PROFILE=production
-APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT=""
+APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
+HARNESS=""
 APPROVERS=() EXTRA_ENV=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -135,11 +159,13 @@ while [ $# -gt 0 ]; do
     --promote) PROMOTE="$2"; shift 2 ;;
     --env) EXTRA_ENV+=("$2"); shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
+    --harness) HARNESS="$2"; shift 2 ;;
     --github-app-id) APP_ID="$2"; shift 2 ;;
     --github-app-installation) APP_INSTALL="$2"; shift 2 ;;
     --github-app-key) APP_KEY="$2"; shift 2 ;;
     --catalog) CATALOG="$2"; shift 2 ;;
     --cred-port) CRED_PORT="$2"; shift 2 ;;
+    --mcp-servers) SERVERS_FILE="$2"; shift 2 ;;
     *) die "unknown option $1 (see the header of $0)" ;;
   esac
 done
@@ -171,6 +197,17 @@ done
 [ -n "$WITNESS_URL" ] || die "--witness-url is required"
 [ -s "$WITNESS_PUB" ] || die "--witness-pubkey <the witness's public key file> is required"
 case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;; esac
+# A re-run without --harness keeps host if the last install wrote it.
+if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
+  && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
+  HARNESS=host
+fi
+HARNESS="${HARNESS:-vm}"
+case "$HARNESS" in
+  host) ;;
+  vm) die "--harness vm (the default): the installed services cannot run the harness in the session microVM yet, so the gateway would not start. Install with --harness host: Claude Code runs on this machine as $DESK_USER, and its tool calls still run in the session microVM (HARNESS_IN_VM=0)" ;;
+  *) die "--harness is host or vm" ;;
+esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
@@ -214,6 +251,33 @@ if [ "$CRED" = 1 ]; then
     console.log(d.repo + ' (repository_id ' + d.repository_id + ')');" "$dest_catalog")" \
     || die "$dest_catalog has no single github dest with a repository_id"
 fi
+# The outside MCP servers: the gateway and the credential proxy read one list.
+SERVERS="$ETC/mcp-servers.json"
+servers_src="$SERVERS_FILE"
+if [ "$SERVERS_FILE" = none ]; then
+  servers_src=""
+elif [ -n "$SERVERS_FILE" ]; then
+  [ -s "$SERVERS_FILE" ] || die "no server list at $SERVERS_FILE"
+  "$NODE" --input-type=module -e "import { outsideServersFromEnv } from '$STACK/gateway/outside_mcp.js'; outsideServersFromEnv({ GAS_MCP_SERVERS: process.argv[1] });" "$SERVERS_FILE" \
+    || die "$SERVERS_FILE is not a GAS_MCP_SERVERS list the gateway loads"
+elif [ -s "$SERVERS" ]; then
+  servers_src="$SERVERS"
+fi
+has_person(){ "$NODE" --input-type=module -e "import { personServersFromEnv } from '$STACK/shared/person_auth.js'; process.exit(personServersFromEnv({ GAS_MCP_SERVERS: process.argv[1] }).length ? 0 : 1);" "$1"; }
+for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
+  case "$kv" in
+    GAS_MCP_SERVERS=*)
+      [ -z "$servers_src" ] || die "--env GAS_MCP_SERVERS beside --mcp-servers: give the list once, with --mcp-servers"
+      ! has_person "${kv#GAS_MCP_SERVERS=}" 2>/dev/null \
+        || die "--env GAS_MCP_SERVERS lists an \"auth\": \"person\" server: give the list with --mcp-servers, so the credential proxy reads it too"
+      ;;
+  esac
+done
+PERSON=0
+if [ -n "$servers_src" ] && has_person "$servers_src"; then PERSON=1; fi
+# gas-cred runs for the App, for people's sign-in, or both.
+PROXY=0
+if [ "$CRED" = 1 ] || [ "$PERSON" = 1 ]; then PROXY=1; fi
 SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket"
 for g in gas gas-broker gas-sandbox gas-cred $SOCKET_GROUPS; do
   if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx "$g"; then
@@ -245,8 +309,21 @@ done
 uid_of(){ id -u "$1"; }
 gid_of(){ getent group "$1" | cut -d: -f3; }
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
-  reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use --profile production|dev"
+  case "${kv%%=*}" in
+    GAS_PROFILE) chooser="--profile production|dev" ;;
+    *) chooser="--harness host|vm" ;;
+  esac
+  reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use $chooser"
 done
+# The gateway refuses to start without what its harness mode needs: ask it
+# now, whatever --profile, so a refusal changes nothing.
+harness_check="$(mktemp)"
+gateway_env "" "" "" > "$harness_check"
+if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")"; then
+  rm -f "$harness_check"
+  die "the gateway would refuse to start: ${reasons//$'\n'/; }"
+fi
+rm -f "$harness_check"
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
 # nothing; the token and the catalog's pin it checks are made further down.
@@ -260,7 +337,9 @@ if [ "$PROFILE" = production ]; then
       "$catalog_check" > "$check/catalog.digest"
   fi
   : > "$check/defenseclaw.token"
-  gateway_env "$catalog_check" "$check/defenseclaw.token" > "$check/gateway.env"
+  servers_check=""
+  if [ -n "$servers_src" ]; then servers_check="$check/mcp-servers.json"; cp "$servers_src" "$servers_check"; fi
+  gateway_env "$catalog_check" "$check/defenseclaw.token" "$servers_check" > "$check/gateway.env"
   if ! reasons="$("$NODE" "$STACK/scripts/production_env_check.mjs" "$check/gateway.env")"; then
     rm -rf "$check"
     die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev"
@@ -275,7 +354,7 @@ id gas >/dev/null 2>&1 || useradd --system --home-dir "$VAR" --no-create-home --
 id gas-broker >/dev/null 2>&1 || useradd --system --home-dir "$BROKER" --no-create-home --shell /usr/sbin/nologin gas-broker
 id gas-sandbox >/dev/null 2>&1 || useradd --system --home-dir "$SANDBOX" --no-create-home --shell /usr/sbin/nologin gas-sandbox
 id gas-policy >/dev/null 2>&1 || useradd --system --home-dir "$POLICY" --no-create-home --shell /usr/sbin/nologin gas-policy
-[ "$CRED" = 0 ] || id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
+[ "$PROXY" = 0 ] || id gas-cred >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gas-cred
 # Earlier installs handed every socket to gas's own group, so each service
 # that joined it could reach the others' sockets.
 for u in gas-sandbox gas-cred gas-broker; do
@@ -294,7 +373,7 @@ socket_group(){
 socket_group gas-helper-socket gas-sandbox gas
 socket_group gas-broker-gateway gas-broker gas
 socket_group gas-broker-helper gas-broker gas-sandbox
-if [ "$CRED" = 1 ]; then
+if [ "$PROXY" = 1 ]; then
   socket_group gas-broker-proxy gas-broker gas-cred
   socket_group gas-ticket-socket gas-cred gas
 else
@@ -302,6 +381,8 @@ else
 fi
 # The session door's group says who may reach it; the kernel says who asked.
 socket_group gas-session gas "$DESK_USER"
+# The same for the credential proxy's sign-in socket.
+[ "$PERSON" = 0 ] || socket_group gas-signin gas-cred "$DESK_USER"
 for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   dev="${pair%%:*}" who="${pair#*:}"
   [ -e "$dev" ] || continue
@@ -371,6 +452,10 @@ if [ -s "$ETC/catalog.json" ]; then
     "$ETC/catalog.json" > "$ETC/catalog.digest"
   chmod 0644 "$ETC/catalog.digest"
 fi
+# Root's alone: it says where a person's token may go.
+if [ "$SERVERS_FILE" = none ]; then rm -f "$SERVERS"
+elif [ -n "$SERVERS_FILE" ]; then install -m 0644 "$SERVERS_FILE" "$SERVERS.new"; mv "$SERVERS.new" "$SERVERS"; fi
+[ ! -s "$SERVERS" ] || { chown root:root "$SERVERS"; chmod 0644 "$SERVERS"; }
 if [ "$CRED" = 1 ]; then
   if [ -n "$APP_KEY" ] && [ "$(realpath "$APP_KEY")" != "$ETC/github-app.pem" ]; then
     install -o gas-cred -g gas-cred -m 0600 "$APP_KEY" "$ETC/github-app.pem"
@@ -394,8 +479,19 @@ chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
 
 installed_catalog=""
 [ ! -s "$ETC/catalog.json" ] || installed_catalog="$ETC/catalog.json"
-gateway_env "$installed_catalog" "$ETC/defenseclaw.token" > "$ETC/gateway.env.new"
-chmod 0600 "$ETC/gateway.env.new"; mv "$ETC/gateway.env.new" "$ETC/gateway.env"
+installed_servers=""
+[ ! -s "$SERVERS" ] || installed_servers="$SERVERS"
+gateway_env "$installed_catalog" "$ETC/defenseclaw.token" "$installed_servers" > "$ETC/gateway.env.new"
+chmod 0600 "$ETC/gateway.env.new"
+# The file is written whole each time, so a line added by hand is not carried
+# over: keep the old file, and name the settings the new one lacks.
+if [ -f "$ETC/gateway.env" ]; then
+  keys(){ sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$1" | sort -u; }
+  dropped="$(comm -23 <(keys "$ETC/gateway.env") <(keys "$ETC/gateway.env.new") | tr '\n' ' ')"
+  install -m 0600 "$ETC/gateway.env" "$ETC/gateway.env.previous"
+  [ -z "$dropped" ] || echo "not in the new gateway.env (pass each with --env KEY=VALUE to keep it): ${dropped% }; the old file is $ETC/gateway.env.previous"
+fi
+mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 
 # "broker": every exec carries the broker's run receipt, the start gate's
 # probe calls too (scripts/probe_envelope_policies.mjs).
@@ -536,10 +632,10 @@ WantedBy=multi-user.target
 EOF
 fi
 
-if [ "$CRED" = 1 ]; then
+if [ "$PROXY" = 1 ]; then
 cat > "$UNITS/gas-cred.service" <<EOF
 [Unit]
-Description=GAS credential proxy (holds the GitHub App key)
+Description=GAS credential proxy (the GitHub App key, and people's sign-ins to outside MCP servers)
 Wants=network-online.target gas-broker.service
 After=network-online.target gas-broker.service
 
@@ -548,15 +644,9 @@ User=gas-cred
 Group=gas-cred
 RuntimeDirectory=gas-cred
 RuntimeDirectoryMode=0711
-EnvironmentFile=$CRED_ENV
-Environment=GAS_LAYOUT=system
-Environment=GATEWAY_UID=$(id -u gas)
-Environment=CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock
-Environment=CREDENTIAL_TICKET_GID=$(gid_of gas-ticket-socket)
-Environment=GAS_BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock
-Environment=GAS_BROKER_UID=$(id -u gas-broker)
-Environment=GITHUB_APP_PRIVATE_KEY_FILE=$ETC/github-app.pem
-Environment=CATALOG_PATH=$ETC/catalog.json
+$([ "$PERSON" = 0 ] || printf 'StateDirectory=gas-cred\nStateDirectoryMode=0700')
+$([ "$CRED" = 0 ] || echo "EnvironmentFile=$CRED_ENV")
+$(cred_env | sed 's/^/Environment=/')
 ExecStart=$OPT/bin/node $OPT/stack/scripts/credential_proxy_server.mjs
 Restart=on-failure
 RestartSec=5
@@ -576,8 +666,8 @@ cat > "$UNITS/gas-gateway.service" <<EOF
 [Unit]
 Description=GAS gateway (inference and /mcp; the ledger through the broker)
 Requires=gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")
-$([ "$CRED" = 0 ] || echo "Wants=gas-cred.service")
-After=network.target gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "$CRED" = 0 ] || echo " gas-cred.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
+$([ "$PROXY" = 0 ] || echo "Wants=gas-cred.service")
+After=network.target gas-broker.service gas-sandbox.service$([ "$NO_DC" = 1 ] || echo " gas-policy.service")$([ "$PROXY" = 0 ] || echo " gas-cred.service")$([ "${#APPROVERS[@]}" -eq 0 ] || echo " gas-approver.service")
 
 [Service]
 User=gas
@@ -604,7 +694,8 @@ systemctl daemon-reload
 
 if [ "${#APPROVERS[@]}" -gt 0 ]; then
   say "approver for gas"
-  NODE="$OPT/bin/node" STACK="$OPT/stack" bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
+  GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" \
+    bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
   systemctl restart gas-approver.service
 fi
 
@@ -623,8 +714,9 @@ for _ in $(seq 1 150); do
 done
 [ -S /run/gas-broker/gateway.sock ] || not_ready gas-broker "no /run/gas-broker/gateway.sock"
 systemctl enable --now gas-sandbox.service
-# The helper binds its socket after it has built the snapshot template.
-for _ in $(seq 1 100); do
+# The helper binds its socket after it has built the snapshot template, which
+# takes 20 to 30 s on a nested-KVM host: up to two minutes while it runs.
+for _ in $(seq 1 600); do
   [ -S /run/gas-sandbox/helper.sock ] && break
   systemctl is-active --quiet gas-sandbox.service || break
   sleep 0.2
@@ -635,14 +727,16 @@ if [ "$NO_DC" = 0 ]; then
   wait_http "http://127.0.0.1:$DC_API_PORT/health" 100 "systemctl is-active --quiet gas-policy.service" \
     || not_ready gas-policy "nothing answers on http://127.0.0.1:$DC_API_PORT/health"
 fi
-if [ "$CRED" = 1 ]; then
+if [ "$PROXY" = 1 ]; then
   systemctl enable --now gas-cred.service
+  cred_ready(){ [ -S /run/gas-cred/ticket.sock ] && { [ "$PERSON" = 0 ] || [ -S /run/gas-cred/signin.sock ]; }; }
   for _ in $(seq 1 75); do
-    [ -S /run/gas-cred/ticket.sock ] && break
+    cred_ready && break
     systemctl is-active --quiet gas-cred.service || break
     sleep 0.2
   done
   [ -S /run/gas-cred/ticket.sock ] || not_ready gas-cred "no /run/gas-cred/ticket.sock"
+  cred_ready || not_ready gas-cred "no /run/gas-cred/signin.sock"
 fi
 systemctl enable --now gas-gateway.service
 answered=0
@@ -659,10 +753,16 @@ cat <<EOF
 GAS runs as protected services (GAS_LAYOUT=system).
   gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
   ledger      $BROKER/audit.db, written by gas-broker alone    logs: journalctl -u gas-broker -f
+  harness     host: Claude Code runs as $DESK_USER on this machine, its tool calls in the session microVM (HARNESS_IN_VM=0)
 $(if [ "$CRED" = 1 ]; then
   echo "  publish     gas-cred holds the App key for $dest; git hop 127.0.0.1:$CRED_PORT, logs: journalctl -u gas-cred -f"
 else
   echo "  publish     none: no GitHub App (--github-app-id, --github-app-installation, --github-app-key)"
+fi)
+$(if [ "$PERSON" = 1 ]; then
+  echo "  sign-in     as $DESK_USER, once per \"auth\": \"person\" server, before the session that uses it:"
+  echo "              $OPT/bin/node $OPT/stack/scripts/gas_signin.mjs <server>   (and --status, --signout <server>)"
+  echo "              (group gas-signin: log in again first; gas-cred keeps the tokens in /var/lib/gas-cred)"
 fi)
   session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
               (group gas-session: log in again first; the gateway runs nothing until then,

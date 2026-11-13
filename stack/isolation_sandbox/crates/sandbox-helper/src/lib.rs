@@ -18,6 +18,8 @@ mod harness_forward;
 mod helper;
 pub mod oci;
 pub mod server;
+mod term_filter;
+mod terminal;
 pub mod tree;
 
 use std::{fmt::Write as _, path::Path};

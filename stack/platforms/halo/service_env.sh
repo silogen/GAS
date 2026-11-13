@@ -4,11 +4,11 @@
 # SPDX-License-Identifier: MIT
 
 # service_env.sh — what install_service_accounts.sh writes to /etc/gas/broker.env
-# and /etc/gas/gateway.env. Sourced by the installer (and by
-# shared/service_env.test.js); it only prints. It reads the installer's
-# settings: PROFILE, DESK_USER, OPT, ETC, VAR, BROKER, AUDIT, TPM_HANDLE,
-# WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED, CRED_PORT, APPROVERS and
-# EXTRA_ENV, and its uid_of and gid_of.
+# and /etc/gas/gateway.env, and the credential proxy's settings in its unit.
+# Sourced by the installer (and by shared/service_env.test.js); it only
+# prints. It reads the installer's settings: PROFILE, DESK_USER, OPT, ETC, VAR,
+# BROKER, AUDIT, TPM_HANDLE, WITNESS_URL, GW_PORT, NO_DC, DC_API_PORT, CRED,
+# CRED_PORT, PERSON, HARNESS, APPROVERS and EXTRA_ENV, and its uid_of and gid_of.
 
 # A --env setting the broker enforces from its own environment: it goes to
 # broker.env as well as gateway.env, or the broker would keep its default.
@@ -23,9 +23,10 @@ broker_owned(){
 # --profile chooses GAS_PROFILE. A later --env line would override it, and
 # productionGuard would then treat the file as non-production and skip every
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
+# --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read.
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -61,9 +62,10 @@ broker_env(){
   done
 }
 
-# $1: the catalog the gateway pins (empty for none); $2: DefenseClaw's token file.
+# $1: the catalog the gateway pins (empty for none); $2: DefenseClaw's token
+# file; $3: the outside MCP server list (empty for none).
 gateway_env(){
-  local catalog="$1" token="$2" kv
+  local catalog="$1" token="$2" servers="${3:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   [ "$PROFILE" = dev ] || echo "GAS_PROFILE=production"
@@ -79,6 +81,8 @@ gateway_env(){
   echo "SANDBOX_SOCKET=/run/gas-sandbox/helper.sock"
   echo "SANDBOX_TREE_BIN=$OPT/bin/sandbox-helper"
   echo "SANDBOX_PROFILE=high_assurance"
+  # --harness host: Claude Code runs on the host, its tools in the session microVM.
+  [ "$HARNESS" != host ] || echo "HARNESS_IN_VM=0"
   if [ "$NO_DC" = 0 ]; then
     echo "DEFENSECLAW_URL=http://127.0.0.1:$DC_API_PORT"
     echo "DEFENSECLAW_TOKEN_FILE=$token"
@@ -88,12 +92,38 @@ gateway_env(){
   fi
   [ "${#APPROVERS[@]}" -eq 0 ] || echo "APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
   [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
-  if [ "$CRED" = 1 ]; then
-    echo "GATEWAY_CREDENTIAL_PROXY=http://127.0.0.1:$CRED_PORT"
+  [ -z "$servers" ] || echo "GAS_MCP_SERVERS=$servers"
+  # The git hop is the App's; the ticket socket also hands out people's tokens.
+  [ "$CRED" = 0 ] || echo "GATEWAY_CREDENTIAL_PROXY=http://127.0.0.1:$CRED_PORT"
+  if [ "$CRED" = 1 ] || [ "${PERSON:-0}" = 1 ]; then
     echo "GATEWAY_CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
   fi
+  [ "${PERSON:-0}" = 0 ] || echo "GAS_SIGNIN_SOCK=/run/gas-cred/signin.sock"
   for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
     reserved_env "$kv" && continue
     echo "$kv"
   done
+}
+
+# The credential proxy's settings (gas-cred, scripts/credential_proxy_server.mjs):
+# the App's key and catalog with an App (CRED=1), and people's sign-in with a
+# person server in the list (PERSON=1).
+cred_env(){
+  echo "GAS_LAYOUT=system"
+  echo "GATEWAY_UID=$(uid_of gas)"
+  echo "CREDENTIAL_TICKET_SOCK=/run/gas-cred/ticket.sock"
+  echo "CREDENTIAL_TICKET_GID=$(gid_of gas-ticket-socket)"
+  echo "GAS_BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "GAS_BROKER_UID=$(uid_of gas-broker)"
+  if [ "$CRED" = 1 ]; then
+    echo "GITHUB_APP_PRIVATE_KEY_FILE=$ETC/github-app.pem"
+    echo "CATALOG_PATH=$ETC/catalog.json"
+  fi
+  if [ "${PERSON:-0}" = 1 ]; then
+    echo "GAS_MCP_SERVERS=$ETC/mcp-servers.json"
+    echo "CREDENTIAL_PERSON_STORE=/var/lib/gas-cred/person-tokens.json"
+    echo "CREDENTIAL_SIGNIN_SOCK=/run/gas-cred/signin.sock"
+    echo "CREDENTIAL_SIGNIN_GID=$(gid_of gas-signin)"
+    echo "GAS_PEERCRED_BIN=$OPT/bin/gas-peercred"
+  fi
 }

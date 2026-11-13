@@ -29,6 +29,7 @@ import Database from "better-sqlite3";
 
 import { brokerLedgerFromEnv } from "../broker/client.js";
 import { isProduction } from "../shared/gas_profile.js";
+import { seedHarnessConfig } from "../shared/harness_config.js";
 import { planHarnessConversation } from "../shared/work_conversation.js";
 
 const ENV_KEYS = ["AUDIT_DB", "AXIS_LEASE_ID", "AXIS_NEW_WORK", "GAS_CONVERSATIONS_DIR", "GAS_BROKER_SOCKET", "GAS_PROFILE"];
@@ -89,6 +90,7 @@ function main(argv) {
   const auditDb = env.AUDIT_DB || "./audit.db";
   const plan = planHarnessConversation({ env, auditDb, lookupRoot: ledgerLookup(env, auditDb) });
   mkdirSync(plan.configDir, { recursive: true, mode: 0o700 });
+  seedHarnessConfig(plan.configDir);
   const out = [
     `export CLAUDE_CONFIG_DIR=${quote(plan.configDir)}`,
     `export GAS_HARNESS_CONVERSATION_ID=${quote(plan.conversationId)}`,

@@ -83,10 +83,19 @@ function limiter(max) {
   };
 }
 
+// What the gateway's file tools put in front of each line (tool_plane/file_tools.js):
+// read numbers it as cat -n does; write and edit return a unified diff, whose
+// lines start with +, - or a space.
+const LINE_NUMBER = /^ *\d+\t/gm;
+const DIFF_MARK = /^[-+ ]/gm;
+
 // Tag characters are appended as the ASCII they spell, so both checks read it.
-function screenedText(text) {
-  const smuggled = smuggledText(text);
-  return { smuggled, text: smuggled ? `${text}\n${smuggled}` : text };
+// A file tool's result is checked without what the gateway put in front of
+// each line, so a rule that spans lines still matches across them.
+function screenedText(text, marks = null) {
+  const plain = marks ? text.replace(marks, "") : text;
+  const smuggled = smuggledText(plain);
+  return { smuggled, text: smuggled ? `${plain}\n${smuggled}` : plain };
 }
 
 /**
@@ -95,12 +104,14 @@ function screenedText(text) {
  *           emit: (ingress: object, ctx: object) => void,
  *           emitClassified?: ((record: object, ctx: object) => void)|null,
  *           onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
- *           onCheck?: ((session: string, check: Promise<void>) => void)|null }} args
+ *           onCheck?: ((session: string, check: Promise<void>) => void)|null,
+ *           trustedOrigin?: ((r: { tool: string|null, digest: string, tool_use_id: string|null }) => boolean)|null }} args
  *   consult defaults to the per-turn DefenseClaw consult; null (or
  *   DEFENSECLAW_CONSULT=off) classes results by source only. classifier
  *   defaults to the router's security check when cfg.routerChecks, else
  *   none: ({ text, signal }) => Promise<{ reachable, flagged, confidence?, pieces?, latency_ms, reason? }>;
- *   `signal` aborts at the deadline.
+ *   `signal` aborts at the deadline. trustedOrigin is a WebFetch page from a
+ *   catalog trusted prefix (gateway/web_fetch.js): it does not taint by origin.
  */
 export function createIngressScreen({
   cfg,
@@ -111,6 +122,7 @@ export function createIngressScreen({
   emitClassified = null,
   onIngress = null,
   onCheck = null,
+  trustedOrigin = null,
 }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
   const classify =
@@ -120,6 +132,12 @@ export function createIngressScreen({
         ? (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)))
         : null;
   const slot = limiter(MAX_IN_FLIGHT);
+  const own = `mcp__${cfg.mcpServerName ?? "axis"}__`;
+  const lineMarks = new Map([
+    [`${own}read`, LINE_NUMBER],
+    [`${own}write`, DIFF_MARK],
+    [`${own}edit`, DIFF_MARK],
+  ]);
   const seen = new Map();
   const settled = new Map();
   const classified = new Set();
@@ -133,7 +151,7 @@ export function createIngressScreen({
   }
 
   async function judge(r, identity, trace = null) {
-    const { smuggled, text } = screenedText(r.text);
+    const { smuggled, text } = screenedText(r.text, lineMarks.get(r.tool));
     const ingress = {
       tool_use_id: r.tool_use_id,
       tool: r.tool,
@@ -161,10 +179,12 @@ export function createIngressScreen({
       if (ingress.consult.policy_digest) currentPolicy = ingress.consult.policy_digest;
     }
     ingress.withheld = WITHHOLD_CLASSES.has(ingress.consult?.class);
+    ingress.trusted_origin = Boolean(trustedOrigin?.(r));
     ingress.taint = taintReasons({
       source_class: ingress.source_class,
       consultClass: ingress.consult?.class ?? null,
       truncated: ingress.truncated,
+      trusted_origin: ingress.trusted_origin,
     });
     return ingress;
   }
@@ -173,7 +193,7 @@ export function createIngressScreen({
   // deadline: flagged, no flag, or no answer (the deadline passed, or part of
   // it got none).
   async function classifyResult(r, ingress) {
-    const { text } = screenedText(r.text);
+    const { text } = screenedText(r.text, lineMarks.get(r.tool));
     const started = performance.now();
     const ms = cfg.routerCheckDeadlineMs;
     const v = await byDeadline(
@@ -256,7 +276,7 @@ export function createIngressScreen({
     for (const r of results) verdicts.set(r, await seen.get(keyOf(r)));
     const replaced = withholdResults(body, results, (r) => {
       const v = verdicts.get(r);
-      return v?.withheld ? withheldNotice({ digest: v.digest }) : null;
+      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.consult }) : null;
     });
     return { changed: replaced > 0, screened };
   }
