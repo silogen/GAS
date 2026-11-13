@@ -16,7 +16,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
-import { handleRun, outsidePaths } from "../run_handler.js";
+import { describeClassification, handleRun, outsidePaths } from "../run_handler.js";
 import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -1750,4 +1750,9 @@ test("refusals: a failed command names the taint it was admitted under, not one 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("describeClassification: a timed-out classification says the turn is ReadOnly, and nothing otherwise", () => {
+  assert.equal(describeClassification(null), null);
+  assert.equal(describeClassification({ turn: 4 }), "turn 4: classification did not answer in time, so this turn is ReadOnly");
 });
