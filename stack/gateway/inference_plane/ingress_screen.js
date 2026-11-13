@@ -29,6 +29,7 @@
 // shows DefenseClaw's policy changed.
 
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
+import { toolNaming } from "../../shared/harness_profile.js";
 import {
   SOURCE_CLASS,
   classifierTaint,
@@ -138,12 +139,14 @@ export function createIngressScreen({
         ? (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)))
         : null;
   const slot = limiter(MAX_IN_FLIGHT);
-  const own = `mcp__${cfg.mcpServerName ?? "axis"}__`;
-  const lineMarks = new Map([
-    [`${own}read`, LINE_NUMBER],
-    [`${own}write`, DIFF_MARK],
-    [`${own}edit`, DIFF_MARK],
-  ]);
+  const naming = toolNaming({ profile: cfg.harness, server: cfg.mcpServerName ?? "axis" });
+  const lineMarks = new Map(
+    [
+      ["read", LINE_NUMBER],
+      ["write", DIFF_MARK],
+      ["edit", DIFF_MARK],
+    ].flatMap(([tool, mark]) => naming.names(tool).map((name) => [name, mark])),
+  );
   const seen = new Map();
   const settled = new Map();
   const classified = new Set();

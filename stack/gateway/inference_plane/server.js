@@ -70,6 +70,7 @@ import {
   stripUngovernedTools,
   ungovernedToolUses,
 } from "../../shared/ingress.js";
+import { toolNaming, userText } from "../../shared/harness_profile.js";
 import { assertSessionSeam, isProduction } from "../../shared/gas_profile.js";
 import { sessionEnabled } from "../../shared/admit_consult.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
@@ -329,7 +330,7 @@ export function createInferenceProxy({
     const before = lastHistory;
     const asked = compactionAsked;
     lastHistory = history;
-    compactionAsked = isCompactionRequest(body);
+    compactionAsked = isCompactionRequest(body, ingressCfg.harness.compactionMarker);
     if (compactionAsked) return { phase: "requested", messages: history.messages };
     const replaced = Boolean(before) && (history.messages < before.messages || history.head !== before.head);
     if (asked && replaced && history.lastUser === 0) {
@@ -403,12 +404,15 @@ export function createInferenceProxy({
     let forwardBuf = bodyBuf;
     let toolsRemoved = [];
     let fieldsRemoved = [];
-    const own = reqBody && (ingressCfg.stripAll || ingressCfg.stripUngoverned) ? ownToolSet() : null;
+    const naming =
+      reqBody && (ingressCfg.stripAll || ingressCfg.stripUngoverned)
+        ? toolNaming({ profile: ingressCfg.harness, server: ingressCfg.mcpServerName, own: ownToolSet() })
+        : null;
     if (reqBody && ingressCfg.stripAll) {
-      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName, own);
+      toolsRemoved = offerOnlyServedTools(reqBody, naming);
       fieldsRemoved = stripProviderFields(reqBody);
     } else if (reqBody && ingressCfg.stripUngoverned) {
-      toolsRemoved = stripUngovernedTools(reqBody, ingressCfg.mcpServerName, own);
+      toolsRemoved = stripUngovernedTools(reqBody, naming);
     }
     const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
     if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
@@ -417,7 +421,7 @@ export function createInferenceProxy({
     // other than the governed ones is open: D0 has failed, mid-job.
     const ungovernedUses = [];
     if (reqBody && ingressCfg.stripAll) {
-      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName, own)) {
+      for (const use of ungovernedToolUses(reqBody, naming)) {
         const key = use.id || `name:${use.name}`;
         if (ungovernedSeen.has(key)) continue;
         ungovernedSeen.add(key);
@@ -494,7 +498,7 @@ export function createInferenceProxy({
     // harness boilerplate would drown out the user's ask). Fail-closed.
     if (cfg.classifyEnabled && newTurn) {
       try {
-        const classifyText = reqInfo.lastUserText || reqInfo.promptText;
+        const classifyText = userText(reqInfo.lastUserText || reqInfo.promptText, ingressCfg.harness);
         const cls = await classifyTurn(classifyText, env, { trace, lineage: requestLineage() });
         theSink.emit(buildTurnClassified(identity, trace, cls));
         if (typeof onTurnClassified === "function") {

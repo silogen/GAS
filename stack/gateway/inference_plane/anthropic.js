@@ -11,6 +11,8 @@
 
 import { createHash } from "node:crypto";
 
+import { HARNESS_PROFILES } from "../../shared/harness_profile.js";
+
 /** Flatten Anthropic content (string | array of blocks) to plain text. */
 function contentToText(content) {
   if (typeof content === "string") return content;
@@ -89,16 +91,18 @@ export function isNewUserTurn(body) {
  *  the conversation for a compaction (2.1.121): a text block of the last user
  *  message, beside the pending tool results when Claude Code compacts on its
  *  own, alone after /compact. */
-export const COMPACTION_INSTRUCTION = "CRITICAL: Respond with TEXT ONLY. Do NOT call any";
+export const COMPACTION_INSTRUCTION = HARNESS_PROFILES["claude-code"].compactionMarker;
 
 /** Is this request the harness asking for a compaction summary? Reads only
- *  the text blocks the harness wrote, never a tool result. */
-export function isCompactionRequest(body) {
+ *  the text blocks the harness wrote, never a tool result. `marker` is the
+ *  harness profile's; a harness with none never asks for one this way. */
+export function isCompactionRequest(body, marker = COMPACTION_INSTRUCTION) {
+  if (!marker) return false;
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
   const last = msgs[msgs.length - 1];
   if (!last || last.role !== "user") return false;
   const blocks = typeof last.content === "string" ? [{ type: "text", text: last.content }] : Array.isArray(last.content) ? last.content : [];
-  return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(COMPACTION_INSTRUCTION));
+  return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trimStart().startsWith(marker));
 }
 
 /** What a request's history looks like, to tell when the harness replaced it:

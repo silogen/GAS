@@ -34,27 +34,21 @@
 
 import { createHash } from "node:crypto";
 
+import { harnessProfile, namingOf, toolNaming } from "./harness_profile.js";
 import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
-
-/** The harness's bookkeeping: the harness's or the user's own words, with no
- *  effect outside the harness. */
-export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQuestion", "ExitPlanMode"]);
 
 /** The gateway's file tools (on unless GAS_FILE_TOOLS=off, gateway/tool_plane/file_tools.js):
  *  the user's files, read and written under the turn's lease like run. */
 export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"]);
 
+// The gateway's tools whose results are the user's side by default, as its
+// /mcp lists them; with the harness's bookkeeping (its profile's: the
+// harness's or the user's own words, with no effect outside the harness).
 // A subagent's answer is screened like a run result; a subagent that read
 // content that taints it taints the delegating session itself.
-export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
-  "mcp__axis__run",
-  "mcp__axis__delegate",
-  "mcp__axis__session_info",
-  ...FILE_TOOLS.map((t) => `mcp__axis__${t}`),
-  ...HARNESS_BOOKKEEPING_TOOLS,
-]);
+export const WORKSPACE_GATEWAY_TOOLS = Object.freeze(["run", "delegate", "session_info", ...FILE_TOOLS]);
 
 /** Consult classes that keep a result from the model. */
 export const WITHHOLD_CLASSES = new Set(["malicious", "HIGH", "CRITICAL"]);
@@ -139,7 +133,8 @@ const positiveInt = (value, fallback) => {
  * and keeps provider-side tools, fields, betas and the harness's other headers
  * off the model path; refuse also stops the session's model calls at a call
  * to a tool it was not offered) under the MCP server name the harness gives
- * the gateway (GAS_MCP_SERVER_NAME), and GAS_FRONTIER_BETAS (comma list: the
+ * the gateway (GAS_MCP_SERVER_NAME), named as GAS_HARNESS's profile names
+ * them (shared/harness_profile.js), and GAS_FRONTIER_BETAS (comma list: the
  * only anthropic-beta values a frontier call carries under strip-all or
  * refuse).
  */
@@ -160,13 +155,16 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   const listed = list(env.GAS_WORKSPACE_TOOLS);
   const betas = list(env.GAS_FRONTIER_BETAS);
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis";
-  const fetchTool = `mcp__${mcpServerName}__${WEB_FETCH_TOOL}`;
-  if (listed.includes(fetchTool)) {
+  const harness = harnessProfile(env);
+  const naming = toolNaming({ profile: harness, server: mcpServerName });
+  const fetchTool = naming.names(WEB_FETCH_TOOL).find((n) => listed.includes(n));
+  if (fetchTool) {
     throw new Error(`GAS_WORKSPACE_TOOLS may not name ${fetchTool}: a fetched page is outside content; trust is the catalog's trusted prefixes`);
   }
+  const defaults = toolNaming({ profile: harness, server: "axis" });
   return {
     enabled: mode === "on",
-    workspaceTools: new Set(listed.length ? listed : DEFAULT_WORKSPACE_TOOLS),
+    workspaceTools: new Set(listed.length ? listed : [...WORKSPACE_GATEWAY_TOOLS.flatMap(defaults.names), ...harness.bookkeeping]),
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
@@ -175,30 +173,32 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     refuseUngoverned: ungoverned === "refuse",
     frontierBetas: betas.length ? new Set(betas) : null,
     mcpServerName,
+    harness,
   };
 }
 
+// The functions below take a naming (shared/harness_profile.js toolNaming),
+// or an MCP server name for Claude Code's, with `own`.
+
 /** True for a tool the model may be offered: the gateway's own and the
  *  harness's bookkeeping. `own` is the set of names the gateway's /mcp lists
- *  (outside servers' tools among them): a name under mcp__<server>__ that it
+ *  (outside servers' tools among them): a name in the gateway's form that it
  *  does not list is not the gateway's. Without it, as for a proxy that does
- *  not serve /mcp itself, any mcp__<server>__* is. */
-export function servedTool(name, serverName = "axis", own = null) {
-  const n = String(name ?? "");
-  if (HARNESS_BOOKKEEPING_TOOLS.includes(n)) return true;
-  const prefix = `mcp__${serverName}__`;
-  return n.startsWith(prefix) && (!own || own.has(n.slice(prefix.length)));
+ *  not serve /mcp itself, any name in that form is. */
+export function servedTool(name, naming = "axis", own = null) {
+  return namingOf(naming, own).served(name);
 }
 
 /** Remove, in place, the MCP tools in a request's tool list that the gateway
- *  does not serve (another server's, or one under its name that `own` does not
+ *  does not serve (another server's, or one in its form that `own` does not
  *  list), in Anthropic and OpenAI shapes. Outside servers reach the model only
  *  as the gateway's own tools (gateway/outside_mcp.js). Returns the names
  *  removed. */
-export function stripUngovernedTools(body, serverName = "axis", own = null) {
+export function stripUngovernedTools(body, naming = "axis", own = null) {
   if (!Array.isArray(body?.tools)) return [];
+  const nm = namingOf(naming, own);
   const nameOf = (t) => String(t?.name ?? t?.function?.name ?? "");
-  const removed = body.tools.map(nameOf).filter((n) => n.startsWith("mcp__") && !servedTool(n, serverName, own));
+  const removed = body.tools.map(nameOf).filter((n) => nm.mcpLike(n) && !nm.served(n));
   if (removed.length) body.tools = body.tools.filter((t) => !removed.includes(nameOf(t)));
   return removed;
 }
@@ -233,13 +233,14 @@ const providerDefined = (t) => typeof t?.type === "string" && t.type !== "custom
  *  serve, in Anthropic and OpenAI shapes: another MCP server's tools, the
  *  harness's own tools other than its bookkeeping, and every provider-defined
  *  tool (GAS_UNGOVERNED_TOOLS=strip-all|refuse). Returns the names removed. */
-export function offerOnlyServedTools(body, serverName = "axis", own = null) {
+export function offerOnlyServedTools(body, naming = "axis", own = null) {
   if (!Array.isArray(body?.tools)) return [];
+  const nm = namingOf(naming, own);
   const nameOf = (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? "");
   const kept = [];
   const removed = [];
   for (const t of body.tools) {
-    if (!providerDefined(t) && servedTool(nameOf(t), serverName, own)) kept.push(t);
+    if (!providerDefined(t) && nm.served(nameOf(t))) kept.push(t);
     else removed.push(nameOf(t));
   }
   if (removed.length) body.tools = kept;
@@ -283,16 +284,17 @@ export function governBetas(header, allowed = null) {
  *  tool the gateway does not serve, or anything the provider ran itself
  *  (server_tool_use, mcp_tool_use). The D0 check, per request: such a call
  *  means a tool other than the governed ones is open. */
-export function ungovernedToolUses(body, serverName = "axis", own = null) {
+export function ungovernedToolUses(body, naming = "axis", own = null) {
+  const nm = namingOf(naming, own);
   const out = [];
   for (const m of Array.isArray(body?.messages) ? body.messages : []) {
     if (m?.role !== "assistant") continue;
     for (const b of Array.isArray(m.content) ? m.content : []) {
-      if (b?.type === "tool_use" && !servedTool(b.name, serverName, own)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
+      if (b?.type === "tool_use" && !nm.served(b.name)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
       if (b?.type === "server_tool_use" || b?.type === "mcp_tool_use") out.push({ id: b.id ?? null, name: String(b.name ?? b.type) });
     }
     for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
-      if (!servedTool(c?.function?.name, serverName, own)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
+      if (!nm.served(c?.function?.name)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
     }
   }
   return out;

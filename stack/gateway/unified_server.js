@@ -95,6 +95,7 @@ import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } fro
 import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { toolNaming } from "../shared/harness_profile.js";
 import { sessionHarness } from "../shared/agent_id.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
@@ -923,7 +924,7 @@ export function createUnifiedGateway({
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
   }
 
-  const ownToolName = (name = "run") => `mcp__${mcpServerName}__${name}`;
+  const ownToolName = (name = "run") => gatewayNaming.spell(name);
 
   // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
   // calls taints the session before the call that completes it runs: in a
@@ -1026,7 +1027,7 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
-    trustedOrigin: (r) => isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") && trustedFetchDigests.has(r.digest),
+    trustedOrigin: (r) => isWebFetchTool(r.tool, gatewayNaming) && trustedFetchDigests.has(r.digest),
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
@@ -1085,6 +1086,8 @@ export function createUnifiedGateway({
   // launcher (GAS_MCP_LAUNCHER_SOCKET).
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis";
+  // How the harness names the gateway's tools (GAS_HARNESS's profile).
+  const gatewayNaming = toolNaming({ profile: ingressCfg.harness, server: mcpServerName });
   const outsideServers = outsideServersFromEnv(env);
   const outsideEvents = {
     tools: buildOutsideToolsEvent,
@@ -1147,7 +1150,7 @@ export function createUnifiedGateway({
     onTrusted: (digest) => trustedFetchDigests.add(digest),
     log,
   });
-  const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));
+  const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
   // With a session door they start once its user is bound there (ensureSession):
   // none is launched or connected to, and no tool list is screened or recorded,
   // before someone the kernel named has started the session. close() waits for
