@@ -45,7 +45,7 @@ HARNESS=${q(harness)}
 PROFILE=${q(profile)} DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
 TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=${noDc} DC_API_PORT=18970 CRED=${cred} CRED_PORT=13410 PERSON=${person}
 APPROVERS=() EXTRA_ENV=(${extra.map(q).join(" ")})
-broker_env
+broker_env ${q(catalog)}
 echo ---
 gateway_env ${q(catalog)} ${q(token)} ${q(servers)}
 echo ---
@@ -84,6 +84,13 @@ test("by default the broker and the gateway both run the production profile, the
   assert.equal(gateway.GAS_LAYOUT, "system");
   assert.equal(broker.GATEWAY_UID, "990");
   assert.equal(broker.LEDGER_WITNESS_PUBKEY_FILE, "/etc/gas/witness-key.pub.pem");
+});
+
+test("the broker mints from the catalog the gateway pins", { skip }, () => {
+  const { broker, gateway } = generated({ catalog: "/etc/gas/catalog.json" });
+  assert.equal(broker.AXIS_CATALOG, "/etc/gas/catalog.json");
+  assert.equal(broker.AXIS_CATALOG, gateway.AXIS_CATALOG);
+  assert.equal(generated().broker.AXIS_CATALOG, undefined, "no installed catalog: both read the stack's own");
 });
 
 test("the installed gateway serves the session door, with the helper that names its caller", { skip }, () => {

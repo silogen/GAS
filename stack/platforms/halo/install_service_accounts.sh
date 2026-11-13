@@ -474,11 +474,11 @@ if [ "$CRED" = 1 ]; then
   chmod 0644 "$CRED_ENV.new"; mv "$CRED_ENV.new" "$CRED_ENV"
 fi
 
-broker_env > "$ETC/broker.env.new"
-chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
-
 installed_catalog=""
 [ ! -s "$ETC/catalog.json" ] || installed_catalog="$ETC/catalog.json"
+broker_env "$installed_catalog" > "$ETC/broker.env.new"
+chmod 0600 "$ETC/broker.env.new"; mv "$ETC/broker.env.new" "$ETC/broker.env"
+
 installed_servers=""
 [ ! -s "$SERVERS" ] || installed_servers="$SERVERS"
 gateway_env "$installed_catalog" "$ETC/defenseclaw.token" "$installed_servers" > "$ETC/gateway.env.new"

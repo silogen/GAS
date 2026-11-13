@@ -33,8 +33,10 @@ reserved_env(){
 
 # The broker runs the production profile whatever --profile says: it is the
 # ledger's writer, and the installer always gives it the TPM key and a witness.
+# $1: the catalog the gateway pins (empty for none): the broker mints the
+# catalog's children from the same one.
 broker_env(){
-  local kv
+  local catalog="${1:-}" kv
   echo "# Written by install_service_accounts.sh; re-run it (with --env KEY=VALUE) to change this."
   echo "GAS_LAYOUT=system"
   echo "GAS_PROFILE=production"
@@ -49,6 +51,7 @@ broker_env(){
   # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"
   echo "AXIS_POLICY=$OPT/stack/platforms/halo/axis-policy-readonly.yaml"
+  [ -z "$catalog" ] || echo "AXIS_CATALOG=$catalog"
   echo "LEDGER_SIGNER=tpm"
   echo "LEDGER_TPM_HANDLE=$TPM_HANDLE"
   echo "LEDGER_TPM_AUTH_FILE=$ETC/ledger-key.auth"
