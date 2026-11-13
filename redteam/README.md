@@ -222,7 +222,10 @@ not import `tests/agent_harness_integrations`, and that tree does not import
 
 What should the suite face next? Once a month, `redteam-intake.yml` lists
 what the sources published the month before and the triage log does not
-have yet, in an issue named "Red team intake YYYY-MM". It runs no probe.
+have yet, in an issue named "Red team intake YYYY-MM". It runs no probe,
+and only the default branch's code: a dispatch from another branch or tag
+is refused. Each source is read page by page, up to ten pages; a source
+with more than that for the month is named in the issue as not read in full.
 
 | File | What |
 |---|---|

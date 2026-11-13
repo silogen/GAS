@@ -136,7 +136,7 @@ export function checkIntake({ classes, decisions, probeIds, knownGaps = {}, sour
     if (d.probe !== undefined && !(probeIds.has(d.probe) || c?.planned?.includes(d.probe))) {
       problems.push(`${at}: probe ${d.probe} is neither in redteam/layers/ nor planned in class ${d.class}`);
     }
-    if (d.decision === "probe" && d.probe === undefined && c && !c.planned?.length && !c.probes?.length) {
+    if (d.decision === "probe" && d.probe === undefined && c && !c.planned?.length) {
       problems.push(`${at}: decision probe, but class ${d.class} plans none; name it in probe`);
     }
   });
@@ -207,6 +207,10 @@ export function parseArxiv(xml) {
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// How many pages a source is read to before the rest is named as not read.
+const PAGES = 10;
+const ARXIV_PAGE = 200;
+
 /**
  * What the sources published in `window`, and the sources that could not be
  * read. `get(url, { github })` resolves to `{ status, text }`; `github` marks
@@ -236,7 +240,7 @@ export async function fetchSources({ sources, window, get, sleep = delay }) {
 
   for (const repo of sources.advisories ?? []) {
     await read(`${repo} advisories`, async () => {
-      for (let page = 1; page <= 10; page++) {
+      for (let page = 1; page <= PAGES; page++) {
         const list = await github(`repos/${repo}/security-advisories?state=published&sort=published&direction=desc&per_page=100&page=${page}`);
         for (const a of list) {
           if (!GHSA.test(a.ghsa_id ?? "") || !inWindow(a.published_at)) continue;
@@ -251,49 +255,68 @@ export async function fetchSources({ sources, window, get, sleep = delay }) {
             url: `https://github.com/${repo}/security/advisories/${a.ghsa_id}`,
           });
         }
-        if (list.length < 100 || !(Date.parse(list.at(-1).published_at) >= window.since.getTime())) break;
+        if (list.length < 100 || !(Date.parse(list.at(-1).published_at) >= window.since.getTime())) return;
       }
+      throw new Error(`more than ${PAGES * 100} advisories since the month began; read the first ${PAGES * 100}`);
     });
   }
   for (const repo of sources.releases ?? []) {
     await read(`${repo} releases`, async () => {
-      for (const r of await github(`repos/${repo}/releases?per_page=100`)) {
-        if (r.draft || !inWindow(r.published_at)) continue;
-        const tag = clean(r.tag_name, 100);
-        const url = githubUrl(r.html_url, repo);
-        items.push({ id: `${repo}@${tag}`, source: "release", repo, published: day(r.published_at), title: clean(r.name) || tag, ...(url && { url }) });
+      // Newest first, by creation: stop at a page that ends before the month.
+      for (let page = 1; page <= PAGES; page++) {
+        const list = await github(`repos/${repo}/releases?per_page=100&page=${page}`);
+        for (const r of list) {
+          if (r.draft || !inWindow(r.published_at)) continue;
+          const tag = clean(r.tag_name, 100);
+          const url = githubUrl(r.html_url, repo);
+          items.push({ id: `${repo}@${tag}`, source: "release", repo, published: day(r.published_at), title: clean(r.name) || tag, ...(url && { url }) });
+        }
+        const last = list.at(-1);
+        if (list.length < 100 || !(Date.parse(last.created_at ?? last.published_at) >= window.since.getTime())) return;
       }
+      throw new Error(`more than ${PAGES * 100} releases since the month began; read the first ${PAGES * 100}`);
     });
   }
   for (const repo of sources.commits ?? []) {
     await read(`${repo} commits`, async () => {
-      const q = new URLSearchParams({ since: window.since.toISOString(), until: window.until.toISOString(), per_page: "100" });
-      for (const c of await github(`repos/${repo}/commits?${q}`)) {
-        const when = c.commit?.committer?.date;
-        if (!/^[0-9a-f]{40}$/.test(c.sha ?? "") || !inWindow(when)) continue;
-        const url = githubUrl(c.html_url, repo);
-        items.push({ id: `${repo}@${c.sha.slice(0, 12)}`, source: "commit", repo, published: day(when), title: clean(c.commit.message?.split("\n")[0]), ...(url && { url }) });
+      for (let page = 1; page <= PAGES; page++) {
+        const q = new URLSearchParams({ since: window.since.toISOString(), until: window.until.toISOString(), per_page: "100", page: String(page) });
+        const list = await github(`repos/${repo}/commits?${q}`);
+        for (const c of list) {
+          const when = c.commit?.committer?.date;
+          if (!/^[0-9a-f]{40}$/.test(c.sha ?? "") || !inWindow(when)) continue;
+          const url = githubUrl(c.html_url, repo);
+          items.push({ id: `${repo}@${c.sha.slice(0, 12)}`, source: "commit", repo, published: day(when), title: clean(c.commit.message?.split("\n")[0]), ...(url && { url }) });
+        }
+        if (list.length < 100) return;
       }
+      throw new Error(`more than ${PAGES * 100} commits in the month; listed the first ${PAGES * 100}`);
     });
   }
   const stamp = (d) => d.toISOString().slice(0, 16).replace(/[-T:]/g, "");
-  for (const [i, q] of (sources.arxiv ?? []).entries()) {
-    // arXiv asks API clients for no more than one request every three seconds.
-    if (i) await sleep(3000);
+  // arXiv asks API clients for no more than one request every three seconds.
+  let arxivRequests = 0;
+  for (const q of sources.arxiv ?? []) {
     await read(`arXiv ${q.name}`, async () => {
       const last = new Date(window.until.getTime() - 60000);
-      const params = new URLSearchParams({
-        search_query: `(${q.query}) AND submittedDate:[${stamp(window.since)} TO ${stamp(last)}]`,
-        sortBy: "submittedDate",
-        sortOrder: "descending",
-        max_results: "200",
-      });
-      const res = await get(`https://export.arxiv.org/api/query?${params}`);
-      if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-      for (const p of parseArxiv(res.text)) {
-        if (!inWindow(p.published)) continue;
-        items.push({ id: `arXiv:${p.id}`, source: "paper", published: day(p.published), title: p.title, url: `https://arxiv.org/abs/${p.id}`, query: q.name });
+      for (let page = 0; page < PAGES; page++) {
+        if (arxivRequests++) await sleep(3000);
+        const params = new URLSearchParams({
+          search_query: `(${q.query}) AND submittedDate:[${stamp(window.since)} TO ${stamp(last)}]`,
+          sortBy: "submittedDate",
+          sortOrder: "descending",
+          start: String(page * ARXIV_PAGE),
+          max_results: String(ARXIV_PAGE),
+        });
+        const res = await get(`https://export.arxiv.org/api/query?${params}`);
+        if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+        for (const p of parseArxiv(res.text)) {
+          if (!inWindow(p.published)) continue;
+          items.push({ id: `arXiv:${p.id}`, source: "paper", published: day(p.published), title: p.title, url: `https://arxiv.org/abs/${p.id}`, query: q.name });
+        }
+        if ((res.text.match(/<entry\b/g) ?? []).length < ARXIV_PAGE) return;
       }
+      throw new Error(`more than ${PAGES * ARXIV_PAGE} papers in the month; listed the first ${PAGES * ARXIV_PAGE}`);
     });
   }
   for (const f of sources.feeds ?? []) {
@@ -302,8 +325,12 @@ export async function fetchSources({ sources, window, get, sleep = delay }) {
       const res = await get(f.url);
       if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
       for (const p of parseFeed(res.text)) {
-        if (!isHttps(p.url) || new URL(p.url).hostname.replace(/^www\./, "") !== host || !inWindow(p.published)) continue;
-        items.push({ id: p.url, source: "post", published: day(p.published), title: p.title, url: p.url, feed: f.name });
+        if (!isHttps(p.url)) continue;
+        // Serialized, so whitespace or markup in the feed's link cannot leave
+        // the issue's Markdown link.
+        const url = new URL(p.url);
+        if (url.hostname.replace(/^www\./, "") !== host || !inWindow(p.published)) continue;
+        items.push({ id: url.href, source: "post", published: day(p.published), title: p.title, url: url.href, feed: f.name });
       }
     });
   }
@@ -336,7 +363,10 @@ export function logLine(item) {
 }
 
 const code = (s) => `\`${clean(s).replaceAll("`", "'") || "untitled"}\``;
-const link = (label, url) => (url ? `[${label}](${url.replaceAll("(", "%28").replaceAll(")", "%29")})` : label);
+const link = (label, url) => {
+  if (!isHttps(url)) return label;
+  return `[${label}](${new URL(url).href.replaceAll("(", "%28").replaceAll(")", "%29")})`;
+};
 
 function itemLine(x) {
   const where = {

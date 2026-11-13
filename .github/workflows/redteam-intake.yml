@@ -12,8 +12,9 @@ name: Red team intake
 # triage log is redteam/intake/decisions.json. The month's triage is a pull
 # request that closes the issue (redteam/README.md, "Intake").
 #
-# Schedule and workflow_dispatch only, so this runs the default branch's
-# code, never a pull request's. The fetch job reads public sources; its token
+# Schedule and workflow_dispatch only, and a dispatch from any other branch or
+# tag is refused, so this runs the default branch's code, never a pull
+# request's or an unmerged branch's. The fetch job reads public sources; its token
 # can only read this repository and goes to GitHub's API alone, for the rate
 # limit. The issue job runs no repository code: it takes the fetch job's
 # issue body and opens the month's issue, or comments on it when an earlier
@@ -42,6 +43,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # A dispatch can name any branch or tag, and checkout takes it.
+      - name: Dispatched from the default branch
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          [[ $REF == "$DEFAULT" ]] ||
+            { echo "dispatch from $DEFAULT, not $REF: the intake publishes only the default branch's code" >&2; exit 2; }
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

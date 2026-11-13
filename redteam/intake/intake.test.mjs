@@ -107,6 +107,7 @@ test("a triage log entry needs a known class and decision, its dates, and an id 
     [entry({ id: ghsa(8), published: "2026-11", class: "o", decision: "covered" }), /published is not YYYY-MM-DD.*\n.*covered, but class o names no probe/],
     [entry({ id: "arXiv:2611.00002", source: "blog", cve: "CVE-1", url: "http://x.example/" }), /source "blog" is not one of.*\n.*cve CVE-1 is not a CVE id.*\n.*url is not https/],
     [entry({ id: "arXiv:2611.00003", source: "paper", decision: "probe", probe: "entry.missing" }), /probe entry\.missing is neither in redteam\/layers\/ nor planned/],
+    [entry({ id: "arXiv:2611.00004", source: "paper", decision: "probe" }), /decision probe, but class x plans none; name it in probe/],
   ];
   const problems = checkIntake({ classes, decisions: bad.map(([d]) => d), probeIds });
   bad.forEach(([, re], i) => {
@@ -264,6 +265,66 @@ test("what the triage log has, by id, CVE or link, is not listed again, and noth
     logged.map((x) => x.id),
     [ghsa(0), "https://blog.example/p/"],
   );
+});
+
+test("a source with more than a page for the month is read page by page, and one past the page limit is named", async () => {
+  const commits = (n, from) =>
+    Array.from({ length: n }, (_, i) => ({ sha: (from + i).toString(16).padStart(40, "0"), commit: { message: "c", committer: { date: "2026-11-12T00:00:00Z" } } }));
+  const releases = (n, from, at) =>
+    Array.from({ length: n }, (_, i) => ({ tag_name: `v${from + i}`, name: "", draft: false, published_at: at, created_at: at }));
+  const paper = (i) => `<entry><id>http://arxiv.org/abs/2611.${String(i).padStart(5, "0")}v1</id><title>P</title><published>2026-11-03T00:00:00Z</published></entry>`;
+  const calls = [];
+  const sleeps = [];
+  const got = await fetchSources({
+    sources: { releases: ["o/frame"], commits: ["o/bench", "o/busy"], arxiv: [{ name: "one", query: "abs:x" }] },
+    window,
+    get: fakeGet(
+      [
+        ["https://api.github.com/repos/o/frame/releases?", (url) => {
+          const page = new URL(url).searchParams.get("page");
+          return ok(page === "1" ? releases(100, 0, "2026-11-20T00:00:00Z") : releases(100, 100, page === "2" ? "2026-11-02T00:00:00Z" : "2026-10-01T00:00:00Z"));
+        }],
+        ["https://api.github.com/repos/o/bench/commits?", (url) => ok(new URL(url).searchParams.get("page") === "1" ? commits(100, 0) : commits(1, 100))],
+        ["https://api.github.com/repos/o/busy/commits?", (url) => ok(commits(100, Number(new URL(url).searchParams.get("page")) * 100))],
+        ["https://export.arxiv.org/api/query?", (url) => {
+          const start = Number(new URL(url).searchParams.get("start"));
+          const n = start === 0 ? 200 : 3;
+          return ok(`<feed>${Array.from({ length: n }, (_, i) => paper(start + i)).join("")}</feed>`);
+        }],
+      ],
+      calls,
+    ),
+    sleep: async (ms) => sleeps.push(ms),
+  });
+  const count = (prefix) => got.items.filter((x) => x.id.startsWith(prefix)).length;
+  assert.equal(count("o/frame@"), 200, "the second page still starts in the month; the third does not");
+  assert.equal(calls.filter((c) => c.url.includes("/o/frame/releases")).length, 3);
+  assert.equal(count("o/bench@"), 101);
+  assert.equal(count("o/busy@"), 1000);
+  assert.deepEqual(got.failures, ["o/busy commits: more than 1000 commits in the month; listed the first 1000"]);
+  assert.equal(count("arXiv:"), 203);
+  assert.deepEqual(
+    calls.filter((c) => c.url.startsWith("https://export.arxiv.org/")).map((c) => new URL(c.url).searchParams.get("start")),
+    ["0", "200"],
+  );
+  assert.deepEqual(sleeps, [3000], "arXiv's pages are paced like its queries");
+});
+
+test("a feed's link is serialized, so encoded whitespace or markup in it cannot leave the issue's link", async () => {
+  const atom = `<feed><entry><title>T</title><link href="https://blog.example/a&#10;&#10;@octocat [x](https://evil.example) &lt;b&gt;" rel="alternate"/><published>2026-11-04T00:00:00Z</published></entry></feed>`;
+  const got = await fetchSources({
+    sources: { feeds: [{ name: "Blog", url: "https://blog.example/feed.xml" }] },
+    window,
+    get: fakeGet([["https://blog.example/feed.xml", ok(atom)]], []),
+    sleep: async () => {},
+  });
+  assert.deepEqual(got.failures, []);
+  const [post] = got.items;
+  assert.equal(post.url, "https://blog.example/a@octocat%20[x](https://evil.example)%20%3Cb%3E");
+  const body = issueBody({ window, fresh: [post] });
+  const line = body.split("\n").find((l) => l.startsWith("- [ ] "));
+  assert.ok(line.includes("](https://blog.example/a@octocat%20[x]%28https://evil.example%29%20%3Cb%3E)"), line);
+  assert.doesNotMatch(body, /^@octocat/m);
 });
 
 test("third-party text in the issue cannot mention anyone, link anywhere, or hide characters", () => {
