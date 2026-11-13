@@ -29,7 +29,10 @@
 # catalog and the server list, and the settings. A flag it is not given keeps
 # its installed value (the desk user, the ledger key and the witness, the TPM
 # handle, the ports, the profile, DefenseClaw or not, the approvers), so
-# `--upgrade` alone installs this checkout over it. In both cases a re-run
+# `--upgrade` alone installs this checkout over it, whoever runs it. The
+# microVM artifacts and DefenseClaw come from --microvm and --defenseclaw, or
+# else the desk user's ~/halo-toolchain, the operator's (the sudo caller's),
+# and on an upgrade the copies in /opt/gas, in that order. In both cases a re-run
 # keeps every setting in gateway.env that it does not write itself: earlier
 # --env lines and lines added by hand (FRONTIER_* and the like). A new
 # --env KEY=VALUE replaces one, --unset KEY drops one, and the old file stays
@@ -270,7 +273,27 @@ NODE="${NODE:-}"
 [ -n "$NODE" ] && [ -x "$NODE" ] || die 'set NODE to Node 22: sudo NODE="$(command -v node)" bash ...'
 [ "$("$NODE" -p 'Number(process.versions.node.split(".")[0])')" -ge 22 ] || die "NODE must be Node 22 or newer"
 [ -d "$STACK/node_modules/better-sqlite3" ] || die "run npm ci in $STACK first"
-MICROVM="${MICROVM:-$TOOLS/microvm}"
+# The microVM artifacts and DefenseClaw are in the toolchain of whoever built
+# them: the desk user's, or the operator's running this when that is someone
+# else. An upgrade given neither reinstalls the copies $OPT already has.
+TOOLCHAINS=("$TOOLS") TOOLCHAIN_OF=("$DESK_USER")
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [ "$SUDO_USER" != "$DESK_USER" ]; then
+  op_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  [ -z "$op_home" ] || { TOOLCHAINS+=("$op_home/halo-toolchain"); TOOLCHAIN_OF+=("$SUDO_USER"); }
+fi
+pick_tool(){ # VAR SUBDIR FILE...: the first toolchain (then $OPT on an upgrade) with every FILE under SUBDIR
+  local var="$1" sub="$2" i f ok; shift 2
+  for i in "${!TOOLCHAINS[@]}"; do
+    ok=1; for f in "$@"; do [ -e "${TOOLCHAINS[$i]}$sub/$f" ] || ok=0; done
+    [ "$ok" = 1 ] && { printf -v "$var" '%s' "${TOOLCHAINS[$i]}$sub"; FROM[$var]="${TOOLCHAIN_OF[$i]}'s halo-toolchain"; return; }
+  done
+  if [ "$MODE" = upgrade ]; then
+    ok=1; for f in "$@"; do [ -e "$OPT$sub/$f" ] || ok=0; done
+    [ "$ok" = 1 ] && { printf -v "$var" '%s' "$OPT$sub"; FROM[$var]="installed: the copies $OPT has now"; return; }
+  fi
+  printf -v "$var" '%s' "$TOOLS$sub"
+}
+if [ -n "$MICROVM" ]; then FROM[MICROVM]=flag; else pick_tool MICROVM /microvm firecracker vmlinux rootfs.ext4; fi
 for f in firecracker vmlinux rootfs.ext4; do
   [ -s "$MICROVM/$f" ] || die "no $MICROVM/$f (bash stack/platforms/halo/install_microvm.sh, or --microvm)"
 done
@@ -300,7 +323,7 @@ esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
-  DC_TOOLS="${DC_TOOLS:-$TOOLS}"
+  if [ -n "$DC_TOOLS" ]; then FROM[DC_TOOLS]=flag; else pick_tool DC_TOOLS "" bin/defenseclaw-gateway repos/defenseclaw/policies; fi
   [ -x "$DC_TOOLS/bin/defenseclaw-gateway" ] || die "no DefenseClaw in $DC_TOOLS (install_defenseclaw.sh), or --no-defenseclaw"
   [ -d "$DC_TOOLS/repos/defenseclaw/policies" ] || die "no DefenseClaw rule packs in $DC_TOOLS/repos/defenseclaw"
 fi
@@ -441,7 +464,8 @@ plan "witness" "$WITNESS_URL $(src WITNESS_URL), key $WITNESS_PUB $(src WITNESS_
 plan "profile" "$PROFILE $(src PROFILE)"
 plan "harness" "$HARNESS $(src HARNESS)"
 plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", DefenseClaw $DC_API_PORT-$((DC_API_PORT + 1)) $(src DC_API_PORT)")$([ "$CRED" = 0 ] || echo ", git hop $CRED_PORT")"
-plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo none || echo "from $DC_TOOLS") $(src NO_DC)"
+plan "microVM" "$MICROVM $(src MICROVM)"
+plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo "none $(src NO_DC)" || echo "from $DC_TOOLS $(src DC_TOOLS)")"
 plan "approvers" "${APPROVERS[*]:-none} $(src APPROVERS)"
 plan "publish" "$([ "$CRED" = 1 ] && echo "GitHub App $APP_ID" || echo "no GitHub App")"
 plan "MCP servers" "$([ -n "$servers_src" ] && echo "$SERVERS$([ -z "$SERVERS_FILE" ] || echo " from $SERVERS_FILE")" || echo none)"

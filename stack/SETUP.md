@@ -270,6 +270,13 @@ setting and `--unset KEY` to drop one; the old file stays as
 installed, and `--fresh` one with an install. `./install.sh --check` lists the
 services and the commit `/opt/gas` was built from.
 
+The operator running the upgrade need not be the desk user. Without
+`--microvm` or `--defenseclaw`, the installer takes the microVM artifacts and
+DefenseClaw from the desk user's `~/halo-toolchain`, then the operator's, and
+then the copies `/opt/gas` already has; the plan's `microVM` and `DefenseClaw`
+lines name the one it took. Run `install_microvm.sh` first if the new commit
+needs new microVM artifacts.
+
 `--harness` says where the harness runs. Its default, `vm`, has the session
 microVM start the harness, and the installed services cannot run that yet:
 the sandbox helper, as `gas-sandbox`, cannot reach the gateway's channel
