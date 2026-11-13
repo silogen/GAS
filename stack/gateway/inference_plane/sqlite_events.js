@@ -282,6 +282,7 @@ export function buildLlmRequest({
   serverSideRemoved = [],
   fieldsRemoved = [],
   betasRemoved = [],
+  headersDropped = [],
   ungovernedToolUses = [],
 }) {
   const spanId = newSpanId();
@@ -330,6 +331,7 @@ export function buildLlmRequest({
       ...(serverSideRemoved.length ? { server_side_removed: serverSideRemoved } : {}),
       ...(fieldsRemoved.length ? { fields_removed: fieldsRemoved } : {}),
       ...(betasRemoved.length ? { betas_removed: betasRemoved } : {}),
+      ...(headersDropped.length ? { headers_dropped: headersDropped } : {}),
       ...(ungovernedToolUses.length ? { ungoverned_tool_uses: ungovernedToolUses } : {}),
     },
     decision,

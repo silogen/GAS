@@ -17,8 +17,9 @@
 //                    anything is classified or routed (ingress_screen.js).
 //   2. route       — consult the vLLM Semantic Router (consult-only) and escalate
 //                    hard prompts to the frontier tier; simple prompts stay local.
-//   3. forward     — proxy method/path/headers/body to the chosen upstream,
-//                    streaming the response back to the client while tee-ing it.
+//   3. forward     — proxy method/path/body, and the headers on the upstream's
+//                    allow-list, to the chosen upstream, streaming the
+//                    response back to the client while tee-ing it.
 //   4. audit       — build an llm.request event (identity + model + timing +
 //                    token counts + routing + gpu) -> a local SQLite DB.
 // On shutdown emit llm.session_end.
@@ -84,6 +85,23 @@ function parseJsonEnv(v) {
   } catch {
     return {};
   }
+}
+
+const CREDENTIAL_LIKE = /auth|cookie|key|token|secret|passw|session|credential|signature/i;
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9a-z-]+$/;
+
+/** GAS_FORWARD_HEADERS: a comma list of header names. A name that could carry
+ *  a credential, or that the proxy sets itself, refuses the start. */
+export function forwardHeadersFrom(value, credentials, hopByHop) {
+  const names = String(value || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const refused = names.filter((n) => !HEADER_NAME.test(n) || CREDENTIAL_LIKE.test(n) || credentials.has(n) || hopByHop.has(n));
+  if (refused.length) {
+    throw new Error(`GAS_FORWARD_HEADERS refused: ${refused.join(", ")} (a credential, or a header the proxy sets, is never forwarded)`);
+  }
+  return names;
 }
 
 /**
@@ -226,23 +244,47 @@ export function createInferenceProxy({
 
   const STRIP_REQ = new Set(["host", "content-length", "accept-encoding", "connection"]);
   const STRIP_RES = new Set(["content-length", "content-encoding", "transfer-encoding", "connection"]);
-  // The harness's headers the frontier gets while the gateway governs the
-  // model path. Credentials and routing come only from the gateway
-  // (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS).
-  const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"]);
   // A client's own credentials reach no upstream, in any mode: a frontier call
   // carries the gateway's (FRONTIER_AUTH_*), and Lemonade takes none.
   const CLIENT_CREDENTIALS = new Set(["authorization", "proxy-authorization", "x-api-key", cfg.frontierAuthHeader.toLowerCase()]);
+  // The harness's headers each upstream gets, in every mode; any other header
+  // stays behind, whatever it carries. Credentials and routing come only from
+  // the gateway (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS). GAS_FORWARD_HEADERS
+  // adds names to both lists, never a credential's.
+  const extraReq = forwardHeadersFrom(env.GAS_FORWARD_HEADERS, CLIENT_CREDENTIALS, STRIP_REQ);
+  const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", ...extraReq]);
+  const LEMONADE_REQ = new Set([...FRONTIER_REQ, "openai-beta"]);
 
-  function forwardReqHeaders(req, only = null) {
+  // Names of the harness's headers that stayed behind, each once per session
+  // on the model call's event and once per process on stderr.
+  const droppedSeen = new Set();
+  const droppedLogged = new Set();
+
+  function forwardReqHeaders(req, only) {
     const h = {};
+    const dropped = [];
     for (const [k, v] of Object.entries(req.headers)) {
       const key = k.toLowerCase();
-      if (CLIENT_CREDENTIALS.has(key)) continue;
-      if (only ? only.has(key) : !STRIP_REQ.has(key)) h[k] = v;
+      if (!CLIENT_CREDENTIALS.has(key) && only.has(key)) h[k] = v;
+      else if (!STRIP_REQ.has(key)) dropped.push(key);
     }
     h["accept-encoding"] = "identity";
-    return h;
+    const unlogged = dropped.filter((name) => !droppedLogged.has(name) && droppedLogged.size < 256);
+    if (unlogged.length) {
+      for (const name of unlogged) droppedLogged.add(name);
+      console.error(`[lemon-proxy] headers not forwarded upstream: ${unlogged.map(clipName).join(", ")} (GAS_FORWARD_HEADERS can add a name that is not a credential)`);
+    }
+    return { headers: h, dropped };
+  }
+
+  function newlyDropped(dropped) {
+    const out = [];
+    for (const name of dropped) {
+      if (droppedSeen.has(name) || droppedSeen.size >= 64) continue;
+      droppedSeen.add(name);
+      out.push(clipName(name));
+    }
+    return out;
   }
 
   // D0 on every request (GAS_UNGOVERNED_TOOLS=strip-all|refuse): each call to a
@@ -465,7 +507,8 @@ export function createInferenceProxy({
     // GPU consumption is only meaningful for LOCAL inference (frontier is cloud).
     const gpuStart = escalate ? null : sampleGpu();
 
-    const fwdHeaders = forwardReqHeaders(req, escalate && ingressCfg.stripAll ? FRONTIER_REQ : null);
+    const { headers: fwdHeaders, dropped } = forwardReqHeaders(req, escalate ? FRONTIER_REQ : LEMONADE_REQ);
+    const headersDropped = newlyDropped(dropped);
     let fwdBody = forwardBuf.length ? forwardBuf : undefined;
     let betasRemoved = [];
     if (escalate) {
@@ -525,7 +568,7 @@ export function createInferenceProxy({
         routing: routed, trace,
         gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
         lineage: requestLineage(),
-        toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, ungovernedToolUses: ungovernedUses,
+        toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
       });
       res.writeHead(502, { ...routeHeaders, "content-type": "application/json" });
       res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(err) } }));
@@ -594,7 +637,7 @@ export function createInferenceProxy({
       },
       routing: routed, trace, gpu,
       lineage: requestLineage(),
-      toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, ungovernedToolUses: ungovernedUses,
+      toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
     });
   }
 
@@ -645,7 +688,7 @@ export function createInferenceProxy({
     try {
       const upstream = await fetch(`${cfg.upstream}${url}`, {
         method: req.method,
-        headers: forwardReqHeaders(req),
+        headers: forwardReqHeaders(req, LEMONADE_REQ).headers,
         body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf.length ? bodyBuf : undefined,
       });
       const resHeaders = {};
