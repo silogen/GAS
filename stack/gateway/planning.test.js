@@ -167,7 +167,7 @@ test("plan first: the turn plans ReadOnly; the approved plan mints its execution
       const shown = (await admin({ op: "show", approval_id: listed.approval_id })).approval;
       assert.deepEqual([shown.plan, shown.plan_digest], [text, digestOf(text)], "shown whole, with its digest");
       assert.match((await admin({ op: "answer", approval_id: listed.approval_id, answer: "ok" })).error, /only a question is answered/);
-      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id, plan_digest: shown.plan_digest }), { type: "ok" });
+      assert.deepEqual(await admin({ op: "approve", approval_id: listed.approval_id, plan_digest: shown.plan_digest }), { type: "ok", approver: "bob" });
 
       const r = await submitted;
       assert.deepEqual([r.outcome, r.envelope, r.approver, r.plan_digest], ["approved", "WriteCapable", "bob", digestOf(text)]);
@@ -326,7 +326,7 @@ test("a question goes to a person and comes back as their answer; the ledger kee
     assert.deepEqual([q.kind, q.question, q.options, q.header], ["question", "Which release branch should I compare against?", ["release-7", "release-8"], "Branch"]);
     assert.match((await admin({ op: "approve", approval_id: q.approval_id })).error, /a question is answered/);
     assert.match((await admin({ op: "answer", approval_id: q.approval_id, answer: "" })).error, /needs text/);
-    assert.deepEqual(await admin({ op: "answer", approval_id: q.approval_id, answer: "compare against release-7" }), { type: "ok" });
+    assert.deepEqual(await admin({ op: "answer", approval_id: q.approval_id, answer: "compare against release-7" }), { type: "ok", approver: "bob" });
     assert.deepEqual(await asked, { decision: "answered", answer: "compare against release-7", approver: "bob" });
 
     const [pending, decided] = approvals();
@@ -432,7 +432,7 @@ async function servedTools(extra, fn = async () => {}) {
 }
 
 test("the planning tools are served only with GAS_PLANNING=on, and answer over MCP", async () => {
-  assert.deepEqual(await servedTools({}), ["run", "session_info"]);
+  assert.deepEqual(await servedTools({}), ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
   const text = (res) => res.content.map((b) => b.text).join("");
   const names = await servedTools({ GAS_PLANNING: "on" }, async (client) => {
     const plan = await client.callTool({ name: "submit_plan", arguments: { plan: "look, then patch", needs: "WriteCapable" } });
@@ -444,5 +444,5 @@ test("the planning tools are served only with GAS_PLANNING=on, and answer over M
     const prompt = await client.callTool({ name: "permission", arguments: { tool_name: "Bash", input: { command: "id" } } });
     assert.deepEqual(JSON.parse(text(prompt)), { behavior: "deny", message: "GAS answers only ExitPlanMode and AskUserQuestion here; Bash stays closed." });
   });
-  assert.deepEqual(names, ["ask_user", "permission", "run", "session_info", "submit_plan"]);
+  assert.deepEqual(names, ["ask_user", "edit", "glob", "grep", "permission", "read", "run", "session_info", "submit_plan", "write"]);
 });

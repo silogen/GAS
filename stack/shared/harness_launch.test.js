@@ -148,6 +148,8 @@ test("loaded memory taints the session unless it came from GAS_PROJECT_MEMORY_RE
 // see this process's environment (WSL's, on Windows) cannot run these.
 const bash = spawnSync("bash", ["-c", 'echo "$GAS_BASH_PROBE"'], { encoding: "utf8", env: { ...process.env, GAS_BASH_PROBE: "ok" } });
 const haveBash = bash.status === 0 && bash.stdout.trim() === "ok";
+// tool_gating.env.sh always allows web_fetch, and the file tools unless GAS_FILE_TOOLS=off.
+const GATEWAY_TOOLS = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 
 function gating(script, env = {}) {
   return spawnSync("bash", ["-c", `source "$GATING"; ${script}`], {
@@ -156,10 +158,10 @@ function gating(script, env = {}) {
   });
 }
 
-test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only run", { skip: !haveBash && "no bash" }, () => {
+test("tool_gating.env.sh: GAS_HARNESS_TOOLS=none is --bare and offers only the gateway's tools", { skip: !haveBash && "no bash" }, () => {
   const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none" });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(r.stdout.trim().split("\n"), ["mcp__axis__run", "--bare"]);
+  assert.deepEqual(r.stdout.trim().split("\n"), [GATEWAY_TOOLS, "--bare"]);
 });
 
 test("tool_gating.env.sh: the default launch is the todo list's, flag by flag", { skip: !haveBash && "no bash" }, () => {
@@ -167,7 +169,7 @@ test("tool_gating.env.sh: the default launch is the todo list's, flag by flag", 
     const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "$AXIS_HARNESS_TOOLS" "${AXIS_ISOLATION[@]}"', env);
     assert.equal(r.status, 0, r.stderr);
     const [allowed, harness, ...flags] = r.stdout.trim().split("\n");
-    assert.equal(allowed, "mcp__axis__run,TodoWrite", JSON.stringify(env));
+    assert.equal(allowed, `${GATEWAY_TOOLS},TodoWrite`, JSON.stringify(env));
     assert.equal(harness, "TodoWrite");
     assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
     assert.ok(!flags.includes("--bare"));
@@ -180,7 +182,7 @@ test("tool_gating.env.sh: bookkeeping comes flag by flag, offers only the todo l
   });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, harness, prompt, ...flags] = r.stdout.trim().split("\n");
-  assert.equal(allowed, "mcp__axis__run,TodoWrite");
+  assert.equal(allowed, `${GATEWAY_TOOLS},TodoWrite`);
   assert.equal(harness, "TodoWrite");
   assert.equal(prompt, "0", "no permission prompt tool");
   assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
@@ -194,7 +196,7 @@ test("tool_gating.env.sh: planning offers the four tools, allows the gateway's p
   });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, harness, promptFlag, promptTool, ...flags] = r.stdout.trim().split("\n");
-  assert.equal(allowed, "mcp__axis__run,TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user");
+  assert.equal(allowed, `${GATEWAY_TOOLS},TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user`);
   assert.equal(harness, "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode");
   assert.deepEqual([promptFlag, promptTool], ["--permission-prompt-tool", "mcp__axis__permission"]);
   assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode"]);
@@ -205,7 +207,7 @@ test("tool_gating.env.sh: project memory alone comes flag by flag with no built-
   const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_PROJECT_MEMORY: "on" });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, ...flags] = r.stdout.trim().split("\n");
-  assert.equal(allowed, "mcp__axis__run");
+  assert.equal(allowed, GATEWAY_TOOLS);
   assert.deepEqual(flags.slice(0, 5), ["--setting-sources", "", "--strict-mcp-config", "--tools", ""]);
 });
 
@@ -213,7 +215,7 @@ test("tool_gating.env.sh: planning without the front end is today's launch plus 
   for (const setting of [{ GAS_PLANNING: "on" }, { GAS_PLAN_FIRST: "on" }]) {
     const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${#AXIS_PERMISSION_PROMPT[@]}" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", ...setting });
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(r.stdout.trim().split("\n"), ["mcp__axis__run,mcp__axis__submit_plan,mcp__axis__ask_user", "0", "--bare"], JSON.stringify(setting));
+    assert.deepEqual(r.stdout.trim().split("\n"), [`${GATEWAY_TOOLS},mcp__axis__submit_plan,mcp__axis__ask_user`, "0", "--bare"], JSON.stringify(setting));
   }
   const off = gating('axis_planning_on && echo on || echo off', { GAS_PLANNING: "off" });
   assert.equal(off.stdout.trim(), "off");
@@ -224,7 +226,7 @@ test("tool_gating.env.sh: an unknown GAS_HARNESS_TOOLS fails the launch, and add
   assert.match(bad.stdout, /rc=2/);
   assert.match(bad.stderr, /must be none, bookkeeping or planning/);
   const twice = gating('axis_harness_tools; axis_harness_tools; echo "$AXIS_ALLOWED_TOOLS"', { GAS_HARNESS_TOOLS: "planning" });
-  assert.equal(twice.stdout.trim(), "mcp__axis__run,TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user");
+  assert.equal(twice.stdout.trim(), `${GATEWAY_TOOLS},TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user`);
 });
 
 // The launcher CLI, end to end, against a stand-in DefenseClaw.
