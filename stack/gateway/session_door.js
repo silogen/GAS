@@ -36,7 +36,10 @@
 //                         with either; a session that has its work answers 409
 //                         session_has_work, unless resume names that work.
 //   GET  /session         the session's state, and `you`: the uid the kernel
-//                         names for the caller and its account. Changes nothing.
+//                         names for the caller and its account. Once started,
+//                         only the uid that started it sees the state; any
+//                         other caller gets { started: true, you }. Changes
+//                         nothing.
 //   POST /session/terminal?rows=R&cols=C, Upgrade: gas-terminal
 //                         the session's harness's terminal, for the uid that
 //                         started the session: the gateway checks the attach
@@ -351,7 +354,9 @@ export function createSessionDoor({
     if (url === "/session") {
       if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
       const you = { uid: peer?.uid ?? null, user: account?.name ?? null };
-      return reply(200, startedBy ? { started: true, ...sessionView(), you } : { started: false, session: identity.session, you });
+      if (!startedBy) return reply(200, { started: false, session: identity.session, you });
+      if (peer?.uid !== startedBy.uid) return reply(200, { started: true, you });
+      return reply(200, { started: true, ...sessionView(), you });
     }
     if (req.method !== "POST") return reply(405, { error: "method_not_allowed" });
     if (body === null) return reply(413, { error: "body_too_large" });
