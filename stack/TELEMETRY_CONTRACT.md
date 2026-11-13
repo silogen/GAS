@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3;
   gpu_aer_cor INTEGER, gpu_aer_nonfatal INTEGER, gpu_aer_fatal INTEGER,  -- totals since boot
   lemonade_up INTEGER, lemonade_ms REAL, lemonade_model TEXT,
   router_up INTEGER, router_ms REAL,
+  defenseclaw_up INTEGER, defenseclaw_ms REAL,
   lease_id TEXT,          -- attribution; in data and an indexed join
   campaign_id TEXT,       -- attribution; derived from the lease graph at write
   user TEXT,              -- attribution; identity.user at the tick
@@ -1637,6 +1638,7 @@ join keys on the event once bound.
 | `lemonade_ms` | number \| null | health check latency, ms; NULL when down |
 | `lemonade_model` | string \| null | `model_loaded` from the health answer; NULL when none is loaded |
 | `router_up` / `router_ms` | integer / number \| null | the same for the semantic router; NULL when `LEMON_ROUTER` is not `on` (not configured is not down) |
+| `defenseclaw_up` / `defenseclaw_ms` | integer / number \| null | the same for DefenseClaw (`GET <DEFENSECLAW_URL>/health`); NULL when `DEFENSECLAW_CONSULT` is not `enforce` |
 | `lease_id` | string \| null | attribution (this turn's child once classified; NULL if unbound) |
 | `campaign_id` | string \| null | attribution (root `lease_id`); NULL if unbound or the lease row is missing |
 | `user` | string \| null | attribution (`identity.user` at this tick) |
