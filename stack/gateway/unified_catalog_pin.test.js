@@ -66,7 +66,7 @@ test("unified: a catalog edit after start does not reach the next turn", async (
       assert.equal(inv.role_id, 0);
       const call = await gw.runTool("ls", undefined, null, 0);
       assert.equal(call.ran, true);
-      assert.equal(call.event.lease_id, inv.lease_id);
+      assert.equal(call.event.lease_id, gw.identity.turnLeaseId, "Investigation is the turn's own row, which acts on the turn lease");
     },
   );
 });

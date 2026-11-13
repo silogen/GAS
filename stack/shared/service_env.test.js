@@ -171,7 +171,7 @@ done
   }
 });
 
-test("the generated gateway settings pass the production check once it has the selector model", { skip }, () => {
+test("the generated gateway settings pass the production check once it has the selector model, but for the authority manifest", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "service-env-"));
   try {
     const token = join(dir, "defenseclaw.token");
@@ -182,18 +182,20 @@ test("the generated gateway settings pass the production check once it has the s
       const r = spawnSync(process.execPath, [CHECK, file], { encoding: "utf8" });
       return { code: r.status, reasons: r.stdout.split("\n").filter(Boolean) };
     };
-    const laya = layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"];
+    // install_broker.sh names the manifest for the operator to give the gateway;
+    // gateway_env does not write it.
+    const remaining = [...(layaResolvable() ? [] : ["llm cross-check needs @receptron/laya"]), "GAS_AUTHORITY_MANIFEST unset"];
     const selector = ["AXIS_SELECTOR_MODEL=Qwen3-Coder-30B-A3B-Instruct-GGUF"];
 
     const bare = check({});
     assert.equal(bare.code, 1);
-    assert.deepEqual(bare.reasons, ["llm selector needs AXIS_SELECTOR_MODEL", ...laya]);
-    assert.deepEqual(check({ extra: selector }).reasons, laya, "the stack's own catalog ships pinned");
+    assert.deepEqual(bare.reasons, ["llm selector needs AXIS_SELECTOR_MODEL", ...remaining]);
+    assert.deepEqual(check({ extra: selector }).reasons, remaining, "the stack's own catalog ships pinned");
 
     const catalog = join(dir, "catalog.json");
     writeFileSync(catalog, "{}\n");
     writeFileSync(join(dir, "catalog.digest"), `${digestFile(catalog)}\n`);
-    assert.deepEqual(check({ catalog, extra: selector }).reasons, laya, "an installed catalog with the pin the installer writes");
+    assert.deepEqual(check({ catalog, extra: selector }).reasons, remaining, "an installed catalog with the pin the installer writes");
     writeFileSync(catalog, '{"changed": true}\n');
     assert.ok(check({ catalog, extra: selector }).reasons.some((r) => r.startsWith("catalog pin")));
 
@@ -202,7 +204,7 @@ test("the generated gateway settings pass the production check once it has the s
 
     const servers = join(dir, "mcp-servers.json");
     writeFileSync(servers, JSON.stringify([{ name: "github", url: "https://api.githubcopilot.com/mcp/", auth: "person", oauth: { authorization_server: "https://github.com/login/oauth", scopes: ["repo"] } }]));
-    assert.deepEqual(check({ servers, person: 1, extra: selector }).reasons, laya, "a person server, with the door and the ticket socket the installer writes");
+    assert.deepEqual(check({ servers, person: 1, extra: selector }).reasons, remaining, "a person server, with the door and the ticket socket the installer writes");
     assert.ok(check({ servers, person: 0, extra: selector }).reasons.some((r) => /needs GATEWAY_CREDENTIAL_TICKET_SOCK/.test(r)), "and refused without the proxy");
   } finally {
     rmSync(dir, { recursive: true, force: true });
