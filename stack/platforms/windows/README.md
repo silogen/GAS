@@ -113,7 +113,8 @@ managed device; enterprise policy may forbid virtualization.
   files) just before the end; `install` then reports a sha256 mismatch. Until
   that is cleared, take the archive from a machine that has it with
   `install -From <dir>`.
-- **The release is a preview.** `windows-v0.2.0` is a GitHub prerelease. CI
+- **The release is a preview.** Each `windows-v*` release is a GitHub
+  prerelease; `artifacts.json` names the one this clone uses. CI
   (`.github/workflows/windows-release.yml`) builds the host tools, with
   `openvmm.exe` from OpenVMM's CI build; the guest image is
   `guest/build-rootfs.sh`'s build on Linux, attached by hand.
