@@ -7,8 +7,11 @@
 // erase or hide it) and shows nothing for invisible and bidirectional ones,
 // so the approver could read something other than what runs.
 
+// Default_Ignorable_Code_Point covers what renders as nothing (joiners,
+// variation selectors, fillers, tag characters), including code points
+// Unicode has not assigned yet.
 const UNSHOWN =
-  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]/u;
+  /[\u0000-\u001f\u007f-\u009f\u061c\u2028\u2029\p{Default_Ignorable_Code_Point}]/u;
 const UNSHOWN_ALL = new RegExp(UNSHOWN.source, "gu");
 
 /** True when `text` holds a character a terminal would act on or not show. */

@@ -23,6 +23,7 @@ import { createUnifiedGateway } from "./unified_server.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { COMMAND_CHARS, startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
+import { hasUnshown, shown } from "../approver/show.js";
 
 const GAS_APPROVE = fileURLToPath(new URL("../approver/gas-approve.mjs", import.meta.url));
 
@@ -178,6 +179,15 @@ test("a held command is listed whole; one too long to list whole is refused, not
     },
     { env: AMD_RULES },
   );
+});
+
+test("every character a terminal shows as nothing is escaped, joiners and variation selectors too", () => {
+  for (const c of [0x0, 0x1b, 0x7f, 0x9b, 0xad, 0x34f, 0x61c, 0x115f, 0x17b4, 0x180e, 0x200b, 0x200d, 0x2028, 0x202e, 0x2060, 0x2066, 0x3164, 0xfe0f, 0xfeff, 0xffa0, 0x1d173, 0xe0001, 0xe0100]) {
+    const text = `./clean${String.fromCodePoint(c)}.sh`;
+    assert.equal(hasUnshown(text), true, c.toString(16));
+    assert.match(shown(text), /^"\.\/clean\\u[{0-9a-f}]+\.sh"$/, c.toString(16));
+  }
+  for (const text of ["./clean.sh", "naïve café", "日本語", "emoji 🙂", "tab-free"]) assert.equal(shown(text), text);
 });
 
 test("gas-approve lists a held command's control and invisible characters escaped, and says so", async () => {
