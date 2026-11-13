@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import Database from "better-sqlite3";
 
-import { startBroker } from "./server.js";
+import { acceptAuthority, startBroker } from "./server.js";
+import { SqliteSink } from "../shared/sqlite_sink.js";
 import { startBrokerProcess } from "./test_support.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
 import { commitLineageStart, commitRunAdmit } from "../gateway/tool_plane/broker.js";
@@ -111,10 +112,15 @@ test("a new ledger takes the anchors' min_version as its floor", async (t) => {
 test("in production the broker does not start without a manifest it accepts", async (t) => {
   const f = authorityFixture(t, { version: 1 });
   const dir = ledgerDir(t);
+  // A production start needs a TPM signer and a witness before it reads the
+  // manifest (broker.test.js), so the broker's manifest check is called directly.
+  const sink = new SqliteSink({ dbPath: join(dir, "audit.db") });
+  t.after(() => sink.close());
   const production = { GAS_PROFILE: "production", AXIS_POLICY_DIR: f.policies, AXIS_CATALOG: f.catalog };
-  await assert.rejects(startOnce(dir, production), /GAS_AUTHORITY_MANIFEST unset/);
+  assert.throws(() => acceptAuthority(sink, production, () => {}), /GAS_AUTHORITY_MANIFEST unset/);
   // The fixture's anchors are not root's, so production refuses them.
-  await assert.rejects(startOnce(dir, { ...f.env, GAS_PROFILE: "production" }), /anchors_insecure/);
+  assert.throws(() => acceptAuthority(sink, { ...f.env, GAS_PROFILE: "production" }, () => {}), /anchors_insecure/);
+  assert.deepEqual(accepted(dir), []);
 });
 
 test("before each exec, a policy swapped together with its pin passes on pins alone and is refused under the manifest", async (t) => {

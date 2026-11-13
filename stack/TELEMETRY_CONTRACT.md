@@ -822,6 +822,12 @@ Written by the broker process itself, in the transaction they record:
   `harness_ended`, `lease_not_active` (the broker no longer confirmed the
   lease, at the epoch attached; asked every 5 s), `helper_closed` or
   `gateway_closing`. Never the terminal's content.
+- **`broker.authority_manifest`:** at start, the authority manifest the broker
+  accepted (`GAS_AUTHORITY_MANIFEST`, `shared/authority_manifest.js`), before
+  it opens a socket. `version`, `manifest_digest`, `key_id`, `created_at`,
+  `created_by`, `floor` (the lowest version it would accept), `files` (each
+  trusted file's name and SHA-256). Every lease it then mints carries
+  `version`; a later start refuses a lower one.
 
 ### 3.8 `axis.subagent.{start,end,refused}` (unified gateway, `GAS_DELEGATE=on`)
 

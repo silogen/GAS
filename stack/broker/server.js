@@ -91,7 +91,7 @@ function str(v) {
  * start without one or on any failure. Dev logs a failure: what the manifest
  * names is then refused at use, and without a manifest the .digest pins decide.
  */
-function acceptAuthority(sink, env, log) {
+export function acceptAuthority(sink, env, log) {
   const fail = (msg) => {
     if (isProduction(env)) throw new Error(`broker: ${msg}`);
     log(msg);
@@ -178,8 +178,6 @@ export async function startBroker({
   let catalog;
   let ledger;
   try {
-    acceptAuthority(sink, env, log);
-    catalog = loadPinnedCatalog(env, { log });
     ledger = startLedgerChecks({
       sink,
       env,
@@ -192,6 +190,9 @@ export async function startBroker({
       if (production) throw e;
       log(`ledger: ${e.message || e}`);
     });
+    // The manifest's rollback floor is read from the ledger, so the ledger is vouched for first.
+    acceptAuthority(sink, env, log);
+    catalog = loadPinnedCatalog(env, { log });
   } catch (e) {
     await ledger?.checkpointer?.halt();
     await sink.close();
