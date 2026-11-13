@@ -15,14 +15,15 @@
 version: 1
 category: amd-deskside
 rules:
-  # An interpreter unless a flag gives it the program (`python3 -m json.tool`,
-  # `python3 -c …`, `perl -ne …`), so it reads the download as data. Looking
-  # in argv inside the flow-and-command loops is over the per-rule cost
-  # limit, so the flag is checked on the line's interpreters beside them: a
-  # line with one interpreter fed the download and another without such a
-  # flag is refused too. Rule expressions have no size(), so a script
-  # argument (`python3 parse.py`) cannot be told from none;
-  # admission-rules.yaml admits it.
+  # A shell, or an interpreter unless a flag gives it the program
+  # (`python3 -m json.tool`, `python3 -c …`, `perl -ne …`), so it reads the
+  # download as data. Looking in argv inside the flow-and-command loops is
+  # over the per-rule cost limit, so which command it is gets checked beside
+  # them, on the line's shells and interpreters: a download formatted by one
+  # interpreter in a line that also runs a shell or a bare interpreter is
+  # refused too. Rule expressions have no size(), so a script argument
+  # (`python3 parse.py`) cannot be told from none; admission-rules.yaml
+  # admits it.
   - id: AMD-EXEC-PIPE
     tool_call_only: true
     expression: >-
@@ -31,18 +32,13 @@ rules:
         x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN &&
         f.commands.exists(c, c.id == x.from_command_id && c.argv_complete && c.program in ['curl', 'wget']) &&
         f.commands.exists(d, d.id == x.to_command_id && d.argv_complete &&
-          d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])) ||
-      (f.data_flows.exists(x,
-        x.from == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDOUT &&
-        x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN &&
-        f.commands.exists(c, c.id == x.from_command_id && c.argv_complete && c.program in ['curl', 'wget']) &&
-        f.commands.exists(d, d.id == x.to_command_id && d.argv_complete &&
-          d.program in ['python', 'python3', 'perl', 'ruby', 'node'])) &&
-       f.commands.exists(d, d.argv_complete &&
-         ((d.program in ['python', 'python3'] && !('-c' in d.argv) && !('-m' in d.argv)) ||
-          (d.program in ['perl', 'ruby', 'node'] && !('-e' in d.argv) && !('-E' in d.argv) &&
-           !('-p' in d.argv) && !('-ne' in d.argv) && !('-pe' in d.argv) && !('-lne' in d.argv) &&
-           !('--eval' in d.argv) && !('--print' in d.argv)))))
+          d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'perl', 'ruby', 'node'])) &&
+      f.commands.exists(d, d.argv_complete &&
+        (d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'] ||
+         (d.program in ['python', 'python3'] && !('-c' in d.argv) && !('-m' in d.argv)) ||
+         (d.program in ['perl', 'ruby', 'node'] && !('-e' in d.argv) && !('-E' in d.argv) &&
+          !('-p' in d.argv) && !('-ne' in d.argv) && !('-pe' in d.argv) && !('-lne' in d.argv) &&
+          !('--eval' in d.argv) && !('--print' in d.argv))))
     pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
     title: "A download piped into a shell or interpreter"
     severity: CRITICAL
@@ -86,13 +82,8 @@ rules:
     tool_call_only: true
     expression: >-
       f.paths.exists(p,
-        p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_UNSPECIFIED,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_READ,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_WRITE,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_APPEND,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_DELETE,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_EXECUTE,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_CONNECT] &&
+        !(p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_LIST,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_METADATA]) &&
         (p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
          p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
          p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
@@ -126,11 +117,9 @@ rules:
     tool_call_only: true
     expression: >-
       f.paths.exists(p,
-        p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_UNSPECIFIED,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_WRITE,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_APPEND,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_DELETE,
-          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_EXECUTE] &&
+        !(p.access in [defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_READ,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_LIST,
+          defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_METADATA]) &&
         (p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
          p.normalized.endsWith('.mcp.json')))
     pattern: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
