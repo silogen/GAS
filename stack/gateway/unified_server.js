@@ -91,7 +91,7 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessLaunchFromEnv, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
 import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
@@ -2087,19 +2087,9 @@ if (invokedAsMain()) {
   }
   applyProductHarnessDefaults(process.env);
   if (harnessInVmEnabled(process.env)) {
-    const hostHarness = "HARNESS_IN_VM=0 keeps the harness on the host";
-    if (!envFlagOn(process.env.GATEWAY_CHANNEL)) {
-      console.error(`[gateway] FAIL: HARNESS_IN_VM=1 needs GATEWAY_CHANNEL=1 (${hostHarness})`);
-      process.exit(2);
-    }
-    if (!String(process.env.SANDBOX_SOCKET || "").trim()) {
-      console.error(`[gateway] FAIL: HARNESS_IN_VM=1 needs SANDBOX_SOCKET, a session microVM helper (${hostHarness})`);
-      process.exit(2);
-    }
-    try {
-      harnessLaunchFromEnv(process.env);
-    } catch (e) {
-      console.error(`[gateway] FAIL: ${e.message} (${hostHarness})`);
+    const reasons = harnessStartReasons(process.env);
+    if (reasons.length) {
+      console.error(`[gateway] FAIL: ${reasons.join("; ")} (HARNESS_IN_VM=0 keeps the harness on the host)`);
       process.exit(2);
     }
     process.env.SANDBOX_PREWARM = "1";
