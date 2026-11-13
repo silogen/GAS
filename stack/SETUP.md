@@ -111,15 +111,15 @@ DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 `platforms/halo/start_defenseclaw.sh` writes them:
-- DefenseClaw 1.0.2 (`config_version: 8`), the release the corpus was
+- DefenseClaw 1.0.8 (`config_version: 8`), the release the corpus was
   recorded against;
 - the Claude Code connector (`claw.mode` and `guardrail.connector:
   claudecode`), whose hook route can block;
 - `guardrail.rule_pack: amd`, a custom pack pinned by digest: DefenseClaw's
   default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
-  pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
-  pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
-  bring that to 10;
+  pack alone refuses 7 of the corpus's 16 should-refuse commands and holds
+  none of its 6 should-approve ones; with the AMD pack's rules it refuses all
+  16 and holds all 6;
 - `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
   is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
@@ -129,8 +129,12 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 
 Check it with real AXIS: `GAS_POLICY_ENGINES=defenseclaw,amd bash scripts/admission_demo.sh`.
 
+On 1.0.8 the first call of each session takes about 0.6 s and later ones
+about 15 ms (Halo, November 2026).
+
 What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
-partition and scorer, and on one third-party benchmark (Halo, October 2026):
+partition and scorer, and on one third-party benchmark (Halo, October 2026;
+not rerun on 1.0.8):
 - Ordinary commands. Of DefenseClaw's validation and test partitions of nl2bash
   and tldr (7,744 and 7,741 commands), the pack here blocks or holds 5 and 1,
   DefenseClaw's default pack 4 and 1 (the 4 are `secretsdump.py`, a
