@@ -2125,6 +2125,7 @@ extends what it already holds. Alarms: `not_enrolled`, `unknown_key`,
 | `axis.ledger.witness_unreachable` | Start could not ask the witness for its latest checkpoint: `error`. Production then refuses to start unless `LEDGER_ROLLBACK_OVERRIDE` names a reason |
 | `axis.ledger.witness_untrusted` | A witness answer was not cosigned by `LEDGER_WITNESS_PUBKEY_FILE`: `seq`. At start, production then refuses as above |
 | `axis.gateway.layout` | A gateway started as a program: `layout` (`system` or `user`), `uid`, `code_root`. `user` is a run the desk user could change (`shared/gas_layout.js`) |
+| `broker.authority_manifest` | The broker started under the signed authority manifest it accepted (`GAS_AUTHORITY_MANIFEST`, `shared/authority_manifest.js`): `version`, `manifest_digest`, `key_id`, `created_at`, `created_by`, `floor` (the lowest version it would take: the anchors' `min_version` or the highest version these rows already hold) and `files` (each authority file's `sha256:` as the manifest names it). Every lease it mints carries `version`. A later start refuses a lower version, and a different manifest under a version already recorded |
 
 **Who can write it.** Under `GAS_LAYOUT=system` (the default; the installed
 services) the ledger belongs to the broker's account (`gas-broker`, mode 0600
