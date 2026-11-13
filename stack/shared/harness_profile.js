@@ -95,6 +95,8 @@ export function defineProfile(row) {
   });
 }
 
+// Each profile is written from its harness's captures (stack/harness/captures,
+// scripts/capture_harness.mjs), and held to them by the conformance test.
 export const HARNESS_PROFILES = Object.freeze(
   Object.fromEntries(
     [
@@ -108,9 +110,46 @@ export const HARNESS_PROFILES = Object.freeze(
         // summarize the conversation for a compaction (2.1.121).
         compactionMarker: "CRITICAL: Respond with TEXT ONLY. Do NOT call any",
       }),
+      // OpenCode 1.19.5 on its Anthropic provider.
+      defineProfile({
+        id: "opencode",
+        wires: ["anthropic-messages"],
+        toolNames: ["{server}_{tool}"],
+        bookkeeping: ["todowrite"],
+        injected: [],
+        compactionMarker: null,
+      }),
+      // Copilot CLI 1.0.110 on its own provider (COPILOT_PROVIDER_*): flat
+      // names on every wire, Responses included.
+      defineProfile({
+        id: "copilot-cli",
+        wires: ["openai-chat", "openai-responses", "anthropic-messages"],
+        toolNames: ["{server}-{tool}"],
+        bookkeeping: [],
+        injected: [],
+        compactionMarker: null,
+      }),
+      // Codex 0.166.0: the server's tools in one Responses namespace, or
+      // flat where its provider takes no namespaces (namespace_tools = false).
+      defineProfile({
+        id: "codex",
+        wires: ["openai-responses"],
+        toolNames: [{ namespace: "mcp__{server}", name: "{tool}" }, "mcp__{server}__{tool}"],
+        bookkeeping: ["request_user_input"],
+        injected: [],
+        compactionMarker: null,
+      }),
     ].map((p) => [p.id, p]),
   ),
 );
+
+/** True when every MCP tool the harness names carries a fixed prefix
+ *  (mcp__), so another server's can be told from a built-in by name, which
+ *  GAS_UNGOVERNED_TOOLS=strip needs. */
+export function namesMcpByPrefix(profile) {
+  const prefixOf = (f) => (typeof f === "string" ? f : f.namespace).split("{server}")[0];
+  return profile.toolNames.every((f) => prefixOf(f) !== "");
+}
 
 /** The profile GAS_HARNESS names (claude-code unless set). One GAS has no
  *  profile for refuses the start. */

@@ -34,7 +34,7 @@
 
 import { createHash } from "node:crypto";
 
-import { harnessProfile, namingOf, toolNaming } from "./harness_profile.js";
+import { harnessProfile, namesMcpByPrefix, namingOf, toolNaming } from "./harness_profile.js";
 import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
@@ -156,6 +156,12 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   const betas = list(env.GAS_FRONTIER_BETAS);
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME ?? "").trim() || "axis";
   const harness = harnessProfile(env);
+  if (ungoverned === "strip" && !namesMcpByPrefix(harness)) {
+    throw new Error(
+      `GAS_UNGOVERNED_TOOLS=strip cannot tell another MCP server's tools from ${harness.id}'s own by name ` +
+        `(${harness.toolNames.map((f) => (typeof f === "string" ? f : `${f.namespace}/${f.name}`)).join(", ")} has no fixed prefix): use strip-all or refuse`,
+    );
+  }
   const naming = toolNaming({ profile: harness, server: mcpServerName });
   const fetchTool = naming.names(WEB_FETCH_TOOL).find((n) => listed.includes(n));
   if (fetchTool) {

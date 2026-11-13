@@ -1,0 +1,433 @@
+{
+  "harness": "copilot-cli",
+  "version": "GitHub Copilot CLI 1.0.110.",
+  "captured_at": "2026-11-13T13:35:34.973Z",
+  "mcp_server": "axis",
+  "served": [
+    "run",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "session_info"
+  ],
+  "run_called": true,
+  "result_returned": true,
+  "harness_exit": {
+    "exit": 0,
+    "signal": null,
+    "timedOut": false
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "wire": "openai-responses",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-initiator",
+        "x-interaction-type",
+        "x-stainless-arch",
+        "x-stainless-helper-method",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "OpenAI/JS 5.20.1",
+      "body": {
+        "model": "gpt-4.1",
+        "instructions": "",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<system_reminder>..."
+              }
+            ],
+            "type": "message"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<current_datetime>..."
+              }
+            ],
+            "type": "message"
+          }
+        ],
+        "tools": [
+          {
+            "name": "bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "read_bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "stop_bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "list_bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "view",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "create",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "edit",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "fetch_copilot_cli_documentation",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "skill",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "run_dynamic_workflow",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "dynamic_workflows_manage",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "sql",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "session_store_sql",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "read_agent",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "list_agents",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "write_agent",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "grep",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "glob",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "task",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-edit",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-glob",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-grep",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-read",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-run",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-session_info",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-write",
+            "strict": false,
+            "type": "function"
+          }
+        ],
+        "reasoning": {
+          "summary": ""
+        },
+        "prompt_cache_key": "",
+        "max_output_tokens": 16384,
+        "store": false,
+        "stream": true,
+        "include": [
+          "reasoning.encrypted_content"
+        ],
+        "parallel_tool_calls": true
+      },
+      "answered": {
+        "call": {
+          "name": "axis-run",
+          "namespace": null
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "wire": "openai-responses",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-initiator",
+        "x-stainless-arch",
+        "x-stainless-helper-method",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "OpenAI/JS 5.20.1",
+      "body": {
+        "model": "gpt-4.1",
+        "instructions": "",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<system_reminder>..."
+              }
+            ],
+            "type": "message"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<current_datetime>..."
+              }
+            ],
+            "type": "message"
+          },
+          {
+            "type": "function_call",
+            "id": "fc_call_647c5e51ace3d28d",
+            "name": "axis-run",
+            "arguments": "",
+            "call_id": "call_647c5e51ace3d28d",
+            "status": "completed"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_647c5e51ace3d28d",
+            "output": ""
+          }
+        ],
+        "tools": [
+          {
+            "name": "bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "read_bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "stop_bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "list_bash",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "view",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "create",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "edit",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "fetch_copilot_cli_documentation",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "skill",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "run_dynamic_workflow",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "dynamic_workflows_manage",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "sql",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "session_store_sql",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "read_agent",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "list_agents",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "write_agent",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "grep",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "glob",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "task",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-edit",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-glob",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-grep",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-read",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-run",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-session_info",
+            "strict": false,
+            "type": "function"
+          },
+          {
+            "name": "axis-write",
+            "strict": false,
+            "type": "function"
+          }
+        ],
+        "reasoning": {
+          "summary": ""
+        },
+        "prompt_cache_key": "",
+        "max_output_tokens": 16384,
+        "store": false,
+        "stream": true,
+        "include": [
+          "reasoning.encrypted_content"
+        ],
+        "parallel_tool_calls": true
+      },
+      "answered": "text"
+    }
+  ]
+}
