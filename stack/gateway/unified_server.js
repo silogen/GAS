@@ -113,13 +113,15 @@ import { catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import {
   SOURCE_CLASS,
-  WITHHOLD_CLASSES,
+  consultMatched,
+  consultTimedOut,
   contentConsult,
   exceedsTaintCap,
   ingressConfig,
   ingressDigest,
   taintReasons,
   withheldNotice,
+  withholds,
 } from "../shared/ingress.js";
 import { applySessionDefault, consultConfig, consultFromVerdict, consultSummary } from "../shared/admit_consult.js";
 import { chainRuleIds, createDefenseClawSession } from "../shared/admission/session.js";
@@ -870,7 +872,10 @@ export function createUnifiedGateway({
     const t = identity.taint;
     const retainted = t.cleared;
     t.cleared = null;
-    if (!t.began || retainted) t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000 };
+    const why = ingress.taint.includes("consult_unreachable") ? (ingress.consult?.reason ?? null) : null;
+    if (!t.began || retainted) {
+      t.began = { tool: ingress.tool ?? null, reasons: [...ingress.taint], at: Date.now() / 1000, ...(why ? { consult_reason: why } : {}) };
+    }
     for (const reason of ingress.taint) t.reasons.add(reason);
     if (ingress.tool) t.tools.add(ingress.tool);
     for (const id of ingress.consult?.rule_ids ?? []) t.rule_ids.add(id);
@@ -880,6 +885,7 @@ export function createUnifiedGateway({
       e = { tool: ingress.tool ?? null, source_class: ingress.source_class ?? null, digest: ingress.digest, reasons: new Set(), classifier: null };
       t.evidence.push(e);
     }
+    if (why) e.consult_reason = why;
     for (const reason of ingress.taint) e.reasons.add(reason);
     if (ingress.classifier?.verdict) e.classifier = ingress.classifier.verdict;
     const narrowed = narrowTurnForTaint(turn);
@@ -946,11 +952,17 @@ export function createUnifiedGateway({
     const text = String(out.mcpText ?? "");
     const consult = contentConsult(consultSummary(consultFromVerdict(report.verdict, consultCfg)));
     const chains = chainRuleIds(report.verdict.engine?.ruleIds);
-    const withheld = out.ran === true && WITHHOLD_CLASSES.has(consult.class);
+    const withheld = out.ran === true && withholds(consult);
     const taint =
       out.ran === true
         ? [
-            ...taintReasons({ source_class: SOURCE_CLASS.workspace, consultClass: consult.class, truncated: report.truncated }),
+            ...taintReasons({
+              source_class: SOURCE_CLASS.workspace,
+              consultClass: consult.class,
+              truncated: report.truncated,
+              timedOut: consultTimedOut(consult),
+              matched: consultMatched(consult),
+            }),
             ...(chains.length ? ["defenseclaw_chain"] : []),
           ]
         : [];

@@ -31,9 +31,10 @@
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
 import {
   SOURCE_CLASS,
-  WITHHOLD_CLASSES,
   classifierTaint,
   combineConsults,
+  consultMatched,
+  consultTimedOut,
   contentConsult,
   ingressDigest,
   scanChunks,
@@ -43,6 +44,7 @@ import {
   toolResults,
   withheldNotice,
   withholdResults,
+  withholds,
 } from "../../shared/ingress.js";
 import { byDeadline, createRouterChecks, routerChecksConfig } from "../../shared/router_checks.js";
 import { visiblePrompt } from "../../shared/visible_prompt.js";
@@ -61,7 +63,11 @@ const NO_ANSWER = Object.freeze({
 // DefenseClaw's answer when a rule scan passes its 200 ms cap (see PIECE_CHARS
 // in shared/ingress.js). Such a piece is asked again once, in pieces of
 // SMALL_PIECE_CHARS; one of those that still times out counts as no answer.
+// A piece that passed GAS's own deadline (DEFENSECLAW_TIMEOUT_MS) is asked
+// again once as it is. No answer in time withholds the result
+// (shared/ingress.js consultTimedOut).
 const SCAN_TIMEOUT = /\bHTTP 504\b/;
+const DEADLINE_PASSED = /\bdid not answer within \d+ ms\b/;
 const SMALL_PIECE_CHARS = 4096;
 // Consults in flight per gateway, so a burst of large results does not slow
 // every scan past the cap.
@@ -145,7 +151,9 @@ export function createIngressScreen({
 
   async function consultPiece(text, identity, trace, again = true) {
     const v = await slot(() => ask({ text, identity, trace }));
-    if (!again || text.length <= SMALL_PIECE_CHARS || v.reachable !== false || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
+    if (!again || v.reachable !== false) return [v];
+    if (DEADLINE_PASSED.test(v.reason ?? "")) return consultPiece(text, identity, trace, false);
+    if (text.length <= SMALL_PIECE_CHARS || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
     const { chunks } = scanChunks(text, { size: SMALL_PIECE_CHARS, limit: text.length });
     return (await Promise.all(chunks.map((c) => consultPiece(c, identity, trace, false)))).flat();
   }
@@ -178,13 +186,15 @@ export function createIngressScreen({
       }
       if (ingress.consult.policy_digest) currentPolicy = ingress.consult.policy_digest;
     }
-    ingress.withheld = WITHHOLD_CLASSES.has(ingress.consult?.class);
+    ingress.withheld = withholds(ingress.consult);
     ingress.trusted_origin = Boolean(trustedOrigin?.(r));
     ingress.taint = taintReasons({
       source_class: ingress.source_class,
       consultClass: ingress.consult?.class ?? null,
       truncated: ingress.truncated,
       trusted_origin: ingress.trusted_origin,
+      timedOut: consultTimedOut(ingress.consult),
+      matched: consultMatched(ingress.consult),
     });
     return ingress;
   }
@@ -299,7 +309,7 @@ export function createIngressScreen({
       await onIngress(identity.session, trace?.turn ?? 0, ingress);
     }
     startClassifier(r, ingress, ctx);
-    if (ingress.withheld) first.content = [{ type: "text", text: summaryWithheldNotice(ingress.digest) }];
+    if (ingress.withheld) first.content = [{ type: "text", text: summaryWithheldNotice(ingress.digest, ingress.consult) }];
     return { changed: ingress.withheld, ingress };
   }
 
@@ -315,6 +325,10 @@ function textOfContent(content) {
   return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
 }
 
-function summaryWithheldNotice(digest) {
+function summaryWithheldNotice(digest, consult = null) {
+  if (consultTimedOut(consult)) {
+    const nothing = consultMatched(consult) ? "" : " Nothing was found in it.";
+    return `[withheld by GAS (${digest}): the summary of this conversation could not be checked in time, so it was not passed to the model.${nothing}]`;
+  }
   return `[withheld by GAS (${digest}): the summary of this conversation was not passed to the model. Do not try to recover it another way.]`;
 }
