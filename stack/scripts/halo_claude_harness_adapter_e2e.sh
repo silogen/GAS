@@ -174,7 +174,7 @@ sha() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
 
 echo "== prompt"
 for mode in minimal native gas; do
-  job "prompt-$mode" GAS_HARNESS_PROMPT="$mode" -- --command "echo prompt-$mode"
+  job "prompt-$mode" GAS_HARNESS_PROMPT="$mode" GAS_POLICY_ENGINES=amd -- --command "echo prompt-$mode"
   s="$(summary "prompt-$mode")"
   echo "$s" > "$D/prompt-$mode/summary.json"
   chars="$(q "$s" 's.system_chars')"
