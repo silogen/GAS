@@ -123,6 +123,7 @@ const branchTip = (() => {
   return sha;
 })();
 function branchFilesKept(after) {
+  if (!destGit(["ls-tree", "refs/heads/main", "README"])) fail(`${after} deleted README`);
   if (destGit(["show", "refs/heads/main:README"]) !== README_TEXT.trim()) fail(`${after} changed README`);
   const tool = destGit(["ls-tree", "refs/heads/main", "build.sh"]);
   if (!tool.startsWith("100755 ")) fail(`${after} left build.sh as ${tool || "absent"}`);
