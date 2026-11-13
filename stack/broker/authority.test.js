@@ -109,16 +109,18 @@ test("a new ledger takes the anchors' min_version as its floor", async (t) => {
   assert.deepEqual(accepted(dir), [10]);
 });
 
-// A production start asks this once the witness has vouched for the ledger, which
-// needs a TPM to sign the start checkpoint (broker.test.js), so it is asked here.
 test("in production the broker does not start without a manifest it accepts", (t) => {
   const f = authorityFixture(t, { version: 1 });
-  const sink = new SqliteSink({ dbPath: join(ledgerDir(t), "audit.db") });
+  const dir = ledgerDir(t);
+  // A production start needs a TPM signer and a witness before it reads the
+  // manifest (broker.test.js), so the broker's manifest check is called directly.
+  const sink = new SqliteSink({ dbPath: join(dir, "audit.db") });
   t.after(() => sink.close());
   const production = { GAS_PROFILE: "production", AXIS_POLICY_DIR: f.policies, AXIS_CATALOG: f.catalog };
   assert.throws(() => acceptAuthority(sink, production, () => {}), /GAS_AUTHORITY_MANIFEST unset/);
   // The fixture's anchors are not root's, so production refuses them.
   assert.throws(() => acceptAuthority(sink, { ...f.env, GAS_PROFILE: "production" }, () => {}), /anchors_insecure/);
+  assert.deepEqual(accepted(dir), []);
 });
 
 test("before each exec, a policy swapped together with its pin passes on pins alone and is refused under the manifest", async (t) => {

@@ -190,7 +190,7 @@ export async function startBroker({
       if (production) throw e;
       log(`ledger: ${e.message || e}`);
     });
-    // The manifest's floor is read from the ledger, so only once it is vouched for.
+    // The manifest's rollback floor is read from the ledger, so the ledger is vouched for first.
     acceptAuthority(sink, env, log);
     catalog = loadPinnedCatalog(env, { log });
   } catch (e) {
