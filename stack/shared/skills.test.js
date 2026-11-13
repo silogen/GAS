@@ -358,7 +358,7 @@ test("the question goes through GAS's approver as a question, and the person's a
       assert.ok(listed, "the question reached the approver");
       assert.deepEqual([listed.kind, listed.session, listed.header, listed.options], ["question", "launch-test", "Skill set", [WITHOUT_SKILLS, STOP_LAUNCH]]);
       assert.match(listed.question, /the session VM's helper has another set, sha256:b{64}/);
-      assert.deepEqual(await admin({ op: "answer", approval_id: listed.approval_id, answer }), { type: "ok" });
+      assert.deepEqual(await admin({ op: "answer", approval_id: listed.approval_id, answer }), { type: "ok", approver: "carol" });
       const r = await decided;
       assert.equal(r.go, go, answer);
       if (go) assert.equal(r.approver, "carol");
