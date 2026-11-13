@@ -261,7 +261,9 @@ rootless podman.
   sends the archive's sha256 with its size; an archive that arrives with
   another digest, or does not extract, is exported again, up to three times;
   the result's `retries` (and the lease's `axis.sandbox_release`) names each
-  one asked for again, with both digests. The digest is runner protocol 2:
+  one asked for again, with both digests. A repeated block of an archive's
+  zero tail leaves the archive whole and its digest right; the zeros it adds
+  before the runner's next reply are skipped. The digest is runner protocol 2:
   the helper refuses a guest image built for protocol 1 before it serves a
   session (at startup, when it boots its snapshot template, else when a
   sandbox boots), so a helper upgrade needs the rootfs rebuilt from the same

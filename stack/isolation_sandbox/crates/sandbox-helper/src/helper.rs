@@ -760,7 +760,7 @@ impl Helper {
             let error = HelperError::Unavailable("import stream failed".into());
             return Err(self.channel_failed(session, channel, error).await);
         };
-        let response = match serde_json::from_slice::<RunnerResponse>(&line) {
+        let response = match serde_json::from_slice::<RunnerResponse>(reply_line(&line)) {
             Ok(response) => response,
             Err(error) => {
                 channel.broken = true;
@@ -1116,10 +1116,19 @@ async fn round_trip(
             ));
         }
     };
-    serde_json::from_slice(&line).map_err(|error| {
+    serde_json::from_slice(reply_line(&line)).map_err(|error| {
         channel.broken = true;
         HelperError::Unavailable(format!("runner response: {error}"))
     })
+}
+
+/// A runner reply without the NUL bytes before it. A transport that repeats a
+/// block can repeat one of an export's zero tail; the export still reads and
+/// matches its digest, and the surplus zeros arrive before the next reply,
+/// which never starts with NUL.
+fn reply_line(line: &[u8]) -> &[u8] {
+    let start = line.iter().position(|&b| b != 0).unwrap_or(line.len());
+    &line[start..]
 }
 
 /// An export as it came off the runner channel, before its digest is checked.
@@ -1527,6 +1536,9 @@ mod tests {
         RepeatedRun,
         /// One byte of file content changed: the tar still reads.
         FlippedByte,
+        /// A block of the zero tail sent twice: the archive arrives whole and
+        /// matches its digest, and a zero block is left on the stream.
+        RepeatedZeroTail,
     }
 
     fn big_archive() -> (Vec<u8>, Vec<u8>) {
@@ -1571,6 +1583,12 @@ mod tests {
                     Damage::FlippedByte => {
                         let mut wire = archive.clone();
                         wire[4096] = b'B';
+                        wire
+                    }
+                    Damage::RepeatedZeroTail => {
+                        let mut wire = archive.clone();
+                        assert!(archive[archive.len() - 512..].iter().all(|&b| b == 0));
+                        wire.extend_from_slice(&archive[archive.len() - 512..]);
                         wire
                     }
                 };
@@ -1658,6 +1676,26 @@ mod tests {
 
         helper.sessions.lock().await.clear();
         assert_eq!(runner.await.unwrap(), SYNC_BACK_ATTEMPTS as usize + 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_block_of_the_zero_tail_does_not_break_the_next_reply() {
+        let root = temp_root("sync-zero-tail");
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let runner = stand_in_runner(theirs, vec![Damage::RepeatedZeroTail]);
+        let (helper, source) = helper_with_session(&root, ours).await;
+
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "{:?}", synced.retries);
+        // The surplus zero block comes before the next export's header.
+        let synced = helper.sync_back(1000, "sbx-1", vec![], None).await.unwrap();
+        assert!(synced.retries.is_empty(), "{:?}", synced.retries);
+        let (_, big) = big_archive();
+        assert_eq!(fs::read(source.join("big.txt")).unwrap(), big);
+
+        helper.sessions.lock().await.clear();
+        assert_eq!(runner.await.unwrap(), 2);
         fs::remove_dir_all(&root).ok();
     }
 
