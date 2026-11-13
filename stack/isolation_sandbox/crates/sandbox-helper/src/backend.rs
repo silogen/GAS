@@ -1375,7 +1375,10 @@ mod tests {
         );
 
         config.jail.enabled = true;
-        assert_eq!(vm_config(&config, false)["drives"][4]["path_on_host"], "/skills.ext4");
+        assert_eq!(
+            vm_config(&config, false)["drives"][4]["path_on_host"],
+            "/skills.ext4"
+        );
         let args = jail_args(&config, Path::new("/state/sbx-1"), None);
         let binds: Vec<String> = args
             .windows(3)
@@ -1400,13 +1403,30 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sbx-skillsimg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("set/review/scripts")).unwrap();
-        fs::write(root.join("set/review/SKILL.md"), "---\nname: review\ndescription: Review.\n---\n").unwrap();
-        fs::write(root.join("set/review/scripts/check.sh"), "#!/bin/sh\necho checked\n").unwrap();
-        fs::set_permissions(root.join("set/review/scripts/check.sh"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("set/review/SKILL.md"),
+            "---\nname: review\ndescription: Review.\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("set/review/scripts/check.sh"),
+            "#!/bin/sh\necho checked\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            root.join("set/review/scripts/check.sh"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         let pin = crate::skills::stage(&root.join("set"), &root.join("pin-tree")).unwrap();
 
         let mut config = fc_config();
-        assert!(matches!(build_shared_skills(&config, &root.join("none")).await.unwrap(), Skills::Unset));
+        assert!(matches!(
+            build_shared_skills(&config, &root.join("none"))
+                .await
+                .unwrap(),
+            Skills::Unset
+        ));
         assert!(!root.join("none").exists(), "no set, no drive");
 
         config.skills_source = Some(root.join("set"));
@@ -1418,8 +1438,14 @@ mod tests {
             panic!("the pinned set is packed");
         };
         assert_eq!(image, root.join(SKILLS_DIR).join(SKILLS_DRIVE));
-        assert_eq!(digest, pin, "the handle reports the digest the helper computed");
-        assert!(!root.join(SKILLS_DIR).join("tree").exists(), "only the image is kept");
+        assert_eq!(
+            digest, pin,
+            "the handle reports the digest the helper computed"
+        );
+        assert!(
+            !root.join(SKILLS_DIR).join("tree").exists(),
+            "only the image is kept"
+        );
         let debug = |request: &str| {
             let out = std::process::Command::new(debugfs)
                 .args(["-R", request])
@@ -1428,7 +1454,10 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        assert_eq!(debug("cat /review/scripts/check.sh"), "#!/bin/sh\necho checked\n");
+        assert_eq!(
+            debug("cat /review/scripts/check.sh"),
+            "#!/bin/sh\necho checked\n"
+        );
         assert!(debug("stat /review/scripts/check.sh").contains("Mode:  0755"));
         assert!(debug("stat /review/SKILL.md").contains("Mode:  0644"));
 
@@ -1439,8 +1468,14 @@ mod tests {
         else {
             panic!("a wrong pin is refused, not fatal");
         };
-        assert!(reason.contains("skills digest mismatch") && reason.contains(&pin), "{reason}");
-        assert!(!root.join("sbx-skills-wrong").join(SKILLS_DRIVE).exists(), "nothing is packed");
+        assert!(
+            reason.contains("skills digest mismatch") && reason.contains(&pin),
+            "{reason}"
+        );
+        assert!(
+            !root.join("sbx-skills-wrong").join(SKILLS_DRIVE).exists(),
+            "nothing is packed"
+        );
         assert!(!root.join("sbx-skills-wrong").join("tree").exists());
 
         std::os::unix::fs::symlink("/etc/shadow", root.join("set/review/shadow")).unwrap();

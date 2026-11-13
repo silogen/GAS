@@ -527,8 +527,14 @@ mod tests {
             },
         });
         let encoded = serde_json::to_string(&refused).unwrap();
-        assert!(encoded.contains(r#""kind":"described""#) && encoded.contains(r#""skills_refused":"skills digest mismatch""#));
+        assert!(
+            encoded.contains(r#""kind":"described""#)
+                && encoded.contains(r#""skills_refused":"skills digest mismatch""#)
+        );
         assert!(!encoded.contains("skills_digest"), "no set, no digest");
-        assert_eq!(serde_json::from_str::<ControlResponse>(&encoded).unwrap(), refused);
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&encoded).unwrap(),
+            refused
+        );
     }
 }

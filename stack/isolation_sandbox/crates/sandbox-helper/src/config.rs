@@ -564,27 +564,52 @@ mod tests {
             panic!("firecracker");
         };
         assert!(fc.skills_source.is_none() && fc.skills_image.is_none());
-        let BackendConfig::Firecracker(fc) =
-            with(&format!(r#""skills_source": "/opt/gas-skills", "skills_digest": "{pin}""#))
-                .unwrap()
-                .backend
+        let BackendConfig::Firecracker(fc) = with(&format!(
+            r#""skills_source": "/opt/gas-skills", "skills_digest": "{pin}""#
+        ))
+        .unwrap()
+        .backend
         else {
             panic!("firecracker");
         };
-        assert_eq!(fc.skills_source.as_deref(), Some(Path::new("/opt/gas-skills")));
+        assert_eq!(
+            fc.skills_source.as_deref(),
+            Some(Path::new("/opt/gas-skills"))
+        );
         let upper = format!("sha256:{}", "A".repeat(64));
-        assert!(with(&format!(r#""skills_source": "/s", "skills_digest": "{upper}""#)).is_ok());
+        assert!(with(&format!(
+            r#""skills_source": "/s", "skills_digest": "{upper}""#
+        ))
+        .is_ok());
         for (fields, why) in [
-            (r#""skills_source": "/opt/gas-skills""#.to_owned(), "together"),
+            (
+                r#""skills_source": "/opt/gas-skills""#.to_owned(),
+                "together",
+            ),
             (format!(r#""skills_digest": "{pin}""#), "together"),
-            (format!(r#""skills_source": "skills", "skills_digest": "{pin}""#), "absolute"),
-            (format!(r#""skills_source": "/s", "skills_digest": "{}""#, "a".repeat(64)), "sha256:"),
-            (r#""skills_source": "/s", "skills_digest": "sha256:abc""#.to_owned(), "sha256:"),
+            (
+                format!(r#""skills_source": "skills", "skills_digest": "{pin}""#),
+                "absolute",
+            ),
+            (
+                format!(
+                    r#""skills_source": "/s", "skills_digest": "{}""#,
+                    "a".repeat(64)
+                ),
+                "sha256:",
+            ),
+            (
+                r#""skills_source": "/s", "skills_digest": "sha256:abc""#.to_owned(),
+                "sha256:",
+            ),
         ] {
             let err = with(&fields).unwrap_err().to_string();
             assert!(err.contains(why), "{fields}: {err}");
         }
-        let container = CONTAINER.replace('}', &format!(r#", "skills_source": "/s", "skills_digest": "{pin}"}}"#));
+        let container = CONTAINER.replace(
+            '}',
+            &format!(r#", "skills_source": "/s", "skills_digest": "{pin}"}}"#),
+        );
         let text = format!(
             r#"{{"control_socket": "/s", "state_dir": "/d", "export_root": "/e",
                 "profile": "standard", "backend": {container}}}"#

@@ -21,9 +21,8 @@ use std::{
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, ExportRetry, HarnessResult, HarnessSpec, HelperInfo, ImportResult, LeaseRef,
-    RunnerHello,
-    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
-    GUEST_HARNESS_UID, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
+    RunnerHello, RunnerRequest, RunnerResponse, SandboxHandle, TtySize, GUEST_HARNESS_HOME,
+    GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::{

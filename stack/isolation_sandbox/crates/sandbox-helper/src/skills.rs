@@ -61,8 +61,9 @@ impl Walk {
         for entry in fs::read_dir(from).map_err(|_| format!("unreadable: {rel}"))? {
             let name = entry.map_err(|_| format!("unreadable: {rel}"))?.file_name();
             names.push(
-                name.into_string()
-                    .map_err(|name| format!("bad_name: {:?}", join(rel, &name.to_string_lossy())))?,
+                name.into_string().map_err(|name| {
+                    format!("bad_name: {:?}", join(rel, &name.to_string_lossy()))
+                })?,
             );
         }
         names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
@@ -201,7 +202,12 @@ mod tests {
         let dir = scratch("vector");
         let set = dir.join("set");
         put(&set, "B.txt", "B\n", 0o600);
-        put(&set, "a-b/SKILL.md", "---\nname: a-b\ndescription: Dashes sort before dots.\n---\n", 0o644);
+        put(
+            &set,
+            "a-b/SKILL.md",
+            "---\nname: a-b\ndescription: Dashes sort before dots.\n---\n",
+            0o644,
+        );
         put(&set, "a.txt", "a\n", 0o644);
         put(&set, "a_b/scripts/run.sh", "#!/bin/sh\necho run\n", 0o700);
         put(&set, "\u{e9}.txt", "e\n", 0o644);
@@ -212,9 +218,16 @@ mod tests {
             digest,
             "sha256:a73574a92f526177a56891c1a5848b465049a66cd47f0a769c2e0cd011ae9ddf"
         );
-        assert_eq!(fs::read_to_string(dir.join("tree/a_b/scripts/run.sh")).unwrap(), "#!/bin/sh\necho run\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("tree/a_b/scripts/run.sh")).unwrap(),
+            "#!/bin/sh\necho run\n"
+        );
         assert_eq!(mode_of(&dir.join("tree/a_b/scripts/run.sh")), 0o755);
-        assert_eq!(mode_of(&dir.join("tree/B.txt")), 0o644, "the guest's tool uid reads it");
+        assert_eq!(
+            mode_of(&dir.join("tree/B.txt")),
+            0o644,
+            "the guest's tool uid reads it"
+        );
         assert_eq!(mode_of(&dir.join("tree/a_b")), 0o755);
         assert_eq!(mode_of(&dir.join("tree")), 0o755);
         let _ = fs::remove_dir_all(&dir);
@@ -241,47 +254,87 @@ mod tests {
     #[test]
     fn a_link_a_device_or_a_bad_name_refuses_the_set() {
         use std::os::unix::fs::symlink;
-        refused("link", |set| symlink("/etc/passwd", set.join("a/passwd")).unwrap(), "symlink: a/passwd");
-        refused("dirlink", |set| symlink("/etc", set.join("a/etc")).unwrap(), "symlink: a/etc");
+        refused(
+            "link",
+            |set| symlink("/etc/passwd", set.join("a/passwd")).unwrap(),
+            "symlink: a/passwd",
+        );
+        refused(
+            "dirlink",
+            |set| symlink("/etc", set.join("a/etc")).unwrap(),
+            "symlink: a/etc",
+        );
         refused(
             "fifo",
             |set| {
-                let made = std::process::Command::new("mkfifo").arg(set.join("a/pipe")).status().unwrap();
+                let made = std::process::Command::new("mkfifo")
+                    .arg(set.join("a/pipe"))
+                    .status()
+                    .unwrap();
                 assert!(made.success());
             },
             "not_a_file: a/pipe",
         );
         refused("newline", |set| put(set, "a/x\ny", "x", 0o644), "bad_name");
-        refused("backslash", |set| put(set, "a/x\\y", "x", 0o644), "bad_name");
+        refused(
+            "backslash",
+            |set| put(set, "a/x\\y", "x", 0o644),
+            "bad_name",
+        );
     }
 
     #[test]
     fn a_set_past_a_limit_is_refused() {
         let dir = scratch("big-file");
-        put(&dir.join("set"), "a/big", &"x".repeat(MAX_FILE_BYTES as usize + 1), 0o644);
-        assert_eq!(stage(&dir.join("set"), &dir.join("tree")).unwrap_err(), "too_large: a/big");
+        put(
+            &dir.join("set"),
+            "a/big",
+            &"x".repeat(MAX_FILE_BYTES as usize + 1),
+            0o644,
+        );
+        assert_eq!(
+            stage(&dir.join("set"), &dir.join("tree")).unwrap_err(),
+            "too_large: a/big"
+        );
         let _ = fs::remove_dir_all(&dir);
 
         let dir = scratch("total");
         for i in 0..5 {
-            put(&dir.join("set"), &format!("a/f{i}"), &"x".repeat(60_000), 0o644);
+            put(
+                &dir.join("set"),
+                &format!("a/f{i}"),
+                &"x".repeat(60_000),
+                0o644,
+            );
         }
-        assert_eq!(stage(&dir.join("set"), &dir.join("tree")).unwrap_err(), "too_large");
+        assert_eq!(
+            stage(&dir.join("set"), &dir.join("tree")).unwrap_err(),
+            "too_large"
+        );
         let _ = fs::remove_dir_all(&dir);
 
         let dir = scratch("many");
         for i in 0..=MAX_FILES {
             put(&dir.join("set"), &format!("a/f{i:03}"), "x", 0o644);
         }
-        assert_eq!(stage(&dir.join("set"), &dir.join("tree")).unwrap_err(), "too_many_files");
+        assert_eq!(
+            stage(&dir.join("set"), &dir.join("tree")).unwrap_err(),
+            "too_many_files"
+        );
         let _ = fs::remove_dir_all(&dir);
 
         let dir = scratch("deep");
         put(&dir.join("set"), "1/2/3/4/5/6/f", "x", 0o644);
-        assert!(stage(&dir.join("set"), &dir.join("tree")).is_ok(), "six folders deep is within the limit");
+        assert!(
+            stage(&dir.join("set"), &dir.join("tree")).is_ok(),
+            "six folders deep is within the limit"
+        );
         let dir2 = scratch("deeper");
         put(&dir2.join("set"), "1/2/3/4/5/6/7/f", "x", 0o644);
-        assert_eq!(stage(&dir2.join("set"), &dir2.join("tree")).unwrap_err(), "too_deep: 1/2/3/4/5/6/7");
+        assert_eq!(
+            stage(&dir2.join("set"), &dir2.join("tree")).unwrap_err(),
+            "too_deep: 1/2/3/4/5/6/7"
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
     }
@@ -289,11 +342,20 @@ mod tests {
     #[test]
     fn the_source_must_be_a_real_folder() {
         let dir = scratch("root");
-        assert_eq!(stage(&dir.join("nothing"), &dir.join("tree")).unwrap_err(), "missing");
+        assert_eq!(
+            stage(&dir.join("nothing"), &dir.join("tree")).unwrap_err(),
+            "missing"
+        );
         put(&dir, "file", "x", 0o644);
-        assert_eq!(stage(&dir.join("file"), &dir.join("tree")).unwrap_err(), "not_a_directory");
+        assert_eq!(
+            stage(&dir.join("file"), &dir.join("tree")).unwrap_err(),
+            "not_a_directory"
+        );
         std::os::unix::fs::symlink(dir.join("set"), dir.join("link")).unwrap();
-        assert_eq!(stage(&dir.join("link"), &dir.join("tree")).unwrap_err(), "symlink: .");
+        assert_eq!(
+            stage(&dir.join("link"), &dir.join("tree")).unwrap_err(),
+            "symlink: ."
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
