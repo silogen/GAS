@@ -13,6 +13,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
 import { createWorkspaceSeeder, holdsNoWork, readHead, unseededReason, writeHead } from "../workspace_seed.js";
 import { inSandboxDir, SANDBOX_LOST } from "../session_sandbox.js";
+import { hostLeaseSettler } from "../lease_cgroups.js";
 
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "workspace-seed-"));
@@ -220,6 +221,38 @@ test("a head whose sandbox's files never came back stays the head after a restar
     assert.equal(refused.refused, "source_not_active", "a revoked head with no mark is still not seeded from");
     assert.equal(readHead(t.stateRoot, root), "T1", "the head does not move to an empty lease");
     assert.match(unseededReason(refused), /^source_not_active: .*AXIS_NEW_WORK/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("an ACTIVE head whose sandbox's files never came back is not copied by a gateway restarted on host AXIS", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    for (const id of ["T1", "T2", "T3", "T4"]) t.mint(id, root);
+    await t.seeder().ensure(t.call("T1"));
+    t.write("T1", "notes.txt", "stale host copy\n");
+    // The gateway died mid-turn: T1 is still ACTIVE and its newest files are
+    // in a sandbox, which the gateway restarted without SANDBOX_SOCKET never ran.
+    mkdirSync(inSandboxDir(t.stateRoot), { recursive: true });
+    writeFileSync(join(inSandboxDir(t.stateRoot), "T1"), "{}\n");
+
+    for (const [target, executor] of [["T2", hostLeaseSettler(() => null)], ["T3", null]]) {
+      const lost = await t.seeder(executor).ensure(t.call(target));
+      assert.equal(lost.refused, "source_lost", `${target}`);
+      assert.equal(lost.sync_error, SANDBOX_LOST);
+      assert.equal(holdsNoWork(join(t.stateRoot, target)), true);
+      assert.equal(readHead(t.stateRoot, root), "T1", "the head does not move to a lease with no files");
+      assert.match(unseededReason(lost), /^source_lost/);
+    }
+
+    // Removing the mark continues from the host's copy.
+    rmSync(join(inSandboxDir(t.stateRoot), "T1"));
+    const seeded = await t.seeder(hostLeaseSettler(() => null)).ensure(t.call("T4"));
+    assert.equal(seeded.refused, undefined);
+    assert.equal(t.read("T4", "notes.txt"), "stale host copy\n");
+    assert.equal(readHead(t.stateRoot, root), "T4");
   } finally {
     await t.cleanup();
   }

@@ -26,8 +26,8 @@
 // moves to a lease only once that lease received them: the copy succeeded or
 // there was nothing to copy. A head whose host copy is behind a sandbox's is
 // never copied: one that did not sync back (source_not_synced), one whose
-// sandbox is gone before it did, also across a gateway restart (source_lost,
-// from `<state root>.in-sandbox/`, session_sandbox.js), one that ended
+// sandbox is gone before it did, also across a gateway restart and onto host
+// AXIS (source_lost, from `<state root>.in-sandbox/`, session_sandbox.js), one that ended
 // outside a turn boundary of this gateway (source_not_active), one on host
 // AXIS whose commands outlived its retirement (source_busy, lease_cgroups.js),
 // and a copy or a seed that failed (copy_failed) all leave the head where it was, and
@@ -301,7 +301,10 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     if (refused) {
       seedRecord.refused = refused;
     } else {
-      const settled = executor ? await executor.settle(head, { reason: "turn_end" }) : { current: true, inSandbox: false };
+      let settled = executor ? await executor.settle(head, { reason: "turn_end" }) : { current: true, inSandbox: false };
+      // A settler that ran no sandbox for `head` cannot see one an earlier
+      // gateway ran it in, as on host AXIS after a restart without a sandbox.
+      if (!settled.inSandbox && inSandbox(head)) settled = { current: false, inSandbox: false, error: SANDBOX_LOST };
       if (settled.inSandbox) seedRecord.source_synced = settled.current;
       if (!settled.current) {
         seedRecord.refused = notCurrent(settled.error);
