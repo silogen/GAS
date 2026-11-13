@@ -153,5 +153,10 @@ test("the CLI plans from the ledger and hands the id to the axis server's env", 
     assert.notEqual(revoked.GAS_HARNESS_CONVERSATION_ID, ID_A);
     const fresh = plan([], { AUDIT_DB: auditDb, AXIS_NEW_WORK: "1" });
     assert.equal(fresh.GAS_CONVERSATION_FLAG, "--session-id");
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(fresh.CLAUDE_CONFIG_DIR, ".claude.json"), "utf8")),
+      { hasCompletedOnboarding: true, theme: "dark" },
+      "a new conversation's config directory starts with the first-run dialogs answered",
+    );
   });
 });

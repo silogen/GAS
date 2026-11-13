@@ -20,8 +20,10 @@ export const PROVIDER_KEY_SHAPES = Object.freeze([
     // The spaces after a separator sit inside the optional group. A second
     // `[ \t]*` outside it backtracks against the first on a long run of
     // spaces with no key, and redactCommand and the publish scan run on
-    // unbounded text.
-    re: /(secret[_-]?access[_-]?key["']?[ \t]*(?:(?::=|=>|=|:|>)[ \t]*)?["'`]?)(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi,
+    // unbounded text. Written straight after the name, the 40 characters
+    // need a digit, `/` or `+`, so an identifier that goes on in letters
+    // (SecretAccessKeyFromProfile...) is not taken for one.
+    re: /(secret[_-]?access[_-]?key["']?[ \t]*(?:(?::=|=>|=|:|>)[ \t]*)?["'`]?)(?:(?<=key)(?=[A-Za-z]{0,39}[0-9/+])|(?<![A-Za-z0-9/+]))[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi,
     label: "$1<redacted-aws-secret>",
   }),
   Object.freeze({ id: "github_token", re: /\bgh[pousr]_[A-Za-z0-9._-]{20,}\b/g, label: "<redacted-github-token>" }),

@@ -16,7 +16,7 @@ import Database from "better-sqlite3";
 
 import { SessionIdentity } from "../identity.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
-import { handleRun } from "../run_handler.js";
+import { handleRun, outsidePaths } from "../run_handler.js";
 import { BLOCK_REASON, digestOf } from "../disposition.js";
 import { SqliteEventSink } from "../sqlite_events.js";
 import { LEASE_OP } from "../../../shared/lease_authority.js";
@@ -1591,6 +1591,51 @@ test("refusals: a revoked presented lease is named by its own envelope, whatever
       "AXIS_ENVELOPE asserts ReadOnly",
     );
     sink.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("outsidePaths: an absolute path the failure names, outside the workspace and the system directories", () => {
+  const ws = { workspace: "/srv/gas/state/lease-7", leaseId: "lease-7" };
+  const missing = "ls: cannot access '/home/dev1/work/testbed/src': No such file or directory";
+  assert.deepEqual(outsidePaths("ls /home/dev1/work/testbed/src/", missing, ws), ["/home/dev1/work/testbed/src"]);
+  assert.deepEqual(outsidePaths("cd /home/dev1/work/testbed && make", "bash: cd: /home/dev1/work/testbed: No such file or directory", ws), [
+    "/home/dev1/work/testbed",
+  ]);
+  assert.deepEqual(outsidePaths("ls /home/dev1/work/testbed/src", "", ws), [], "nothing on stderr names it");
+  assert.deepEqual(outsidePaths("cat /etc/shadow", "cat: /etc/shadow: Permission denied", ws), [], "a system directory");
+  assert.deepEqual(outsidePaths("cat /srv/gas/state/lease-7/a.txt", "cat: /srv/gas/state/lease-7/a.txt: No such file", ws), []);
+  assert.deepEqual(outsidePaths("cat /work/session/lease-7/a.txt", "cat: /work/session/lease-7/a.txt: No such file", ws), [], "the lease's own directory in the sandbox");
+  assert.deepEqual(outsidePaths("cat /work/session/lease-6/a.txt", "cat: /work/session/lease-6/a.txt: No such file", ws), ["/work/session/lease-6/a.txt"], "an earlier turn's");
+  assert.deepEqual(outsidePaths("grep -r x ./src", "grep: ./src: No such file", ws), [], "relative");
+});
+
+test("a failed command that names a path outside the workspace says it is not in the sandbox; a successful one does not", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "outside-path-"));
+  try {
+    const run = (code) => {
+      const id = identity("sess-outside-path");
+      id.lineage.envelope = ENVELOPE.ExecuteLocal;
+      const stderr = code ? "ls: cannot access '/home/dev1/work/testbed/src': No such file or directory" : "";
+      return handleRun({
+        command: "ls /home/dev1/work/testbed/src",
+        identity: id,
+        seq: 0,
+        sink: memSink(),
+        fallback: new JsonlFallbackSink({ filePath: join(dir, "fb.jsonl") }),
+        env: {},
+        exec: async () => ({ code, stdout: "", stderr, stdoutRaw: "", stderrRaw: stderr, timedOut: false, durationMs: 1 }),
+      });
+    };
+    assert.doesNotMatch((await run(0)).mcpText, /not in this sandbox/);
+    const lines = (await run(2)).mcpText.split("\n");
+    assert.equal(lines.at(-2), "[envelope ExecuteLocal: no network]");
+    assert.equal(
+      lines.at(-1),
+      "[/home/dev1/work/testbed/src is not in this sandbox: each call runs in this work's workspace, its current directory, " +
+        "and not in the harness's own working directory: give paths relative to the current directory]",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

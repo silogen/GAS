@@ -74,12 +74,15 @@ axis_isolation_flags() {
 }
 
 # Never let ~/.claude/settings.json be the config dir. Product launches must
-# call this; interactive `claude` without it is out of product.
+# call this; interactive `claude` without it is out of product. The sealed
+# directory starts with the first-run theme and welcome answered, as
+# shared/harness_config.js seeds one; nothing that grants trust is.
 axis_seal_config() {
   if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
     # shellcheck disable=SC2034
     AXIS_SEALED_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/cc-config.XXXXXX")"
     export CLAUDE_CONFIG_DIR="$AXIS_SEALED_CONFIG"
+    (umask 077 && printf '{\n  "hasCompletedOnboarding": true,\n  "theme": "dark"\n}\n' > "$AXIS_SEALED_CONFIG/.claude.json")
   fi
 }
 
