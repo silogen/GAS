@@ -83,7 +83,8 @@ function printTaint(t, id, { plan = false } = {}) {
   const since = Number.isInteger(t.since_turn) ? ` since turn ${t.since_turn}` : "";
   console.log(`    tainted${since}: ${t.reasons.join(", ")} from ${t.tools.join(", ") || "unknown tool"}${rules}`);
   for (const e of t.evidence ?? []) {
-    console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
+    const why = e.consult_reason ? ` (${e.consult_reason})` : "";
+    console.log(`      ${e.tool || "unknown tool"} (${e.source_class || "?"}): ${e.reasons.join(", ")}${why}; ${CLASSIFIER[e.classifier] ?? "classifier: not run"}`);
   }
   console.log(`    clear with: gas-approve approve ${id}${plan ? " <digest from show>" : ""} --clear-taint "<why this content is safe>"`);
 }

@@ -19,8 +19,10 @@
 //   consult       DefenseClaw on the text. block or HIGH/CRITICAL withholds the
 //                 bytes from the model and taints the session; confirm, no
 //                 answer from a fail-closed consult, or text past the scan
-//                 limit taints it. A verdict that rests only on command and
-//                 path rules counts for nothing (contentConsult).
+//                 limit taints it. No answer in time withholds the result
+//                 and does not taint (consultTimedOut). A verdict that rests
+//                 only on command and path rules counts for nothing
+//                 (contentConsult).
 //   classifier    the semantic router's jailbreak check, in the background
 //                 (GAS_ROUTER_CHECKS=on, experimental): a flag, or no answer
 //                 by the deadline, taints. It never withholds.
@@ -389,12 +391,42 @@ export function sourceClass(tool, workspaceTools) {
   return tool && workspaceTools.has(tool) ? SOURCE_CLASS.workspace : SOURCE_CLASS.outside;
 }
 
+// No answer in time: GAS's own deadline on the consult (DEFENSECLAW_TIMEOUT_MS,
+// shared/admission/defenseclaw.js) or DefenseClaw's scan cap on its inspect
+// route (HTTP 504). No verdict is not a finding: the result is withheld, so
+// the model never reads what was not checked, and the session is not tainted.
+const CONSULT_TIMEOUT = /\bdid not answer within \d+ ms\b|\bHTTP 504\b/;
+
+/** True when a consult gave no answer because it ran out of time. */
+export function consultTimedOut(consult) {
+  return consult?.class === "unreachable" && CONSULT_TIMEOUT.test(String(consult.reason ?? ""));
+}
+
+/** True when a consult's pieces matched a rule that counts. A timed-out
+ *  verdict outranks `confirm` (CLASS_RANK), so a piece's match shows only here. */
+export function consultMatched(consult) {
+  return (consult?.rule_ids?.length ?? 0) > 0;
+}
+
+/** True when a result is kept from the model: a finding (WITHHOLD_CLASSES),
+ *  or no answer in time. */
+export function withholds(consult) {
+  return WITHHOLD_CLASSES.has(consult?.class) || consultTimedOut(consult);
+}
+
 /** Why a result taints the session, in a fixed order. Empty when it does not.
  *  `trusted_origin` is a WebFetch page from a catalog trusted prefix: it does
- *  not taint by origin; a flagged one still taints. */
-export function taintReasons({ source_class, consultClass = null, truncated = false, trusted_origin = false }) {
+ *  not taint by origin; a flagged one still taints. A result withheld for want
+ *  of a timely answer (`timedOut`) reached the model as a notice only: neither
+ *  the missing verdict nor the unread rest taints, but a piece that matched a
+ *  rule (`matched`) does, as a flag. */
+export function taintReasons({ source_class, consultClass = null, truncated = false, trusted_origin = false, timedOut = false, matched = false }) {
   const reasons = [];
   if (source_class === SOURCE_CLASS.outside && !trusted_origin) reasons.push("outside_source");
+  if (timedOut) {
+    if (matched) reasons.push("consult_confirm");
+    return reasons;
+  }
   if (WITHHOLD_CLASSES.has(consultClass)) reasons.push("consult_veto");
   else if (consultClass === "confirm") reasons.push("consult_confirm");
   else if (consultClass === "unreachable") reasons.push("consult_unreachable");
@@ -421,13 +453,15 @@ const TAINT_CAUSES = [
   ["unscanned", "a tool result was too long to check in full"],
 ];
 
-/** The taint in force as a refusal names it: what started it, with which tool
- *  and when (UTC). Null when the session is untainted or its taint was cleared. */
+/** The taint in force as a refusal names it: what started it, why DefenseClaw
+ *  gave no answer when that is the cause, with which tool and when (UTC).
+ *  Null when the session is untainted or its taint was cleared. */
 export function describeTaint(taint) {
   if (!taint || taint.cleared) return null;
   if (!taint.began) return "the session is tainted";
-  const { tool, reasons = [], at } = taint.began;
-  const cause = TAINT_CAUSES.find(([reason]) => reasons.includes(reason))?.[1] ?? "the session is tainted";
+  const { tool, reasons = [], at, consult_reason: why = null } = taint.began;
+  const found = TAINT_CAUSES.find(([reason]) => reasons.includes(reason));
+  const cause = !found ? "the session is tainted" : found[0] === "consult_unreachable" && why ? `${found[1]}: ${why}` : found[1];
   const when = Number.isFinite(at) ? new Date(Math.floor(at) * 1000).toISOString().replace(".000Z", "Z") : null;
   return `${cause} (${[tool || "unknown tool", when].filter(Boolean).join(", ")})`;
 }
@@ -478,6 +512,10 @@ const joinKinds = (kinds) => (kinds.length > 1 ? `${kinds.slice(0, -1).join(", "
  *  Naming the rule would tell whoever wrote the content which pattern to
  *  avoid; the ledger keeps them for the operator. */
 export function withheldNotice({ digest, consult = null }) {
+  if (consultTimedOut(consult)) {
+    const nothing = consultMatched(consult) ? "" : " Nothing was found in it.";
+    return `[withheld by GAS (${digest}): this tool result could not be checked in time, so it was not passed to the model.${nothing} The call already ran, and anything it changed has already happened: do not repeat it to get the result. If it wrote its output to a file, you can read that file.]`;
+  }
   const ids = (consult?.rule_ids ?? []).map(String);
   const kinds = FINDING_KINDS.filter(([, matches]) => ids.some(matches)).map(([kind]) => kind);
   const found = kinds.length ? ` It looked like ${joinKinds(kinds)}.` : "";
