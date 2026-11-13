@@ -49,7 +49,7 @@ import {
 } from "./sqlite_events.js";
 import { extractResponseJson, parseAnthropicSSE } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
-import { WIRE_PATHS, wireFor } from "./wires.js";
+import { wireFor, wirePaths, wiresInForce } from "./wires.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
@@ -156,7 +156,21 @@ export function createInferenceProxy({
       ((env.FRONTIER_AUTH_HEADER || "x-api-key") === "x-api-key" ? env.ANTHROPIC_API_KEY : "") ||
       "",
     frontierExtraHeaders: parseJsonEnv(env.FRONTIER_EXTRA_HEADERS),
+    // The Responses API's upstream (wires.js): unset, it is not governed, and
+    // a Responses call is refused or passed through as any ungoverned path.
+    responses: {
+      upstream: String(env.GAS_RESPONSES_UPSTREAM || "").trim().replace(/\/+$/, ""),
+      path: env.GAS_RESPONSES_PATH || "/v1/responses",
+      authHeader: String(env.GAS_RESPONSES_AUTH_HEADER || "authorization").trim().toLowerCase(),
+      authKey: env.GAS_RESPONSES_AUTH_KEY || "",
+      model: env.GAS_RESPONSES_MODEL || "",
+    },
   };
+  if (cfg.responses.upstream && !/^https?:\/\/[^/]+/.test(cfg.responses.upstream)) {
+    throw new Error(`GAS_RESPONSES_UPSTREAM must be an http(s) URL, got ${cfg.responses.upstream}`);
+  }
+  if (!cfg.responses.path.startsWith("/")) throw new Error(`GAS_RESPONSES_PATH must start with /, got ${cfg.responses.path}`);
+  const wires = wiresInForce({ responses: Boolean(cfg.responses.upstream) });
 
   function requestLineage() {
     if (typeof lineageOf !== "function") return null;
@@ -254,7 +268,7 @@ export function createInferenceProxy({
   const STRIP_RES = new Set(["content-length", "content-encoding", "transfer-encoding", "connection"]);
   // A client's own credentials reach no upstream, in any mode: a frontier call
   // carries the gateway's (FRONTIER_AUTH_*), and Lemonade takes none.
-  const CLIENT_CREDENTIALS = new Set(["authorization", "proxy-authorization", "x-api-key", cfg.frontierAuthHeader.toLowerCase()]);
+  const CLIENT_CREDENTIALS = new Set(["authorization", "proxy-authorization", "x-api-key", cfg.frontierAuthHeader.toLowerCase(), cfg.responses.authHeader]);
   // The harness's headers each upstream gets, in every mode; any other header
   // stays behind, whatever it carries. Credentials and routing come only from
   // the gateway (FRONTIER_AUTH_*, FRONTIER_EXTRA_HEADERS). GAS_FORWARD_HEADERS
@@ -262,6 +276,11 @@ export function createInferenceProxy({
   const extraReq = forwardHeadersFrom(env.GAS_FORWARD_HEADERS, CLIENT_CREDENTIALS, STRIP_REQ);
   const FRONTIER_REQ = new Set(["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", ...extraReq]);
   const LEMONADE_REQ = new Set([...FRONTIER_REQ, "openai-beta"]);
+  const RESPONSES_REQ = new Set(["content-type", "accept", "user-agent", "openai-beta", ...extraReq]);
+  const responsesAuth =
+    cfg.responses.authHeader === "authorization" && cfg.responses.authKey && !/^bearer\s/i.test(cfg.responses.authKey)
+      ? `Bearer ${cfg.responses.authKey}`
+      : cfg.responses.authKey;
 
   // Names of the harness's headers that stayed behind, each once per session
   // on the model call's event and once per process on stderr.
@@ -333,7 +352,7 @@ export function createInferenceProxy({
   async function handle(req, res) {
     const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
     const url = req.url || "/";
-    const wire = req.method === "POST" ? wireFor(url) : null;
+    const wire = req.method === "POST" ? wireFor(url, wires) : null;
 
     if (!wire) {
       // Claude Code checks the base URL's root before its first message and
@@ -351,7 +370,10 @@ export function createInferenceProxy({
         await refuseOffChannel(
           res,
           url,
-          `GAS governs model calls on ${WIRE_PATHS.join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded`,
+          `GAS governs model calls on ${wirePaths(wires).join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded` +
+            (wireFor(url)?.optIn
+              ? `: set ${wireFor(url).optIn} to an upstream that serves it to govern it, or GAS_UNGOVERNED_TOOLS=keep to pass it through ungoverned`
+              : "; GAS_UNGOVERNED_TOOLS=keep passes it through ungoverned"),
         );
         return;
       }
@@ -445,6 +467,33 @@ export function createInferenceProxy({
       return;
     }
 
+    // Part of the conversation kept with the provider (a Responses API
+    // previous_response_id or conversation) is history the screen never read.
+    const heldUpstream = reqBody && governsModelPath && wire.shape.heldUpstream ? wire.shape.heldUpstream(reqBody) : [];
+    if (heldUpstream.length) {
+      emitLlmRequest({
+        identity, seq,
+        model: reqInfo.model,
+        requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+        messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+        decision: "refused", result: { status: 400, durationMs: Date.now() - started },
+        routing: null, trace, gpu: null,
+        lineage: requestLineage(),
+        toolsRemoved, serverSideRemoved, fieldsRemoved, ungovernedToolUses: ungovernedUses,
+      });
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: `GAS refused this model call: ${heldUpstream.join(" and ")} continues a conversation the provider keeps, which GAS cannot check. Send the whole conversation (store: false), or GAS_UNGOVERNED_TOOLS=keep passes it through ungoverned.`,
+          },
+        }),
+      );
+      return;
+    }
+
     // Tool results are screened before the turn is classified or the request
     // routed: a result that taints narrows the session first, and a withheld
     // one never goes upstream. A taint that could not be applied stops the
@@ -503,8 +552,22 @@ export function createInferenceProxy({
     // Routing decision (vLLM Semantic Router, consult-only). Escalate to the
     // frontier tier only when the router says so AND a frontier key exists;
     // otherwise stay on local Lemonade. LEMON_FORCE_FRONTIER=1 bypasses the router.
+    // A Responses call goes to its own upstream (GAS_RESPONSES_UPSTREAM),
+    // untranslated, past the router.
+    const viaResponses = wire.id === "openai-responses";
     let routed;
-    if (cfg.forceFrontier) {
+    if (viaResponses) {
+      routed = {
+        enabled: false,
+        reachable: false,
+        tier: "responses",
+        decision: "responses-upstream",
+        complexity: null,
+        selectedModel: cfg.responses.model || null,
+        classifyMs: null,
+        fallbackReason: null,
+      };
+    } else if (cfg.forceFrontier) {
       routed = {
         enabled: false,
         reachable: false,
@@ -519,15 +582,17 @@ export function createInferenceProxy({
       const classifyText = cfg.routerClassifyInput === "last_user" ? reqInfo.lastUserText : reqInfo.promptText;
       routed = await router.route(classifyText);
     }
-    routed = applyFrontierKey(routed, frontierReady);
-    const escalate = routed.tier === "frontier" && frontierReady;
-    const upstreamBase = escalate ? cfg.frontierUpstream : cfg.upstream;
+    if (!viaResponses) routed = applyFrontierKey(routed, frontierReady);
+    const escalate = !viaResponses && routed.tier === "frontier" && frontierReady;
+    const upstreamBase = viaResponses ? cfg.responses.upstream : escalate ? cfg.frontierUpstream : cfg.upstream;
     routed.upstream = upstreamBase;
 
-    // GPU consumption is only meaningful for LOCAL inference (frontier is cloud).
-    const gpuStart = escalate ? null : sampleGpu();
+    // GPU consumption is only meaningful for LOCAL inference (frontier is cloud;
+    // the Responses upstream is not known to be either).
+    const onLocalGpu = !escalate && !viaResponses;
+    const gpuStart = onLocalGpu ? sampleGpu() : null;
 
-    const { headers: fwdHeaders, dropped } = forwardReqHeaders(req, escalate ? FRONTIER_REQ : LEMONADE_REQ);
+    const { headers: fwdHeaders, dropped } = forwardReqHeaders(req, viaResponses ? RESPONSES_REQ : escalate ? FRONTIER_REQ : LEMONADE_REQ);
     const headersDropped = newlyDropped(dropped);
     let fwdBody = forwardBuf.length ? forwardBuf : undefined;
     let betasRemoved = [];
@@ -549,9 +614,22 @@ export function createInferenceProxy({
       }
     }
 
+    if (viaResponses) {
+      if (responsesAuth) fwdHeaders[cfg.responses.authHeader] = responsesAuth;
+      if (cfg.responses.model) {
+        try {
+          const obj = JSON.parse(forwardBuf.toString("utf8") || "{}");
+          obj.model = cfg.responses.model;
+          fwdBody = Buffer.from(JSON.stringify(obj));
+        } catch {
+          /* non-JSON body: forward as-is */
+        }
+      }
+    }
+
     // LOCAL-tier Anthropic->OpenAI translation (opt-in). Only when NOT escalating.
-    const translate = cfg.translateLocal && !escalate;
-    let targetUrl = `${upstreamBase}${url}`;
+    const translate = cfg.translateLocal && !escalate && !viaResponses;
+    let targetUrl = viaResponses ? `${upstreamBase}${cfg.responses.path}` : `${upstreamBase}${url}`;
     if (translate) {
       targetUrl = `${upstreamBase}${cfg.lemonadeOpenAIPath}`;
       fwdHeaders["content-type"] = "application/json";
@@ -564,7 +642,7 @@ export function createInferenceProxy({
       }
     }
 
-    const servedModel = escalate ? cfg.frontierModel : translate ? cfg.localModel : reqInfo.model;
+    const servedModel = escalate ? cfg.frontierModel : translate ? cfg.localModel : viaResponses && cfg.responses.model ? cfg.responses.model : reqInfo.model;
 
     const routeHeaders = {
       "x-lemon-router": routed.enabled ? "on" : "off",
@@ -586,7 +664,7 @@ export function createInferenceProxy({
         messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
         decision: "unknown", result: { status: 502, durationMs },
         routing: routed, trace,
-        gpu: gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs),
+        gpu: gpuBlock(gpuStart, onLocalGpu ? sampleGpu() : null, durationMs),
         lineage: requestLineage(),
         toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
       });
@@ -641,7 +719,7 @@ export function createInferenceProxy({
 
     const durationMs = Date.now() - started;
     const decision = upstream.status < 400 ? "allow" : "unknown";
-    const gpu = gpuBlock(gpuStart, escalate ? null : sampleGpu(), durationMs);
+    const gpu = gpuBlock(gpuStart, onLocalGpu ? sampleGpu() : null, durationMs);
 
     emitLlmRequest({
       identity, seq,

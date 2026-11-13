@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { WIRES, WIRE_PATHS, wireFor } from "../wires.js";
+import { WIRES, wireFor, wirePaths, wiresInForce } from "../wires.js";
 import { WIRES as PROFILE_WIRES, toolNaming } from "../../../shared/harness_profile.js";
 import {
   MESSAGE_SHAPES,
@@ -18,15 +18,23 @@ import {
 } from "../../../shared/ingress.js";
 
 test("wireFor: a model call's path picks its wire; any other path has none", () => {
-  assert.equal(wireFor("/v1/messages").id, "anthropic-messages");
-  assert.equal(wireFor("/v1/messages?beta=true").id, "anthropic-messages");
-  assert.equal(wireFor("/v1/chat/completions").id, "openai-chat");
-  assert.equal(wireFor("/api/v1/chat/completions").id, "openai-chat");
+  const inForce = wiresInForce();
+  assert.equal(wireFor("/v1/messages", inForce).id, "anthropic-messages");
+  assert.equal(wireFor("/v1/messages?beta=true", inForce).id, "anthropic-messages");
+  assert.equal(wireFor("/v1/chat/completions", inForce).id, "openai-chat");
+  assert.equal(wireFor("/api/v1/chat/completions", inForce).id, "openai-chat");
   for (const path of ["/v1/messages/count_tokens", "/v1/responses", "/v1/embeddings", "/api/v1/pull", "/", "", undefined]) {
-    assert.equal(wireFor(path), null, String(path));
+    assert.equal(wireFor(path, inForce), null, String(path));
   }
-  assert.deepEqual(WIRE_PATHS, ["/v1/messages", "/v1/chat/completions"]);
+  assert.deepEqual(wirePaths(), ["/v1/messages", "/v1/chat/completions"]);
   for (const w of WIRES) assert.ok(PROFILE_WIRES.includes(w.id), `${w.id} is a wire a harness profile can name`);
+});
+
+test("the Responses wire is in force only where its upstream is set", () => {
+  const on = wiresInForce({ responses: true });
+  assert.equal(wireFor("/v1/responses", on).id, "openai-responses");
+  assert.deepEqual(wirePaths(on), ["/v1/messages", "/v1/chat/completions", "/v1/responses"]);
+  assert.equal(wireFor("/v1/responses").optIn, "GAS_RESPONSES_UPSTREAM", "among every wire, it says what turns it on");
 });
 
 test("Messages and Chat read either shape, as the gateway did before wires", () => {
@@ -41,7 +49,7 @@ test("Messages and Chat read either shape, as the gateway did before wires", () 
       { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "Bash", arguments: "{}" } }] },
     ],
   };
-  for (const w of WIRES) {
+  for (const w of [messages, chat]) {
     assert.equal(w.read(body).lastUserText, "fix it");
     assert.equal(w.isNewTurn(body), false);
     assert.deepEqual(ungovernedToolUses(body, "axis", null, w.shape), [{ id: "call_1", name: "Bash" }]);
@@ -61,6 +69,7 @@ const OTHER_SHAPE = Object.freeze({
   toolName: (t) => String(t?.fn ?? ""),
   toolLabel: (t) => String(t?.fn ?? t?.type ?? ""),
   toolNamespace: (t) => t?.ns ?? null,
+  toolType: (t) => t?.type,
   isProviderTool: (t) => t?.type === "hosted",
   isServerTool: (t) => t?.type === "hosted",
   toolUses: (body) => (body.history ?? []).map((c) => ({ id: c.id, name: c.fn, namespace: c.ns ?? null, provider: c.type === "hosted" })),

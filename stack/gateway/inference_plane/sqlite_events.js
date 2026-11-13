@@ -84,6 +84,15 @@ function policyBlock(identity) {
 
 /** The vLLM Semantic Router decision, shaped for the audit record. `upstream`
  *  is the base URL the proxy actually forwarded to. */
+/** True for an upstream on this machine (a loopback host). */
+function onThisMachine(url) {
+  try {
+    return ["127.0.0.1", "localhost", "[::1]", "::1"].includes(new URL(String(url)).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function routingBlock(r) {
   if (!r) return null;
   return {
@@ -287,8 +296,8 @@ export function buildLlmRequest({
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
-  const provider = tier === "frontier" ? "frontier" : "lemonade";
-  const executionLocation = tier === "frontier" ? "cloud" : "deskside";
+  const provider = tier === "frontier" ? "frontier" : tier === "responses" ? "responses" : "lemonade";
+  const executionLocation = tier === "frontier" || (tier === "responses" && !onThisMachine(routing?.upstream)) ? "cloud" : "deskside";
   const promptTokens = result?.promptTokens ?? null;
   const completionTokens = result?.completionTokens ?? null;
   const tokensMeasured = promptTokens != null || completionTokens != null;

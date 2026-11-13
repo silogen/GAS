@@ -63,7 +63,7 @@ for (const c of captures) {
         const keptOwn = kept.filter((t) => naming.tool(shape.toolName(t), shape.toolNamespace(t)) !== null);
         assert.equal(keptOwn.length, own.size, `request ${i}: strip-all keeps every gateway tool`);
         assert.ok(
-          kept.every((t) => naming.served(shape.toolLabel(t), shape.toolNamespace(t))),
+          kept.every((t) => naming.served(shape.toolName(t), shape.toolNamespace(t))),
           `request ${i}: strip-all keeps only the gateway's tools and the harness's bookkeeping`,
         );
         assert.ok(removed.every((n) => naming.tool(n) === null), `request ${i}: strip-all removes none of the gateway's tools`);

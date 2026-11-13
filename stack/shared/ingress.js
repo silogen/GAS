@@ -224,7 +224,7 @@ export function stripServerSide(body, shape = MESSAGE_SHAPES) {
     const server = tools.filter(shape.isServerTool);
     if (server.length) {
       shape.setTools(body, tools.filter((t) => !server.includes(t)));
-      removed.push(...server.map((t) => String(t.type)));
+      removed.push(...server.map((t) => String(shape.toolType(t))));
     }
   }
   return removed;
@@ -247,7 +247,7 @@ export function offerOnlyServedTools(body, naming = "axis", own = null, shape = 
   const kept = [];
   const removed = [];
   for (const t of tools) {
-    if (!shape.isProviderTool(t) && nm.served(shape.toolLabel(t), shape.toolNamespace(t))) kept.push(t);
+    if (!shape.isProviderTool(t) && nm.served(shape.toolName(t), shape.toolNamespace(t))) kept.push(t);
     else removed.push(shape.toolLabel(t));
   }
   if (removed.length) shape.setTools(body, kept);
@@ -296,7 +296,7 @@ export function ungovernedToolUses(body, naming = "axis", own = null, shape = ME
   return shape
     .toolUses(body)
     .filter((u) => u.provider || !nm.served(u.name, u.namespace))
-    .map(({ id, name }) => ({ id, name }));
+    .map(({ id, name, label }) => ({ id, name: label ?? name }));
 }
 
 /** Every call in a request's history, in order: assistant `tool_use` blocks
@@ -532,6 +532,7 @@ export const MESSAGE_SHAPES = Object.freeze({
   toolName: (t) => String(t?.name ?? t?.function?.name ?? ""),
   toolLabel: (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? ""),
   toolNamespace: () => null,
+  toolType: (t) => t?.type,
   isProviderTool: providerDefined,
   isServerTool: (t) => Boolean(t) && typeof t === "object" && !PLAIN_TOOL_TYPES.has(t.type),
   toolUses: messageToolUses,

@@ -12,10 +12,14 @@
 // can govern.
 //
 // Messages and Chat share one reading: before wires the gateway read either
-// shape on either path, and still does.
+// shape on either path, and still does. The Responses API has its own, and
+// is governed only where an upstream for it is set (GAS_RESPONSES_UPSTREAM,
+// server.js): `optIn` names that.
 
 import { MESSAGE_SHAPES } from "../../shared/ingress.js";
+import { RESPONSES_SHAPE } from "../../shared/responses_shape.js";
 import { extractRequest, firstMessageText, historyOf, isCompactionRequest, isNewUserTurn } from "./anthropic.js";
+import { firstResponsesText, isNewResponsesTurn, isResponsesCompaction, readResponsesRequest, responsesHistory } from "./responses.js";
 
 const MESSAGES_READING = Object.freeze({
   read: extractRequest,
@@ -29,13 +33,31 @@ const MESSAGES_READING = Object.freeze({
 export const WIRES = Object.freeze([
   Object.freeze({ id: "anthropic-messages", paths: Object.freeze(["/v1/messages"]), ...MESSAGES_READING }),
   Object.freeze({ id: "openai-chat", paths: Object.freeze(["/v1/chat/completions"]), ...MESSAGES_READING }),
+  Object.freeze({
+    id: "openai-responses",
+    paths: Object.freeze(["/v1/responses"]),
+    optIn: "GAS_RESPONSES_UPSTREAM",
+    read: readResponsesRequest,
+    isNewTurn: isNewResponsesTurn,
+    history: responsesHistory,
+    isCompaction: isResponsesCompaction,
+    firstText: firstResponsesText,
+    shape: RESPONSES_SHAPE,
+  }),
 ]);
 
-/** Every path a wire claims. */
-export const WIRE_PATHS = Object.freeze(WIRES.flatMap((w) => w.paths));
+/** The wires in force: every one, but an opt-in one only when it is on. */
+export function wiresInForce({ responses = false } = {}) {
+  return WIRES.filter((w) => !w.optIn || (w.id === "openai-responses" && responses));
+}
 
-/** The wire for a request URL (its path, without the query), or null. */
-export function wireFor(url) {
+/** Every path the wires in force claim. */
+export function wirePaths(wires = wiresInForce()) {
+  return wires.flatMap((w) => w.paths);
+}
+
+/** The wire for a request URL (its path, without the query), among `wires`, or null. */
+export function wireFor(url, wires = WIRES) {
   const path = String(url ?? "").split("?")[0];
-  return WIRES.find((w) => w.paths.some((p) => path.endsWith(p))) ?? null;
+  return wires.find((w) => w.paths.some((p) => path.endsWith(p))) ?? null;
 }

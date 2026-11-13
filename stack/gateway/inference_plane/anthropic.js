@@ -136,6 +136,8 @@ export function firstMessageText(body) {
  *  proxy forwards either verbatim, so telemetry parsing must read both.
  *  `toolUseIds` are the ids of the tool calls the response asks for. */
 export function extractResponseJson(body) {
+  // OpenAI Responses shape: `output` items, `usage.input_tokens`.
+  if (body?.object === "response" && Array.isArray(body.output)) return responsesOutput(body);
   // OpenAI chat/completions shape.
   if (Array.isArray(body?.choices)) {
     const choice = body.choices[0] || {};
@@ -202,6 +204,20 @@ export function parseAnthropicSSE(raw) {
       }
       continue;
     }
+    // OpenAI Responses stream events: text deltas, each finished call, and the
+    // whole response with its usage at the end.
+    if (typeof evt.type === "string" && evt.type.startsWith("response.")) {
+      if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") texts.push(evt.delta);
+      if (evt.type === "response.output_item.done" && String(evt.item?.type ?? "").endsWith("_call")) addId(evt.item.call_id ?? evt.item.id);
+      if ((evt.type === "response.completed" || evt.type === "response.incomplete") && evt.response) {
+        const done = responsesOutput(evt.response);
+        out.promptTokens = done.promptTokens ?? out.promptTokens;
+        out.completionTokens = done.completionTokens ?? out.completionTokens;
+        out.stopReason = done.stopReason;
+        for (const id of done.toolUseIds) addId(id);
+      }
+      continue;
+    }
     // Anthropic stream events.
     switch (evt.type) {
       case "message_start": {
@@ -238,6 +254,24 @@ export function parseAnthropicSSE(raw) {
 
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+/** A Responses API response object: its output text, usage, status, and the
+ *  ids of the calls it asks for. */
+function responsesOutput(r) {
+  const output = Array.isArray(r?.output) ? r.output : [];
+  const text = output
+    .filter((i) => i?.type === "message")
+    .flatMap((i) => (Array.isArray(i.content) ? i.content : []))
+    .map((p) => (typeof p?.text === "string" ? p.text : ""))
+    .join("");
+  return {
+    completionText: text,
+    promptTokens: numOrNull(r?.usage?.input_tokens),
+    completionTokens: numOrNull(r?.usage?.output_tokens),
+    stopReason: typeof r?.status === "string" ? r.status : null,
+    toolUseIds: idsOf(output.filter((i) => String(i?.type ?? "").endsWith("_call")).map((i) => ({ id: i.call_id ?? i.id }))),
+  };
 }
 
 function idsOf(calls) {
