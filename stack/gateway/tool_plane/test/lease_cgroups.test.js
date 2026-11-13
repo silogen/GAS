@@ -223,6 +223,30 @@ test("a host lease's leftover .axis-tmp goes once its cgroup empties, and its ne
     assert.equal(existsSync(tmp), true);
   }));
 
+test("a host call waiting for its lease's leftover .axis-tmp never starts once the lease ended", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const made = [];
+    const cgroups = { procsFor: (id) => (made.push(id), `/cg/lease-${id}/cgroup.procs`), idle: () => true };
+    const calls = new HostLeaseCalls({ graceMs: 30, settleMs: 200, pollMs: 5 });
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: cgroups, leaseId: "L1", values: SET, tmpdir: tmp, run });
+
+    await call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return { code: 124 };
+    });
+    let ran = false;
+    const waiting = call(() => ((ran = true), { code: 0 }));
+    calls.end("L1");
+    const out = await waiting;
+    assert.equal(ran, false, "AXIS never starts for the ended lease");
+    assert.deepEqual(made, ["L1"], "its cgroup is not made again");
+    assert.match(out.stderr, /lease_ended/);
+    assert.notEqual(out.code, 0);
+
+    assert.match((await call(() => ({ code: 0 }))).stderr, /lease_ended/, "nor does a later call");
+  }));
+
 test("without a cgroup, a host lease's leftover .axis-tmp goes once no call of the lease runs", () =>
   withDir(async (root) => {
     const tmp = tmpPath(join(root, "state"), "L1");

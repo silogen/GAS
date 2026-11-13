@@ -434,9 +434,14 @@ command runs changes.
   does a first import that fails, before any command has run. It
   outlives the VM and the gateway: a lease still marked after its VM is gone
   runs nothing (`sandbox_lost`) and seeds no later turn (`source_lost`; that
-  turn's calls are blocked, `workspace_not_seeded`). To continue from the
-  host copy (or one recovered from the helper's `export_root`), an operator
-  removes the mark; `AXIS_NEW_WORK` starts anew.
+  turn's calls are blocked, `workspace_not_seeded`). Removing the mark lets
+  the next turn continue from the host copy (or one recovered from the
+  helper's `export_root`) only while the lease is still active, or was
+  retired at a turn boundary by the gateway that is running now. A lease
+  that ended any other way, or before a gateway restart, seeds no later turn
+  even without a mark (`source_not_active`; that turn's calls are blocked
+  too): its files stay in its own directory under the state root, for an
+  operator to recover by hand, and `AXIS_NEW_WORK` starts anew.
 - **One call at a time.** Calls of a session run in order, in its one VM.
 - **Fail closed.** A VM that cannot start, is `not_enforcing`, or was lost,
   and any other failure, returns an `AXIS:`-stamped refusal (exit 125), which

@@ -213,10 +213,13 @@ test("a head whose sandbox's files never came back stays the head after a restar
     assert.equal(readHead(t.stateRoot, root), "T1", "the head does not move to a lease with no files");
     assert.match(unseededReason(lost), /^source_lost: .*AXIS_NEW_WORK/);
 
-    // Once an operator removes the mark, the host's copy is the work's latest.
+    // Removing the mark does not make a head retired before the restart seed
+    // again: the head stays, and the next turn still runs nothing.
     rmSync(join(inSandboxDir(t.stateRoot), "T1"));
     const refused = await t.seeder().ensure(t.call("T3"));
     assert.equal(refused.refused, "source_not_active", "a revoked head with no mark is still not seeded from");
+    assert.equal(readHead(t.stateRoot, root), "T1", "the head does not move to an empty lease");
+    assert.match(unseededReason(refused), /^source_not_active: .*AXIS_NEW_WORK/);
   } finally {
     await t.cleanup();
   }
@@ -337,6 +340,8 @@ test("a head revoked by someone else seeds nothing; one this session retired at 
     const seed = await t.seeder().ensure(t.call("T3"));
     assert.equal(seed.refused, "source_not_active");
     assert.equal(holdsNoWork(join(t.stateRoot, "T3")), true);
+    assert.equal(readHead(t.stateRoot, root), "T2");
+    assert.ok(unseededReason(seed), "no call runs on a lease the work's files did not reach");
   } finally {
     await t.cleanup();
   }

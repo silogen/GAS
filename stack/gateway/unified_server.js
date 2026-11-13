@@ -499,6 +499,7 @@ export function createUnifiedGateway({
   function retire(leaseId) {
     const revoked = retireLeaseCone(sink, leaseId);
     for (const id of revoked) {
+      hostCalls.end(id);
       void leaseCgroups?.release(id);
       leaseApprover.delete(id);
     }
@@ -1360,6 +1361,7 @@ export function createUnifiedGateway({
         }
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+          hostCalls.end(out.event.lease_id);
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {

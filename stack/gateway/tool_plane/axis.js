@@ -115,11 +115,14 @@ export const AXIS_ORPHAN_GRACE_MS = 2000;
  * call was cut short), it is removed once the cut call's command is gone:
  * after `graceMs`, and once `idle()` (the lease's cgroup is empty, where it
  * has one) says so within `settleMs`. The lease's next call waits for that,
- * so it neither fails on the leftover nor loses its own.
+ * so it neither fails on the leftover nor loses its own. A lease that ended
+ * while its call waited (`end`) starts nothing more: its successor may hold
+ * a copy of its files already.
  */
 export class HostLeaseCalls {
   #running = new Map();
   #clearing = new Map();
+  #ended = new Set();
 
   constructor({ graceMs = AXIS_ORPHAN_GRACE_MS, settleMs = 5000, pollMs = 100 } = {}) {
     this.graceMs = graceMs;
@@ -127,9 +130,16 @@ export class HostLeaseCalls {
     this.pollMs = pollMs;
   }
 
-  /** Runs `call()` as a call of `leaseId`, whose `.axis-tmp` is `tmpdir`. */
-  async run({ leaseId, tmpdir, idle = () => true, call }) {
+  /** `leaseId` was retired or released here: no call of it starts again. */
+  end(leaseId) {
+    if (leaseId) this.#ended.add(leaseId);
+  }
+
+  /** Runs `call()` as a call of `leaseId`, whose `.axis-tmp` is `tmpdir`;
+   *  `ended()`, without running it, once the lease ended. */
+  async run({ leaseId, tmpdir, idle = () => true, call, ended }) {
     await this.#clearing.get(leaseId);
+    if (this.#ended.has(leaseId)) return ended();
     this.#running.set(leaseId, (this.#running.get(leaseId) ?? 0) + 1);
     try {
       return await call();

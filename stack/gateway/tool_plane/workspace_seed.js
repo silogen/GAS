@@ -27,15 +27,16 @@
 // there was nothing to copy. A head whose host copy is behind a sandbox's is
 // never copied: one that did not sync back (source_not_synced), one whose
 // sandbox is gone before it did, also across a gateway restart (source_lost,
-// from `<state root>.in-sandbox/`, session_sandbox.js), one on host AXIS whose
-// commands outlived its retirement (source_busy, lease_cgroups.js), and a copy
-// or a seed that failed (copy_failed) all leave the head where it was, and
+// from `<state root>.in-sandbox/`, session_sandbox.js), one that ended
+// outside a turn boundary of this gateway (source_not_active), one on host
+// AXIS whose commands outlived its retirement (source_busy, lease_cgroups.js),
+// and a copy or a seed that failed (copy_failed) all leave the head where it was, and
 // every call on the lease they did not seed is refused (workspace_not_seeded,
 // `unseededReason`). The next turn tries again; after source_lost that fails
-// until an operator
-// removes the head's in-sandbox mark, to continue from the host's copy (or one
-// recovered from the helper's export_root), or AXIS_NEW_WORK mints a new root,
-// whose work has no head.
+// until an operator removes the head's in-sandbox mark, to continue from the
+// host's copy (or one recovered from the helper's export_root) while the head
+// may still seed, and after source_not_active until AXIS_NEW_WORK mints a new
+// root, whose work has no head.
 //
 // The head pointer lives in `<state root>.heads/`, beside the state root and
 // never inside a lease directory, so no sandbox sees or syncs it. It only
@@ -76,13 +77,17 @@ import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 export const SEED_SKIP = ["inbox", "tmp", ".axis-tmp"];
 
 /** Refusals after which the work's files exist but are not in the lease. */
-const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_busy", "copy_failed"]);
+const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_not_active", "source_busy", "copy_failed"]);
 
 const UNSEEDED_WHY = {
   source_not_synced: (seed) => `the work's files did not come back from the sandbox (${seed.sync_error ?? "no reason given"})`,
   source_lost: () =>
     "the sandbox that ran the work's last turn is gone and its files never came back; " +
     "an operator can continue from the copy the host has, or start new work (AXIS_NEW_WORK)",
+  source_not_active: () =>
+    "the lease that holds the work's files ended outside a turn boundary of this gateway " +
+    "(revoked, expired, or retired before a restart), so no later turn starts from it; " +
+    "an operator can recover its files by hand, or start new work (AXIS_NEW_WORK)",
   source_busy: () => "commands of the work's last turn are still running, so its files may still change",
   copy_failed: () => "the work's files could not be copied",
 };

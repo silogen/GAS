@@ -417,6 +417,7 @@ server.tool(
           reason: out.event.block_reason,
         });
       }
+      hostCalls.end(out.event.lease_id);
       await leaseCgroups?.release(out.event.lease_id);
     }
     log(

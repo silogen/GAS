@@ -269,10 +269,17 @@ export function runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) {
  * A lease's host AXIS call (runInLeaseCgroup) as one of `calls`
  * (HostLeaseCalls, axis.js), so the `.axis-tmp` a call cut short leaves goes
  * once no call of the lease runs and its cgroup, where it has one, is empty.
+ * Refused (lease_ended), never run, when the lease ended while it waited.
  */
 export function runHostLeaseCall({ calls, leaseCgroups, leaseId, values, tmpdir, run }) {
   const idle = values && leaseCgroups ? () => leaseCgroups.idle(leaseId) : () => true;
-  return calls.run({ leaseId, tmpdir, idle, call: () => runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) });
+  return calls.run({
+    leaseId,
+    tmpdir,
+    idle,
+    call: () => runInLeaseCgroup({ leaseCgroups, leaseId, values, run }),
+    ended: () => refusedResult("lease_ended", "the lease ended before the call could start; nothing ran"),
+  });
 }
 
 /**
