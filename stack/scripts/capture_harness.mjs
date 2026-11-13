@@ -20,6 +20,8 @@
 //   node scripts/capture_harness.mjs --harness claude-code --out FILE [--bin claude]
 //   node scripts/capture_harness.mjs --harness codex --out FILE --bin ~/clis/node_modules/.bin/codex
 //   node scripts/capture_harness.mjs --harness opencode --out FILE --bin ~/clis/node_modules/.bin/opencode
+//   [COPILOT_PROVIDER_TYPE=anthropic|openai] [COPILOT_PROVIDER_WIRE_API=responses|completions] \
+//     node scripts/capture_harness.mjs --harness copilot-cli --out FILE --bin ~/clis/node_modules/.bin/copilot
 //   node scripts/capture_harness.mjs --harness <id> --out FILE -- <command ...>
 //   node scripts/capture_harness.mjs --harness <id> --out FILE --manual
 //
@@ -76,17 +78,27 @@ function parseArgs(argv) {
 // ---- what is kept of a request ----------------------------------------------
 
 // Fields whose value is text a person or a harness wrote, arguments and
-// results, or who is asking: a string becomes "", an object {}, and a list
-// keeps its items, each redacted, so the shape survives.
+// results, or who is asking (ids of the installation, session and turn): a
+// string becomes "", an object {}, and a list keeps its items, each
+// redacted, so the shape survives.
 const EMPTIED = new Set([
   "text", "content", "system", "instructions", "input", "arguments", "output", "partial_json",
   "thinking", "signature", "encrypted_content", "summary", "metadata", "user", "safety_identifier",
+  "client_metadata", "prompt_cache_key",
 ]);
 // Fields that only describe a tool: dropped.
 const DROPPED = new Set(["description", "input_schema", "parameters", "schema", "format", "cache_control"]);
 
+// A text keeps the tag it opens with, if any (<system-reminder>,
+// <environment_context>): how a harness marks what it writes into a user's
+// message, which its profile's injected patterns name.
+const LEADING_TAG = /^\s*<([A-Za-z][\w-]{0,63})[\s>]/;
+
 function emptied(value) {
-  if (typeof value === "string") return "";
+  if (typeof value === "string") {
+    const tag = LEADING_TAG.exec(value)?.[1];
+    return tag ? `<${tag}>...` : "";
+  }
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === "object") return {};
   return value;
@@ -322,6 +334,28 @@ const PRESETS = {
     );
     const xdg = join(dir, "xdg");
     return { bin, argv: ["run", prompt], env: { OPENCODE_CONFIG: file, XDG_CONFIG_HOME: join(xdg, "config"), XDG_DATA_HOME: join(xdg, "data"), XDG_STATE_HOME: join(xdg, "state") } };
+  },
+  // Copilot CLI's own provider (BYOK, `copilot help environment`), offline so
+  // no GitHub sign-in. COPILOT_PROVIDER_TYPE (openai, anthropic) and
+  // COPILOT_PROVIDER_WIRE_API (completions, responses), when set, pick the API.
+  "copilot-cli": ({ bin = "copilot", base, mcp, token, prompt, dir }) => {
+    const type = process.env.COPILOT_PROVIDER_TYPE || "openai";
+    const config = { mcpServers: { axis: { type: "http", url: mcp, headers: { Authorization: `Bearer ${token}` }, tools: ["*"] } } };
+    return {
+      bin,
+      argv: ["-p", prompt, "--additional-mcp-config", JSON.stringify(config)],
+      env: {
+        COPILOT_HOME: join(dir, "copilot"),
+        COPILOT_OFFLINE: "true",
+        COPILOT_AUTO_UPDATE: "false",
+        COPILOT_ALLOW_ALL: "1",
+        COPILOT_PROVIDER_TYPE: type,
+        COPILOT_PROVIDER_WIRE_API: process.env.COPILOT_PROVIDER_WIRE_API || "completions",
+        COPILOT_PROVIDER_BASE_URL: type === "anthropic" ? base : `${base}/v1`,
+        COPILOT_PROVIDER_API_KEY: "gas-capture",
+        COPILOT_MODEL: process.env.COPILOT_MODEL || (type === "anthropic" ? "claude-sonnet-4.5" : "gpt-4.1"),
+      },
+    };
   },
 };
 

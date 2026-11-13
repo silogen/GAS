@@ -92,6 +92,21 @@ test("redact keeps the shape and empties the text; findRun finds GAS's run by it
     redact({ model: "m", metadata: { user_id: "u_123" }, tools: [{ name: "x", description: "d", input_schema: {} }], messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }),
     { model: "m", metadata: {}, tools: [{ name: "x" }], messages: [{ role: "user", content: [{ type: "text", text: "" }] }] },
   );
+  assert.deepEqual(
+    redact({
+      prompt_cache_key: "01a1",
+      client_metadata: { "x-codex-installation-id": "33ed" },
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\n  <cwd>/home/me</cwd>" }] }],
+      messages: [{ role: "user", content: [{ type: "text", text: "<system-reminder>\nkeep it short" }, { type: "text", text: "fix <b>it</b>" }] }],
+    }),
+    {
+      prompt_cache_key: "",
+      client_metadata: {},
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>..." }] }],
+      messages: [{ role: "user", content: [{ type: "text", text: "<system-reminder>..." }, { type: "text", text: "" }] }],
+    },
+    "who is asking goes; a text keeps only the tag it opens with",
+  );
   const run = { name: "axis_run", description: "Run a shell command inside an AXIS sandbox under the current turn's envelope policy." };
   assert.deepEqual(findRun({ tools: [{ name: "Bash", description: "x" }, run] }), { name: "axis_run", namespace: null });
   assert.deepEqual(findRun({ tools: [{ type: "function", function: run }] }), { name: "axis_run", namespace: null });
