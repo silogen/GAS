@@ -300,10 +300,57 @@ test("hostLeaseSettler without a cgroup: a running call is source_busy, a cut ca
     await running;
     calls.end("L1");
     const started = Date.now();
-    assert.deepEqual(await settler.settle("L1"), { current: true, inSandbox: false });
+    const settled = await settler.settle("L1");
+    assert.equal(settled.current, true);
+    settled.release();
     assert.ok(Date.now() - started >= 25, "the cut call's command had its grace before the copy");
     assert.equal(existsSync(tmp), false);
   }));
+
+test("hostLeaseSettler: a call that waited with the settle on a leftover starts only after the copy is released", () =>
+  withDir(async (root) => {
+    const tmp = tmpPath(join(root, "state"), "L1");
+    const calls = new HostLeaseCalls({ graceMs: 30 });
+    const settler = hostLeaseSettler(() => null, () => calls);
+    const call = (run) => runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: tmp, run });
+    await call(() => {
+      mkdirSync(tmp, { recursive: true });
+      return { code: 124 };
+    });
+    // The settle waits for the leftover first, then a call does: both resume together.
+    const settling = settler.settle("L1");
+    let ran = false;
+    const next = call(() => {
+      ran = true;
+      return { code: 0 };
+    });
+    const settled = await settling;
+    assert.equal(settled.current, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ran, false, "no call of the lease starts while its files are copied");
+    settled.release();
+    assert.equal((await next).code, 0);
+    assert.equal(ran, true);
+  }));
+
+test("HostLeaseCalls: a held lease's call waits for every hold to be released", async () => {
+  const calls = new HostLeaseCalls();
+  const first = calls.hold("L1");
+  const second = calls.hold("L1");
+  let ran = false;
+  const next = calls.run({ leaseId: "L1", call: async () => (ran = true), ended: () => "ended" });
+  first();
+  first();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ran, false, "one hold is still there");
+  second();
+  assert.equal(await next, true);
+  calls.end("L1");
+  const release = calls.hold("L1");
+  const ended = calls.run({ leaseId: "L1", call: async () => "ran", ended: () => "ended" });
+  release();
+  assert.equal(await ended, "ended", "a lease that ended while held starts nothing");
+});
 
 test("leaseLimitsFor: an envelope's pinned limits, none where the platform sets none or they are off", () =>
   withDir((dir) => {

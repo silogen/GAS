@@ -117,11 +117,13 @@ export const AXIS_ORPHAN_GRACE_MS = 2000;
  * has one) says so within `settleMs`. The lease's next call waits for that,
  * so it neither fails on the leftover nor loses its own. A lease that ended
  * while its call waited (`end`) starts nothing more: its successor may hold
- * a copy of its files already.
+ * a copy of its files already. While the lease is held (`hold`), as while
+ * its files are copied, its next call waits too.
  */
 export class HostLeaseCalls {
   #running = new Map();
   #clearing = new Map();
+  #holds = new Map();
   #ended = new Set();
 
   constructor({ graceMs = AXIS_ORPHAN_GRACE_MS, settleMs = 5000, pollMs = 100 } = {}) {
@@ -138,7 +140,8 @@ export class HostLeaseCalls {
   /** Runs `call()` as a call of `leaseId`, whose `.axis-tmp` is `tmpdir`;
    *  `ended()`, without running it, once the lease ended. */
   async run({ leaseId, tmpdir, idle = () => true, call, ended }) {
-    await this.#clearing.get(leaseId);
+    let wait;
+    while ((wait = this.#clearing.get(leaseId) ?? this.#holds.get(leaseId)?.released)) await wait;
     if (this.#ended.has(leaseId)) return ended();
     this.#running.set(leaseId, (this.#running.get(leaseId) ?? 0) + 1);
     try {
@@ -162,6 +165,27 @@ export class HostLeaseCalls {
   /** Settles once a pending removal of `leaseId`'s `.axis-tmp` is done. */
   cleared(leaseId) {
     return this.#clearing.get(leaseId) ?? Promise.resolve();
+  }
+
+  /** Holds `leaseId`: no call of it starts until every hold is released.
+   *  Returns the release. */
+  hold(leaseId) {
+    let held = this.#holds.get(leaseId);
+    if (!held) {
+      let release;
+      held = { count: 0, released: new Promise((resolve) => (release = resolve)), release };
+      this.#holds.set(leaseId, held);
+    }
+    held.count += 1;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      held.count -= 1;
+      if (held.count) return;
+      this.#holds.delete(leaseId);
+      held.release();
+    };
   }
 
   async #clear(leaseId, tmpdir, idle) {

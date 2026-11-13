@@ -302,25 +302,31 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       seedRecord.refused = refused;
     } else {
       let settled = executor ? await executor.settle(head, { reason: "turn_end" }) : { current: true, inSandbox: false };
-      // A settler that ran no sandbox for `head` cannot see one an earlier
-      // gateway ran it in, as on host AXIS after a restart without a sandbox.
-      if (!settled.inSandbox && inSandbox(head)) settled = { current: false, inSandbox: false, error: SANDBOX_LOST };
-      if (settled.inSandbox) seedRecord.source_synced = settled.current;
-      if (!settled.current) {
-        seedRecord.refused = notCurrent(settled.error);
-        seedRecord.sync_error = settled.error ?? null;
-      } else {
-        const src = workspacePath(stateRoot, head);
-        if (holdsNoWork(src)) {
-          if (head === root && !pointed) seedRecord.source_lease_id = null;
+      // Until released, no host call of `head` starts and changes what is copied.
+      const release = settled.release ?? (() => {});
+      try {
+        // A settler that ran no sandbox for `head` cannot see one an earlier
+        // gateway ran it in, as on host AXIS after a restart without a sandbox.
+        if (!settled.inSandbox && inSandbox(head)) settled = { current: false, inSandbox: false, error: SANDBOX_LOST };
+        if (settled.inSandbox) seedRecord.source_synced = settled.current;
+        if (!settled.current) {
+          seedRecord.refused = notCurrent(settled.error);
+          seedRecord.sync_error = settled.error ?? null;
         } else {
-          try {
-            Object.assign(seedRecord, copyWorkTree(src, dst));
-          } catch (e) {
-            seedRecord.refused = "copy_failed";
-            log(`workspace seed copy ${head} -> ${target}: ${e.message}`);
+          const src = workspacePath(stateRoot, head);
+          if (holdsNoWork(src)) {
+            if (head === root && !pointed) seedRecord.source_lease_id = null;
+          } else {
+            try {
+              Object.assign(seedRecord, copyWorkTree(src, dst));
+            } catch (e) {
+              seedRecord.refused = "copy_failed";
+              log(`workspace seed copy ${head} -> ${target}: ${e.message}`);
+            }
           }
         }
+      } finally {
+        release();
       }
     }
     if (!UNSEEDED.has(seedRecord.refused)) {
