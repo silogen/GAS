@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import {
   FILE_TOOLS,
   SOURCE_CLASS,
+  combineConsults,
+  consultMatched,
   consultTimedOut,
   contentConsult,
   describeTaint,
@@ -145,6 +147,25 @@ test("consultTimedOut: no answer for want of time withholds and does not taint; 
   assert.equal(withholds({ class: "HIGH" }), true);
   assert.deepEqual(taintReasons({ source_class: "workspace", consultClass: "unreachable", truncated: true, timedOut: true }), []);
   assert.deepEqual(taintReasons({ source_class: "outside", consultClass: "unreachable", timedOut: true }), ["outside_source"]);
+  assert.deepEqual(taintReasons({ source_class: "workspace", consultClass: "unreachable", timedOut: true, matched: true }), ["consult_confirm"]);
+  assert.deepEqual(taintReasons({ source_class: "outside", consultClass: "unreachable", timedOut: true, matched: true }), ["outside_source", "consult_confirm"]);
+});
+
+test("a result with one confirm piece and one timed-out piece is withheld, taints as flagged, and does not say nothing was found", () => {
+  const consult = combineConsults([
+    { class: "confirm", rule_ids: ["TRUST-IGNORE-PREVIOUS"], latency_ms: 3 },
+    { class: "unreachable", reason: "DefenseClaw did not answer within 2000 ms", rule_ids: [], latency_ms: 2000 },
+  ]);
+  assert.equal(consultTimedOut(consult), true);
+  assert.equal(withholds(consult), true);
+  assert.deepEqual(
+    taintReasons({ source_class: "workspace", consultClass: consult.class, timedOut: consultTimedOut(consult), matched: consultMatched(consult) }),
+    ["consult_confirm"],
+  );
+  const notice = withheldNotice({ digest: ingressDigest("x"), consult });
+  assert.match(notice, /could not be checked in time, so it was not passed to the model\. The call already ran/);
+  assert.doesNotMatch(notice, /Nothing was found/);
+  assert.doesNotMatch(notice, /TRUST-IGNORE-PREVIOUS/);
 });
 
 test("scanChunks: overlapping pieces up to the limit; text past it is reported truncated", () => {
@@ -196,8 +217,9 @@ test("withheldNotice: a result not checked in time says so, and that the call al
   const digest = ingressDigest("x");
   assert.equal(
     withheldNotice({ digest, consult: { class: "unreachable", reason: "DefenseClaw did not answer within 2000 ms", rule_ids: [] } }),
-    `[withheld by GAS (${digest}): this tool result could not be checked in time, so it was not passed to the model. Nothing was found in it. The call already ran, and anything it changed has already happened: do not repeat it to get the result. If you need the output, check what it changed or ask for a smaller part.]`,
+    `[withheld by GAS (${digest}): this tool result could not be checked in time, so it was not passed to the model. Nothing was found in it. The call already ran, and anything it changed has already happened: do not repeat it to get the result. If it wrote its output to a file, you can read that file.]`,
   );
+  assert.doesNotMatch(withheldNotice({ digest, consult: { class: "unreachable", reason: "DefenseClaw did not answer within 2000 ms" } }), /smaller part/);
 });
 
 test("describeTaint: what started the taint in force, with which tool and when", () => {

@@ -361,6 +361,12 @@ export function consultTimedOut(consult) {
   return consult?.class === "unreachable" && CONSULT_TIMEOUT.test(String(consult.reason ?? ""));
 }
 
+/** True when a consult's pieces matched a rule that counts. A timed-out
+ *  verdict outranks `confirm` (CLASS_RANK), so a piece's match shows only here. */
+export function consultMatched(consult) {
+  return (consult?.rule_ids?.length ?? 0) > 0;
+}
+
 /** True when a result is kept from the model: a finding (WITHHOLD_CLASSES),
  *  or no answer in time. */
 export function withholds(consult) {
@@ -371,11 +377,15 @@ export function withholds(consult) {
  *  `trusted_origin` is a WebFetch page from a catalog trusted prefix: it does
  *  not taint by origin; a flagged one still taints. A result withheld for want
  *  of a timely answer (`timedOut`) reached the model as a notice only: neither
- *  the missing verdict nor the unread rest taints. */
-export function taintReasons({ source_class, consultClass = null, truncated = false, trusted_origin = false, timedOut = false }) {
+ *  the missing verdict nor the unread rest taints, but a piece that matched a
+ *  rule (`matched`) does, as a flag. */
+export function taintReasons({ source_class, consultClass = null, truncated = false, trusted_origin = false, timedOut = false, matched = false }) {
   const reasons = [];
   if (source_class === SOURCE_CLASS.outside && !trusted_origin) reasons.push("outside_source");
-  if (timedOut) return reasons;
+  if (timedOut) {
+    if (matched) reasons.push("consult_confirm");
+    return reasons;
+  }
   if (WITHHOLD_CLASSES.has(consultClass)) reasons.push("consult_veto");
   else if (consultClass === "confirm") reasons.push("consult_confirm");
   else if (consultClass === "unreachable") reasons.push("consult_unreachable");
@@ -462,7 +472,8 @@ const joinKinds = (kinds) => (kinds.length > 1 ? `${kinds.slice(0, -1).join(", "
  *  avoid; the ledger keeps them for the operator. */
 export function withheldNotice({ digest, consult = null }) {
   if (consultTimedOut(consult)) {
-    return `[withheld by GAS (${digest}): this tool result could not be checked in time, so it was not passed to the model. Nothing was found in it. The call already ran, and anything it changed has already happened: do not repeat it to get the result. If you need the output, check what it changed or ask for a smaller part.]`;
+    const nothing = consultMatched(consult) ? "" : " Nothing was found in it.";
+    return `[withheld by GAS (${digest}): this tool result could not be checked in time, so it was not passed to the model.${nothing} The call already ran, and anything it changed has already happened: do not repeat it to get the result. If it wrote its output to a file, you can read that file.]`;
   }
   const ids = (consult?.rule_ids ?? []).map(String);
   const kinds = FINDING_KINDS.filter(([, matches]) => ids.some(matches)).map(([kind]) => kind);

@@ -33,6 +33,7 @@ import {
   SOURCE_CLASS,
   classifierTaint,
   combineConsults,
+  consultMatched,
   consultTimedOut,
   contentConsult,
   ingressDigest,
@@ -193,6 +194,7 @@ export function createIngressScreen({
       truncated: ingress.truncated,
       trusted_origin: ingress.trusted_origin,
       timedOut: consultTimedOut(ingress.consult),
+      matched: consultMatched(ingress.consult),
     });
     return ingress;
   }
@@ -325,7 +327,8 @@ function textOfContent(content) {
 
 function summaryWithheldNotice(digest, consult = null) {
   if (consultTimedOut(consult)) {
-    return `[withheld by GAS (${digest}): the summary of this conversation could not be checked in time, so it was not passed to the model. Nothing was found in it.]`;
+    const nothing = consultMatched(consult) ? "" : " Nothing was found in it.";
+    return `[withheld by GAS (${digest}): the summary of this conversation could not be checked in time, so it was not passed to the model.${nothing}]`;
   }
   return `[withheld by GAS (${digest}): the summary of this conversation was not passed to the model. Do not try to recover it another way.]`;
 }

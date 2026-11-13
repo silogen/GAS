@@ -113,6 +113,7 @@ import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/
 import { capMintForTaint } from "../shared/catalog_admit.js";
 import {
   SOURCE_CLASS,
+  consultMatched,
   consultTimedOut,
   contentConsult,
   exceedsTaintCap,
@@ -972,6 +973,7 @@ export function createUnifiedGateway({
               consultClass: consult.class,
               truncated: report.truncated,
               timedOut: consultTimedOut(consult),
+              matched: consultMatched(consult),
             }),
             ...(chains.length ? ["defenseclaw_chain"] : []),
           ]
