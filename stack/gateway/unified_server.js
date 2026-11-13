@@ -1031,6 +1031,7 @@ export function createUnifiedGateway({
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
+    ownTools: servedToolNames,
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
@@ -1729,6 +1730,19 @@ export function createUnifiedGateway({
       changes: hasChanges(changes) ? { ...changes, delivered: delivered?.dir ?? null, changed_here_too: changedHere } : null,
       text: reply[outcome](),
     };
+  }
+
+  // The names makeMcpServer lists, and under strip, strip-all and refuse the
+  // only tools under the gateway's server name the model is offered.
+  function servedToolNames() {
+    return [
+      "run",
+      ...(cfg.fileTools ? fileToolDefinitions(roleHelp).map((def) => def.name) : []),
+      "session_info",
+      ...(delegation.offered ? ["delegate"] : []),
+      ...(webFetch.offered ? [WEB_FETCH_TOOL] : []),
+      ...outside.offered().map((t) => t.offered),
+    ];
   }
 
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.

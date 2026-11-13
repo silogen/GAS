@@ -449,6 +449,42 @@ test("GAS_UNGOVERNED_TOOLS=strip: the model is not offered MCP tools the gateway
   );
 });
 
+test("GAS_UNGOVERNED_TOOLS=strip-all: the model is offered what /mcp lists and nothing else under the gateway's name", async () => {
+  await withOutside(
+    async ({ client, post, rows, up }) => {
+      const listed = (await client.listTools()).tools.map((t) => `mcp__axis__${t.name}`);
+      for (const name of ["mcp__axis__run", "mcp__axis__session_info", "mcp__axis__qa__ask"]) assert.ok(listed.includes(name), name);
+      await post({
+        tools: [...listed, "mcp__axis__not_a_real_tool", "Bash"].map((name) => ({ name, input_schema: { type: "object" } })),
+        messages: [
+          { role: "user", content: "run the tests" },
+          { role: "assistant", content: [{ type: "tool_use", id: "toolu_x", name: "mcp__axis__not_a_real_tool", input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_x", content: "done" }] },
+        ],
+      });
+      assert.deepEqual(JSON.parse(up.seen.at(-1)).tools.map((t) => t.name), listed);
+      const { request } = rows("llm.request").at(-1);
+      assert.deepEqual(request.tools_removed, ["mcp__axis__not_a_real_tool", "Bash"]);
+      assert.deepEqual(request.ungoverned_tool_uses, ["mcp__axis__not_a_real_tool"]);
+    },
+    { env: { GAS_UNGOVERNED_TOOLS: "strip-all" } },
+  );
+});
+
+test("GAS_UNGOVERNED_TOOLS=strip: a name under the gateway's server that /mcp does not list goes too", async () => {
+  await withOutside(
+    async ({ post, rows, up }) => {
+      await post({
+        tools: [{ name: "mcp__axis__run" }, { name: "mcp__axis__qa__ask" }, { name: "mcp__axis__not_a_real_tool" }, { name: "Bash" }],
+        messages: [{ role: "user", content: "run the tests" }],
+      });
+      assert.deepEqual(JSON.parse(up.seen.at(-1)).tools.map((t) => t.name), ["mcp__axis__run", "mcp__axis__qa__ask", "Bash"]);
+      assert.deepEqual(rows("llm.request").at(-1).request.tools_removed, ["mcp__axis__not_a_real_tool"]);
+    },
+    { env: { GAS_UNGOVERNED_TOOLS: "strip" } },
+  );
+});
+
 // The contained path, against a stand-in launcher (shared/testing/fake_mcp_launcher.js).
 const CONTAINED = { name: "qa", command: "/opt/mcp/qa/bin/node", args: ["/opt/mcp/qa/server.mjs"], read: ["/opt/mcp/qa"] };
 

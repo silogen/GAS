@@ -178,23 +178,27 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   };
 }
 
-/** True for a tool the model may be offered: the gateway's own
- *  (mcp__<server>__*, outside servers' tools among them) and the harness's
- *  bookkeeping. */
-export function servedTool(name, serverName = "axis") {
+/** True for a tool the model may be offered: the gateway's own and the
+ *  harness's bookkeeping. `own` is the set of names the gateway's /mcp lists
+ *  (outside servers' tools among them): a name under mcp__<server>__ that it
+ *  does not list is not the gateway's. Without it, as for a proxy that does
+ *  not serve /mcp itself, any mcp__<server>__* is. */
+export function servedTool(name, serverName = "axis", own = null) {
   const n = String(name ?? "");
-  return n.startsWith(`mcp__${serverName}__`) || HARNESS_BOOKKEEPING_TOOLS.includes(n);
+  if (HARNESS_BOOKKEEPING_TOOLS.includes(n)) return true;
+  const prefix = `mcp__${serverName}__`;
+  return n.startsWith(prefix) && (!own || own.has(n.slice(prefix.length)));
 }
 
 /** Remove, in place, the MCP tools in a request's tool list that the gateway
- *  does not serve (mcp__<another server>__*), in Anthropic and OpenAI shapes.
- *  Outside servers reach the model only as the gateway's own tools
- *  (gateway/outside_mcp.js). Returns the names removed. */
-export function stripUngovernedTools(body, serverName = "axis") {
+ *  does not serve (another server's, or one under its name that `own` does not
+ *  list), in Anthropic and OpenAI shapes. Outside servers reach the model only
+ *  as the gateway's own tools (gateway/outside_mcp.js). Returns the names
+ *  removed. */
+export function stripUngovernedTools(body, serverName = "axis", own = null) {
   if (!Array.isArray(body?.tools)) return [];
-  const own = `mcp__${serverName}__`;
   const nameOf = (t) => String(t?.name ?? t?.function?.name ?? "");
-  const removed = body.tools.map(nameOf).filter((n) => n.startsWith("mcp__") && !n.startsWith(own));
+  const removed = body.tools.map(nameOf).filter((n) => n.startsWith("mcp__") && !servedTool(n, serverName, own));
   if (removed.length) body.tools = body.tools.filter((t) => !removed.includes(nameOf(t)));
   return removed;
 }
@@ -229,13 +233,13 @@ const providerDefined = (t) => typeof t?.type === "string" && t.type !== "custom
  *  serve, in Anthropic and OpenAI shapes: another MCP server's tools, the
  *  harness's own tools other than its bookkeeping, and every provider-defined
  *  tool (GAS_UNGOVERNED_TOOLS=strip-all|refuse). Returns the names removed. */
-export function offerOnlyServedTools(body, serverName = "axis") {
+export function offerOnlyServedTools(body, serverName = "axis", own = null) {
   if (!Array.isArray(body?.tools)) return [];
   const nameOf = (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? "");
   const kept = [];
   const removed = [];
   for (const t of body.tools) {
-    if (!providerDefined(t) && servedTool(nameOf(t), serverName)) kept.push(t);
+    if (!providerDefined(t) && servedTool(nameOf(t), serverName, own)) kept.push(t);
     else removed.push(nameOf(t));
   }
   if (removed.length) body.tools = kept;
@@ -279,16 +283,16 @@ export function governBetas(header, allowed = null) {
  *  tool the gateway does not serve, or anything the provider ran itself
  *  (server_tool_use, mcp_tool_use). The D0 check, per request: such a call
  *  means a tool other than the governed ones is open. */
-export function ungovernedToolUses(body, serverName = "axis") {
+export function ungovernedToolUses(body, serverName = "axis", own = null) {
   const out = [];
   for (const m of Array.isArray(body?.messages) ? body.messages : []) {
     if (m?.role !== "assistant") continue;
     for (const b of Array.isArray(m.content) ? m.content : []) {
-      if (b?.type === "tool_use" && !servedTool(b.name, serverName)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
+      if (b?.type === "tool_use" && !servedTool(b.name, serverName, own)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
       if (b?.type === "server_tool_use" || b?.type === "mcp_tool_use") out.push({ id: b.id ?? null, name: String(b.name ?? b.type) });
     }
     for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
-      if (!servedTool(c?.function?.name, serverName)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
+      if (!servedTool(c?.function?.name, serverName, own)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
     }
   }
   return out;

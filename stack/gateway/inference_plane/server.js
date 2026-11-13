@@ -121,6 +121,7 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
  *   trustedOrigin?: ((r: object) => boolean)|null,  // WebFetch trusted prefix (gateway/web_fetch.js)
+ *   ownTools?: (() => Iterable<string>)|null,       // the names the gateway's /mcp lists; else any mcp__<server>__* is its own
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -136,6 +137,7 @@ export function createInferenceProxy({
   harnessOf = null,
   harnessInVm = false,
   trustedOrigin = null,
+  ownTools = null,
 } = {}) {
   assertSessionSeam(env);
   const cfg = {
@@ -177,6 +179,17 @@ export function createInferenceProxy({
       return harnessOf();
     } catch {
       return null;
+    }
+  }
+
+  // A list that cannot be read serves nothing: the gateway's tools go with the rest.
+  function ownToolSet() {
+    if (typeof ownTools !== "function") return null;
+    try {
+      return new Set(ownTools());
+    } catch (e) {
+      console.error("[lemon-proxy] the gateway's tool list could not be read:", e.message || e);
+      return new Set();
     }
   }
 
@@ -390,11 +403,12 @@ export function createInferenceProxy({
     let forwardBuf = bodyBuf;
     let toolsRemoved = [];
     let fieldsRemoved = [];
+    const own = reqBody && (ingressCfg.stripAll || ingressCfg.stripUngoverned) ? ownToolSet() : null;
     if (reqBody && ingressCfg.stripAll) {
-      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName);
+      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName, own);
       fieldsRemoved = stripProviderFields(reqBody);
     } else if (reqBody && ingressCfg.stripUngoverned) {
-      toolsRemoved = stripUngovernedTools(reqBody, ingressCfg.mcpServerName);
+      toolsRemoved = stripUngovernedTools(reqBody, ingressCfg.mcpServerName, own);
     }
     const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
     if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
@@ -403,7 +417,7 @@ export function createInferenceProxy({
     // other than the governed ones is open: D0 has failed, mid-job.
     const ungovernedUses = [];
     if (reqBody && ingressCfg.stripAll) {
-      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName)) {
+      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName, own)) {
         const key = use.id || `name:${use.name}`;
         if (ungovernedSeen.has(key)) continue;
         ungovernedSeen.add(key);
