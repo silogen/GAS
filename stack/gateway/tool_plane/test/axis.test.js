@@ -224,7 +224,8 @@ test("runInSandbox leaves a cut call's .axis-tmp; clearAxisTmpdir removes it and
 
     // A tool that replaced it with a link: the link goes, not what it names.
     writeFileSync(join(outside, "keep"), "x");
-    symlinkSync(outside, tmp);
+    // A junction needs no symlink privilege on Windows.
+    symlinkSync(outside, tmp, process.platform === "win32" ? "junction" : "dir");
     clearAxisTmpdir(tmp);
     assert.equal(existsSync(tmp), false);
     assert.equal(existsSync(join(outside, "keep")), true);
