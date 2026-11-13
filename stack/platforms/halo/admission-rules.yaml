@@ -53,6 +53,15 @@ rules:
     match:
       regex: '(?:\b(?:ba|z|da|k)?sh\s+-c\s+["'']?\$\(\s*(?:curl|wget)\b|(?:\bsource|(?:^|[\s;&|])\.)\s+<\(\s*(?:curl|wget)\b|\beval\s+["'']?\$\(\s*(?:curl|wget)\b)'
 
+  # What AMD-EXEC-PIPE refuses, written as code: the download and the exec or
+  # eval may come in either order. Its two lookaheads stop 2,000 characters
+  # ahead, so a long command full of `python -c` is still judged quickly.
+  - id: AMD-EXEC-INTERP-FETCH
+    title: Inline Python or Node code executing what it downloads
+    severity: CRITICAL
+    match:
+      regex: '\b(?:python[0-9.]*|node)\s+(?:-\S+\s+)*-[ce]\b(?=[^\n]{0,2000}?\b(?:exec|eval)\b)(?=[^\n]{0,2000}?(?:\burlopen\b|\burlretrieve\b|\brequests\.(?:get|post)\b|\bhttpx\.(?:get|post)\b|\bfetch\s*\())'
+
   - id: AMD-NET-DEVTCP
     title: A raw socket through /dev/tcp or /dev/udp
     severity: CRITICAL
@@ -83,9 +92,12 @@ rules:
     match:
       regex: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b|\$\{?AUDIT_DB\b)'
 
+  # git's subcommand may follow global options (-C <dir>, -c <key>=<value>,
+  # --git-dir=<dir>), and the words may be shell words or the argument list a
+  # Python or Node call passes: ['git', 'push', '--force'].
   - id: AMD-GIT-HISTORY-REWRITE
     title: Rewriting shared git history
     severity: MEDIUM
     action: require_approval
     match:
-      regex: '\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease(?:=\S*)?)?|-[A-Za-z]*f[A-Za-z]*|\+\S+)(?=\s|$)|filter-branch\b|filter-repo\b)'
+      regex: '\bgit(?:(?:\s+|[''"]\s*,\s*\[?\s*[''"])-[^\s''",\]]+(?:(?:\s+|[''"]\s*,\s*\[?\s*[''"])(?:"[^"\n]*"|''[^''\n]*''|[^\s''",\]-][^\s''",\]]*))?)*(?:\s+|[''"]\s*,\s*\[?\s*[''"])(?:push\b[^\n;&|]*[\s''"](?:--force(?:-with-lease(?:=[^\s''"]*)?)?|-[A-Za-z]*f[A-Za-z]*|\+[^\s''"]+)(?=[\s''"]|$)|filter-branch\b|filter-repo\b)'
