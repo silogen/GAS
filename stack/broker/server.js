@@ -265,9 +265,9 @@ export async function startBroker({
       ok: true,
       result: writers.freezePublishExport(sink, str(command_id), paths),
     }),
-    campaignPublishExport: ({ campaign_id }) => ({
+    campaignPublishExport: ({ campaign_id, repo }) => ({
       ok: true,
-      result: writers.campaignPublishExport(sink, str(campaign_id)),
+      result: writers.campaignPublishExport(sink, str(campaign_id), str(repo)),
     }),
     commitPublishGrant: ({ grant }) => {
       // A grant is minted for an admitted run of the publish lease.

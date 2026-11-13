@@ -5,8 +5,10 @@
 
 // Halo probe: Testing write in the session microVM → named export into the
 // gateway-owned repo → PublishGrant → git push to a local bare dest (no GitHub).
-// Second publish parents dest tip (fast-forward) and writes its export over
-// that tip's tree, so the paths it did not export stay.
+// The dest branch already holds a README and an executable build.sh that no
+// export names. Every publish parents the dest tip (fast-forward) and writes
+// its export over that tip's tree, so those and the paths it did not export
+// stay, with their modes.
 // Fail-closed: no SANDBOX_SOCKET, no export, AXIS_APPROVER-only, argv mismatch.
 //
 // The SECRET.txt freeze/push is a dest-pin characterization, not a credential
@@ -99,6 +101,32 @@ const dest = join(dir, "dest.git");
 const workdir = join(dir, "publish-repo");
 await mkdir(dest, { recursive: true });
 execFileSync("git", ["init", "--bare", dest]);
+const destGit = (args, input) =>
+  execFileSync("git", ["--git-dir", dest, ...args], {
+    encoding: "utf8",
+    input,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "dest",
+      GIT_AUTHOR_EMAIL: "dest@local",
+      GIT_COMMITTER_NAME: "dest",
+      GIT_COMMITTER_EMAIL: "dest@local",
+    },
+  }).trim();
+const README_TEXT = "on the branch before GAS\n";
+const branchTip = (() => {
+  const readme = destGit(["hash-object", "-w", "--stdin"], README_TEXT);
+  const tool = destGit(["hash-object", "-w", "--stdin"], "#!/bin/sh\n");
+  const tree = destGit(["mktree"], `100644 blob ${readme}\tREADME\n100755 blob ${tool}\tbuild.sh\n`);
+  const sha = destGit(["commit-tree", tree, "-m", "the branch before GAS"]);
+  destGit(["update-ref", "refs/heads/main", sha]);
+  return sha;
+})();
+function branchFilesKept(after) {
+  if (destGit(["show", "refs/heads/main:README"]) !== README_TEXT.trim()) fail(`${after} changed README`);
+  const tool = destGit(["ls-tree", "refs/heads/main", "build.sh"]);
+  if (!tool.startsWith("100755 ")) fail(`${after} left build.sh as ${tool || "absent"}`);
+}
 
 const env = {
   ...process.env,
@@ -197,8 +225,8 @@ if (!grant || grant.publish_lease_id !== "L-PUB" || grant.writer_lease_id !== "L
   fail("PublishGrant missing or wrong leases");
 }
 if (!grant.commit_sha) fail("PublishGrant missing commit_sha");
-if (grant.precondition !== "0".repeat(40)) {
-  fail(`first precondition ${grant.precondition} != zeros`);
+if (grant.precondition !== branchTip) {
+  fail(`first precondition ${grant.precondition} != the branch tip ${branchTip}`);
 }
 if (grant.effect_type !== "git.push") fail(`effect_type ${grant.effect_type}`);
 if (grant.verifiability !== "verification") fail(`verifiability ${grant.verifiability}`);
@@ -231,6 +259,8 @@ try {
 if (destHead !== grant.commit_sha) {
   fail(`dest HEAD ${destHead} != grant ${grant.commit_sha}`);
 }
+if (destGit(["rev-parse", "refs/heads/main^"]) !== branchTip) fail("first push is not on the branch tip");
+branchFilesKept("the first push");
 
 const write2 = await run("echo vm-two > MARKER", testing, 5);
 if (!write2.ran) fail(`second guest write blocked: ${write2.mcpText}`);
@@ -273,6 +303,7 @@ const destTree = execFileSync(
   { encoding: "utf8" },
 );
 if (!destTree.includes("MARKER")) fail("second dest tree missing MARKER");
+branchFilesKept("the second push");
 
 const secretBlob = `GASFAKE.${"x".repeat(48)}.nopattern`;
 const writeSecret = await run(`printf '%s\\n' '${secretBlob}' > SECRET.txt`, testing, 8);
@@ -296,6 +327,7 @@ const keptMarker = execFileSync("git", ["--git-dir", dest, "show", "refs/heads/m
   encoding: "utf8",
 });
 if (keptMarker.trim() !== "vm-two") fail(`a push that exported only SECRET.txt changed MARKER: ${keptMarker}`);
+branchFilesKept("the SECRET.txt push");
 if (grantSecret.named_approver !== "ops") fail(`grant named_approver ${grantSecret.named_approver}`);
 const destMessage = execFileSync("git", ["--git-dir", dest, "log", "-1", "--format=%B", "refs/heads/main"], {
   encoding: "utf8",
@@ -318,7 +350,7 @@ if (leakFinding?.path !== "LEAK.txt" || leakFinding?.rule !== "github_token") {
 await sandboxing.executor.close();
 sink.close();
 await proxy.close();
-console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+expected-old+apply-receipt+grant-id+cred-handle+not-exfil-local+trailers+publish-scan");
+console.log("PASS export+PublishGrant+sha-push+dest-parent-ff+branch-files-kept+expected-old+apply-receipt+grant-id+cred-handle+not-exfil-local+trailers+publish-scan");
 console.log(`sha ${grant.commit_sha}`);
 console.log(`sha2 ${grant2.commit_sha}`);
 writeFileSync(join(dir, "PASS"), "ok\n");

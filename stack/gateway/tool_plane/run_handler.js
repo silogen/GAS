@@ -97,6 +97,8 @@ const PUBLISH_MISMATCH = {
   writer_is_publisher: "the files were exported by the lease that is pushing; export in a turn that can write, then push in a later turn",
   frozen_changed: "the exported copy changed after it was exported; export the files again",
   grant_mismatch: "the recorded grant does not match this push",
+  dest_not_file:
+    "the branch has a symbolic link or a submodule at an exported path, and a push writes only files; export another path, or change that one on the branch first",
 };
 
 // What a command that ran and failed is told it ran under.
@@ -820,7 +822,7 @@ export async function handleRun({
     if (!argvMatchesGrant(hop.parsed, dest)) {
       return refuseMismatch("argv_dest");
     }
-    const frozen = campaignPublishExport(sink, campaign_id);
+    const frozen = campaignPublishExport(sink, campaign_id, dest.repo);
     if (!frozen.ok) {
       if (frozen.reason === "multi_writer" || frozen.reason === "bad_manifest") {
         return refuseMismatch(frozen.reason);
@@ -865,6 +867,7 @@ export async function handleRun({
       },
     });
     if (!built.ok) {
+      if (built.reason === "dest_not_file") return refuseMismatch("dest_not_file");
       return refuseEgress();
     }
     const mintedGrant = commitPublishGrant(sink, {

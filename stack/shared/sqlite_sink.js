@@ -940,14 +940,17 @@ export class SqliteSink {
 
   /** Export rows of this campaign a push that landed already carried: the
    *  push was minted after the export and its manifest holds every one of the
-   *  export's (path, hash). */
-  #publishedExports(campaign_id, rows) {
+   *  export's (path, hash). With a repo, only pushes that landed on that repo
+   *  count. Refs are not told apart: the gateway may take its ref from the
+   *  environment, which the broker does not see. */
+  #publishedExports(campaign_id, rows, repo) {
     const landed = this.#db
       .prepare(
-        `SELECT manifest, created_at, apply_receipt FROM publish_grants
+        `SELECT manifest, created_at, apply_receipt, repo FROM publish_grants
            WHERE campaign_id = ? AND effect_type = ? AND apply_receipt IS NOT NULL`,
       )
       .all(String(campaign_id), EFFECT_TYPE.gitPush)
+      .filter((g) => !repo || g.repo === repo)
       .filter((g) => parseApplyReceipt(g.apply_receipt)?.status === APPLY_STATUS.applied)
       .map((g) => {
         let items = [];
@@ -977,9 +980,9 @@ export class SqliteSink {
     return published;
   }
 
-  /** Frozen copies for one campaign that no landed push has carried yet.
-   *  Multiple writers → refuse (no sibling union). */
-  campaignPublishExport(campaign_id) {
+  /** Frozen copies for one campaign that no push landed on repo has carried
+   *  yet. Multiple writers → refuse (no sibling union). */
+  campaignPublishExport(campaign_id, repo = "") {
     if (!this.#db || !campaign_id) {
       return { ok: false, reason: "no_campaign", writer_lease_id: null, manifest: [] };
     }
@@ -987,7 +990,7 @@ export class SqliteSink {
       const all = this.#db.prepare(
         "SELECT id, lease_id, paths, created_at FROM publish_exports WHERE campaign_id = ? ORDER BY id",
       ).all(String(campaign_id));
-      const published = this.#publishedExports(campaign_id, all);
+      const published = this.#publishedExports(campaign_id, all, String(repo || ""));
       const rows = all.filter((r) => !published.has(r.id));
       if (!rows.length) {
         return { ok: false, reason: "no_export", writer_lease_id: null, manifest: [] };

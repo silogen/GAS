@@ -236,14 +236,15 @@ test("commitManifest returns SHA and drops leftover tree paths", async () => {
   }
 });
 
-function plantDestTip(repo, { name = "old.txt", body = "remote\n" } = {}) {
-  const blob = execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
+function plantDestTip(repo, { name = "old.txt", body = "remote\n", mode = "100644", also = [] } = {}) {
+  const blobOf = (input) =>
+    execFileSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], { encoding: "utf8", input }).trim();
+  const entries = [{ mode, name, body }, ...also].map((e) =>
+    e.mode === "160000" ? `160000 commit ${"1".repeat(40)}\t${e.name}` : `${e.mode} blob ${blobOf(e.body ?? "")}\t${e.name}`,
+  );
+  const tree = execFileSync("git", ["-C", repo, "mktree", "--missing"], {
     encoding: "utf8",
-    input: body,
-  }).trim();
-  const tree = execFileSync("git", ["-C", repo, "mktree"], {
-    encoding: "utf8",
-    input: `100644 blob ${blob}\t${name}\n`,
+    input: `${entries.join("\n")}\n`,
   }).trim();
   const sha = execFileSync("git", ["-C", repo, "commit-tree", tree, "-m", "dest tip"], {
     encoding: "utf8",
@@ -310,6 +311,57 @@ test("commitManifest over a dest tip replaces only the exported path's bytes", a
     assert.equal(execFileSync("git", ["-C", repo, "show", "HEAD:old.txt"], { encoding: "utf8" }), "changed\n");
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("commitManifest over a dest tip keeps an exported path's executable bit, and a new path is 100644", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pub-mode-"));
+  try {
+    const ws = join(dir, "L-TEST");
+    const repo = join(dir, "publish-repo");
+    await mkdir(ws, { recursive: true });
+    await writeFile(join(ws, "build.sh"), "#!/bin/sh\necho changed\n");
+    await writeFile(join(ws, "new.txt"), "new\n");
+    assert.equal(ensurePublishRepo(repo, {}).ok, true);
+    const destTip = plantDestTip(repo, { name: "build.sh", body: "#!/bin/sh\n", mode: "100755" });
+    const copied = copyExportPaths({ workspace: ws, paths: ["build.sh", "new.txt"], repoDir: repo });
+    const built = commitManifest(repo, { command_id: "C-MODE", paths: copied.copied, parent: destTip });
+    assert.equal(built.ok, true);
+    const modes = execFileSync("git", ["-C", repo, "ls-tree", "HEAD"], { encoding: "utf8" })
+      .trim()
+      .split("\n")
+      .map((l) => [l.split("\t")[1], l.split(" ")[0]]);
+    assert.deepEqual(Object.fromEntries(modes), { "build.sh": "100755", "new.txt": "100644" });
+    const summary = execFileSync("git", ["-C", repo, "diff", "--summary", destTip, "HEAD"], { encoding: "utf8" });
+    assert.doesNotMatch(summary, /mode change/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("commitManifest refuses dest_not_file where the dest tip has a symlink or submodule at, or above, an exported path", async () => {
+  const cases = [
+    { export: "link", tip: { name: "link", mode: "120000", body: "elsewhere" } },
+    { export: "mod", tip: { name: "mod", mode: "160000" } },
+    { export: "link/file", tip: { name: "link", mode: "120000", body: "elsewhere" } },
+    { export: "mod/file", tip: { name: "mod", mode: "160000" } },
+  ];
+  for (const c of cases) {
+    const dir = await mkdtemp(join(tmpdir(), "pub-notfile-"));
+    try {
+      const ws = join(dir, "L-TEST");
+      const repo = join(dir, "publish-repo");
+      await mkdir(join(ws, ...c.export.split("/").slice(0, -1)), { recursive: true });
+      await writeFile(join(ws, ...c.export.split("/")), "bytes\n");
+      assert.equal(ensurePublishRepo(repo, {}).ok, true);
+      const destTip = plantDestTip(repo, { ...c.tip, also: [{ mode: "100644", name: "README", body: "keep\n" }] });
+      const copied = copyExportPaths({ workspace: ws, paths: [c.export], repoDir: repo });
+      assert.equal(copied.ok, true, c.export);
+      const built = commitManifest(repo, { command_id: "C-NOTFILE", paths: copied.copied, parent: destTip });
+      assert.deepEqual([built.ok, built.reason], [false, "dest_not_file"], c.export);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -627,6 +679,12 @@ test("campaign export leaves out what a landed push carried, not what a stale on
     assert.equal(sink.recordPublishGrant(grantFor("P2", "b")).ok, true);
     assert.equal(sink.consumePublishGrant("P2", { status: APPLY_STATUS.applied }).ok, true);
     assert.equal(sink.campaignPublishExport("L-ROOT").reason, "no_export");
+    assert.equal(sink.campaignPublishExport("L-ROOT", "amd/foo").reason, "no_export");
+    assert.deepEqual(
+      sink.campaignPublishExport("L-ROOT", "amd/bar").manifest,
+      first,
+      "a push that landed on amd/foo did not carry the export to amd/bar",
+    );
 
     const second = [{ path: "second.txt", hash: "sha256:" + "2".repeat(64) }];
     assert.equal(sink.recordPublishExport({ command_id: "E2", lease_id: "L-TEST2", paths: ["second.txt"] }).ok, true);

@@ -424,10 +424,33 @@ export function publishCommitMessage(command_id, trailers = null) {
   return lines.length ? `${subject}\n\n${lines.join("\n")}` : subject;
 }
 
+/** The mode an exported `rel` keeps on the dest, from the parent's tree read
+ *  into `idx`: the file's own (100644 or 100755), 100644 for a new path, and
+ *  null where the dest has a symlink or a submodule at `rel`, or anything but
+ *  a directory at one of its parents. */
+function destMode(repoDir, rel, idx) {
+  const parts = rel.split("/");
+  const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+  const out = git(repoDir, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel, ...parents], idx);
+  let mode = "100644";
+  for (const entry of out.split("\0")) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const path = entry.slice(tab + 1);
+    if (parents.includes(path)) return null;
+    if (path !== rel) continue;
+    const own = entry.slice(0, entry.indexOf(" "));
+    if (own !== "100644" && own !== "100755") return null;
+    mode = own;
+  }
+  return mode;
+}
+
 /** Build the publish commit from freeze hashes + those bytes, via a private
  *  index. Does not `git add` the shared working tree. With a parent, the
  *  commit is the parent's tree with the exported paths written over it, so
- *  every other path on the dest stays as it was. */
+ *  every other path on the dest stays as it was, and an exported path keeps
+ *  its mode there. */
 export function commitManifest(repoDir, { command_id, paths, parent = null, trailers = null } = {}) {
   const items = (paths || [])
     .map((p) => (typeof p === "string" ? { path: p, hash: null } : { path: p?.path, hash: p?.hash || null }))
@@ -468,7 +491,9 @@ export function commitManifest(repoDir, { command_id, paths, parent = null, trai
         return { ok: false, reason: "commit_failed", sha: null };
       }
       if (!SAFE_SHA.test(blob)) return { ok: false, reason: "commit_failed", sha: null };
-      git(repoDir, ["update-index", "--add", "--cacheinfo", `100644,${blob},${named.rel}`], idx);
+      const mode = parentSha ? destMode(repoDir, named.rel, idx) : "100644";
+      if (!mode) return { ok: false, reason: "dest_not_file", sha: null };
+      git(repoDir, ["update-index", "--add", "--cacheinfo", `${mode},${blob},${named.rel}`], idx);
     }
     const tree = git(repoDir, ["write-tree"], idx).trim();
     const msg = publishCommitMessage(command_id, trailers);
