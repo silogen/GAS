@@ -425,6 +425,25 @@ test("a refused fetch adds no taint: a clean session stays clean, and a tainted 
   );
 });
 
+test("with DefenseClaw down, a fetch is refused and its refusal, GAS's own words, is not consulted: the session stays clean", async () => {
+  await withFetch(
+    async ({ gw, fetchPage, text, rows, turn, site, dc }) => {
+      await turn(RESEARCH);
+      await dc.close();
+      const refused = await fetchPage(`${site.origin}/library/asyncio.html`);
+      assert.equal(refused.isError, true);
+      assert.match(text(refused), /the data check did not answer/);
+      assert.equal(site.seen.length, 0, "nothing was sent");
+      await turn(RESEARCH, [{ id: "toolu_d1", tool: "mcp__axis__web_fetch", text: text(refused), isError: true }]);
+      assert.equal(gw.identity.taint, null);
+      const [ingress] = rows("llm.ingress").map((r) => r.ingress).filter((i) => i.tool_use_id === "toolu_d1");
+      assert.deepEqual([ingress.own_words, ingress.trusted_origin, ingress.consult, ingress.taint], [true, true, null, []]);
+      assert.equal(rows("axis.taint").length, 0);
+    },
+    { trusted: ["/library/"] },
+  );
+});
+
 test("a row whose pages need approval holds every fetch, untainted too", async () => {
   await withFetch(
     async ({ fetchPage, text, turn, site, admin }) => {

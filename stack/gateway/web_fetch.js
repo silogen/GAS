@@ -40,7 +40,7 @@
 import { randomUUID } from "node:crypto";
 
 import { consultSummary, createPromptConsult } from "../shared/admit_consult.js";
-import { WITHHOLD_CLASSES, combineConsults, ingressDigest, outboundConsult, scanChunks } from "../shared/ingress.js";
+import { TRUSTED_ORIGIN, WITHHOLD_CLASSES, combineConsults, ingressDigest, outboundConsult, scanChunks } from "../shared/ingress.js";
 import {
   FetchFailure,
   WEB_AUDIENCE,
@@ -144,12 +144,13 @@ export function catalogNamesWeb(catalog) {
  *   grantOf?: () => ({ lease_id: string, item: object }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
- *   onTrusted?: (digest: string) => void,
+ *   onTrusted?: (digest: string, origin: string) => void,
  *   log?: Function, fetchImpl?: Function }} args
  *   consult defaults to the DefenseClaw consult the screen uses; grantOf
  *   returns the web item the current turn holds and the lease holding it.
  *   onTrusted is told the digest of each result that should not taint by
- *   origin: a page from a trusted prefix, as returned, or GAS's own words.
+ *   origin, and why (TRUSTED_ORIGIN): a page from a trusted prefix, as
+ *   returned, or GAS's own words, which the screen does not consult.
  */
 export function createWebFetch({
   env = {},
@@ -182,7 +183,7 @@ export function createWebFetch({
 
   // GAS's own words, not the site's: they do not taint by origin.
   function ownWords(text) {
-    onTrusted(ingressDigest(text));
+    onTrusted(ingressDigest(text), TRUSTED_ORIGIN.ownWords);
     return { isError: true, content: [{ type: "text", text }] };
   }
 
@@ -320,7 +321,7 @@ export function createWebFetch({
         const trusted = isTrustedPage(href, grant.item);
         const returned = returnedPage(page.text, Math.min(grant.item?.limits?.result_chars ?? resultChars, resultChars));
         const digest = ingressDigest(returned.text);
-        if (trusted) onTrusted(digest);
+        if (trusted) onTrusted(digest, TRUSTED_ORIGIN.page);
         emit("result", {
           ...record,
           decision: "sent",

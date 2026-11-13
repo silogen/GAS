@@ -1017,7 +1017,7 @@ export function createUnifiedGateway({
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
-  const trustedFetchDigests = new Set();
+  const trustedFetchDigests = new Map();
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1026,7 +1026,8 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
-    trustedOrigin: (r) => isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") && trustedFetchDigests.has(r.digest),
+    trustedOrigin: (r) =>
+      isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") ? (trustedFetchDigests.get(r.digest) ?? null) : null,
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
@@ -1143,7 +1144,7 @@ export function createUnifiedGateway({
     emit: (phase, record) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
     onApproval: emitApproval,
-    onTrusted: (digest) => trustedFetchDigests.add(digest),
+    onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
     log,
   });
   const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));

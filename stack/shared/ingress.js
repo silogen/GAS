@@ -15,7 +15,9 @@
 //                 service, a web fetch) is outside content: it taints the
 //                 session whatever a detector says about it, except a
 //                 WebFetch page from a trusted prefix, which taints only
-//                 when the screen flags it.
+//                 when the screen flags it, and a WebFetch refusal or
+//                 failure, GAS's own words, which is not consulted at all
+//                 (TRUSTED_ORIGIN).
 //   consult       DefenseClaw on the text. block or HIGH/CRITICAL withholds the
 //                 bytes from the model and taints the session; confirm, no
 //                 answer from a fail-closed consult, or text past the scan
@@ -26,6 +28,12 @@
 //   classifier    the semantic router's jailbreak check, in the background
 //                 (GAS_ROUTER_CHECKS=on, experimental): a flag, or no answer
 //                 by the deadline, taints. It never withholds.
+//   fallback      the same check in DefenseClaw's place, before the request
+//                 goes on (GAS_INGRESS_FALLBACK=router), for a trusted page
+//                 DefenseClaw gave no answer on: no flag passes it as clean;
+//                 a flag withholds it and taints. It reads for instruction
+//                 overrides only, not for keys or personal data, so it
+//                 stands in for nothing else.
 //
 // A tainted session keeps each turn at ExecuteLocal or narrower with no egress;
 // a turn that wants more is held for the approver (gateway/unified_server.js),
@@ -37,6 +45,11 @@ import { createHash } from "node:crypto";
 import { WEB_AUDIENCE, WEB_FETCH_TOOL } from "./web_fetch.js";
 
 export const SOURCE_CLASS = Object.freeze({ workspace: "workspace", outside: "outside" });
+
+/** Why a WebFetch result does not taint by origin (gateway/web_fetch.js):
+ *  a page from a catalog trusted prefix, as returned, or GAS's own words (a
+ *  refusal or failure), which hold nothing the site sent. */
+export const TRUSTED_ORIGIN = Object.freeze({ page: "page", ownWords: "own_words" });
 
 /** The harness's bookkeeping: the harness's or the user's own words, with no
  *  effect outside the harness. */
@@ -115,6 +128,7 @@ export function combineConsults(verdicts) {
 
 export const INGRESS_MODES = Object.freeze(["off", "on"]);
 export const ROUTER_CHECK_MODES = Object.freeze(["off", "on"]);
+export const INGRESS_FALLBACK_MODES = Object.freeze(["off", "router"]);
 export const UNGOVERNED_TOOL_MODES = Object.freeze(["keep", "strip", "strip-all", "refuse"]);
 
 const DEFAULT_SCAN_CHARS = 262144;
@@ -133,6 +147,9 @@ const positiveInt = (value, fallback) => {
  * check on tool results and outside tool definitions; experimental, off unless
  * set, in production too), GAS_ROUTER_CHECK_DEADLINE_MS (how long the next
  * command waits for a tool result's verdict; past it, the result taints),
+ * GAS_INGRESS_FALLBACK (off|router: when DefenseClaw gives no answer on a
+ * WebFetch page from a trusted prefix, the router's check judges it in
+ * DefenseClaw's place, by the same deadline; off unless set),
  * GAS_UNGOVERNED_TOOLS (keep|strip|strip-all|refuse; strip by default in
  * production: strip takes other MCP servers' tools out of the tool list the
  * model is offered; strip-all offers the model only what the gateway serves
@@ -148,6 +165,8 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (!INGRESS_MODES.includes(mode)) throw new Error(`GAS_INGRESS must be off|on, got ${mode}`);
   const routerChecks = String(env.GAS_ROUTER_CHECKS ?? "").trim() || "off";
   if (!ROUTER_CHECK_MODES.includes(routerChecks)) throw new Error(`GAS_ROUTER_CHECKS must be off|on, got ${routerChecks}`);
+  const fallback = String(env.GAS_INGRESS_FALLBACK ?? "").trim() || "off";
+  if (!INGRESS_FALLBACK_MODES.includes(fallback)) throw new Error(`GAS_INGRESS_FALLBACK must be off|router, got ${fallback}`);
   const ungoverned = String(env.GAS_UNGOVERNED_TOOLS ?? "").trim() || (production ? "strip" : "keep");
   if (!UNGOVERNED_TOOL_MODES.includes(ungoverned)) {
     throw new Error(`GAS_UNGOVERNED_TOOLS must be keep|strip|strip-all|refuse, got ${ungoverned}`);
@@ -170,6 +189,7 @@ export function ingressConfig(env = {}, { production = false } = {}) {
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
+    routerFallback: fallback === "router",
     stripUngoverned: ungoverned === "strip",
     stripAll: ungoverned === "strip-all" || ungoverned === "refuse",
     refuseUngoverned: ungoverned === "refuse",
