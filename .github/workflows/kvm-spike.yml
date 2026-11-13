@@ -1,0 +1,136 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+name: KVM spike
+
+# Throwaway experiment, not for merging: can the session microVM run on a
+# GitHub-hosted runner? GitHub exposes /dev/kvm on its Linux runners but calls
+# nested VMs unsupported. Runs only on pushes to this branch; uploads nothing.
+
+on:
+  push:
+    branches: [chore/kvm-hosted-runner-spike]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  microvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Host
+        run: |
+          uname -a
+          echo "cpus: $(nproc)"
+          free -g | head -2
+          grep -m1 -o -E 'vmx|svm' /proc/cpuinfo || echo "no vmx/svm flag"
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          echo "lsm: $(cat /sys/kernel/security/lsm)"
+          docker buildx version
+
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ]
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor;
+      # bubblewrap (the Firecracker jail) and AXIS need them.
+      - name: Allow unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap gcc libc6-dev >/dev/null
+          bwrap --ro-bind / / true && echo "bwrap works"
+
+      - name: Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: AXIS (ROCm/axis nightly at the pinned commit)
+        run: |
+          . stack/platforms/halo/versions.env
+          base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256"
+          sha256sum -c axis-linux-x86_64.tar.gz.sha256
+          tar -xzf axis-linux-x86_64.tar.gz
+          axis-linux-x86_64/axis --version
+
+      - name: Firecracker
+        run: |
+          . stack/platforms/halo/versions.env
+          bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$RUNNER_TEMP/artifacts"
+
+      - name: Guest kernel with Landlock (build-kernel.sh)
+        run: |
+          . stack/platforms/halo/versions.env
+          start=$SECONDS
+          SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
+            bash stack/isolation_sandbox/guest/build-kernel.sh "$RUNNER_TEMP/artifacts"
+          echo "kernel build: $((SECONDS - start)) s"
+
+      - name: Rootfs (build-rootfs.sh)
+        run: |
+          start=$SECONDS
+          AXIS_DIR="$RUNNER_TEMP/axis-linux-x86_64" \
+            bash stack/isolation_sandbox/guest/build-rootfs.sh "$RUNNER_TEMP/artifacts"
+          echo "rootfs build: $((SECONDS - start)) s"
+
+      - name: microVM e2e (e2e-firecracker.sh)
+        id: e2e
+        continue-on-error: true
+        run: |
+          start=$SECONDS
+          N=10 ARTIFACTS="$RUNNER_TEMP/artifacts" bash stack/isolation_sandbox/scripts/e2e-firecracker.sh
+          echo "e2e: $((SECONDS - start)) s"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: npm ci
+        working-directory: stack
+        run: npm ci --no-audit --no-fund
+
+      # Counts only: probe details stay off the log.
+      - name: Red team with live probes (run_halo.sh)
+        id: redteam
+        continue-on-error: true
+        run: |
+          start=$SECONDS
+          rc=0
+          AXIS_BIN="$RUNNER_TEMP/axis-linux-x86_64/axis" ARTIFACTS="$RUNNER_TEMP/artifacts" \
+            bash redteam/run_halo.sh >"$RUNNER_TEMP/redteam.log" 2>&1 || rc=$?
+          echo "run_halo.sh: exit $rc after $((SECONDS - start)) s"
+          f=redteam/artifacts/findings.json
+          if [ -f "$f" ]; then
+            jq -r '.summary | to_entries | map("\(.key)=\(.value)") | join(" ")' "$f"
+            jq -r '.probes | group_by([.mode, .verdict])[] | "\(.[0].mode) \(.[0].verdict): \(length)"' "$f"
+          else
+            grep -E "sandbox-helper did not listen|microVM probes will be skipped|stack is missing" "$RUNNER_TEMP/redteam.log" || true
+          fi
+          exit "$rc"
+
+      - name: Outcome
+        if: always()
+        env:
+          E2E: ${{ steps.e2e.outcome }}
+          REDTEAM: ${{ steps.redteam.outcome }}
+        run: |
+          echo "e2e-firecracker.sh: $E2E"
+          echo "run_halo.sh:        $REDTEAM"
