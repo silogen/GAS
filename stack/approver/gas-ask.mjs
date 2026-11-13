@@ -11,19 +11,25 @@
 //   gas-ask answer <approval_id> <answer>
 //   gas-ask approve <approval_id> <plan digest>  a plan the admin's limit lets you approve
 //   gas-ask deny <approval_id> [reason]
+//   gas-ask watch [--notify]                   stay open: each new plan or question as it
+//                                              arrives, with a bell (and notify-send with
+//                                              --notify), and each as it is settled
 //
 // APPROVER_REQUESTER_SOCKET (default /run/gas-approver/requester.sock). The
 // approver takes who you are from the kernel and shows only your session's
 // plans and questions. A plan wider than APPROVER_SELF_APPROVE, than your
 // request, or on a held or tainted turn waits for an approver (gas-approve).
 
-import { requestOnce } from "./protocol.js";
+import net from "node:net";
+import { spawn } from "node:child_process";
+
+import { readLines, requestOnce, send } from "./protocol.js";
 
 const socketPath = process.env.APPROVER_REQUESTER_SOCKET || "/run/gas-approver/requester.sock";
 const [cmd, arg, ...rest] = process.argv.slice(2);
 
 function usage() {
-  console.error("usage: gas-ask list | show <id> | answer <id> <answer> | approve <id> <plan digest> | deny <id> [reason]");
+  console.error("usage: gas-ask list | show <id> | answer <id> <answer> | approve <id> <plan digest> | deny <id> [reason] | watch [--notify]");
   process.exit(64);
 }
 
@@ -55,26 +61,65 @@ function print(p, { whole = false } = {}) {
   else console.log(`    read it whole, with the digest approving it takes: gas-ask show ${p.approval_id}`);
 }
 
+function watch({ notify }) {
+  const socket = net.createConnection(socketPath);
+  const alert = (p) => {
+    process.stdout.write("\x07");
+    if (!notify) return;
+    const what = p.kind === "question" ? `question: ${String(p.question).slice(0, 120)}` : `plan needing ${p.needs}`;
+    spawn("notify-send", ["GAS: your agent is waiting", what], { stdio: "ignore" }).on("error", () => {});
+  };
+  socket.on("error", (e) => {
+    console.error(`gas-ask: ${socketPath}: ${e.message}`);
+    process.exit(1);
+  });
+  socket.on("connect", () => send(socket, { op: "watch" }));
+  socket.on("close", () => {
+    console.error("gas-ask: the approver closed the connection");
+    process.exit(1);
+  });
+  readLines(socket, (m) => {
+    if (m.type === "error") {
+      console.error(`gas-ask: ${m.error}`);
+      process.exit(1);
+    }
+    if (m.type === "list") {
+      console.log(m.pending.length ? `${m.pending.length} waiting for you:` : "nothing waiting for you; watching");
+      for (const p of m.pending) print(p);
+      if (m.pending.length) alert(m.pending[0]);
+    } else if (m.type === "pending") {
+      print(m.approval);
+      alert(m.approval);
+    } else if (m.type === "settled") {
+      const by = m.approver ? ` by ${m.approver}${m.approver_role === "requester" ? " (you)" : ""}` : "";
+      console.log(`${m.approval_id}  ${m.kind} ${m.decision}${by}`);
+    }
+  });
+}
+
 let msg;
-if (cmd === "list") msg = { op: "list" };
+if (cmd === "watch" && (arg === undefined || arg === "--notify")) watch({ notify: arg === "--notify" });
+else if (cmd === "list") msg = { op: "list" };
 else if (cmd === "show" && arg) msg = { op: "show", approval_id: arg };
 else if (cmd === "answer" && arg && rest.join(" ").trim()) msg = { op: "answer", approval_id: arg, answer: rest.join(" ").trim() };
 else if (cmd === "approve" && arg && /^sha256:[0-9a-f]{64}$/.test(rest[0] ?? "")) msg = { op: "approve", approval_id: arg, plan_digest: rest[0] };
 else if (cmd === "deny" && arg) msg = { op: "deny", approval_id: arg, reason: rest.join(" ") || null };
 else usage();
 
-try {
-  const reply = await requestOnce(socketPath, msg);
-  if (reply.type === "error") {
-    console.error(`gas-ask: ${reply.error}`);
+if (msg) {
+  try {
+    const reply = await requestOnce(socketPath, msg);
+    if (reply.type === "error") {
+      console.error(`gas-ask: ${reply.error}`);
+      process.exit(1);
+    }
+    if (reply.type === "approval") print(reply.approval, { whole: true });
+    else if (reply.type === "list") {
+      if (reply.pending.length === 0) console.log("nothing waiting for you");
+      for (const p of reply.pending) print(p);
+    } else console.log(`${{ answer: "answered", approve: "approved", deny: "denied" }[cmd]} ${arg} as ${reply.approver}`);
+  } catch (e) {
+    console.error(`gas-ask: ${socketPath}: ${e.message}`);
     process.exit(1);
   }
-  if (reply.type === "approval") print(reply.approval, { whole: true });
-  else if (reply.type === "list") {
-    if (reply.pending.length === 0) console.log("nothing waiting for you");
-    for (const p of reply.pending) print(p);
-  } else console.log(`${{ answer: "answered", approve: "approved", deny: "denied" }[cmd]} ${arg} as ${reply.approver}`);
-} catch (e) {
-  console.error(`gas-ask: ${socketPath}: ${e.message}`);
-  process.exit(1);
 }

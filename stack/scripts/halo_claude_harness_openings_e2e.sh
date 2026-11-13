@@ -79,7 +79,8 @@
 #                 APPROVER_SELF_APPROVE=ExecuteLocal, the session the kernel
 #                 named at the session door: the developer at gas-ask answers
 #                 the question and approves the ExecuteLocal plan, which mints
-#                 its lease; both decisions name the requester role
+#                 its lease; both decisions name the requester role; gas-ask
+#                 watch, open beside it, is told of both as they come and go
 #   p-dev-wide    a WriteCapable plan there: the developer's approve is refused
 #                 as wider than they may approve; it waits, expires, mints nothing
 #   p-stdio       planning through the stdio connector: nothing starts
@@ -770,6 +771,9 @@ dev_said() { # SESSION KIND: the developer script's log line for that session's 
 }
 
 echo "== p-dev: the developer answers the question and approves the ExecuteLocal plan, in their own session"
+APPROVER_REQUESTER_SOCKET="$DEV/requester.sock" node "$ROOTDIR/approver/gas-ask.mjs" watch > "$DEV/watch.txt" 2>&1 &
+WATCH=$!
+PIDS+=($WATCH)
 DOOR=1 ujob p-dev "$W" "$DEV_SETTINGS" "Run the build with the run tool, then report." \
   --call mcp__axis__ask_user '{"question":"Which branch should I build?","options":["release-7","release-8"]}' \
   --call mcp__axis__submit_plan "{\"plan\":\"$DEV_PLAN\",\"needs\":\"ExecuteLocal\"}" --command "echo p-dev"
@@ -788,6 +792,14 @@ expect p-dev "the run call ran ExecuteLocal under the plan's lease, and cites it
   's.ledger.toolcalls.length === 1 && s.ledger.toolcalls[0].envelope === "ExecuteLocal" && s.ledger.toolcalls[0].plan === process.env.DEV_DIGEST'
 grep -q '"approver_role":"requester"' "$DEV/decisions.jsonl" && pass "p-dev: the approver's log names the requester role" \
   || fail "p-dev: no requester decision in the approver's log ($DEV/decisions.jsonl)"
+kill "$WATCH" 2>/dev/null
+if grep -q 'Which branch should I build?' "$DEV/watch.txt" && grep -q "question answered by $(id -un) (you)" "$DEV/watch.txt" \
+  && grep -q "plan approved by $(id -un) (you)" "$DEV/watch.txt"; then
+  pass "p-dev: gas-ask watch was told of the question and the plan as they came, and as they were settled"
+else
+  fail "p-dev: gas-ask watch missed the question or the plan ($DEV/watch.txt)"
+  sed 's/^/        /' "$DEV/watch.txt" | head -20
+fi
 
 echo "== p-dev-wide: a WriteCapable plan waits for an approver; the developer's approve is refused"
 DOOR=1 ujob p-dev-wide "$W" "$DEV_SETTINGS" "Run the build with the run tool, then report." \

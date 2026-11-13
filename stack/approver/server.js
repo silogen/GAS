@@ -59,7 +59,11 @@
 //                   is comes from the request's kernel-named requester; the
 //                   gateway's own account and root are never a requester here.
 // Requester protocol: list, show, approve (a plan, with plan_digest; never
-// clear_taint), deny, answer, as on the admin socket.
+// clear_taint), deny, answer, as on the admin socket, and
+//   -> {op:"watch"}  <- {type:"list", pending}, then as they happen
+//                    <- {type:"pending", approval} (listed form)
+//                    <- {type:"settled", approval_id, kind, decision, approver, approver_role}
+//      for the caller's own plans and questions, until the connection closes.
 
 import net from "node:net";
 import { createHash } from "node:crypto";
@@ -191,6 +195,21 @@ export async function startApprover({
   if (requesterSocket && !readPeer) throw new Error("the requester socket needs the kernel to name who asks (readPeer)");
   const pending = new Map();
   const gatewayConns = new Set();
+  // Requester connections that asked to watch, each with whom the kernel named.
+  const watchers = new Set();
+  function tell(approval, msg) {
+    for (const w of watchers) if (yours(approval, w.who)) send(w.socket, typeof msg === "function" ? msg() : msg);
+  }
+  function settled(approval, decision, who = null) {
+    tell(approval, {
+      type: "settled",
+      approval_id: approval.approval_id,
+      kind: approval.kind,
+      decision,
+      approver: who?.name ?? null,
+      approver_role: who ? (who.role ?? "approver") : null,
+    });
+  }
 
   function record(entry) {
     if (!logPath) return;
@@ -274,6 +293,7 @@ export async function startApprover({
       ...(p.approval.kind === "plan" ? { plan_digest: p.approval.plan_digest, needs: p.approval.needs } : {}),
     });
     send(p.socket, msg);
+    settled(p.approval, decision, who);
     return { type: "ok", approver: msg.approver };
   }
 
@@ -373,6 +393,7 @@ export async function startApprover({
       ...(kind === "question" ? { question_digest: textDigest(approval.question) } : {}),
     });
     send(socket, { type: "queued", approval_id: id, expires_at: approval.expires_at });
+    tell(approval, () => ({ type: "pending", approval: withVerdict(view(approval), approval) }));
   }
 
   function onAdminRequest(socket, msg, peer) {
@@ -457,12 +478,17 @@ export async function startApprover({
     const p = id ? pending.get(id) : null;
     const own = p && yours(p.approval, who) ? p : null;
     const unknown = { type: "error", error: "unknown approval_id, or not your session's" };
+    const mine = () => [...pending.values()].filter((q) => yours(q.approval, who)).map((q) => withVerdict(view(q.approval), q.approval));
     switch (msg?.op) {
       case "list":
-        return send(socket, {
-          type: "list",
-          pending: [...pending.values()].filter((q) => yours(q.approval, who)).map((q) => withVerdict(view(q.approval), q.approval)),
-        });
+        return send(socket, { type: "list", pending: mine() });
+      case "watch": {
+        if ([...watchers].some((w) => w.socket === socket)) return;
+        const w = { socket, who };
+        watchers.add(w);
+        socket.once("close", () => watchers.delete(w));
+        return send(socket, { type: "list", pending: mine() });
+      }
       case "show":
         return send(socket, own ? { type: "approval", approval: withVerdict(view(own.approval, { whole: true }), own.approval) } : unknown);
       case "approve":
@@ -491,6 +517,7 @@ export async function startApprover({
         clearTimeout(p.timer);
         pending.delete(id);
         record({ type: "abandoned", approval_id: id, session: p.approval.session });
+        settled(p.approval, "abandoned");
       }
     });
     readLines(socket, (msg) => onGatewayRequest(socket, msg));
@@ -527,6 +554,7 @@ export async function startApprover({
           (s) =>
             new Promise((resolve) => {
               for (const c of gatewayConns) c.destroy();
+              for (const w of watchers) w.socket.destroy();
               s.close(() => resolve());
             }),
         ),

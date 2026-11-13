@@ -112,4 +112,4 @@ sleep 1
 ls -l /run/gas-approver/
 echo "gateway: APPROVER_GATEWAY_SOCKET=/run/gas-approver/gateway.sock"
 echo "approvers (log in again for the group): APPROVER_ADMIN_SOCKET=/run/gas-approver/admin.sock node $STACK/approver/gas-approve.mjs list"
-[ -z "$REQUESTER_ENV" ] || echo "developers ($REQUESTER_GROUP; self-approve $SELF_APPROVE): node $STACK/approver/gas-ask.mjs list"
+[ -z "$REQUESTER_ENV" ] || echo "developers ($REQUESTER_GROUP; self-approve $SELF_APPROVE): node $STACK/approver/gas-ask.mjs watch"

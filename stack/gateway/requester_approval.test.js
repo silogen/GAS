@@ -72,7 +72,7 @@ test("the requester socket needs the kernel to name who asks, and a known limit"
 });
 
 /** An approver with a requester socket; the test sets the uid each new connection comes from. */
-async function withRequester(fn, { selfApprove = "ExecuteLocal" } = {}) {
+async function withRequester(fn, { selfApprove = "ExecuteLocal", timeoutS = 30 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "req-"));
   const sockets = { gateway: ipc(dir, "gw"), admin: ipc(dir, "admin"), requester: ipc(dir, "req") };
   const logPath = join(dir, "decisions.jsonl");
@@ -83,7 +83,7 @@ async function withRequester(fn, { selfApprove = "ExecuteLocal" } = {}) {
     requesterSocket: sockets.requester,
     selfApprove,
     gatewayUid: GATEWAY,
-    timeoutS: 30,
+    timeoutS,
     logPath,
     readPeer: () => (peer.uid === null ? null : { uid: peer.uid }),
     lookupAccount: (uid) => ({ name: { [DEV]: "alice", [OTHER]: "carol", [GATEWAY]: "gas" }[uid] ?? null }),
@@ -110,7 +110,7 @@ async function withRequester(fn, { selfApprove = "ExecuteLocal" } = {}) {
       peer.uid = OTHER;
       return requestOnce(sockets.admin, msg);
     };
-    await fn({ approver, submit, plan, as, decisions, sockets, log, admin });
+    await fn({ approver, submit, plan, as, decisions, sockets, log, admin, peer });
   } finally {
     gateway.destroy();
     await approver.close();
@@ -239,6 +239,69 @@ test("only the session's own developer: others, the gateway's account, root and 
     assert.match((await as(DEV)({ op: "stop", session: "s1" })).error, /unknown op/);
     assert.equal(approver.pending.size, 3);
   });
+});
+
+/** A watch connection as UID: every message it is pushed, in order. */
+async function watchAs(sockets, peer, uid) {
+  peer.uid = uid;
+  const socket = net.createConnection(sockets.requester);
+  const seen = [];
+  readLines(socket, (m) => seen.push(m));
+  await new Promise((r) => socket.once("connect", r));
+  send(socket, { op: "watch" });
+  await waitFor(() => seen.length === 1);
+  return { seen, close: () => socket.destroy() };
+}
+
+test("watch: the developer is told when their session's plan or question arrives and when it is settled, and nobody else is", async () => {
+  await withRequester(async ({ plan, submit, as, admin, sockets, peer, approver }) => {
+    const dev = await watchAs(sockets, peer, DEV);
+    const other = await watchAs(sockets, peer, OTHER);
+    try {
+      assert.deepEqual(dev.seen[0], { type: "list", pending: [] });
+      await submit({ approval_id: "q", kind: "question", question: "Which git identity should I commit as?" });
+      await plan("p");
+      await waitFor(() => dev.seen.length === 3);
+      assert.deepEqual(dev.seen.slice(1).map((m) => [m.type, m.approval.approval_id]), [["pending", "q"], ["pending", "p"]]);
+      assert.equal(dev.seen[1].approval.question, "Which git identity should I commit as?");
+      assert.equal(dev.seen[2].approval.self_approvable, true);
+      assert.equal(dev.seen[2].approval.plan_digest, undefined, "pushed in its listed form, without the digest");
+
+      assert.equal((await as(DEV)({ op: "answer", approval_id: "q", answer: "alice" })).type, "ok");
+      const { approval } = await admin({ op: "show", approval_id: "p" });
+      assert.equal((await admin({ op: "approve", approval_id: "p", plan_digest: approval.plan_digest })).type, "ok");
+      await waitFor(() => dev.seen.length === 5);
+      assert.deepEqual(dev.seen.slice(3), [
+        { type: "settled", approval_id: "q", kind: "question", decision: "answered", approver: "alice", approver_role: "requester" },
+        { type: "settled", approval_id: "p", kind: "plan", decision: "approved", approver: "carol", approver_role: "approver" },
+      ]);
+      await submit({ approval_id: "turn", kind: "turn", envelope: "WriteCapable" });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(dev.seen.length, 5, "a held turn is not the developer's to watch");
+      assert.deepEqual(other.seen, [{ type: "list", pending: [] }], "another user hears nothing of this session");
+      assert.equal(approver.pending.size, 1);
+    } finally {
+      dev.close();
+      other.close();
+    }
+  });
+});
+
+test("watch: what is already waiting comes first, and a plan nobody decides is settled as expired", async () => {
+  await withRequester(
+    async ({ plan, sockets, peer }) => {
+      await plan("early");
+      const dev = await watchAs(sockets, peer, DEV);
+      try {
+        assert.deepEqual(dev.seen[0].pending.map((p) => p.approval_id), ["early"]);
+        await waitFor(() => dev.seen.length === 2);
+        assert.deepEqual(dev.seen[1], { type: "settled", approval_id: "early", kind: "plan", decision: "expired", approver: null, approver_role: null });
+      } finally {
+        dev.close();
+      }
+    },
+    { timeoutS: 0.5 },
+  );
 });
 
 test("the developer cannot clear a taint, and on the admin socket still cannot approve their own plan", async () => {
