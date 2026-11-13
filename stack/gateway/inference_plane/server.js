@@ -232,6 +232,11 @@ export function createInferenceProxy({
   const isMessageEndpoint = (url) => MESSAGE_PATHS.some((p) => url.split("?")[0].endsWith(p));
   const isCountTokens = (req, url) => req.method === "POST" && url.split("?")[0].endsWith("/v1/messages/count_tokens");
   const isRootCheck = (req, url) => (req.method === "GET" || req.method === "HEAD") && url.split("?")[0] === "/";
+  const isRead = (req) => req.method === "GET" || req.method === "HEAD";
+  // Under strip, strip-all or refuse the gateway governs the model path, so a
+  // request it cannot strip, check or record (the Responses API, Lemonade's
+  // admin API) is refused rather than passed through.
+  const governsModelPath = ingressCfg.stripUngoverned || ingressCfg.stripAll;
 
   function readBody(req) {
     return new Promise((resolve, reject) => {
@@ -336,7 +341,15 @@ export function createInferenceProxy({
         return;
       }
       if (harnessInVm && !isCountTokens(req, url)) {
-        await refuseOffChannel(res, url);
+        await refuseOffChannel(res, url, "the session channel carries message requests only");
+        return;
+      }
+      if (governsModelPath && !isRead(req) && !isCountTokens(req, url)) {
+        await refuseOffChannel(
+          res,
+          url,
+          `GAS governs model calls on ${MESSAGE_PATHS.join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded`,
+        );
         return;
       }
       await proxyPassthrough(req, res, url, bodyBuf);
@@ -642,8 +655,9 @@ export function createInferenceProxy({
   }
 
   // Lemonade's admin API (pull, delete, load, unload, install) would act on the
-  // host for the harness: the session channel carries message requests only.
-  async function refuseOffChannel(res, url) {
+  // host for the harness, and another API's model call would go up unstripped
+  // and unrecorded.
+  async function refuseOffChannel(res, url, message) {
     await ensureStarted();
     emitLlmRequest({
       identity, seq: identity.nextSeq(),
@@ -656,7 +670,7 @@ export function createInferenceProxy({
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({
       type: "error",
-      error: { type: "not_found_error", message: "the session channel carries message requests only" },
+      error: { type: "not_found_error", message },
     }));
   }
 

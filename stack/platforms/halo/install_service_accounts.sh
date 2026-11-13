@@ -16,17 +16,36 @@
 #     [--port 13400] [--defenseclaw-port 18970] [--promote <old AUDIT_DB>] [--env KEY=VALUE]... \
 #     [--github-app-id <id> --github-app-installation <id> --github-app-key <pem>] \
 #     [--catalog <catalog.json>] [--cred-port 13410] [--mcp-servers <servers.json>] \
-#     [--profile production|dev] [--harness host|vm]
+#     [--profile production|dev] [--harness host|vm] [--unset KEY]... [--fresh | --upgrade] [--dry-run]
+#   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
-# copies this stack. Re-run it to update; it keeps the ledger, the tokens, the
-# GitHub App and the catalog. --port is the gateway's loopback port,
+# copies this stack. It says first whether it installs fresh or upgrades an
+# install (an /etc/gas/gateway.env and a gas-gateway unit), and prints its
+# plan before it changes anything; --fresh and --upgrade refuse the other
+# case, and --dry-run stops after the plan.
+#
+# An upgrade keeps the install: the ledger, the tokens, the GitHub App, the
+# catalog and the server list, and the settings. A flag it is not given keeps
+# its installed value (the desk user, the ledger key and the witness, the TPM
+# handle, the ports, the profile, DefenseClaw or not, the approvers), so
+# `--upgrade` alone installs this checkout over it, whoever runs it. The
+# microVM artifacts and DefenseClaw come from --microvm and --defenseclaw, or
+# else the desk user's ~/halo-toolchain, the operator's (the sudo caller's),
+# and on an upgrade the copies in /opt/gas, in that order. In both cases a re-run
+# keeps every setting in gateway.env that it does not write itself: earlier
+# --env lines and lines added by hand (FRONTIER_* and the like). A new
+# --env KEY=VALUE replaces one, --unset KEY drops one, and the old file stays
+# as gateway.env.previous. The plan names each kept setting, not its value.
+#
+# --port is the gateway's loopback port,
 # --defenseclaw-port DefenseClaw's API (its guardrail proxy takes the next
 # port), --cred-port the credential proxy's git hop; all must be free. A
 # service that does not get ready fails the install, DefenseClaw included:
 # gas-policy must answer /health (as start_defenseclaw.sh waits) before the
-# gateway starts.
+# gateway starts. The others are still started, and the install ends with
+# every unit's state; the gateway is not started without what it requires.
 #
 # The gateway runs GAS_PROFILE=production, as the broker does: before anything
 # changes the installer asks the gateway's production check about the settings
@@ -75,8 +94,9 @@
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
 #                       node_modules, Node, sandbox-helper, the microVM artifacts,
-#                       DefenseClaw and its rule packs
-#   /etc/gas            root: gateway.env and broker.env (0600, systemd reads them),
+#                       DefenseClaw and its rule packs, and .gas-ref (the commit)
+#   /etc/gas            root: gateway.env (and gateway.env.previous) and broker.env
+#                       (0600, systemd reads them),
 #                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
 #                       in --ledger-key is removed), mcp-token (root:gas-users, 0640),
 #                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
@@ -148,14 +168,18 @@ uninstall(){
   echo "kept: $ETC (with the App key and the authority manifest), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
-DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC=0 PROMOTE=""
-TPM_HANDLE=0x81010021 GW_PORT=13400 DC_API_PORT=18970 PROFILE=production
+DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC="" PROMOTE=""
+TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
 HARNESS="" MANIFEST_SRC="" ANCHORS_SRC=""
-APPROVERS=() EXTRA_ENV=()
+APPROVERS=() EXTRA_ENV=() UNSET=() WANT_MODE="" DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --uninstall) uninstall; exit 0 ;;
+    --upgrade) WANT_MODE=upgrade; shift ;;
+    --fresh) WANT_MODE=fresh; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --unset) UNSET+=("$2"); shift 2 ;;
     --desk-user) DESK_USER="$2"; shift 2 ;;
     --ledger-key) LEDGER_KEY="$2"; shift 2 ;;
     --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
@@ -183,6 +207,74 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1 (see the header of $0)" ;;
   esac
 done
+# shellcheck source=service_env.sh
+. "$HALO_DIR/service_env.sh"
+# shellcheck source=wait_http.sh
+. "$HALO_DIR/wait_http.sh"
+uid_of(){ id -u "$1"; }
+gid_of(){ getent group "$1" | cut -d: -f3; }
+
+# --- fresh install or upgrade ---
+OLD_GW="$ETC/gateway.env" OLD_BROKER="$ETC/broker.env"
+MODE=fresh
+[ -s "$OLD_GW" ] && [ -f "$UNITS/gas-gateway.service" ] && MODE=upgrade
+case "$WANT_MODE:$MODE" in
+  upgrade:fresh) die "--upgrade: nothing is installed here (no $OLD_GW and gas-gateway unit); install without --upgrade first" ;;
+  fresh:upgrade) die "--fresh: GAS is installed here; --upgrade installs this checkout over it, keeping its settings (or --uninstall first)" ;;
+esac
+# The plan says where each value came from: a flag, the install, or the default.
+declare -A FROM=()
+given(){ local v; for v in "$@"; do [ -z "${!v}" ] || FROM[$v]=flag; done; }
+given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS
+[ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=flag
+installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
+  [ -z "${!1}" ] && [ -n "$2" ] || return 0
+  printf -v "$1" '%s' "$2"; FROM[$1]=installed
+}
+if [ "$MODE" = upgrade ]; then
+  installed DESK_USER "$(env_last "$OLD_GW" AXIS_USER)"
+  [ ! -s "$ETC/ledger-key.auth" ] || installed LEDGER_KEY "$ETC"
+  installed WITNESS_URL "$(env_last "$OLD_BROKER" LEDGER_WITNESS_URL)"
+  [ ! -s "$ETC/witness-key.pub.pem" ] || installed WITNESS_PUB "$ETC/witness-key.pub.pem"
+  installed TPM_HANDLE "$(env_last "$OLD_BROKER" LEDGER_TPM_HANDLE)"
+  installed GW_PORT "$(env_last "$OLD_GW" GATEWAY_PORT)"
+  old_dc="$(env_last "$OLD_GW" DEFENSECLAW_URL)"
+  [ -z "$old_dc" ] || installed DC_API_PORT "${old_dc##*:}"
+  if [ -n "$DC_TOOLS" ] || [ -n "$old_dc" ]; then installed NO_DC 0; else installed NO_DC 1; fi
+  if [ "$(env_last "$OLD_GW" GAS_PROFILE)" = production ]; then installed PROFILE production; else installed PROFILE dev; fi
+  if [ "${#APPROVERS[@]}" -eq 0 ] && [ -n "$(env_last "$OLD_GW" APPROVER_GATEWAY_SOCKET)" ]; then
+    for u in $(getent group gas-approvers | cut -d: -f4 | tr ',' ' '); do
+      [ "$u" = gas-approver ] || APPROVERS+=("$u")
+    done
+    [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=installed
+  fi
+fi
+: "${TPM_HANDLE:=0x81010021}" "${GW_PORT:=13400}" "${DC_API_PORT:=18970}" "${PROFILE:=production}" "${NO_DC:=0}"
+
+# --- the settings: what gateway.env kept, then this run's --env ---
+for k in ${UNSET[@]+"${UNSET[@]}"}; do
+  [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--unset $k: give a setting's name"
+done
+NEW_ENV=(${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}) KEPT=() DROPPED=() OVERRIDES=()
+OWNED=" $(installer_keys | tr '\n' ' ') "
+while IFS= read -r kv; do
+  k="${kv%%=*}"
+  case " ${UNSET[*]-} " in *" $k "*) DROPPED+=("$k (--unset)"); continue ;; esac
+  if reserved_env "$kv"; then
+    case "$k" in GAS_PROFILE) DROPPED+=("$k (only --profile sets it)") ;; *) DROPPED+=("$k (only --harness sets it)") ;; esac
+    continue
+  fi
+  replaced=0
+  for n in ${NEW_ENV[@]+"${NEW_ENV[@]}"}; do [ "${n%%=*}" != "$k" ] || replaced=1; done
+  [ "$replaced" = 1 ] && continue
+  KEPT+=("$kv")
+  case "$OWNED" in *" $k "*) OVERRIDES+=("$k") ;; esac
+done < <(kept_env "$OLD_GW")
+for k in ${UNSET[@]+"${UNSET[@]}"}; do
+  case " ${DROPPED[*]-} " in *" $k (--unset)"*) ;; *) DROPPED+=("$k (--unset: was not set)") ;; esac
+done
+EXTRA_ENV=(${KEPT[@]+"${KEPT[@]}"} ${NEW_ENV[@]+"${NEW_ENV[@]}"})
+from_env(){ case " ${NEW_ENV[*]-} " in *" $1="*) echo "--env $1" ;; *) echo "the $1 kept from $OLD_GW" ;; esac; }
 
 # --- what has to be there before anything changes ---
 command -v systemctl >/dev/null || die "systemd is required"
@@ -195,7 +287,27 @@ NODE="${NODE:-}"
 [ -n "$NODE" ] && [ -x "$NODE" ] || die 'set NODE to Node 22: sudo NODE="$(command -v node)" bash ...'
 [ "$("$NODE" -p 'Number(process.versions.node.split(".")[0])')" -ge 22 ] || die "NODE must be Node 22 or newer"
 [ -d "$STACK/node_modules/better-sqlite3" ] || die "run npm ci in $STACK first"
-MICROVM="${MICROVM:-$TOOLS/microvm}"
+# The microVM artifacts and DefenseClaw are in the toolchain of whoever built
+# them: the desk user's, or the operator's running this when that is someone
+# else. An upgrade given neither reinstalls the copies $OPT already has.
+TOOLCHAINS=("$TOOLS") TOOLCHAIN_OF=("$DESK_USER")
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [ "$SUDO_USER" != "$DESK_USER" ]; then
+  op_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  [ -z "$op_home" ] || { TOOLCHAINS+=("$op_home/halo-toolchain"); TOOLCHAIN_OF+=("$SUDO_USER"); }
+fi
+pick_tool(){ # VAR SUBDIR FILE...: the first toolchain (then $OPT on an upgrade) with every FILE under SUBDIR
+  local var="$1" sub="$2" i f ok; shift 2
+  for i in "${!TOOLCHAINS[@]}"; do
+    ok=1; for f in "$@"; do [ -e "${TOOLCHAINS[$i]}$sub/$f" ] || ok=0; done
+    [ "$ok" = 1 ] && { printf -v "$var" '%s' "${TOOLCHAINS[$i]}$sub"; FROM[$var]="${TOOLCHAIN_OF[$i]}'s halo-toolchain"; return; }
+  done
+  if [ "$MODE" = upgrade ]; then
+    ok=1; for f in "$@"; do [ -e "$OPT$sub/$f" ] || ok=0; done
+    [ "$ok" = 1 ] && { printf -v "$var" '%s' "$OPT$sub"; FROM[$var]="installed: the copies $OPT has now"; return; }
+  fi
+  printf -v "$var" '%s' "$TOOLS$sub"
+}
+if [ -n "$MICROVM" ]; then FROM[MICROVM]=flag; else pick_tool MICROVM /microvm firecracker vmlinux rootfs.ext4; fi
 for f in firecracker vmlinux rootfs.ext4; do
   [ -s "$MICROVM/$f" ] || die "no $MICROVM/$f (bash stack/platforms/halo/install_microvm.sh, or --microvm)"
 done
@@ -214,7 +326,7 @@ case "$PROFILE" in production|dev) ;; *) die "--profile is production or dev" ;;
 # A re-run without --harness keeps host if the last install wrote it.
 if [ -z "$HARNESS" ] && [ -r "$ETC/gateway.env" ] \
   && [ "$(sed -n 's/^HARNESS_IN_VM=//p' "$ETC/gateway.env" | tail -1)" = 0 ]; then
-  HARNESS=host
+  installed HARNESS host
 fi
 HARNESS="${HARNESS:-vm}"
 case "$HARNESS" in
@@ -225,7 +337,7 @@ esac
 [ "$PROFILE" = dev ] || [ "$NO_DC" = 0 ] \
   || die "--no-defenseclaw: production judges every call with DefenseClaw and the AMD rules; install DefenseClaw, or --profile dev"
 if [ "$NO_DC" = 0 ]; then
-  DC_TOOLS="${DC_TOOLS:-$TOOLS}"
+  if [ -n "$DC_TOOLS" ]; then FROM[DC_TOOLS]=flag; else pick_tool DC_TOOLS "" bin/defenseclaw-gateway repos/defenseclaw/policies; fi
   [ -x "$DC_TOOLS/bin/defenseclaw-gateway" ] || die "no DefenseClaw in $DC_TOOLS (install_defenseclaw.sh), or --no-defenseclaw"
   [ -d "$DC_TOOLS/repos/defenseclaw/policies" ] || die "no DefenseClaw rule packs in $DC_TOOLS/repos/defenseclaw"
 fi
@@ -300,9 +412,14 @@ has_person(){ "$NODE" --input-type=module -e "import { personServersFromEnv } fr
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   case "$kv" in
     GAS_MCP_SERVERS=*)
-      [ -z "$servers_src" ] || die "--env GAS_MCP_SERVERS beside --mcp-servers: give the list once, with --mcp-servers"
+      # The gateway and the credential proxy read one list, $SERVERS.
+      if [ -n "$SERVERS_FILE" ] && [ "$SERVERS_FILE" != none ]; then
+        die "$(from_env GAS_MCP_SERVERS) beside --mcp-servers: the gateway and the credential proxy read one list; give it once, with --mcp-servers$(case " ${NEW_ENV[*]-} " in *" GAS_MCP_SERVERS="*) ;; *) echo ", and --unset GAS_MCP_SERVERS" ;; esac)"
+      elif [ -n "$servers_src" ]; then
+        die "$(from_env GAS_MCP_SERVERS): this install keeps its server list in $SERVERS (an earlier --mcp-servers), which the credential proxy reads too; replace it with --mcp-servers <file>, or remove it with --mcp-servers none"
+      fi
       ! has_person "${kv#GAS_MCP_SERVERS=}" 2>/dev/null \
-        || die "--env GAS_MCP_SERVERS lists an \"auth\": \"person\" server: give the list with --mcp-servers, so the credential proxy reads it too"
+        || die "$(from_env GAS_MCP_SERVERS) lists an \"auth\": \"person\" server: give the list with --mcp-servers, so the credential proxy reads it too"
       ;;
   esac
 done
@@ -335,19 +452,13 @@ for p in "${ports[@]}"; do
     esac
   done
 done
-# shellcheck source=service_env.sh
-. "$HALO_DIR/service_env.sh"
-# shellcheck source=wait_http.sh
-. "$HALO_DIR/wait_http.sh"
-uid_of(){ id -u "$1"; }
-gid_of(){ getent group "$1" | cut -d: -f3; }
 for kv in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   case "${kv%%=*}" in
     GAS_PROFILE) chooser="--profile production|dev" ;;
     GAS_AUTHORITY_*) chooser="--authority-manifest and --authority-anchors" ;;
     *) chooser="--harness host|vm" ;;
   esac
-  reserved_env "$kv" && die "--env cannot set ${kv%%=*}; use $chooser"
+  reserved_env "$kv" &&     die "--env cannot set ${kv%%=*}; use $chooser"
 done
 # The gateway refuses to start without what its harness mode needs: ask it
 # now, whatever --profile, so a refusal changes nothing.
@@ -358,6 +469,57 @@ if ! reasons="$("$NODE" "$STACK/scripts/harness_env_check.mjs" "$harness_check")
   die "the gateway would refuse to start: ${reasons//$'\n'/; }"
 fi
 rm -f "$harness_check"
+
+# --- the plan, before anything changes ---
+gitc(){ git -c safe.directory='*' -C "$STACK" "$@" 2>/dev/null; }
+NEW_REF="$(gitc rev-parse --short=12 HEAD || echo "a tree outside git")"
+[ -z "$(gitc status --porcelain --untracked-files=no)" ] || NEW_REF="$NEW_REF with uncommitted changes"
+OLD_REF="$(cat "$OPT/.gas-ref" 2>/dev/null || echo "a commit it did not record")"
+planned_catalog="" planned_servers=""
+[ ! -s "${CATALOG:-$ETC/catalog.json}" ] || planned_catalog="$ETC/catalog.json"
+[ -z "$servers_src" ] || planned_servers="$SERVERS"
+PLANNED="$(gateway_env "$planned_catalog" "$ETC/defenseclaw.token" "$planned_servers")"
+UNIT_LIST=(gas-broker gas-sandbox)
+[ "$NO_DC" = 1 ] || UNIT_LIST+=(gas-policy)
+[ "$PROXY" = 0 ] || UNIT_LIST+=(gas-cred)
+UNIT_LIST+=(gas-gateway)
+[ "${#APPROVERS[@]}" -eq 0 ] || UNIT_LIST+=(gas-approver)
+plan(){ printf '  %-13s %s\n' "$1" "$2"; }
+src(){ echo "(${FROM[$1]:-default})"; }
+keys_of(){ local kv out=(); for kv in "$@"; do out+=("${kv%%=*}"); done; echo "${out[*]-}"; }
+if [ "$MODE" = upgrade ]; then
+  say "upgrade: the installed services, from $OLD_REF to $NEW_REF"
+else
+  say "fresh install, from $NEW_REF"
+fi
+plan "desk user" "$DESK_USER $(src DESK_USER)"
+plan "ledger key" "$LEDGER_KEY $(src LEDGER_KEY), TPM handle $TPM_HANDLE $(src TPM_HANDLE)"
+plan "witness" "$WITNESS_URL $(src WITNESS_URL), key $WITNESS_PUB $(src WITNESS_PUB)"
+plan "profile" "$PROFILE $(src PROFILE)"
+plan "harness" "$HARNESS $(src HARNESS)"
+plan "ports" "gateway $GW_PORT $(src GW_PORT)$([ "$NO_DC" = 1 ] || echo ", DefenseClaw $DC_API_PORT-$((DC_API_PORT + 1)) $(src DC_API_PORT)")$([ "$CRED" = 0 ] || echo ", git hop $CRED_PORT")"
+plan "microVM" "$MICROVM $(src MICROVM)"
+plan "DefenseClaw" "$([ "$NO_DC" = 1 ] && echo "none $(src NO_DC)" || echo "from $DC_TOOLS $(src DC_TOOLS)")"
+plan "approvers" "${APPROVERS[*]:-none} $(src APPROVERS)"
+plan "publish" "$([ "$CRED" = 1 ] && echo "GitHub App $APP_ID" || echo "no GitHub App")"
+plan "MCP servers" "$([ -n "$servers_src" ] && echo "$SERVERS$([ -z "$SERVERS_FILE" ] || echo " from $SERVERS_FILE")" || echo none)"
+kept_keys="$(keys_of ${KEPT[@]+"${KEPT[@]}"})"
+plan "settings" "kept: ${kept_keys:-none}"
+[ "${#NEW_ENV[@]}" -eq 0 ] || plan "" "set by --env: $(keys_of "${NEW_ENV[@]}")"
+[ "${#DROPPED[@]}" -eq 0 ] || plan "" "dropped: $(IFS=,; echo "${DROPPED[*]}" | sed 's/,/, /g')"
+[ "${#OVERRIDES[@]}" -eq 0 ] || plan "" "kept, and in place of the installer's own value: ${OVERRIDES[*]}"
+if [ "$MODE" = upgrade ]; then
+  for k in $OWNED; do
+    case " ${OVERRIDES[*]-} $(keys_of ${NEW_ENV[@]+"${NEW_ENV[@]}"}) " in *" $k "*) continue ;; esac
+    was="$(env_last "$OLD_GW" "$k")" now="$(printf '%s\n' "$PLANNED" | sed -n "s/^$k=//p" | tail -1)"
+    [ "$was" = "$now" ] || plan "" "the installer's $k: ${was:-unset} -> ${now:-unset}"
+  done
+  plan "services" "stopped while their files change, then started: ${UNIT_LIST[*]}"
+  [ "$PROXY" = 1 ] || [ ! -f "$UNITS/gas-cred.service" ] || plan "" "gas-cred is removed: no GitHub App and no person server"
+else
+  plan "services" "${UNIT_LIST[*]}"
+fi
+[ -z "$PROMOTE" ] || plan "ledger" "moves $PROMOTE to the broker"
 # The gateway refuses GAS_PROFILE=production without what productionGuard
 # names. Ask it now, with the settings written below, so a refusal changes
 # nothing; the token and the catalog's pin it checks are made further down.
@@ -381,9 +543,14 @@ if [ "$PROFILE" = production ]; then
     gateway_env "$catalog_check" "$check/defenseclaw.token" "$servers_check" > "$check/gateway.env"
   if ! reasons="$("$NODE" "$STACK/scripts/production_env_check.mjs" "$check/gateway.env")"; then
     rm -rf "$check"
-    die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev"
+    die "the gateway would refuse GAS_PROFILE=production: ${reasons//$'\n'/; }. Give it what it names (--env AXIS_SELECTOR_MODEL=<the selector model>, ...), or install with --profile dev$([ "${#KEPT[@]}" -eq 0 ] || echo ". A setting kept from $OLD_GW ($(keys_of "${KEPT[@]}")) changes with --env KEY=VALUE, or goes with --unset KEY")"
   fi
   rm -rf "$check"
+fi
+if [ "$DRY_RUN" = 1 ]; then
+  echo
+  echo "dry run: nothing changed. The same command without --dry-run does the above."
+  exit 0
 fi
 
 say "accounts"
@@ -456,6 +623,7 @@ install -m 0644 "$MICROVM/rootfs.ext4" "$OPT.new/microvm/rootfs.ext4"
 # The file applier's hardening (shared/peercred.js compilePeercred).
 cc -O2 -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie \
   -Wl,-z,relro,-z,now -o "$OPT.new/bin/gas-peercred" "$STACK/shared/peercred.c"
+echo "$NEW_REF" > "$OPT.new/.gas-ref"
 if [ "$NO_DC" = 0 ]; then
   install -m 0755 "$DC_TOOLS/bin/defenseclaw-gateway" "$OPT.new/bin/defenseclaw-gateway"
   install -d -m 0755 "$OPT.new/repos/defenseclaw"
@@ -533,13 +701,13 @@ installed_servers=""
 [ ! -s "$SERVERS" ] || installed_servers="$SERVERS"
 gateway_env "$installed_catalog" "$ETC/defenseclaw.token" "$installed_servers" > "$ETC/gateway.env.new"
 chmod 0600 "$ETC/gateway.env.new"
-# The file is written whole each time, so a line added by hand is not carried
-# over: keep the old file, and name the settings the new one lacks.
+# The settings came over in EXTRA_ENV (kept_env); what the new file lacks is
+# what --unset dropped or the installer no longer writes.
 if [ -f "$ETC/gateway.env" ]; then
   keys(){ sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$1" | sort -u; }
   dropped="$(comm -23 <(keys "$ETC/gateway.env") <(keys "$ETC/gateway.env.new") | tr '\n' ' ')"
   install -m 0600 "$ETC/gateway.env" "$ETC/gateway.env.previous"
-  [ -z "$dropped" ] || echo "not in the new gateway.env (pass each with --env KEY=VALUE to keep it): ${dropped% }; the old file is $ETC/gateway.env.previous"
+  [ -z "$dropped" ] || echo "not in the new gateway.env: ${dropped% }; the old file is $ETC/gateway.env.previous"
 fi
 mv "$ETC/gateway.env.new" "$ETC/gateway.env"
 
@@ -750,57 +918,72 @@ if [ "${#APPROVERS[@]}" -gt 0 ]; then
 fi
 
 say "starting"
-# A service that never gets ready fails the install, after what it logged.
+# A service that never gets ready fails the install, after what it logged and
+# after the others have been started too: it ends with every unit's state.
+FAILED=()
 not_ready(){
   systemctl --no-pager --lines=20 status "$1.service" || true
-  die "$1 did not get ready: $2 (journalctl -u $1)"
+  echo "install_service_accounts: $1 did not get ready: $2 (journalctl -u $1)" >&2
+  FAILED+=("$1")
 }
-systemctl enable --now gas-broker.service
+failed(){ case " ${FAILED[*]-} " in *" $1 "*) return 0 ;; esac; return 1; }
+wait_for(){ # UNIT TRIES TEST...: TEST passes within TRIES x 0.2 s, while UNIT runs
+  local unit="$1" tries="$2"; shift 2
+  for _ in $(seq 1 "$tries"); do
+    "$@" && return 0
+    systemctl is-active --quiet "$unit.service" || break
+    sleep 0.2
+  done
+  "$@"
+}
+units_state(){
+  local u
+  for u in "${UNIT_LIST[@]}"; do printf '  %-13s %s\n' "$u" "$(systemctl is-active "$u.service" 2>/dev/null || true)"; done
+}
+systemctl enable --now gas-broker.service || true
 # The broker serves once the ledger is checked against its log and the witness.
-for _ in $(seq 1 150); do
-  [ -S /run/gas-broker/gateway.sock ] && break
-  systemctl is-active --quiet gas-broker.service || break
-  sleep 0.2
-done
-[ -S /run/gas-broker/gateway.sock ] || not_ready gas-broker "no /run/gas-broker/gateway.sock"
-systemctl enable --now gas-sandbox.service
+wait_for gas-broker 150 test -S /run/gas-broker/gateway.sock \
+  || not_ready gas-broker "no /run/gas-broker/gateway.sock"
+systemctl enable --now gas-sandbox.service || true
 # The helper binds its socket after it has built the snapshot template, which
 # takes 20 to 30 s on a nested-KVM host: up to two minutes while it runs.
-for _ in $(seq 1 600); do
-  [ -S /run/gas-sandbox/helper.sock ] && break
-  systemctl is-active --quiet gas-sandbox.service || break
-  sleep 0.2
-done
-[ -S /run/gas-sandbox/helper.sock ] || not_ready gas-sandbox "no /run/gas-sandbox/helper.sock"
+wait_for gas-sandbox 600 test -S /run/gas-sandbox/helper.sock \
+  || not_ready gas-sandbox "no /run/gas-sandbox/helper.sock"
 if [ "$NO_DC" = 0 ]; then
-  systemctl enable --now gas-policy.service
+  systemctl enable --now gas-policy.service || true
   wait_http "http://127.0.0.1:$DC_API_PORT/health" 100 "systemctl is-active --quiet gas-policy.service" \
     || not_ready gas-policy "nothing answers on http://127.0.0.1:$DC_API_PORT/health"
 fi
 if [ "$PROXY" = 1 ]; then
-  systemctl enable --now gas-cred.service
+  systemctl enable --now gas-cred.service || true
   cred_ready(){ [ -S /run/gas-cred/ticket.sock ] && { [ "$PERSON" = 0 ] || [ -S /run/gas-cred/signin.sock ]; }; }
-  for _ in $(seq 1 75); do
-    cred_ready && break
-    systemctl is-active --quiet gas-cred.service || break
-    sleep 0.2
-  done
-  [ -S /run/gas-cred/ticket.sock ] || not_ready gas-cred "no /run/gas-cred/ticket.sock"
-  cred_ready || not_ready gas-cred "no /run/gas-cred/signin.sock"
+  if ! wait_for gas-cred 75 test -S /run/gas-cred/ticket.sock; then not_ready gas-cred "no /run/gas-cred/ticket.sock"
+  elif ! wait_for gas-cred 75 cred_ready; then not_ready gas-cred "no /run/gas-cred/signin.sock"; fi
 fi
-systemctl enable --now gas-gateway.service
-answered=0
-for _ in $(seq 1 150); do
-  curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" && { answered=1; break; }
-  systemctl is-active --quiet gas-gateway.service || break
-  sleep 0.2
-done
-[ "$answered" = 1 ] || not_ready gas-gateway "nothing answers on http://127.0.0.1:$GW_PORT/mcp"
+needs=()
+for u in gas-broker gas-sandbox gas-policy; do ! failed "$u" || needs+=("$u"); done
+if [ "${#needs[@]}" -gt 0 ]; then
+  systemctl enable gas-gateway.service
+  echo "install_service_accounts: gas-gateway not started: it requires ${needs[*]}" >&2
+  FAILED+=(gas-gateway)
+else
+  systemctl enable --now gas-gateway.service || true
+  wait_for gas-gateway 150 curl -s -m 1 -o /dev/null "http://127.0.0.1:$GW_PORT/mcp" \
+    || not_ready gas-gateway "nothing answers on http://127.0.0.1:$GW_PORT/mcp"
+fi
+if [ "${#FAILED[@]}" -gt 0 ]; then
+  echo
+  echo "services:"
+  units_state
+  die "not ready: ${FAILED[*]}. The files are in place (the old gateway.env is $ETC/gateway.env.previous); fix what the log above names, then run this again with --upgrade"
+fi
 systemctl --no-pager --lines=8 status gas-gateway.service || true
 
 cat <<EOF
 
-GAS runs as protected services (GAS_LAYOUT=system).
+GAS runs as protected services (GAS_LAYOUT=system), $([ "$MODE" = upgrade ] && echo "upgraded from $OLD_REF to $NEW_REF" || echo "installed from $NEW_REF").
+$(units_state)
+  settings    kept: ${kept_keys:-none}$([ "${#NEW_ENV[@]}" -eq 0 ] || echo "; set by --env: $(keys_of "${NEW_ENV[@]}")")
   gateway     http://127.0.0.1:$GW_PORT    logs: journalctl -u gas-gateway -f
   ledger      $BROKER/audit.db, written by gas-broker alone    logs: journalctl -u gas-broker -f
   harness     host: Claude Code runs as $DESK_USER on this machine, its tool calls in the session microVM (HARNESS_IN_VM=0)
@@ -818,7 +1001,12 @@ fi)
               (group gas-session: log in again first; the gateway runs nothing until then,
               and the session is the account the kernel names; --new-work for new work
               or --resume <root> for one of $DESK_USER's while the ledger holds live work)
-  /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it)
+  /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it); model
+              calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
+              with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
+              call gets 403 session_not_started until the session is started, above)
+  upgrade     from a newer checkout: ./install.sh, then
+              sudo NODE="\$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
   check it    as $DESK_USER: GAS_PORT=$GW_PORT bash $OPT/stack/platforms/halo/probe_service_accounts.sh

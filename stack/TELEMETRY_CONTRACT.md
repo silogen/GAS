@@ -1015,7 +1015,7 @@ What happened **after** admission.
 | `stale_epoch` | G2 fencing: last-granted `expected_epoch` ≠ this node's ledger epoch. Parent revoke is `lease_revoked`, not this. |
 | `cross_lease_state` | Gateway-mediated undeclared share (audience outside the writer's lease cone). Landlock making a path unopenable is **not** this — that stays `allow` + `command_error` / `sandbox_error`. |
 | `egress_refused` | Git-push hop not eligible (parse, audience, WriteCapable, dest, approver, named export). AXIS never ran. `AXIS_APPROVER` is **not** grant approval. |
-| `publish_mismatch` | Grant path: argv dest, frozen manifest, writer vs Publish lease, or SHA does not match. Durable; never a silent deny. |
+| `publish_mismatch` | Grant path: argv dest, frozen manifest, writer vs Publish lease, or SHA does not match. Durable; never a silent deny. The row's `publish_mismatch` names the check: `argv_dest`, `multi_writer` (exports from more than one lease since the last push that landed on this repo), `bad_manifest`, `writer_is_publisher`, `frozen_changed`, `grant_mismatch` or `dest_not_file`; see [`publish_mismatch`](#publish_mismatch-git-push). |
 | `publish_content` | The publish scan found what looks like a credential or a secret file in the bytes to be published: at export, nothing is frozen and no export row is written; at `git push`, no fetch, no grant, no push. `publish_scan` says where. `admission.decision=refuse`. AXIS never ran. |
 | `export_escape` | Pack walk would have left the lease (`..`, absolute, mount `EXDEV`). AXIS never ran. |
 | `export_symlink` | Freeze: a named export path is a symlink or crosses a recorded pack skip. The packer skips links and does not fail the archive. AXIS never ran. |
@@ -1112,6 +1112,25 @@ The publish commit names the ledger rows behind it in trailers:
 `GAS-Command` (the grant's `command_id`), `GAS-Publish-Lease`,
 `GAS-Writer-Lease` and `GAS-Campaign`.
 
+A `git push` grant (`publish_grants`) records `named_approver`: the approver
+who released the publishing lease, or `GATEWAY_APPROVER` in dev (production
+removes it). `AXIS_APPROVER` is not it.
+
+### `publish_mismatch` (git push)
+
+Set only on a `git push` refused with `block_reason=publish_mismatch`, and
+names the check that refused it.
+
+| Value | Meaning |
+|-------|---------|
+| `argv_dest` | The push names another remote or ref than the catalog destination. |
+| `multi_writer` | Exports from more than one lease that no push landed on this repo has carried. |
+| `bad_manifest` | The ledger's export record is unreadable. |
+| `writer_is_publisher` | The exporting lease is the one pushing. |
+| `frozen_changed` | The frozen copy no longer matches its export record. |
+| `grant_mismatch` | The recorded grant does not match the push. |
+| `dest_not_file` | The destination branch has a symbolic link or a submodule at, or above, an exported path; a push writes only regular files. |
+
 ### `harness`
 
 | Field | Type | Description |
@@ -1207,7 +1226,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.betas_removed` | string[] \| absent | `anthropic-beta` values not sent to the frontier (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): those for provider-side tools, and any not in `GAS_FRONTIER_BETAS` when it is set |
 | `request.headers_dropped` | string[] \| absent | Names (never values) of the harness's headers not sent upstream because they are not on the upstream's allow-list (`GAS_FORWARD_HEADERS`), lowercased, each once per session, at most 64 |
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
-| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered; `result.status` is 403, and every later model call in the session is refused too) |
+| `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; under `GAS_UNGOVERNED_TOOLS=strip\|strip-all\|refuse`, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered; `result.status` is 403, and every later model call in the session is refused too) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
 | `result.prompt_tokens` | integer \| null | input tokens |
