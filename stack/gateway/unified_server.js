@@ -95,7 +95,7 @@ import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } fro
 import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
-import { toolNaming } from "../shared/harness_profile.js";
+import { toolNaming, userText } from "../shared/harness_profile.js";
 import { sessionHarness } from "../shared/agent_id.js";
 import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
@@ -1196,7 +1196,7 @@ export function createUnifiedGateway({
     if (dcSession) await dcSession.turn();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(info.lastUserText || info.promptText, sessionEnv, { lineage: boundLineage() });
+    const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
     await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };

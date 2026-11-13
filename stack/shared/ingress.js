@@ -177,7 +177,8 @@ export function ingressConfig(env = {}, { production = false } = {}) {
 }
 
 // The functions below take a naming (shared/harness_profile.js toolNaming),
-// or an MCP server name for Claude Code's, with `own`.
+// or an MCP server name for Claude Code's, with `own`; and the shape of the
+// request (MESSAGE_SHAPES unless a wire brings its own).
 
 /** True for a tool the model may be offered: the gateway's own and the
  *  harness's bookkeeping. `own` is the set of names the gateway's /mcp lists
@@ -190,16 +191,16 @@ export function servedTool(name, naming = "axis", own = null) {
 
 /** Remove, in place, the MCP tools in a request's tool list that the gateway
  *  does not serve (another server's, or one in its form that `own` does not
- *  list), in Anthropic and OpenAI shapes. Outside servers reach the model only
- *  as the gateway's own tools (gateway/outside_mcp.js). Returns the names
- *  removed. */
-export function stripUngovernedTools(body, naming = "axis", own = null) {
-  if (!Array.isArray(body?.tools)) return [];
+ *  list). Outside servers reach the model only as the gateway's own tools
+ *  (gateway/outside_mcp.js). Returns the names removed. */
+export function stripUngovernedTools(body, naming = "axis", own = null, shape = MESSAGE_SHAPES) {
+  const tools = shape.tools(body);
+  if (!tools) return [];
   const nm = namingOf(naming, own);
-  const nameOf = (t) => String(t?.name ?? t?.function?.name ?? "");
-  const removed = body.tools.map(nameOf).filter((n) => nm.mcpLike(n) && !nm.served(n));
-  if (removed.length) body.tools = body.tools.filter((t) => !removed.includes(nameOf(t)));
-  return removed;
+  const ungoverned = (t) => nm.mcpLike(shape.toolName(t), shape.toolNamespace(t)) && !nm.served(shape.toolName(t), shape.toolNamespace(t));
+  const removed = tools.filter(ungoverned);
+  if (removed.length) shape.setTools(body, tools.filter((t) => !removed.includes(t)));
+  return removed.map(shape.toolName);
 }
 
 // What makes the provider act for the client instead of answering it: connect
@@ -208,14 +209,15 @@ export function stripUngovernedTools(body, naming = "axis", own = null) {
 const SERVER_SIDE_FIELDS = ["mcp_servers", "container", "web_search_options"];
 const PLAIN_TOOL_TYPES = new Set([undefined, "custom", "function"]);
 
-export function stripServerSide(body) {
+export function stripServerSide(body, shape = MESSAGE_SHAPES) {
   if (!body || typeof body !== "object") return [];
-  const removed = SERVER_SIDE_FIELDS.filter((field) => body[field] !== undefined);
+  const removed = shape.serverSideFields.filter((field) => body[field] !== undefined);
   for (const field of removed) delete body[field];
-  if (Array.isArray(body.tools)) {
-    const server = body.tools.filter((t) => t && typeof t === "object" && !PLAIN_TOOL_TYPES.has(t.type));
+  const tools = shape.tools(body);
+  if (tools) {
+    const server = tools.filter(shape.isServerTool);
     if (server.length) {
-      body.tools = body.tools.filter((t) => !server.includes(t));
+      shape.setTools(body, tools.filter((t) => !server.includes(t)));
       removed.push(...server.map((t) => String(t.type)));
     }
   }
@@ -229,20 +231,20 @@ export function stripServerSide(body) {
 const providerDefined = (t) => typeof t?.type === "string" && t.type !== "custom" && t.type !== "function";
 
 /** Remove, in place, every tool in a request's tool list the gateway does not
- *  serve, in Anthropic and OpenAI shapes: another MCP server's tools, the
- *  harness's own tools other than its bookkeeping, and every provider-defined
- *  tool (GAS_UNGOVERNED_TOOLS=strip-all|refuse). Returns the names removed. */
-export function offerOnlyServedTools(body, naming = "axis", own = null) {
-  if (!Array.isArray(body?.tools)) return [];
+ *  serve: another MCP server's tools, the harness's own tools other than its
+ *  bookkeeping, and every provider-defined tool
+ *  (GAS_UNGOVERNED_TOOLS=strip-all|refuse). Returns the names removed. */
+export function offerOnlyServedTools(body, naming = "axis", own = null, shape = MESSAGE_SHAPES) {
+  const tools = shape.tools(body);
+  if (!tools) return [];
   const nm = namingOf(naming, own);
-  const nameOf = (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? "");
   const kept = [];
   const removed = [];
-  for (const t of body.tools) {
-    if (!providerDefined(t) && nm.served(nameOf(t))) kept.push(t);
-    else removed.push(nameOf(t));
+  for (const t of tools) {
+    if (!shape.isProviderTool(t) && nm.served(shape.toolLabel(t), shape.toolNamespace(t))) kept.push(t);
+    else removed.push(shape.toolLabel(t));
   }
-  if (removed.length) body.tools = kept;
+  if (removed.length) shape.setTools(body, kept);
   return removed;
 }
 
@@ -252,9 +254,9 @@ export const PROVIDER_ACTION_FIELDS = Object.freeze(["mcp_servers", "container"]
 
 /** Remove, in place, the fields that make the provider act for the harness.
  *  Returns their names. */
-export function stripProviderFields(body) {
+export function stripProviderFields(body, shape = MESSAGE_SHAPES) {
   if (!body || typeof body !== "object") return [];
-  const removed = PROVIDER_ACTION_FIELDS.filter((f) => Object.hasOwn(body, f));
+  const removed = shape.providerFields.filter((f) => Object.hasOwn(body, f));
   for (const f of removed) delete body[f];
   return removed;
 }
@@ -283,17 +285,29 @@ export function governBetas(header, allowed = null) {
  *  tool the gateway does not serve, or anything the provider ran itself
  *  (server_tool_use, mcp_tool_use). The D0 check, per request: such a call
  *  means a tool other than the governed ones is open. */
-export function ungovernedToolUses(body, naming = "axis", own = null) {
+export function ungovernedToolUses(body, naming = "axis", own = null, shape = MESSAGE_SHAPES) {
   const nm = namingOf(naming, own);
+  return shape
+    .toolUses(body)
+    .filter((u) => u.provider || !nm.served(u.name, u.namespace))
+    .map(({ id, name }) => ({ id, name }));
+}
+
+/** Every call in a request's history, in order: assistant `tool_use` blocks
+ *  and the provider's own calls (`server_tool_use`, `mcp_tool_use`, which the
+ *  provider ran), then OpenAI chat `tool_calls`. */
+function messageToolUses(body) {
   const out = [];
   for (const m of Array.isArray(body?.messages) ? body.messages : []) {
     if (m?.role !== "assistant") continue;
     for (const b of Array.isArray(m.content) ? m.content : []) {
-      if (b?.type === "tool_use" && !nm.served(b.name)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
-      if (b?.type === "server_tool_use" || b?.type === "mcp_tool_use") out.push({ id: b.id ?? null, name: String(b.name ?? b.type) });
+      if (b?.type === "tool_use") out.push({ id: b.id ?? null, name: String(b.name ?? ""), namespace: null, provider: false });
+      if (b?.type === "server_tool_use" || b?.type === "mcp_tool_use") {
+        out.push({ id: b.id ?? null, name: String(b.name ?? b.type), namespace: null, provider: true });
+      }
     }
     for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
-      if (!nm.served(c?.function?.name)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
+      out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? ""), namespace: null, provider: false });
     }
   }
   return out;
@@ -487,18 +501,41 @@ export function withheldNotice({ digest, consult = null }) {
 }
 
 /** Replace, in place, every result `noticeFor` returns a notice for. Returns how many. */
-export function withholdResults(body, results, noticeFor) {
+export function withholdResults(body, results, noticeFor, shape = MESSAGE_SHAPES) {
   let replaced = 0;
   for (const r of results) {
     const notice = noticeFor(r);
     if (!notice) continue;
-    const m = body.messages[r.ref.message];
-    if (r.ref.block === null) m.content = notice;
-    else m.content[r.ref.block] = { ...m.content[r.ref.block], content: notice };
+    shape.replaceResult(body, r.ref, notice);
     replaced += 1;
   }
   return replaced;
 }
+
+/** Where a request keeps what the gateway governs, in the two shapes it has
+ *  read since before wires (gateway/inference_plane/wires.js): Anthropic
+ *  Messages and OpenAI Chat, either one on either path. A wire with another
+ *  shape brings its own object with these members. */
+export const MESSAGE_SHAPES = Object.freeze({
+  providerFields: PROVIDER_ACTION_FIELDS,
+  serverSideFields: SERVER_SIDE_FIELDS,
+  tools: (body) => (Array.isArray(body?.tools) ? body.tools : null),
+  setTools: (body, tools) => {
+    body.tools = tools;
+  },
+  toolName: (t) => String(t?.name ?? t?.function?.name ?? ""),
+  toolLabel: (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? ""),
+  toolNamespace: () => null,
+  isProviderTool: providerDefined,
+  isServerTool: (t) => Boolean(t) && typeof t === "object" && !PLAIN_TOOL_TYPES.has(t.type),
+  toolUses: messageToolUses,
+  toolResults,
+  replaceResult: (body, ref, notice) => {
+    const m = body.messages[ref.message];
+    if (ref.block === null) m.content = notice;
+    else m.content[ref.block] = { ...m.content[ref.block], content: notice };
+  },
+});
 
 const WITHIN_TAINT_CAP = new Set(["ReadOnly", "ExecuteLocal"]);
 

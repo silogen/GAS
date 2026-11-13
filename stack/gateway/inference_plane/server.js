@@ -47,16 +47,9 @@ import {
   buildLlmIngressClassified,
   buildTurnClassified,
 } from "./sqlite_events.js";
-import {
-  extractRequest,
-  extractResponseJson,
-  firstMessageText,
-  historyOf,
-  isCompactionRequest,
-  isNewUserTurn,
-  parseAnthropicSSE,
-} from "./anthropic.js";
+import { extractResponseJson, parseAnthropicSSE } from "./anthropic.js";
 import { anthropicToOpenAI, openAIToAnthropic, openAISSEtoAnthropic } from "./translate.js";
+import { WIRE_PATHS, wireFor } from "./wires.js";
 import { classifyTurn } from "./turn_classify.js";
 import { applyUpstreamTimeout } from "./upstream_timeout.js";
 import { createIngressScreen } from "./ingress_screen.js";
@@ -240,8 +233,6 @@ export function createInferenceProxy({
       })
     : null;
 
-  const MESSAGE_PATHS = ["/v1/messages", "/v1/chat/completions"];
-  const isMessageEndpoint = (url) => MESSAGE_PATHS.some((p) => url.split("?")[0].endsWith(p));
   const isCountTokens = (req, url) => req.method === "POST" && url.split("?")[0].endsWith("/v1/messages/count_tokens");
   const isRootCheck = (req, url) => (req.method === "GET" || req.method === "HEAD") && url.split("?")[0] === "/";
   const isRead = (req) => req.method === "GET" || req.method === "HEAD";
@@ -325,12 +316,12 @@ export function createInferenceProxy({
   // (a /clear, then a prompt) opens one as before.
   let compactionAsked = false;
   let lastHistory = null;
-  function compactionStep(body) {
-    const history = historyOf(body);
+  function compactionStep(body, wire) {
+    const history = wire.history(body);
     const before = lastHistory;
     const asked = compactionAsked;
     lastHistory = history;
-    compactionAsked = isCompactionRequest(body, ingressCfg.harness.compactionMarker);
+    compactionAsked = wire.isCompaction(body, ingressCfg.harness.compactionMarker);
     if (compactionAsked) return { phase: "requested", messages: history.messages };
     const replaced = Boolean(before) && (history.messages < before.messages || history.head !== before.head);
     if (asked && replaced && history.lastUser === 0) {
@@ -342,9 +333,9 @@ export function createInferenceProxy({
   async function handle(req, res) {
     const bodyBuf = await readBody(req).catch(() => Buffer.alloc(0));
     const url = req.url || "/";
-    const audited = req.method === "POST" && isMessageEndpoint(url);
+    const wire = req.method === "POST" ? wireFor(url) : null;
 
-    if (!audited) {
+    if (!wire) {
       // Claude Code checks the base URL's root before its first message and
       // does not start on a refusal: the gateway answers it, Lemonade never sees it.
       if (harnessInVm && isRootCheck(req, url)) {
@@ -360,7 +351,7 @@ export function createInferenceProxy({
         await refuseOffChannel(
           res,
           url,
-          `GAS governs model calls on ${MESSAGE_PATHS.join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded`,
+          `GAS governs model calls on ${WIRE_PATHS.join(" and ")} only; ${req.method} ${url.split("?")[0]} is not forwarded`,
         );
         return;
       }
@@ -378,13 +369,13 @@ export function createInferenceProxy({
     let reqBody = null;
     try {
       reqBody = JSON.parse(bodyBuf.toString("utf8") || "{}");
-      reqInfo = extractRequest(reqBody);
+      reqInfo = wire.read(reqBody);
     } catch {
       /* non-JSON body: forward anyway, telemetry stays coarse */
     }
 
-    const compaction = reqBody ? compactionStep(reqBody) : null;
-    const newTurn = Boolean(reqBody && isNewUserTurn(reqBody)) && !compaction;
+    const compaction = reqBody ? compactionStep(reqBody, wire) : null;
+    const newTurn = Boolean(reqBody && wire.isNewTurn(reqBody)) && !compaction;
     const trace = newTurn ? traceState.startTurn() : traceState.ensure();
     if (newTurn && typeof onNewTurn === "function") {
       try {
@@ -409,19 +400,19 @@ export function createInferenceProxy({
         ? toolNaming({ profile: ingressCfg.harness, server: ingressCfg.mcpServerName, own: ownToolSet() })
         : null;
     if (reqBody && ingressCfg.stripAll) {
-      toolsRemoved = offerOnlyServedTools(reqBody, naming);
-      fieldsRemoved = stripProviderFields(reqBody);
+      toolsRemoved = offerOnlyServedTools(reqBody, naming, null, wire.shape);
+      fieldsRemoved = stripProviderFields(reqBody, wire.shape);
     } else if (reqBody && ingressCfg.stripUngoverned) {
-      toolsRemoved = stripUngovernedTools(reqBody, naming);
+      toolsRemoved = stripUngovernedTools(reqBody, naming, null, wire.shape);
     }
-    const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
+    const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody, wire.shape) : [];
     if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
 
     // A call in the history to a tool the model was not offered means a tool
     // other than the governed ones is open: D0 has failed, mid-job.
     const ungovernedUses = [];
     if (reqBody && ingressCfg.stripAll) {
-      for (const use of ungovernedToolUses(reqBody, naming)) {
+      for (const use of ungovernedToolUses(reqBody, naming, null, wire.shape)) {
         const key = use.id || `name:${use.name}`;
         if (ungovernedSeen.has(key)) continue;
         ungovernedSeen.add(key);
@@ -460,7 +451,7 @@ export function createInferenceProxy({
     // request here.
     if (ingress && reqBody) {
       try {
-        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq });
+        const screened = await ingress.screen(reqBody, { identity, trace, lineage: requestLineage(), requestSeq: seq, shape: wire.shape });
         if (screened.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
       } catch (e) {
         console.error("[lemon-proxy] ingress screen failed:", e.message || e);
@@ -474,7 +465,7 @@ export function createInferenceProxy({
     // a prompt used to read it.
     if (compaction) {
       if (compaction.phase === "continued") {
-        const text = firstMessageText(reqBody);
+        const text = wire.firstText(reqBody);
         compaction.summary = { digest: ingressDigest(text), chars: text.length };
         if (ingress) {
           try {
