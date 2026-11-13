@@ -57,6 +57,104 @@ cred_env
   return { broker: envOf(broker), gateway: envOf(gateway), gatewayText: gateway, cred: envOf(credential) };
 }
 
+/** service_env.sh's functions in bash, with the installer's settings. */
+function sh(body) {
+  const r = spawnSync(
+    "bash",
+    [
+      "-c",
+      `
+set -euo pipefail
+. ${q(SERVICE_ENV)}
+uid_of(){ echo 990; }
+gid_of(){ echo 961; }
+PROFILE=production DESK_USER=test OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas BROKER=/var/lib/gas-broker AUDIT=/var/lib/gas-audit
+TPM_HANDLE=0x81010021 WITNESS_URL=https://witness.example:13470 GW_PORT=13400 NO_DC=0 DC_API_PORT=18970 CRED=0 CRED_PORT=13410 PERSON=0
+APPROVERS=() EXTRA_ENV=()
+${body}
+`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+
+/** kept_env on a gateway.env with this text. */
+function kept(text) {
+  const dir = mkdtempSync(join(tmpdir(), "service-env-kept-"));
+  try {
+    const file = join(dir, "gateway.env");
+    writeFileSync(file, text);
+    return sh(`kept_env ${q(file)}`).split("\n").filter(Boolean);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("installer_keys: every key gateway_env writes itself, in any configuration, and no operator's", { skip }, () => {
+  const keys = sh("installer_keys").split("\n").filter(Boolean);
+  for (const k of ["GAS_LAYOUT", "GAS_PROFILE", "AXIS_USER", "GATEWAY_PORT", "DEFENSECLAW_URL", "DEFENSECLAW_CONSULT", "GAS_POLICY_ENGINES", "APPROVER_GATEWAY_SOCKET", "AXIS_CATALOG", "GAS_MCP_SERVERS", "GATEWAY_CREDENTIAL_PROXY", "GAS_SIGNIN_SOCK", "HARNESS_IN_VM"]) {
+    assert.ok(keys.includes(k), k);
+  }
+  for (const k of ["FRONTIER_AUTH_KEY", "FRONTIER_UPSTREAM", "AXIS_SELECTOR_MODEL", "GAS_HARNESS_TOOLS", "AXIS_POLICY"]) {
+    assert.ok(!keys.includes(k), k);
+  }
+});
+
+test("a re-run keeps the --env settings and the lines added by hand, and only those", { skip }, () => {
+  const { gatewayText } = generated({ extra: ["AXIS_SELECTOR_MODEL=Qwen3", "DEFENSECLAW_CONSULT=observe"] });
+  const lines = gatewayText.split("\n");
+  // A hand edit of one of the installer's own lines, above the mark, is not kept.
+  const edited = lines.map((l) => (l.startsWith("GATEWAY_BIND=") ? "GATEWAY_BIND=0.0.0.0" : l));
+  // FRONTIER_UPSTREAM added above the mark, FRONTIER_AUTH_KEY appended.
+  edited.splice(2, 0, "FRONTIER_UPSTREAM=https://api.anthropic.com");
+  const text = `${edited.join("\n").trimEnd()}\nFRONTIER_AUTH_KEY=sk-secret\nFRONTIER_AUTH_KEY=sk-newer\n`;
+  // One line per key, in the order the keys first appear, with the last value.
+  assert.deepEqual(kept(text), [
+    "FRONTIER_UPSTREAM=https://api.anthropic.com",
+    "DEFENSECLAW_CONSULT=observe",
+    "AXIS_SELECTOR_MODEL=Qwen3",
+    "FRONTIER_AUTH_KEY=sk-newer",
+  ]);
+});
+
+test("a --harness host install's HARNESS_IN_VM is the installer's, not a kept setting", { skip }, () => {
+  const { gatewayText } = generated({ harness: "host", extra: ["AXIS_SELECTOR_MODEL=Qwen3"] });
+  assert.match(gatewayText, /^HARNESS_IN_VM=0$/m);
+  assert.deepEqual(kept(gatewayText), ["AXIS_SELECTOR_MODEL=Qwen3"]);
+});
+
+test("a gateway.env from before the mark: its --env lines follow the installer's, so a key written twice keeps its last line", { skip }, () => {
+  const { gatewayText } = generated({ extra: ["AXIS_SELECTOR_MODEL=Qwen3", "GATEWAY_BIND=0.0.0.0", 'GAS_MCP_SERVERS=[{"name":"x","command":"y"}]'] });
+  const legacy = gatewayText
+    .split("\n")
+    .filter((l) => !l.startsWith("# Kept across re-runs"))
+    .join("\n");
+  assert.ok(!legacy.includes("Kept across"), "the old format has no mark");
+  assert.deepEqual(kept(`${legacy}FRONTIER_AUTH_KEY=sk\n`), [
+    "GATEWAY_BIND=0.0.0.0",
+    "AXIS_SELECTOR_MODEL=Qwen3",
+    'GAS_MCP_SERVERS=[{"name":"x","command":"y"}]',
+    "FRONTIER_AUTH_KEY=sk",
+  ]);
+  // The list the installer kept in /etc/gas was --mcp-servers, not --env.
+  const installed = generated({ servers: "/etc/gas/mcp-servers.json", extra: ["AXIS_SELECTOR_MODEL=Qwen3"] }).gatewayText
+    .split("\n")
+    .filter((l) => !l.startsWith("# Kept across re-runs"))
+    .join("\n");
+  assert.deepEqual(kept(installed), ["AXIS_SELECTOR_MODEL=Qwen3"]);
+});
+
+test("a second re-run changes nothing: it writes the same settings and keeps the same lines", { skip }, () => {
+  const first = generated({ extra: ["AXIS_SELECTOR_MODEL=Qwen3", "DEFENSECLAW_CONSULT=observe"] }).gatewayText;
+  const withHand = `${first}FRONTIER_AUTH_KEY=sk\n`;
+  const keep1 = kept(withHand);
+  const second = generated({ extra: keep1 }).gatewayText;
+  assert.deepEqual(envOf(second), envOf(withHand));
+  assert.deepEqual(kept(second), keep1);
+});
+
 test("a person server: the gateway and the credential proxy read one list; the proxy runs without an App, with its store and sign-in socket", { skip }, () => {
   const personOnly = generated({ person: 1, servers: "/etc/gas/mcp-servers.json" });
   assert.equal(personOnly.gateway.GAS_MCP_SERVERS, "/etc/gas/mcp-servers.json");

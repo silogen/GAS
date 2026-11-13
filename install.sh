@@ -22,6 +22,11 @@
 # Dotfiles are not touched: use `source stack/platforms/halo/env.sh` in each
 # shell. Versions are pinned in stack/platforms/halo/versions.env. Re-running
 # is safe and only redoes what is missing or out of date.
+#
+# On a desk where the protected services run (install_service_accounts.sh),
+# this is the first half of an upgrade: it says so, updates the toolchain in
+# your home without touching the services, and names the second half,
+# install_service_accounts.sh --upgrade. --check lists the services too.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,13 +42,21 @@ for a in "$@"; do
     --no-service) want_svc=0 ;;
     --core) want_router=0 want_dc=0 want_vm=0 want_svc=0 ;;
     --check) check_only=1 ;;
-    -h|--help) sed -n '6,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '6,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
   esac
 done
 
 say(){ printf '\n\033[1;35m[install]\033[0m %s\n' "$*"; }
 row(){ printf '  %-14s %-8s %s\n' "$1" "$2" "$3"; }
+
+# The protected services, if install_service_accounts.sh installed them.
+SERVICE_UNITS="gas-broker gas-sandbox gas-policy gas-cred gas-gateway gas-approver"
+services_installed(){ [ -f /etc/systemd/system/gas-gateway.service ]; }
+service_active(){ systemctl is-active --quiet "$1.service" 2>/dev/null; }
+HEAD_REF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo "a tree outside git")"
+OPT_REF="$(cat /opt/gas/.gas-ref 2>/dev/null || echo "a commit it did not record")"
+UPGRADE_CMD="sudo NODE=\"\$(command -v node)\" bash stack/platforms/halo/install_service_accounts.sh --upgrade"
 
 check(){
   set +e
@@ -102,6 +115,17 @@ check(){
   else row microvm -- "not installed"; fi
   if bash "$HALO_DIR/install_service.sh" --check >/dev/null 2>&1; then row service ok "gas-device-sampler (systemctl --user)"
   else row service -- "not running"; fi
+
+  echo; echo "Protected services (install_service_accounts.sh)"
+  if services_installed; then
+    for u in $SERVICE_UNITS; do
+      [ -f "/etc/systemd/system/$u.service" ] || continue
+      v="$(systemctl is-active "$u.service" 2>/dev/null)"
+      [ "$v" = active ] && row "$u" ok "active" || row "$u" "${v:-unknown}" "journalctl -u $u"
+    done
+    if [ "${OPT_REF%% *}" = "$HEAD_REF" ]; then row /opt/gas ok "$OPT_REF, this checkout"
+    else row /opt/gas differs "$OPT_REF; this checkout is $HEAD_REF: $UPGRADE_CMD"; fi
+  else row services -- "not installed"; fi
   echo
   set -e
   return "$core_ok"
@@ -120,6 +144,16 @@ if [ "${#missing[@]}" -gt 0 ]; then
   exit 2
 fi
 curl -sfI -m 10 https://github.com >/dev/null || { echo "FATAL: no outbound HTTPS to github.com" >&2; exit 2; }
+
+if services_installed; then
+  running=""
+  for u in $SERVICE_UNITS; do service_active "$u" && running="$running $u"; done
+  say "upgrade: the protected services are installed (/opt/gas at $OPT_REF, this checkout at $HEAD_REF; running:${running:- none})"
+  echo "  This updates the toolchain in your home and leaves the services alone; their"
+  echo "  smoke tests run beside them. Then:  $UPGRADE_CMD"
+else
+  say "fresh install (no protected services on this desk)"
+fi
 
 # --- Node via nvm ---------------------------------------------------------------
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
@@ -145,7 +179,8 @@ fi
 say "claude $(claude --version)"
 
 # --- Go, Rust, AXIS, npm deps, unit tests, AXIS smoke ---------------------------
-( cd "$ROOT/stack" && bash "$HALO_DIR/setup.sh" )
+( cd "$ROOT/stack" && bash "$HALO_DIR/setup.sh" ) \
+  || { echo "FATAL: setup.sh (Go, Rust, AXIS, npm deps, unit tests, AXIS smoke) failed; see above" >&2; exit 1; }
 
 # --- optional components --------------------------------------------------------
 skipped=() failed=()
@@ -181,5 +216,10 @@ check || { echo "Core is incomplete; see above." >&2; exit 1; }
 for s in "${skipped[@]}"; do echo "skipped $s"; done
 for f in "${failed[@]}"; do echo "FAILED  $f" >&2; done
 echo "Next, in each new shell:  source stack/platforms/halo/env.sh"
-echo "Then see README.md, \"Run it\"."
+if services_installed && [ "${OPT_REF%% *}" != "$HEAD_REF" ]; then
+  echo "The protected services still run $OPT_REF. To upgrade them to $HEAD_REF (it prints its plan first; --dry-run stops there):"
+  echo "  $UPGRADE_CMD"
+else
+  echo "Then see README.md, \"Run it\"."
+fi
 [ "${#failed[@]}" = 0 ]

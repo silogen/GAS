@@ -71,8 +71,18 @@ EOF
 
 RUST_LOG="${RUST_LOG:-info}" "$BIN/sandbox-helper" --config "$work/helper.json" &
 helper_pid=$!
-for _ in $(seq 1 100); do [ -S "$work/helper.sock" ] && break; sleep 0.1; done
-[ -S "$work/helper.sock" ] || { echo "helper did not start" >&2; exit 1; }
+# The helper binds its socket after it has built the snapshot template: 20 to
+# 30 s on a nested-KVM host, longer beside an installed gas-sandbox.
+for _ in $(seq 1 "${HELPER_START_TRIES:-1200}"); do
+  [ -S "$work/helper.sock" ] && break
+  kill -0 "$helper_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ ! -S "$work/helper.sock" ]; then
+  if kill -0 "$helper_pid" 2>/dev/null; then echo "helper did not bind $work/helper.sock in $(( ${HELPER_START_TRIES:-1200} / 10 )) s" >&2
+  else echo "helper exited before it bound its socket (its log is above)" >&2; fi
+  exit 1
+fi
 
 if ! node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --workspace "$work/src/project"; then
   echo "--- guest console (last failed boot) ---" >&2
