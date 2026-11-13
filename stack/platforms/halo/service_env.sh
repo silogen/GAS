@@ -135,6 +135,7 @@ installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
     EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host
+    AUTHORITY_MANIFEST=manifest AUTHORITY_ANCHORS=anchors
     for NO_DC in 0 1; do gateway_env catalog token servers; done
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }
