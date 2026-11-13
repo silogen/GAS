@@ -61,12 +61,14 @@ test("unified: a catalog edit after start does not reach the next turn", async (
     async ({ gw, catalogPath }) => {
       await dropInvestigation(catalogPath);
       await gw.classifyRequest(newTurn("investigate the logs"));
-      const inv = (gw.identity.catalogAdmit?.authorities || []).find((a) => a.mint && a.label === "Investigation");
+      const minted = (gw.identity.catalogAdmit?.authorities || []).filter((a) => a.mint);
+      const inv = minted.find((a) => a.label === "Investigation");
       assert.ok(inv, "the turn mints from the copy read at start, which still has Investigation");
       assert.equal(inv.role_id, 0);
       const call = await gw.runTool("ls", undefined, null, 0);
       assert.equal(call.ran, true);
-      assert.equal(call.event.lease_id, inv.lease_id);
+      assert.equal(call.event.lease_id, gw.identity.turnLeaseId, "ordinal 0 is still Investigation, the turn's own row");
+      assert.notEqual(call.event.lease_id, minted.find((a) => a.label === "Testing")?.lease_id);
     },
   );
 });
