@@ -291,7 +291,7 @@ test("tool_gating.env.sh: the native prompt comes flag by flag with no --system-
   const r = gating('axis_isolation_flags || exit 9; printf "%s\\n" "$AXIS_ALLOWED_TOOLS" "${AXIS_ISOLATION[@]}"', { GAS_HARNESS_TOOLS: "none", GAS_HARNESS_PROMPT: "native" });
   assert.equal(r.status, 0, r.stderr);
   const [allowed, ...flags] = r.stdout.split("\n").slice(0, -1);
-  assert.equal(allowed, "mcp__axis__run");
+  assert.equal(allowed, SERVED);
   assert.deepEqual(flags, ["--setting-sources", "", "--strict-mcp-config", "--tools", ""]);
 });
 
