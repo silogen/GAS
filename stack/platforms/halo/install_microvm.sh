@@ -31,6 +31,18 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 mkdir -p "$OUT"
 
+# The rootfs Containerfile names its base by short name (ubuntu:24.04). Docker
+# finds it on Docker Hub; podman only through a search registry, and stock
+# Ubuntu 24.04 configures none. Then these builds, and only they, get docker.io.
+if docker --version 2>/dev/null | grep -qi podman && [ -z "${CONTAINERS_REGISTRIES_CONF:-}" ] \
+  && ! grep -qsE '^[[:space:]]*unqualified-search-registries[[:space:]]*=[[:space:]]*\[[[:space:]]*"' \
+    /etc/containers/registries.conf /etc/containers/registries.conf.d/*.conf \
+    "$HOME/.config/containers/registries.conf" "$HOME/.config/containers/registries.conf.d/"*.conf; then
+  export CONTAINERS_REGISTRIES_CONF="$OUT/registries.conf"
+  printf 'unqualified-search-registries = ["docker.io"]\n' >"$CONTAINERS_REGISTRIES_CONF"
+  say "podman has no search registry: these builds look up short image names on docker.io ($CONTAINERS_REGISTRIES_CONF)"
+fi
+
 # fetch-firecracker.sh also writes a CI kernel without Landlock; keep only
 # the VMM from it.
 if [ "$("$OUT/firecracker" --version 2>/dev/null | head -1 | awk '{print $2}')" != "$FC_VERSION" ]; then
