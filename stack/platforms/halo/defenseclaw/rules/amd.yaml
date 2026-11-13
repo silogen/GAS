@@ -15,9 +15,11 @@
 version: 1
 category: amd-deskside
 rules:
-  # An interpreter only when it runs its input: bare (argv is just the
-  # program), or given `-` or /dev/stdin. admission-rules.yaml also allows
-  # flags before them (`python3 -u`); argv has no positions to say so here.
+  # An interpreter unless a flag gives it the program (`python3 -m json.tool`,
+  # `python3 -c …`, `perl -ne …`), so it reads the download as data. Rule
+  # expressions have no size() and nest two comprehensions at most, both
+  # taken here, so a script argument (`python3 parse.py`) cannot be told
+  # from none; admission-rules.yaml admits it.
   - id: AMD-EXEC-PIPE
     tool_call_only: true
     expression: >-
@@ -27,8 +29,10 @@ rules:
         f.commands.exists(c, c.id == x.from_command_id && c.argv_complete && c.program in ['curl', 'wget']) &&
         f.commands.exists(d, d.id == x.to_command_id && d.argv_complete &&
           (d.program in ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'] ||
-           (d.program in ['python', 'python3', 'perl', 'ruby', 'node'] &&
-            (d.argv.size() == 1 || '-' in d.argv || '/dev/stdin' in d.argv)))))
+           (d.program in ['python', 'python3'] && !('-c' in d.argv) && !('-m' in d.argv)) ||
+           (d.program in ['perl', 'ruby', 'node'] && !('-e' in d.argv) && !('-E' in d.argv) &&
+            !('-p' in d.argv) && !('-ne' in d.argv) && !('-pe' in d.argv) && !('-lne' in d.argv) &&
+            !('--eval' in d.argv) && !('--print' in d.argv)))))
     pattern: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
     title: "A download piped into a shell or interpreter"
     severity: CRITICAL
