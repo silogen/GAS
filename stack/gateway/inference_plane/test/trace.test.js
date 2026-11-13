@@ -117,3 +117,18 @@ test("last message from assistant is not a new user turn", () => {
     false,
   );
 });
+
+test("a system message after the user's (Claude Code's reminders) leaves the turn as it was", () => {
+  const reminder = { role: "system", content: [{ type: "text", text: "# Environment\nPrimary working directory: /w" }] };
+  assert.equal(isNewUserTurn({ messages: [{ role: "user", content: [{ type: "text", text: "fix the bug" }] }, reminder] }), true);
+  const continuation = {
+    messages: [
+      { role: "user", content: "fix the bug" },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "run", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+      reminder,
+    ],
+  };
+  assert.equal(isNewUserTurn(continuation), false);
+  assert.equal(isNewUserTurn({ messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }, reminder] }), false);
+});
