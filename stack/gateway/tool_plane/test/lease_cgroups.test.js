@@ -22,6 +22,7 @@ import {
   runInLeaseCgroup,
 } from "../lease_cgroups.js";
 import { HostLeaseCalls } from "../axis.js";
+import { inSandboxDir } from "../session_sandbox.js";
 import { leaseLimitsPath } from "../../../shared/lease_limits.js";
 import { tmpPath } from "../../../shared/state_namespace.js";
 import { digestFile } from "../../../shared/policy_digest.js";
@@ -380,4 +381,25 @@ test("leaseCgroupsForProcess: needed only where host AXIS runs calls under limit
     assert.equal(refused.cgroups, null);
     assert.match(refused.reason, /lease_limits_mismatch/);
     assert.equal(asked, 1);
+  }));
+
+test("a host call never starts on a lease whose latest files a session sandbox holds", () =>
+  withDir(async (root) => {
+    const stateRoot = join(root, "state");
+    mkdirSync(stateRoot, { recursive: true });
+    const calls = new HostLeaseCalls({ graceMs: 5 });
+    let ran = 0;
+    const call = () =>
+      runHostLeaseCall({ calls, leaseCgroups: null, leaseId: "L1", values: null, tmpdir: null, stateRoot, run: () => (ran++, { code: 0 }) });
+    mkdirSync(inSandboxDir(stateRoot), { recursive: true });
+    writeFileSync(join(inSandboxDir(stateRoot), "L1"), "{}\n");
+    const out = await call();
+    assert.equal(ran, 0, "AXIS never starts on the stale host copy");
+    assert.match(out.stderr, /sandbox_lost/);
+    assert.notEqual(out.code, 0);
+
+    // Once an operator removes the mark, the lease runs from the host's copy.
+    rmSync(join(inSandboxDir(stateRoot), "L1"));
+    assert.equal((await call()).code, 0);
+    assert.equal(ran, 1);
   }));

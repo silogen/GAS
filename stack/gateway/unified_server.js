@@ -1335,6 +1335,7 @@ export function createUnifiedGateway({
               host: () =>
                 runHostLeaseCall({
                   calls: hostCalls,
+                  stateRoot,
                   leaseCgroups,
                   leaseId: call.lineage.lease_id,
                   values: limits.values,

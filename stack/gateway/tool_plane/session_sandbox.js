@@ -97,8 +97,16 @@ export function inSandboxDir(stateRoot) {
   return `${resolve(stateRoot)}.in-sandbox`;
 }
 
+/** Whether `leaseId` holds an in-sandbox mark under `stateRoot`. */
+export function markedInSandbox(stateRoot, leaseId) {
+  const id = safeLeaseId(leaseId);
+  return Boolean(id) && existsSync(join(inSandboxDir(stateRoot), id));
+}
+
 /** Why a lease whose host copy is behind a lost sandbox does not run. */
 export const SANDBOX_LOST = "sandbox_lost";
+export const SANDBOX_LOST_TEXT =
+  "the sandbox that ran this lease is gone and its latest files never reached the host, so nothing ran";
 
 /** Names, sizes and mtimes under dir; "" when it does not exist. */
 export function treeFingerprint(dir) {
@@ -505,7 +513,7 @@ export class SessionSandboxExecutor {
     if (!this.leases.has(leaseId) && !this.unsynced.has(leaseId) && this.#held(leaseId)) {
       return refusedResult(
         SANDBOX_LOST,
-        "the sandbox that ran this lease is gone and its latest files never reached the host, so nothing ran",
+        SANDBOX_LOST_TEXT,
       );
     }
     let result;
@@ -839,8 +847,7 @@ export class SessionSandboxExecutor {
   }
 
   #held(leaseId) {
-    const id = safeLeaseId(leaseId);
-    return Boolean(id) && existsSync(join(inSandboxDir(this.stateRoot), id));
+    return markedInSandbox(this.stateRoot, leaseId);
   }
 
   /** `leaseId`'s directory came back, or the approver discarded it. */

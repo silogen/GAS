@@ -433,7 +433,7 @@ command runs changes.
   the VM wrote; an approver stop, which discards it, removes it too, and so
   does a first import that fails, before any command has run. It
   outlives the VM and the gateway: a lease still marked after its VM is gone
-  runs nothing (`sandbox_lost`) and seeds no later turn (`source_lost`; that
+  runs nothing (`sandbox_lost`), on host AXIS too, and seeds no later turn (`source_lost`; that
   turn's calls are blocked, `workspace_not_seeded`). Removing the mark lets
   the next turn continue from the host copy (or one recovered from the
   helper's `export_root`) only while the lease is still active, or was

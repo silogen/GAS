@@ -20,7 +20,7 @@ import { basename, join } from "node:path";
 import { policyDir } from "../../shared/envelope_policy.js";
 import { leaseLimitsRequired, loadLeaseLimits } from "../../shared/lease_limits.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
-import { hostAxisRuns, refusedResult } from "./session_sandbox.js";
+import { hostAxisRuns, markedInSandbox, refusedResult, SANDBOX_LOST, SANDBOX_LOST_TEXT } from "./session_sandbox.js";
 
 const CGROUP_ROOT = "/sys/fs/cgroup";
 const CONTROLLERS = ["cpu", "memory", "pids"];
@@ -269,9 +269,14 @@ export function runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) {
  * A lease's host AXIS call (runInLeaseCgroup) as one of `calls`
  * (HostLeaseCalls, axis.js), so the `.axis-tmp` a call cut short leaves goes
  * once no call of the lease runs and its cgroup, where it has one, is empty.
- * Refused (lease_ended), never run, when the lease ended while it waited.
+ * Refused (lease_ended), never run, when the lease ended while it waited,
+ * and (sandbox_lost) when a session sandbox under `stateRoot` holds the
+ * lease's latest files, which its host directory lacks.
  */
-export function runHostLeaseCall({ calls, leaseCgroups, leaseId, values, tmpdir, run }) {
+export function runHostLeaseCall({ calls, leaseCgroups, leaseId, values, tmpdir, run, stateRoot = null }) {
+  if (stateRoot && markedInSandbox(stateRoot, leaseId)) {
+    return Promise.resolve(refusedResult(SANDBOX_LOST, SANDBOX_LOST_TEXT));
+  }
   const idle = values && leaseCgroups ? () => leaseCgroups.idle(leaseId) : () => true;
   return calls.run({
     leaseId,
