@@ -244,6 +244,7 @@ export function createUnifiedGateway({
       digests: [...(inheritedTaint.digests ?? [])],
       evidence: [],
       cleared: null,
+      generation: 0,
       inherited_from: inheritedTaint.session ?? null,
     };
   }

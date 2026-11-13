@@ -1358,7 +1358,7 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | Field | Meaning |
 |-------|---------|
 | `tool_use_id`, `tool` | The call the result answers and the tool that produced it, from the request's own `tool_use` / `tool_calls` |
-| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, `mcp__axis__submit_plan`, `mcp__axis__ask_user`, `mcp__axis__permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
+| `source_class` | `workspace` when `tool` is in `GAS_WORKSPACE_TOOLS` (default: the gateway's own `mcp__axis__run`, `mcp__axis__session_info`, planning tools `mcp__axis__submit_plan`, `…ask_user`, `…permission` and file tools `mcp__axis__read`, `…write`, `…edit`, `…glob`, `…grep`, and the harness's `TodoWrite`, `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode`), else `outside` |
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |

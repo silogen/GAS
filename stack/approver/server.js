@@ -42,7 +42,7 @@
 //      A plan needs plan_digest, the one show gave: what is approved is the
 //      text shown whole.
 //   -> {op:"deny", approval_id, approver?, reason?}
-//   -> {op:"answer", approval_id, approver?, answer}  a question only
+//   -> {op:"answer", approval_id, approver?, answer} a question only
 //   -> {op:"stop", session, approver?, reason?}
 // clear_taint, on a tainted request only, also lifts the session's taint until
 // the next result that taints; it needs a written reason, which goes to the

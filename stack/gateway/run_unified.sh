@@ -67,16 +67,16 @@
 #                                          tools) and the harness's TodoWrite,
 #                                          AskUserQuestion, EnterPlanMode, ExitPlanMode:
 #                                          results trusted as the user's side
-#   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
-#                                          each down run's path (lease, verdict, receipt,
-#                                          AXIS under the turn's envelope); text only.
-#                                          off: not served
 #   GAS_PLANNING          off              on: serve submit_plan, ask_user and permission;
 #                                          a plan approved through the approver mints the
 #                                          turn's execution lease, bound to its digest
 #   GAS_PLAN_FIRST        off              on: also start every turn ReadOnly, whatever
 #                                          it was classified as (implies GAS_PLANNING)
 #   GAS_PLANS_DIR         <AUDIT_DB>.plans  where plans are kept under their digests
+#   GAS_FILE_TOOLS        on               read, write, edit, glob and grep on /mcp,
+#                                          each down run's path (lease, verdict, receipt,
+#                                          AXIS under the turn's envelope); text only.
+#                                          off: not served
 #   GAS_DELEGATE          off              on: serve delegate, a governed subagent per call on a
 #                                          lease minted under the turn (gateway/subagent.js)
 #   GAS_DELEGATE_HARNESS  scripts/subagent_claude.sh   what a subagent runs in; prints its answer

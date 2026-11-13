@@ -409,6 +409,7 @@ async function servedTools(extra, fn = async () => {}) {
     GAS_POLICY_ENGINES: "none",
     GATEWAY_MCP_TOKEN: "test-token",
     DEVICE_SAMPLE_INTERVAL_MS: "0",
+    GAS_FILE_TOOLS: "off",
     ...extra,
   };
   const gw = createUnifiedGateway({ env, exec: okExec });

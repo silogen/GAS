@@ -508,7 +508,7 @@ export async function replay({ data, authority = "amd", env = process.env, keep 
       AXIS_TENANT: "t",
       AXIS_WORKSPACE: work,
       AXIS_STATE_ROOT: join(A, "state"),
-      GAS_POLICY_AUTHORITY: authority,
+      GAS_POLICY_ENGINES: authority,
       ...(authority === "defenseclaw" ? { DEFENSECLAW_URL: env.DEFENSECLAW_URL, DEFENSECLAW_TOKEN_FILE: env.DEFENSECLAW_TOKEN_FILE } : {}),
     };
     writeFileSync(join(A, "mcp.json"), JSON.stringify({ mcpServers: { axis: { command: "node", args: [join(STACK, "gateway", "tool_plane", "server.js")], env: connector } } }));
