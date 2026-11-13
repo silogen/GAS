@@ -182,12 +182,40 @@ test("a held command is listed whole; one too long to list whole is refused, not
 });
 
 test("every character a terminal shows as nothing is escaped, joiners and variation selectors too", () => {
-  for (const c of [0x0, 0x1b, 0x7f, 0x9b, 0xad, 0x34f, 0x61c, 0x115f, 0x17b4, 0x180e, 0x200b, 0x200d, 0x2028, 0x202e, 0x2060, 0x2066, 0x3164, 0xfe0f, 0xfeff, 0xffa0, 0x1d173, 0xe0001, 0xe0100]) {
+  for (const c of [0x0, 0x1b, 0x7f, 0x9b, 0xad, 0x34f, 0x61c, 0x115f, 0x17b4, 0x180e, 0x200b, 0x200d, 0x2028, 0x202e, 0x2060, 0x2066, 0x3164, 0xd800, 0xfe0f, 0xfeff, 0xffa0, 0x1d173, 0xe0001, 0xe0100]) {
     const text = `./clean${String.fromCodePoint(c)}.sh`;
     assert.equal(hasUnshown(text), true, c.toString(16));
-    assert.match(shown(text), /^"\.\/clean\\u[{0-9a-f}]+\.sh"$/, c.toString(16));
+    assert.equal(shown(text), `"./clean\\u{${c.toString(16)}}.sh"`);
   }
   for (const text of ["./clean.sh", "naïve café", "日本語", "emoji 🙂", "tab-free"]) assert.equal(shown(text), text);
+  assert.equal(shown('echo "a\\b"\r'), String.raw`"echo \"a\\b\"\u{d}"`);
+});
+
+test("several held commands of control characters are all listed, each whole", async () => {
+  await withApprover(async ({ sockets }) => {
+    const socket = net.createConnection(sockets.gateway);
+    const queued = [];
+    readLines(socket, (m) => queued.push(m));
+    // Each escapes to six characters on the wire, about 24 KB a command.
+    const commands = ["\u0000", "\u0001", "\u0002", "\u0003", "\u0004", "\u0005", "\u0006", "\u001b"].map(
+      (c, i) => `${i} ${c.repeat(COMMAND_CHARS - 2)}`,
+    );
+    socket.on("connect", () => {
+      commands.forEach((command, i) =>
+        send(socket, { op: "request", approval: { approval_id: `c${i}`, session: "s", kind: "command", command } }),
+      );
+    });
+    await waitFor(() => queued.length === commands.length);
+    assert.ok(queued.every((m) => m.type === "queued"), JSON.stringify(queued));
+
+    const listed = await requestOnce(sockets.admin, { op: "list" });
+    assert.deepEqual(listed.pending.map((p) => p.command), commands);
+    const { stdout } = await promisify(execFile)(process.execPath, [GAS_APPROVE, "list"], {
+      env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin, SUDO_USER: "bob" },
+    });
+    assert.equal(stdout.match(/^ {4}\$ "\d (\\u\{[0-9a-f]+\})+"$/gm)?.length, commands.length, stdout.slice(0, 400));
+    socket.destroy();
+  });
 });
 
 test("gas-approve lists a held command's control and invisible characters escaped, and says so", async () => {
@@ -199,7 +227,7 @@ test("gas-approve lists a held command's control and invisible characters escape
         env: { ...process.env, APPROVER_ADMIN_SOCKET: sockets.admin },
       });
       assert.doesNotMatch(stdout, /[\r\u001b\u202e]/);
-      assert.ok(stdout.includes(String.raw`$ "git filter-branch --force HEAD\r# fine\u001b[2K\u{202e} x`), stdout);
+      assert.ok(stdout.includes(String.raw`$ "git filter-branch --force HEAD\u{d}# fine\u{1b}[2K\u{202e} x`), stdout);
       assert.ok(stdout.includes(` end"\n`), "the whole command is listed");
       assert.ok(stdout.includes("(quoted: it holds control or invisible characters, shown escaped)"));
       const [held] = (await admin({ op: "list" })).pending;

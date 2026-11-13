@@ -42,7 +42,10 @@ export function send(socket, obj) {
   return true;
 }
 
-/** One request, one reply. Used by the CLI on the admin socket. */
+/**
+ * One request, one reply. Used by the CLI on the admin socket. A list comes
+ * as list_item lines and a list_end; it resolves as {type:"list", pending}.
+ */
 export function requestOnce(socketPath, msg, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
@@ -55,10 +58,15 @@ export function requestOnce(socketPath, msg, { timeoutMs = 5000 } = {}) {
       reject(e);
     });
     socket.on("connect", () => send(socket, msg));
+    const listed = [];
     readLines(socket, (reply) => {
+      if (reply?.type === "list_item") {
+        listed.push(reply.approval);
+        return;
+      }
       clearTimeout(timer);
       socket.end();
-      resolve(reply);
+      resolve(reply?.type === "list_end" ? { type: "list", pending: listed } : reply);
     });
   });
 }

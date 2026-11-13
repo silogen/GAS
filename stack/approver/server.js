@@ -35,7 +35,10 @@
 //       approver_source, reason, decided_at, clear_taint?:{reason}}
 //   <- {type:"stop", session, approver, approver_uid, approver_source, reason, at}
 // Admin protocol (approver: the client's name, used only without readPeer):
-//   -> {op:"list"}                                   <- {type:"list", pending:[...]}
+//   -> {op:"list"}                                   <- {type:"list_item", approval} per held request,
+//                                                       then {type:"list_end", count}
+//      One line per request: a few whole commands together would pass the
+//      64 KB line limit (protocol.js), and requestOnce reads them as one list.
 //   -> {op:"approve", approval_id, approver?, clear_taint?:{reason}}
 //                                                    <- {type:"ok"} | {type:"error", error}
 //   -> {op:"deny", approval_id, approver?, reason?}
@@ -270,7 +273,8 @@ export async function startApprover({
   function onAdminRequest(socket, msg, peer) {
     switch (msg?.op) {
       case "list":
-        send(socket, { type: "list", pending: [...pending.values()].map((p) => p.approval) });
+        for (const p of pending.values()) send(socket, { type: "list_item", approval: p.approval });
+        send(socket, { type: "list_end", count: pending.size });
         return;
       case "approve":
       case "deny": {
