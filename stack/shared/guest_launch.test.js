@@ -24,6 +24,9 @@ import { bindHarnessConversation, conversationsDir, harnessConfigDir } from "./w
 
 const GATING = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "tool_gating.env.sh");
 
+// What every launch allows from the gateway besides its openings: run, and
+// web_fetch and the file tools that tool_gating.env.sh always adds.
+const SERVED = "mcp__axis__run,mcp__axis__web_fetch,mcp__axis__read,mcp__axis__write,mcp__axis__edit,mcp__axis__glob,mcp__axis__grep";
 // A bash that does not see this process's environment (WSL's, on Windows) cannot run these.
 const bash = spawnSync("bash", ["-c", 'echo "$GAS_BASH_PROBE"'], { encoding: "utf8", env: { ...process.env, GAS_BASH_PROBE: "ok" } });
 const haveBash = bash.status === 0 && bash.stdout.trim() === "ok";
@@ -74,7 +77,7 @@ test("the guest launch with nothing opened is --bare, and records nothing", { sk
   assert.equal(r.status, 0, r.stderr);
   const g = guest(r.stdout);
   assert.deepEqual(g.argv.slice(0, 6), ["/harness/bin/claude", "-p", "echo PONG", "--bare", "--mcp-config", "/home/harness/.mcp.json"]);
-  assert.equal(after(g.argv, "--allowedTools"), "mcp__axis__run");
+  assert.equal(after(g.argv, "--allowedTools"), SERVED);
   for (const flag of ["--tools", "--append-system-prompt", "--session-id", "--settings", "--permission-prompt-tool"]) {
     assert.ok(!g.argv.includes(flag), flag);
   }
@@ -88,7 +91,7 @@ test("the default guest launch offers the todo list, flag by flag, with its reco
   const g = guest(r.stdout);
   assert.equal(after(g.argv, "--tools"), "TodoWrite");
   assert.ok(!g.argv.includes("--bare"));
-  assert.equal(after(g.argv, "--allowedTools"), "mcp__axis__run,TodoWrite");
+  assert.equal(after(g.argv, "--allowedTools"), SERVED + ",TodoWrite");
   assert.deepEqual(g.launch, { version: 1, tools: ["TodoWrite"] });
 });
 
@@ -99,7 +102,7 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
   assert.deepEqual(b.argv.slice(3, 8), ["--setting-sources", "", "--strict-mcp-config", "--tools", "TodoWrite"]);
   assert.ok(!b.argv.includes("--bare"));
   assert.match(after(b.argv, "--system-prompt"), /^CWD: \/home\/harness\nDate: \d{4}-\d{2}-\d{2}$/);
-  assert.equal(after(b.argv, "--allowedTools"), "mcp__axis__run,TodoWrite");
+  assert.equal(after(b.argv, "--allowedTools"), SERVED + ",TodoWrite");
   assert.ok(!b.argv.includes("--permission-prompt-tool") && !b.argv.includes("--settings"));
   assert.deepEqual(b.launch, { version: 1, tools: ["TodoWrite"] });
 
@@ -111,7 +114,7 @@ test("the guest launch offers the todo list, and planning's front end, flag by f
   assert.equal(after(p.argv, "--permission-prompt-tool"), "mcp__axis__permission");
   assert.equal(
     after(p.argv, "--allowedTools"),
-    "mcp__axis__run,TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user",
+    SERVED + ",TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,mcp__axis__submit_plan,mcp__axis__ask_user",
   );
   assert.deepEqual(JSON.parse(after(p.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
   assert.deepEqual(p.launch.tools, ["TodoWrite", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
@@ -123,7 +126,7 @@ test("planning without the front end: the guest launch is --bare, with the gatew
     assert.equal(r.status, 0, r.stderr);
     const g = guest(r.stdout);
     assert.equal(g.argv[3], "--bare", JSON.stringify(setting));
-    assert.equal(after(g.argv, "--allowedTools"), "mcp__axis__run,mcp__axis__submit_plan,mcp__axis__ask_user");
+    assert.equal(after(g.argv, "--allowedTools"), SERVED + ",mcp__axis__submit_plan,mcp__axis__ask_user");
     assert.ok(!g.argv.includes("--permission-prompt-tool"));
     assert.deepEqual(JSON.parse(after(g.argv, "--settings")), { env: { MCP_TOOL_TIMEOUT: "660000" } });
   }

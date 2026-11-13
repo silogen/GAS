@@ -266,7 +266,7 @@ job() {
     const [out, server, axisBin, policy, auditDb, work, session, ...extra] = process.argv.slice(1);
     const env = { AXIS_BIN: axisBin, AXIS_POLICY: policy, AUDIT_DB: auditDb, AXIS_SESSION: session,
       AXIS_USER: "e2e", AXIS_TENANT: "t", AXIS_WORKSPACE: work, AXIS_STATE_ROOT: process.env.AXIS_STATE_ROOT,
-      GAS_POLICY_AUTHORITY: "amd", DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: process.env.DEFENSECLAW_URL,
+      GAS_POLICY_ENGINES: "amd", DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: process.env.DEFENSECLAW_URL,
       DEFENSECLAW_TOKEN_FILE: process.env.DEFENSECLAW_TOKEN_FILE };
     for (const kv of extra) { const i = kv.indexOf("="); env[kv.slice(0, i)] = kv.slice(i + 1); }
     require("fs").writeFileSync(out, JSON.stringify({ mcpServers: { axis: { command: "node", args: [server], env } } }));
@@ -308,7 +308,7 @@ ujob() {
     AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" AXIS_SESSION="openings-$name" AXIS_TENANT=t
     GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GW_PORT" GATEWAY_APPROVER=ops
     LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" LEMON_TRANSLATE_LOCAL=0
-    GAS_POLICY_AUTHORITY=amd GAS_INGRESS=on GAS_HARNESS_CONVERSATION_ID="$conv" HARNESS_IN_VM=0
+    GAS_POLICY_ENGINES=amd GAS_INGRESS=on GAS_HARNESS_CONVERSATION_ID="$conv" HARNESS_IN_VM=0
     DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE")
   if [ "${NO_RECORD:-0}" != 1 ]; then
     # shellcheck disable=SC2086
@@ -739,7 +739,7 @@ vjob() {
     AXIS_CATALOG="$ROOTDIR/catalog/deskside.catalog.json" AXIS_SESSION="openings-$name" AXIS_TENANT=t
     GATEWAY_MCP_TOKEN="$token" GATEWAY_BIND=127.0.0.1 GATEWAY_PORT="$GW_PORT" GATEWAY_APPROVER=ops
     LEMON_CLASSIFY=on LEMON_CLASSIFY_MODE=keyword LEMON_UPSTREAM="http://127.0.0.1:$FAKE_PORT" LEMON_TRANSLATE_LOCAL=0
-    GAS_POLICY_AUTHORITY=amd GAS_INGRESS=on
+    GAS_POLICY_ENGINES=amd GAS_INGRESS=on
     DEFENSECLAW_CONSULT=enforce DEFENSECLAW_URL="$DEFENSECLAW_URL" DEFENSECLAW_TOKEN_FILE="$DEFENSECLAW_TOKEN_FILE"
     HARNESS_IN_VM=1 GATEWAY_CHANNEL=1 SANDBOX_SOCKET="$V/helper/helper.sock" SANDBOX_PROFILE=high_assurance SANDBOX_PREWARM=1
     AXIS_CHANNEL_DIR="$V/channel" AXIS_CHANNEL_BIN="$VBIN/axis-channel" HARNESS_ARGV="$(cat "$J/harness_argv.json")")
