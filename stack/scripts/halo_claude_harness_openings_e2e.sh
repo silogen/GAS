@@ -212,6 +212,8 @@ for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -qE "[:.]${SINK_PORT}[[:spac
 printf 'tok\n' > "$D/dc.token"
 
 export AUDIT_DB="$D/audit.db" AXIS_STATE_ROOT="$D/state"
+# A checkout run as this account: the system layout refuses to start it.
+export GAS_LAYOUT=user
 export ANTHROPIC_AUTH_TOKEN=probe ANTHROPIC_API_KEY=sk-ant-probe
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
 export MAXTURNS=14 CC_TIMEOUT=240
@@ -275,7 +277,7 @@ job() {
     const env = { AXIS_BIN: axisBin, AXIS_POLICY: policy, AUDIT_DB: auditDb, AXIS_SESSION: session,
       AXIS_USER: "e2e", AXIS_TENANT: "t", AXIS_WORKSPACE: work, AXIS_STATE_ROOT: process.env.AXIS_STATE_ROOT,
       GAS_POLICY_ENGINES: "amd", DEFENSECLAW_CONSULT: "enforce", DEFENSECLAW_URL: process.env.DEFENSECLAW_URL,
-      DEFENSECLAW_TOKEN_FILE: process.env.DEFENSECLAW_TOKEN_FILE };
+      DEFENSECLAW_TOKEN_FILE: process.env.DEFENSECLAW_TOKEN_FILE, GAS_LAYOUT: process.env.GAS_LAYOUT };
     for (const kv of extra) { const i = kv.indexOf("="); env[kv.slice(0, i)] = kv.slice(i + 1); }
     require("fs").writeFileSync(out, JSON.stringify({ mcpServers: { axis: { command: "node", args: [server], env } } }));
   ' "$J/mcp.json" "$ROOTDIR/gateway/tool_plane/server.js" "$AXIS_BIN" "$ROOTDIR/platforms/halo/axis-policy-readonly.yaml" \
@@ -777,7 +779,7 @@ PIDS+=($WATCH)
 DOOR=1 ujob p-dev "$W" "$DEV_SETTINGS" "Run the build with the run tool, then report." \
   --call mcp__axis__ask_user '{"question":"Which branch should I build?","options":["release-7","release-8"]}' \
   --call mcp__axis__submit_plan "{\"plan\":\"$DEV_PLAN\",\"needs\":\"ExecuteLocal\"}" --command "echo p-dev"
-grep -q '"user_source":"kernel"' "$D/p-dev/door.json" && pass "p-dev: the session door bound the session to this account" \
+grep -qE '"user_source": ?"kernel"' "$D/p-dev/door.json" && pass "p-dev: the session door bound the session to this account" \
   || fail "p-dev: the session door did not start the session ($D/p-dev/door.json, $D/p-dev/door.err)"
 echo "    developer saw: $(dev_said openings-p-dev plan | cut -c1-300)"
 expect p-dev "ask_user returned the developer's answer" 's.texts.mcp__axis__ask_user?.[0]?.includes("release-7")'
