@@ -181,6 +181,10 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
     await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:r", claudeJson: '{"theme":"dark"}' });
     assert.equal(helper.requests[2].op.spec.receipt, "harness:s1:r");
     assert.equal(helper.requests[2].op.spec.claude_json, '{"theme":"dark"}');
+    assert.equal("view" in helper.requests[2].op.spec, false);
+    await sandbox.startHarness({ argv: ["/harness/bin/claude"], receipt: "harness:s1:v", view: true });
+    assert.equal(helper.requests[3].op.spec.view, true);
+    assert.equal("cwd" in helper.requests[3].op.spec, false, "the helper picks the project path");
     await sandbox.close();
   } finally {
     helper.close();
@@ -214,6 +218,12 @@ test("harnessDigest binds argv, env, cwd, MCP config, a terminal and first-run s
     harnessDigest({ ...interactive, tty: { rows: 40, cols: 120 }, claudeJson: '{"hasCompletedOnboarding":true}' }),
     "sha256:91bc5b2535128d70debd8be91c280d694b5eea4ae3e8a8c802f77428a474b3d9",
   );
+  const inProject = { ...interactive, cwd: "/work/project", tty: { rows: 40, cols: 120 } };
+  assert.equal(
+    harnessDigest({ ...inProject, view: true }),
+    "sha256:10bf5e8a2f6b747b41db5d765e7e6a78e242edc73a2487c5a61140caa3200c2d",
+  );
+  assert.equal(harnessDigest(inProject), "sha256:5fa381be4a7e69707cf95dc3a74f440c2d4060a299b08d4d23a0b15c2bdedee6");
 });
 
 test("helper errors surface with their kind", async () => {

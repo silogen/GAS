@@ -40,6 +40,15 @@ pub const GUEST_HARNESS_GID: u32 = 10_000;
 pub const GUEST_HARNESS_ROOT: &str = "/harness";
 /// Writable harness home (`CLAUDE_CONFIG_DIR` storage). Not a second route.
 pub const GUEST_HARNESS_HOME: &str = "/home/harness";
+/// Where a call at the stable path sees its lease, and a harness with a view
+/// sees its view: an empty directory in the guest image, mounted over only in
+/// that process's own mount namespace.
+pub const GUEST_PROJECT_PATH: &str = "/work/project";
+/// The view drive's mount point: the harness's copy of the current lease,
+/// `GUEST_HARNESS_UID:0700`, which no tool call can open.
+pub const GUEST_VIEW_PATH: &str = "/work/view";
+/// The view drive's file system label, which `guest/sandbox-attach` finds it by.
+pub const VIEW_DRIVE_LABEL: &str = "gas-view";
 /// Guest-proxy origin the harness must use. Anything else is refused.
 pub const GUEST_HARNESS_BASE_URL: &str = "http://127.0.0.1:13400";
 
@@ -166,6 +175,11 @@ pub enum RunnerRequest {
         /// controlling terminal, relayed on `TERMINAL_VSOCK_PORT`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tty: Option<TtySize>,
+        /// Start the harness in a mount namespace of its own, with the view
+        /// at `GUEST_PROJECT_PATH`, where it may write and works from, and the
+        /// leases' directory covered by an empty one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view: bool,
     },
 }
 
@@ -376,11 +390,13 @@ mod tests {
             mcp_json: None,
             claude_json: None,
             tty: None,
+            view: false,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("start_harness"), "{json}");
         assert!(!json.contains("tty"), "{json}");
         assert!(!json.contains("claude_json"), "{json}");
+        assert!(!json.contains("view"), "a start without the view is as it was: {json}");
         assert_eq!(
             serde_json::from_str::<RunnerRequest>(&json).unwrap(),
             request
@@ -397,6 +413,13 @@ mod tests {
         assert_eq!(tty, Some(TtySize { rows: 40, cols: 120 }));
         assert!(!wait);
         assert_eq!(claude_json.as_deref(), Some(r#"{"hasCompletedOnboarding":true}"#));
+
+        let with_view = on_a_tty.replace(r#""cwd":"/home/harness""#, r#""cwd":"/work/project","view":true"#);
+        let RunnerRequest::StartHarness { view, cwd, .. } = serde_json::from_str(&with_view).unwrap() else {
+            panic!("expected start_harness");
+        };
+        assert!(view);
+        assert_eq!(cwd, GUEST_PROJECT_PATH);
     }
 
     #[test]

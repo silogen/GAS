@@ -111,6 +111,11 @@ pub struct HarnessSpec {
     /// what the harness runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tty: Option<TtySize>,
+    /// Start the harness with the view at `/work/project`, where it works,
+    /// and the leases hidden; `cwd` is then under `/work/project`. Needs a
+    /// helper configured with a view drive. Part of the receipt's digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

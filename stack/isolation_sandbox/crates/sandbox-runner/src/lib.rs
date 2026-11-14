@@ -42,7 +42,7 @@ use nix::{
 use sandbox_protocol::{
     read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
     RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady,
-    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
+    GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_VIEW_PATH,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
 #[cfg(test)]
@@ -212,6 +212,9 @@ pub struct RunnerConfig {
     /// An empty directory outside the workspace. A call with `stable_path`
     /// runs with its lease mounted here, in a mount namespace of its own.
     pub project_path: PathBuf,
+    /// Where the view drive is mounted, the harness's own; a harness started
+    /// with `view` sees it at the project path.
+    pub view_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
     /// Distinct from `tool_user`. `None` means the runner's own uid (tests).
@@ -244,6 +247,7 @@ impl Default for RunnerConfig {
             memory_total_mb: None,
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
             project_path: DEFAULT_PROJECT_PATH.into(),
+            view_path: GUEST_VIEW_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
             harness_user: None,
@@ -280,6 +284,7 @@ impl RunnerConfig {
             memory_total_mb: Some(memory_total_mb()?),
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
             project_path: path_env("SANDBOX_RUNNER_PROJECT_PATH", defaults.project_path)?,
+            view_path: path_env("SANDBOX_RUNNER_VIEW_PATH", defaults.view_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
                 .map(|value| ToolUser::parse(&value))
@@ -332,6 +337,7 @@ impl RunnerConfig {
             ("call cgroup", &self.call_cgroup),
             ("workspace", &self.workspace_path),
             ("project", &self.project_path),
+            ("view", &self.view_path),
             ("setpriv", &self.setpriv_path),
             ("harness home", &self.harness_home),
             ("harness root", &self.harness_root),
@@ -348,12 +354,13 @@ impl RunnerConfig {
         if self.workspace_path == Path::new("/") {
             return Err(RunnerError::Configuration("workspace must not be /".into()));
         }
-        if self.project_path == Path::new("/")
-            || self.project_path.starts_with(&self.workspace_path)
-            || self.workspace_path.starts_with(&self.project_path)
+        let apart = |a: &Path, b: &Path| a != Path::new("/") && !a.starts_with(b) && !b.starts_with(a);
+        if !apart(&self.project_path, &self.workspace_path)
+            || !apart(&self.view_path, &self.workspace_path)
+            || !apart(&self.view_path, &self.project_path)
         {
             return Err(RunnerError::Configuration(
-                "the project path must be outside the workspace, and the workspace outside it".into(),
+                "the project path, the view and the workspace must each be outside the others".into(),
             ));
         }
         if self.harness_home == Path::new("/") || self.harness_root == Path::new("/") {
@@ -398,13 +405,15 @@ pub struct ToolCommandSpec {
     pub project: Option<ProjectMount>,
 }
 
-/// A call's lease at the project path. `cwd` is the call's working directory
-/// under `target`, as `cwd` of the spec is under `source`.
+/// A call's lease, or a harness's view, at the project path. `cwd` is the
+/// working directory under `target`. `hide`, for a harness, is covered by an
+/// empty directory: the leases' directory, which it never sees.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectMount {
     pub source: PathBuf,
     pub target: PathBuf,
     pub cwd: PathBuf,
+    pub hide: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -780,6 +789,7 @@ async fn dispatch(
             mcp_json,
             claude_json,
             tty,
+            view,
             ..
         } => Reply::Frame(match run_harness(
             config,
@@ -792,6 +802,7 @@ async fn dispatch(
                 mcp_json: mcp_json.as_deref(),
                 claude_json: claude_json.as_deref(),
                 tty: tty.map(|size| (size, token, request_id.clone())),
+                view,
             },
             harness_pid,
         )
@@ -1051,7 +1062,28 @@ fn project_mount(config: &RunnerConfig, cwd: &Path) -> Result<ProjectMount, Runn
         source: config.workspace_path.join(lease),
         target: config.project_path.clone(),
         cwd: config.project_path.join(parts.as_path()),
+        hide: None,
     })
+}
+
+/// The view drive must be mounted at the view path, and be the harness's.
+fn check_view_drive(config: &RunnerConfig) -> Result<(), String> {
+    let view = &config.view_path;
+    let meta = std::fs::symlink_metadata(view).map_err(|error| format!("{}: {error}", view.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", view.display()));
+    }
+    let parent = view.parent().unwrap_or(Path::new("/"));
+    let parent = std::fs::symlink_metadata(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    if parent.dev() == meta.dev() {
+        return Err(format!("no view drive is mounted at {}", view.display()));
+    }
+    if let Some(user) = config.harness_user {
+        if meta.uid() != user.uid {
+            return Err(format!("{} belongs to uid {}, not the harness's {}", view.display(), meta.uid(), user.uid));
+        }
+    }
+    Ok(())
 }
 
 /// The project path must be an empty directory of its own file system in the
@@ -1509,21 +1541,34 @@ fn validate_harness_argv(argv: &[String], config: &RunnerConfig) -> Result<(), R
 }
 
 /// The profile a harness start runs under, or none where the runner has no
-/// harness user (tests). With one, no harness starts without it.
-fn harness_profile(config: &RunnerConfig) -> Result<Option<harness_profile::Prepared>, RunnerError> {
+/// harness user (tests). With one, no harness starts without it. With the
+/// view, the harness may also write in it: the rule is on the view drive's
+/// root, which it reaches at the project path in its namespace.
+fn harness_profile(config: &RunnerConfig, view: bool) -> Result<Option<harness_profile::Prepared>, RunnerError> {
     let Some(user) = config.harness_user else {
         return Ok(None);
     };
-    harness_profile::prepare(
-        &harness_profile::Paths::harness(&config.harness_root, &config.harness_home),
-        Some(user),
-    )
-    .map(Some)
-    .map_err(|error| RunnerError::Rejected(format!("harness_profile_unavailable: {error}")))
+    let mut paths = harness_profile::Paths::harness(&config.harness_root, &config.harness_home);
+    if view {
+        paths.write.push(config.view_path.clone());
+    }
+    harness_profile::prepare(&paths, Some(user))
+        .map(Some)
+        .map_err(|error| RunnerError::Rejected(format!("harness_profile_unavailable: {error}")))
 }
 
-fn validate_harness_cwd(cwd: &Path, config: &RunnerConfig) -> Result<(), RunnerError> {
+fn validate_harness_cwd(cwd: &Path, config: &RunnerConfig, view: bool) -> Result<(), RunnerError> {
     validate_absolute_normalized(cwd).map_err(RunnerError::InvalidRequest)?;
+    if view {
+        // The view, at the project path, and nowhere else.
+        if cwd.starts_with(&config.project_path) {
+            return Ok(());
+        }
+        return Err(RunnerError::InvalidRequest(format!(
+            "a harness with the view works under {}",
+            config.project_path.display()
+        )));
+    }
     if cwd.starts_with(&config.workspace_path) {
         return Err(RunnerError::InvalidRequest(
             "harness cwd must not be the lease workspace".into(),
@@ -1617,6 +1662,29 @@ fn write_claude_json(config: &RunnerConfig, env: &BTreeMap<String, String>, json
     Ok(())
 }
 
+/// The harness's command. With the view it starts from the project path, an
+/// empty directory in the runner's namespace, and works at `cwd` once the
+/// view is bound there in its own.
+fn harness_spec(
+    config: &RunnerConfig,
+    argv: Vec<String>,
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+    view: bool,
+) -> ToolCommandSpec {
+    if !view {
+        return harness_command(argv, cwd, env);
+    }
+    let mut spec = harness_command(argv, config.project_path.clone(), env);
+    spec.project = Some(ProjectMount {
+        source: config.view_path.clone(),
+        target: config.project_path.clone(),
+        cwd,
+        hide: Some(config.workspace_path.clone()),
+    });
+    spec
+}
+
 /// The harness program itself: the uid, the capabilities and the rest come
 /// from its profile, applied in the child before exec.
 fn harness_command(argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> ToolCommandSpec {
@@ -1642,6 +1710,8 @@ struct HarnessStart<'a> {
     /// On a pty: its size, the token its terminal says hello with, and the
     /// request the terminal answers.
     tty: Option<(sandbox_protocol::TtySize, &'a str, String)>,
+    /// With the view at the project path, and the leases hidden.
+    view: bool,
 }
 
 async fn run_harness(
@@ -1658,10 +1728,19 @@ async fn run_harness(
         mcp_json,
         claude_json,
         tty,
+        view,
     } = start;
     validate_harness_argv(&argv, config)?;
     let cwd = PathBuf::from(cwd);
-    validate_harness_cwd(&cwd, config)?;
+    validate_harness_cwd(&cwd, config, view)?;
+    if view {
+        check_view_drive(config).map_err(|message| RunnerError::Rejected(format!("view: {message}")))?;
+        check_project_mountpoint(&config.project_path)
+            .map_err(|message| RunnerError::Configuration(format!("project path: {message}")))?;
+    }
+    // With the view, the MCP config goes in the harness's home, the path the
+    // launch names: the view holds the lease's files and nothing else.
+    let mcp_dir = if view { config.harness_home.clone() } else { cwd.clone() };
     validate_environment(&env, &harness_env_allow())?;
     validate_harness_base_url(&env)?;
     validate_harness_path_env(&env, &config.workspace_path)?;
@@ -1678,16 +1757,16 @@ async fn run_harness(
             )));
         }
     }
-    let profile = harness_profile(config)?;
+    let profile = harness_profile(config, view)?;
     if wait {
         let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
         if let Some(json) = mcp_json {
-            write_mcp_json(&cwd, json, config.harness_user)?;
+            write_mcp_json(&mcp_dir, json, config.harness_user)?;
         }
         if let Some(json) = claude_json {
             write_claude_json(config, &env, json)?;
         }
-        let spec = harness_command(argv, cwd, env);
+        let spec = harness_spec(config, argv, cwd, env, view);
         let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref()).await?;
         Ok(HarnessOutcome {
             pid: 0,
@@ -1711,12 +1790,12 @@ async fn run_harness(
             }
         }
         if let Some(json) = mcp_json {
-            write_mcp_json(&cwd, json, config.harness_user)?;
+            write_mcp_json(&mcp_dir, json, config.harness_user)?;
         }
         if let Some(json) = claude_json {
             write_claude_json(config, &env, json)?;
         }
-        let spec = harness_command(argv, cwd, env);
+        let spec = harness_spec(config, argv, cwd, env, view);
         let pid = if let Some((size, token, request_id)) = tty {
             terminal::start(config, &spec, size, token, &request_id, profile.as_ref()).await?
         } else {
@@ -1762,6 +1841,9 @@ fn spawn_detached_harness(
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0);
+    if let Some(project) = &spec.project {
+        project::install_std(&mut command, project)?;
+    }
     if let Some(profile) = profile {
         profile
             .install(&mut command)
@@ -1943,8 +2025,13 @@ async fn execute_under(
     profile: Option<&harness_profile::Prepared>,
 ) -> Result<CommandOutput, RunnerError> {
     // AXIS's {tmpdir}: the one scratch directory every lease policy grants,
-    // under the working directory the call runs in.
-    let tmpdir = spec.project.as_ref().map_or(&spec.cwd, |project| &project.cwd).join(AXIS_TMPDIR_NAME);
+    // under the working directory the call runs in. A harness with the view
+    // keeps /tmp, so nothing of its own lands in the view.
+    let tmpdir = match &spec.project {
+        Some(project) if project.hide.is_some() => PathBuf::from("/tmp"),
+        Some(project) => project.cwd.join(AXIS_TMPDIR_NAME),
+        None => spec.cwd.join(AXIS_TMPDIR_NAME),
+    };
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -2448,7 +2535,7 @@ mod tests {
         let at_lease = build(&workspace.join("L1")).unwrap();
         assert_eq!(
             at_lease.project,
-            Some(ProjectMount { source: workspace.join("L1"), target: root.join("project"), cwd: root.join("project") })
+            Some(ProjectMount { source: workspace.join("L1"), target: root.join("project"), cwd: root.join("project"), hide: None })
         );
         assert_eq!(at_lease.cwd, workspace.join("L1"), "the runner still checks and starts the call at the lease");
         let below = build(&workspace.join("L1/src")).unwrap();
@@ -2465,6 +2552,40 @@ mod tests {
         }
         let config = RunnerConfig { workspace_path: "/work/session".into(), project_path: "/work/project".into(), ..config() };
         assert!(config.validate().is_ok());
+        for view in ["/work/session/view", "/work/project/view", "/work/project", "/work"] {
+            let config = RunnerConfig { view_path: view.into(), ..config.clone() };
+            assert!(matches!(config.validate(), Err(RunnerError::Configuration(_))), "the view at {view}");
+        }
+    }
+
+    #[test]
+    fn a_harness_with_the_view_starts_from_the_project_path_with_the_leases_hidden() {
+        let cfg = config();
+        let spec = harness_spec(&cfg, vec!["/harness/bin/claude".into()], "/work/project/src".into(), BTreeMap::new(), true);
+        assert_eq!(spec.cwd, PathBuf::from(DEFAULT_PROJECT_PATH), "a directory that exists in the runner's namespace");
+        assert_eq!(
+            spec.project,
+            Some(ProjectMount {
+                source: GUEST_VIEW_PATH.into(),
+                target: DEFAULT_PROJECT_PATH.into(),
+                cwd: "/work/project/src".into(),
+                hide: Some(DEFAULT_WORKSPACE_PATH.into()),
+            })
+        );
+        let plain = harness_spec(&cfg, vec!["/harness/bin/claude".into()], GUEST_HARNESS_HOME.into(), BTreeMap::new(), false);
+        assert_eq!((plain.cwd, plain.project), (PathBuf::from(GUEST_HARNESS_HOME), None));
+    }
+
+    #[test]
+    fn the_view_must_be_its_own_drive_and_the_harness_s() {
+        let root = scratch("view-drive");
+        std::fs::create_dir_all(root.join("view")).unwrap();
+        let cfg = RunnerConfig { view_path: root.join("view"), ..config() };
+        let error = check_view_drive(&cfg).unwrap_err();
+        assert!(error.contains("no view drive is mounted"), "{error}");
+        let missing = RunnerConfig { view_path: root.join("absent"), ..config() };
+        assert!(check_view_drive(&missing).is_err());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -2500,7 +2621,7 @@ mod tests {
             args: vec!["-c".into(), "touch ran".into()],
             cwd: root.join("L1"),
             env: BTreeMap::new(),
-            project: Some(ProjectMount { source: root.join("L1"), target: root.join("project"), cwd: root.join("project") }),
+            project: Some(ProjectMount { source: root.join("L1"), target: root.join("project"), cwd: root.join("project"), hide: None }),
         };
         assert!(matches!(execute(&spec, 4096, 5_000).await, Err(RunnerError::SpawnFailed(_))));
         assert!(!root.join("L1/ran").exists());
@@ -2643,8 +2764,13 @@ mod tests {
     #[test]
     fn harness_stays_off_the_lease_tree_and_is_not_axis() {
         let cfg = config();
-        assert!(validate_harness_cwd(Path::new("/work/session/L1"), &cfg).is_err());
-        assert!(validate_harness_cwd(Path::new(GUEST_HARNESS_HOME), &cfg).is_ok());
+        assert!(validate_harness_cwd(Path::new("/work/session/L1"), &cfg, false).is_err());
+        assert!(validate_harness_cwd(Path::new(GUEST_HARNESS_HOME), &cfg, false).is_ok());
+        assert!(validate_harness_cwd(Path::new(DEFAULT_PROJECT_PATH), &cfg, false).is_err(), "only with the view");
+        assert!(validate_harness_cwd(Path::new("/work/project/src"), &cfg, true).is_ok());
+        for elsewhere in [GUEST_HARNESS_HOME, "/work/session/L1", "/work/view", "/work/projects"] {
+            assert!(validate_harness_cwd(Path::new(elsewhere), &cfg, true).is_err(), "{elsewhere}");
+        }
         assert!(validate_harness_argv(
             &["/work/session/evil".into()],
             &cfg

@@ -46,7 +46,7 @@ RUN groupadd --gid 10001 session \
       /sbin/sandbox-attach \
       /usr/libexec/axis/axis-seccomp-launcher /usr/libexec/axis/axis-netns-helper \
  && chmod 0644 /etc/axis/policy.yaml \
- && mkdir -p /work/session /work/project /var/lib/session-sandbox /harness /home/harness \
+ && mkdir -p /work/session /work/project /work/view /var/lib/session-sandbox /harness /home/harness \
  && chown 10000:10000 /home/harness && chmod 0700 /home/harness \
  && chmod 0755 /harness \
  && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /var/lib/session-sandbox/canary \

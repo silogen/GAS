@@ -22,7 +22,7 @@ use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
     RunnerRequest, RunnerResponse, SandboxHandle, TtySize, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
-    GUEST_HARNESS_UID, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
+    GUEST_HARNESS_UID, GUEST_PROJECT_PATH, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -371,7 +371,7 @@ impl Helper {
             Some(size) => Some(terminal_for(&session, spec.wait, size)?),
             None => None,
         };
-        let cwd = guest_harness_cwd(spec.cwd.as_deref())?;
+        let cwd = guest_harness_cwd(spec.cwd.as_deref(), spec.view)?;
         if let Some(broker) = &self.config.broker {
             let receipt = spec.receipt.as_deref().ok_or_else(|| {
                 HelperError::Rejected("start_harness without a broker receipt".into())
@@ -383,6 +383,7 @@ impl Helper {
                 spec.mcp_json.as_deref(),
                 spec.tty.is_some(),
                 spec.claude_json.as_deref(),
+                spec.view,
             );
             let redeem = RedeemHarness {
                 command_id: receipt,
@@ -408,6 +409,7 @@ impl Helper {
             mcp_json: spec.mcp_json,
             claude_json: spec.claude_json,
             tty: spec.tty,
+            view: spec.view,
         };
         let deadline = if spec.wait {
             Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE
@@ -1149,13 +1151,24 @@ fn terminal_for(session: &Session, wait: bool, size: TtySize) -> Result<Arc<Term
 
 /// The exec cwd for the runner: the workspace, an absolute guest path (the
 /// runner checks it), or a path relative to the workspace.
-fn guest_harness_cwd(cwd: Option<&str>) -> Result<String, HelperError> {
+/// A harness works in its home or its tree; one with the view works in the
+/// view, at the project path, and nowhere else.
+fn guest_harness_cwd(cwd: Option<&str>, view: bool) -> Result<String, HelperError> {
+    let under = |cwd: &str, dir: &str| cwd == dir || cwd.starts_with(&format!("{dir}/"));
+    if view {
+        let cwd = cwd.unwrap_or(GUEST_PROJECT_PATH);
+        if !under(cwd, GUEST_PROJECT_PATH) {
+            return Err(HelperError::InvalidRequest(format!(
+                "a harness with the view works under {GUEST_PROJECT_PATH}"
+            )));
+        }
+        if cwd.contains("..") || cwd.contains("//") {
+            return Err(HelperError::InvalidRequest(format!("invalid cwd {cwd:?}")));
+        }
+        return Ok(cwd.to_owned());
+    }
     let cwd = cwd.unwrap_or(GUEST_HARNESS_HOME);
-    if !(cwd == GUEST_HARNESS_HOME
-        || cwd == GUEST_HARNESS_ROOT
-        || cwd.starts_with(&format!("{GUEST_HARNESS_HOME}/"))
-        || cwd.starts_with(&format!("{GUEST_HARNESS_ROOT}/")))
-    {
+    if !(under(cwd, GUEST_HARNESS_HOME) || under(cwd, GUEST_HARNESS_ROOT)) {
         return Err(HelperError::InvalidRequest(format!(
             "harness cwd must be under {GUEST_HARNESS_HOME} or {GUEST_HARNESS_ROOT}"
         )));
@@ -1342,13 +1355,22 @@ mod tests {
 
     #[test]
     fn harness_cwd_is_not_the_lease_tree() {
-        assert_eq!(guest_harness_cwd(None).unwrap(), GUEST_HARNESS_HOME);
+        assert_eq!(guest_harness_cwd(None, false).unwrap(), GUEST_HARNESS_HOME);
         assert_eq!(
-            guest_harness_cwd(Some(GUEST_HARNESS_ROOT)).unwrap(),
+            guest_harness_cwd(Some(GUEST_HARNESS_ROOT), false).unwrap(),
             GUEST_HARNESS_ROOT
         );
-        for bad in ["/work/session", "/tmp", "/home/harness/../etc", ""] {
-            assert!(guest_harness_cwd(Some(bad)).is_err(), "{bad}");
+        for bad in ["/work/session", "/tmp", "/home/harness/../etc", "", GUEST_PROJECT_PATH] {
+            assert!(guest_harness_cwd(Some(bad), false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_harness_with_the_view_works_in_it() {
+        assert_eq!(guest_harness_cwd(None, true).unwrap(), GUEST_PROJECT_PATH);
+        assert_eq!(guest_harness_cwd(Some("/work/project/src"), true).unwrap(), "/work/project/src");
+        for bad in [GUEST_HARNESS_HOME, "/work/session", "/work/projectx", "/work/project/../session", "/work/project//x"] {
+            assert!(guest_harness_cwd(Some(bad), true).is_err(), "{bad}");
         }
     }
 

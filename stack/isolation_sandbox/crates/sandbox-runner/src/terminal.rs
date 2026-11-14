@@ -168,6 +168,9 @@ fn spawn(
             Ok(())
         });
     }
+    if let Some(project) = &spec.project {
+        crate::project::install(&mut command, project)?;
+    }
     if let Some(profile) = profile {
         profile
             .install_async(&mut command, refused)

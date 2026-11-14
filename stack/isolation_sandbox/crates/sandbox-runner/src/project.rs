@@ -2,35 +2,70 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The stable path: a call that asks for it runs in a mount namespace of its
+//! The stable path. A call that asks for it runs in a mount namespace of its
 //! own, with its lease bound at the project path and its working directory
-//! there. Nothing mounted in that namespace is shared back to the runner's,
-//! or to the next call's.
+//! there; a harness with the view runs the same way with the view bound
+//! there, and the leases' directory covered by an empty one. Nothing mounted
+//! in that namespace is shared back to the runner's, or to anyone else's.
 
 #![allow(unsafe_code)]
 
 use std::{ffi::CStr, ffi::CString, io, os::unix::ffi::OsStrExt, path::Path};
 
-use tokio::process::Command;
-
 use crate::{ProjectMount, RunnerError};
 
-/// Makes `command` enter `project` in the child, before it execs.
-pub(crate) fn install(command: &mut Command, project: &ProjectMount) -> Result<(), RunnerError> {
-    let (source, target, cwd) = (c_path(&project.source)?, c_path(&project.target)?, c_path(&project.cwd)?);
+/// The strings `enter` needs, made before the fork: the child must not allocate.
+struct Prepared {
+    source: CString,
+    target: CString,
+    cwd: CString,
+    hide: Option<CString>,
+}
+
+impl Prepared {
+    fn new(project: &ProjectMount) -> Result<Self, RunnerError> {
+        Ok(Self {
+            source: c_path(&project.source)?,
+            target: c_path(&project.target)?,
+            cwd: c_path(&project.cwd)?,
+            hide: project.hide.as_deref().map(c_path).transpose()?,
+        })
+    }
+
+    fn enter(&self) -> io::Result<()> {
+        enter(&self.source, &self.target, &self.cwd, self.hide.as_deref())
+    }
+}
+
+/// Makes `command` enter `project` in the child, before it execs. Install it
+/// before the harness profile, which forbids mounts to what it confines.
+pub(crate) fn install(command: &mut tokio::process::Command, project: &ProjectMount) -> Result<(), RunnerError> {
+    let prepared = Prepared::new(project)?;
     // SAFETY: the closure runs between fork and exec, and only makes system
     // calls on the strings made here, which it owns.
     unsafe {
-        command.pre_exec(move || enter(&source, &target, &cwd));
+        command.pre_exec(move || prepared.enter());
     }
     Ok(())
 }
 
-/// A mount namespace of the call's own, with nothing in it shared back, the
-/// lease bound at the project path, and the working directory there. A bind
-/// mount keeps the flags of the mount it comes from (nosuid and nodev on the
-/// workspace drive). It must not allocate: it runs in the forked child.
-pub(crate) fn enter(source: &CStr, target: &CStr, cwd: &CStr) -> io::Result<()> {
+/// The same for a std command (a detached harness).
+pub(crate) fn install_std(command: &mut std::process::Command, project: &ProjectMount) -> Result<(), RunnerError> {
+    let prepared = Prepared::new(project)?;
+    // SAFETY: as for `install`.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, move || prepared.enter());
+    }
+    Ok(())
+}
+
+/// A mount namespace of the process's own, with nothing in it shared back,
+/// `source` bound at `target`, `hide` (if any) covered by an empty read-only
+/// directory, and the working directory `cwd`. A bind mount keeps the flags
+/// of the mount it comes from (nosuid and nodev on the workspace drive;
+/// noexec too on the view drive). It must not allocate: it runs in the
+/// forked child.
+pub(crate) fn enter(source: &CStr, target: &CStr, cwd: &CStr, hide: Option<&CStr>) -> io::Result<()> {
     let check = |rc: libc::c_int| if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
     // SAFETY: every pointer is a NUL-terminated string that outlives the call.
     unsafe {
@@ -43,6 +78,15 @@ pub(crate) fn enter(source: &CStr, target: &CStr, cwd: &CStr) -> io::Result<()> 
             std::ptr::null(),
         ))?;
         check(libc::mount(source.as_ptr(), target.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()))?;
+        if let Some(hide) = hide {
+            check(libc::mount(
+                c"none".as_ptr(),
+                hide.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                c"size=4k,mode=0555".as_ptr().cast(),
+            ))?;
+        }
         check(libc::chdir(cwd.as_ptr()))
     }
 }
@@ -58,12 +102,14 @@ mod tests {
 
     use super::*;
 
-    /// Set to the test's scratch directory in the child the test below starts.
+    /// Set to the test's scratch directory, and the case, in the child the
+    /// tests below start.
     const CHILD: &str = "RUNNER_PROJECT_TEST_CHILD";
+    const CASE: &str = "RUNNER_PROJECT_TEST_CASE";
 
     /// Runs only in that child, which is root in a user namespace of its own
-    /// and so may make a mount namespace: it enters the project, as a call
-    /// does, and says what it sees there.
+    /// and so may make a mount namespace: it enters the project, as a call or
+    /// a harness does, and says what it sees there.
     #[test]
     fn child_enters_the_project() {
         let Ok(root) = std::env::var(CHILD) else {
@@ -71,11 +117,52 @@ mod tests {
         };
         let root = PathBuf::from(root);
         let c = |path: PathBuf| CString::new(path.as_os_str().as_bytes()).unwrap();
-        enter(&c(root.join("L1")), &c(root.join("project")), &c(root.join("project/src"))).unwrap();
+        if std::env::var(CASE).as_deref() == Ok("harness") {
+            // The view at the project path, the leases covered.
+            let hide = c(root.join("work"));
+            enter(&c(root.join("view")), &c(root.join("project")), &c(root.join("project")), Some(&hide)).unwrap();
+            let leases = std::fs::read_dir(root.join("work")).unwrap().count();
+            let covered = std::fs::write(root.join("work/planted"), "x").is_err();
+            let seen = std::fs::read_to_string("seen.txt").unwrap();
+            std::fs::write(root.join("project/written-here"), "x").unwrap();
+            println!("CHILD leases={leases} covered={covered} seen={}", seen.trim());
+            return;
+        }
+        enter(&c(root.join("L1")), &c(root.join("project")), &c(root.join("project/src")), None).unwrap();
         let cwd = std::env::current_dir().unwrap();
         let seen = std::fs::read_to_string("main.py").unwrap();
         std::fs::write(root.join("project/written-here"), "x").unwrap();
         println!("CHILD cwd={} seen={}", cwd.display(), seen.trim());
+    }
+
+    /// The child above, in a user namespace, or `None` where there is none.
+    fn in_user_namespace(root: &Path, case: &str) -> Option<(String, String)> {
+        let out = match std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "project::tests::child_enters_the_project", "--nocapture", "--test-threads=1"])
+            .env(CHILD, root)
+            .env(CASE, case)
+            .output()
+        {
+            Ok(out) => out,
+            Err(error) => {
+                eprintln!("skipped: no unshare(1): {error}");
+                return None;
+            }
+        };
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+        if !out.status.success() && stderr.contains("unshare failed") {
+            eprintln!("skipped: no user namespaces here: {stderr}");
+            return None;
+        }
+        Some((stdout, stderr))
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("runner-project-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
     }
 
     #[test]
@@ -83,32 +170,37 @@ mod tests {
         if std::env::var(CHILD).is_ok() {
             return;
         }
-        let root = std::env::temp_dir().join(format!("runner-project-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = scratch("call");
         std::fs::create_dir_all(root.join("L1/src")).unwrap();
         std::fs::create_dir_all(root.join("project")).unwrap();
         std::fs::write(root.join("L1/src/main.py"), "print('lease')\n").unwrap();
-        let out = match std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user"])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "project::tests::child_enters_the_project", "--nocapture", "--test-threads=1"])
-            .env(CHILD, &root)
-            .output()
-        {
-            Ok(out) => out,
-            Err(error) => {
-                eprintln!("skipped: no unshare(1): {error}");
-                return;
-            }
-        };
-        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        if !out.status.success() && stderr.contains("unshare failed") {
-            eprintln!("skipped: no user namespaces here: {stderr}");
+        let Some((stdout, stderr)) = in_user_namespace(&root, "call") else {
             return;
-        }
+        };
         let want = format!("CHILD cwd={} seen=print('lease')", root.join("project/src").display());
         assert!(stdout.contains(&want), "{stdout}\n{stderr}");
         assert!(root.join("L1/written-here").exists(), "a write at the project path lands in the lease");
+        assert_eq!(std::fs::read_dir(root.join("project")).unwrap().count(), 0, "nothing stays mounted at the project path");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_harness_sees_the_view_and_not_the_leases() {
+        if std::env::var(CHILD).is_ok() {
+            return;
+        }
+        let root = scratch("harness");
+        std::fs::create_dir_all(root.join("work/L1")).unwrap();
+        std::fs::create_dir_all(root.join("view")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        std::fs::write(root.join("work/L1/secret.txt"), "lease\n").unwrap();
+        std::fs::write(root.join("view/seen.txt"), "view\n").unwrap();
+        let Some((stdout, stderr)) = in_user_namespace(&root, "harness") else {
+            return;
+        };
+        assert!(stdout.contains("CHILD leases=0 covered=true seen=view"), "{stdout}\n{stderr}");
+        assert!(root.join("view/written-here").exists(), "a write at the project path lands in the view");
+        assert!(root.join("work/L1/secret.txt").exists() && !root.join("work/planted").exists(), "the leases are untouched");
         assert_eq!(std::fs::read_dir(root.join("project")).unwrap().count(), 0, "nothing stays mounted at the project path");
         std::fs::remove_dir_all(&root).ok();
     }

@@ -18,6 +18,9 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 blockdev --flushbufs /dev/vdb /dev/vdc
 [ -b /dev/vdd ] && blockdev --flushbufs /dev/vdd
+for dev in /dev/vd?; do
+  case "$dev" in /dev/vda | /dev/vdb | /dev/vdc | /dev/vdd) ;; *) blockdev --flushbufs "$dev" ;; esac
+done
 
 if mountpoint -q /work/session; then umount /work/session; fi
 mount -t ext4 -o nosuid,nodev /dev/vdb /work/session
@@ -36,6 +39,26 @@ fi
 # the harness writes is neither run nor mapped executable (its profile).
 if ! mountpoint -q /home/harness; then
   mount -t tmpfs -o nosuid,nodev,noexec,size=64m,mode=0700,uid=10000,gid=10000 tmpfs /home/harness
+fi
+
+# The view, where the helper attaches one (VIEW_DRIVE_LABEL in
+# sandbox-protocol): the harness's own copy of the project, which the runner
+# binds at /work/project in the harness's namespace. noexec: nothing written
+# there runs. It is never one of the four drives above.
+view=$(blkid -c /dev/null -L gas-view || true)
+if [ -n "$view" ]; then
+  case "$view" in
+    /dev/vda | /dev/vdb | /dev/vdc | /dev/vdd)
+      echo "sandbox-attach: the view label is on $view" >&2
+      exit 1
+      ;;
+  esac
+  if mountpoint -q /work/view; then umount /work/view; fi
+  mount -t ext4 -o nosuid,nodev,noexec "$view" /work/view
+  # mkfs leaves one; the project the harness sees has none.
+  if [ -d /work/view/lost+found ]; then rmdir /work/view/lost+found; fi
+  chown 10000:10000 /work/view
+  chmod 0700 /work/view
 fi
 
 umask 077

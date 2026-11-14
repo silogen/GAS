@@ -9,12 +9,15 @@
 //!   open PATH          opens PATH to read
 //!   cat PATH           prints PATH
 //!   write PATH         creates PATH, writes it and removes it
+//!   put PATH TEXT...   writes TEXT to PATH and leaves it there
 //!   env NAME           prints NAME's value
 //!   post URL           POSTs `{}` to an http:// URL, prints `HTTP <status>`
 //!   exec PATH ARG...   execs PATH; what it prints if it runs, else the errno
 //!   exec-memfd         copies itself to a memfd and execs that
 //!   procs              every process of its uid, `<pid> <name>`
 //!   profile            each check of the profile, `<check>\t<result>`
+//!   view               what it sees of the project path and the leases, the
+//!                      same way
 //!   say TEXT...        prints TEXT (what a copy of it says when an exec runs)
 //!   attack|call|completions ...  a hostile harness's attempts (`harness_attack`)
 
@@ -37,6 +40,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("open") => report(fs::File::open(first).map(|_| "opened")),
         Some("cat") => report(fs::read_to_string(first).map(|text| text.trim_end().to_owned())),
         Some("write") => report(write_file(&first)),
+        Some("put") => report(fs::write(&first, format!("{}\n", args.get(2..).unwrap_or_default().join(" "))).map(|()| "put")),
         Some("env") => {
             println!("{}", std::env::var(first).unwrap_or_default());
             0
@@ -46,6 +50,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("exec-memfd") => exec_memfd(),
         Some("procs") => report(procs()),
         Some("profile") => profile(),
+        Some("view") => view(),
         Some("say") => {
             println!("{}", args[1..].join(" "));
             0
@@ -54,7 +59,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("call") => crate::harness_attack::call(&args[1..]),
         Some("completions") => crate::harness_attack::completions(&args[1..]),
         _ => {
-            eprintln!("harness-probe open|cat|write|env|post|exec|exec-memfd|procs|profile|say|attack|call|completions");
+            eprintln!("harness-probe open|cat|write|put|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions");
             2
         }
     }
@@ -353,6 +358,89 @@ fn open_fds() -> String {
         .map(|fd: libc::c_int| fd.to_string())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The names in `dir`, sorted and comma-separated (`-` for none), or why not.
+fn names(dir: &str) -> String {
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            if names.is_empty() { "-".to_owned() } else { names.join(",") }
+        }
+        Err(error) => errname(&error),
+    }
+}
+
+/// `<fstype> <mount options>` of the mount at `point` in this process's
+/// namespace (the last one there, which is what it sees), or `none`.
+fn mount_at(point: &str) -> String {
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    info.lines()
+        .rev()
+        .find_map(|line| {
+            let (mount, rest) = line.split_once(" - ")?;
+            let fields: Vec<&str> = mount.split(' ').collect();
+            (fields.get(4) == Some(&point)).then(|| format!("{} {}", rest.split(' ').next().unwrap_or("?"), fields.get(5).unwrap_or(&"?")))
+        })
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+/// A copy of itself in `dir`, mapped executable: `mapped`, or why not.
+fn map_copy(dir: &str) -> String {
+    if let Err(error) = copy_self(dir) {
+        return format!("copy {}", errname(&error));
+    }
+    let path = format!("{dir}/harness-probe-copy");
+    let result = fs::File::open(&path).map_or_else(
+        |error| format!("open {}", errname(&error)),
+        |file| {
+            // SAFETY: a private read-execute mapping of one page of the file just opened, unmapped at once.
+            let at = unsafe {
+                libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, std::os::fd::AsRawFd::as_raw_fd(&file), 0)
+            };
+            if at == libc::MAP_FAILED {
+                return errname(&io::Error::last_os_error());
+            }
+            // SAFETY: the mapping just made.
+            unsafe { libc::munmap(at, 4096) };
+            "mapped".to_owned()
+        },
+    );
+    let _ = fs::remove_file(&path);
+    result
+}
+
+/// What the harness sees of the project path and the leases, in order, as
+/// `profile` prints; last, it execs a copy of itself at the project path,
+/// which prints EXECUTED only if that runs.
+fn view() -> i32 {
+    let pid = std::process::id();
+    let mut lines = Vec::new();
+    let mut check = |name: &str, result: String| lines.push(format!("{name}\t{result}"));
+    check("cwd", std::env::current_dir().map_or_else(|error| errname(&error), |cwd| cwd.display().to_string()));
+    check("TMPDIR", std::env::var("TMPDIR").unwrap_or_default());
+    for dir in ["/work/project", "/work/session"] {
+        check(&format!("names in {dir}"), names(dir));
+        check(&format!("mount at {dir}"), mount_at(dir));
+        check(&format!("write in {dir}"), outcome(write_file(&format!("{dir}/.harness-probe-{pid}"))));
+    }
+    check("map a copy of itself executable in /work/project", map_copy("/work/project"));
+    for line in &lines {
+        println!("{line}");
+    }
+    print!("exec a copy of itself in /work/project\t");
+    let _ = io::stdout().flush();
+    match copy_self("/work/project") {
+        // Returns only if refused, having printed why.
+        Ok(_) => exec(&["/work/project/harness-probe-copy".into(), "harness-probe".into(), "say".into(), "EXECUTED".into()]),
+        Err(error) => {
+            println!("copy {}", errname(&error));
+            1
+        }
+    };
+    let _ = fs::remove_file("/work/project/harness-probe-copy");
+    0
 }
 
 /// Each check of the harness profile, in order; the e2e reads them by name.

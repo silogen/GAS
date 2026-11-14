@@ -21,7 +21,7 @@ use std::{
 use sandbox_protocol::{
     read_json_line, ImageRef, RunnerTemplateReady, GUEST_HARNESS_GID, GUEST_HARNESS_UID,
     GUEST_TOOL_GID, GUEST_TOOL_UID, RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
-    TERMINAL_VSOCK_PORT,
+    TERMINAL_VSOCK_PORT, VIEW_DRIVE_LABEL,
 };
 use serde_json::json;
 use tokio::{
@@ -52,6 +52,8 @@ const TEMPLATE_BOOT_ARGS: &str = "sandbox.snapshot=template clearcpuid=519";
 // own dir; that is what points each clone restored from the template's
 // snapshot at its own drives and vsock socket.
 const WORKSPACE_DRIVE: &str = "workspace.ext4";
+/// The harness's view, with `view_drive`: the guest's `/work/view`.
+const VIEW_DRIVE: &str = "view.ext4";
 const TOKEN_DRIVE: &str = "token.img";
 /// Read-only harness tree, one image for every VM like the rootfs.
 /// Firecracker `is_read_only: true`; guest mounts `ro`.
@@ -486,6 +488,7 @@ async fn build_template(
     let ready = taken.map_err(failed)?;
     for name in [
         WORKSPACE_DRIVE,
+        VIEW_DRIVE,
         TOKEN_DRIVE,
         "pid",
         "api.sock",
@@ -514,6 +517,9 @@ async fn prepare_drives(
         request.workspace_source,
     )
     .await?;
+    if config.view_drive {
+        build_view_image(config, &request.dir.join(VIEW_DRIVE)).await?;
+    }
     // The token travels on its own root-only block device rather than the
     // kernel command line, which every guest process can read. The host
     // time rides along: a clone's clock otherwise resumes at the moment the
@@ -805,15 +811,26 @@ fn vm_config(config: &FirecrackerConfig, template: bool) -> serde_json::Value {
                 config.boot_args_extra
             ).split_whitespace().collect::<Vec<_>>().join(" "),
         },
-        "drives": [
-            {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true},
-            {"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false},
-            {"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true},
-            {"drive_id": "harness", "path_on_host": harness, "is_root_device": false, "is_read_only": true},
-        ],
+        "drives": drives(config, &rootfs, &harness),
         "machine-config": machine_config(config),
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK_SOCKET},
     })
+}
+
+/// vda rootfs, vdb workspace, vdc token, vdd harness, in that order, which
+/// `guest/sandbox-init` relies on; then the view drive when configured, which
+/// the guest finds by its label rather than its place.
+fn drives(config: &FirecrackerConfig, rootfs: &Path, harness: &Path) -> serde_json::Value {
+    let mut drives = vec![
+        json!({"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": true}),
+        json!({"drive_id": "workspace", "path_on_host": WORKSPACE_DRIVE, "is_root_device": false, "is_read_only": false}),
+        json!({"drive_id": "token", "path_on_host": TOKEN_DRIVE, "is_root_device": false, "is_read_only": true}),
+        json!({"drive_id": "harness", "path_on_host": harness, "is_root_device": false, "is_read_only": true}),
+    ];
+    if config.view_drive {
+        drives.push(json!({"drive_id": "view", "path_on_host": VIEW_DRIVE, "is_root_device": false, "is_read_only": false}));
+    }
+    serde_json::Value::Array(drives)
 }
 
 fn machine_config(config: &FirecrackerConfig) -> serde_json::Value {
@@ -829,6 +846,21 @@ fn machine_config(config: &FirecrackerConfig) -> serde_json::Value {
 async fn build_workspace_image(
     config: &FirecrackerConfig,
     image: &Path,
+    source: Option<&Path>,
+) -> Result<(), HelperError> {
+    build_drive_image(config, image, "workspace", (GUEST_TOOL_UID, GUEST_TOOL_GID), source).await
+}
+
+/// The view drive: empty, the harness's own, as large as the workspace drive.
+async fn build_view_image(config: &FirecrackerConfig, image: &Path) -> Result<(), HelperError> {
+    build_drive_image(config, image, VIEW_DRIVE_LABEL, (GUEST_HARNESS_UID, GUEST_HARNESS_GID), None).await
+}
+
+async fn build_drive_image(
+    config: &FirecrackerConfig,
+    image: &Path,
+    label: &str,
+    (uid, gid): (u32, u32),
     source: Option<&Path>,
 ) -> Result<(), HelperError> {
     let size = config
@@ -848,12 +880,12 @@ async fn build_workspace_image(
         "-q",
         "-F",
         "-L",
-        "workspace",
+        label,
         // Disposable per-session disk: no journal keeps creation fast and sparse.
         "-O",
         "^has_journal",
         "-E",
-        &format!("root_owner={GUEST_TOOL_UID}:{GUEST_TOOL_GID},nodiscard"),
+        &format!("root_owner={uid}:{gid},nodiscard"),
     ]);
     if let Some(source) = source {
         command.arg("-d").arg(source);
@@ -1137,6 +1169,7 @@ mod tests {
             harness_source: None,
             harness_size_mib: 64,
             harness_image: "/state/sbx-harness/harness.ext4".into(),
+            view_drive: false,
             mkfs_ext4: "/usr/sbin/mkfs.ext4".into(),
             boot_args_extra: String::new(),
             snapshot_template: false,
@@ -1188,6 +1221,51 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(TEMPLATE_BOOT_ARGS));
+    }
+
+    #[test]
+    fn the_view_drive_comes_last_and_only_when_configured() {
+        let ids = |config: &FirecrackerConfig| {
+            vm_config(config, false)["drives"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["drive_id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&fc_config()), ["rootfs", "workspace", "token", "harness"]);
+        let config = FirecrackerConfig { view_drive: true, ..fc_config() };
+        assert_eq!(ids(&config), ["rootfs", "workspace", "token", "harness", "view"]);
+        let vm = vm_config(&config, false);
+        let view = &vm["drives"][4];
+        assert_eq!(view["path_on_host"], "view.ext4", "relative to the sandbox dir, so each clone has its own");
+        assert_eq!(view["is_read_only"], false);
+        assert_eq!(vm_config(&config, true)["drives"][4]["drive_id"], "view", "the template has it too, for the snapshot");
+    }
+
+    #[tokio::test]
+    async fn the_view_image_is_empty_labelled_and_the_harness_s() {
+        let mkfs = Path::new("/usr/sbin/mkfs.ext4");
+        let debugfs = Path::new("/usr/sbin/debugfs");
+        if !mkfs.exists() || !debugfs.exists() {
+            eprintln!("skipping: e2fsprogs not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sbx-viewimg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join(VIEW_DRIVE);
+        build_view_image(&fc_config(), &image).await.unwrap();
+        let ask = |request: &str| {
+            let out = std::process::Command::new(debugfs).args(["-R", request]).arg(&image).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(ask("stats").contains(&format!("Filesystem volume name:   {VIEW_DRIVE_LABEL}")), "{}", ask("stats"));
+        let root = ask("stat /");
+        assert!(root.contains(&format!("User: {GUEST_HARNESS_UID}")) && root.contains(&format!("Group: {GUEST_HARNESS_GID}")), "{root}");
+        let listing = ask("ls -l /");
+        assert!(!listing.lines().any(|line| line.contains(".py") || line.contains("src")), "{listing}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
