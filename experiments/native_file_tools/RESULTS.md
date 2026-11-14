@@ -115,6 +115,34 @@ The same on 2.1.121 and 2.1.317:
   includes the trailing spaces it strips outside Markdown, a new file in new
   directories, and Write over a CRLF file (written as announced).
 
+## Batch D, in a session VM (`check_batch_d.sh`, at `8d38e59`)
+
+Firecracker, 2 vCPUs, 984 MiB (896 free, no harness running), guest kernel
+6.18.25. `guest_cost.py` ran as the tool user under the sandbox's policy, on
+10,000 files and 202 MB, with the files in the page cache:
+
+| Step (section 10) | Measured | Target |
+|---|---|---|
+| Sync point, no changes: read and hash every file | 129 ms (`sha256sum`; Python SHA-256 146 ms, `b2sum` 172 ms, Python BLAKE2b 213 ms) | 150 ms |
+| Stat walk of the lease | 9.6 ms (`du -a`; Python 58 ms) | 50 ms |
+| Copy back after 10 changed files, walk included | 60 ms | 150 ms |
+| Copy back after 2,000 changed files, walk included | 245 ms | 2 s |
+| Turn switch, the new lease matching the view, both walked | 111 ms | 150 ms |
+
+Every row is within its target. A full refill of the view took 859 ms.
+Check 12 in the guest: none of 20,000 back-to-back writes left the change
+time unchanged; the smallest step was 0.046 ms.
+
+What the sandbox refused on the way, which the runner's own copy has to
+avoid as well: reading `/proc/meminfo` as the tool user, and copying a
+directory's mode and times (`copystat`). Each refused operation is logged
+into the call's output, and a call returns at most 1 MiB, so per-file
+extended-attribute copies of 10,000 files overflowed it.
+
+Still to measure: the same with the harness running beside it (its Node
+process takes part of the 984 MiB, so a 200 MB tree may not stay cached),
+and with BLAKE3 across both vCPUs instead of single-threaded SHA-256.
+
 ## Check 7, in part: AXIS policies and the stable path
 
 The policies in `stack/platforms/halo/axis-policy-*.yaml` name no lease path.
