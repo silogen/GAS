@@ -30,6 +30,14 @@ test("an EDIT directive is a Read, then an Edit, then a reply", () => {
   assert.deepEqual(done, { blocks: [{ type: "text", text: "Edited." }], stop: "end_turn" });
 });
 
+test("a system message after the user's (2.1.317) does not hide the turn", () => {
+  const system = { role: "system", content: [{ type: "text", text: "context" }] };
+  const read = answer([user("EDIT /w/f.txt|a|b"), system]);
+  assert.equal(read.blocks[0].name, "Read");
+  const edit = answer([user("EDIT /w/f.txt|a|b"), use("r1", "Read", { file_path: "/w/f.txt" }), result("r1", "1\ta"), system]);
+  assert.equal(edit.blocks[0].name, "Edit");
+});
+
 test("a failed tool result ends the exchange and says why", () => {
   const msgs = [user("EDIT /w/f.txt|a|b"), use("r1", "Read", { file_path: "/w/f.txt" }), result("r1", "no such file", true)];
   const reply = answer(msgs);

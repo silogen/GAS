@@ -54,13 +54,18 @@ function directiveIn(message) {
 
 /** The answer to a request's `messages`: content blocks and a stop reason. */
 export function answer(messages) {
-  const last = messages.at(-1);
+  // Claude Code 2.1.317 sends a role: system message after the user's, so the
+  // turn is the last user message, not the last message.
+  let at = messages.length - 1;
+  while (at >= 0 && messages[at]?.role !== "user") at -= 1;
+  const last = messages[at];
   const results = blocksOf(last).filter((b) => b?.type === "tool_result");
   if (results.length) {
-    const uses = blocksOf(messages.at(-2)).filter((b) => b?.type === "tool_use");
+    const previous = messages.slice(0, Math.max(at, 0)).findLast((m) => m?.role === "assistant");
+    const uses = blocksOf(previous).filter((b) => b?.type === "tool_use");
     const use = uses.find((u) => u.id === results[0].tool_use_id) ?? uses.at(-1);
     let directive = null;
-    for (let i = messages.length - 2; i >= 0 && !directive; i -= 1) {
+    for (let i = at - 1; i >= 0 && !directive; i -= 1) {
       if (messages[i]?.role === "user") directive = directiveIn(messages[i]);
     }
     const failed = results.find((r) => r.is_error);

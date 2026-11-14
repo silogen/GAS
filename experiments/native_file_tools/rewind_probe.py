@@ -51,7 +51,7 @@ QUERIES = [
     (b"\x1b]11;?\x1b\\", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
     (b"\x1b]10;?\x07", b"\x1b]10;rgb:ffff/ffff/ffff\x07"),
 ]
-ESC, UP, ENTER, CTRL_C = b"\x1b", b"\x1b[A", b"\r", b"\x03"
+ESC, UP, ENTER, CTRL_C, CTRL_U = b"\x1b", b"\x1b[A", b"\r", b"\x03", b"\x15"
 ROWS, COLS = 40, 120
 ORIGINAL, CHANGED = "original line\n", "changed line\n"
 GOVERNED = ("launch", "bare_tools", "hook_safe")
@@ -71,8 +71,18 @@ def variants(mcp):
     }
 
 
+# Claude Code draws a space as a cursor move right and a new line as a move
+# down, so those become text before the rest is dropped.
+CURSOR = re.compile(rb"\x1b\[([0-9;]*)([A-HJKf])")
+
+
 def strip(data):
-    return ANSI.sub(b"", bytes(data)).decode("utf-8", "replace").replace("\r", "")
+    def move(m):
+        if m.group(2) == b"C":
+            return b" " * int(m.group(1) or 1)
+        return b"\n" if m.group(2) in b"ABEFHf" else b""
+
+    return ANSI.sub(b"", CURSOR.sub(move, bytes(data))).decode("utf-8", "replace").replace("\r", "")
 
 
 class Term:
@@ -143,6 +153,10 @@ class Term:
         self.read_once(0.05)
 
     def type_line(self, line):
+        # A restored conversation puts its prompt back in the input; clear it.
+        for _ in range(2):
+            self.send(CTRL_U)
+        self.settle(0.3, 2)
         self.send(line.encode())
         self.settle(0.5, 3)
         self.send(ENTER)
