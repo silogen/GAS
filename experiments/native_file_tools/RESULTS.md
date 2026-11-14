@@ -168,9 +168,18 @@ On 2.1.121:
   holds now", the model called Read, then Edit, and the edit landed on the
   changed content. It did not retry blindly.
 
+The rerun at `685098b` showed why the model did not retry: it called
+`mcp__probe__native_denied` itself, because the proxy's MCP server offered
+it, then replied. So the gateway must take `native_denied` out of the tools
+it forwards. With thinking on, all 4 requests asked for thinking, and the
+answers carried a thinking block.
+
 On 2.1.317 the upstream refused every request with a 400, the baseline's too,
-so this is 2.1.317 against this upstream, not the rewrite. The probe now
-keeps the error's text.
+so this is 2.1.317 against this upstream, not the rewrite. This Azure
+deployment of claude-sonnet-4.6 refuses two things 2.1.317 sends:
+`output_config.effort` ("requires a model that supports per-tu…"), and
+`role 'system'` in the messages ("not supported on this model", P0-2's
+system message). A gateway in front of 2.1.317 has to translate both.
 
 ## Check 7, in part: AXIS policies and the stable path
 

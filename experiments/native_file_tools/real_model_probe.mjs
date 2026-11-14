@@ -19,7 +19,13 @@
 //             file is changed on disk. What does the model do next?
 //
 // Every request goes upstream as JSON.parse then JSON.stringify of what Claude
-// Code sent, in every mode, so the modes differ only by the rewrite.
+// Code sent, in every mode, so the modes differ only by the rewrite. In every
+// mode native_denied is taken out of the tools the model is offered: Claude
+// Code still runs it, but the model must not choose it (it did, as "the same
+// call again", when it was offered). And what this upstream refuses from
+// Claude Code 2.1.317 is translated, as a gateway in front of 2.1.317 has to:
+// output_config.effort is dropped, and role: system messages move into the
+// system prompt.
 //
 // UPSTREAM=<base url> AUTH_HEADER=<name> AUTH_KEY=<key> [MODEL=claude-sonnet-4.6] \
 //   node real_model_probe.mjs --claude BIN --out DIR [--label TEXT]
@@ -89,6 +95,22 @@ function startProxy({ mode, dir }) {
       const parsed = JSON.parse(body);
       parsed.model = MODEL;
       const tools = (parsed.tools ?? []).map((t) => t.name);
+      if (Array.isArray(parsed.tools)) parsed.tools = parsed.tools.filter((t) => t.name !== DENIED);
+      const compat = [];
+      if (parsed.output_config && "effort" in parsed.output_config) {
+        delete parsed.output_config.effort;
+        if (!Object.keys(parsed.output_config).length) delete parsed.output_config;
+        compat.push("output_config.effort dropped");
+      }
+      const systemMessages = (parsed.messages ?? []).filter((m) => m.role === "system");
+      if (systemMessages.length) {
+        const text = (m) => (typeof m.content === "string" ? m.content : (m.content ?? []).map((b) => b.text ?? "").join("\n"));
+        const system = typeof parsed.system === "string" ? [{ type: "text", text: parsed.system }] : [...(parsed.system ?? [])];
+        for (const m of systemMessages) system.push({ type: "text", text: text(m) });
+        parsed.system = system;
+        parsed.messages = parsed.messages.filter((m) => m.role !== "system");
+        compat.push(`${systemMessages.length} system message(s) moved into system`);
+      }
       // Restore every denied block, in every request, to Claude Code's form.
       let restored = 0;
       for (const m of parsed.messages ?? []) {
@@ -132,7 +154,7 @@ function startProxy({ mode, dir }) {
         return res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: String(error) } }));
       }
       const text = await upstream.text();
-      const entry = { seq, status: upstream.status, tools: tools.length, messages: parsed.messages.length, restored, conflict, thinking: !!parsed.thinking };
+      const entry = { seq, status: upstream.status, tools: tools.length, messages: parsed.messages.length, restored, conflict, thinking: !!parsed.thinking, ...(compat.length ? { compat } : {}) };
       let out = text;
       if ((upstream.headers.get("content-type") || "").includes("event-stream")) {
         const events = parseSse(text);
@@ -329,6 +351,8 @@ for (const [name, mode, env] of runs) {
   const failed = state.requests.filter((r) => r.status >= 400);
   const main = state.requests.filter((r) => r.tools);
   say("NOTE", `${label} ${name}: exit ${code}; ${main.length} requests with tools: ${cacheLine(state.requests)}`);
+  const translated = [...new Set(state.requests.flatMap((r) => r.compat ?? []))];
+  if (translated.length) say("NOTE", `${label} ${name}: translated for this upstream: ${translated.join("; ")}`);
   if (failed.length) say("FAIL", `${label} ${name}: the upstream refused ${failed.length} request(s): ${failed.map((r) => `#${r.seq} ${r.status} ${r.error ?? ""}`).join("; ")}`);
   if (mode === "deny") {
     const restoredAt = main.filter((r) => r.restored);
