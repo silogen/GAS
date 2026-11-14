@@ -603,8 +603,23 @@ grep -q 'session=openings-connector .*refusing to start: the launch passed proje
 # --- GAS_HARNESS_TOOLS=planning: the model proposes, GAS authorizes -----------
 AP="$D/approver"
 mkdir -p "$AP"
-APPROVER_GATEWAY_SOCKET="$AP/gateway.sock" APPROVER_ADMIN_SOCKET="$AP/admin.sock" APPROVER_TIMEOUT_S=120 \
-  APPROVER_LOG="$AP/decisions.jsonl" node "$ROOTDIR/approver/approverd.mjs" 2> "$AP/approver.err" &
+# approverd has the kernel name whoever approves, and nobody approves their
+# own session's request. Here the gateway and the person at gas-approve are
+# both this account, so this approver takes the name the approver sends, as
+# off Linux. The kernel-named approver is p-dev's below and the unit tests'.
+cat > "$AP/approver.mjs" <<'EOF'
+const [server, dir] = process.argv.slice(2);
+const { startApprover } = await import(server);
+await startApprover({
+  gatewaySocket: `${dir}/gateway.sock`,
+  adminSocket: `${dir}/admin.sock`,
+  timeoutS: 120,
+  logPath: `${dir}/decisions.jsonl`,
+  readPeer: null,
+  log: (...a) => console.error("[approver]", ...a),
+});
+EOF
+node "$AP/approver.mjs" "$ROOTDIR/approver/server.js" "$AP" 2> "$AP/approver.err" &
 PIDS+=($!)
 for _ in $(seq 1 50); do [ -S "$AP/admin.sock" ] && break; sleep 0.1; done
 cat > "$AP/decider.mjs" <<'EOF'
