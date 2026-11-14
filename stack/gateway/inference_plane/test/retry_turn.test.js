@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createInferenceProxy } from "../server.js";
-import { COMPACTION_INSTRUCTION } from "../anthropic.js";
+import { COMPACTION_INSTRUCTION, conversationDigest } from "../anthropic.js";
 
 function upstream() {
   const server = http.createServer((req, res) => {
@@ -91,6 +91,40 @@ async function withProxy(fn) {
 
 const SYSTEM = [{ type: "text", text: "You are a coding agent." }];
 const ask = (text, extra = {}) => ({ model: "m", max_tokens: 64, system: SYSTEM, messages: [{ role: "user", content: text }], ...extra });
+
+test("conversationDigest: the system prompt and messages, not how the request asks; null with nothing to compare", () => {
+  const d = conversationDigest(ask("run the tests"));
+  assert.match(d, /^[0-9a-f]{64}$/);
+  assert.equal(conversationDigest(ask("run the tests", { model: "other", stream: true, max_tokens: 1, metadata: { user_id: "u" } })), d);
+  assert.notEqual(conversationDigest(ask("run the tests", { system: "another agent" })), d);
+  assert.notEqual(conversationDigest(ask("run the test")), d);
+  for (const body of [{}, { messages: [] }, { input: [] }, { input: "" }, null]) assert.equal(conversationDigest(body), null);
+});
+
+// The fields of a Codex 0.166.0 request (harness capture): its whole
+// conversation, developer instructions included, is `input`.
+test("conversationDigest on a Responses request: instructions, input and the history the provider keeps; not prompt_cache_key", () => {
+  const codex = (input, extra = {}) => ({
+    model: "gpt-5.5", stream: true, input,
+    tools: [{ type: "function", name: "run" }], tool_choice: "auto", parallel_tool_calls: true,
+    reasoning: { effort: "medium" }, store: false, include: ["reasoning.encrypted_content"],
+    prompt_cache_key: "019a-session", client_metadata: { originator: "codex_exec" },
+    ...extra,
+  });
+  const input = [
+    { type: "message", role: "developer", content: [{ type: "input_text", text: "You are Codex." }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "run the tests" }] },
+  ];
+  const d = conversationDigest(codex(input));
+  assert.match(d, /^[0-9a-f]{64}$/);
+  assert.equal(conversationDigest(codex(structuredClone(input), { prompt_cache_key: "other", client_metadata: {}, stream: false })), d);
+  assert.notEqual(conversationDigest(codex([...input, { type: "message", role: "user", content: [{ type: "input_text", text: "and lint" }] }])), d);
+  assert.notEqual(conversationDigest(codex(input, { instructions: "You are another agent." })), d);
+  assert.notEqual(conversationDigest(codex(input, { previous_response_id: "resp_1" })), d);
+  assert.notEqual(conversationDigest(codex(input, { conversation: "conv_1" })), d);
+  assert.equal(conversationDigest(codex("run the tests")), conversationDigest(codex("run the tests", { prompt_cache_key: "x" })));
+  assert.notEqual(conversationDigest(codex("run the tests")), conversationDigest(codex("run the build")));
+});
 
 test("the same first request twice is one turn, classified once, and the second is recorded as its retry", async () => {
   await withProxy(async ({ post, rows, turns, hooks }) => {
