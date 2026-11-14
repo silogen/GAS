@@ -8,6 +8,46 @@ SPDX-License-Identifier: MIT
 
 Halo (Ryzen AI Max+ 395, kernel 6.18.44), 14 Nov 2026.
 
+## Verdict: go
+
+Every go/no-go check that can run before Phase 1 passed, on Claude Code
+2.1.121 and 2.1.317:
+
+| Go/no-go | Check | Result |
+|---|---|---|
+| Rewind is reachable under the governed launch | 0 | passed on the host, and through the session door in the VM (2.1.121) |
+| Rewind can be modelled as a revert | 4 | "Restore code" puts back Claude Code's copy from before its edit, a state the file held earlier |
+| The edit check holds over a corpus | 5 | it accepted every Edit and Write Claude Code made, under both flag sets, and refused every planted line |
+| The cost is within budget | 6 | every row, in the session VM, with the files cached and no harness running |
+| The stable path works | 7 | the AXIS policies name no lease path; a Landlock write rule holds through a bind mount |
+| The restore is stable, and the cache holds | 8 | a denied Edit restored in Claude Code's form, the same in every request, accepted with thinking on and off, and the cache's read kept growing |
+
+Carried into Phase 1, because they need the runner's own code or the harness
+running:
+- the per-call mount namespaces and the view's Landlock rule in the guest
+  kernel (check 7);
+- the cost with the harness running beside it, and with BLAKE3 (check 6);
+- Grep and Glob under the harness profile, which refuses every new process
+  (check 1);
+- what Claude Code writes on a permission prompt's "don't ask again" (check 3).
+
+What the design took from Phase 0:
+- **Launch flags.** Under `staged` the launch uses `--setting-sources ""
+  --strict-mcp-config --tools Read,Edit,Write`, not `--bare`, which offers no
+  Write.
+- **The restore** uses Claude Code's own form of a tool call, which adds
+  `replace_all: false` first to an Edit.
+- **`native_denied` is never offered to the model.** When it was, the model
+  called it instead of retrying.
+- **Trailing spaces.** The edit check allows them stripped from
+  `new_string`, as Claude Code does outside Markdown.
+- **The model's retry after a denial.** It retried its Edit when the error
+  said "Make the same call again".
+
+Not this plan's: `llm-api.amd.com`'s claude-sonnet-4.6 refuses two things
+2.1.317 sends, `output_config.effort` and `role: system` messages. A gateway
+in front of 2.1.317 has to translate both (#87, P1-10).
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
@@ -180,6 +220,35 @@ deployment of claude-sonnet-4.6 refuses two things 2.1.317 sends:
 `output_config.effort` ("requires a model that supports per-tu…"), and
 `role 'system'` in the messages ("not supported on this model", P0-2's
 system message). A gateway in front of 2.1.317 has to translate both.
+
+### Batch E again, at `3f2cdc6`: `native_denied` not offered, 2.1.317 translated
+
+With `native_denied` taken out of the forwarded tools, the model retried its
+Edit after the denial, and the edit landed. That held on both versions,
+thinking on and off. Translated for this upstream (`output_config.effort`
+dropped, the system message moved into the system prompt), 2.1.317 passed
+check 8 as 2.1.121 did:
+
+| | 2.1.121 | 2.1.317 |
+|---|---|---|
+| Cache read, baseline | 7,683, 7,839 | 2,597, 3,356 |
+| Cache read, an Edit denied then restored | 7,683, 7,844, 8,044 | 2,597, 3,356, 3,558 |
+| The same with thinking (one thinking block in the answers) | 7,689, 7,852, 8,054 | 2,601, 3,364, 3,568 |
+| After the conflict error | Read, then Edit | Read, then Edit |
+
+## Check 12: every writer of a lease in the guest
+
+From the runner's code (`sandbox-runner/src/lib.rs`), the runner takes five
+requests. Two of them write in a lease:
+- **Exec:** a tool call as uid 10001, and the runner clearing `.axis-tmp`
+  after it, before the call returns;
+- **Import:** an archive unpacked into the lease.
+
+The others don't. Export reads. StartHarness writes `.mcp.json` and
+`.claude.json` in the harness's home. A call's policy goes to its own
+`call_policy_dir`. Both writers go through the gateway's one-at-a-time
+sandbox queue, so recording after each one sees every change.
+`.axis-tmp` is in `CHANGES_SKIP` and stays out of the view.
 
 ## Check 7, in part: AXIS policies and the stable path
 
