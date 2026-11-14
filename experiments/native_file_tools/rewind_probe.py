@@ -13,7 +13,12 @@ reads the output with its escape sequences stripped. Every screen it acted on
 is saved under DIR/screens, so a run that can't find a menu shows what it saw.
 
   rewind_probe.py --claude BIN --variant NAME --out DIR --model-url URL
-                  --model-log FILE [--label TEXT]
+                  --model-log FILE [--label TEXT] [--external | --compact]
+
+--external changes the file after the edit, as a GAS run copied back into
+the view would, before restoring the code: which content wins?
+--compact runs /compact after the edit instead of rewinding, and records how
+the summary request carries the edit (the model must run with --dump-all).
 
 Writes DIR/result.json and prints one line for the run's summary: NOTE with
 the findings, or FAIL when the probe itself could not run.
@@ -53,7 +58,7 @@ QUERIES = [
 ]
 ESC, UP, ENTER, CTRL_C, CTRL_U = b"\x1b", b"\x1b[A", b"\r", b"\x03", b"\x15"
 ROWS, COLS = 40, 120
-ORIGINAL, CHANGED = "original line\n", "changed line\n"
+ORIGINAL, CHANGED, EXTERNAL = "original line\n", "changed line\n", "external line\n"
 GOVERNED = ("launch", "bare_tools", "hook_safe")
 
 
@@ -205,6 +210,55 @@ def model_requests(log):
         return []
 
 
+def texts(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    out = []
+    for block in content if isinstance(content, list) else []:
+        if block.get("type") == "text":
+            out.append(block.get("text", ""))
+        elif block.get("type") == "tool_result":
+            inner = block.get("content")
+            out += [inner] if isinstance(inner, str) else [b.get("text", "") for b in inner or [] if isinstance(b, dict)]
+    return out
+
+
+def told_about(dump, target):
+    """What a request says about the file, beyond our own prompts."""
+    try:
+        body = json.loads(Path(dump).read_text())
+    except (OSError, ValueError):
+        return None
+    said = []
+    for m in body.get("messages", []):
+        for text in texts(m):
+            if "EDIT " in text or "HELLO" in text:
+                continue
+            if target.name in text or re.search(r"(?i)rewind|restor|revert", text):
+                said.append(f"{m.get('role')}: {text.strip()[:200]}")
+    return said
+
+
+def compact_shape(dump):
+    """How a request carries the earlier tool calls: as blocks, or as text."""
+    body = json.loads(Path(dump).read_text())
+    blocks = [b for m in body.get("messages", []) if isinstance(m.get("content"), list) for b in m["content"]]
+    kinds = {}
+    for b in blocks:
+        kinds[b.get("type")] = kinds.get(b.get("type"), 0) + 1
+    rendered = any(re.search(r"\b(Read|Edit)\(|tool_use|f\.txt", t) for m in body.get("messages", []) for t in texts(m) if "EDIT " not in t)
+    system = body.get("system")
+    head = system if isinstance(system, str) else " ".join(b.get("text", "") for b in system or [] if isinstance(b, dict))
+    return {
+        "messages": len(body.get("messages", [])),
+        "tools": len(body.get("tools") or []),
+        "blocks": kinds,
+        "edit_rendered_as_text": rendered,
+        "system_head": head.strip()[:120],
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--claude", required=True)
@@ -213,8 +267,11 @@ def main():
     ap.add_argument("--model-url", required=True)
     ap.add_argument("--model-log", required=True)
     ap.add_argument("--label", default="")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--external", action="store_true")
+    mode.add_argument("--compact", action="store_true")
     args = ap.parse_args()
-    label = f"{args.label} {args.variant}".strip()
+    label = f"{args.label} {args.variant}{' external' if args.external else ''}{' compact' if args.compact else ''}".strip()
 
     out = Path(args.out).resolve()
     for name in ("cwd", "config", "home", "screens"):
@@ -343,9 +400,24 @@ def main():
             result["cwd_files_after_edit"] = [p for p in tree(cwd) if p != "f.txt"]
             result["config_files_after_edit"] = tree(config)
 
-            how, mark = open_rewind()
-            result["rewind_menu"] = how
-            shot("rewind-menu", mark)
+            how = None
+            if args.compact:
+                seen = len(model_requests(args.model_log))
+                mark = term.mark()
+                term.type_line("/compact")
+                end = time.monotonic() + 90
+                while time.monotonic() < end and not term.exited and len(model_requests(args.model_log)) == seen:
+                    term.read_once(0.3)
+                term.settle(3.0, 60)
+                shot("after-compact", mark)
+                dumps = [e["dump"] for e in model_requests(args.model_log)[seen:] if e.get("dump")]
+                result["compact"] = [compact_shape(out / "requests" / d) for d in dumps]
+            else:
+                if args.external:
+                    target.write_text(EXTERNAL)
+                how, mark = open_rewind()
+                result["rewind_menu"] = how
+                shot("rewind-menu", mark)
             if how:
                 # Back to before the prompt that made the edit. A "(current)"
                 # entry, where the list has one, is the one selected first.
@@ -361,6 +433,7 @@ def main():
                     term.send(ENTER)
                     term.settle(1.0, 5)
                 result["restore_code"] = restored()
+                result["after_restore"] = target.read_text()
                 shot("after-restore-code", mark)
                 result["config_files_after_rewind"] = tree(config)
                 result["cwd_files_after_rewind"] = [p for p in tree(cwd) if p != "f.txt"]
@@ -374,6 +447,8 @@ def main():
                     term.settle(2.0, 30)
                     before = [r for r in model_requests(args.model_log) if r.get("tools")]
                     result["messages_before"] = before[-1]["messages"] if before else None
+                    if before and before[-1].get("dump"):
+                        result["told_after_restore"] = told_about(out / "requests" / before[-1]["dump"], target)
                     how2, mark = open_rewind()
                     shot("rewind-menu-2", mark)
                     if how2:
@@ -416,6 +491,19 @@ def main():
     def yn(value):
         return "not tried" if value is None else ("yes" if value else "no")
 
+    if args.compact:
+        shapes = result.get("compact") or []
+        print(f"  NOTE  {label}: Edit ran: {yn(result.get('edit_ran'))}; /compact sent {len(shapes)} request(s): {json.dumps(shapes)[:500]}")
+        return 0
+    if args.external:
+        what = {
+            ORIGINAL: "its content before the edit, so the outside change was overwritten",
+            EXTERNAL: "the outside change, so the restore left it",
+            CHANGED: "the edit",
+        }.get(result.get("after_restore"), repr(result.get("after_restore")))
+        print(f"  NOTE  {label}: the file was changed outside Claude Code after its edit; restore code left it with {what}")
+    if result.get("told_after_restore") is not None:
+        print(f"  NOTE  {label}: after the restore, the next request said about the file: {result['told_after_restore'] or 'nothing'}")
     native = [t for t in offered if t in ("Read", "Edit", "Write", "Bash", "Glob", "Grep")]
     print(
         f"  NOTE  {label}: native tools offered {native or 'none'} ({len(offered)} tools in all);"

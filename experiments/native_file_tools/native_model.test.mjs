@@ -51,6 +51,56 @@ test("WRITE keeps a | in the content, and other text gets Hello", () => {
   assert.equal(answer([user("HELLO one")]).blocks[0].text, "Hello.");
 });
 
+test("CASE reads the case's file first unless told not to, then makes its call", () => {
+  const cases = {
+    quotes: { tool: "Edit", input: { file_path: "/w/q.py", old_string: "'a'", new_string: "'b'" } },
+    fresh: { tool: "Write", read: false, input: { file_path: "/w/new/f.txt", content: "x\n" } },
+  };
+  const read = answer([user("CASE quotes")], { cases });
+  assert.deepEqual(read.blocks[0].input, { file_path: "/w/q.py" });
+  const edit = answer([user("CASE quotes"), use("r1", "Read", { file_path: "/w/q.py" }), result("r1", "1\t'a'")], { cases });
+  assert.deepEqual(edit.blocks[0].input, cases.quotes.input);
+  assert.equal(answer([user("CASE fresh")], { cases }).blocks[0].name, "Write");
+  assert.match(answer([user("CASE nope")], { cases }).blocks[0].text, /no case nope/);
+});
+
+test("MIX answers a Read with an Edit and the MCP sleep in one response, in the order asked", () => {
+  const start = [user("MIX /w/f|a|b|sleep-first"), use("r1", "Read", { file_path: "/w/f" }), result("r1", "1\ta")];
+  const both = answer(start);
+  assert.deepEqual(both.blocks.map((b) => b.name), ["mcp__probe__sleep", "Edit"]);
+  assert.deepEqual(answer([user("MIX /w/f|a|b|edit-first"), ...start.slice(1)]).blocks.map((b) => b.name), ["Edit", "mcp__probe__sleep"]);
+});
+
+test("GREP, GLOB and HOLD", () => {
+  assert.deepEqual(answer([user("GREP needle|/w/tree")]).blocks[0].input, { pattern: "needle", path: "/w/tree" });
+  assert.equal(answer([user("GLOB **/*.txt|/w/tree")]).blocks[0].name, "Glob");
+  assert.deepEqual(answer([user("HOLD 150|ping")]).hold, { seconds: 150, ping: true });
+});
+
+test("the MCP server lists sleep and logs each call's start and end", async () => {
+  const { mkdtempSync, readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const log = join(mkdtempSync(join(tmpdir(), "native-mcp-")), "model.jsonl");
+  const api = await startNativeModel({ log });
+  try {
+    const rpc = (body) =>
+      fetch(`${api.url}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify(body) });
+    const init = await (await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })).json();
+    assert.equal(init.result.serverInfo.name, "probe");
+    assert.equal((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
+    const list = await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
+    assert.deepEqual(list.result.tools.map((t) => t.name), ["sleep"]);
+    const called = await (await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "sleep", arguments: { ms: 20 } } })).json();
+    assert.equal(called.result.content[0].text, "slept 20 ms");
+    const line = JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1));
+    assert.equal(line.mcp, "sleep");
+    assert.ok(line.end - line.start >= 15);
+  } finally {
+    await api.close();
+  }
+});
+
 test("a rewound conversation is answered from what it now holds", () => {
   // After a rewind to before the EDIT, the history starts again at a new prompt.
   assert.equal(answer([user("HELLO two")]).blocks[0].text, "Hello.");

@@ -54,10 +54,29 @@ leaves `result.json`, the terminal's raw output, the model's request log and
 every screen the probe acted on under `OUT/<version>/<variant>/`.
 
 Check 0b, the same menu through the session door's terminal in the session
-VM, follows once 0a shows which flags keep rewind.
+VM, is a step of `stack/scripts/halo_claude_terminal_e2e.sh` T3.
+
+## Batch B: the other host checks
+
+`check_batch_b.sh OUT` runs, on each Claude Code version with the launch's
+flags:
+
+| Check | Question | Script |
+|---|---|---|
+| 1 | Do Grep and Glob start a process, which the harness profile refuses? | `probes.py tools` |
+| 2 | Does a native Edit run while an MCP call from the same response runs? | `probes.py parallel` |
+| 4 | After a change made outside Claude Code, which content does "restore code" leave, and what does the next request tell the model? | `rewind_probe.py --external` |
+| 5 | Does the commit's check (`edit_check.mjs`) accept Claude Code's own Edit and Write on awkward input, and refuse a planted line? | `probes.py edits` |
+| 8 | Does `/compact` carry an earlier edit as blocks or as text? | `rewind_probe.py --compact` |
+| 9 | Does Claude Code wait 150 s for an answer, with ping events and without? | `probes.py hold` |
+| 11 | Is a project `.mcp.json` ignored under `--strict-mcp-config`? | `probes.py mcpconfig` |
+
+And once, with no Claude Code: check 7's Landlock write rule through a bind
+mount, in a user and mount namespace (`probes.py landlock`), and check 12's
+change-time granularity (`probes.py timestamps`).
 
 ## Tests
 
 ```bash
-node --test experiments/native_file_tools/native_model.test.mjs
+node --test experiments/native_file_tools/native_model.test.mjs experiments/native_file_tools/edit_check.test.mjs
 ```
