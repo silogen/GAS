@@ -55,6 +55,47 @@ Not covered here: 2.1.317 in the session VM (the pin is 2.1.121 until #87),
 and "restore code" in the VM, since the launch offers no native file tool to
 make an edit with (`GAS_UNGOVERNED_TOOLS=refuse`).
 
+## Batch B, on the host (`check_batch_b.sh`, at `5001acd`)
+
+With the interactive launch's flags (`--bare`), on 2.1.121 and 2.1.317. The
+two versions agreed on every check.
+
+- **`--bare` offers only Bash, Edit and Read.** `--tools` narrows that set but
+  can't add to it, so Write, Grep and Glob are never offered under `--bare`.
+  That's why checks 1 and the Write cases of 5 weren't answered here; batch C
+  reruns them under the hook-safe flags.
+- **Check 2:** Claude Code runs a native Edit and an MCP call from the same
+  response one at a time, in the response's order. The Edit wrote the file 6
+  ms before a 3 s MCP call began when it came first, and 6 to 14 ms after the
+  call ended when it came second.
+- **Check 4:** after a change made outside Claude Code, "Restore code" puts
+  back Claude Code's own copy from before its edit, overwriting the outside
+  change. The next request tells the model nothing: the history still says
+  "has been updated successfully", and on 2.1.317 even "(file state is
+  current in your context — no need to Read it back)".
+- **Check 5:** `edit_check.mjs` accepted every real Edit and refused a planted
+  line in each one. That covered a plain edit, `replace_all` over repeated
+  text (`aaaa` to `bb`), curly quotes in the file (Claude Code kept them), a
+  CRLF file (matched with `\n` read as `\r\n`), no trailing newline, a deleted
+  line, trailing spaces in a `.md` file (kept), and a tab with non-ASCII. The
+  exception was trailing spaces in a `.py` file: Claude Code strips them from
+  `new_string` (`a = 2   ` was written as `a = 2`), which the check now
+  allows. A non-unique `old_string` and a missing one were refused by Claude
+  Code with the file unchanged.
+- **Check 8:** `/compact` sends the history as blocks, the tool calls among
+  them (2 `tool_use`, 2 `tool_result`), so the gateway can restore a denied
+  call there as in any request.
+- **Check 9:** both versions waited 150 s for an answer, with a ping every 5 s
+  and without, and printed it with no retry.
+- **Check 11:** under `--strict-mcp-config` a project `.mcp.json` is ignored:
+  no planted tool was offered and no MCP request was made.
+- **Check 7, Landlock:** on Halo's kernel (6.18.44, Landlock ABI 7), a write
+  rule on a directory holds through a bind mount of it, put on the view or on
+  the mount point. A write elsewhere is refused.
+- **Check 12, on the host:** none of 20,000 back-to-back writes left the
+  change time unchanged; the smallest step was 0.012 ms. The guest kernel is
+  still to measure.
+
 ## Check 7, in part: AXIS policies and the stable path
 
 The policies in `stack/platforms/halo/axis-policy-*.yaml` name no lease path.

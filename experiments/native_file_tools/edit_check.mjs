@@ -18,8 +18,10 @@
 // Outside the replaced text the file must be unchanged, byte for byte.
 // Inside it, curly and straight quotes count as the same (Claude Code finds
 // old_string with its quotes straightened, and keeps the file's own quote
-// style in what it writes), and a file with CRLF line endings is matched
-// with old_string's and new_string's \n read as \r\n.
+// style in what it writes); a file with CRLF line endings is matched with
+// old_string's and new_string's \n read as \r\n; and new_string may arrive
+// without the spaces and tabs at the ends of its lines, which Claude Code
+// strips in every file but Markdown.
 //
 // node edit_check.mjs --corpus FILE   checks each entry of a corpus written by
 //   probes.py edits ({name, tool, input, before, after, changed}), and a
@@ -67,10 +69,15 @@ function replacedAt(before, after, at, oldLength, next) {
 }
 
 function forms(input, before) {
-  const out = [{ how: "as announced", old: input.old_string, next: input.new_string }];
+  const trim = (s) => s.replace(/[ \t]+(?=\r?\n|$)/g, "");
+  const base = [{ how: "as announced", old: input.old_string, next: input.new_string }];
   if (before.includes("\r\n")) {
     const crlf = (s) => s.replace(/\r?\n/g, "\r\n");
-    out.push({ how: "with CRLF line endings", old: crlf(input.old_string), next: crlf(input.new_string) });
+    base.push({ how: "with CRLF line endings", old: crlf(input.old_string), next: crlf(input.new_string) });
+  }
+  const out = [...base];
+  for (const f of base) {
+    if (trim(f.next) !== f.next) out.push({ how: `${f.how}, line ends trimmed`, old: f.old, next: trim(f.next) });
   }
   return out;
 }

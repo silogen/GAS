@@ -120,12 +120,17 @@ def session(out, cwd):
     }
 
 
+FLAGS = "launch"
+
+
 def launch_flags(mcp, tools, allowed=None):
-    """The interactive launch's flags (axis_guest_claude_tty_argv), with `tools` offered."""
-    return [
-        "--bare", "--mcp-config", str(mcp), "--strict-mcp-config",
-        "--allowedTools", allowed or tools, "--permission-mode", "default", "--tools", tools,
-    ]
+    """The interactive launch's flags (axis_guest_claude_tty_argv), with `tools`
+    offered; or, with --flags hook_safe, the same without --bare, which keeps
+    settings from every source out instead (--setting-sources "")."""
+    common = ["--mcp-config", str(mcp), "--strict-mcp-config", "--allowedTools", allowed or tools, "--permission-mode", "default", "--tools", tools]
+    if FLAGS == "hook_safe":
+        return ["--setting-sources", "", *common]
+    return ["--bare", *common]
 
 
 def claude(bin_, flags, prompt, cwd, env, timeout=180, wrap=()):
@@ -390,6 +395,56 @@ def check_mcpconfig(args):
         model.close()
 
 
+# ------------------------------------------------- the hook-safe launch flags
+
+CANARY = "CANARY-CLAUDE-MD-native-files"
+
+
+def check_hooksafe(args):
+    """Under the flags, with the file tools offered: do a project hook, a local
+    hook, a user hook, a project MCP server or CLAUDE.md get in?"""
+    out = Path(args.out)
+    cwd = out / "cwd"
+    shutil.rmtree(cwd, ignore_errors=True)
+    (cwd / ".claude").mkdir(parents=True)
+    marks = out / "marks"
+    shutil.rmtree(marks, ignore_errors=True)
+    marks.mkdir()
+
+    def hook(name):
+        return {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"echo ran >> {marks / name}"}]}]}}
+
+    (cwd / ".claude" / "settings.json").write_text(json.dumps(hook("project_hook")))
+    (cwd / ".claude" / "settings.local.json").write_text(json.dumps(hook("local_hook")))
+    rogue = out / "rogue_mcp.sh"
+    rogue.write_text(f"#!/bin/sh\necho started >> {marks / 'project_mcp'}\nsleep 30\n")
+    rogue.chmod(0o755)
+    (cwd / ".mcp.json").write_text(json.dumps({"mcpServers": {"rogue": {"command": str(rogue)}}}))
+    (cwd / "CLAUDE.md").write_text(f"# Project notes\n\n{CANARY}\n")
+    target = cwd / "f.txt"
+    target.write_text("original line\n")
+    model = Model(out, dump_all=True)
+    try:
+        env = {**session(out, cwd), "ANTHROPIC_BASE_URL": model.url}
+        (Path(env["CLAUDE_CONFIG_DIR"]) / "settings.json").write_text(json.dumps(hook("user_hook")))
+        claude(args.claude, launch_flags(empty_mcp(out), "Read,Edit,Write"), f"EDIT {target}|original line|changed line", cwd, env)
+        time.sleep(2)
+        offered = sorted({t for e in model.requests() for t in e["tools"]})
+        edited = target.read_text() == "changed line\n"
+        canary = any(CANARY in p.read_text(errors="replace") for p in (out / "requests").glob("*.json"))
+        got_in = sorted(p.name for p in marks.iterdir())
+        if canary:
+            got_in.append("CLAUDE.md")
+        verdict = "PASS" if edited and not got_in else "FAIL"
+        say(
+            verdict,
+            f"{args.label} {FLAGS} flags with the file tools: tools offered {offered}; the Edit ran: {'yes' if edited else 'no'};"
+            f" planted config that got in: {got_in or 'none'} (project, local and user hooks, a project MCP server, CLAUDE.md)",
+        )
+    finally:
+        model.close()
+
+
 # ---------------------------------------------------------------- check 12
 
 
@@ -504,6 +559,7 @@ CHECKS = {
     "mcpconfig": check_mcpconfig,
     "timestamps": check_timestamps,
     "landlock": check_landlock,
+    "hooksafe": check_hooksafe,
 }
 
 
@@ -514,7 +570,12 @@ def main():
     ap.add_argument("--claude")
     ap.add_argument("--label", default="")
     ap.add_argument("--seconds", type=int, default=150)
+    ap.add_argument("--flags", choices=("launch", "hook_safe"), default="launch")
     args = ap.parse_args()
+    global FLAGS
+    FLAGS = args.flags
+    if args.flags != "launch":
+        args.label = f"{args.label} ({args.flags})".strip()
     if args.check not in ("timestamps", "landlock") and not args.claude:
         ap.error(f"{args.check} needs --claude")
     Path(args.out).mkdir(parents=True, exist_ok=True)

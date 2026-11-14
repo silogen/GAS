@@ -38,6 +38,14 @@ test("a CRLF file is matched with \\n read as \\r\\n", () => {
   assert.equal(r.how, "with CRLF line endings");
 });
 
+test("new_string may lose the spaces at its line ends, and nothing else", () => {
+  assert.equal(editMatches("a = 1\n", edit("a = 1", "a = 2   "), "a = 2\n").ok, true, "stripped, as in a .py file");
+  assert.equal(editMatches("line\n", edit("line", "line  "), "line  \n").ok, true, "kept, as in a .md file");
+  assert.equal(editMatches("a\nb\n", edit("a\nb", "x \ny\t"), "x\ny\n").ok, true, "every line's end");
+  assert.equal(editMatches("a = 1\n", edit("a = 1", "a = 2   "), "a = 2 \n").ok, false, "partly stripped is not either form");
+  assert.equal(editMatches("one\r\ntwo\r\n", edit("one\ntwo", "uno  \ndos"), "uno\r\ndos\r\n").ok, true, "with CRLF too");
+});
+
 test("a Write must be the announced content, and a planted line is never accepted", () => {
   assert.equal(writeMatches({ content: "new\n" }, "new\n").ok, true);
   assert.equal(writeMatches({ content: "new\n" }, "new\nmore\n").ok, false);
