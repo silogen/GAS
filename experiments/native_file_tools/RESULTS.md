@@ -96,6 +96,25 @@ two versions agreed on every check.
   change time unchanged; the smallest step was 0.012 ms. The guest kernel is
   still to measure.
 
+## Batch C, on the host (`check_batch_c.sh`, at `81f72be`)
+
+The same on 2.1.121 and 2.1.317:
+
+- **The hook-safe flags work with the file tools.** Under `--setting-sources
+  "" --strict-mcp-config --tools Read,Edit,Write`, without `--bare`, Claude
+  Code offered Read, Edit and Write (and `DeferredToolPlaceholder` on
+  2.1.317). Of a planted project hook, local hook, user hook, project MCP
+  server and `CLAUDE.md`, none got in. The launch's own `--bare` kept them out
+  too, but offers no Write.
+- **Check 1:** under the hook-safe flags, Grep and Glob are offered and ran,
+  and the probe saw them start no process. It polled `/proc` every 2 ms, since
+  Halo has no `strace`. The harness profile in the session VM, which refuses
+  every new process, is the stronger test.
+- **Check 5 passed:** the edit check accepted every Edit and Write Claude Code
+  made, under both flag sets, and refused a planted line in each. That
+  includes the trailing spaces it strips outside Markdown, a new file in new
+  directories, and Write over a CRLF file (written as announced).
+
 ## Check 7, in part: AXIS policies and the stable path
 
 The policies in `stack/platforms/halo/axis-policy-*.yaml` name no lease path.
