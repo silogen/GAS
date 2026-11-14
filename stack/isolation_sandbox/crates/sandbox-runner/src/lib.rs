@@ -60,6 +60,9 @@ pub const DEFAULT_TOKEN_PATH: &str = "/run/session-sandbox/token";
 pub const DEFAULT_AXIS_PATH: &str = "/usr/local/bin/axis";
 pub const DEFAULT_POLICY_PATH: &str = "/etc/axis/policy.yaml";
 pub const DEFAULT_WORKSPACE_PATH: &str = "/work/session";
+/// Where a call that asks for the stable path sees its lease: an empty
+/// directory in the guest image, mounted over only in that call's namespace.
+pub const DEFAULT_PROJECT_PATH: &str = "/work/project";
 pub const DEFAULT_SETPRIV_PATH: &str = "/usr/bin/setpriv";
 pub const DEFAULT_CALL_POLICY_DIR: &str = "/run/axis-call-policy";
 /// The cgroup v2 a call that carries limits runs in. Calls are serialised and
@@ -87,6 +90,7 @@ const TOOL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 
 mod harness_profile;
 mod pack;
+mod project;
 mod terminal;
 
 /// Variables a request may set. Anything else is refused, so loader and
@@ -205,6 +209,9 @@ pub struct RunnerConfig {
     /// and guest-proxy, whatever the lease allows. `None`: no cap (tests).
     pub memory_total_mb: Option<u64>,
     pub workspace_path: PathBuf,
+    /// An empty directory outside the workspace. A call with `stable_path`
+    /// runs with its lease mounted here, in a mount namespace of its own.
+    pub project_path: PathBuf,
     pub setpriv_path: PathBuf,
     pub tool_user: Option<ToolUser>,
     /// Distinct from `tool_user`. `None` means the runner's own uid (tests).
@@ -236,6 +243,7 @@ impl Default for RunnerConfig {
             call_cgroup: DEFAULT_CALL_CGROUP.into(),
             memory_total_mb: None,
             workspace_path: DEFAULT_WORKSPACE_PATH.into(),
+            project_path: DEFAULT_PROJECT_PATH.into(),
             setpriv_path: DEFAULT_SETPRIV_PATH.into(),
             tool_user: None,
             harness_user: None,
@@ -271,6 +279,7 @@ impl RunnerConfig {
             call_cgroup: path_env("SANDBOX_RUNNER_CALL_CGROUP", defaults.call_cgroup)?,
             memory_total_mb: Some(memory_total_mb()?),
             workspace_path: path_env("SANDBOX_RUNNER_WORKSPACE", defaults.workspace_path)?,
+            project_path: path_env("SANDBOX_RUNNER_PROJECT_PATH", defaults.project_path)?,
             setpriv_path: path_env("SANDBOX_RUNNER_SETPRIV", defaults.setpriv_path)?,
             tool_user: env_string("SANDBOX_RUNNER_TOOL_USER")?
                 .map(|value| ToolUser::parse(&value))
@@ -322,6 +331,7 @@ impl RunnerConfig {
             ("call policy dir", &self.call_policy_dir),
             ("call cgroup", &self.call_cgroup),
             ("workspace", &self.workspace_path),
+            ("project", &self.project_path),
             ("setpriv", &self.setpriv_path),
             ("harness home", &self.harness_home),
             ("harness root", &self.harness_root),
@@ -337,6 +347,14 @@ impl RunnerConfig {
         }
         if self.workspace_path == Path::new("/") {
             return Err(RunnerError::Configuration("workspace must not be /".into()));
+        }
+        if self.project_path == Path::new("/")
+            || self.project_path.starts_with(&self.workspace_path)
+            || self.workspace_path.starts_with(&self.project_path)
+        {
+            return Err(RunnerError::Configuration(
+                "the project path must be outside the workspace, and the workspace outside it".into(),
+            ));
         }
         if self.harness_home == Path::new("/") || self.harness_root == Path::new("/") {
             return Err(RunnerError::Configuration(
@@ -372,8 +390,21 @@ impl RunnerConfig {
 pub struct ToolCommandSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Where the runner checks and starts the call, in its own namespace.
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// With the stable path: the lease mounted at the project path in the
+    /// call's own mount namespace, where the call then runs.
+    pub project: Option<ProjectMount>,
+}
+
+/// A call's lease at the project path. `cwd` is the call's working directory
+/// under `target`, as `cwd` of the spec is under `source`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub cwd: PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -682,10 +713,20 @@ async fn dispatch(
             timeout_ms,
             policy,
             limits,
+            stable_path,
             ..
         } => {
             let started = Instant::now();
-            let built = build_tool_command(config, argv, &cwd, env, timeout_ms, policy.as_deref(), limits.as_ref());
+            let built = build_tool_command(
+                config,
+                argv,
+                &cwd,
+                env,
+                timeout_ms,
+                policy.as_deref(),
+                limits.as_ref(),
+                stable_path,
+            );
             let outcome = match built {
                 Ok((command, timeout_ms)) => {
                     run_tool(config, &command, config.max_output_bytes, timeout_ms).await
@@ -959,7 +1000,9 @@ async fn import_archive(
 /// The prefix cannot be influenced by a request. `<P>` is the baked policy,
 /// or a file the runner writes from the request's `policy` text: the caller
 /// picks the policy for each call, the tool cannot change it. With `limits`,
-/// the invocation starts inside the call cgroup, which carries them.
+/// the invocation starts inside the call cgroup, which carries them. With
+/// `stable_path`, it runs with its lease at the project path.
+#[allow(clippy::too_many_arguments)]
 pub fn build_tool_command(
     config: &RunnerConfig,
     argv: Vec<String>,
@@ -968,17 +1011,20 @@ pub fn build_tool_command(
     timeout_ms: u64,
     policy: Option<&str>,
     limits: Option<&CallLimits>,
+    stable_path: bool,
 ) -> Result<(ToolCommandSpec, u64), RunnerError> {
     validate_argv(&argv)?;
     let cwd = PathBuf::from(cwd);
     validate_cwd_path(&cwd, &config.workspace_path).map_err(RunnerError::InvalidRequest)?;
     validate_environment(&env, &config.env_allow)?;
     let timeout_ms = validate_timeout(timeout_ms, config.max_timeout_ms)?;
+    let project = stable_path.then(|| project_mount(config, &cwd)).transpose()?;
     let policy_path = match policy {
         Some(content) => write_call_policy(&config.call_policy_dir, content)?,
         None => config.policy_path.clone(),
     };
-    let command = tool_command(config, argv, cwd, env, &policy_path);
+    let mut command = tool_command(config, argv, cwd, env, &policy_path);
+    command.project = project;
     let command = match limits {
         Some(limits) => in_cgroup(
             command,
@@ -987,6 +1033,46 @@ pub fn build_tool_command(
         None => command,
     };
     Ok((command, timeout_ms))
+}
+
+/// The lease `cwd` is in, mounted at the project path, and `cwd` there. A
+/// call at the project path runs in a lease, never at the workspace's root.
+fn project_mount(config: &RunnerConfig, cwd: &Path) -> Result<ProjectMount, RunnerError> {
+    let relative = cwd
+        .strip_prefix(&config.workspace_path)
+        .map_err(|_| RunnerError::InvalidRequest("cwd must be inside the workspace".into()))?;
+    let mut parts = relative.components();
+    let Some(Component::Normal(lease)) = parts.next() else {
+        return Err(RunnerError::InvalidRequest(
+            "a call at the project path runs in a lease's directory, not the workspace's root".into(),
+        ));
+    };
+    Ok(ProjectMount {
+        source: config.workspace_path.join(lease),
+        target: config.project_path.clone(),
+        cwd: config.project_path.join(parts.as_path()),
+    })
+}
+
+/// The project path must be an empty directory of its own file system in the
+/// runner's namespace, before a call and after it: a call's lease is mounted
+/// there only in the call's namespace.
+fn check_project_mountpoint(target: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(target).map_err(|error| format!("{}: {error}", target.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", target.display()));
+    }
+    if let Some(parent) = target.parent() {
+        let parent = std::fs::symlink_metadata(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        if parent.dev() != meta.dev() {
+            return Err(format!("{} has something mounted on it", target.display()));
+        }
+    }
+    let mut entries = std::fs::read_dir(target).map_err(|error| format!("{}: {error}", target.display()))?;
+    if entries.next().is_some() {
+        return Err(format!("{} is not empty", target.display()));
+    }
+    Ok(())
 }
 
 /// Least memory kept back from a call for the rest of the machine.
@@ -1192,6 +1278,7 @@ fn tool_command(
         args: prefix,
         cwd,
         env,
+        project: None,
     }
 }
 
@@ -1539,6 +1626,7 @@ fn harness_command(argv: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String
         args: argv.collect(),
         cwd,
         env,
+        project: None,
     }
 }
 
@@ -1727,11 +1815,20 @@ async fn run_tool(
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
     check_real_cwd(&spec.cwd, &config.workspace_path)?;
+    if let Some(project) = &spec.project {
+        check_project_mountpoint(&project.target)
+            .map_err(|message| RunnerError::Configuration(format!("project path: {message}")))?;
+    }
     let outcome = execute(spec, max_output_bytes, timeout_ms).await;
     stop_tools(config.tool_user);
     clear_axis_tmpdir(&config.workspace_path).await?;
     if spec.cwd != config.workspace_path {
         clear_axis_tmpdir(&spec.cwd).await?;
+    }
+    if let Some(project) = &spec.project {
+        check_project_mountpoint(&project.target).map_err(|message| {
+            RunnerError::Internal(format!("after a call at the project path, in the runner's namespace: {message}"))
+        })?;
     }
     outcome
 }
@@ -1845,8 +1942,9 @@ async fn execute_under(
     timeout_ms: u64,
     profile: Option<&harness_profile::Prepared>,
 ) -> Result<CommandOutput, RunnerError> {
-    // AXIS's {tmpdir}: the one scratch directory every lease policy grants.
-    let tmpdir = spec.cwd.join(AXIS_TMPDIR_NAME);
+    // AXIS's {tmpdir}: the one scratch directory every lease policy grants,
+    // under the working directory the call runs in.
+    let tmpdir = spec.project.as_ref().map_or(&spec.cwd, |project| &project.cwd).join(AXIS_TMPDIR_NAME);
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -1866,6 +1964,9 @@ async fn execute_under(
         // whole tool process tree, not just the direct child.
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(project) = &spec.project {
+        project::install(&mut command, project)?;
+    }
     if let Some(profile) = profile {
         profile
             .install_async(&mut command, None)
@@ -2132,9 +2233,11 @@ mod tests {
             100,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(command.program, Path::new(DEFAULT_SETPRIV_PATH));
+        assert_eq!(command.project, None, "a call runs where it is unless it asks for the stable path");
         let axis_at = command
             .args
             .iter()
@@ -2187,6 +2290,7 @@ mod tests {
             100,
             None,
             Some(limits),
+            false,
         )
         .map(|(command, _)| command)
     }
@@ -2201,7 +2305,7 @@ mod tests {
             call_cgroup: cgroup.clone(),
             ..config()
         };
-        let plain = build_tool_command(&config, vec!["true".into()], "/work/session", BTreeMap::new(), 100, None, None)
+        let plain = build_tool_command(&config, vec!["true".into()], "/work/session", BTreeMap::new(), 100, None, None, false)
             .unwrap()
             .0;
         let limited = build_limited(&config, &LIMITS).unwrap();
@@ -2297,6 +2401,7 @@ mod tests {
                     args: vec!["ran".into()],
                     cwd: dir.clone(),
                     env: BTreeMap::new(),
+                    project: None,
                 },
                 procs,
             )
@@ -2318,11 +2423,88 @@ mod tests {
             args: vec!["-c".into(), r#"echo "$TMPDIR $TMP $TEMP""#.into()],
             cwd: dir.clone(),
             env: BTreeMap::new(),
+            project: None,
         };
         let output = execute(&spec, 4096, 5_000).await.unwrap();
         let tmpdir = dir.join(AXIS_TMPDIR_NAME).to_string_lossy().into_owned();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{tmpdir} {tmpdir} {tmpdir}\n"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stable_path_call_runs_in_its_lease_at_the_project_path() {
+        let root = scratch("stable-path");
+        let workspace = root.join("work");
+        std::fs::create_dir_all(workspace.join("L1/src")).unwrap();
+        let config = RunnerConfig {
+            workspace_path: workspace.clone(),
+            project_path: root.join("project"),
+            ..config()
+        };
+        let build = |cwd: &Path| {
+            build_tool_command(&config, vec!["true".into()], cwd.to_str().unwrap(), BTreeMap::new(), 100, None, None, true)
+                .map(|(command, _)| command)
+        };
+        let at_lease = build(&workspace.join("L1")).unwrap();
+        assert_eq!(
+            at_lease.project,
+            Some(ProjectMount { source: workspace.join("L1"), target: root.join("project"), cwd: root.join("project") })
+        );
+        assert_eq!(at_lease.cwd, workspace.join("L1"), "the runner still checks and starts the call at the lease");
+        let below = build(&workspace.join("L1/src")).unwrap();
+        assert_eq!(below.project.unwrap().cwd, root.join("project/src"), "a directory in the lease keeps its place below the project path");
+        assert!(matches!(build(&workspace), Err(RunnerError::InvalidRequest(_))), "the workspace's root is no lease");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_project_path_is_outside_the_workspace() {
+        for (workspace, project) in [("/work/session", "/work/session/project"), ("/work/session/inner", "/work/session"), ("/work/session", "/")] {
+            let config = RunnerConfig { workspace_path: workspace.into(), project_path: project.into(), ..config() };
+            assert!(matches!(config.validate(), Err(RunnerError::Configuration(_))), "{workspace} and {project}");
+        }
+        let config = RunnerConfig { workspace_path: "/work/session".into(), project_path: "/work/project".into(), ..config() };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn the_project_path_must_be_an_empty_directory() {
+        let root = scratch("project-mountpoint");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(check_project_mountpoint(&project).is_ok());
+        std::fs::write(project.join("left"), "x").unwrap();
+        assert!(check_project_mountpoint(&project).unwrap_err().contains("not empty"));
+        std::fs::remove_file(project.join("left")).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        std::fs::write(&project, "x").unwrap();
+        assert!(check_project_mountpoint(&project).unwrap_err().contains("not a directory"));
+        std::fs::remove_file(&project).unwrap();
+        std::os::unix::fs::symlink(&root, &project).unwrap();
+        assert!(check_project_mountpoint(&project).unwrap_err().contains("not a directory"), "a link is not the directory");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_stable_path_call_the_kernel_refuses_fails_to_start() {
+        // Unprivileged, the call's mount namespace is refused, and the call
+        // never runs where it was not asked to.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = scratch("stable-path-refused");
+        std::fs::create_dir_all(root.join("L1")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let spec = ToolCommandSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "touch ran".into()],
+            cwd: root.join("L1"),
+            env: BTreeMap::new(),
+            project: Some(ProjectMount { source: root.join("L1"), target: root.join("project"), cwd: root.join("project") }),
+        };
+        assert!(matches!(execute(&spec, 4096, 5_000).await, Err(RunnerError::SpawnFailed(_))));
+        assert!(!root.join("L1/ran").exists());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     fn policy_arg(command: &ToolCommandSpec) -> PathBuf {
@@ -2351,6 +2533,7 @@ mod tests {
                 100,
                 policy,
                 None,
+                false,
             )
             .unwrap()
             .0
@@ -2641,6 +2824,7 @@ mod tests {
             ],
             cwd: PathBuf::from("/tmp"),
             env: BTreeMap::new(),
+            project: None,
         };
         let error = execute(&spec, 4096, 200).await.unwrap_err();
         assert!(matches!(error, RunnerError::TimedOut));
@@ -2666,6 +2850,7 @@ mod tests {
             ],
             cwd: PathBuf::from("/tmp"),
             env: BTreeMap::new(),
+            project: None,
         };
         let output = execute(&spec, 4096, 5_000).await.unwrap();
         assert_eq!(output.exit_code, 0);

@@ -66,6 +66,10 @@ pub struct ExecSpec {
     /// Resource limits for this call's processes; without, it runs without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<CallLimits>,
+    /// Run the call with its lease at the sandbox's project path
+    /// (`/work/project`), in a mount namespace of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stable_path: bool,
     /// The broker's receipt for this call (its command_id). A helper
     /// configured with a broker redeems it before the exec and refuses the
     /// call without one.

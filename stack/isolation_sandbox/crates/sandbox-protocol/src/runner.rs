@@ -116,6 +116,11 @@ pub enum RunnerRequest {
         /// Limits for this call's processes; `None` runs it without.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<CallLimits>,
+        /// Run the call in its own mount namespace with its lease at the
+        /// runner's project path (`/work/project`), and from there: every lease
+        /// shows at the same path, which AXIS takes as `{workspace}`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stable_path: bool,
     },
     /// Stream the workspace (or `path`, a directory relative to it) back as
     /// a tar archive of at most `max_bytes`.
@@ -308,8 +313,31 @@ mod tests {
             timeout_ms: 1000,
             policy: None,
             limits: None,
+            stable_path: false,
         };
         assert!(!serde_json::to_string(&plain).unwrap().contains("limits"));
+    }
+
+    #[test]
+    fn exec_carries_stable_path_only_when_set() {
+        let plain = r#"{"operation":"exec","version":1,"request_id":"r1","argv":["true"],"cwd":"/work/session/L1","env":{},"timeout_ms":1000}"#;
+        let RunnerRequest::Exec { stable_path, .. } = serde_json::from_str(plain).unwrap() else {
+            panic!("expected exec");
+        };
+        assert!(!stable_path);
+        let stable = plain.replace(r#""timeout_ms":1000"#, r#""timeout_ms":1000,"stable_path":true"#);
+        let parsed: RunnerRequest = serde_json::from_str(&stable).unwrap();
+        let RunnerRequest::Exec { stable_path, .. } = &parsed else {
+            panic!("expected exec");
+        };
+        assert!(*stable_path);
+        assert!(serde_json::to_string(&parsed).unwrap().contains(r#""stable_path":true"#));
+        // Unset, the field is left out, so a runner that predates it still parses the call.
+        let RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, .. } = parsed else {
+            unreachable!()
+        };
+        let unset = RunnerRequest::Exec { version, request_id, argv, cwd, env, timeout_ms, policy, limits, stable_path: false };
+        assert!(!serde_json::to_string(&unset).unwrap().contains("stable_path"));
     }
 
     #[test]

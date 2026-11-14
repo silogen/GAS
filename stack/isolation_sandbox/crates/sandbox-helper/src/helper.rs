@@ -296,6 +296,7 @@ impl Helper {
             timeout_ms: spec.timeout_ms,
             policy: spec.policy,
             limits: spec.limits,
+            stable_path: spec.stable_path,
         };
         let deadline = Duration::from_millis(spec.timeout_ms) + RESPONSE_GRACE;
         let response = match round_trip(&mut channel, &request, deadline).await {

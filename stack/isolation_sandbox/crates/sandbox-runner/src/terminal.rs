@@ -573,6 +573,7 @@ echo "got:$line""#;
             args: vec!["-c".into(), UNDER_PROFILE.into()],
             cwd: dir.clone(),
             env: std::collections::BTreeMap::from([("OUTSIDE".to_owned(), outside.display().to_string())]),
+            project: None,
         };
         let (master, slave) = open_pty(TtySize { rows: 24, cols: 80 }).unwrap();
         let mut child = spawn(&config, &spec, &slave, Some(&profile), None).unwrap();
