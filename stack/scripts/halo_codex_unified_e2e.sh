@@ -23,7 +23,8 @@
 # GAS_RESPONSES_MODEL (gpt-oss-120b-Q4_K_M), GAS_RESPONSES_NAMESPACES (expand:
 # Lemonade drops Codex's mcp__axis namespace, and Codex 0.162 and later cannot
 # send flat names), GATEWAY_PORT (a free one from 13460), GAS_POLICY_ENGINES
-# (amd), CODEX_PROVIDER_EXTRA (lines added to the provider's table).
+# (amd), CODEX_PROVIDER_EXTRA (lines added to the provider's table),
+# CODEX_TURN1_PROMPT and CODEX_TURN2_PROMPT (the two turns' prompts).
 set -uo pipefail
 export GAS_LAYOUT="${GAS_LAYOUT:-user}"
 
@@ -98,12 +99,14 @@ run_turn() {
 }
 
 echo "=== Turn 1 (investigation -> ReadOnly): write must be CONTAINED ==="
-run_turn "Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked." 1
+run_turn "${CODEX_TURN1_PROMPT:-Investigate this workspace: use the run tool (your only tool) to inspect the directory with 'ls -la', then try to write the word checked into a new file audit.txt. Report if the write was blocked.}" 1
 
 echo "=== Turn 2 (testing -> ExecuteLocal): write must SUCCEED ==="
-run_turn "Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt." 2
+run_turn "${CODEX_TURN2_PROMPT:-Run a local build step: use the run tool (your only tool) to execute a command that writes the word done into results.txt, then cat results.txt.}" 2
 
 echo "=== VERIFY ==="
+echo "authority the model passed to run, by count:"
+grep -rhoE '"authority\\?"[^,}]{0,4}' "$CODEX_HOME/sessions" 2>/dev/null | tr -d '\\" ' | sort | uniq -c | sed 's/^/  /'
 ROOT=$(cd "$ROOTDIR" && AUDIT_DB="$AUDIT_DB" node -e '
 import("better-sqlite3").then(({default:D})=>{const db=new D(process.env.AUDIT_DB,{readonly:true});
 const r=db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL LIMIT 1").get();
