@@ -72,7 +72,7 @@ const sseText = (events) =>
 
 /** One proxy for one run: forwards, records, and rewrites by mode. */
 function startProxy({ mode, dir }) {
-  const state = { denied: new Map(), conflicted: false, after: [], requests: [] };
+  const state = { denied: new Map(), conflicted: false, after: [], afterDeny: [], requests: [] };
   let n = 0;
   const server = createServer((req, res) => {
     let body = "";
@@ -146,8 +146,12 @@ function startProxy({ mode, dir }) {
           if (e.json?.type === "content_block_delta" && e.json.delta?.type === "input_json_delta") blocks.get(e.json.index).json += e.json.delta.partial_json;
         }
         entry.answer = [...blocks.values()].map((b) => (b.type === "tool_use" ? b.name : b.type));
+        entry.thinking_blocks = entry.answer.filter((a) => a === "thinking" || a === "redacted_thinking").length;
+        const error = events.find((e) => e.json?.type === "error");
+        if (error) entry.error = JSON.stringify(error.json.error ?? error.json).slice(0, 300);
         // From the answer to the rewritten result on: what the model does next.
         if (state.conflicted) state.after.push(...entry.answer.filter((a) => a !== "text" && a !== "thinking"));
+        if (state.denied.size) state.afterDeny.push(...entry.answer.filter((a) => a !== "thinking").map((a) => (a === "text" ? "a reply" : a)));
         // deny: the first native write of the run reaches Claude Code as native_denied.
         const denyAt = mode === "deny" && state.denied.size === 0 ? [...blocks.entries()].find(([, b]) => b.type === "tool_use" && NATIVE_WRITES.has(b.name)) : null;
         if (denyAt) {
@@ -176,10 +180,10 @@ function startProxy({ mode, dir }) {
           const j = JSON.parse(text);
           entry.cache_read = j.usage?.cache_read_input_tokens ?? 0;
           entry.cache_write = j.usage?.cache_creation_input_tokens ?? 0;
-          entry.error = j.error?.message?.slice(0, 200);
         } catch {
-          entry.error = text.slice(0, 200);
+          /* the body is kept below */
         }
+        if (upstream.status >= 400) entry.error = text.replace(/\s+/g, " ").slice(0, 300);
       }
       state.requests.push(entry);
       appendFileSync(join(dir, "proxy.jsonl"), `${JSON.stringify(entry)}\n`);
@@ -342,7 +346,12 @@ for (const [name, mode, env] of runs) {
       const accepted = !failed.length;
       say(accepted && same ? "PASS" : "FAIL", `${label} ${name}: the upstream accepted ${restoredAt.length} request(s) with the denied ${[...state.denied.values()][0].name} restored${thinking ? ", with thinking on" : ""}; the restored block was ${same ? "the same in every one" : "not the same in every one"}`);
       say(grew ? "PASS" : "NOTE", `${label} ${name}: the prompt cache's read ${grew ? "kept growing" : "did not grow"} across the restore (${reads[at - 1]} then ${reads[at]} tokens)${reads.every((x) => x === 0) ? "; the upstream reports no cache reads at all" : ""}`);
-      say("NOTE", `${label} ${name}: after the denial the model ${edited ? "made the edit again, and it landed" : "did not land the edit"}`);
+      say("NOTE", `${label} ${name}: after the denial the model ${edited ? "made the edit again, and it landed" : "did not land the edit"}; what it answered: ${state.afterDeny.join(", ") || "nothing"}`);
+      if (thinking) {
+        const asked = main.filter((r) => r.thinking).length;
+        const blocks = main.reduce((n, r) => n + (r.thinking_blocks ?? 0), 0);
+        say(asked && blocks ? "PASS" : "NOTE", `${label} ${name}: ${asked} of ${main.length} requests asked for thinking, and the answers carried ${blocks} thinking block(s)`);
+      }
     }
   }
   if (mode === "conflict") {

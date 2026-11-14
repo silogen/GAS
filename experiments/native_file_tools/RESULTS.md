@@ -143,6 +143,35 @@ Still to measure: the same with the harness running beside it (its Node
 process takes part of the 984 MiB, so a 200 MB tree may not stay cached),
 and with BLAKE3 across both vCPUs instead of single-threaded SHA-256.
 
+## Batch E, with the real model (`check_batch_e.sh`, at `116f2bc`)
+
+claude-sonnet-4.6 through `llm-api.amd.com`, Claude Code under the hook-safe
+flags with Read, Edit and Write offered, one task: make `greet.py` return
+"hi, " instead of "hello, ".
+
+On 2.1.121:
+
+- **Check 8 passed.** The proxy turned the model's first Edit into a call to
+  `native_denied` and restored it, in Claude Code's form, in every later
+  request.
+  - The upstream accepted every request, with thinking on and off.
+  - The restored block was the same in every request.
+  - The prompt cache's read kept growing across the restore: 7,748, then
+    7,909, then 8,109 tokens. The baseline with no rewrite went 7,748, then
+    7,909.
+- **After the denial the model did not make the edit again,** though the
+  error said "Make the same call again". For the approval flow, where the
+  model is expected to retry once the approver says yes, the `native_denied`
+  text needs the same care as the conflict error's.
+- **Check 10:** given "GAS did not keep this edit: a command changed greet.py
+  after you read it … Read greet.py again, then make your edit on what it
+  holds now", the model called Read, then Edit, and the edit landed on the
+  changed content. It did not retry blindly.
+
+On 2.1.317 the upstream refused every request with a 400, the baseline's too,
+so this is 2.1.317 against this upstream, not the rewrite. The probe now
+keeps the error's text.
+
 ## Check 7, in part: AXIS policies and the stable path
 
 The policies in `stack/platforms/halo/axis-policy-*.yaml` name no lease path.
