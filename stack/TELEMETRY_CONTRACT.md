@@ -1218,6 +1218,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.betas_removed` | string[] \| absent | `anthropic-beta` values not sent to the frontier (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): those for provider-side tools, and any not in `GAS_FRONTIER_BETAS` when it is set |
 | `request.headers_dropped` | string[] \| absent | Names (never values) of the harness's headers not sent upstream because they are not on the upstream's allow-list (`GAS_FORWARD_HEADERS`), lowercased, each once per session, at most 64 |
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
+| `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn, as when a harness re-sends after a cut stream or an overload. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
 | `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; under `GAS_UNGOVERNED_TOOLS=strip\|strip-all\|refuse`, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered; `result.status` is 403, and every later model call in the session is refused too) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
@@ -1375,7 +1376,10 @@ same label), `granted` (the label the turn got, null when it fell to
 ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
 (such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
-compaction (§6.9).
+compaction (§6.9). A prompt whose system prompt and messages are those of the
+request that opened the current turn is a retry: it continues that turn and is
+not classified again (`llm.request.request.retry_of_turn`, §6.2). Once another
+turn has opened, the same prompt is a new turn.
 
 ### 6.9 `llm.compaction`
 
@@ -1435,7 +1439,8 @@ The inference proxy is the trace authority; it writes to `AXIS_TRACE_STATE`, whi
 the tool connector reads. On the unified gateway a turn opens with
 `llm.turn_classified` and ends with `axis.turn_end` (§3.15) when the next turn
 revokes its leases; both carry the turn's `trace_id`. A compaction (§6.9) is not
-a prompt: it stays in the turn's trace.
+a prompt: it stays in the turn's trace, as does a harness's retry of the prompt
+that opened the turn (§6.8).
 
 **Session lifecycle events** (`session_start` / `session_end`) bracket the whole
 session rather than a single turn, so they carry a **session-scoped** trace: both

@@ -116,6 +116,15 @@ export function historyOf(body) {
   };
 }
 
+/** A digest of the conversation a request carries: its system prompt and its
+ *  whole message list (Messages: `system` and `messages`; Chat: `messages`),
+ *  not how it asks (model, stream, max_tokens, metadata). null without messages. */
+export function conversationDigest(body) {
+  const msgs = body?.messages;
+  if (!Array.isArray(msgs) || msgs.length === 0) return null;
+  return createHash("sha256").update(JSON.stringify([body.system ?? null, msgs])).digest("hex");
+}
+
 /** The text blocks of a request's first message: after a compaction, the summary. */
 export function firstMessageText(body) {
   const content = Array.isArray(body?.messages) ? body.messages[0]?.content : null;
