@@ -390,12 +390,40 @@ test("--harness vm: the gateway serves its channel to gas-channel-socket, and HA
     assert.ok(gatewayText.split("\n").includes(`HARNESS_ARGV='${GUEST_ARGV}'`), gatewayText);
     assert.equal(gateway.HARNESS_ARGV, GUEST_ARGV);
     assert.deepEqual(JSON.parse(gateway.HARNESS_ARGV)[2], 'Say "PONG" \\ then stop.');
+    assert.deepEqual([gateway.HARNESS_TTY, gateway.GAS_UNGOVERNED_TOOLS], [undefined, undefined], "a -p run has no terminal");
     assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] }, profile);
   }
 });
 
+test("a harness that is not a -p run starts on a terminal, under refuse, and --env cannot take either away", { skip }, () => {
+  const tty = JSON.stringify(["/harness/bin/claude", "--bare", "--prompt-like", 'say \\"-p\\"']);
+  for (const profile of ["production", "dev"]) {
+    const { gateway, gatewayText } = generated({ profile, harness: "vm", harnessArgv: tty });
+    assert.deepEqual([gateway.HARNESS_TTY, gateway.GAS_UNGOVERNED_TOOLS], ["1", "refuse"], profile);
+    assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] }, profile);
+  }
+  for (const p of ["-p", "--print"]) {
+    const { gateway } = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude", p, "hi"]) });
+    assert.equal(gateway.HARNESS_TTY, undefined, p);
+  }
+  const tty0 = generated({ harness: "vm", harnessArgv: tty, extra: ["HARNESS_TTY=0"] });
+  assert.equal(tty0.gateway.HARNESS_TTY, "1", "--env cannot set HARNESS_TTY");
+  const loose = generated({ harness: "vm", harnessArgv: tty, extra: ["GAS_UNGOVERNED_TOOLS=strip"] });
+  assert.equal(loose.gateway.GAS_UNGOVERNED_TOOLS, "strip", "a later --env line wins, as systemd reads the file");
+  assert.equal(harnessCheck(loose.gatewayText).code, 1, "and the gateway's own check refuses it, before the installer changes anything");
+  assert.match(harnessCheck(loose.gatewayText).reasons.join("\n"), /GAS_UNGOVERNED_TOOLS=refuse/);
+});
+
+test("installer_keys has the terminal's settings, so a re-run writes them again rather than keeping the last ones", { skip }, () => {
+  const keys = sh("installer_keys").split("\n");
+  for (const k of ["HARNESS_TTY", "GAS_UNGOVERNED_TOOLS", "HARNESS_ARGV", "GATEWAY_CHANNEL"]) assert.ok(keys.includes(k), k);
+  const text = generated({ harness: "vm", harnessArgv: JSON.stringify(["/harness/bin/claude"]) }).gatewayText;
+  assert.ok(!kept(text).some((kv) => /^(HARNESS_TTY|GAS_UNGOVERNED_TOOLS)=/.test(kv)), "not kept from the installer's own lines");
+  const marked = `${text}GAS_UNGOVERNED_TOOLS=refuse\n`;
+  assert.ok(kept(marked).includes("GAS_UNGOVERNED_TOOLS=refuse"), "an --env line below the mark is kept");
+});
+
 const STACK = fileURLToPath(new URL("..", import.meta.url));
-const DEFAULT_PROMPT = "List the tools you have in this session, then stop.";
 const MARK = "# HARNESS_ARGV: the installer default";
 
 /** default_harness_argv's text under these --env settings and this environment. */
@@ -410,9 +438,12 @@ function defaultArgvText(extra = [], env = {}) {
 const defaultArgv = (extra, env) => JSON.parse(defaultArgvText(extra, env));
 const flag = (argv, name) => argv[argv.indexOf(name) + 1].split(",");
 
-test("without --harness-argv, --harness vm starts Claude Code from the harness drive with one prompt and GAS's tool lists", { skip }, () => {
+test("without --harness-argv, --harness vm starts Claude Code's own interface from the harness drive, on a terminal, with GAS's tool lists", { skip }, () => {
   const argv = defaultArgv();
-  assert.deepEqual(argv.slice(0, 3), ["/harness/bin/claude", "-p", DEFAULT_PROMPT]);
+  assert.equal(argv[0], "/harness/bin/claude");
+  assert.ok(!argv.includes("-p") && !argv.includes("--print"), "not a -p run");
+  assert.equal(argv[argv.indexOf("--permission-mode") + 1], "default", "never bypassPermissions");
+  assert.ok(argv.includes("--strict-mcp-config"), "the gateway's server is its only one");
   assert.equal(argv[argv.indexOf("--mcp-config") + 1], "/home/harness/.mcp.json");
   assert.ok(flag(argv, "--allowedTools").includes("mcp__axis__run"));
   assert.ok(flag(argv, "--allowedTools").includes("mcp__axis__read"), "the gateway's file tools, on by default");
@@ -427,6 +458,7 @@ test("without --harness-argv, --harness vm starts Claude Code from the harness d
   assert.equal(r.stdout.trim(), "", "written single-quoted as it stands");
   const { gateway, gatewayText } = generated({ harness: "vm", harnessArgv: text, harnessArgvDefault: 1 });
   assert.equal(gateway.HARNESS_ARGV, text);
+  assert.deepEqual([gateway.HARNESS_TTY, gateway.GAS_UNGOVERNED_TOOLS], ["1", "refuse"]);
   assert.ok(gatewayText.split("\n").includes(MARK), gatewayText);
   assert.deepEqual(harnessCheck(gatewayText), { code: 0, reasons: [] });
   assert.ok(!generated({ harness: "vm", harnessArgv: text }).gatewayText.includes(MARK), "an argv someone named is not marked");

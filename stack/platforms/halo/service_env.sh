@@ -38,10 +38,11 @@ broker_owned(){
 # productionGuard would then treat the file as non-production and skip every
 # check. The installer refuses --env GAS_PROFILE=... for the same reason.
 # --harness chooses HARNESS_IN_VM, and with it whether HARNESS_ARGV is read and
-# where the helper finds the gateway's channel.
+# where the helper finds the gateway's channel; --harness-argv whether it runs
+# on a terminal (HARNESS_TTY).
 reserved_env(){
   case "${1%%=*}" in
-    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV) return 0 ;;
+    GAS_PROFILE|HARNESS_IN_VM|HARNESS_ARGV|HARNESS_TTY) return 0 ;;
     GATEWAY_CHANNEL|GATEWAY_CHANNEL_GID|AXIS_CHANNEL_DIR|AXIS_CHANNEL_HTTP_SOCK) return 0 ;;
     *) return 1 ;;
   esac
@@ -60,11 +61,11 @@ harness_argv_refusal(){
 }
 
 # What a --harness vm install starts when neither --harness-argv nor the last
-# install names a harness: Claude Code from the harness drive with one prompt
-# and GAS's tool lists (scripts/tool_gating.env.sh, under the --env settings
-# that change them). The one place the default is chosen. gateway.env marks it,
-# so a re-run writes the default of then rather than keeping this one.
-DEFAULT_HARNESS_PROMPT="List the tools you have in this session, then stop."
+# install names a harness: Claude Code's own interface from the harness drive,
+# on a terminal the desk user attaches to (gas claude), with GAS's tool lists
+# (scripts/tool_gating.env.sh, under the --env settings that change them) in
+# its default permission mode. The one place the default is chosen. gateway.env
+# marks it, so a re-run writes the default of then rather than keeping this one.
 HARNESS_ARGV_DEFAULT_MARK="# HARNESS_ARGV: the installer default"
 default_harness_argv(){ # STACK
   (
@@ -73,9 +74,18 @@ default_harness_argv(){ # STACK
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
     # shellcheck source=../../scripts/tool_gating.env.sh
     . "$1/scripts/tool_gating.env.sh" \
-      && axis_guest_claude_argv "$DEFAULT_HARNESS_PROMPT" >/dev/null \
+      && axis_guest_claude_tty_argv >/dev/null \
       && printf '%s' "$HARNESS_ARGV"
   )
+}
+
+# Whether the harness $1 (HARNESS_ARGV's JSON) runs on a terminal: every one
+# but a -p run, which the gateway refuses to start on one.
+harness_on_terminal(){
+  case "$1" in
+    *'"-p"'* | *'"--print"'*) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 # Sets HARNESS_ARGV and HARNESS_ARGV_DEFAULT (1 for the default) for --harness
@@ -168,6 +178,13 @@ gateway_env(){
       if [ -n "${HARNESS_ARGV:-}" ]; then
         [ "${HARNESS_ARGV_DEFAULT:-0}" = 0 ] || echo "$HARNESS_ARGV_DEFAULT_MARK"
         echo "HARNESS_ARGV='$HARNESS_ARGV'"
+        # A person types to it, so a call to a tool the gateway did not offer
+        # stops the session's model calls; an --env line below cannot loosen
+        # that, as the gateway refuses to start it.
+        if harness_on_terminal "$HARNESS_ARGV"; then
+          echo "HARNESS_TTY=1"
+          echo "GAS_UNGOVERNED_TOOLS=refuse"
+        fi
       fi
       ;;
   esac
@@ -204,8 +221,11 @@ gateway_env(){
 installer_keys(){
   (
     # shellcheck disable=SC2034 # gateway_env reads them
-    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production HARNESS=host LOCAL_MODEL=model
+    EXTRA_ENV=() APPROVERS=(approver) CRED=1 PERSON=1 PROFILE=production LOCAL_MODEL=model
+    HARNESS=host
     for NO_DC in 0 1; do gateway_env catalog token servers; done
+    HARNESS=vm HARNESS_ARGV='["claude"]' NO_DC=0
+    gateway_env catalog token servers
   ) | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | sort -u
 }
 

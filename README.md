@@ -116,7 +116,10 @@ Re-running is safe. On a desk where the protected services run, `install.sh`
 is the first half of an upgrade: it leaves the services alone and ends with
 the second half, `install_service_accounts.sh --upgrade`, which prints its plan
 and keeps the install's settings (`stack/SETUP.md`, "Upgrade an installed
-desk"). Node goes to `~/.nvm`, everything else to
+desk"). There, as `gas.cmd claude` does on Windows, the desk user runs
+`gas claude`: it starts the session and puts the terminal on a governed
+Claude Code in the session microVM (Ctrl-] detaches, `gas claude` attaches
+again). Node goes to `~/.nvm`, everything else to
 `~/halo-toolchain` (`HALO_TOOLS`); dotfiles are not touched, which is why each
 shell sources `env.sh`. Versions are pinned in
 [`stack/platforms/halo/versions.env`](./stack/platforms/halo/versions.env)

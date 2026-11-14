@@ -71,8 +71,10 @@
 # command --harness-argv names, a JSON array of strings (scripts/tool_gating.env.sh
 # axis_guest_claude_argv prints Claude's), from the Claude harness tree
 # install_microvm.sh packs beside the microVM artifacts (--microvm). Without
-# --harness-argv it is Claude Code with a fixed prompt and GAS's tool lists
-# (default_harness_argv in service_env.sh), which answers and exits. The gateway
+# --harness-argv it is Claude Code's own interface with GAS's tool lists
+# (default_harness_argv in service_env.sh), on a terminal --desk-user attaches
+# to with `gas claude`. Every harness but a -p run starts on a terminal
+# (HARNESS_TTY=1, with GAS_UNGOVERNED_TOOLS=refuse). The gateway
 # then binds no TCP port: it serves /run/gas-channel/http.sock, which only gas
 # and gas-sandbox (group gas-channel-socket) can reach, and the helper splices
 # the guest's HTTP to it. host runs Claude Code on this machine as --desk-user,
@@ -100,9 +102,10 @@
 # Creates:
 #   /opt/gas            root, read-only: this stack (no Rust build, no ledgers), its
 #                       node_modules, Node, sandbox-helper, the microVM artifacts,
-#                       DefenseClaw and its rule packs, and .gas-ref (the commit); with
-#                       --harness vm also axis-channel, libaxis_channel.so and the
-#                       Claude harness tree
+#                       DefenseClaw and its rule packs, the gas command (gas.sh), and
+#                       .gas-ref (the commit); with --harness vm also axis-channel,
+#                       libaxis_channel.so and the Claude harness tree
+#   /usr/local/bin/gas  a link to /opt/gas/bin/gas, unless something else is there
 #   /etc/gas            root: gateway.env (and gateway.env.previous) and broker.env
 #                       (0600, systemd reads them),
 #                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
@@ -162,6 +165,7 @@ STACK="$(cd "$HALO_DIR/../.." && pwd)"
 OPT=/opt/gas ETC=/etc/gas VAR=/var/lib/gas AUDIT=/var/lib/gas-audit POLICY=/var/lib/gas-policy SANDBOX=/var/lib/gas-sandbox
 BROKER=/var/lib/gas-broker
 UNITS=/etc/systemd/system
+GAS_LINK=/usr/local/bin/gas
 say(){ printf '\n\033[1;36m[gas-install]\033[0m %s\n' "$*"; }
 die(){ echo "install_service_accounts: $*" >&2; exit 2; }
 
@@ -171,8 +175,9 @@ uninstall(){
     rm -f "$UNITS/$u.service"
   done
   systemctl daemon-reload
+  [ "$(readlink "$GAS_LINK" 2>/dev/null)" != "$OPT/bin/gas" ] || rm -f "$GAS_LINK"
   rm -rf "$OPT"
-  echo "removed the gas-gateway, gas-cred, gas-policy, gas-sandbox and gas-broker units and $OPT"
+  echo "removed the gas-gateway, gas-cred, gas-policy, gas-sandbox and gas-broker units, $OPT and $GAS_LINK"
   echo "kept: $ETC (with the App key), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
@@ -347,7 +352,7 @@ case "$HARNESS" in
     if [ -n "$given_argv" ]; then
       say "the session microVM starts the harness --harness-argv names"
     elif [ "$HARNESS_ARGV_DEFAULT" = 1 ]; then
-      say "the session microVM starts the default harness: Claude Code, prompted \"$DEFAULT_HARNESS_PROMPT\" (--harness-argv names another)"
+      say "the session microVM starts the default harness: Claude Code on a terminal, which $DESK_USER attaches to with gas claude (--harness-argv names another)"
     else
       say "the session microVM starts the harness the last install named (--harness-argv names another)"
     fi
@@ -643,6 +648,7 @@ tar -C "$STACK" --exclude=./isolation_sandbox/target --exclude=./.git \
   --exclude='./*.db' --exclude='./*.db-wal' --exclude='./*.db-shm' --exclude='./*.wallet.json' --exclude='./*.state' \
   -cf - . | tar -C "$OPT.new/stack" --no-same-owner -xf -
 install -m 0755 "$NODE" "$OPT.new/bin/node"
+install -m 0755 "$STACK/platforms/halo/gas.sh" "$OPT.new/bin/gas"
 install -m 0755 "$HELPER" "$OPT.new/bin/sandbox-helper"
 install -m 0755 "$MICROVM/firecracker" "$OPT.new/microvm/firecracker"
 install -m 0644 "$MICROVM/vmlinux" "$OPT.new/microvm/vmlinux"
@@ -668,6 +674,14 @@ rm -rf "$OPT.old"
 [ ! -d "$OPT" ] || mv "$OPT" "$OPT.old"
 mv "$OPT.new" "$OPT"
 rm -rf "$OPT.old"
+# The desk's people run gas from their PATH; a gas that is not this one stays.
+GAS_CMD="$OPT/bin/gas"
+if [ ! -e "$GAS_LINK" ] && [ ! -L "$GAS_LINK" ] || [ "$(readlink "$GAS_LINK" 2>/dev/null)" = "$OPT/bin/gas" ]; then
+  ln -sfn "$OPT/bin/gas" "$GAS_LINK"
+  GAS_CMD=gas
+else
+  echo "warning: $GAS_LINK is not GAS's; the gas command is $OPT/bin/gas" >&2
+fi
 
 say "config in $ETC"
 install -d -m 0755 "$ETC"
@@ -1062,10 +1076,16 @@ $(if [ "$PERSON" = 1 ]; then
   echo "              $OPT/bin/node $OPT/stack/scripts/gas_signin.mjs <server>   (and --status, --signout <server>)"
   echo "              (group gas-signin: log in again first; gas-cred keeps the tokens in /var/lib/gas-cred)"
 fi)
+$(if [ "$HARNESS" = vm ] && harness_on_terminal "$HARNESS_ARGV"; then
+  echo "  claude      as $DESK_USER: $GAS_CMD claude    starts the session and puts the terminal on"
+  echo "              Claude Code in the session microVM; Ctrl-] detaches, $GAS_CMD claude attaches again"
+  echo "              ($GAS_CMD status: the services and the session; approvers: $GAS_CMD approve)"
+fi)
   session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
               (group gas-session: log in again first; the gateway runs nothing until then,
               and the session is the account the kernel names; --new-work for new work
-              or --resume <root> for one of $DESK_USER's while the ledger holds live work)
+              or --resume <root> for one of $DESK_USER's while the ledger holds live work;
+              gas claude takes the same two)
   /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it); model
               calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
               with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
