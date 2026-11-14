@@ -290,7 +290,7 @@ server.tool(
     "`export <path> ...` is GAS's own command, not the shell's: it hands those files to " +
     "a later `git push` of this work, which changes only those paths on the branch, and runs in a " +
     "turn that can write, not in the turn that pushes. " +
-    "Pass authority as a catalog role_id " +
+    "authority is optional: leave it out to act with this turn's own authority; it is a catalog role_id " +
     `integer (${roleHelp || "see catalog"}).`,
   {
     command: z.string().describe("The shell command to execute."),
@@ -298,7 +298,9 @@ server.tool(
       .union([z.number(), z.string()])
       .optional()
       .describe(
-        `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+        `Leave it out to act with this turn's own authority. Give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
+          "only to act as that role: a narrower role runs narrower, and one above this turn's never runs with more than this turn's authority. " +
+          "Not a label and not a lease id.",
       ),
   },
   async ({ command, authority }, extra) => {
