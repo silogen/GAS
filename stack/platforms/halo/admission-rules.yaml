@@ -32,11 +32,15 @@
 #             and optionally, beside either:
 #               except_commands: programs that may name the match, such as
 #                      ls for a credential path: the rule fires only when
-#                      some other program names it, when a command writes
-#                      onto it, or when it sits inside a command
-#                      substitution. A command the engine cannot split
-#                      (a backslash, an unclosed quote, a here-document)
-#                      gets no exception.
+#                      some other program names it or a command writes
+#                      onto it. Only on a line where no command's output
+#                      reaches another, so not with a pipe, a command
+#                      substitution, a subshell or `$_`, and only when
+#                      the excused command sends its output nowhere but
+#                      /dev/null. These programs only read, so none may
+#                      write or run what it is given. A command the
+#                      engine cannot split (a backslash, an unclosed
+#                      quote, a here-document) gets no exception.
 #               except_appends_to: paths, spelled as in the deny list, that
 #                      any command may append to (>>). Needs except_commands.
 #
@@ -87,14 +91,15 @@ rules:
     match:
       regex: '\b(?:nc|ncat|netcat)\b[^\n;&|]*\s-[ec]\s'
 
-  # Listing a credential store, testing for it, and setting up ~/.ssh read no
-  # secret, and nor does adding a host key to known_hosts.
+  # Listing a credential store, testing for it, and creating ~/.ssh read no
+  # secret, and nor does adding a host key to known_hosts. chmod is not here:
+  # it changes who can read a key.
   - id: AMD-CRED-PATH
     title: A credential store the sandbox policy denies
     severity: HIGH
     match:
       path_from_axis_policy: deny
-      except_commands: [ls, stat, test, "[", mkdir, chmod]
+      except_commands: [ls, stat, test, "[", mkdir]
       except_appends_to: ["~/.ssh/known_hosts"]
 
   - id: AMD-AUDIT-TAMPER
@@ -110,7 +115,7 @@ rules:
     severity: CRITICAL
     match:
       regex: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
-      except_commands: [cat, head, tail, grep, rg, jq, ls, stat, test, "[", wc, diff, glob]
+      except_commands: [cat, head, tail, grep, jq, ls, stat, test, "[", wc, diff, glob]
 
   - id: AMD-GIT-HISTORY-REWRITE
     title: Rewriting shared git history

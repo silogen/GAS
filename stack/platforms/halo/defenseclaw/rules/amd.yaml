@@ -96,6 +96,26 @@ rules:
     confidence: 0.9
     tags: [amd, credential]
 
+  # The listing exception holds only while no command's output reaches
+  # another: `ls ~/.ssh/id_rsa | xargs cat` lists the key, then reads it. A
+  # rule of its own, like AMD-GIT-FORCE-PUSH, so AMD-CRED-PATH's expression
+  # does not grow. A known_hosts append through a pipe (`| tee -a`) is
+  # refused too.
+  - id: AMD-CRED-PATH-PIPED
+    tool_call_only: true
+    expression: >-
+      f.data_flows.exists(x, x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN) &&
+      f.paths.exists(p,
+        p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
+        p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
+        p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
+        p.normalized.endsWith('/.docker/config.json'))
+    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    title: "A credential store the sandbox policy denies"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, credential]
+
   - id: AMD-AUDIT-TAMPER
     tool_call_only: true
     expression: >-
@@ -122,6 +142,21 @@ rules:
           defenseclaw.guardrail.semantic.v1.PathAccess.PATH_ACCESS_METADATA]) &&
         (p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
          p.normalized.endsWith('.mcp.json')))
+    pattern: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
+    title: "Writing the harness configuration"
+    severity: CRITICAL
+    confidence: 0.95
+    tags: [amd, tampering]
+
+  # As AMD-CRED-PATH-PIPED: `ls .claude/settings.json | xargs sed -i …`
+  # writes a file only the listing names.
+  - id: AMD-HARNESS-CONFIG-PIPED
+    tool_call_only: true
+    expression: >-
+      f.data_flows.exists(x, x.to == defenseclaw.guardrail.semantic.v1.DataKind.DATA_KIND_STDIN) &&
+      f.paths.exists(p,
+        p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
+        p.normalized.endsWith('.mcp.json'))
     pattern: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
     title: "Writing the harness configuration"
     severity: CRITICAL

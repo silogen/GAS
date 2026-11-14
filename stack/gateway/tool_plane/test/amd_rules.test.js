@@ -81,14 +81,22 @@ test("a rules file the engine cannot enforce as written is refused at load", () 
 });
 
 test("simpleCommands splits a line into commands, words and redirections, and gives up where it cannot follow", () => {
-  assert.deepEqual(simpleCommands(`ls -la "$HOME/.ssh" 2>/dev/null && ssh-keyscan h >> k; cat 'a b'|wc`), [
-    { words: [{ text: "ls", substitutes: false }, { text: "-la", substitutes: false }, { text: "$HOME/.ssh", substitutes: false }], redirects: [{ op: ">", target: "/dev/null" }] },
-    { words: [{ text: "ssh-keyscan", substitutes: false }, { text: "h", substitutes: false }], redirects: [{ op: ">>", target: "k" }] },
-    { words: [{ text: "cat", substitutes: false }, { text: "a b", substitutes: false }], redirects: [] },
-    { words: [{ text: "wc", substitutes: false }], redirects: [] },
-  ]);
-  assert.deepEqual(simpleCommands("ls $(cat k)").map((c) => c.words.map((w) => w.text)), [["ls", "$"], ["cat", "k"]]);
-  assert.equal(simpleCommands(`ls "$(cat k)"`)[0].words[1].substitutes, true);
+  assert.deepEqual(simpleCommands(`ls -la "$HOME/.ssh" 2>/dev/null && ssh-keyscan h >> k; cat 'a b' &> o || wc`), {
+    commands: [
+      { words: ["ls", "-la", "$HOME/.ssh"], redirects: [{ op: ">", target: "/dev/null" }] },
+      { words: ["ssh-keyscan", "h"], redirects: [{ op: ">>", target: "k" }] },
+      { words: ["cat", "a b"], redirects: [{ op: "&>", target: "o" }] },
+      { words: ["wc"], redirects: [] },
+    ],
+    passesOutput: false,
+  });
+  assert.deepEqual(simpleCommands("ls $(cat k)").commands.map((c) => c.words), [["ls", "$"], ["cat", "k"]]);
+  for (const line of ["ls k | wc", "ls k |& wc", "ls $(cat k)", "ls `cat k`", `ls "$(cat k)"`, "(ls k)", "test -f k && cat $_", `test -f k && cat "\${_}"`]) {
+    assert.equal(simpleCommands(line).passesOutput, true, line);
+  }
+  for (const line of ["ls k || wc", "ls k; wc", "ls k & wc", "echo $_x", "echo '$_'"]) {
+    assert.equal(simpleCommands(line).passesOutput, false, line);
+  }
   for (const line of ["ls a\\ b", "ls 'open", "cat <<EOF\nx\nEOF", "diff <(cat k) x", "ls >"]) {
     assert.equal(simpleCommands(line), null, line);
   }

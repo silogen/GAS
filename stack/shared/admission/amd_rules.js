@@ -64,32 +64,36 @@ export function denyPathRegex(denyList, home = homedir()) {
   return new RegExp(`(?:${alternatives.join("|")})(?=$|[\\s/'"\`;|&)<>])`);
 }
 
+/** `$_`, the previous command's last argument, so `test -f k && cat $_`. */
+const LAST_ARGUMENT = /\$\{?_(?!\w)/;
+
 /**
  * The simple commands in a command line, as far as a rule's exceptions need
  * them: each one's words, quotes removed, and its redirections. Null for what
  * this reader does not follow (a backslash, an unclosed quote, a
  * here-document, process substitution), so an exception never applies to a
- * command it could not read. A word marked `substitutes` holds a command
- * substitution inside double quotes; outside quotes, `$(`, `(` and backquotes
- * end the command, so what they run is read as a command of its own.
- * @returns {{ words: { text: string, substitutes: boolean }[],
- *   redirects: { op: string, target: string }[] }[] | null}
+ * command it could not read. `passesOutput` is set when one command's output
+ * or arguments can reach another: a pipe, a command substitution (quoted or
+ * not), a subshell, or `$_`. Outside quotes, `$(`, `(` and backquotes end the
+ * command, so what they run is read as a command of its own.
+ * @returns {{ commands: { words: string[], redirects: { op: string, target: string }[] }[],
+ *   passesOutput: boolean } | null}
  */
 export function simpleCommands(line) {
   const commands = [];
+  let passesOutput = false;
   let words = [];
   let redirects = [];
   let word = null;
   let redirectOp = null;
-  const append = (text, substitutes = false) => {
-    word ??= { text: "", substitutes: false, quoted: false };
+  const append = (text) => {
+    word ??= { text: "", quoted: false };
     word.text += text;
-    word.substitutes ||= substitutes;
   };
   const endWord = () => {
     if (word === null) return;
     if (redirectOp !== null) redirects.push({ op: redirectOp, target: word.text });
-    else words.push({ text: word.text, substitutes: word.substitutes });
+    else words.push(word.text);
     word = null;
     redirectOp = null;
   };
@@ -108,14 +112,21 @@ export function simpleCommands(line) {
       const end = line.indexOf(ch, i + 1);
       if (end < 0) return null;
       const inner = line.slice(i + 1, end);
-      append(inner, ch === '"' && /\$\(|`/.test(inner));
+      if (ch === '"' && (/\$\(|`/.test(inner) || LAST_ARGUMENT.test(inner))) passesOutput = true;
+      append(inner);
       word.quoted = true;
       i = end;
     } else if (ch === " " || ch === "\t") {
       endWord();
-    } else if ("\n\r;&|()`".includes(ch)) {
+    } else if (ch === "|" && line[i + 1] === "|") {
       if (!endCommand()) return null;
-    } else if (ch === "<" || ch === ">") {
+      i += 1;
+    } else if ("\n\r;".includes(ch) || (ch === "&" && line[i + 1] !== ">")) {
+      if (!endCommand()) return null;
+    } else if ("|()`".includes(ch)) {
+      passesOutput = true;
+      if (!endCommand()) return null;
+    } else if (ch === "<" || ch === ">" || ch === "&") {
       if (word && !word.quoted && /^\d+$/.test(word.text)) word = null;
       else endWord();
       if (redirectOp !== null) return null;
@@ -127,38 +138,45 @@ export function simpleCommands(line) {
       redirectOp = op;
       i = j - 1;
     } else {
+      if (ch === "$" && LAST_ARGUMENT.test(line.slice(i))) passesOutput = true;
       append(ch);
     }
   }
-  return endCommand() ? commands : null;
+  return endCommand() ? { commands, passesOutput } : null;
 }
+
+/** Output sent nowhere another command could read it: /dev/null, or a file
+ *  descriptor (`2>&1`, `>&-`). */
+const DISCARDED = /^(?:\/dev\/null|\d+|-)$/;
 
 /**
  * A rule's test with its exceptions. The rule's regex finds the path in the
  * command; the match is excused when every simple command that names it
- * either is one of `commands` and does not redirect onto it, or only
- * appends to it (>>) where `appendsTo` allows. A command that names the path
- * as its program, inside a command substitution, or as an input redirection
- * is never excused, and nor is a line simpleCommands() cannot read.
+ * either is one of `commands`, or only appends to it (>>) where `appendsTo`
+ * allows. An excused command's output must stay where the developer sees
+ * it, so nothing is excused on a line where output passes from one command
+ * to another (see simpleCommands), nor for a command that sends its output
+ * to a file. A command that names the path as its program or redirects onto
+ * it is never excused, and nor is a line simpleCommands() cannot read.
  */
 function withExceptions(regex, { commands, appendsTo }) {
   return (line) => {
     if (!regex.test(line)) return false;
     const parsed = simpleCommands(line);
-    if (!parsed) return true;
+    if (!parsed || parsed.passesOutput) return true;
     let named = false;
-    for (const { words, redirects } of parsed) {
-      const program = words[0]?.text;
+    for (const { words, redirects } of parsed.commands) {
+      const [program, ...args] = words;
       if (program !== undefined && regex.test(program)) return true;
       for (const r of redirects) {
         if (!regex.test(r.target)) continue;
         named = true;
         if (!(r.op === ">>" && appendsTo?.test(r.target))) return true;
       }
-      const args = words.slice(1).filter((w) => regex.test(w.text));
-      if (args.length === 0) continue;
+      if (!args.some((a) => regex.test(a))) continue;
       named = true;
-      if (!commands.has(program) || args.some((w) => w.substitutes)) return true;
+      if (!commands.has(program)) return true;
+      if (redirects.some((r) => r.op.includes(">") && !DISCARDED.test(r.target))) return true;
     }
     return !named;
   };
