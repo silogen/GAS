@@ -56,7 +56,17 @@ const sandbox = await createSessionSandbox({
 });
 try {
   const info = sandbox.bindInfo();
-  const r = await sandbox.exec({ command: `python3 - <<'PY'\n${GUEST}\nPY`, timeoutMs: 900_000 });
+  // A call returns at most 1 MiB, and AXIS logs to the call what it refuses;
+  // so the program's own output goes to files, and only its result line and
+  // the end of its errors come back.
+  const command = `python3 - >cost.out 2>cost.err <<'PY'\n${GUEST}\nPY\nrc=$?\ncat cost.out\ntail -c 2000 cost.err >&2\nexit $rc`;
+  let r;
+  try {
+    r = await sandbox.exec({ command, timeoutMs: 900_000 });
+  } catch (error) {
+    say("FAIL", `the call failed: ${error.kind ?? ""} ${error.message}`);
+    process.exit(1);
+  }
   const line = (r.stdout || "").split("\n").find((l) => l.startsWith("VMCOST "));
   if (r.code !== 0 || !line) {
     say("FAIL", `the guest program did not finish (exit ${r.code}): ${(r.stderr || "").slice(-300)}`);

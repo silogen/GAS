@@ -109,7 +109,9 @@ def measure(out):
     out["c_hash_sha256_ms"] = timed(f"find {root} -type f -print0 | xargs -0 sha256sum > /dev/null")
     out["c_hash_b2_ms"] = timed(f"find {root} -type f -print0 | xargs -0 b2sum > /dev/null")
     t = time.perf_counter()
-    shutil.copytree(root, view)
+    # Contents only, as the runner would copy: copy2's metadata copy tries
+    # extended attributes on every file, which the sandbox refuses and logs.
+    shutil.copytree(root, view, copy_function=shutil.copyfile)
     out["refill_full_ms"] = ms(t)
     t = time.perf_counter()
     a, b = walk(root), walk(view)
@@ -124,7 +126,7 @@ def measure(out):
         now = walk(root)
         diff = [k for k, v in now.items() if record.get(k) != v]
         for k in diff:
-            shutil.copy2(os.path.join(root, k), os.path.join(view, k))
+            shutil.copyfile(os.path.join(root, k), os.path.join(view, k))
         took = ms(t)
         record.update({k: now[k] for k in diff})
         return took, len(diff)
