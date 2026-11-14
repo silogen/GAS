@@ -71,8 +71,9 @@ def variants(mcp):
     }
 
 
-# Claude Code draws a space as a cursor move right and a new line as a move
-# down, so those become text before the rest is dropped.
+# Claude Code draws a space as a cursor move right (2.1.121) or to a column
+# (2.1.317), and a new line as a move down, so those become text before the
+# rest is dropped.
 CURSOR = re.compile(rb"\x1b\[([0-9;]*)([A-HJKf])")
 
 
@@ -80,6 +81,8 @@ def strip(data):
     def move(m):
         if m.group(2) == b"C":
             return b" " * int(m.group(1) or 1)
+        if m.group(2) == b"G":
+            return b" "
         return b"\n" if m.group(2) in b"ABEFHf" else b""
 
     return ANSI.sub(b"", CURSOR.sub(move, bytes(data))).decode("utf-8", "replace").replace("\r", "")
