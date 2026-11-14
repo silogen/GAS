@@ -7,7 +7,7 @@
 // whoever runs this: the gateway reads this process's uid from the kernel and
 // the session is that account's.
 //
-//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive] [--door PATH]   start it, or get it again
+//   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
 //   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
@@ -36,7 +36,8 @@
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
 // the harness's own interface, through the door: the broker checks the attach
 // against the work's lease and records it, and Ctrl-] detaches while the
-// harness goes on (scripts/terminal_client.mjs). --door defaults to
+// harness goes on (scripts/terminal_client.mjs); --quiet leaves the answer's
+// JSON out of that terminal (platforms/halo/gas.sh). --door defaults to
 // GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON, and on stderr
 // each outside MCP server the session goes without because you have not
 // signed in to it, with the command that signs you in (scripts/gas_signin.mjs).
@@ -72,10 +73,12 @@ const isDir = (p) => {
     return false;
   }
 };
+const quiet = rest.includes("--quiet");
 if (
   !["start", "show", "status", "watch", "project"].includes(cmd) ||
   !door ||
   ((newWork || resume !== null || interactive) && cmd !== "start") ||
+  (quiet && !interactive) ||
   (newWork && resume !== null) ||
   resume === "" ||
   !(interval > 0) ||
@@ -85,7 +88,7 @@ if (
   (every !== null && !(Number(every) >= 100))
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive] [--door PATH] | show [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH] | show [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
@@ -173,6 +176,15 @@ if (cmd === "watch") {
   }
 }
 
+// What the person can do about a terminal the door refuses.
+const TERMINAL_NEXT = {
+  no_terminal:
+    "this gateway starts no harness on a terminal (HARNESS_TTY), or not yet: an install without --harness-argv starts Claude Code on one",
+  terminal_in_use: "another terminal is attached to it; Ctrl-] there detaches it",
+  terminal_unavailable: "the sandbox helper has no terminal for it, as when the harness has exited (journalctl -u gas-gateway)",
+  session_has_no_work: "start it with --new-work, or --resume LEASE",
+};
+
 let answer;
 try {
   answer = await askSessionDoor(door, { start: cmd === "start", newWork, resume });
@@ -180,7 +192,7 @@ try {
   console.error(`[session-door] ${door}: ${e.message || e}`);
   process.exit(2);
 }
-console.log(JSON.stringify(answer.body ?? {}, null, 2));
+if (!quiet || answer.status !== 200) console.log(JSON.stringify(answer.body ?? {}, null, 2));
 for (const s of answer.body?.signin_required ?? []) {
   console.error(`[session-door] ${s.server}: not offered in this session, you have not signed in to it; sign in with: ${s.command}`);
 }
@@ -229,7 +241,8 @@ if (interactive) {
     const { socket, head } = await openDoorTerminal(door, sizeNow());
     attached = await readAnswer(socket, { initial: head, who: "gateway" });
   } catch (e) {
-    console.error(`[session-door] no terminal: ${e.code ?? e.message ?? e}`);
+    const next = TERMINAL_NEXT[e.code];
+    console.error(`[session-door] no terminal: ${e.code ?? e.message ?? e}${next ? `; ${next}` : ""}`);
     process.exit(e.status ? 1 : 2);
   }
   runTerminal(attached, { label: "[session-door]" });
