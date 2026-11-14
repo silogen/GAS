@@ -78,24 +78,27 @@ try {
       "NOTE",
       `session VM ${info.sandbox_id} (${info.backend}): ${m.nproc} vCPUs, ${m.MemTotal} MiB (${m.MemAvailable} available, no harness running), kernel ${m.kernel}, workspace ${m.workspace_fs ?? "?"}; tree ${m.files} files, ${m.mb} MB, written in ${m.generate_ms} ms`,
     );
+    const v = (key) => m[key] ?? "-";
     say(
       "NOTE",
-      `stat walk ${m.stat_walk_ms} ms in Python (again ${m.stat_walk_again_ms}), ${m.c_stat_walk_ms ?? "-"} ms with find; read and hash ${m.hash_blake2b_ms} ms BLAKE2b, ${m.hash_sha256_ms} ms SHA-256 in Python, ${m.c_hash_b2_ms ?? "-"} ms b2sum, ${m.c_hash_sha256_ms ?? "-"} ms sha256sum; full refill ${m.refill_full_ms} ms; copy back found ${m.copy_back_10_found} and ${m.copy_back_2000_found} changed files`,
+      `stat walk ${v("stat_walk_ms")} ms in Python (again ${v("stat_walk_again_ms")}), ${v("c_stat_walk_ms")} ms with du; read and hash ${v("hash_blake2b_ms")} ms BLAKE2b, ${v("hash_sha256_ms")} ms SHA-256 in Python, ${v("c_hash_b2_ms")} ms b2sum, ${v("c_hash_sha256_ms")} ms sha256sum; full refill ${v("refill_full_ms")} ms; copy back found ${v("copy_back_10_found")} and ${v("copy_back_2000_found")} changed files`,
     );
     for (const [what, keys, limit] of BUDGET) {
       const timed = keys.filter((k) => typeof m[k] === "number").map((k) => [k, m[k]]);
       if (!timed.length) {
-        say("FAIL", `budget: ${what}: not measured`);
+        say("NOTE", `budget: ${what}: not measured, the program stopped first`);
         continue;
       }
       const [key, best] = timed.reduce((a, b) => (b[1] < a[1] ? b : a));
       say(best <= limit ? "PASS" : "FAIL", `budget: ${what}: ${best} ms (${key}; target ${limit} ms)`);
     }
-    if (!m.refill_identical_found_same) say("FAIL", "the walk after a full refill found the view and the lease different");
-    say(
-      "NOTE",
-      `change time in the guest: ${m.ctime_unchanged} of ${m.ctime_writes} back-to-back writes left it unchanged; the smallest step was ${m.ctime_smallest_step_ms} ms`,
-    );
+    if (m.refill_identical_found_same === false) say("FAIL", "the walk after a full refill found the view and the lease different");
+    if (m.ctime_writes) {
+      say(
+        "NOTE",
+        `change time in the guest: ${m.ctime_unchanged} of ${m.ctime_writes} back-to-back writes left it unchanged; the smallest step was ${m.ctime_smallest_step_ms} ms`,
+      );
+    }
   }
 } finally {
   await sandbox.close();

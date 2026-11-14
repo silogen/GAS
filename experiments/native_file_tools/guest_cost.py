@@ -31,6 +31,16 @@ def walk(top):
     return rec
 
 
+def copy_tree(src, dst):
+    """Directories made and file contents copied, nothing else: the sandbox
+    refuses copying a directory's mode, times or extended attributes."""
+    for dirpath, _, files in os.walk(src):
+        target = os.path.join(dst, os.path.relpath(dirpath, src))
+        os.makedirs(target, exist_ok=True)
+        for name in files:
+            shutil.copyfile(os.path.join(dirpath, name), os.path.join(target, name))
+
+
 def hash_all(top, algo):
     n = 0
     for dirpath, _, files in os.walk(top):
@@ -105,13 +115,12 @@ def measure(out):
         done = subprocess.run(command, shell=True, capture_output=True)
         return ms(t) if done.returncode == 0 else None
 
-    out["c_stat_walk_ms"] = timed(f"find {root} -type f -printf '%i %s %C@\\n' > /dev/null")
+    # The guest's find has no -printf; du stats every file too.
+    out["c_stat_walk_ms"] = timed(f"du -a {root} > /dev/null")
     out["c_hash_sha256_ms"] = timed(f"find {root} -type f -print0 | xargs -0 sha256sum > /dev/null")
     out["c_hash_b2_ms"] = timed(f"find {root} -type f -print0 | xargs -0 b2sum > /dev/null")
     t = time.perf_counter()
-    # Contents only, as the runner would copy: copy2's metadata copy tries
-    # extended attributes on every file, which the sandbox refuses and logs.
-    shutil.copytree(root, view, copy_function=shutil.copyfile)
+    copy_tree(root, view)
     out["refill_full_ms"] = ms(t)
     t = time.perf_counter()
     a, b = walk(root), walk(view)
