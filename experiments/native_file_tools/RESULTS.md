@@ -48,6 +48,29 @@ Not this plan's: `llm-api.amd.com`'s claude-sonnet-4.6 refuses two things
 2.1.317 sends, `output_config.effort` and `role: system` messages. A gateway
 in front of 2.1.317 has to translate both (#87, P1-10).
 
+## Phase 1a: the stable path for tool calls (`3fe7ef6`)
+
+A call with `stable_path` runs with its lease at `/work/project`, in a mount
+namespace of its own. On Halo, in a session VM on a rootfs built from the
+branch:
+
+- **The path:**
+  - a call at the stable path ran at `/work/project`, and one without it
+    still ran at `/work/session/L1`;
+  - a directory in the lease kept its place (`/work/project/src`);
+  - a Python traceback named `/work/project/src/main.py`;
+  - a file written there was in the lease.
+- **Isolation:** two leases each showed their own files at `/work/project`
+  over 20 alternating calls. The runner found `/work/project` an empty
+  directory of its own file system after every one.
+- **AXIS:** it still kept the other lease out, for reads and writes.
+- **Edge cases:** a call killed at its timeout left the next one working,
+  and the workspace's root was refused.
+- **Regressions:** all the Rust tests passed, with the namespace test entering a
+  real mount namespace from an unprivileged user namespace. So did the
+  1,710-test unit suite, the session bench, and the terminal e2e (T1 to T3,
+  rewind step included).
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
