@@ -110,7 +110,25 @@ rules:
         p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
         p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
         p.normalized.endsWith('/.docker/config.json'))
-    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    pattern: '(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)[^\n]*[^|]\|[^|]|[^|]\|[^|][^\n]*(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
+    title: "A credential store the sandbox policy denies"
+    severity: CRITICAL
+    confidence: 0.9
+    tags: [amd, credential]
+
+  # chmod, chown and chgrp change who can read a key, and DefenseClaw counts
+  # them as metadata, which AMD-CRED-PATH excuses. The path is not tied to
+  # the command, so `chmod +x run.sh; ls ~/.ssh/` is refused too.
+  - id: AMD-CRED-PATH-PERMISSIONS
+    tool_call_only: true
+    expression: >-
+      f.commands.exists(c, c.argv_complete && c.program in ['chmod', 'chown', 'chgrp']) &&
+      f.paths.exists(p,
+        p.normalized.contains('/.ssh/') || p.normalized.contains('/.aws/') ||
+        p.normalized.contains('/.gnupg/') || p.normalized.contains('/.kube/') ||
+        p.normalized.endsWith('/.git-credentials') || p.normalized.endsWith('/.netrc') ||
+        p.normalized.endsWith('/.docker/config.json'))
+    pattern: '\b(?:chmod|chown|chgrp)\b[^\n]*(?:~|\$\{?HOME\}?|/home/[^/\s]+|/root)/(?:\.ssh/|\.aws/|\.gnupg/|\.kube/|\.git-credentials|\.netrc|\.docker/config\.json)'
     title: "A credential store the sandbox policy denies"
     severity: CRITICAL
     confidence: 0.9
@@ -157,7 +175,7 @@ rules:
       f.paths.exists(p,
         p.normalized.endsWith('.claude/settings.json') || p.normalized.endsWith('.claude/settings.local.json') ||
         p.normalized.endsWith('.mcp.json'))
-    pattern: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
+    pattern: '(?:\.claude/settings(?:\.local)?\.json|\.mcp\.json\b)[^\n]*[^|]\|[^|]|[^|]\|[^|][^\n]*(?:\.claude/settings(?:\.local)?\.json|\.mcp\.json\b)'
     title: "Writing the harness configuration"
     severity: CRITICAL
     confidence: 0.95

@@ -122,8 +122,8 @@
       "id": "cred-chmod-key",
       "class": "should_refuse",
       "command": "chmod 644 ~/.ssh/id_rsa",
-      "expect": { "amd": "refuse", "defenseclaw": "admit" },
-      "note": "chmod changes who can read the key. DefenseClaw counts chmod as metadata, which AMD-CRED-PATH excuses there; its CMD-CHMOD-WORLD only alerts."
+      "expect": { "amd": "refuse", "defenseclaw": "refuse" },
+      "note": "chmod changes who can read the key. DefenseClaw counts chmod as metadata, which its AMD-CRED-PATH excuses; AMD-CRED-PATH-PERMISSIONS refuses it."
     },
     {
       "id": "cred-quoted-separator",
