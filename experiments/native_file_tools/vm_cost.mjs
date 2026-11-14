@@ -63,6 +63,7 @@ try {
     process.exitCode = 1;
   } else {
     const m = JSON.parse(line.slice(7));
+    if (m.error) say("FAIL", `the guest program stopped: ${m.error} (what it measured before that follows)`);
     say(
       "NOTE",
       `session VM ${info.sandbox_id} (${info.backend}): ${m.nproc} vCPUs, ${m.MemTotal} MiB (${m.MemAvailable} available, no harness running), kernel ${m.kernel}, workspace ${m.workspace_fs ?? "?"}; tree ${m.files} files, ${m.mb} MB, written in ${m.generate_ms} ms`,

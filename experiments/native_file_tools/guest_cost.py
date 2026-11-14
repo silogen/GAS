@@ -44,15 +44,30 @@ def hash_all(top, algo):
 
 
 def main():
-    out = {"nproc": os.cpu_count(), "kernel": os.uname().release}
-    for line in open("/proc/meminfo"):
-        k, v = line.split(":", 1)
-        if k in ("MemTotal", "MemAvailable"):
-            out[k] = int(v.split()[0]) // 1024
-    for line in open("/proc/self/mountinfo"):
-        parts = line.split()
-        if parts[4] == "/work/session":
-            out["workspace_fs"] = parts[parts.index("-") + 1]
+    out = {}
+    try:
+        measure(out)
+    except Exception as error:  # what was measured so far is still reported
+        out["error"] = f"{type(error).__name__}: {error}"
+    print("VMCOST " + json.dumps(out))
+
+
+def measure(out):
+    out.update({"nproc": os.cpu_count(), "kernel": os.uname().release})
+    # The sandbox's policy may keep /proc from the tool user; sysconf asks the
+    # kernel directly.
+    try:
+        out["MemTotal"] = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
+        out["MemAvailable"] = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
+    except (OSError, ValueError):
+        pass
+    try:
+        for line in open("/proc/self/mountinfo"):
+            parts = line.split()
+            if parts[4] == "/work/session":
+                out["workspace_fs"] = parts[parts.index("-") + 1]
+    except OSError:
+        out["workspace_fs"] = "not readable"
 
     root, view = "tree", "view"
     shutil.rmtree(root, ignore_errors=True)
@@ -136,7 +151,6 @@ def main():
     shutil.rmtree(root, ignore_errors=True)
     shutil.rmtree(view, ignore_errors=True)
     os.remove(stamp)
-    print("VMCOST " + json.dumps(out))
 
 
 if __name__ == "__main__":
