@@ -912,6 +912,7 @@ pub(crate) struct ApplyPlan {
     writes: Vec<(String, Option<ViewFile>)>,
     conflicts: Vec<ViewConflict>,
     baseline: Vec<(String, Option<ViewFile>)>,
+    reset: Vec<String>,
 }
 
 impl ApplyPlan {
@@ -923,7 +924,7 @@ impl ApplyPlan {
 /// Checks each entry: a change scan `scan_id`, the last, saw, as it saw it,
 /// to a lease file that is the one the entry names. One that is not is a
 /// conflict. The rest are written from the scan's bytes: what was checked
-/// is what is applied.
+/// is what is applied. `reset` names changes the gateway refused.
 pub(crate) fn plan_apply(
     lease_name: &str,
     lease_root: &Path,
@@ -931,6 +932,7 @@ pub(crate) fn plan_apply(
     scan_id: u64,
     entries: &[ViewApplyEntry],
     baseline: &[String],
+    reset: &[String],
 ) -> Result<ApplyPlan, RunnerError> {
     match &state.lease {
         Some(filled) if filled == lease_name => {}
@@ -984,15 +986,24 @@ pub(crate) fn plan_apply(
         let after = last.changes.get(path).ok_or_else(|| invalid(format!("{path} did not change in scan {scan_id}")))?;
         accepted.push((path.clone(), after.clone()));
     }
+    for path in reset {
+        if !named.insert(path.as_str()) {
+            return Err(invalid(format!("{path} is named twice")));
+        }
+        if !last.changes.contains_key(path) {
+            return Err(invalid(format!("{path} did not change in scan {scan_id}")));
+        }
+    }
     let mut input = serde_json::to_vec(&serde_json::json!({ "entries": header })).map_err(|error| RunnerError::Internal(error.to_string()))?;
     input.push(b'\n');
     input.extend_from_slice(&bytes);
-    Ok(ApplyPlan { input, writes, conflicts, baseline: accepted })
+    Ok(ApplyPlan { input, writes, conflicts, baseline: accepted, reset: reset.to_vec() })
 }
 
 /// After the apply wrote its files: records them in the lease's record
 /// before any other writer of the lease runs, resets the view's copy of
-/// each conflict to the lease's, and takes the baseline as the view's own.
+/// each conflict and each reset path to the lease's, and takes the
+/// baseline as the view's own.
 pub(crate) fn finish_apply(
     lease_name: &str,
     lease_root: &Path,
@@ -1020,16 +1031,17 @@ pub(crate) fn finish_apply(
     lease_hashes.settle(lease_read);
     state.put_lease(lease_name, lease_hashes);
     let mut view_read = Vec::new();
-    for (index, conflict) in plan.conflicts.iter().enumerate() {
-        let path = Path::new(&conflict.path);
+    let resets = plan.conflicts.iter().map(|conflict| conflict.path.as_str()).chain(plan.reset.iter().map(String::as_str));
+    for (index, reset) in resets.enumerate() {
+        let path = Path::new(reset);
         match write_into_view(&lease, &view, path, owner, index) {
             Ok(Ok((file, stat))) => {
-                state.files.insert(conflict.path.clone(), file.clone());
-                view_read.push((conflict.path.clone(), stat, file));
+                state.files.insert(reset.to_owned(), file.clone());
+                view_read.push((reset.to_owned(), stat, file));
             }
-            Ok(Err(_)) => remove_from_view(&view, &conflict.path, state)?,
+            Ok(Err(_)) => remove_from_view(&view, reset, state)?,
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
-                remove_from_view(&view, &conflict.path, state)?;
+                remove_from_view(&view, reset, state)?;
             }
             Err(error) => return Err(io_error("reset", path, error)),
         }
@@ -1046,6 +1058,7 @@ pub(crate) fn finish_apply(
         applied: plan.writes.into_iter().map(|(path, _)| path).collect(),
         conflicts: plan.conflicts,
         baseline: plan.baseline.into_iter().map(|(path, _)| path).collect(),
+        reset: plan.reset,
         duration_ms: elapsed_ms(started),
     })
 }
@@ -1462,7 +1475,7 @@ mod tests {
         ];
         let baseline = [".claude/settings.local.json".to_owned()];
         fs::write(view.join("which.txt"), "after the scan\n").unwrap();
-        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &entries, &baseline).unwrap();
+        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &entries, &baseline, &[]).unwrap();
         assert_eq!(plan.writes().collect::<Vec<_>>(), ["which.txt", "src/new/deep.py", "run.sh"]);
         apply_input(&lease, &plan.input);
         assert_eq!(fs::read_to_string(lease.join("which.txt")).unwrap(), "edited\n", "what was hashed is what is applied");
@@ -1498,7 +1511,7 @@ mod tests {
             entry("src/made.py", None, change(&scanned.changes, "src/made.py").after.as_ref()),
             entry("linked/x.py", None, change(&scanned.changes, "linked/x.py").after.as_ref()),
         ];
-        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &entries, &[]).unwrap();
+        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &entries, &[], &[]).unwrap();
         assert_eq!(plan.writes().collect::<Vec<_>>(), ["src/made.py"]);
         assert_eq!(plan.conflicts[0].found.as_deref(), Some(hex(&blake3::hash(b"tool\n")).as_str()));
         assert_eq!(plan.conflicts[1].found.as_deref(), Some("symlink"), "a link in the lease is not the absent file the change was based on");
@@ -1525,14 +1538,38 @@ mod tests {
         let second = scan(&view, &mut state).unwrap();
         let rejected = |result: Result<ApplyPlan, RunnerError>| result.err().map(|error| error.to_string()).unwrap_or_default();
         let one = std::slice::from_ref(&good);
-        assert!(rejected(plan_apply("L1", &lease, &state, first.scan_id, one, &[])).contains("not the last scan"));
-        assert!(rejected(plan_apply("L2", &lease, &state, second.scan_id, one, &[])).contains("holds lease L1"));
-        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[entry("run.sh", None, None)], &[])).contains("did not change"));
+        assert!(rejected(plan_apply("L1", &lease, &state, first.scan_id, one, &[], &[])).contains("not the last scan"));
+        assert!(rejected(plan_apply("L2", &lease, &state, second.scan_id, one, &[], &[])).contains("holds lease L1"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[entry("run.sh", None, None)], &[], &[])).contains("did not change"));
         let otherwise = ViewApplyEntry { after: Some("blake3:00".into()), ..good.clone() };
-        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[otherwise], &[])).contains("otherwise"));
-        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[good.clone(), good.clone()], &[])).contains("twice"));
-        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, one, &["which.txt".into()])).contains("twice"));
-        assert!(plan_apply("L1", &lease, &state, second.scan_id, one, &[]).is_ok());
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[otherwise], &[], &[])).contains("otherwise"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[good.clone(), good.clone()], &[], &[])).contains("twice"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, one, &["which.txt".into()], &[])).contains("twice"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, one, &[], &["which.txt".into()])).contains("twice"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[], &[], &["run.sh".into()])).contains("did not change"));
+        assert!(plan_apply("L1", &lease, &state, second.scan_id, one, &[], &[]).is_ok());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_change_the_gateway_refused_is_reset_to_the_lease_s_copy() {
+        let (root, lease, view) = scratch("reset-refused");
+        let mut state = ViewState::default();
+        fill("L1", &lease, &view, None, &mut state).unwrap();
+        let held = fs::read(lease.join("which.txt")).unwrap();
+        fs::write(view.join("which.txt"), "rewound\n").unwrap();
+        fs::write(view.join("src/made.py"), "made\n").unwrap();
+        let scanned = scan(&view, &mut state).unwrap();
+        let reset = ["which.txt".to_owned(), "src/made.py".to_owned()];
+        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &[], &[], &reset).unwrap();
+        assert_eq!(plan.writes().count(), 0);
+        let report = finish_apply("L1", &lease, &view, None, &mut state, plan, Instant::now()).unwrap();
+        assert_eq!((report.applied.len(), report.conflicts.len(), report.reset.len()), (0, 0, 2), "{report:?}");
+        assert_eq!(fs::read(view.join("which.txt")).unwrap(), held, "the view's copy is the lease's again");
+        assert!(!view.join("src/made.py").exists(), "a file the lease has not is gone from the view");
+        assert_eq!(fs::read(lease.join("which.txt")).unwrap(), held, "and the lease is untouched");
+        let next = scan(&view, &mut state).unwrap();
+        assert!(next.changes.is_empty(), "{next:?}");
         fs::remove_dir_all(&root).ok();
     }
 

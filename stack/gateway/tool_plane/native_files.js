@@ -36,10 +36,32 @@ export function projectRelative(filePath, projectPath = GUEST_PROJECT_PATH) {
  * @param {{ envelope: string|null, admit: (ask: { id: string, tool: string, input: object }) => Promise<object>, projectPath?: string }} context
  */
 export async function judgeNativeCall(call, { envelope, admit, projectPath = GUEST_PROJECT_PATH }) {
-  if (!NATIVE_FILE_TOOLS.includes(call.name)) return { allow: false, reason: `GAS refused this ${call.name}: it is not one of the file tools GAS lets run natively.` };
+  const v = await verdict(call, { envelope, admit, projectPath });
+  return v.allow ? v : { ...v, reason: `GAS refused this ${call.name}: ${v.reason}` };
+}
+
+/**
+ * The verdict on a rewind Claude Code made to `path` (relative to the
+ * project): back to `content` (null: the file gone, judged as a Write of
+ * nothing to it). Only a write-capable lease may take a rewind, since its
+ * approval is not wired yet; a state from an earlier lease is judged again
+ * as a Write of that content under this one, so content rules see it; a
+ * state this lease already held is not.
+ * @param {{ id: string, path: string, content: string|null, current: boolean }} rewind
+ * @param {{ envelope: string|null, admit: Function, projectPath?: string }} context
+ */
+export async function judgeRewind({ id, path, content, current }, { envelope, admit, projectPath = GUEST_PROJECT_PATH }) {
+  if ((envelope ?? "ReadOnly") === "ReadOnly") return { allow: false, reason: "this turn's lease is ReadOnly, so it may not change files." };
+  if (current) return { allow: true };
+  const v = await verdict({ id, name: "Write", input: { file_path: `${projectPath}/${path}`, content: content ?? "" } }, { envelope, admit, projectPath });
+  return v.allow ? { allow: true } : { allow: false, reason: v.reason };
+}
+
+async function verdict(call, { envelope, admit, projectPath }) {
+  if (!NATIVE_FILE_TOOLS.includes(call.name)) return { allow: false, reason: "it is not one of the file tools GAS lets run natively." };
   const where = projectRelative(call.input?.file_path, projectPath);
   const path = where.rel ? { path: where.rel } : {};
-  const refuse = (why) => ({ allow: false, reason: `GAS refused this ${call.name}: ${why}`, ...path });
+  const refuse = (why) => ({ allow: false, reason: why, ...path });
   if (where.reason) return refuse(`${where.reason}.`);
   const write = NATIVE_FILE_WRITES.includes(call.name);
   if (write && (isRefusedPath(where.rel) || isRefusedFile(where.rel))) {

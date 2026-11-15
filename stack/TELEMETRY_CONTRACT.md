@@ -1443,15 +1443,20 @@ then applied to the turn's lease by the tool user under the lease's AXIS
 policy. A conflict (a call changed the lease's file since the view's copy)
 is not applied, and the call's result reaches the model as an error that
 says so; divergence (a change nothing explains) applies nothing and stops
-the session. One row per commit that changed, took or refused anything, with
+the session. A change with no call that takes a file back to a state it held
+this session is Claude Code's rewind, applied as a revert: a state from an
+earlier lease is judged again as a Write of that content under this one, and
+a refused rewind has its view copy reset, with a note to the model in the
+request. One row per commit that changed, took or refused anything, with
 `turn`, `request_seq` and the §10 join fields (`lease_id` is the lease written).
 `native_commit` carries:
 
 | Field | Meaning |
 |-------|---------|
 | `scan_id` | the runner's scan the commit read |
-| `applied` | `[{ path, before, after, tool_use_ids }]`: each file written, relative to the work's root, its BLAKE3 hashes (null for none) and the calls that made it |
-| `conflicts` | `[{ path, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
+| `applied` | `[{ path, before, after, provenance, tool_use_ids }]`: each file written, relative to the work's root, its BLAKE3 hashes (null for none), `call` or `rewind`, and the calls that made it (none for a rewind) |
+| `conflicts` | `[{ path, provenance, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
+| `rewinds_refused` | `[{ path, reason }]`: rewinds the policy refused; the view's copy reset to the lease's |
 | `baseline` | paths taken as the harness's own, never applied |
 | `divergence` | `[{ path, why }]`: nothing applied, the session stopped |
 | `applied_by` | `tool_user`: the harness wrote the view, the tool user (uid 10001) wrote the lease |

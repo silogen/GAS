@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { judgeNativeCall, projectRelative } from "./native_files.js";
+import { judgeNativeCall, judgeRewind, projectRelative } from "./native_files.js";
 
 const call = (name, input) => ({ id: "toolu_1", name, input });
 const admitAll = async () => ({});
@@ -48,5 +48,23 @@ test("the policy engines' refusal, an approval it needs and an unavailable check
   assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ policyWouldDeny: true }) })).reason, /does not allow it \(rule CMD-1\)/);
   assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ requireApproval: true }) })).reason, /approver/);
   assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ guardUnavailable: true }) })).reason, /unavailable/);
+  assert.match((await judgeNativeCall(write, { envelope: "WriteCapable", admit: engine({ policyWouldDeny: true }) })).reason, /^GAS refused this Write: /);
+});
+
+test("a rewind to an earlier lease's state is judged again as a Write of it; one this lease held is not; a ReadOnly lease takes none", async () => {
+  const asked = [];
+  const admit = async (ask) => (asked.push(ask), ask.input.content.includes("secret") ? { policyWouldDeny: true, admissionEngine: { reason: "rule DATA-1" } } : {});
+  const rewind = (content, current) => ({ id: "gas-rewind:a.py", path: "a.py", content, current });
+  assert.deepEqual(await judgeRewind(rewind("x = 1\n", true), { envelope: "WriteCapable", admit }), { allow: true });
+  assert.equal(asked.length, 0, "a state this lease held is not judged again");
+  assert.deepEqual(await judgeRewind(rewind("x = 1\n", false), { envelope: "WriteCapable", admit }), { allow: true });
+  assert.deepEqual(asked[0], { id: "gas-rewind:a.py", tool: "Write", input: { file_path: "a.py", content: "x = 1\n" } });
+  const refused = await judgeRewind(rewind("secret = 1\n", false), { envelope: "WriteCapable", admit });
+  assert.deepEqual(refused, { allow: false, reason: "the policy does not allow it (rule DATA-1)." }, "the content rules see it");
+  await judgeRewind(rewind(null, false), { envelope: "WriteCapable", admit });
+  assert.equal(asked.at(-1).input.content, "", "a file gone is judged as a Write of nothing");
+  assert.match((await judgeRewind(rewind("x = 1\n", true), { envelope: "ReadOnly", admit })).reason, /ReadOnly/);
+  const never = await judgeRewind({ id: "r", path: ".envrc", content: "x", current: false }, { envelope: "WriteCapable", admit });
+  assert.match(never.reason, /never syncs/);
 });
 

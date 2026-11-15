@@ -85,7 +85,7 @@ import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/a
 import { handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
-import { judgeNativeCall } from "./tool_plane/native_files.js";
+import { judgeNativeCall, judgeRewind } from "./tool_plane/native_files.js";
 import { commitRecord, createNativeSession, divergenceText } from "./tool_plane/native_session.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
@@ -1023,39 +1023,45 @@ export function createUnifiedGateway({
   // GAS_NATIVE_FILE_TOOLS=staged: the verdict on each of Claude Code's own
   // file calls the inference plane holds, under the current turn's lease.
   const nativeFiles = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
+  async function admitNative({ id, tool, input }) {
+    const ask = nativeAdmission(tool, input);
+    if (!ask) return { policyWouldDeny: true, admissionEngine: { reason: "the call is missing what it needs" } };
+    const forCall = identity.forCall();
+    return admission.judge({
+      command: ask.command,
+      tool: ask.tool,
+      input: ask.input,
+      argvRedacted: ask.argvRedacted,
+      identity: forCall,
+      trace: infProxy.traceState.ensure(),
+      cwd: admissionCwd(stateRoot, forCall),
+      toolUseId: id,
+    });
+  }
   async function judgeNative(call) {
     await awaitChecks();
     mintTurnIfNeeded(currentTurn);
-    return judgeNativeCall(call, {
-      envelope: identity.lineage?.envelope ?? null,
-      admit: async ({ id, tool, input }) => {
-        const ask = nativeAdmission(tool, input);
-        if (!ask) return { policyWouldDeny: true, admissionEngine: { reason: "the call is missing what it needs" } };
-        const forCall = identity.forCall();
-        return admission.judge({
-          command: ask.command,
-          tool: ask.tool,
-          input: ask.input,
-          argvRedacted: ask.argvRedacted,
-          identity: forCall,
-          trace: infProxy.traceState.ensure(),
-          cwd: admissionCwd(stateRoot, forCall),
-          toolUseId: id,
-        });
-      },
-    });
+    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
   }
   // The native writes released since the last commit, and the commit at each
   // sync point, on the turn lease's directory in the session sandbox. With
   // no view filled there yet, there is nothing to commit.
-  const nativeSession = nativeFiles ? createNativeSession() : null;
+  const nativeSession = nativeFiles
+    ? createNativeSession({
+        judgeRewind: async (rewind) => {
+          await awaitChecks();
+          mintTurnIfNeeded(currentTurn);
+          return judgeRewind(rewind, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
+        },
+      })
+    : null;
   async function syncNative(body) {
     nativeSession.observe(body);
     if (nativeSession.stopped) return { refuse: divergenceText(nativeSession.stopped) };
     const lease = identity.turnLeaseId;
     if (nativeSession.isSyncPoint(body) && sandboxing.executor && lease) {
       const out = await sandboxing.executor.view(lease, (sandbox, dir) =>
-        nativeSession.sync(sandbox, dir).catch((e) => {
+        nativeSession.sync(sandbox, dir, { body }).catch((e) => {
           if (/has not been filled|no view drive/.test(String(e?.message))) return null;
           throw e;
         }),

@@ -864,8 +864,8 @@ async fn dispatch(
                 Err(error) => error_response(request_id, &error),
             })
         }
-        RunnerRequest::ViewApply { lease, scan_id, entries, baseline, policy, .. } => {
-            let applied = view_apply(config, view_state, lease, scan_id, entries, baseline, policy).await;
+        RunnerRequest::ViewApply { lease, scan_id, entries, baseline, reset, policy, .. } => {
+            let applied = view_apply(config, view_state, lease, scan_id, entries, baseline, reset, policy).await;
             Reply::Frame(match applied {
                 Ok(apply) => RunnerResponse::ViewApplied { version: RUNNER_PROTOCOL_VERSION, request_id, apply },
                 Err(error) => error_response(request_id, &error),
@@ -881,6 +881,7 @@ const APPLY_TIMEOUT_MS: u64 = 120_000;
 /// apply` writes them into the lease as the tool user, under the lease's
 /// AXIS policy, reading only what the runner hands it; then the runner
 /// records them. A write that is not done is `apply_refused`.
+#[allow(clippy::too_many_arguments)]
 async fn view_apply(
     config: &RunnerConfig,
     state: &mut view::ViewState,
@@ -888,13 +889,14 @@ async fn view_apply(
     scan_id: u64,
     entries: Vec<ViewApplyEntry>,
     baseline: Vec<String>,
+    reset: Vec<String>,
     policy: Option<String>,
 ) -> Result<ViewApplyReport, RunnerError> {
     let started = Instant::now();
     let root = lease_dir(config, &lease)?;
     let plan = {
         let (lease, root) = (lease.clone(), root.clone());
-        on_the_view(config, state, move |state| view::plan_apply(&lease, &root, state, scan_id, &entries, &baseline)).await?
+        on_the_view(config, state, move |state| view::plan_apply(&lease, &root, state, scan_id, &entries, &baseline, &reset)).await?
     };
     let writes: Vec<String> = plan.writes().map(str::to_owned).collect();
     if !writes.is_empty() {

@@ -282,9 +282,10 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             scan_id,
             entries,
             baseline,
+            reset,
             policy,
         } => helper
-            .view_apply(caller, &sandbox_id, &lease, scan_id, entries, baseline, policy)
+            .view_apply(caller, &sandbox_id, &lease, scan_id, entries, baseline, reset, policy)
             .await
             .map(|apply| ControlResult::ViewApplied { apply }),
         // It keeps its connection, so `handle_connection` serves it.

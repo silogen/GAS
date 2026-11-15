@@ -214,6 +214,8 @@ pub enum ControlOperation {
         entries: Vec<crate::ViewApplyEntry>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         baseline: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<String>,
     },

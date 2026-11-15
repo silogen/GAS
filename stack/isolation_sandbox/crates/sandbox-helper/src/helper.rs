@@ -506,6 +506,7 @@ impl Helper {
         scan_id: u64,
         entries: Vec<sandbox_protocol::ViewApplyEntry>,
         baseline: Vec<String>,
+        reset: Vec<String>,
         policy: Option<String>,
     ) -> Result<sandbox_protocol::ViewApplyReport, HelperError> {
         validate_id("lease", lease)?;
@@ -517,6 +518,7 @@ impl Helper {
             scan_id,
             entries,
             baseline,
+            reset,
             policy,
         };
         self.on_the_view(&session, request, |response| match response {

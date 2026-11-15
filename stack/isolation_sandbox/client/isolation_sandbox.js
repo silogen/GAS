@@ -431,10 +431,12 @@ export class SessionSandbox {
    *  of the lease file it was based on (null: none) and the hash the scan
    *  saw (null: deleted). Written as the tool user under `policy` (the
    *  lease's AXIS policy text; omitted: the baked one). `baseline` paths are
-   *  taken as the view's own, never applied. { applied, conflicts: [{ path,
-   *  expected, found }], baseline, duration_ms }; a write AXIS refuses fails
-   *  with `rejected` and a message starting `apply_refused`. */
-  async viewApply({ lease, scanId, entries = [], baseline = [], policy } = {}) {
+   *  taken as the view's own, never applied; `reset` paths, changes the
+   *  gateway refused, have their view copy reset to the lease's. { applied,
+   *  conflicts: [{ path, expected, found }], baseline, reset, duration_ms };
+   *  a write AXIS refuses fails with `rejected` and a message starting
+   *  `apply_refused`. */
+  async viewApply({ lease, scanId, entries = [], baseline = [], reset = [], policy } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const body = await controlRequest(
       this.socketPath,
@@ -449,6 +451,7 @@ export class SessionSandbox {
           ...(after ? { after } : {}),
         })),
         ...(baseline.length ? { baseline } : {}),
+        ...(reset.length ? { reset } : {}),
         ...(policy ? { policy } : {}),
       },
       { timeoutMs: ARCHIVE_TIMEOUT_MS },

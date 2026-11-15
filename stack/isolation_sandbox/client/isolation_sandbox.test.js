@@ -216,6 +216,7 @@ test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_c
       lease: "L1",
       scanId: 2,
       entries: [{ path: "a.py", expect: null, after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb", after: null }],
+      reset: ["c.py"],
     });
     assert.deepEqual(applied.applied, ["a.py"]);
     assert.deepEqual(helper.requests[4].op, {
@@ -224,6 +225,7 @@ test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_c
       lease: "L1",
       scan_id: 2,
       entries: [{ path: "a.py", after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb" }],
+      reset: ["c.py"],
     });
     const files = await sandbox.viewRead({ lease: "L1", scanId: 2, paths: ["a.py"] });
     assert.equal(Buffer.from(files[0].after, "base64").toString(), "x");
