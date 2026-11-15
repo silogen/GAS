@@ -40,12 +40,16 @@ const ENV = {
   PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
 };
 const P = "/work/project";
-// The baked guest policy with the lease read-only: AXIS refuses the apply.
+// The baked guest policy with the lease read-only, as the ReadOnly envelope
+// grants it (platforms/halo/axis-policy-readonly.yaml): AXIS refuses the
+// apply's writes. {tmpdir} stays writable inside it.
 const baked = fs
   .readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../guest/axis-policy.yaml"), "utf8")
   .replace(/\r\n/g, "\n");
-const readOnly = baked.replace('  read_write:\n    - "{workspace}"\n', "  read_write:\n").replace("  read_only:\n", '  read_only:\n    - "{workspace}"\n');
-if (readOnly === baked) throw new Error("the baked policy no longer has the shape the read-only one is made from");
+const readOnly = baked.replace('    - "{workspace}"\n', "").replace("  deny:\n", "  workspace_read_only: true\n  deny:\n");
+if (readOnly === baked || readOnly.includes("{workspace}")) {
+  throw new Error("the baked policy no longer has the shape the read-only one is made from");
+}
 
 fs.rmSync(path.join(args.workspace, "L1"), { recursive: true, force: true });
 fs.mkdirSync(path.join(args.workspace, "L1", "src"), { recursive: true });

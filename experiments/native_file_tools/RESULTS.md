@@ -180,6 +180,35 @@ Importing the lease from the host took 0.7 to 1 s, which is today's cost of
 every turn and not this design's. The sync point with no change beside the
 harness had one slow run (p50 44 ms, p95 144 ms).
 
+## Phase 1e: the apply step (`a6cb454`)
+
+What the harness changed in the view, as a scan saw it, is written into the
+lease by `axis-channel apply`, as the tool user under the lease's AXIS
+policy, each file checked first against the lease file it was based on. On
+Halo (`view_apply_e2e.mjs`):
+
+- **AXIS allows it:** the apply ran under the guest's real AXIS seccomp
+  allowlist. A modify, a create in a new directory and a delete reached the
+  lease, owned by uid 10001; the baseline file did not. The next scan found
+  nothing, and a copy back after a call that changed nothing copied nothing.
+- **What was hashed is what is applied:** a write the harness made after the
+  scan was not in the apply and appeared at the next scan.
+- **Conflicts:** a lease file a call changed since the view's copy was not
+  applied, and the view's copy was reset to the lease's. A link in the lease
+  where the view had a directory was a conflict (`found: symlink`) and
+  nothing was written through it.
+- **Refusals:** an apply of a scan that is not the last, and an entry the
+  scan saw otherwise, were refused.
+- **One failed check, the test's:** its read-only policy kept `{tmpdir}`
+  writable inside a read-only `{workspace}`, which AXIS refuses as ambiguous.
+  The runner reported `apply_refused` with AXIS's error, but not the write
+  refusal the check looked for. The policy now grants the lease read-only as
+  the ReadOnly envelope does (`workspace_read_only: true`).
+
+Cost: the apply of 10 files took 16 to 20 ms (p95), and a sync point
+committing 10 changed files (scan and apply) 73 ms alone and 74 ms beside a
+harness holding 400 MiB, against 250 ms. Every other row was as in Phase 1d.
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
