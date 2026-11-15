@@ -1078,7 +1078,8 @@ $(if [ "$PERSON" = 1 ]; then
 fi)
 $(if [ "$HARNESS" = vm ] && harness_on_terminal "$HARNESS_ARGV"; then
   echo "  claude      as $DESK_USER: $GAS_CMD claude    starts the session and puts the terminal on"
-  echo "              Claude Code in the session microVM; Ctrl-] detaches, $GAS_CMD claude attaches again"
+  echo "              Claude Code in the session microVM; Ctrl-] (or GAS_DETACH_KEY=ctrl-x, say) detaches,"
+  echo "              $GAS_CMD claude attaches again"
   echo "              ($GAS_CMD status: the services and the session; approvers: $GAS_CMD approve)"
 fi)
   session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
@@ -1086,10 +1087,15 @@ fi)
               and the session is the account the kernel names; --new-work for new work
               or --resume <root> for one of $DESK_USER's while the ledger holds live work;
               gas claude takes the same two)
-  /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it); model
-              calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
-              with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
-              call gets 403 session_not_started until the session is started, above)
+$(if [ "$HARNESS" = vm ]; then
+  echo "  /mcp token  $ETC/mcp-token: the gateway gives it to the harness in the session microVM;"
+  echo "              with no TCP port, nothing on this machine reaches /mcp or the model route"
+else
+  echo "  /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it); model"
+  echo "              calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN=\"\$(cat $ETC/mcp-token)\""
+  echo "              with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every"
+  echo "              call gets 403 session_not_started until the session is started, above)"
+fi)
   upgrade     from a newer checkout: ./install.sh, then
               sudo NODE="\$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.

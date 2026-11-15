@@ -402,7 +402,9 @@ gas claude
 `gas claude` starts the session, or gets it again, and puts this terminal on
 Claude Code in the session microVM, through the door: the broker checks the
 attach against the work's lease and records it. Ctrl-] detaches and Claude
-Code goes on; `gas claude` attaches again. `gas status` shows the services and
+Code goes on; `gas claude` attaches again. Where `]` needs AltGr (Nordic and
+German layouts), `GAS_DETACH_KEY=ctrl-x`, say, names another detach key; it
+never reaches Claude Code. `gas status` shows the services and
 the session, and an approver decides held turns with `gas approve`. The
 installer links `/usr/local/bin/gas` to `/opt/gas/bin/gas`
 (`platforms/halo/gas.sh`), unless another `gas` is there. Without the

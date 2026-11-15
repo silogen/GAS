@@ -16,6 +16,7 @@ import {
   MAX_FRAME,
   ModeTracker,
   attachTerminal,
+  detachKey,
   encodeFrame,
   keyFrames,
   resizeFrame,
@@ -164,6 +165,31 @@ test("the window title names GAS while attached, and the old one comes back on l
   // A sandbox id from the helper never brings a sequence of its own.
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
   assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
+  assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
+});
+
+test("the detach key: Ctrl-] unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
+  assert.deepEqual(detachKey(undefined), { byte: 0x1d, name: "Ctrl-]" });
+  assert.deepEqual(detachKey(" "), { byte: 0x1d, name: "Ctrl-]" });
+  assert.deepEqual(detachKey("ctrl-x"), { byte: 0x18, name: "Ctrl-X" });
+  assert.deepEqual(detachKey("Ctrl-G"), { byte: 0x07, name: "Ctrl-G" });
+  assert.deepEqual(detachKey("ctrl-\\"), { byte: 0x1c, name: "Ctrl-\\" });
+  assert.deepEqual(detachKey("ctrl-@"), { byte: 0x00, name: "Ctrl-@" });
+  for (const [spec, why] of [
+    ["ctrl-[", /give ctrl- and a letter/],
+    ["ctrl-i", /Tab/],
+    ["ctrl-j", /Enter/],
+    ["ctrl-m", /Enter/],
+    ["ctrl-c", /interrupt/],
+    ["x", /give ctrl-/],
+    ["ctrl-xy", /give ctrl-/],
+    ["alt-x", /give ctrl-/],
+  ]) {
+    const k = detachKey(spec);
+    assert.equal(k.byte, undefined, spec);
+    assert.match(k.error, why, spec);
+    assert.match(k.error, /^GAS_DETACH_KEY=/, spec);
+  }
 });
 
 test("the modes output leaves changed are undone on leaving, even when a sequence is cut", () => {

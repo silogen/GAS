@@ -24,6 +24,24 @@ export const MAX_FRAME = 64 * 1024;
 export const MAX_TTY_SIDE = 1000;
 const MAX_ANSWER_BYTES = 64 * 1024;
 
+/**
+ * The key that detaches a terminal, from GAS_DETACH_KEY's text: ctrl- and a
+ * letter or one of @ \ ] ^ _, Ctrl-] when empty. Not Ctrl-[ (Escape begins
+ * the arrow keys' own sequences), Ctrl-I, Ctrl-J or Ctrl-M (Tab and Enter),
+ * or Ctrl-C (the harness's interrupt). The key never reaches the harness.
+ * Returns { byte, name }, or { error }.
+ */
+export function detachKey(spec) {
+  const text = String(spec ?? "").trim();
+  const m = /^ctrl-([a-z@\\\]^_])$/i.exec(text || "ctrl-]");
+  const why = !m
+    ? "give ctrl- and a letter, or one of @ \\ ] ^ _"
+    : { i: "Ctrl-I is Tab", j: "Ctrl-J is Enter", m: "Ctrl-M is Enter", c: "Ctrl-C is the harness's interrupt" }[m[1].toLowerCase()];
+  if (why) return { error: `GAS_DETACH_KEY=${text}: ${why} (unset, it is ctrl-])` };
+  const key = m[1].toUpperCase();
+  return { byte: key.charCodeAt(0) & 0x1f, name: `Ctrl-${key}` };
+}
+
 /** `rows` and `cols` as a terminal size, each 1..MAX_TTY_SIDE; else 24x80. */
 export function terminalSize(rows, cols) {
   const side = (n, dflt) => (Number.isInteger(n) && n >= 1 && n <= MAX_TTY_SIDE ? n : dflt);
@@ -191,11 +209,11 @@ export function attachTerminal(socketPath, { sandboxId, size = terminalSize(), t
  * title in use is pushed on the terminal's title stack and popped on leaving;
  * a terminal with no stack is left saying the client detached.
  */
-export function titleSequences(sandboxId) {
+export function titleSequences(sandboxId, key = "Ctrl-]") {
   const id = String(sandboxId ?? "").replace(/[^\w.-]/g, "");
   return {
-    attach: `\x1b[22;0t\x1b]0;GAS: ${id} (Ctrl-] detaches)\x07`,
-    refused: `\x1b]0;GAS: ${id}: refused a process start (Ctrl-] detaches)\x07`,
+    attach: `\x1b[22;0t\x1b]0;GAS: ${id} (${key} detaches)\x07`,
+    refused: `\x1b]0;GAS: ${id}: refused a process start (${key} detaches)\x07`,
     leave: `\x1b]0;GAS: detached from ${id}\x07\x1b[23;0t`,
   };
 }

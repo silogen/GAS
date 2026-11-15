@@ -74,7 +74,7 @@ default_harness_argv(){ # STACK
     GAS_FILE_TOOLS="$(extra_env_value GAS_FILE_TOOLS)"
     # shellcheck source=../../scripts/tool_gating.env.sh
     . "$1/scripts/tool_gating.env.sh" \
-      && axis_guest_claude_tty_argv >/dev/null \
+      && axis_guest_claude_tty_argv default >/dev/null \
       && printf '%s' "$HARNESS_ARGV"
   )
 }
