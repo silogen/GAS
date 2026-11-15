@@ -15,6 +15,8 @@
 #                                               decide held turns and commands (gas-approvers)
 #
 # Ctrl-] detaches from Claude Code, which goes on; gas claude attaches again.
+# Where ] needs AltGr (Nordic and German layouts), GAS_DETACH_KEY=ctrl-x, say,
+# names another key.
 # The door reads who you are from the kernel: the session is your account's,
 # and only you can attach to it.
 set -euo pipefail
@@ -42,7 +44,9 @@ units(){
 }
 
 door_ready(){
-  [ -x "$NODE" ] && [ -d "$STACK" ] || die "no GAS in $OPT: install it with install_service_accounts.sh"
+  if [ ! -x "$NODE" ] || [ ! -d "$STACK" ]; then
+    die "no GAS in $OPT: install it with install_service_accounts.sh"
+  fi
   if ! in_group gas-session; then
     if getent group gas-session | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
       die "$(id -un) joined gas-session at the install: log in again, then run this"
@@ -59,7 +63,7 @@ case "$cmd" in
     for a in "$@"; do
       case "$a" in --new-work | --resume) ;; --*) die "gas claude: unknown option $a (--new-work, or --resume LEASE)" ;; esac
     done
-    [ -t 0 ] && [ -t 1 ] || die "gas claude needs a terminal"
+    if [ ! -t 0 ] || [ ! -t 1 ]; then die "gas claude needs a terminal"; fi
     door_ready
     exec "$NODE" "$STACK/scripts/session_door.mjs" start --interactive --quiet --door "$DOOR" "$@"
     ;;

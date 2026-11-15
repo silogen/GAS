@@ -35,7 +35,7 @@
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
 // the harness's own interface, through the door: the broker checks the attach
-// against the work's lease and records it, and Ctrl-] detaches while the
+// against the work's lease and records it, and Ctrl-] (or GAS_DETACH_KEY) detaches while the
 // harness goes on (scripts/terminal_client.mjs); --quiet leaves the answer's
 // JSON out of that terminal (platforms/halo/gas.sh). --door defaults to
 // GATEWAY_SESSION_DOOR. Prints the gateway's answer as JSON, and on stderr
@@ -51,7 +51,7 @@ import { resolve } from "node:path";
 import { askSessionDoor, holdLine, openDoorTerminal } from "../gateway/session_door.js";
 import { baselinePath, bringIn, pull, watch } from "../gateway/project_client.js";
 import { readAnswer } from "../isolation_sandbox/client/terminal.js";
-import { runTerminal, sizeNow } from "./terminal_client.mjs";
+import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const valueOf = (flag) => {
@@ -180,11 +180,12 @@ if (cmd === "watch") {
 const TERMINAL_NEXT = {
   no_terminal:
     "this gateway starts no harness on a terminal (HARNESS_TTY), or not yet: an install without --harness-argv starts Claude Code on one",
-  terminal_in_use: "another terminal is attached to it; Ctrl-] there detaches it",
+  terminal_in_use: "another terminal is attached to it; its detach key there (Ctrl-], or GAS_DETACH_KEY's) detaches it",
   terminal_unavailable: "the sandbox helper has no terminal for it, as when the harness has exited (journalctl -u gas-gateway)",
   session_has_no_work: "start it with --new-work, or --resume LEASE",
 };
 
+const detach = interactive ? detachKeyOrExit("[session-door]") : null;
 let answer;
 try {
   answer = await askSessionDoor(door, { start: cmd === "start", newWork, resume });
@@ -245,5 +246,5 @@ if (interactive) {
     console.error(`[session-door] no terminal: ${e.code ?? e.message ?? e}${next ? `; ${next}` : ""}`);
     process.exit(e.status ? 1 : 2);
   }
-  runTerminal(attached, { label: "[session-door]" });
+  runTerminal(attached, { label: "[session-door]", detach });
 }

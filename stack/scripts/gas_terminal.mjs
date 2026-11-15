@@ -25,7 +25,7 @@
 // reached.
 
 import { attachTerminal } from "../isolation_sandbox/client/terminal.js";
-import { runTerminal, sizeNow } from "./terminal_client.mjs";
+import { detachKeyOrExit, runTerminal, sizeNow } from "./terminal_client.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const valueOf = (flag) => {
@@ -39,6 +39,7 @@ if (cmd !== "attach" || !socketPath || sandboxId === "") {
   process.exit(2);
 }
 
+const detach = detachKeyOrExit("[gas-terminal]");
 let attached;
 try {
   attached = await attachTerminal(socketPath, { sandboxId: sandboxId ?? undefined, size: sizeNow() });
@@ -47,4 +48,4 @@ try {
   console.error(`[gas-terminal] ${e.message.replace(/^(\w+): \1: /, "$1: ")}`);
   process.exit(e.kind === "unavailable" ? 2 : 1);
 }
-runTerminal(attached);
+runTerminal(attached, { detach });
