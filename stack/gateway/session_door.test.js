@@ -1074,8 +1074,9 @@ test("at the door the person lists their own live work, the last active first; o
   const gateway = async (session, uid) => {
     const kernel = fakeKernel();
     kernel.set({ uid, gid: uid, pid: 800 + open.length });
+    // Its own path: two of these gateways are open at once.
     const gw = createUnifiedGateway({
-      env: { ...base, AXIS_SESSION: session, GATEWAY_SESSION_DOOR: doorPath(dir) },
+      env: { ...base, AXIS_SESSION: session, GATEWAY_SESSION_DOOR: doorPath(mkdtempSync(join(dir, "door-"))) },
       exec: okExec,
       approvals,
       sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
