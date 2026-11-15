@@ -212,6 +212,32 @@ Cost: the apply of 10 files took 16 to 20 ms (p95), and a sync point
 committing 10 changed files (scan and apply) 73 ms alone and 74 ms beside a
 harness holding 400 MiB, against 250 ms. Every other row was as in Phase 1d.
 
+## Phase 2: the gateway's hold at the response (`8d31ed9`)
+
+With `GAS_NATIVE_FILE_TOOLS=staged`, the inference plane holds each response
+from its first tool call and the unified gateway judges each native call. On
+Halo, the whole unit suite passed (1,729 tests, the hold's by name), and
+`hold_e2e.mjs` ran a real Claude Code, 2.1.121 and 2.1.317, through the
+gateway's own inference plane and verdicts to the scripted model:
+
+- **A refused write:** a native Write to `.envrc` was not made. Claude Code
+  ran `native_denied` and the model got its error; `native_denied` was never
+  offered to the model; every later request carried the Write back in Claude
+  Code's form and never `native_denied`; the ledger row named the path
+  relative to the project.
+- **An allowed edit** landed, its Read and Edit allowed in the ledger.
+- **The split:** in a response with a GAS call before a native Edit, the
+  Edit landed and the GAS call was not run, marked `split` in the ledger.
+- **A ReadOnly turn and a path outside the project:** the Edit and the Write
+  were refused and nothing changed.
+- **Seven failed checks, all the harness's:** three per version read the
+  model's answer from the scripted model's log, which keeps 40 characters,
+  so the reason ("ReadOnly", "same response as file edits", "not a file
+  under") was cut off; the refusals themselves were right. The experiment's
+  own tests ran without `--test-reporter=spec`, so their summary line was
+  not the one the script looked for. The checks now read the error results
+  whole from the requests Claude Code sent.
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and

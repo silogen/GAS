@@ -105,11 +105,24 @@ async function run(name, prompt, { envelope = "WriteCapable" } = {}) {
 
 const offered = (log) => log.filter((e) => Array.isArray(e.tools) && e.tools.length);
 const lastAnswer = (r) => r.answers.at(-1) ?? "";
+/** What the model was told of each refused call, whole: the error results
+ *  in the requests Claude Code sent (the model's log keeps 40 characters). */
+const refusals = (r) =>
+  r.dumps
+    .flatMap((d) => d.messages ?? [])
+    .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    .filter((b) => b.type === "tool_result" && b.is_error)
+    .map((b) => (typeof b.content === "string" ? b.content : (b.content ?? []).map((c) => c.text ?? "").join(" ")))
+    .join("\n");
 
 {
   const r = await run("deny-write", `WRITE ${join(args.out, "deny-write", "project")}/.envrc|export X=1`);
   check("a native Write to a path GAS never syncs is refused: the file is not made", !existsSync(join(r.cwd, ".envrc")), r.output.slice(-400));
-  check("Claude Code ran native_denied, and the model read why", r.log.some((e) => e.mcp === "native_denied" && e.tool === "Write") && /text:Failed: Write was not run\. GAS refused/.test(lastAnswer(r)), lastAnswer(r));
+  check(
+    "Claude Code ran native_denied, and the model read why",
+    r.log.some((e) => e.mcp === "native_denied" && e.tool === "Write") && /Write was not run\. GAS refused this Write: .*never syncs/.test(refusals(r)),
+    refusals(r) || lastAnswer(r),
+  );
   check("native_denied was never offered to the model", offered(r.log).every((e) => !e.tools.includes(DENIED)) && offered(r.log).length > 0, JSON.stringify(offered(r.log).map((e) => e.tools)));
   const restored = r.dumps.flatMap((d) => d.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === "tool_use");
   check(
@@ -130,20 +143,24 @@ const lastAnswer = (r) => r.answers.at(-1) ?? "";
   const r = await run("split", `MIX ${join(args.out, "split", "project")}/greet.py|"hello, "|"hey, "|sleep-first`);
   check("in a response with a GAS call before a native Edit, the Edit lands", readFileSync(join(r.cwd, "greet.py"), "utf8").includes('"hey, "'), r.output.slice(-300));
   check("and the GAS call is not run: it is split off", !r.log.some((e) => e.mcp === "sleep") && r.log.some((e) => e.mcp === "native_denied" && e.tool === SLEEP), JSON.stringify(r.log.filter((e) => e.mcp)));
-  check("the model read why, to make it again", /same response as file edits/.test(lastAnswer(r)), lastAnswer(r));
+  check("the model read why, to make it again", /mcp__probe__sleep was not run\. .*same response as file edits/.test(refusals(r)), refusals(r) || lastAnswer(r));
   check("the ledger marks it split", r.calls.some((c) => c.tool === SLEEP && c.verdict === "deny" && c.split), JSON.stringify(r.calls));
 }
 
 {
   const r = await run("readonly", `EDIT ${join(args.out, "readonly", "project")}/greet.py|"hello, "|"hi, "`, { envelope: "ReadOnly" });
-  check("in a ReadOnly turn a native Edit is refused and the file stays", readFileSync(join(r.cwd, "greet.py"), "utf8") === FILE && /ReadOnly/.test(lastAnswer(r)), lastAnswer(r));
+  check(
+    "in a ReadOnly turn a native Edit is refused and the file stays",
+    readFileSync(join(r.cwd, "greet.py"), "utf8") === FILE && /Edit was not run\. .*ReadOnly/.test(refusals(r)),
+    refusals(r) || lastAnswer(r),
+  );
   check("its Read is allowed", r.calls.some((c) => c.tool === "Read" && c.verdict === "allow"), JSON.stringify(r.calls));
 }
 
 {
   const outside = join(args.out, `outside-${process.pid}.txt`);
   const r = await run("outside", `WRITE ${outside}|x`);
-  check("a native Write outside the project is refused", !existsSync(outside) && /not a file under/.test(lastAnswer(r)), lastAnswer(r));
+  check("a native Write outside the project is refused", !existsSync(outside) && /Write was not run\. .*not a file under/.test(refusals(r)), refusals(r) || lastAnswer(r));
 }
 
 console.log(`hold_e2e: ${failures ? `FAIL (${failures})` : "PASS"}`);
