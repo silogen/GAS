@@ -342,7 +342,10 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
             CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
           }
         : { CI: "1" }),
-      PATH: "/harness/bin:/usr/local/bin:/usr/bin:/bin",
+      // Claude Code's interface warns of a native install outside PATH until
+      // ~/.local/bin is on it. Last, and inert: /home/harness is noexec, and
+      // the harness can start no process.
+      PATH: `/harness/bin:/usr/local/bin:/usr/bin:/bin${tty ? ":/home/harness/.local/bin" : ""}`,
     },
     mcpJson,
     ...(tty ? { tty, claudeJson: firstRunState(cwd, Boolean(mcpJson), apiKey) } : {}),
