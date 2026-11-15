@@ -78,7 +78,7 @@ case "$cmd" in
       echo "session:"
       "$NODE" "$STACK/scripts/session_door.mjs" show --door "$DOOR" || true
       echo "work:"
-      "$NODE" "$STACK/scripts/session_door.mjs" work --door "$DOOR" 2>&1 | sed 's/^/  /' || true
+      "$NODE" "$STACK/scripts/session_door.mjs" work --top 5 --door "$DOOR" 2>&1 | sed 's/^/  /' || true
     fi
     ;;
   work)

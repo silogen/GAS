@@ -584,7 +584,7 @@ is refused there as standing configuration). So while the ledger holds live
 work of yours, a start binds none: the door's answer names that work
 (`unbound`) and the session runs nothing. `gas work` lists it, the last
 active first, with when each piece started, was last active and expires
-(`gas status` shows the same list). Start new work from the door, or resume
+(`gas status` and a start beside it show the five last active). Start new work from the door, or resume
 one of the roots it named:
 
 ```bash
