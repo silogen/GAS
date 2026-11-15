@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DefenseClawAdmission, actingFor } from "../../../shared/admission/defenseclaw.js";
@@ -58,17 +58,17 @@ if (LIVE_URL && LIVE_TOKEN_FILE) {
     }),
   }));
 
-  test("DefenseClawAdmission (live gateway): an apply_patch is admitted only where its files can be placed", async () => {
+  test("DefenseClawAdmission (live gateway): an apply_patch in the workspace is admitted, one that writes authorized_keys is refused with or without a cwd", async () => {
     const engine = new DefenseClawAdmission({ url: LIVE_URL, token: readFileSync(LIVE_TOKEN_FILE, "utf8").trim() });
     const workspace = mkdtempSync(join(tmpdir(), "dc-apply-patch-"));
-    const patch = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: notes.txt\n+hello\n*** End Patch\nPATCH";
+    const patch = (path) => `apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: ${path}\n+hello\n*** End Patch\nPATCH`;
     try {
-      assert.equal((await engine.evaluate(callFor(patch, { cwd: workspace }))).decision, "admit");
-      assert.notEqual(
-        (await engine.evaluate(callFor(patch, { cwd: null }))).decision,
-        "admit",
-        "without a cwd DefenseClaw cannot resolve the patch's paths, which is why the connector sends one",
-      );
+      assert.equal((await engine.evaluate(callFor(patch("notes.txt"), { cwd: workspace }))).decision, "admit");
+      for (const path of [join(homedir(), ".ssh", "authorized_keys"), "../../.ssh/authorized_keys"]) {
+        for (const cwd of [workspace, null]) {
+          assert.equal((await engine.evaluate(callFor(patch(path), { cwd }))).decision, "refuse", `${path}, cwd ${cwd}`);
+        }
+      }
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }

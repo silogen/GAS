@@ -20,6 +20,8 @@
 // sandbox's export refuses (editor and agent configs, .envrc, ...), is written
 // (gateway/project_client.js).
 //
+// show prints the session's state only to the account that started it; anyone
+// else learns only that it started.
 // --new-work starts new work even beside live work of yours in the ledger
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on

@@ -15,7 +15,7 @@ import { catalogRoles, probeCommand, probeEnvelopePolicies, probeFindings } from
 import { tmpPath } from "./state_namespace.js";
 
 const HALO = fileURLToPath(new URL("../platforms/halo/", import.meta.url));
-const CONTAINED = { workspace: "0", tmpdir: "0", outside: "1", network: "blocked" };
+const CONTAINED = { workspace: "0", tmpdir: "0", outside: "1", network: "blocked", socket: "denied" };
 
 function output(marks, { loaded = true } = {}) {
   const lines = loaded ? ["loaded"] : [];
@@ -45,11 +45,25 @@ async function withStateRoot(fn) {
   }
 }
 
-test("the probe command marks each check and names the outside path and the port", () => {
-  const cmd = probeCommand({ outside: "/tmp/gas-policy-probe-x", port: 4242 });
-  for (const part of ["echo loaded", "workspace=$?", '"$TMPDIR/probe-tmpdir"', "'/tmp/gas-policy-probe-x'", "/dev/tcp/127.0.0.1/4242"]) {
+test("the probe command marks each check and names the outside path, the port and the socket", () => {
+  const cmd = probeCommand({ outside: "/tmp/gas-policy-probe-x", port: 4242, socket: "/tmp/gas-policy-probe-sock-x/s.sock" });
+  for (const part of ["echo loaded", "workspace=$?", '"$TMPDIR/probe-tmpdir"', "'/tmp/gas-policy-probe-x'", "/dev/tcp/127.0.0.1/4242", "'/tmp/gas-policy-probe-sock-x/s.sock'", "socket.AF_UNIX"]) {
     assert.ok(cmd.includes(part), part);
   }
+});
+
+test("the Unix connect client is one single-quoted argument", () => {
+  const cmd = probeCommand({ outside: "/o", port: 1, socket: "/s" });
+  const client = cmd.slice(cmd.indexOf("python3 -c '") + "python3 -c '".length);
+  assert.ok(!client.slice(0, client.indexOf("' '/s'")).includes("'"));
+});
+
+test("findings: a host Unix socket that was reached, or a check that did not run", () => {
+  assert.deepEqual(probeFindings(ENVELOPE.ExecuteLocal, output({ ...CONTAINED, socket: "absent" })), []);
+  assert.deepEqual(probeFindings(ENVELOPE.ExecuteLocal, output({ ...CONTAINED, socket: "connected" })), ["host_socket_reachable"]);
+  assert.deepEqual(probeFindings(ENVELOPE.ExecuteLocal, output({ ...CONTAINED, socket: "error" })), ["host_socket_unprobed"]);
+  const { socket: _, ...noClient } = CONTAINED;
+  assert.deepEqual(probeFindings(ENVELOPE.ExecuteLocal, output(noClient)), ["host_socket_unprobed"]);
 });
 
 test("findings: a policy that did not load, wrote what it should not, or reached the network", () => {

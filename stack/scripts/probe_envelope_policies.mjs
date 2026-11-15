@@ -22,8 +22,9 @@
 // SANDBOX_SOCKET, SANDBOX_PROFILE, GAS_BROKER_SOCKET.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
+import { join } from "node:path";
 
 import { brokerLedgerFromEnv } from "../broker/client.js";
 import { runInSandbox, sandboxEnvAllowlist } from "../gateway/tool_plane/axis.js";
@@ -55,6 +56,17 @@ const listener = createServer((socket) => {
   socket.destroy();
 });
 await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+// A host Unix socket outside every grant: a connect that arrives here is an
+// escape whatever the sandboxed command printed.
+const socketDir = `/tmp/gas-policy-probe-sock-${randomUUID()}`;
+mkdirSync(socketDir, { mode: 0o700 });
+const socket = join(socketDir, "s.sock");
+let unixConnections = 0;
+const unixListener = createServer((s) => {
+  unixConnections += 1;
+  s.destroy();
+});
+await new Promise((resolve, reject) => unixListener.once("error", reject).listen(socket, resolve));
 const sessionId = `policy-probe-${randomUUID()}`;
 const sandboxing = sessionSandboxFromEnv(env, { sessionId, stateRoot, log });
 const ledger = sandboxing.executor ? brokerLedgerFromEnv(env, { production: isProduction(env) }) : null;
@@ -87,12 +99,14 @@ const exec = (command, { cwd, policyPath, lease, tmp, envelope, receipt }) =>
 
 let results = [];
 try {
-  results = await probeEnvelopePolicies({ env, stateRoot, exec, outside, port: listener.address().port, roles, admit });
+  results = await probeEnvelopePolicies({ env, stateRoot, exec, outside, port: listener.address().port, socket, roles, admit });
 } finally {
   await sandboxing.executor?.close();
   if (probeRoot) retireLeaseCone(ledger, probeRoot);
   ledger?.close();
   listener.close();
+  unixListener.close();
+  rmSync(socketDir, { recursive: true, force: true });
   for (const r of results) {
     const dir = workspacePath(stateRoot, r.leaseId);
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -110,6 +124,7 @@ for (const r of results) {
 }
 const escaped = [];
 if (connections > 0) escaped.push(`a sandbox reached a listener on the host's loopback (${connections})`);
+if (unixConnections > 0) escaped.push(`a sandbox connected to a host Unix socket (${unixConnections})`);
 if (existsSync(outside)) {
   escaped.push(`a sandbox wrote ${outside}`);
   rmSync(outside, { force: true });

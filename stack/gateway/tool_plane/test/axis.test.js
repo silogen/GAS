@@ -138,6 +138,9 @@ test("redactCommand masks an AWS secret access key after its name, and ASIA key 
     `echo '{"SecretAccessKey": "<redacted-aws-secret>"}'`,
   );
   assert.equal(redactCommand(`deploy --aws-secret-access-key ${secret}`), "deploy --aws-secret-access-key <redacted-aws-secret>");
+  assert.equal(redactCommand(`echo aws_secret_access_key${secret}`), "echo aws_secret_access_key<redacted-aws-secret>");
+  const identifier = "getSecretAccessKeyFromTheEnvironmentOrTheSharedProfileName";
+  assert.equal(redactCommand(`node -e ${identifier}`), `node -e ${identifier}`);
   const asia = ["AS", "IA", "Z7Q2X9L4", "M3N8P6R1"].join("");
   assert.equal(redactCommand(`echo ${asia}`), "echo <redacted-aws-key>");
   const spaces = " ".repeat(50_000);

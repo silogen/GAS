@@ -55,5 +55,17 @@ fi
   && git checkout -q --detach "$DEFENSECLAW_REF" )
 
 say "smoke test"
+# On an upgrade the installed gas-policy holds 18970 and 18971: the smoke
+# test's own DefenseClaw then takes the first free pair above them.
+held(){ [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
+if [ -z "${DC_PORT:-}" ] && { held 18970 || held 18971; }; then
+  smoke_port=""
+  for p in $(seq 18980 2 19098); do
+    held "$p" || held "$((p + 1))" || { smoke_port="$p"; break; }
+  done
+  [ -n "$smoke_port" ] || { echo "FATAL: 18970 is in use and no free port pair in 18980-19099 for the smoke test; set DC_PORT" >&2; exit 2; }
+  say "18970 is in use (the installed gas-policy?): the smoke test's DefenseClaw listens on $smoke_port-$((smoke_port + 1))"
+  export DC_PORT="$smoke_port" DC_GUARDRAIL_PORT="$((smoke_port + 1))"
+fi
 bash "$HALO_DIR/start_defenseclaw.sh" --smoke
 say "DONE"
