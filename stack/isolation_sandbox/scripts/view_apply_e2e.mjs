@@ -164,7 +164,7 @@ try {
   const refused = await refusedWith(() => sandbox.viewApply({ lease: "L1", ...commit(newer), policy: readOnly }));
   check(
     "a write AXIS refuses is apply_refused, named by its path",
-    refused?.kind === "rejected" && /^apply_refused: which\.txt: (open|write|rename|chmod)/.test(refused.message),
+    refused?.kind === "rejected" && /\bapply_refused: which\.txt: (open|write|rename|chmod)/.test(refused.message),
     refused?.message,
   );
   check("and the lease is as it was", (await tool("cat which.txt")).stdout.trim() === "theirs", "");

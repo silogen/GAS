@@ -199,11 +199,14 @@ Halo (`view_apply_e2e.mjs`):
   nothing was written through it.
 - **Refusals:** an apply of a scan that is not the last, and an entry the
   scan saw otherwise, were refused.
-- **One failed check, the test's:** its read-only policy kept `{tmpdir}`
-  writable inside a read-only `{workspace}`, which AXIS refuses as ambiguous.
-  The runner reported `apply_refused` with AXIS's error, but not the write
-  refusal the check looked for. The policy now grants the lease read-only as
-  the ReadOnly envelope does (`workspace_read_only: true`).
+- **A write AXIS refuses:** the test's first read-only policy kept
+  `{tmpdir}` writable inside a read-only `{workspace}`, which AXIS refuses as
+  ambiguous, so AXIS never started. With the lease read-only as the ReadOnly
+  envelope grants it (`workspace_read_only: true`, at `883a112`), AXIS
+  refused the write at `open` (EACCES), the runner reported `apply_refused:
+  which.txt: open: Permission denied`, and the lease was as it was. The check
+  still failed on its pattern, which expected the message to start with
+  `apply_refused` where the helper puts `rejected: ` before it.
 
 Cost: the apply of 10 files took 16 to 20 ms (p95), and a sync point
 committing 10 changed files (scan and apply) 73 ms alone and 74 ms beside a
