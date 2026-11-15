@@ -263,7 +263,8 @@ with the whole unit suite (1,745 tests) and the Rust tests passing:
   each (the runner's report shows the conflict and nothing applied). The
   first fix, `base64 -w0`, failed the same way: with no newline, AXIS's last
   log line joined the base64 line, and the client drops every line AXIS logs
-  on. The test now reads the file as wrapped base64 lines.
+  on. The test now reads the file as wrapped base64 lines, and at `f3887f4`
+  every check passed.
 
 ## Check 0: rewind is reachable under the governed launch
 
