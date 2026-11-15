@@ -266,6 +266,24 @@ with the whole unit suite (1,745 tests) and the Rust tests passing:
   on. The test now reads the file as wrapped base64 lines, and at `f3887f4`
   every check passed.
 
+### Phase 3c: the commit in the request path (`38bd6f7`)
+
+Each native write the hold releases is announced with its input; Claude
+Code's next requests mark it done or failed; a request that offers tools and
+carries every announced call's result is a sync point, where the unified
+gateway commits on the turn lease, in the session sandbox's queue, before the
+request goes upstream. A conflicted call's result is rewritten to the
+conflict text in that request and every later one; divergence refuses that
+request and every later one (409) without sending it upstream; each commit
+that did anything is one `llm.native_commit` row. On Halo, the whole unit
+suite passed (1,751 tests, the six new ones by name), with the Rust tests and
+`hold_e2e.mjs` for 2.1.121 and 2.1.317 as before. The one failed check was
+the script's: it compared the full commit id given as `EXPECT` with the
+short one; the branch it ran was `38bd6f7`, and the scripts now take any
+prefix of seven characters or more. In a live session the commit finds no
+view filled yet; the fill at each turn's lease comes with lease switches
+(Phase 5).
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
