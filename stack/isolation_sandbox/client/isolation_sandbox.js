@@ -412,6 +412,36 @@ export class SessionSandbox {
     return body.copy;
   }
 
+  /** Applies to `lease`, the lease the view holds, changes scan `scanId`
+   *  (the last) saw: `entries` [{ path, expect, after }], each with the hash
+   *  of the lease file it was based on (null: none) and the hash the scan
+   *  saw (null: deleted). Written as the tool user under `policy` (the
+   *  lease's AXIS policy text; omitted: the baked one). `baseline` paths are
+   *  taken as the view's own, never applied. { applied, conflicts: [{ path,
+   *  expected, found }], baseline, duration_ms }; a write AXIS refuses fails
+   *  with `rejected` and a message starting `apply_refused`. */
+  async viewApply({ lease, scanId, entries = [], baseline = [], policy } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      {
+        operation: "view_apply",
+        sandbox_id: this.handle.sandbox_id,
+        lease,
+        scan_id: scanId,
+        entries: entries.map(({ path, expect, after }) => ({
+          path,
+          ...(expect ? { expect } : {}),
+          ...(after ? { after } : {}),
+        })),
+        ...(baseline.length ? { baseline } : {}),
+        ...(policy ? { policy } : {}),
+      },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.apply;
+  }
+
   /** Hashes the view against its last fill: { scan_id, files, bytes,
    *  changes: [{ path, before?, after?, refused? }], irregular: [{ path,
    *  kind }], duration_ms }. A file's state is { hash, size, executable? }. */

@@ -48,7 +48,8 @@ use nix::{
 };
 use sandbox_protocol::{
     paths::{is_refused_file, is_refused_path},
-    ViewChange, ViewCopyReport, ViewFile, ViewFillReport, ViewIrregular, ViewScanReport,
+    ViewApplyEntry, ViewApplyReport, ViewChange, ViewConflict, ViewCopyReport, ViewFile, ViewFillReport, ViewIrregular,
+    ViewScanReport,
 };
 
 use crate::{pack::file_from_fd, RunnerError, ToolUser};
@@ -153,17 +154,26 @@ pub(crate) struct ViewState {
     /// By lease, with when each was last used.
     leases: BTreeMap<String, (u64, Hashes)>,
     uses: u64,
-    /// The id of the last scan, and the bytes it kept by path.
-    kept: Option<(u64, BTreeMap<String, Vec<u8>>)>,
+    /// What the last scan saw, until a fill, copy back or apply.
+    last: Option<LastScan>,
     scans: u64,
+}
+
+#[derive(Debug)]
+struct LastScan {
+    id: u64,
+    /// By path, what each changed file holds; none for one deleted.
+    changes: BTreeMap<String, Option<ViewFile>>,
+    /// The bytes of each changed file small enough to keep.
+    kept: BTreeMap<String, Vec<u8>>,
 }
 
 impl ViewState {
     /// The bytes scan `scan_id` kept for `path`, while it is the last one.
-    #[allow(dead_code)]
-    pub(crate) fn kept(&self, scan_id: u64, path: &str) -> Option<&[u8]> {
-        let (id, kept) = self.kept.as_ref()?;
-        (*id == scan_id).then(|| kept.get(path).map(Vec::as_slice)).flatten()
+    #[cfg(test)]
+    fn kept(&self, scan_id: u64, path: &str) -> Option<&[u8]> {
+        let last = self.last.as_ref().filter(|last| last.id == scan_id)?;
+        last.kept.get(path).map(Vec::as_slice)
     }
 
     /// `lease`'s hashes, taken out while an operation uses them.
@@ -511,7 +521,8 @@ pub(crate) fn scan(view_root: &Path, state: &mut ViewState) -> Result<ViewScanRe
     state.view.entries.retain(|path, _| present.contains(path));
     state.view.settle(read);
     state.scans += 1;
-    state.kept = Some((state.scans, kept));
+    let seen = changes.iter().map(|change| (change.path.clone(), change.after.clone())).collect();
+    state.last = Some(LastScan { id: state.scans, changes: seen, kept });
     Ok(ViewScanReport {
         scan_id: state.scans,
         files: present.len() as u64,
@@ -769,7 +780,7 @@ pub(crate) fn fill(
     }
     state.files = filled;
     state.lease = Some(lease_name.to_owned());
-    state.kept = None;
+    state.last = None;
     Ok(ViewFillReport { files: count, bytes, written, removed, hashed, skipped, duration_ms: elapsed_ms(started) })
 }
 
@@ -877,8 +888,183 @@ pub(crate) fn copy_back(
     if let Some(failure) = failure {
         return Err(failure);
     }
-    state.kept = None;
+    state.last = None;
     Ok(ViewCopyReport { files: files.len() as u64, hashed, changes, skipped, duration_ms: elapsed_ms(started) })
+}
+
+/// The lease's file at `path`: its hash, what it is if it is no regular
+/// file, or none if there is none.
+fn lease_hash(lease: &File, path: &Path) -> io::Result<Option<String>> {
+    match hash_regular(lease, path, true) {
+        Ok(Ok((_, file))) => Ok(Some(file.hash)),
+        Ok(Err(kind)) => Ok(Some(kind.to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => Ok(Some("not a directory".into())),
+        Err(error) => Err(error),
+    }
+}
+
+/// What an apply writes, each entry checked by the runner against the last
+/// scan and the lease first.
+pub(crate) struct ApplyPlan {
+    /// `axis-channel apply`'s input: its header line, then the bytes.
+    pub(crate) input: Vec<u8>,
+    writes: Vec<(String, Option<ViewFile>)>,
+    conflicts: Vec<ViewConflict>,
+    baseline: Vec<(String, Option<ViewFile>)>,
+}
+
+impl ApplyPlan {
+    pub(crate) fn writes(&self) -> impl Iterator<Item = &str> {
+        self.writes.iter().map(|(path, _)| path.as_str())
+    }
+}
+
+/// Checks each entry: a change scan `scan_id`, the last, saw, as it saw it,
+/// to a lease file that is the one the entry names. One that is not is a
+/// conflict. The rest are written from the scan's bytes: what was checked
+/// is what is applied.
+pub(crate) fn plan_apply(
+    lease_name: &str,
+    lease_root: &Path,
+    state: &ViewState,
+    scan_id: u64,
+    entries: &[ViewApplyEntry],
+    baseline: &[String],
+) -> Result<ApplyPlan, RunnerError> {
+    match &state.lease {
+        Some(filled) if filled == lease_name => {}
+        Some(filled) => return Err(RunnerError::Rejected(format!("view: it holds lease {filled}, not {lease_name}"))),
+        None => return Err(RunnerError::Rejected("view: it has not been filled".into())),
+    }
+    let last = state
+        .last
+        .as_ref()
+        .filter(|last| last.id == scan_id)
+        .ok_or_else(|| RunnerError::Rejected(format!("view: scan {scan_id} is not the last scan")))?;
+    let lease = open_root(lease_root)?;
+    let invalid = |message: String| RunnerError::InvalidRequest(format!("view: {message}"));
+    let mut named = BTreeSet::new();
+    let (mut header, mut bytes) = (Vec::new(), Vec::new());
+    let (mut writes, mut conflicts) = (Vec::new(), Vec::new());
+    for entry in entries {
+        if !named.insert(entry.path.as_str()) {
+            return Err(invalid(format!("{} is named twice", entry.path)));
+        }
+        let after = last
+            .changes
+            .get(&entry.path)
+            .ok_or_else(|| invalid(format!("{} did not change in scan {scan_id}", entry.path)))?;
+        if after.as_ref().map(|file| file.hash.as_str()) != entry.after.as_deref() {
+            return Err(invalid(format!("scan {scan_id} saw {} otherwise", entry.path)));
+        }
+        let found = lease_hash(&lease, Path::new(&entry.path)).map_err(|error| io_error("read", Path::new(&entry.path), error))?;
+        if found != entry.expect {
+            conflicts.push(ViewConflict { path: entry.path.clone(), expected: entry.expect.clone(), found });
+            continue;
+        }
+        match after {
+            Some(file) => {
+                let data = last
+                    .kept
+                    .get(&entry.path)
+                    .ok_or_else(|| invalid(format!("scan {scan_id} kept no bytes of {}", entry.path)))?;
+                header.push(serde_json::json!({ "path": entry.path, "size": data.len(), "executable": file.executable }));
+                bytes.extend_from_slice(data);
+            }
+            None => header.push(serde_json::json!({ "path": entry.path, "size": null })),
+        }
+        writes.push((entry.path.clone(), after.clone()));
+    }
+    let mut accepted = Vec::new();
+    for path in baseline {
+        if !named.insert(path.as_str()) {
+            return Err(invalid(format!("{path} is named twice")));
+        }
+        let after = last.changes.get(path).ok_or_else(|| invalid(format!("{path} did not change in scan {scan_id}")))?;
+        accepted.push((path.clone(), after.clone()));
+    }
+    let mut input = serde_json::to_vec(&serde_json::json!({ "entries": header })).map_err(|error| RunnerError::Internal(error.to_string()))?;
+    input.push(b'\n');
+    input.extend_from_slice(&bytes);
+    Ok(ApplyPlan { input, writes, conflicts, baseline: accepted })
+}
+
+/// After the apply wrote its files: records them in the lease's record
+/// before any other writer of the lease runs, resets the view's copy of
+/// each conflict to the lease's, and takes the baseline as the view's own.
+pub(crate) fn finish_apply(
+    lease_name: &str,
+    lease_root: &Path,
+    view_root: &Path,
+    owner: Option<ToolUser>,
+    state: &mut ViewState,
+    plan: ApplyPlan,
+    started: Instant,
+) -> Result<ViewApplyReport, RunnerError> {
+    let lease = open_root(lease_root)?;
+    let view = open_root(view_root)?;
+    let mut lease_hashes = state.take_lease(lease_name);
+    let mut lease_read = Vec::new();
+    for (path, after) in &plan.writes {
+        if let Some(file) = after {
+            state.files.insert(path.clone(), file.clone());
+            if let Ok(Ok((_, meta))) = open_regular(&lease, Path::new(path), true) {
+                lease_read.push((path.clone(), Stat::of_meta(&meta), file.clone()));
+            }
+        } else {
+            state.files.remove(path);
+            lease_hashes.forget(path);
+        }
+    }
+    lease_hashes.settle(lease_read);
+    state.put_lease(lease_name, lease_hashes);
+    let mut view_read = Vec::new();
+    for (index, conflict) in plan.conflicts.iter().enumerate() {
+        let path = Path::new(&conflict.path);
+        match write_into_view(&lease, &view, path, owner, index) {
+            Ok(Ok((file, stat))) => {
+                state.files.insert(conflict.path.clone(), file.clone());
+                view_read.push((conflict.path.clone(), stat, file));
+            }
+            Ok(Err(_)) => remove_from_view(&view, &conflict.path, state)?,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                remove_from_view(&view, &conflict.path, state)?;
+            }
+            Err(error) => return Err(io_error("reset", path, error)),
+        }
+    }
+    state.view.settle(view_read);
+    for (path, after) in &plan.baseline {
+        match after {
+            Some(file) => state.files.insert(path.clone(), file.clone()),
+            None => state.files.remove(path),
+        };
+    }
+    state.last = None;
+    Ok(ViewApplyReport {
+        applied: plan.writes.into_iter().map(|(path, _)| path).collect(),
+        conflicts: plan.conflicts,
+        baseline: plan.baseline.into_iter().map(|(path, _)| path).collect(),
+        duration_ms: elapsed_ms(started),
+    })
+}
+
+/// The view's file at `path` gone, as the lease has none there.
+fn remove_from_view(view: &File, path: &str, state: &mut ViewState) -> Result<(), RunnerError> {
+    let (parent, name) = split(Path::new(path));
+    let removed = open_dir(view, parent).and_then(|dir| match unlinkat(Some(dir.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(errno) => Err(errno.into()),
+    });
+    match removed {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("reset", Path::new(path), error)),
+    }
+    state.files.remove(path);
+    state.view.forget(path);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1093,7 +1279,7 @@ mod tests {
             ])
         );
         assert!(!scanned.changes.iter().any(|c| c.path.starts_with("to-dir/")), "a linked directory is not walked");
-        assert!(state.kept.as_ref().unwrap().1.values().all(|bytes| bytes != b"secret\n"));
+        assert!(state.last.as_ref().unwrap().kept.values().all(|bytes| bytes != b"secret\n"));
         assert!(change(&scanned.changes, "which.txt").after.is_none(), "a file with two names is no longer the file the fill made");
         fs::remove_dir_all(&root).ok();
     }
@@ -1151,6 +1337,124 @@ mod tests {
         fill("L1", &lease, &view, None, &mut state).unwrap();
         let other = copy_back("L2", &lease, &view, None, &mut state).unwrap_err();
         assert!(other.to_string().contains("holds lease L1"), "{other}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// What `axis-channel apply` does with a plan's input, in the lease.
+    fn apply_input(lease: &Path, input: &[u8]) {
+        let split = input.iter().position(|byte| *byte == b'\n').unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&input[..split]).unwrap();
+        let mut bytes = &input[split + 1..];
+        for entry in header["entries"].as_array().unwrap() {
+            let path = lease.join(entry["path"].as_str().unwrap());
+            if let Some(size) = entry["size"].as_u64() {
+                let size = usize::try_from(size).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, &bytes[..size]).unwrap();
+                bytes = &bytes[size..];
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        assert!(bytes.is_empty(), "every byte belongs to an entry");
+    }
+
+    fn entry(path: &str, expect: Option<&ViewFile>, after: Option<&ViewFile>) -> ViewApplyEntry {
+        ViewApplyEntry { path: path.into(), expect: expect.map(|f| f.hash.clone()), after: after.map(|f| f.hash.clone()) }
+    }
+
+    #[test]
+    fn an_apply_writes_what_the_scan_kept_and_records_it() {
+        let (root, lease, view) = scratch("apply");
+        let mut state = ViewState::default();
+        fill("L1", &lease, &view, None, &mut state).unwrap();
+        fs::write(view.join("which.txt"), "edited\n").unwrap();
+        fs::create_dir_all(view.join("src/new")).unwrap();
+        fs::write(view.join("src/new/deep.py"), "x = 1\n").unwrap();
+        fs::remove_file(view.join("run.sh")).unwrap();
+        fs::create_dir_all(view.join(".claude")).unwrap();
+        fs::write(view.join(".claude/settings.local.json"), "{}").unwrap();
+        let scanned = scan(&view, &mut state).unwrap();
+        let c = |path| change(&scanned.changes, path).clone();
+        let (which, deep, run) = (c("which.txt"), c("src/new/deep.py"), c("run.sh"));
+        let entries = [
+            entry("which.txt", which.before.as_ref(), which.after.as_ref()),
+            entry("src/new/deep.py", None, deep.after.as_ref()),
+            entry("run.sh", run.before.as_ref(), None),
+        ];
+        let baseline = [".claude/settings.local.json".to_owned()];
+        fs::write(view.join("which.txt"), "after the scan\n").unwrap();
+        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &entries, &baseline).unwrap();
+        assert_eq!(plan.writes().collect::<Vec<_>>(), ["which.txt", "src/new/deep.py", "run.sh"]);
+        apply_input(&lease, &plan.input);
+        assert_eq!(fs::read_to_string(lease.join("which.txt")).unwrap(), "edited\n", "what was hashed is what is applied");
+        let report = finish_apply("L1", &lease, &view, None, &mut state, plan, Instant::now()).unwrap();
+        assert_eq!((report.applied.len(), report.conflicts.len(), report.baseline.len()), (3, 0, 1), "{report:?}");
+        assert!(!lease.join(".claude").exists(), "the baseline is never applied");
+
+        let next = scan(&view, &mut state).unwrap();
+        let paths: Vec<&str> = next.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["which.txt"], "only the write after the scan, for the next commit: {next:?}");
+        settle();
+        let copied = copy_back("L1", &lease, &view, None, &mut state).unwrap();
+        assert!(!copied.changes.iter().any(|c| c.path == "src/new/deep.py"), "the apply's writes are not copied back: {copied:?}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_lease_file_not_the_one_the_change_was_based_on_is_a_conflict() {
+        let (root, lease, view) = scratch("conflict");
+        let mut state = ViewState::default();
+        fill("L1", &lease, &view, None, &mut state).unwrap();
+        fs::write(view.join("which.txt"), "harness\n").unwrap();
+        fs::write(view.join("src/made.py"), "made\n").unwrap();
+        fs::write(lease.join("which.txt"), "tool\n").unwrap();
+        fs::create_dir_all(lease.join("real")).unwrap();
+        symlink("real", lease.join("linked")).unwrap();
+        fs::create_dir_all(view.join("linked")).unwrap();
+        fs::write(view.join("linked/x.py"), "x\n").unwrap();
+        let scanned = scan(&view, &mut state).unwrap();
+        let which = change(&scanned.changes, "which.txt").clone();
+        let entries = [
+            entry("which.txt", which.before.as_ref(), which.after.as_ref()),
+            entry("src/made.py", None, change(&scanned.changes, "src/made.py").after.as_ref()),
+            entry("linked/x.py", None, change(&scanned.changes, "linked/x.py").after.as_ref()),
+        ];
+        let plan = plan_apply("L1", &lease, &state, scanned.scan_id, &entries, &[]).unwrap();
+        assert_eq!(plan.writes().collect::<Vec<_>>(), ["src/made.py"]);
+        assert_eq!(plan.conflicts[0].found.as_deref(), Some(hex(&blake3::hash(b"tool\n")).as_str()));
+        assert_eq!(plan.conflicts[1].found.as_deref(), Some("symlink"), "a link in the lease is not the absent file the change was based on");
+        apply_input(&lease, &plan.input);
+        let report = finish_apply("L1", &lease, &view, None, &mut state, plan, Instant::now()).unwrap();
+        assert_eq!(report.conflicts.len(), 2);
+        assert_eq!(fs::read_to_string(view.join("which.txt")).unwrap(), "tool\n", "the view's copy is reset to the lease's");
+        assert!(!view.join("linked/x.py").exists());
+        assert!(!lease.join("real/x.py").exists(), "nothing went through the link");
+        let next = scan(&view, &mut state).unwrap();
+        assert!(next.changes.is_empty(), "{next:?}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_apply_names_the_last_scan_and_what_it_saw() {
+        let (root, lease, view) = scratch("apply-refusals");
+        let mut state = ViewState::default();
+        fill("L1", &lease, &view, None, &mut state).unwrap();
+        fs::write(view.join("which.txt"), "edited\n").unwrap();
+        let first = scan(&view, &mut state).unwrap();
+        let which = change(&first.changes, "which.txt").clone();
+        let good = entry("which.txt", which.before.as_ref(), which.after.as_ref());
+        let second = scan(&view, &mut state).unwrap();
+        let rejected = |result: Result<ApplyPlan, RunnerError>| result.err().map(|error| error.to_string()).unwrap_or_default();
+        let one = std::slice::from_ref(&good);
+        assert!(rejected(plan_apply("L1", &lease, &state, first.scan_id, one, &[])).contains("not the last scan"));
+        assert!(rejected(plan_apply("L2", &lease, &state, second.scan_id, one, &[])).contains("holds lease L1"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[entry("run.sh", None, None)], &[])).contains("did not change"));
+        let otherwise = ViewApplyEntry { after: Some("blake3:00".into()), ..good.clone() };
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[otherwise], &[])).contains("otherwise"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[good.clone(), good.clone()], &[])).contains("twice"));
+        assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, one, &["which.txt".into()])).contains("twice"));
+        assert!(plan_apply("L1", &lease, &state, second.scan_id, one, &[]).is_ok());
         fs::remove_dir_all(&root).ok();
     }
 

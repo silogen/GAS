@@ -471,6 +471,36 @@ impl Helper {
         .await
     }
 
+    /// Applies to the lease directory `lease` what scan `scan_id` saw.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn view_apply(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        lease: &str,
+        scan_id: u64,
+        entries: Vec<sandbox_protocol::ViewApplyEntry>,
+        baseline: Vec<String>,
+        policy: Option<String>,
+    ) -> Result<sandbox_protocol::ViewApplyReport, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewApply {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+            scan_id,
+            entries,
+            baseline,
+            policy,
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewApplied { apply, .. } => Some(apply),
+            _ => None,
+        })
+        .await
+    }
+
     /// Hashes the view against its last fill.
     pub async fn view_scan(&self, caller: u32, sandbox_id: &str) -> Result<ViewScanReport, HelperError> {
         let session = self.owned(caller, sandbox_id).await?;

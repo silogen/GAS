@@ -81,14 +81,15 @@ try {
   await sandbox.importPath("L1");
   const planted = await tool("chmod +x run.sh && mkdir -p .vscode && echo '{}' > .vscode/settings.json && echo '{}' > .mcp.json");
   check("the lease holds a refused config and an MCP file", planted.code === 0, JSON.stringify(planted));
-  const link = await tool("ln -s /etc/passwd link");
-  check("AXIS refuses a tool a link in its lease", link.code !== 0 && /not permitted|denied/i.test(link.stderr), JSON.stringify(link.stderr));
+  // AXIS refuses coreutils ln, not python's os.symlink.
+  const link = await tool(`python3 -c "import os; os.symlink('/etc/passwd', 'link')"`);
+  check("a tool can make a link in its lease", link.code === 0, JSON.stringify(link.stderr));
 
   const fill = await sandbox.viewFill({ lease: "L1" });
   check("a fill copies the lease's files into the view", fill.files === 3 && fill.written === 3, JSON.stringify(fill));
   check(
-    "and leaves out what GAS never syncs",
-    [".vscode (refused)", ".mcp.json (refused)"].every((s) => fill.skipped.includes(s)),
+    "and leaves out what GAS never syncs, and the link",
+    [".vscode (refused)", ".mcp.json (refused)", "link (symlink)"].every((s) => fill.skipped.includes(s)),
     JSON.stringify(fill.skipped),
   );
   check("the harness sees the lease's files at /work/project", (await probe("cat", `${P}/src/main.py`)) === "print('lease')", "");
@@ -164,13 +165,15 @@ try {
   check("a tool's change to the lease reaches the view at the next fill, and only that file is written", write.code === 0 && refill.written === 1 && (await probe("cat", `${P}/which.txt`)) === "changed", JSON.stringify(refill));
 
   await probe("put", `${P}/only-in-view.txt`, "mine");
-  const ran = await tool("echo copied > which.txt && rm run.sh && mkdir -p build/out && echo obj > build/out/a.o && mkdir -p .idea && echo x > .idea/workspace.xml");
+  // AXIS refuses coreutils mkdir -p: one level at a time.
+  const ran = await tool("echo copied > which.txt && rm run.sh && mkdir build && mkdir build/out && echo obj > build/out/a.o && mkdir .idea && echo x > .idea/workspace.xml");
   const copied = await sandbox.viewCopyBack({ lease: "L1" });
   check(
     "a copy back brings a tool's changes into the view: a modify, a delete, a create in new directories",
     ran.code === 0 && copied.changes.map((c) => c.path).join(",") === "build/out/a.o,run.sh,which.txt",
-    JSON.stringify(copied),
+    JSON.stringify({ ran: { code: ran.code, stderr: ran.stderr }, copied }),
   );
+  check("and not the link the tool made", copied.skipped.includes("link (symlink)"), JSON.stringify(copied.skipped));
   check(
     "the harness sees them",
     (await probe("cat", `${P}/which.txt`)) === "copied" && (await probe("cat", `${P}/build/out/a.o`)) === "obj" && (await probe("open", `${P}/run.sh`)) === "ENOENT",

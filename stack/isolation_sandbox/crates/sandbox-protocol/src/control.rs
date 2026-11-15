@@ -199,6 +199,17 @@ pub enum ControlOperation {
         sandbox_id: String,
         lease: String,
     },
+    /// Apply what scan `scan_id` saw to `lease`. See `RunnerRequest::ViewApply`.
+    ViewApply {
+        sandbox_id: String,
+        lease: String,
+        scan_id: u64,
+        entries: Vec<crate::ViewApplyEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        baseline: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -306,6 +317,7 @@ pub enum ControlResult {
     ViewFilled { fill: crate::ViewFillReport },
     ViewScanned { scan: crate::ViewScanReport },
     ViewCopiedBack { copy: crate::ViewCopyReport },
+    ViewApplied { apply: crate::ViewApplyReport },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

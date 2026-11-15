@@ -41,7 +41,7 @@ use nix::{
 };
 use sandbox_protocol::{
     read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
-    RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewFile,
+    RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewApplyEntry, ViewApplyReport, ViewFile,
     GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_VIEW_PATH,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
@@ -854,7 +854,72 @@ async fn dispatch(
                 Err(error) => error_response(request_id, &error),
             })
         }
+        RunnerRequest::ViewApply { lease, scan_id, entries, baseline, policy, .. } => {
+            let applied = view_apply(config, view_state, lease, scan_id, entries, baseline, policy).await;
+            Reply::Frame(match applied {
+                Ok(apply) => RunnerResponse::ViewApplied { version: RUNNER_PROTOCOL_VERSION, request_id, apply },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
     }
+}
+
+/// How long `axis-channel apply` may take.
+const APPLY_TIMEOUT_MS: u64 = 120_000;
+
+/// The apply step. The runner checks each change as root; `axis-channel
+/// apply` writes them into the lease as the tool user, under the lease's
+/// AXIS policy, reading only what the runner hands it; then the runner
+/// records them. A write that is not done is `apply_refused`.
+async fn view_apply(
+    config: &RunnerConfig,
+    state: &mut view::ViewState,
+    lease: String,
+    scan_id: u64,
+    entries: Vec<ViewApplyEntry>,
+    baseline: Vec<String>,
+    policy: Option<String>,
+) -> Result<ViewApplyReport, RunnerError> {
+    let started = Instant::now();
+    let root = lease_dir(config, &lease)?;
+    let plan = {
+        let (lease, root) = (lease.clone(), root.clone());
+        on_the_view(config, state, move |state| view::plan_apply(&lease, &root, state, scan_id, &entries, &baseline)).await?
+    };
+    let writes: Vec<String> = plan.writes().map(str::to_owned).collect();
+    if !writes.is_empty() {
+        let refused = |message: String| RunnerError::Rejected(format!("apply_refused: {message}"));
+        let cwd = root.to_str().ok_or_else(|| RunnerError::InvalidRequest("the lease's path is not UTF-8".into()))?;
+        let argv = vec![harness_profile::AXIS_CHANNEL.into(), "apply".into()];
+        let (command, timeout_ms) = build_tool_command(config, argv, cwd, BTreeMap::new(), APPLY_TIMEOUT_MS, policy.as_deref(), None, false)?;
+        let output = run_tool_with_input(config, &command, config.max_output_bytes, timeout_ms, Some(plan.input.clone()))
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let mut reported = BTreeMap::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(value) = line.strip_prefix("GAS-APPLY ").and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok()) else {
+                continue;
+            };
+            if let Some(path) = value.get("path").and_then(serde_json::Value::as_str) {
+                reported.insert(path.to_owned(), value.get("error").and_then(serde_json::Value::as_str).map(str::to_owned));
+            }
+        }
+        let problems: Vec<String> = writes
+            .iter()
+            .filter_map(|path| match reported.get(path) {
+                Some(None) => None,
+                Some(Some(error)) => Some(format!("{path}: {error}")),
+                None => Some(format!("{path}: not reported")),
+            })
+            .collect();
+        if output.exit_code != 0 || !problems.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let last: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).rev().take(2).collect();
+            return Err(refused(format!("{} (exit {}: {})", problems.join("; "), output.exit_code, last.join(" | "))));
+        }
+    }
+    let (view, owner) = (config.view_path.clone(), config.harness_user);
+    on_the_view(config, state, move |state| view::finish_apply(&lease, &root, &view, owner, state, plan, started)).await
 }
 
 /// `work` on the view drive, off the async threads: it reads every file.
@@ -1851,7 +1916,7 @@ async fn run_harness(
             write_claude_json(config, &env, json)?;
         }
         let spec = harness_spec(config, argv, cwd, env, view);
-        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref()).await?;
+        let output = execute_under(&spec, config.max_output_bytes, timeout_ms, profile.as_ref(), None).await?;
         Ok(HarnessOutcome {
             pid: 0,
             uid: harness_uid(config),
@@ -1980,12 +2045,23 @@ async fn run_tool(
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
+    run_tool_with_input(config, spec, max_output_bytes, timeout_ms, None).await
+}
+
+/// `run_tool`, with `input` on the call's stdin.
+async fn run_tool_with_input(
+    config: &RunnerConfig,
+    spec: &ToolCommandSpec,
+    max_output_bytes: usize,
+    timeout_ms: u64,
+    input: Option<Vec<u8>>,
+) -> Result<CommandOutput, RunnerError> {
     check_real_cwd(&spec.cwd, &config.workspace_path)?;
     if let Some(project) = &spec.project {
         check_project_mountpoint(&project.target)
             .map_err(|message| RunnerError::Configuration(format!("project path: {message}")))?;
     }
-    let outcome = execute(spec, max_output_bytes, timeout_ms).await;
+    let outcome = execute_under(spec, max_output_bytes, timeout_ms, None, input).await;
     stop_tools(config.tool_user);
     clear_axis_tmpdir(&config.workspace_path).await?;
     if spec.cwd != config.workspace_path {
@@ -2093,20 +2169,23 @@ async fn clear_axis_tmpdir(workspace: &Path) -> Result<(), RunnerError> {
     removed.map_err(|error| RunnerError::Internal(format!("clear {}: {error}", tmpdir.display())))
 }
 
+#[cfg(test)]
 async fn execute(
     spec: &ToolCommandSpec,
     max_output_bytes: usize,
     timeout_ms: u64,
 ) -> Result<CommandOutput, RunnerError> {
-    execute_under(spec, max_output_bytes, timeout_ms, None).await
+    execute_under(spec, max_output_bytes, timeout_ms, None, None).await
 }
 
-/// `execute`, with the harness profile applied in the child when there is one.
+/// `execute`, with the harness profile applied in the child when there is
+/// one, and `input` on its stdin.
 async fn execute_under(
     spec: &ToolCommandSpec,
     max_output_bytes: usize,
     timeout_ms: u64,
     profile: Option<&harness_profile::Prepared>,
+    input: Option<Vec<u8>>,
 ) -> Result<CommandOutput, RunnerError> {
     // AXIS's {tmpdir}: the one scratch directory every lease policy grants,
     // under the working directory the call runs in. A harness with the view
@@ -2128,7 +2207,7 @@ async fn execute_under(
         .env("TEMP", &tmpdir)
         .env("LANG", "C.UTF-8")
         .envs(&spec.env)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Own process group so a timeout or output overflow terminates the
@@ -2147,6 +2226,12 @@ async fn execute_under(
         .spawn()
         .map_err(|error| RunnerError::SpawnFailed(error.to_string()))?;
     let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    // Written while the output is read, so neither side waits on the other.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&bytes).await;
+        });
+    }
     let output = collect_child_output(&mut child, max_output_bytes, timeout_ms).await;
     // Background members of the group outlive a clean exit too.
     if let Some(group) = group {

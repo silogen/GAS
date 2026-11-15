@@ -7,9 +7,10 @@
 // files and --mib MiB written on the host and imported, as a turn's lease is:
 // a turn switch to a lease the view already holds, and to a new lease
 // imported with the same files; a sync point with no change, and with ten
-// changed files; a copy back after a call that changed nothing, ten files,
-// and 2,000 files. Each is measured --n times, alone and then beside a
-// harness holding --hold MiB. Times are the runner's own, in the guest.
+// changed files committed (scan and apply); a copy back after a call that
+// changed nothing, ten files, and 2,000 files. Each is measured --n times,
+// alone and then beside a harness holding --hold MiB. Times are the
+// runner's own, in the guest.
 //
 //   node view_cost.mjs --socket <helper.sock> --workspace <dir> [--files 10000] [--mib 200] [--hold 400] [--n 10]
 //
@@ -90,16 +91,22 @@ const measure = async (label) => {
   for (let i = 0; i < N; i += 1) quiet.push((await sandbox.viewScan()).duration_ms);
   cost(`${label}: sync point, no change`, quiet, 150);
   const busy = [];
-  const resets = [];
+  const applies = [];
+  const commits = [];
   for (let i = 0; i < N; i += 1) {
-    for (let f = 0; f < 10; f += 1) await probe("put", `/work/project/${name(f * 100)}`, `edit ${i}`);
+    for (let f = 0; f < 10; f += 1) await probe("put", `/work/project/${name(f * 100)}`, `edit ${label} ${i}`);
     const scan = await sandbox.viewScan();
     if (scan.changes.length !== 10) throw new Error(`expected 10 changes, saw ${scan.changes.length}`);
+    const entries = scan.changes.map((c) => ({ path: c.path, expect: c.before?.hash ?? null, after: c.after?.hash ?? null }));
+    const apply = await sandbox.viewApply({ lease: "L1", scanId: scan.scan_id, entries });
+    if (apply.applied.length !== 10) throw new Error(`expected 10 applied, saw ${JSON.stringify(apply)}`);
     busy.push(scan.duration_ms);
-    resets.push((await sandbox.viewFill({ lease: "L1" })).duration_ms);
+    applies.push(apply.duration_ms);
+    commits.push(scan.duration_ms + apply.duration_ms);
   }
-  cost(`${label}: sync point, 10 changed files`, busy, 250);
-  cost(`${label}: turn switch putting back 10 files`, resets, 150);
+  cost(`${label}: sync point, 10 changed files (the scan)`, busy);
+  cost(`${label}: apply of those 10 files (axis-channel apply under AXIS)`, applies);
+  cost(`${label}: sync point, 10 changed files, committed (scan and apply)`, commits, 250);
 
   const idle = [];
   for (let i = 0; i < N; i += 1) {

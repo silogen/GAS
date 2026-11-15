@@ -121,10 +121,12 @@ every file in it with BLAKE3 against the fill. On Halo (`view_sync_e2e.mjs`,
   named, never read through. A FIFO did not stall the scan, and a linked
   directory was not walked. A hard link from the harness's home into the
   view failed with EXDEV: the view is its own drive.
-- **Two failed checks, both the test's:** AXIS refuses a tool `ln -s` in its
+- **Two failed checks, both the test's:** AXIS refuses coreutils `ln` in a
   lease (EPERM). The setup expected it to succeed, and the `&&` chain then
-  skipped the `.mcp.json` the next check looked for. So a lease holds no link
-  a tool made, and the fill's handling of one is covered by the unit tests.
+  skipped the `.mcp.json` the next check looked for. AXIS does not refuse
+  python's `os.symlink` (`session_bench.mjs` plants links that way), so a
+  lease can hold a link a tool made; from Phase 1e the e2e plants one so and
+  checks the fill and the copy back leave it out.
 
 Cost, on 10,000 files and 200 MB in a VM of 2 vCPUs and 1 GiB (runner's own
 times, p95 of 10):
@@ -142,6 +144,41 @@ in the guest's page cache beside the harness. Phase 1d therefore records
 each file's hash with the stat it was read under, for each lease and for the
 view, and an import records what it writes. A fill reads again only what
 changed since; a scan still reads everything.
+
+## Phase 1d: the records and the copy back (`4cfe934`)
+
+Each file's hash is recorded with the stat it was read under, for each lease
+and for the view, and trusted only once settled (the racy-file rule); an
+import records what it writes. A copy back brings a tool call's changes into
+the view. On Halo:
+
+- **Copy back:** a call's changes reached the view and the harness saw them;
+  what GAS never syncs was not copied; what was only in the view stayed. A
+  scan afterwards saw only the view's own files, a copy back after nothing
+  changed copied nothing, a same-size rewrite was copied, and a copy back
+  from a lease the view does not hold was refused.
+- **Two failed checks, both the test's:** the tool command used `mkdir -p`,
+  which AXIS refuses, so `build/out/a.o` never existed in the lease. The copy
+  back correctly reported the modify and the delete that did happen.
+
+Cost, on 10,000 files and 200 MB imported from the host (runner's times):
+
+| Step | Alone | Beside a harness holding 400 MiB | Target |
+|---|---|---|---|
+| Turn switch to a freshly imported, identical lease | 81 ms | 99 ms | 150 ms |
+| Turn switch, the lease identical to the view (p95) | 49 ms | 52 ms | 150 ms |
+| Sync point, no change (p95) | 53 ms | 144 ms | 150 ms |
+| Sync point, 10 changed files (p95) | 53 ms | 56 ms | 250 ms |
+| Copy back after a call that changed nothing (p95) | 20 ms | 21 ms | 50 ms |
+| Copy back after a call that changed 10 files (p95) | 19 ms | 20 ms | 150 ms |
+| Copy back after a call that changed 2,000 files (p95) | 140 ms | 145 ms | 2 s |
+
+Every row is within its target. The turn switch beside the harness fell from
+913 ms to 99 ms: a freshly imported lease read 1,338 to 1,495 of its 10,000
+files, those written in the import's last 50 ms; an identical one read none.
+Importing the lease from the host took 0.7 to 1 s, which is today's cost of
+every turn and not this design's. The sync point with no change beside the
+harness had one slow run (p50 44 ms, p95 144 ms).
 
 ## Check 0: rewind is reachable under the governed launch
 
