@@ -332,19 +332,20 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
       // CI tells a CLI nobody is at the keyboard, which is so only without a
-      // terminal. The two Claude Code settings are for its interface alone,
-      // and a runner before them refuses them.
+      // terminal. The three Claude Code settings are for its interface alone,
+      // and a runner before them refuses them. Its install checks look for a
+      // native install in ~/.local, which the session VM never has.
       ...(tty
         ? {
             TERM: String(env.HARNESS_TERM || "").trim() || "xterm-256color",
             COLORTERM: "truecolor",
             CLAUDE_CODE_AUTO_CONNECT_IDE: "false",
             CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+            DISABLE_INSTALLATION_CHECKS: "1",
           }
         : { CI: "1" }),
-      // Claude Code's interface warns of a native install outside PATH until
-      // ~/.local/bin is on it. Last, and inert: /home/harness is noexec, and
-      // the harness can start no process.
+      // Its PATH check runs even so, until ~/.local/bin is on PATH. Last, and
+      // inert: /home/harness is noexec, and the harness can start no process.
       PATH: `/harness/bin:/usr/local/bin:/usr/bin:/bin${tty ? ":/home/harness/.local/bin" : ""}`,
     },
     mcpJson,
