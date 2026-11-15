@@ -43,6 +43,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     pullRequest(number: $number) {
       isDraft
       mergeable
+      mergeStateStatus
       reviewDecision
       latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
       labels(first: 100) { nodes { name } }
@@ -71,6 +72,10 @@ query($owner: String!, $name: String!, $number: Int!) {
 # `main`'s ruleset asks for an approval through required reviewers, not a
 # review count, and for such a branch GitHub leaves reviewDecision null unless
 # changes are requested. The latest reviews of writers stand in for it then.
+# Not every writer is a required reviewer, and the token cannot read team
+# membership, so with every check green an approval counts only if GitHub
+# does not report the merge as blocked. While a check fails or runs, it may be
+# what blocks the merge, and the approval stands.
 REDUCE='
   def checks:
     [ (.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [])[]
@@ -90,7 +95,9 @@ REDUCE='
   def review:
     .reviewDecision // ([.latestOpinionatedReviews.nodes[]?.state] as $s
       | if any($s[]; . == "CHANGES_REQUESTED") then "CHANGES_REQUESTED"
-        elif any($s[]; . == "APPROVED") then "APPROVED"
+        elif any($s[]; . == "APPROVED")
+             and (.mergeStateStatus != "BLOCKED" or checks != "SUCCESS")
+        then "APPROVED"
         else "NONE" end);
   [ (if .isDraft then "draft" else "ready" end),
     .mergeable,
