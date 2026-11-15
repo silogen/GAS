@@ -134,6 +134,7 @@ axis.toolcall        (one per run() call, seq = 0,1,2,…)
 llm.ingress          (one per tool result, in the request that first carries it; §6.6)
 llm.compaction       (when the harness compacts the conversation; §6.9)
 llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file call held at a response; §6.11)
+llm.native_commit    (GAS_NATIVE_FILE_TOOLS=staged: one per commit at a sync point; §6.12)
 axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.15)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
@@ -1431,6 +1432,31 @@ join fields. `native_call` carries:
 | `expired` | refused because no verdict came within `GAS_HOLD_WAIT_S` |
 
 Never the call's content.
+
+### 6.12 `llm.native_commit` (`GAS_NATIVE_FILE_TOOLS=staged`)
+
+At a sync point (a request that offers tools and carries a result for every
+native write announced), before the request goes upstream, the gateway
+commits what the harness wrote in its view: each change it saw is justified
+by the calls announced for its file (`gateway/tool_plane/native_commit.js`),
+then applied to the turn's lease by the tool user under the lease's AXIS
+policy. A conflict (a call changed the lease's file since the view's copy)
+is not applied, and the call's result reaches the model as an error that
+says so; divergence (a change nothing explains) applies nothing and stops
+the session. One row per commit that changed, took or refused anything, with
+`turn`, `request_seq` and the §10 join fields (`lease_id` is the lease written).
+`native_commit` carries:
+
+| Field | Meaning |
+|-------|---------|
+| `scan_id` | the runner's scan the commit read |
+| `applied` | `[{ path, before, after, tool_use_ids }]`: each file written, relative to the work's root, its BLAKE3 hashes (null for none) and the calls that made it |
+| `conflicts` | `[{ path, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
+| `baseline` | paths taken as the harness's own, never applied |
+| `divergence` | `[{ path, why }]`: nothing applied, the session stopped |
+| `applied_by` | `tool_user`: the harness wrote the view, the tool user (uid 10001) wrote the lease |
+
+Never the files' content.
 
 ---
 

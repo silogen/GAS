@@ -86,6 +86,7 @@ import { handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { judgeNativeCall } from "./tool_plane/native_files.js";
+import { commitRecord, createNativeSession, divergenceText } from "./tool_plane/native_session.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -139,7 +140,7 @@ import { brokerLedgerFromEnv } from "../broker/client.js";
 import { createInferenceProxy } from "./inference_plane/server.js";
 import { extractRequest, isNewUserTurn } from "./inference_plane/anthropic.js";
 import { classifyTurn } from "./inference_plane/turn_classify.js";
-import { buildLlmIngress, buildTurnClassified } from "./inference_plane/sqlite_events.js";
+import { buildLlmIngress, buildLlmNativeCommit, buildTurnClassified } from "./inference_plane/sqlite_events.js";
 import { startDeviceSampler } from "./inference_plane/device_sampler.js";
 import { createRuntimeHealth } from "./inference_plane/runtime_health.js";
 
@@ -1044,6 +1045,27 @@ export function createUnifiedGateway({
       },
     });
   }
+  // The native writes released since the last commit, and the commit at each
+  // sync point, on the turn lease's directory in the session sandbox. With
+  // no view filled there yet, there is nothing to commit.
+  const nativeSession = nativeFiles ? createNativeSession() : null;
+  async function syncNative(body) {
+    nativeSession.observe(body);
+    if (nativeSession.stopped) return { refuse: divergenceText(nativeSession.stopped) };
+    const lease = identity.turnLeaseId;
+    if (nativeSession.isSyncPoint(body) && sandboxing.executor && lease) {
+      const out = await sandboxing.executor.view(lease, (sandbox, dir) =>
+        nativeSession.sync(sandbox, dir).catch((e) => {
+          if (/has not been filled|no view drive/.test(String(e?.message))) return null;
+          throw e;
+        }),
+      );
+      const record = out ? commitRecord(out) : null;
+      if (record) sink.emit(buildLlmNativeCommit(infProxy.identity, infProxy.traceState.ensure(), record, boundLineage()));
+      if (nativeSession.stopped) return { refuse: divergenceText(nativeSession.stopped) };
+    }
+    return { changed: nativeSession.rewrite(body) > 0 };
+  }
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1058,6 +1080,8 @@ export function createUnifiedGateway({
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
     nativeJudge: nativeFiles ? judgeNative : null,
+    nativeSync: nativeFiles ? syncNative : null,
+    onNativeCalls: nativeFiles ? (calls) => nativeSession.announce(calls) : null,
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;

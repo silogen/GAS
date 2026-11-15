@@ -164,11 +164,13 @@ export function createNativeHold({
       .filter((c) => verdicts.has(c.id))
       .map((c) => {
         const v = verdicts.get(c.id);
-        const file = NATIVE_TOOLS.has(c.name) && typeof c.input?.file_path === "string" ? { file_path: c.input.file_path } : {};
+        const native = NATIVE_TOOLS.has(c.name);
+        const file = native && typeof c.input?.file_path === "string" ? { file_path: c.input.file_path } : {};
         return {
           id: c.id,
           name: c.name,
           ...file,
+          ...(native && c.input ? { input: c.input } : {}),
           ...(v.path ? { path: v.path } : {}),
           allow: v.allow,
           ...(v.allow ? {} : { reason: v.reason }),

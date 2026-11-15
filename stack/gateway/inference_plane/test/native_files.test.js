@@ -45,7 +45,7 @@ function frontier(answers) {
 
 const close = (server) => new Promise((r) => server.close(r));
 
-async function withProxy({ env = {}, answers = [], nativeJudge }, fn) {
+async function withProxy({ env = {}, answers = [], nativeJudge, nativeSync = null, onNativeCalls = null }, fn) {
   const upstream = await frontier(answers);
   const events = [];
   const proxy = createInferenceProxy({
@@ -61,6 +61,8 @@ async function withProxy({ env = {}, answers = [], nativeJudge }, fn) {
     },
     sink: { emit: (e) => events.push(e), close: () => {} },
     nativeJudge,
+    nativeSync,
+    onNativeCalls,
   });
   const server = http.createServer((req, res) => proxy.handle(req, res));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -142,6 +144,39 @@ test("a refused native call reaches Claude Code as native_denied, comes back in 
     assert.equal(second.status, 200, "native calls in the history do not stop the session under refuse");
     assert.deepEqual(seen[1].messages[1].content[1], { type: "tool_use", id: WRITE.id, name: "Write", input: WRITE.input }, "the refused Write is back in Claude Code's form");
   });
+});
+
+test("released calls are announced, a sync rewrites a result before it goes upstream, and a refusal stops the request", async () => {
+  const announced = [];
+  let refuse = null;
+  const nativeSync = async (body) => {
+    if (refuse) return { refuse };
+    const r = body.messages.at(-1).content.find?.((b) => b.type === "tool_result");
+    if (!r) return { changed: false };
+    r.content = "rewritten by the commit";
+    r.is_error = true;
+    return { changed: true };
+  };
+  await withProxy(
+    { env: { GAS_NATIVE_FILE_TOOLS: "staged" }, answers: [sse([EDIT]), sse([])], nativeJudge: judge, nativeSync, onNativeCalls: (calls) => announced.push(...calls) },
+    async ({ post, seen }) => {
+      await post({ model: "x", stream: true, max_tokens: 100, tools: TOOLS, messages: [{ role: "user", content: "fix a.py" }] });
+      assert.deepEqual(announced.map((c) => [c.id, c.name, c.allow, c.path]), [[EDIT.id, "Edit", true, "a.py"]]);
+      assert.deepEqual(announced[0].input, EDIT.input, "with its input, for the commit's check");
+      const history = [
+        { role: "user", content: "fix a.py" },
+        { role: "assistant", content: [{ type: "tool_use", id: EDIT.id, name: "Edit", input: EDIT.input }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: EDIT.id, content: "updated" }] },
+      ];
+      await post({ model: "x", stream: true, max_tokens: 100, tools: TOOLS, messages: history });
+      assert.deepEqual(seen[1].messages[2].content[0], { type: "tool_result", tool_use_id: EDIT.id, content: "rewritten by the commit", is_error: true });
+      refuse = "GAS stopped this session: c.txt changed with no call announced.";
+      const stopped = await post({ model: "x", stream: true, max_tokens: 100, tools: TOOLS, messages: history });
+      assert.equal(stopped.status, 409);
+      assert.match(JSON.parse(stopped.text).error.message, /stopped this session/);
+      assert.equal(seen.length, 2, "a refused request never goes upstream");
+    },
+  );
 });
 
 test("staged needs the unified gateway's judge; off, the native tools are the harness's own as before", async () => {

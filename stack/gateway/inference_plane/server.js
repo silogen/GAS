@@ -125,6 +125,9 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
  *   trustedOrigin?: ((r: object) => boolean)|null,  // WebFetch trusted prefix (gateway/web_fetch.js)
  *   nativeJudge?: ((call: { id: string, name: string, input: object }) => Promise<{ allow: boolean, reason?: string, path?: string }>)|null,
  *                                       // GAS_NATIVE_FILE_TOOLS=staged: the verdict on each native file call (unified gateway)
+ *   nativeSync?: ((body: object) => Promise<{ changed?: boolean, refuse?: string }>)|null,
+ *                                       // before a request goes upstream: the commit at a sync point, and conflicted results rewritten
+ *   onNativeCalls?: ((calls: object[]) => void)|null,  // after a held response: the verdicts, so released writes are announced
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -141,6 +144,8 @@ export function createInferenceProxy({
   harnessInVm = false,
   trustedOrigin = null,
   nativeJudge = null,
+  nativeSync = null,
+  onNativeCalls = null,
 } = {}) {
   assertSessionSeam(env);
   const cfg = {
@@ -424,6 +429,33 @@ export function createInferenceProxy({
     if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length || nativePrepared?.changed) {
       forwardBuf = Buffer.from(JSON.stringify(reqBody));
     }
+    // At a sync point the harness's native writes are committed before the
+    // request goes upstream; a conflicted call's result comes back rewritten,
+    // and divergence stops the session here.
+    if (nativeHold && reqBody && typeof nativeSync === "function") {
+      let synced;
+      try {
+        synced = await nativeSync(reqBody);
+      } catch (e) {
+        synced = { refuse: `GAS could not commit the files the harness changed (${e?.message || e}), so this request was not forwarded.` };
+      }
+      if (synced?.refuse) {
+        emitLlmRequest({
+          identity, seq,
+          model: reqInfo.model,
+          requestedModel: reqInfo.model, endpoint, stream: reqInfo.stream,
+          messages: reqInfo.messages, promptChars: reqInfo.promptText.length,
+          decision: "refused", result: { status: 409, durationMs: Date.now() - started },
+          routing: null, trace, gpu: null,
+          lineage: requestLineage(),
+          toolsRemoved, serverSideRemoved, fieldsRemoved,
+        });
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: synced.refuse } }));
+        return;
+      }
+      if (synced?.changed) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+    }
 
     // A call in the history to a tool the model was not offered means a tool
     // other than the governed ones is open: D0 has failed, mid-job.
@@ -653,6 +685,7 @@ export function createInferenceProxy({
         const held = await holdNative(upstream, res, upstreamIsSSE);
         raw = held.raw;
         nativeCalls = held.calls;
+        if (nativeCalls.length && typeof onNativeCalls === "function") onNativeCalls(nativeCalls);
       } else {
         raw = await streamAndCollect(upstream, res);
       }

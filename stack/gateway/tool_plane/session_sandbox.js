@@ -576,6 +576,19 @@ export class SessionSandboxExecutor {
     return this.#serial(() => this.#syncLease(leaseId));
   }
 
+  /** `fn(sandbox, dir)` on the session's sandbox and `leaseId`'s directory
+   *  in it, in the same one-at-a-time queue as every call: the view's
+   *  operations (GAS_NATIVE_FILE_TOOLS=staged; native_session.js) and the
+   *  calls that write the lease never overlap. Null while the lease has not
+   *  been in the sandbox. */
+  view(leaseId, fn) {
+    return this.#serial(async () => {
+      const seen = this.leases.get(leaseId);
+      if (!seen) return null;
+      return fn(await this.#sandbox(), seen.dir);
+    });
+  }
+
   async #syncLease(leaseId) {
     const lease = this.leases.get(leaseId);
     if (!lease || !this.ready) return { ok: false, reason: "not_imported" };
