@@ -25,6 +25,15 @@ export function refusedNotice(label, cols = 80) {
   const room = Math.max(cols - 1, 1);
   return text.length <= room ? text : `${text.slice(0, Math.max(room - 1, 0))}…`;
 }
+
+/**
+ * Whether `bytes` from the developer's terminal are input the developer made:
+ * keys, a paste, mouse reports, anything written to it. Not the focus reports
+ * (CSI I, CSI O) a terminal sends on its own once the harness sets mode 1004.
+ */
+export function userInput(bytes) {
+  return Buffer.from(bytes).toString("latin1").replace(/\x1b\[[IO]/g, "").length > 0;
+}
 export const MAX_FRAME = 64 * 1024;
 export const MAX_TTY_SIDE = 1000;
 const MAX_ANSWER_BYTES = 64 * 1024;

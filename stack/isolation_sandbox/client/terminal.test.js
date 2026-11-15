@@ -23,6 +23,7 @@ import {
   resizeFrame,
   terminalSize,
   titleSequences,
+  userInput,
 } from "./terminal.js";
 
 const report = { bytes_out: 9, bytes_in: 3, dropped: { osc: 1 } };
@@ -179,6 +180,20 @@ test("the refused notice names the client it came through and fits on one row", 
   assert.equal(cut.length, 59, "one column short of the row, so the terminal never wraps it");
   assert.match(cut, /^\[session-door\] refused a process start: .*…$/);
   assert.equal(refusedNotice("[session-door]", 1), "…");
+});
+
+test("the developer's input is anything the terminal sends but its own focus reports", () => {
+  for (const focus of ["\x1b[I", "\x1b[O", "\x1b[O\x1b[I"]) assert.equal(userInput(Buffer.from(focus)), false, JSON.stringify(focus));
+  const input = {
+    keys: ["!", "\r", "\x1b", "\x1b[A", "\x03"],
+    paste: ["\x1b[200~!id\r\x1b[201~", "echo pasted\r"],
+    mouse: ["\x1b[<0;10;5M", "\x1b[M #!"],
+    "focus, then a key": ["\x1b[Ia"],
+  };
+  for (const [kind, all] of Object.entries(input)) {
+    for (const bytes of all) assert.equal(userInput(Buffer.from(bytes)), true, `${kind}: ${JSON.stringify(bytes)}`);
+  }
+  assert.equal(userInput(Buffer.alloc(0)), false);
 });
 
 test("the detach key: Ctrl-] unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {
