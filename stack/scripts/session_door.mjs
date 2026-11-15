@@ -9,7 +9,7 @@
 //
 //   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
-//   node scripts/session_door.mjs work  [--door PATH]                                                  your work you can resume
+//   node scripts/session_door.mjs work  [--top N] [--door PATH]                                        your work you can resume
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
 //   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
 //   node scripts/session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]          the agent's edits into DIR
@@ -78,6 +78,8 @@ const isDir = (p) => {
   }
 };
 const quiet = rest.includes("--quiet");
+const top = valueOf("--top");
+const topN = top === null ? Infinity : Number(top);
 if (
   !["start", "show", "work", "status", "watch", "project"].includes(cmd) ||
   !door ||
@@ -89,10 +91,11 @@ if (
   projectArg === "" ||
   (cmd !== "start" && cmd !== "project" && projectArg !== null) ||
   (cmd === "project" && (!["pull", "watch"].includes(projectCmd) || projectArg === null)) ||
-  (every !== null && !(Number(every) >= 100))
+  (every !== null && !(Number(every) >= 100)) ||
+  (top !== null && (cmd !== "work" || !Number.isInteger(topN) || topN < 1))
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH] | show [--door PATH] | work [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH] | show [--door PATH] | work [--top N] [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
@@ -208,9 +211,9 @@ const at = (t) => {
 const span = (s) => (s < 90 ? `${Math.max(Math.round(s), 0)} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 129_600 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86_400)} days`);
 const now = () => Date.now() / 1000;
 
-/** One line per piece of work, the last active first. */
-function workLines(work) {
-  return work.map((w) => {
+/** One line per piece of work, the last active first: the first `most`, then how many more. */
+function workLines(work, most = Infinity) {
+  const lines = work.slice(0, most).map((w) => {
     const parts = [w.lease_id];
     if (Number.isFinite(w.last_active)) parts.push(`last active ${span(now() - w.last_active)} ago`);
     if (Number.isFinite(w.started_at)) parts.push(`started ${at(w.started_at)}`);
@@ -218,7 +221,11 @@ function workLines(work) {
     if (w.this_session) parts.push("(this session)");
     return `  ${parts.join("  ")}`;
   });
+  if (work.length > most) lines.push(`  and ${work.length - most} more, older (gas work lists them all)`);
+  return lines;
 }
+// How much of your work a start lists, and gas status.
+const START_TOP = 5;
 
 /** Your work, as the door lists it; null when it does not. */
 async function listWork() {
@@ -255,7 +262,7 @@ if (cmd === "work") {
     console.log(`${you?.user ?? "you"}: no work to resume; a start begins new work`);
   } else {
     console.log(`${you?.user ?? "you"}: work you can resume, the last active first:`);
-    for (const line of workLines(work)) console.log(line);
+    for (const line of workLines(work, topN)) console.log(line);
     console.log("resume one with --resume LEASE, or start new work with --new-work");
   }
   process.exit(0);
@@ -279,7 +286,8 @@ if (answer.status !== 200) {
 }
 const unbound = answer.body?.unbound;
 if (cmd === "start" && unbound) {
-  const live = unbound.candidates?.length ? `; your live work: ${unbound.candidates.join(", ")}` : "";
+  const work = await listWork();
+  const live = work?.length ? "" : unbound.candidates?.length ? `; your live work: ${unbound.candidates.join(", ")}` : "";
   const next =
     unbound.code === "resume_unresolved"
       ? "; start new work with --new-work, or resume yours with --resume LEASE"
@@ -289,10 +297,9 @@ if (cmd === "start" && unbound) {
           ? `; ${RESUME_REFUSED[unbound.code]}`
           : "";
   console.error(`[session-door] the session started without work: ${unbound.code}${live}${next}`);
-  const work = await listWork();
   if (work?.length) {
     console.error("[session-door] your work you can resume, the last active first:");
-    for (const line of workLines(work)) console.error(line);
+    for (const line of workLines(work, START_TOP)) console.error(line);
   }
   process.exit(1);
 }

@@ -1129,6 +1129,16 @@ test("at the door the person lists their own live work, the last active first; o
     assert.match(lines[1], new RegExp(`^  ${mine}  last active \\d+ s ago  started \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d  expires in 7 days  \\(this session\\)$`));
     assert.match(lines[2], new RegExp(`^  ${older}  last active `));
     assert.equal(lines[3], "resume one with --resume LEASE, or start new work with --new-work");
+    const most = (await cli("work", "--top", "1", "--door", gw.door.path)).stdout.trim().split("\n");
+    assert.deepEqual([most.length, most[2]], [4, "  and 1 more, older (gas work lists them all)"]);
+
+    const beside = await gateway("gw-work-3", 1001);
+    const unbound = await cli("start", "--door", beside.door.path);
+    assert.equal(unbound.code, 1);
+    assert.match(unbound.stderr, /the session started without work: resume_unresolved; start new work with --new-work, or resume yours with --resume LEASE\n/);
+    assert.doesNotMatch(unbound.stderr, /your live work:/, "the list says which, not a line of ids");
+    assert.match(unbound.stderr, new RegExp(`your work you can resume, the last active first:\\n  ${mine}  last active .*\\n  ${older}  last active `));
+    await shut(beside);
 
     const theirs = await gateway("gw-work-bob", 1002);
     assert.deepEqual((await askSessionDoor(theirs.door.path, { work: true })).body, { you: { uid: 1002, user: "bob" }, work: [] });
