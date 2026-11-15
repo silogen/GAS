@@ -11,14 +11,16 @@
 // harness's. On leaving, the modes the harness left changed are undone, and
 // what the client says goes below the harness's screen. A refused process
 // start is said in the title and, once the harness's screen is still, on its
-// bottom row: written at the cursor, a repaint would draw over it.
+// bottom row, again after each repaint until a key: written at the cursor
+// once, a repaint would draw over it.
 
 import { detachKey, keyFrames, ModeTracker, refusedNotice, resizeFrame, terminalSize, titleSequences } from "../isolation_sandbox/client/terminal.js";
 
 // One notice for a burst of refusals (a hook, retried; a command's pipeline).
 const NOTICE_EVERY_MS = 2_000;
-// The harness's screen is still once it has written nothing for this long;
-// a notice waits for that, or at most NOTICE_WAIT_MS.
+// The harness's screen is still once it has written nothing for this long.
+// A notice waits for that, at most NOTICE_WAIT_MS, and is drawn again each
+// time the screen is still after a repaint, until a key or NOTICE_WAIT_MS.
 const NOTICE_QUIET_MS = 300;
 const NOTICE_WAIT_MS = 10_000;
 const ALT_SCREENS = [47, 1047, 1049];
@@ -69,14 +71,22 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   // The cursor and its attributes are saved and put back, so the harness
   // draws on from where it was.
   const showNotice = () => {
-    notice = null;
+    if (!notice) return;
+    notice.shown = true;
     const { rows, cols } = sizeNow();
     process.stdout.write(`\x1b7\x1b[${rows};1H\x1b[2K\x1b[0m${refusedNotice(label, cols)}\x1b8`);
   };
   const awaitStill = () => {
     if (!notice) return;
     clearTimeout(notice.timer);
-    notice.timer = setTimeout(showNotice, Math.max(Math.min(NOTICE_QUIET_MS, NOTICE_WAIT_MS - (Date.now() - notice.since)), 0));
+    const left = NOTICE_WAIT_MS - (Date.now() - notice.since);
+    if (left <= 0 && notice.shown) notice = null;
+    else notice.timer = setTimeout(showNotice, Math.max(Math.min(NOTICE_QUIET_MS, left), 0));
+  };
+  const keyPressed = () => {
+    if (!notice?.shown) return;
+    clearTimeout(notice.timer);
+    notice = null;
   };
 
   const show = (frames) => {
@@ -92,7 +102,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
         process.stdout.write(title.refused);
         if (!notice && Date.now() - noticed >= NOTICE_EVERY_MS) {
           noticed = Date.now();
-          notice = { since: noticed, timer: null };
+          notice = { since: noticed, timer: null, shown: false };
           awaitStill();
         }
       } else if (frame.kind === "exit") {
@@ -142,6 +152,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   process.stdin.on("data", (chunk) => {
     const at = chunk.indexOf(detach.byte);
     const keys = at >= 0 ? chunk.subarray(0, at) : chunk;
+    if (keys.length) keyPressed();
     for (const frame of keyFrames(keys)) socket.write(frame);
     if (at >= 0) {
       detached = true;
