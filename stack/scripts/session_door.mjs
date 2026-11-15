@@ -16,9 +16,11 @@
 // while you are attached (log: the baseline's path with .log). `project watch`
 // does the same in a terminal of its own, every --every ms (1000); `project
 // pull` once. A file you changed since the last pull is never overwritten or
-// deleted: it is reported as a conflict. Nothing under .git, and nothing the
-// sandbox's export refuses (editor and agent configs, .envrc, ...), is written
-// (gateway/project_client.js).
+// deleted: it is reported as a conflict. Nothing under .git, nothing the
+// sandbox's export refuses (editor and agent configs, .envrc, ...), and
+// nothing under core.hooksPath or a hook manager's files, is written. What
+// git ignores and names that commonly hold credentials are not sent, and are
+// listed (gateway/project_client.js).
 //
 // show prints the session's state only to the account that started it; anyone
 // else learns only that it started.
@@ -89,6 +91,7 @@ const pulled = (r) =>
     ...r.written.map((p) => `[session-door] project: ${p}`),
     ...r.removed.map((p) => `[session-door] project: ${p} (deleted)`),
     ...r.conflicts.map((c) => `[session-door] project: ${c.path} kept yours (${c.reason})`),
+    ...(r.receipt && r.receipt !== "recorded" ? [`[session-door] project: the ledger did not take this pull's receipt: ${r.receipt}`] : []),
   ].join("\n");
 
 if (cmd === "project") {

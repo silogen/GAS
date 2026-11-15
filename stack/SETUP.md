@@ -373,22 +373,41 @@ the agent's edits into it while you are attached, so your editor and
 ```
 
 The door's client does the reading and writing, as you: the gateway's account
-never opens your checkout, and you never open its state tree. The whole
-checkout goes in, `.git` included (links, special files and top-level `inbox/`,
-`tmp/` and `.axis-tmp/` stay behind). What comes back is what the agent
-changed in the work's latest turn, filtered as the sandbox's export filters
-it: nothing under `.git` (commit or push the agent's changes yourself, or
-through the governed publish), no editor or agent configs (`.vscode`,
-`.cursor`, `.claude`, ...), no `.envrc` or `.mcp.json`. Each file is written
+never opens your checkout, and you never open its state tree. The checkout
+goes in, `.git` included, less what git ignores (the client asks git, as you,
+in the checkout and in each repository nested in it) and names that commonly
+hold credentials whatever git says (`.env` and `.env.*` but templates such as
+`.env.example`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`,
+private keys, `.ssh/`, `.aws/`, `.gnupg/`). Of `.git/config` only its `[core]`
+and `[extensions]` sections go; `.git/FETCH_HEAD` stays. Links, special files
+and top-level `inbox/`, `tmp/` and `.axis-tmp/` stay behind too. `start`
+lists everything it left out. A file the deny-list leaves out that git
+tracks shows as deleted to git inside the work. What comes back is what the
+agent changed in the work's latest turn, filtered as the sandbox's export
+filters it: nothing under `.git` (commit or push the agent's changes
+yourself, or through the governed publish), no editor or agent configs
+(`.vscode`, `.cursor`, `.claude`, ...), no `.envrc` or `.mcp.json`. Nor is
+anything written under the directory `core.hooksPath` names, into a hook
+manager's files (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`), or
+over a git config file your config includes from the checkout: the watcher
+reports those as conflicts. A new file git ignores, or with a credentials
+name, stays in the work. Each name is judged as your filesystem may resolve
+it (case, trailing dots and spaces, NTFS streams and short names, the code
+points HFS+ ignores), and nothing is written into `.git` or the hooks
+directory by any name, checked by device and inode. Each file is written
 beside its target and renamed over it, so open editors and file watchers keep
 working. A file you changed since the last pull is never overwritten or
-deleted, and a file only you have is never touched: the watcher reports it
+deleted, even while the pull runs (it is checked again just before it is
+replaced), and a file only you have is never touched: the watcher reports it
 (`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). Resumed work keeps its
 own files: `--project` with `--resume` only brings edits out, into the
 checkout that started the work. `axis.project_in` and `axis.project_out` record
-each transfer (counts and a digest, never content).
+each transfer (counts and a digest, never content); after each pull that
+changed something or found a new conflict, the client reports what landed,
+recorded as `axis.project_landed` (counts and digests, marked as the client's
+report).
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// A checkout in and out of a session (GAS #103): the export's refusals, the
-// frames, and a pull that writes the agent's edits in place and never the
-// developer's.
+// A checkout in and out of a session (GAS #103): the export's refusals, names
+// as the filesystem resolves them, the frames, what may hold credentials, and
+// a pull that writes the agent's edits in place and never the developer's.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -14,12 +14,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  LANDED_REASONS,
+  credentialName,
   fileFacts,
+  guardedDirs,
+  inPlaceSink,
+  isGitConfig,
+  isGitFetchHead,
   isRefusedFile,
   isRefusedPath,
+  localState,
   mayLeaveWork,
   pullInto,
   readFrames,
+  sanitizedGitConfig,
   scanTree,
   writeFrames,
 } from "./project_tree.js";
@@ -76,7 +84,9 @@ test("frames carry files and their executable bit, and refuse a broken stream", 
     },
     onGone: (p) => gone.push(p),
   });
-  assert.deepEqual(await sent, { files: 3, bytes: 16 });
+  const out = await sent;
+  assert.deepEqual([out.files, out.bytes, [...out.sent.keys()]], [3, 16, ["a.txt", "bin/run.sh", "empty"]]);
+  assert.deepEqual(out.sent.get("a.txt"), { size: 6, sha256: fileFacts(join(src, "a.txt")).sha256 }, "what went, hashed as it went");
   assert.equal(files, 3);
   assert.deepEqual(gone, ["missing"]);
   assert.equal(readFileSync(join(dst, "a.txt"), "utf8"), "alpha\n");
@@ -99,6 +109,152 @@ test("frames carry files and their executable bit, and refuse a broken stream", 
   const big = new PassThrough();
   big.end(`${JSON.stringify({ path: "a", size: 5 })}\nhello${JSON.stringify({ end: true })}\n`);
   await assert.rejects(readFrames(big, { onFile: () => null, maxBytes: 4 }), /more than 4 bytes/);
+
+  // Given bytes go in place of a file's.
+  const given = new PassThrough();
+  const wrote = writeFrames(given, src, ["a.txt"], { content: new Map([["a.txt", Buffer.from("[core]\n")]]) }).then((r) => (given.end(), r));
+  let body = "";
+  await readFrames(given, { onFile: () => ({ write: (c) => (body += c), close() {}, abort() {} }) });
+  assert.equal(body, "[core]\n");
+  assert.equal((await wrote).sent.get("a.txt").size, 7);
+});
+
+test("a name is judged as the checkout's filesystem may resolve it (git's verify_path)", () => {
+  for (const rel of [".GIT./config", ".git /HEAD", "GIT~1/hooks/x", ".git::$INDEX_ALLOCATION/hooks/x", ".g\u200cit/hooks/x", "sub/\ufeff.git/config",
+    ".vscode./settings.json", ".ENVRC ", "PROGRA~1/x", "CON", "a/nul.txt", "lpt1.log"]) {
+    assert.equal(mayLeaveWork(rel), false, JSON.stringify(rel));
+  }
+  for (const rel of ["src/a.c", "git~", "docs/.gitkeep", "a.b.c", "console.log", ".gitignore"]) assert.equal(mayLeaveWork(rel), true, rel);
+});
+
+test("nothing lands in .git or a guarded directory, by any name the filesystem resolves to it", async (t) => {
+  const checkout = tmp(t);
+  put(checkout, ".git/HEAD", "ref: refs/heads/main\n");
+  put(checkout, "githooks/pre-commit", "mine\n");
+  const guard = guardedDirs(checkout, ["githooks", "absent"]);
+  assert.equal(guard.size, 2);
+  const blocked = (root, rel, g) =>
+    assert.throws(() => inPlaceSink(root, rel, { exec: false, onDone() {}, guard: g }), (e) => e.code === "path_blocked", rel);
+  blocked(checkout, ".git/hooks/post-checkout", guard);
+  blocked(checkout, "githooks/pre-push", guard);
+  // A case-insensitive filesystem resolves .GIT to .git: the guard knows it by what it is.
+  if (existsSync(join(checkout, ".GIT"))) {
+    blocked(checkout, ".GIT/hooks/post-checkout", guard);
+    assert.equal(localState(checkout, ".GIT/HEAD", guard), "blocked");
+  }
+  assert.equal(existsSync(join(checkout, ".git/hooks")), false);
+  // A worktree's .git file: the directory it names is guarded too.
+  const worktree = tmp(t);
+  put(worktree, "real-git/HEAD", "ref: refs/heads/main\n");
+  put(worktree, ".git", "gitdir: real-git\n");
+  blocked(worktree, "real-git/hooks/post-checkout", guardedDirs(worktree));
+});
+
+test("an edit the developer makes while a pull runs is kept: each write and removal checks the file again", async (t) => {
+  const checkout = tmp(t);
+  const work = tmp(t);
+  for (const rel of ["a.c", "b.c", "gone.c"]) {
+    put(checkout, rel, "v1\n");
+    put(work, rel, "v1\n");
+  }
+  const baseline = Object.fromEntries(["a.c", "b.c", "gone.c"].map((r) => [r, facts(checkout, r)]));
+  put(work, "a.c", "agent\n");
+  put(work, "b.c", "agent\n");
+  put(work, "new.c", "agent\n");
+  rmSync(join(work, "gone.c"));
+  const remote = Object.fromEntries([...scanTree(work).files].map(([rel, f]) => [rel, f]));
+  const fetch = async (rels, onFile, onGone) => {
+    // After the plan, before anything lands: the developer saves a.c, deletes
+    // b.c, edits gone.c and creates new.c.
+    put(checkout, "a.c", "dev\n");
+    rmSync(join(checkout, "b.c"));
+    put(checkout, "gone.c", "dev\n");
+    put(checkout, "new.c", "dev\n");
+    const p = new PassThrough();
+    writeFrames(p, work, rels).then(() => p.end());
+    await readFrames(p, { onFile, onGone });
+  };
+  const r = await pullInto({ checkout, remote, baseline, fetch });
+  assert.deepEqual([r.written, r.removed], [[], []]);
+  assert.deepEqual(r.conflicts.sort((a, b) => (a.path < b.path ? -1 : 1)), [
+    { path: "a.c", reason: "changed_in_checkout" },
+    { path: "b.c", reason: "deleted_in_checkout" },
+    { path: "gone.c", reason: "changed_in_checkout" },
+    { path: "new.c", reason: "exists_in_checkout" },
+  ]);
+  assert.equal(readFileSync(join(checkout, "a.c"), "utf8"), "dev\n");
+  assert.equal(existsSync(join(checkout, "b.c")), false);
+  assert.equal(readFileSync(join(checkout, "gone.c"), "utf8"), "dev\n");
+  assert.equal(readFileSync(join(checkout, "new.c"), "utf8"), "dev\n");
+  assert.equal([...scanTree(checkout).files.keys()].some((k) => k.includes(".gas-")), false, "no temporary file is left");
+  assert.deepEqual(r.baseline["a.c"], baseline["a.c"], "the baseline stays where the developer and the work last agreed");
+  assert.equal("gone.c" in r.baseline, false);
+});
+
+test("a held path is a conflict and never written; a path that stays is neither", async (t) => {
+  const checkout = tmp(t);
+  const work = tmp(t);
+  put(work, "githooks/pre-push", "agent\n");
+  put(work, ".env", "TOKEN=agent\n");
+  put(work, "src/a.c", "agent\n");
+  const remote = Object.fromEntries([...scanTree(work).files].map(([rel, f]) => [rel, f]));
+  const fetch = async (rels, onFile, onGone) => {
+    assert.deepEqual(rels, ["src/a.c"]);
+    const p = new PassThrough();
+    writeFrames(p, work, rels).then(() => p.end());
+    await readFrames(p, { onFile, onGone });
+  };
+  const r = await pullInto({
+    checkout,
+    remote,
+    baseline: {},
+    fetch,
+    held: (rel) => (rel.startsWith("githooks/") ? "hooks_path" : null),
+    stay: new Set([".env"]),
+  });
+  assert.deepEqual([r.written, r.conflicts], [["src/a.c"], [{ path: "githooks/pre-push", reason: "hooks_path" }]]);
+  assert.equal(existsSync(join(checkout, "githooks")), false);
+  assert.equal(existsSync(join(checkout, ".env")), false);
+  assert.deepEqual(LANDED_REASONS.includes("hooks_path"), true);
+});
+
+test("names that commonly hold credentials, and a .git config's sections beyond [core] and [extensions]", () => {
+  for (const rel of [".env", "app/.env.local", ".env.production", ".ENV", ".npmrc", "x/.pypirc", ".netrc", "_netrc", "keys/id_ed25519",
+    "certs/server.key", "tls.pem", "a/.ssh/config", ".git-credentials", ".pgpass"]) {
+    assert.ok(credentialName(rel), rel);
+  }
+  for (const rel of [".env.example", ".env.sample", "src/env.js", "environment.yml", "id_card.txt", "docs/ssh.md", ".npmrc.md", ".yarnrc.yml"]) {
+    assert.equal(credentialName(rel), null, rel);
+  }
+  assert.equal(credentialName(".aws", { isDir: true }), "a credentials directory");
+  assert.equal(credentialName("src", { isDir: true }), null);
+
+  for (const rel of [".git/config", "sub/.git/config", ".git/modules/x/config", ".git/worktrees/w/config.worktree"]) assert.equal(isGitConfig(rel), true, rel);
+  for (const rel of ["config", ".gitconfig", "src/.git-config"]) assert.equal(isGitConfig(rel), false, rel);
+  assert.equal(isGitFetchHead(".git/FETCH_HEAD"), true);
+  assert.equal(isGitFetchHead("FETCH_HEAD"), false);
+
+  const config = [
+    "[core]",
+    "\trepositoryformatversion = 1",
+    "\tbare = false",
+    '[remote "origin"]',
+    "\turl = https://me:ghp_secret@github.com/o/r.git",
+    "[http]",
+    "\textraheader = AUTHORIZATION: basic c2VjcmV0",
+    "[extensions]",
+    "\tobjectformat = sha256",
+    "[credential]",
+    "\thelper = store",
+    "[include]",
+    "\tpath = ../shared.gitconfig",
+    "",
+  ].join("\n");
+  const kept = sanitizedGitConfig(config);
+  assert.doesNotMatch(kept, /ghp_secret|extraheader|helper|include|shared\.gitconfig/);
+  assert.match(kept, /repositoryformatversion = 1/);
+  assert.match(kept, /objectformat = sha256/);
+  assert.equal(sanitizedGitConfig('[remote "o"]\n\turl = x\n'), "");
 });
 
 test("a pull writes the agent's edits in place and keeps the developer's", async (t) => {

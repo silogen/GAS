@@ -32,14 +32,16 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  promises as fsp,
   readdirSync,
+  readFileSync,
   readSync,
   renameSync,
   rmdirSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 /** Entries of a `.git` directory that git only reads as data (export.rs GIT_DATA). */
 const GIT_DATA = ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "COMMIT_EDITMSG", "description", "index", "packed-refs", "objects", "refs", "logs"];
@@ -52,6 +54,26 @@ const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 
 /** As export.rs: upper- then lowercasing folds a case-insensitive name. */
 const fold = (name) => name.toUpperCase().toLowerCase();
+
+/** Code points HFS+ leaves out of a name (git's is_hfs_dotgit). */
+const HFS_IGNORED = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
+/** An 8.3 short name (`GIT~1`), which NTFS resolves to whatever long name it stands for. */
+const SHORT_NAME = /^[^.~]{1,6}~[0-9]+(\.[^.]{0,3})?$/;
+/** Names Windows resolves to a device whatever the extension (git's is_valid_win32_path). */
+const DEVICE_NAME = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])(\..*)?$/;
+
+/** `name` as a case-insensitive, HFS+ or NTFS filesystem may resolve it: the
+ *  code points HFS+ ignores dropped, an NTFS `:stream` and trailing dots and
+ *  spaces cut, folded. null when no name is safe to compare it as: empty once
+ *  resolved, an 8.3 short name, or a Windows device. As git's verify_path. */
+export function resolvedName(name) {
+  let n = String(name).replace(HFS_IGNORED, "");
+  const colon = n.indexOf(":");
+  if (colon >= 0) n = n.slice(0, colon);
+  n = fold(n.replace(/[ .]+$/, ""));
+  if (!n || SHORT_NAME.test(n) || DEVICE_NAME.test(n)) return null;
+  return n;
+}
 
 /** `rel` split into its parts, or null when it is not a plain relative path. */
 export function relativeParts(rel) {
@@ -82,13 +104,59 @@ export function isRefusedFile(rel) {
 
 /** Whether `rel` may go from a work into a checkout: not refused by the
  *  export, not a `.git` redirect, nothing in a `.git` directory, and not one
- *  of the lease directory's own top-level names. */
+ *  of the lease directory's own top-level names. Each name is judged as the
+ *  checkout's filesystem may resolve it (resolvedName). */
 export function mayLeaveWork(rel) {
   const parts = relativeParts(rel);
   if (!parts) return false;
   if (LEASE_OWN.includes(parts[0])) return false;
-  if (parts.some((p) => fold(p) === ".git")) return false;
-  return !isRefusedPath(rel) && !isRefusedFile(rel);
+  const resolved = parts.map(resolvedName);
+  if (resolved.some((p) => p === null || p === ".git")) return false;
+  const as = resolved.join("/");
+  return !isRefusedPath(rel) && !isRefusedFile(rel) && !isRefusedPath(as) && !isRefusedFile(as);
+}
+
+/** Names that commonly hold credentials, left out of what goes into a work
+ *  and never written into a checkout, whatever .gitignore says. */
+const CREDENTIAL_DIRS = [".ssh", ".aws", ".gnupg"];
+const CREDENTIAL_FILES = [".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials", ".pgpass"];
+const KEY_FILE = /^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|jks|keystore)$/;
+const ENV_TEMPLATE = /^\.env\.(example|sample|template|dist)$/;
+
+/** Why `rel` (a directory with `isDir`) may hold a credential, or null. */
+export function credentialName(rel, { isDir = false } = {}) {
+  const parts = (relativeParts(rel) ?? []).map((p) => resolvedName(p) ?? fold(p));
+  const last = parts.at(-1) ?? "";
+  if ((isDir ? parts : parts.slice(0, -1)).some((p) => CREDENTIAL_DIRS.includes(p))) return "a credentials directory";
+  if (isDir) return null;
+  if (CREDENTIAL_FILES.includes(last) || KEY_FILE.test(last)) return "may hold credentials";
+  if ((last === ".env" || last.startsWith(".env.")) && !ENV_TEMPLATE.test(last)) return "may hold credentials";
+  return null;
+}
+
+/** A `.git` config file: what goes in is sanitizedGitConfig of it. */
+export function isGitConfig(rel) {
+  const parts = (relativeParts(rel) ?? []).map(fold);
+  return parts.slice(0, -1).includes(".git") && ["config", "config.worktree"].includes(parts.at(-1));
+}
+
+/** A `.git` file nothing needs that may name a remote with its credentials. */
+export function isGitFetchHead(rel) {
+  const parts = (relativeParts(rel) ?? []).map(fold);
+  return parts.slice(0, -1).includes(".git") && parts.at(-1) === "fetch_head";
+}
+
+/** The [core] and [extensions] sections of a git config, which git needs to
+ *  read the repository; remotes, credentials, http headers and includes stay behind. */
+export function sanitizedGitConfig(text) {
+  const out = [];
+  let keep = false;
+  for (const line of String(text).split(/\r?\n/)) {
+    const header = /^\s*\[\s*([A-Za-z0-9.-]+)/.exec(line);
+    if (header) keep = ["core", "extensions"].includes(header[1].toLowerCase());
+    if (keep) out.push(line);
+  }
+  return out.length ? `${out.join("\n")}\n` : "";
 }
 
 function hashFd(fd) {
@@ -163,6 +231,72 @@ export function scanTree(root, { keep = () => true, skipTop = [], facts = true }
   return { files, skipped };
 }
 
+/** fileFacts without blocking the event loop. */
+export async function fileFactsAsync(path) {
+  let fh;
+  try {
+    fh = await fsp.open(path, constants.O_RDONLY | NOFOLLOW);
+  } catch {
+    return null;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
+    const hash = createHash("sha256");
+    const buf = Buffer.alloc(1 << 20);
+    let size = 0;
+    for (let n; ({ bytesRead: n } = await fh.read(buf, 0, buf.length, null)), n > 0; ) {
+      hash.update(buf.subarray(0, n));
+      size += n;
+    }
+    return { sha256: hash.digest("hex"), size, exec: (st.mode & 0o100) !== 0 };
+  } finally {
+    await fh.close();
+  }
+}
+
+/** scanTree without blocking the event loop: the same answer, read with
+ *  fs/promises, a directory's entries at a time. */
+export async function scanTreeAsync(root, { keep = () => true, skipTop = [], facts = true } = {}) {
+  const files = new Map();
+  const skipped = [];
+  const walk = async (rel) => {
+    let entries;
+    try {
+      entries = await fsp.readdir(rel ? join(root, rel) : root, { withFileTypes: true });
+    } catch (e) {
+      if (!rel && e.code === "ENOENT") return;
+      throw e;
+    }
+    const named = [];
+    for (const entry of entries.sort(byName)) {
+      if (!rel && skipTop.includes(entry.name)) {
+        skipped.push(`${entry.name} (the gateway's own name)`);
+        continue;
+      }
+      named.push(rel ? `${rel}/${entry.name}` : entry.name);
+    }
+    const stats = await Promise.all(named.map((child) => fsp.lstat(join(root, child))));
+    for (let i = 0; i < named.length; i += 1) {
+      const child = named[i];
+      const st = stats[i];
+      if (st.isDirectory()) {
+        if (keep(child, true)) await walk(child);
+      } else if (st.isFile()) {
+        if (!keep(child, false)) continue;
+        const f = facts
+          ? await fileFactsAsync(join(root, child))
+          : { size: st.size, exec: (st.mode & 0o100) !== 0, mtimeMs: st.mtimeMs, ino: st.ino };
+        if (f) files.set(child, f);
+      } else {
+        skipped.push(`${child} (${st.isSymbolicLink() ? "symlink" : "not a regular file"})`);
+      }
+    }
+  };
+  await walk("");
+  return { files, skipped };
+}
+
 /** sha256 of the names, sizes and hashes in `files` (a scanTree map), never content. */
 export function treeDigest(files) {
   const hash = createHash("sha256");
@@ -195,29 +329,47 @@ async function put(out, chunk) {
 /**
  * Writes the files `rels` below `root` to `out` as frames, then the end frame.
  * A file that is gone, or is no longer a regular file, goes as { path, gone:
- * true }. Returns { files, bytes }. Does not end `out`.
+ * true }. `content` (rel -> Buffer) sends those bytes in place of the file's.
+ * Returns { files, bytes, sent } where sent (rel -> { size, sha256 }) is what
+ * went, as a scanTree map. Does not end `out`.
  */
-export async function writeFrames(out, root, rels) {
+export async function writeFrames(out, root, rels, { content = null } = {}) {
   let files = 0;
   let bytes = 0;
+  const sent = new Map();
   const buf = Buffer.alloc(1 << 20);
+  let since = 0;
   for (const rel of rels) {
+    // Many small files fit a socket's buffer: let the event loop run between some.
+    if ((since += 1) % 64 === 0) await new Promise((resolve) => setImmediate(resolve));
+    const given = content?.get(rel);
+    if (given) {
+      await put(out, `${JSON.stringify({ path: rel, size: given.length, exec: false })}\n`);
+      if (given.length) await put(out, given);
+      files += 1;
+      bytes += given.length;
+      sent.set(rel, { size: given.length, sha256: createHash("sha256").update(given).digest("hex") });
+      continue;
+    }
     let fd = null;
     try {
       fd = openSync(join(root, rel), constants.O_RDONLY | NOFOLLOW);
       const st = fstatSync(fd);
       if (!st.isFile()) throw Object.assign(new Error("not a regular file"), { code: "EINVAL" });
       await put(out, `${JSON.stringify({ path: rel, size: st.size, exec: (st.mode & 0o100) !== 0 })}\n`);
+      const hash = createHash("sha256");
       let left = st.size;
       while (left > 0) {
         const n = readSync(fd, buf, 0, Math.min(buf.length, left), null);
         // A file that shrank while it was read is padded to its header's size.
         const chunk = n > 0 ? Buffer.from(buf.subarray(0, n)) : Buffer.alloc(left);
+        hash.update(chunk);
         await put(out, chunk);
         left -= chunk.length;
       }
       files += 1;
       bytes += st.size;
+      sent.set(rel, { size: st.size, sha256: hash.digest("hex") });
     } catch (e) {
       if (!["ENOENT", "ELOOP", "EINVAL", "ENOTDIR", "EISDIR"].includes(e.code)) throw e;
       await put(out, `${JSON.stringify({ path: rel, gone: true })}\n`);
@@ -226,7 +378,7 @@ export async function writeFrames(out, root, rels) {
     }
   }
   await put(out, `${JSON.stringify({ end: true, files, bytes })}\n`);
-  return { files, bytes };
+  return { files, bytes, sent };
 }
 
 /**
@@ -301,9 +453,47 @@ export async function readFrames(readable, { onFile, onGone = () => {}, maxBytes
   return { files, bytes };
 }
 
+const idOf = (st) => `${st.dev}:${st.ino}`;
+
+/**
+ * The directories of `checkout` nothing may be written into, by what the
+ * filesystem says they are rather than by name: `.git` (or the directory a
+ * `.git` file names, when it is inside the checkout) and each of `dirs`
+ * (relative to the checkout) that exists. A Set of "dev:ino".
+ */
+export function guardedDirs(checkout, dirs = []) {
+  const ids = new Set();
+  const add = (path) => {
+    try {
+      const st = lstatSync(path);
+      if (st.isDirectory()) ids.add(idOf(st));
+    } catch {
+      /* absent */
+    }
+  };
+  const dotGit = join(checkout, ".git");
+  add(dotGit);
+  const redirect = fileFacts(dotGit) ? /^gitdir:\s*(.+?)\s*$/m.exec(readFileOr(dotGit)) : null;
+  if (redirect) add(isAbsolute(redirect[1]) ? redirect[1] : join(checkout, redirect[1]));
+  for (const d of dirs) {
+    const parts = relativeParts(d);
+    if (parts) add(join(checkout, ...parts));
+  }
+  return ids;
+}
+
+function readFileOr(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
 /** The parts of `rel` below `root` are real directories (made as needed with
- *  `create`): never a link or a file. Returns false when one is not. */
-function realParents(root, parts, { create }) {
+ *  `create`): never a link or a file, and none of `guard` ("dev:ino").
+ *  Returns false when one is not. */
+function realParents(root, parts, { create, guard = null }) {
   let at = root;
   for (const part of parts.slice(0, -1)) {
     at = join(at, part);
@@ -316,16 +506,16 @@ function realParents(root, parts, { create }) {
       mkdirSync(at, { mode: 0o755 });
       continue;
     }
-    if (!st.isDirectory()) return false;
+    if (!st.isDirectory() || guard?.has(idOf(st))) return false;
   }
   return true;
 }
 
 /** What is at `rel` in `root` now: null (nothing), "blocked" (a parent is not
- *  a real directory, or it is not a regular file), or its fileFacts. */
-export function localState(root, rel) {
+ *  a real directory or is guarded, or it is not a regular file), or its fileFacts. */
+export function localState(root, rel, guard = null) {
   const parts = relativeParts(rel);
-  if (!parts || !realParents(root, parts, { create: false })) return "blocked";
+  if (!parts || !realParents(root, parts, { create: false, guard })) return "blocked";
   let st;
   try {
     st = lstatSync(join(root, ...parts));
@@ -337,15 +527,27 @@ export function localState(root, rel) {
   return fileFacts(join(root, ...parts)) ?? "blocked";
 }
 
+/** Why what is at `rel` now is not what a pull planned on (`expected`: a
+ *  sha256, or null for nothing there), or null when it still is. */
+function changedSince(root, rel, expected, guard) {
+  const now = localState(root, rel, guard);
+  if (now === "blocked") return "path_blocked";
+  if (expected === null) return now === null ? null : "exists_in_checkout";
+  if (now === null) return "deleted_in_checkout";
+  return now.sha256 === expected ? null : "changed_in_checkout";
+}
+
 /**
  * A sink that writes one file into `root` at `rel` beside its target, then
  * renames it over the target on close. `onDone(facts)` gets the written
  * file's sha256 and exec bit. Throws (before any write) when a parent is not
- * a real directory.
+ * a real directory or is guarded. With `expect` (a sha256, or null for
+ * nothing there), what is at `rel` is checked again just before the rename:
+ * when it changed, nothing is renamed and `onChanged(reason)` is called.
  */
-export function inPlaceSink(root, rel, { exec, onDone }) {
+export function inPlaceSink(root, rel, { exec, onDone, guard = null, expect = undefined, onChanged = () => {} }) {
   const parts = relativeParts(rel);
-  if (!parts || !realParents(root, parts, { create: true })) {
+  if (!parts || !realParents(root, parts, { create: true, guard })) {
     throw Object.assign(new Error(`${rel}: a parent is not a directory`), { code: "path_blocked" });
   }
   const target = join(root, ...parts);
@@ -370,6 +572,12 @@ export function inPlaceSink(root, rel, { exec, onDone }) {
     close() {
       closeSync(fd);
       open = false;
+      const changed = expect === undefined ? null : changedSince(root, rel, expect, guard);
+      if (changed) {
+        drop();
+        onChanged(changed);
+        return;
+      }
       try {
         renameSync(tmp, target);
       } catch (e) {
@@ -393,28 +601,50 @@ function pruneEmpty(root, parts) {
   }
 }
 
+/** Why a pull kept the checkout's file (a conflict). */
+export const LANDED_REASONS = Object.freeze([
+  "changed_in_checkout",
+  "exists_in_checkout",
+  "deleted_in_checkout",
+  "path_blocked",
+  "hooks_path",
+  "hook_config",
+  "git_config",
+]);
+
 /**
  * Plans what a pull changes in `checkout`, given the work head's `remote`
  * (rel -> { sha256, exec }) and the `baseline` (rel -> { sha256, exec }).
- * Returns { write: [rel], remove: [rel], conflicts: [{ path, reason }],
- * baseline } where baseline already holds what agrees without a change.
+ * `guard` ("dev:ino", guardedDirs) is never written into. `held(rel)` names
+ * why a path is never written or removed (a conflict), or null. `stay` holds
+ * paths that are left in the work, not written. Returns { write: [rel],
+ * remove: [rel], conflicts: [{ path, reason }], baseline, expect } where
+ * baseline already holds what agrees without a change and expect (rel ->
+ * sha256, or null for nothing there) is what each write or removal planned on.
  */
-export function planPull({ checkout, remote, baseline }) {
+export function planPull({ checkout, remote, baseline, guard = null, held = () => null, stay = new Set() }) {
   const next = { ...baseline };
   const write = [];
   const remove = [];
   const conflicts = [];
+  const expect = {};
   for (const [rel, r] of Object.entries(remote)) {
-    if (!mayLeaveWork(rel)) continue;
+    if (!mayLeaveWork(rel) || stay.has(rel)) continue;
     const b = baseline[rel];
     if (b && b.sha256 === r.sha256 && b.exec === r.exec) continue;
-    const local = localState(checkout, rel);
+    const why = held(rel);
+    if (why) {
+      conflicts.push({ path: rel, reason: why });
+      continue;
+    }
+    const local = localState(checkout, rel, guard);
     if (local === "blocked") {
       conflicts.push({ path: rel, reason: "path_blocked" });
     } else if (local && local.sha256 === r.sha256) {
       next[rel] = { sha256: r.sha256, exec: local.exec };
     } else if (b ? local && local.sha256 === b.sha256 : local === null) {
       write.push(rel);
+      expect[rel] = b ? b.sha256 : null;
     } else if (b && local === null) {
       conflicts.push({ path: rel, reason: "deleted_in_checkout" });
     } else {
@@ -423,25 +653,34 @@ export function planPull({ checkout, remote, baseline }) {
   }
   for (const [rel, b] of Object.entries(baseline)) {
     if (remote[rel]) continue;
-    const local = localState(checkout, rel);
+    const why = held(rel);
+    if (why) {
+      conflicts.push({ path: rel, reason: why });
+      continue;
+    }
+    const local = localState(checkout, rel, guard);
     if (local === null) delete next[rel];
-    else if (local !== "blocked" && local.sha256 === b.sha256) remove.push(rel);
-    else {
+    else if (local !== "blocked" && local.sha256 === b.sha256) {
+      remove.push(rel);
+      expect[rel] = b.sha256;
+    } else {
       conflicts.push({ path: rel, reason: "changed_in_checkout" });
       delete next[rel];
     }
   }
-  return { write, remove, conflicts, baseline: next };
+  return { write, remove, conflicts, baseline: next, expect };
 }
 
 /**
  * One pull: plans against the checkout, fetches the files to write with
  * `fetch(rels, onFile, onGone)` (frames), writes each in place, removes what
- * the work deleted. Returns { written: [rel], removed: [rel], conflicts,
- * baseline }.
+ * the work deleted. Each write and removal checks the checkout's file again
+ * just before it lands: one the developer changed since the plan is kept and
+ * reported, as at the plan. `guard`, `held` and `stay` as planPull. Returns
+ * { written: [rel], removed: [rel], conflicts, baseline }.
  */
-export async function pullInto({ checkout, remote, baseline, fetch }) {
-  const plan = planPull({ checkout, remote, baseline });
+export async function pullInto({ checkout, remote, baseline, fetch, guard = null, held = () => null, stay = new Set() }) {
+  const plan = planPull({ checkout, remote, baseline, guard, held, stay });
   const written = [];
   const conflicts = [...plan.conflicts];
   const next = plan.baseline;
@@ -455,6 +694,9 @@ export async function pullInto({ checkout, remote, baseline, fetch }) {
         try {
           return inPlaceSink(checkout, path, {
             exec,
+            guard,
+            expect: plan.expect[path],
+            onChanged: (reason) => conflicts.push({ path, reason }),
             onDone: (facts) => {
               next[path] = facts;
               written.push(path);
@@ -472,7 +714,16 @@ export async function pullInto({ checkout, remote, baseline, fetch }) {
   const removed = [];
   for (const rel of plan.remove) {
     const parts = relativeParts(rel);
-    if (localState(checkout, rel) === "blocked") continue;
+    const changed = changedSince(checkout, rel, plan.expect[rel], guard);
+    if (changed === "deleted_in_checkout") {
+      delete next[rel];
+      continue;
+    }
+    if (changed) {
+      delete next[rel];
+      conflicts.push({ path: rel, reason: changed });
+      continue;
+    }
     try {
       unlinkSync(join(checkout, ...parts));
     } catch (e) {

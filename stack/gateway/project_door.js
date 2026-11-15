@@ -16,11 +16,14 @@
 //                    back first, at most every GAS_PROJECT_SYNC_MS (3000; 0 never),
 //                    so edits arrive without SANDBOX_SYNC=each.
 //   send(paths, out) those files from the head, as frames.
+//   landed(receipt)  what one pull did in the checkout, as the client reports
+//                    it (counts and digests): recorded, axis.project_landed.
 //
 // The head is the lease the work's next turn would be seeded from
 // (tool_plane/workspace_seed.js): the head pointer, else the work-root. Each
-// receive and send is recorded (axis.project_in, axis.project_out) with counts
-// and a digest of names, sizes and hashes, never content.
+// receive, send and receipt is recorded (axis.project_in, axis.project_out,
+// axis.project_landed) with counts and digests of names, sizes and hashes,
+// never content.
 
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
@@ -28,13 +31,14 @@ import { join, resolve } from "node:path";
 
 import { safeLeaseId, workspacePath } from "../shared/state_namespace.js";
 import {
+  LANDED_REASONS,
   LEASE_OWN,
-  fileFacts,
+  fileFactsAsync,
   inPlaceSink,
   mayLeaveWork,
   readFrames,
   relativeParts,
-  scanTree,
+  scanTreeAsync,
   treeDigest,
   writeFrames,
 } from "../shared/project_tree.js";
@@ -59,7 +63,7 @@ export class ProjectRefused extends Error {
 /**
  * @param {{ stateRoot: string, identity: object,
  *   executor?: { holds?: (leaseId: string) => boolean, syncLease?: (leaseId: string) => Promise<object> } | null,
- *   record?: (event: "in"|"out", fields: object) => void,
+ *   record?: (event: "in"|"out"|"landed", fields: object) => void,
  *   log?: (...a: unknown[]) => void, env?: Record<string, string|undefined>, now?: () => number }} opts
  */
 export function createProjectDoor({ stateRoot, identity, executor = null, record = () => {}, log = () => {}, env = process.env, now = Date.now }) {
@@ -111,7 +115,7 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
       if (!holdsNoWork(dir) || headOf(work) !== work) throw new ProjectRefused("work_started", "the work changed during the upload");
       mkdirSync(dir, { recursive: true });
       for (const name of readdirSync(staging)) renameSync(join(staging, name), join(dir, name));
-      const { files } = scanTree(dir, { skipTop: LEASE_OWN });
+      const { files } = await scanTreeAsync(dir, { skipTop: LEASE_OWN });
       const result = { lease_id: work, files: got.files, bytes: got.bytes, digest: treeDigest(files), skipped };
       log(`project in: ${got.files} files (${got.bytes} bytes) into ${work}`);
       record("in", result);
@@ -134,11 +138,12 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
     return lease;
   }
 
+  // Neither walks nor hashes on the event loop: a poll of a large head does not stall the gateway.
   async function manifest() {
     const work = need();
     const lease = await freshHead(work);
     const dir = workspacePath(root, lease);
-    const listed = scanTree(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
+    const listed = await scanTreeAsync(dir, { keep: (rel) => mayLeaveWork(rel), skipTop: LEASE_OWN, facts: false });
     const files = {};
     const seen = new Set();
     for (const [rel, { size, mtimeMs, ino }] of listed.files) {
@@ -146,7 +151,7 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
       const stamp = `${size}:${mtimeMs}:${ino}`;
       let f = facts.get(key);
       if (f?.stamp !== stamp) {
-        const fresh = fileFacts(join(dir, rel));
+        const fresh = await fileFactsAsync(join(dir, rel));
         if (!fresh) continue;
         f = { ...fresh, stamp };
         facts.set(key, f);
@@ -163,15 +168,43 @@ export function createProjectDoor({ stateRoot, identity, executor = null, record
     const lease = headOf(work);
     const rels = [...new Set(paths)].filter((p) => mayLeaveWork(p));
     const sent = await writeFrames(out, workspacePath(root, lease), rels);
-    if (sent.files) {
-      const listed = scanTree(workspacePath(root, lease), {
-        keep: (r, isDir) => (isDir ? rels.some((p) => p.startsWith(`${r}/`)) : rels.includes(r)),
-        skipTop: LEASE_OWN,
-      });
-      record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(listed.files) });
-    }
+    if (sent.files) record("out", { lease_id: lease, files: sent.files, bytes: sent.bytes, digest: treeDigest(sent.sent) });
     return sent;
   }
 
-  return { receive, manifest, send, workRoot, headOf };
+  /** The client's word for what one pull did in the checkout: counts, a
+   *  digest of each list, and how many conflicts of each reason. Recorded as
+   *  reported by the client; the gateway cannot see the checkout. */
+  function landed(receipt) {
+    const work = need();
+    const bad = (why) => {
+      throw new ProjectRefused("bad_receipt", why);
+    };
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) bad("not an object");
+    if (receipt.root !== work) bad("names other work");
+    const lease = safeLeaseId(receipt.lease_id);
+    if (!lease) bad("no lease_id");
+    const count = (n) => (Number.isSafeInteger(n) && n >= 0 && n <= maxFiles ? n : bad("a count is out of range"));
+    const digest = (d) => (d === null || (typeof d === "string" && /^sha256:[0-9a-f]{64}$/.test(d)) ? d : bad("a digest is malformed"));
+    const reasons = receipt.reasons ?? {};
+    if (typeof reasons !== "object" || Array.isArray(reasons)) bad("reasons is not an object");
+    for (const [reason, n] of Object.entries(reasons)) {
+      if (!LANDED_REASONS.includes(reason)) bad(`unknown reason ${reason}`);
+      count(n);
+    }
+    const fields = {
+      lease_id: lease,
+      written: count(receipt.written),
+      removed: count(receipt.removed),
+      kept: count(receipt.kept),
+      reasons,
+      written_digest: digest(receipt.written_digest ?? null),
+      removed_digest: digest(receipt.removed_digest ?? null),
+      kept_digest: digest(receipt.kept_digest ?? null),
+    };
+    record("landed", fields);
+    return { ok: true };
+  }
+
+  return { receive, manifest, send, landed, workRoot, headOf };
 }

@@ -53,7 +53,9 @@
 //                         directory before its first turn (gateway/project_door.js).
 //   GET  /session/project/manifest the work head's files that may leave it.
 //   POST /session/project/files    {"paths": [...]}: those files, as frames.
-//                         The three, for the uid that started the session only;
+//   POST /session/project/landed   what one pull did in the checkout, as the
+//                         client reports it (counts and digests), for the ledger.
+//                         The four, for the uid that started the session only;
 //                         a refusal is recorded (route "project").
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
@@ -84,6 +86,7 @@ import { readFrames, writeFrames } from "../shared/project_tree.js";
 
 const MAX_BODY = 1024;
 const MAX_PATHS_BODY = 64 * 1024 * 1024;
+const MAX_RECEIPT_BODY = 4096;
 export const TERMINAL_UPGRADE = "gas-terminal";
 export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
@@ -217,15 +220,16 @@ const jsonOf = async (res) => {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 };
 
-/** Sends the files `rels` below `checkout` to the door's work-root. Resolves
- *  the gateway's answer { lease_id, files, bytes, digest, skipped }. */
-export function sendProject(path, checkout, rels) {
+/** Sends the files `rels` below `checkout` to the door's work-root, `content`
+ *  (rel -> Buffer) in place of those files' bytes. Resolves the gateway's
+ *  answer { lease_id, files, bytes, digest, skipped }. */
+export function sendProject(path, checkout, rels, { content = null } = {}) {
   return projectRequest(path, {
     method: "POST",
     route: "/session/project",
     type: FRAMES_TYPE,
     send: async (req) => {
-      await writeFrames(req, checkout, rels);
+      await writeFrames(req, checkout, rels, { content });
       req.end();
     },
     onResponse: jsonOf,
@@ -246,6 +250,18 @@ export function fetchProjectFiles(path, paths, onFile, onGone) {
     type: "application/json",
     send: (req) => req.end(body),
     onResponse: (res) => readFrames(res, { onFile, onGone }),
+  });
+}
+
+/** Reports what one pull did in the checkout (project_door.js landed). */
+export function reportProjectLanded(path, receipt) {
+  const body = JSON.stringify(receipt);
+  return projectRequest(path, {
+    method: "POST",
+    route: "/session/project/landed",
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: jsonOf,
   });
 }
 
@@ -427,6 +443,7 @@ export function createSessionDoor({
     "/session/project": "POST",
     "/session/project/manifest": "GET",
     "/session/project/files": "POST",
+    "/session/project/landed": "POST",
   };
 
   async function handleProject(req, res, url, reply) {
@@ -446,11 +463,25 @@ export function createSessionDoor({
       return reply(403, { error: why });
     }
     const refused = (e) => {
-      if (!["no_work", "work_started", "work_not_empty", "bad_frames"].includes(e?.code)) throw e;
+      if (!["no_work", "work_started", "work_not_empty", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
       log(`session ${identity.session}: project ${url} refused: ${e.message}`);
       req.resume();
-      return reply(e.code === "bad_frames" ? 400 : 409, { error: e.code, detail: e.message });
+      return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
     };
+    if (url === "/session/project/landed") {
+      const raw = await readBody(req, MAX_RECEIPT_BODY);
+      let receipt = null;
+      try {
+        receipt = JSON.parse(raw ?? "");
+      } catch {
+        /* refused below */
+      }
+      try {
+        return reply(200, project.landed(receipt));
+      } catch (e) {
+        return refused(e);
+      }
+    }
     if (url === "/session/project") {
       try {
         return reply(200, await project.receive(req));

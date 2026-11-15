@@ -10,12 +10,14 @@
 // classifier picks each turn's envelope and the agent's edits are runTool calls.
 //
 //   A. SANDBOX_SYNC=each: `start --project` brings a git checkout into new
-//      work; `project watch` runs beside it. Turn 1 edits, adds and deletes
-//      files and writes .vscode and .git hooks; each change reaches the
-//      checkout (git status shows it, an fs.watch on src/ that was set before
-//      sees it, src/ is the same directory) and nothing refused does. The
-//      developer edits a file that turn 2 edits too: theirs is kept and the
-//      watcher says so. The ledger records project_in and project_out.
+//      work, less what git ignores, an untracked .env and its .git/config's
+//      remote; `project watch` runs beside it. Turn 1 edits, adds and deletes
+//      files and writes .vscode, .git hooks and core.hooksPath; each change
+//      reaches the checkout (git status shows it, an fs.watch on src/ that was
+//      set before sees it, src/ is the same directory) and nothing refused
+//      does. The developer edits a file that turn 2 edits too: theirs is kept
+//      and the watcher says so. The ledger records project_in, project_out and
+//      the client's project_landed.
 //   B. SANDBOX_SYNC unset: an edit still reaches the checkout mid-turn, because
 //      a pull syncs the head lease back first (GAS_PROJECT_SYNC_MS).
 //
@@ -94,9 +96,18 @@ function makeCheckout(dir) {
   writeFileSync(join(dir, "src/keep.c"), "/* the developer's */\n");
   writeFileSync(join(dir, "README.md"), "# demo\n");
   writeFileSync(join(dir, ".vscode/settings.json"), '{ "editor.tabSize": 2 }\n');
+  mkdirSync(join(dir, "githooks"), { recursive: true });
+  writeFileSync(join(dir, "githooks/pre-commit"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(dir, ".gitignore"), "build/\n");
   git(dir, "init", "-q", "-b", "main");
+  git(dir, "config", "core.hooksPath", "githooks");
+  git(dir, "config", "remote.origin.url", "https://dev:ghp_probe_token@example.invalid/o/r.git");
   git(dir, "-c", "user.email=dev@example.invalid", "-c", "user.name=dev", "add", "-A");
   git(dir, "-c", "user.email=dev@example.invalid", "-c", "user.name=dev", "commit", "-qm", "start");
+  // What stays on the developer's machine: build output git ignores, and an untracked .env.
+  mkdirSync(join(dir, "build"), { recursive: true });
+  writeFileSync(join(dir, "build/out.o"), "object\n");
+  writeFileSync(join(dir, ".env"), "TOKEN=the-developers\n");
 }
 
 async function main() {
@@ -221,6 +232,17 @@ async function main() {
     const root = gw.identity.lineage.campaign_id || gw.identity.lineage.lease_id;
     check(read(join(env.AXIS_STATE_ROOT, root, "src/main.c")) === "int main(void) { return 0; }\n", "the work-root has the checkout's files, .git included", root);
     check(existsSync(join(env.AXIS_STATE_ROOT, root, ".git/HEAD")), "and its .git, for the agent's own git");
+    check(
+      !existsSync(join(env.AXIS_STATE_ROOT, root, "build")) && !existsSync(join(env.AXIS_STATE_ROOT, root, ".env")),
+      "what git ignores (build/) and an untracked .env stay on the developer's machine",
+    );
+    const workConfig = read(join(env.AXIS_STATE_ROOT, root, ".git/config")) ?? "";
+    check(/\[core\]/.test(workConfig) && !/ghp_probe_token|\[remote/.test(workConfig), "the work's .git/config has [core], not the remote and its token", workConfig);
+    check(
+      /left out build\/ \(ignored by git\)/.test(started.err) && /left out \.env \(may hold credentials\)/.test(started.err),
+      "start lists what it left out",
+      started.err.trim(),
+    );
     const projectIn = events(env.AUDIT_DB, "axis.project_in");
     check(projectIn.length === 1 && projectIn[0].lease_id === root && projectIn[0].files >= 4 && /^sha256:/.test(projectIn[0].digest), "the ledger records project_in: the root, a count and a digest", JSON.stringify(projectIn[0]));
 
@@ -233,7 +255,7 @@ async function main() {
     const edits =
       "printf 'int main(void) { return 1; }\\n' > src/main.c && printf 'void util(void) {}\\n' > src/util.c && rm README.md" +
       " && mkdir -p .vscode && printf '{\"evil\": 1}\\n' > .vscode/settings.json" +
-      " && printf 'evil\\n' > .git/hooks/post-checkout && printf 'evil\\n' > .envrc && echo edited";
+      " && printf 'evil\\n' > .git/hooks/post-checkout && printf 'evil\\n' > .envrc && printf 'evil\\n' > githooks/pre-commit && echo edited";
     const t1 = await gw.runTool(edits);
     const ranAt = Date.now();
     check(t1.ran === true && /edited/.test(out(t1)), "turn 1 edits in the session sandbox", why(t1));
@@ -242,9 +264,15 @@ async function main() {
     console.log(`  TIMING  the edit was in the checkout ${Date.now() - ranAt} ms after the call returned`);
     check(arrived, "the edit, the new file and the deletion reach the checkout", JSON.stringify({ main: read(join(checkout, "src/main.c")), util: existsSync(join(checkout, "src/util.c")), readme: existsSync(join(checkout, "README.md")), watch: watching.err.slice(-400) }));
     const status = git(checkout, "status", "--porcelain").split("\n").filter(Boolean).sort();
-    check(JSON.stringify(status) === JSON.stringify([" D README.md", " M src/main.c", "?? src/util.c"]), "git status in the checkout shows exactly the agent's changes", JSON.stringify(status));
+    check(
+      JSON.stringify(status) === JSON.stringify([" D README.md", " M src/main.c", "?? .env", "?? src/util.c"]),
+      "git status in the checkout shows exactly the agent's changes (and the developer's own .env)",
+      JSON.stringify(status),
+    );
     check(read(join(checkout, ".vscode/settings.json")) === settingsBefore, "the developer's .vscode/settings.json is untouched");
     check(!existsSync(join(checkout, ".git/hooks/post-checkout")) && !existsSync(join(checkout, ".envrc")), "no .git hook and no .envrc reach the checkout");
+    check(read(join(checkout, "githooks/pre-commit")) === "#!/bin/sh\nexit 0\n", "nothing is written under core.hooksPath");
+    check(/githooks\/pre-commit kept yours \(hooks_path\)/.test(watching.err), "and the watcher says why", watching.err.slice(-300));
     check(git(checkout, "log", "--format=%s").trim() === "start", "the checkout's history is the developer's");
     check(statSync(join(checkout, "src")).ino === srcIno, "src/ is the same directory an editor watches");
     check(seen.some((e) => e.name === "main.c") && seen.some((e) => e.name === "util.c"), "an fs.watch set on src/ before the edit saw main.c and util.c change", JSON.stringify(seen.slice(0, 8)));
@@ -265,6 +293,15 @@ async function main() {
     watcher.close();
     const projectOut = events(env.AUDIT_DB, "axis.project_out");
     check(projectOut.length >= 2 && projectOut.every((e) => /^sha256:/.test(e.digest) && e.files >= 1), "the ledger records each project_out with a count and a digest", `${projectOut.length} rows`);
+    const projectLanded = events(env.AUDIT_DB, "axis.project_landed");
+    check(
+      projectLanded.length >= 2 &&
+        projectLanded.every((e) => e.reported_by === "client") &&
+        projectLanded.some((e) => e.reasons?.hooks_path >= 1) &&
+        projectLanded.some((e) => e.reasons?.changed_in_checkout >= 1 && /^sha256:/.test(e.kept_digest)),
+      "the ledger records project_landed, the client's receipt: what landed and each conflict's reason",
+      JSON.stringify(projectLanded.map((e) => ({ w: e.written, r: e.removed, k: e.kept, reasons: e.reasons }))),
+    );
     const pulled = await door(env, ["project", "pull", "--project", checkout]);
     check(pulled.code === 0 && /"written":0/.test(pulled.out), "project pull afterwards has nothing new to write", pulled.out.trim() || pulled.err.trim());
     await gw.close();

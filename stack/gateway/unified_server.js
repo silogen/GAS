@@ -53,6 +53,7 @@ import {
   buildSubagentEvent,
   buildTurnEnd,
   buildModelAuthDenied,
+  buildProjectLanded,
   buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
@@ -1075,7 +1076,11 @@ export function createUnifiedGateway({
             identity,
             executor: sandboxing.executor,
             record: (direction, moved) =>
-              emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildProjectTransfer(identity, direction, moved) }),
+              emitDurable({
+                sqliteSink: sink,
+                fallbackSink: fallback,
+                event: direction === "landed" ? buildProjectLanded(identity, moved) : buildProjectTransfer(identity, direction, moved),
+              }),
             log,
             env,
           })
