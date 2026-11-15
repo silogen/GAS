@@ -77,3 +77,23 @@ pub fn is_refused_file(path: &Path) -> bool {
         .and_then(OsStr::to_str)
         .is_some_and(|name| fold(name) == ".git")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gateway's copy of this rule (stack/shared/refused_paths.js) is
+    /// tested against the same vectors.
+    #[test]
+    fn the_paths_gas_never_syncs_are_the_gateway_s_the_shared_vectors() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("../../../../shared/refused_paths.vectors.json")).unwrap();
+        for (key, refused) in [("refused", true), ("allowed", false)] {
+            let paths = vectors[key].as_array().unwrap();
+            assert!(paths.len() > 10, "{key}");
+            for path in paths {
+                let path = path.as_str().unwrap();
+                assert_eq!(is_refused_path(Path::new(path)), refused, "{path}");
+            }
+        }
+    }
+}

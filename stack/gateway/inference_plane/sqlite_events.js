@@ -203,6 +203,38 @@ export function buildLlmIngress(identity, trace, ingress, lineage = null, reques
   };
 }
 
+/** One of Claude Code's own file calls held at the response
+ *  (GAS_NATIVE_FILE_TOOLS=staged, inference_plane/native_hold.js), or a GAS
+ *  call split from a native write: its verdict, against the call's id, with
+ *  the file relative to the work's root (every lease shows at the same path
+ *  in the session VM, so only the lease and that path say whose it is).
+ *  `request_seq` is the request whose response carried the call. */
+export function buildLlmNativeCall(identity, trace, call, lineage = null, requestSeq = null) {
+  return {
+    event: "llm.native_call",
+    time: nowEpoch(),
+    ...otelEnvelope({
+      identity,
+      trace,
+      spanId: newSpanId(),
+      parentSpanId: trace?.root_span_id ?? null,
+    }),
+    ...lineageJoin(identity, lineage),
+    identity: identity.identityBlock(),
+    turn: trace?.turn ?? 0,
+    request_seq: requestSeq,
+    native_call: {
+      tool_use_id: call.id ?? null,
+      tool: call.name ?? null,
+      path: call.path ?? null,
+      verdict: call.allow ? "allow" : "deny",
+      reason: call.allow ? null : (call.reason ?? null),
+      split: Boolean(call.split),
+      expired: Boolean(call.expired),
+    },
+  };
+}
+
 /** Claude Code compacted the conversation (inference_plane/server.js):
  *  `requested` when a request asks the model for a summary, `continued` when
  *  the next one carries only the summary. Neither opened a turn. Counts and the

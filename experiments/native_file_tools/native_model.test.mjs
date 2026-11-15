@@ -77,7 +77,7 @@ test("GREP, GLOB and HOLD", () => {
   assert.deepEqual(answer([user("HOLD 150|ping")]).hold, { seconds: 150, ping: true });
 });
 
-test("the MCP server lists sleep and logs each call's start and end", async () => {
+test("the MCP server lists sleep and native_denied, and logs each call", async () => {
   const { mkdtempSync, readFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
@@ -90,12 +90,14 @@ test("the MCP server lists sleep and logs each call's start and end", async () =
     assert.equal(init.result.serverInfo.name, "probe");
     assert.equal((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
     const list = await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
-    assert.deepEqual(list.result.tools.map((t) => t.name), ["sleep"]);
+    assert.deepEqual(list.result.tools.map((t) => t.name), ["sleep", "native_denied"]);
     const called = await (await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "sleep", arguments: { ms: 20 } } })).json();
     assert.equal(called.result.content[0].text, "slept 20 ms");
     const line = JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1));
     assert.equal(line.mcp, "sleep");
     assert.ok(line.end - line.start >= 15);
+    const denied = await (await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "native_denied", arguments: { tool: "Write", reason: "No." } } })).json();
+    assert.deepEqual(denied.result, { isError: true, content: [{ type: "text", text: "Write was not run. No." }] });
   } finally {
     await api.close();
   }

@@ -133,6 +133,7 @@ llm.request          (one per model call; §6.1)
 axis.toolcall        (one per run() call, seq = 0,1,2,…)
 llm.ingress          (one per tool result, in the request that first carries it; §6.6)
 llm.compaction       (when the harness compacts the conversation; §6.9)
+llm.native_call      (GAS_NATIVE_FILE_TOOLS=staged: one per native file call held at a response; §6.11)
 axis.turn_end        (unified daemon: once per turn whose leases the next turn revokes, §3.15)
 axis.sandbox_release (SANDBOX_SOCKET only: once per lease that ran in the session sandbox)
 axis.session_end     (once, on shutdown)
@@ -1403,6 +1404,33 @@ The inference plane's bookends: `identity`, `policy`, `platform` on start (as
 §3.1), the §10 join fields and `telemetry` (proxy coverage, as §3.3) on end.
 They share the session trace (§8) with `axis.session_start` and
 `axis.session_end` on the unified daemon.
+
+### 6.11 `llm.native_call` (`GAS_NATIVE_FILE_TOOLS=staged`)
+
+A harness in the session VM may run Claude Code's own Read, Edit and Write on
+its view of the project. The unified gateway holds each response from its
+first tool call and judges every native call before Claude Code sees it
+(`gateway/inference_plane/native_hold.js`, `gateway/tool_plane/native_files.js`):
+the file must be under `/work/project`, a write must not name a path GAS never
+syncs and the turn's lease must not be ReadOnly, and the policy engines judge
+it as the file tool it stands for. A refused call reaches Claude Code as a call
+to the gateway's `native_denied` tool, which answers with the reason. A GAS
+call in a response that also releases a native write is refused the same way
+(`split`), so the model makes it again after the write. One row per such call,
+with `turn`, `request_seq` (the request whose response carried it) and the §10
+join fields. `native_call` carries:
+
+| Field | Meaning |
+|-------|---------|
+| `tool_use_id` | the call's id, which the harness's later requests carry |
+| `tool` | `Read`, `Edit`, `Write`, or the split GAS tool's name |
+| `path` | the file relative to the work's root; null when the call named none under `/work/project`. Every lease shows at the same path in the VM, so `lease_id` and this path say whose file it is |
+| `verdict` | `allow` \| `deny` |
+| `reason` | `deny` only: what the model was told |
+| `split` | a GAS call refused for coming beside a native write |
+| `expired` | refused because no verdict came within `GAS_HOLD_WAIT_S` |
+
+Never the call's content.
 
 ---
 

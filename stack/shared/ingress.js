@@ -46,6 +46,14 @@ export const HARNESS_BOOKKEEPING_TOOLS = Object.freeze(["TodoWrite", "AskUserQue
  *  the user's files, read and written under the turn's lease like run. */
 export const FILE_TOOLS = Object.freeze(["read", "write", "edit", "glob", "grep"]);
 
+/** Claude Code's own file tools, which a harness in the session VM may run
+ *  on its view of the project under GAS_NATIVE_FILE_TOOLS=staged: each call
+ *  is judged at the response (gateway/inference_plane/native_hold.js), and
+ *  what they read is the user's files, as the gateway's own read is. */
+export const NATIVE_FILE_TOOLS = Object.freeze(["Read", "Edit", "Write"]);
+export const NATIVE_FILE_WRITES = Object.freeze(["Edit", "Write"]);
+export const NATIVE_FILE_TOOL_MODES = Object.freeze(["off", "staged"]);
+
 // A subagent's answer is screened like a run result; a subagent that read
 // content that taints it taints the delegating session itself.
 export const DEFAULT_WORKSPACE_TOOLS = Object.freeze([
@@ -139,9 +147,11 @@ const positiveInt = (value, fallback) => {
  * and keeps provider-side tools, fields, betas and the harness's other headers
  * off the model path; refuse also stops the session's model calls at a call
  * to a tool it was not offered) under the MCP server name the harness gives
- * the gateway (GAS_MCP_SERVER_NAME), and GAS_FRONTIER_BETAS (comma list: the
+ * the gateway (GAS_MCP_SERVER_NAME), GAS_FRONTIER_BETAS (comma list: the
  * only anthropic-beta values a frontier call carries under strip-all or
- * refuse).
+ * refuse), and GAS_NATIVE_FILE_TOOLS (off|staged; under staged, Claude Code's
+ * own Read, Edit and Write count as the gateway's tools, and their results
+ * as the user's side).
  */
 export function ingressConfig(env = {}, { production = false } = {}) {
   const mode = String(env.GAS_INGRESS ?? "").trim() || (production ? "on" : "off");
@@ -164,9 +174,13 @@ export function ingressConfig(env = {}, { production = false } = {}) {
   if (listed.includes(fetchTool)) {
     throw new Error(`GAS_WORKSPACE_TOOLS may not name ${fetchTool}: a fetched page is outside content; trust is the catalog's trusted prefixes`);
   }
+  const native = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() || "off";
+  if (!NATIVE_FILE_TOOL_MODES.includes(native)) throw new Error(`GAS_NATIVE_FILE_TOOLS must be off|staged, got ${native}`);
+  const nativeFileTools = native === "staged";
   return {
     enabled: mode === "on",
-    workspaceTools: new Set(listed.length ? listed : DEFAULT_WORKSPACE_TOOLS),
+    workspaceTools: new Set([...(listed.length ? listed : DEFAULT_WORKSPACE_TOOLS), ...(nativeFileTools ? NATIVE_FILE_TOOLS : [])]),
+    nativeFileTools,
     scanChars: positiveInt(env.GAS_INGRESS_SCAN_CHARS, DEFAULT_SCAN_CHARS),
     routerChecks: routerChecks === "on",
     routerCheckDeadlineMs: positiveInt(env.GAS_ROUTER_CHECK_DEADLINE_MS, DEFAULT_ROUTER_CHECK_DEADLINE_MS),
@@ -179,11 +193,12 @@ export function ingressConfig(env = {}, { production = false } = {}) {
 }
 
 /** True for a tool the model may be offered: the gateway's own
- *  (mcp__<server>__*, outside servers' tools among them) and the harness's
- *  bookkeeping. */
-export function servedTool(name, serverName = "axis") {
+ *  (mcp__<server>__*, outside servers' tools among them), the harness's
+ *  bookkeeping, and, with `native` (GAS_NATIVE_FILE_TOOLS=staged), Claude
+ *  Code's own file tools, which the gateway judges at the response. */
+export function servedTool(name, serverName = "axis", native = false) {
   const n = String(name ?? "");
-  return n.startsWith(`mcp__${serverName}__`) || HARNESS_BOOKKEEPING_TOOLS.includes(n);
+  return n.startsWith(`mcp__${serverName}__`) || HARNESS_BOOKKEEPING_TOOLS.includes(n) || (native && NATIVE_FILE_TOOLS.includes(n));
 }
 
 /** Remove, in place, the MCP tools in a request's tool list that the gateway
@@ -229,13 +244,13 @@ const providerDefined = (t) => typeof t?.type === "string" && t.type !== "custom
  *  serve, in Anthropic and OpenAI shapes: another MCP server's tools, the
  *  harness's own tools other than its bookkeeping, and every provider-defined
  *  tool (GAS_UNGOVERNED_TOOLS=strip-all|refuse). Returns the names removed. */
-export function offerOnlyServedTools(body, serverName = "axis") {
+export function offerOnlyServedTools(body, serverName = "axis", native = false) {
   if (!Array.isArray(body?.tools)) return [];
   const nameOf = (t) => String(t?.name ?? t?.function?.name ?? t?.type ?? "");
   const kept = [];
   const removed = [];
   for (const t of body.tools) {
-    if (!providerDefined(t) && servedTool(nameOf(t), serverName)) kept.push(t);
+    if (!providerDefined(t) && servedTool(nameOf(t), serverName, native)) kept.push(t);
     else removed.push(nameOf(t));
   }
   if (removed.length) body.tools = kept;
@@ -279,16 +294,16 @@ export function governBetas(header, allowed = null) {
  *  tool the gateway does not serve, or anything the provider ran itself
  *  (server_tool_use, mcp_tool_use). The D0 check, per request: such a call
  *  means a tool other than the governed ones is open. */
-export function ungovernedToolUses(body, serverName = "axis") {
+export function ungovernedToolUses(body, serverName = "axis", native = false) {
   const out = [];
   for (const m of Array.isArray(body?.messages) ? body.messages : []) {
     if (m?.role !== "assistant") continue;
     for (const b of Array.isArray(m.content) ? m.content : []) {
-      if (b?.type === "tool_use" && !servedTool(b.name, serverName)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
+      if (b?.type === "tool_use" && !servedTool(b.name, serverName, native)) out.push({ id: b.id ?? null, name: String(b.name ?? "") });
       if (b?.type === "server_tool_use" || b?.type === "mcp_tool_use") out.push({ id: b.id ?? null, name: String(b.name ?? b.type) });
     }
     for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
-      if (!servedTool(c?.function?.name, serverName)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
+      if (!servedTool(c?.function?.name, serverName, native)) out.push({ id: c?.id ?? null, name: String(c?.function?.name ?? "") });
     }
   }
   return out;

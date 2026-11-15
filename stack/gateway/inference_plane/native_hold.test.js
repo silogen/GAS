@@ -86,8 +86,8 @@ test("a refused Write reaches Claude Code as native_denied with the reason, and 
   assert.deepEqual(write, { id: WRITE.id, name: DENIED, input: { tool: "Write", reason: ".envrc is a path GAS never syncs." } });
   assert.ok(!out.raw.includes("export X=1"), "the refused call's own input never reaches Claude Code");
   assert.deepEqual(out.calls, [
-    { id: EDIT.id, name: "Edit", allow: true },
-    { id: WRITE.id, name: "Write", allow: false, reason: ".envrc is a path GAS never syncs." },
+    { id: EDIT.id, name: "Edit", file_path: "/work/project/a.py", allow: true },
+    { id: WRITE.id, name: "Write", file_path: "/work/project/.envrc", allow: false, reason: ".envrc is a path GAS never syncs." },
   ]);
 
   const body = {

@@ -443,3 +443,24 @@ test("the gateway's file tools are its own under strip-all and refuse: offered, 
   assert.deepEqual(body.tools.map((t) => t.name), fileTools);
   assert.deepEqual(ungovernedToolUses(body), []);
 });
+
+test("under GAS_NATIVE_FILE_TOOLS=staged Claude Code's own Read, Edit and Write are the gateway's, and what they read is the user's side", () => {
+  const body = {
+    tools: ["Read", "Edit", "Write", "Bash", "Glob", "mcp__axis__run"].map((name) => ({ name, input_schema: { type: "object" } })),
+    messages: [
+      { role: "user", content: "fix it" },
+      { role: "assistant", content: ["Read", "Edit", "Write", "Bash"].map((name, i) => ({ type: "tool_use", id: `toolu_${i}`, name, input: {} })) },
+    ],
+  };
+  assert.deepEqual(offerOnlyServedTools(body, "axis", true), ["Bash", "Glob"], "only the file tools the gateway judges stay");
+  assert.deepEqual(ungovernedToolUses(body, "axis", true).map((u) => u.name), ["Bash"]);
+  assert.equal(servedTool("Edit", "axis", true), true);
+  assert.equal(servedTool("Edit"), false, "off, they are the harness's own as before");
+  const staged = ingressConfig({ GAS_NATIVE_FILE_TOOLS: "staged" });
+  assert.equal(staged.nativeFileTools, true);
+  for (const name of ["Read", "Edit", "Write"]) assert.equal(sourceClass(name, staged.workspaceTools), SOURCE_CLASS.workspace, name);
+  assert.equal(sourceClass("Read", ingressConfig({}).workspaceTools), SOURCE_CLASS.outside);
+  assert.equal(ingressConfig({}).nativeFileTools, false);
+  assert.ok(ingressConfig({ GAS_NATIVE_FILE_TOOLS: "staged", GAS_WORKSPACE_TOOLS: "mcp__axis__run" }).workspaceTools.has("Write"), "beside a listed set too");
+  assert.throws(() => ingressConfig({ GAS_NATIVE_FILE_TOOLS: "on" }), /off\|staged/);
+});

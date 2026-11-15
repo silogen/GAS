@@ -45,8 +45,10 @@ import {
   buildLlmCompaction,
   buildLlmIngress,
   buildLlmIngressClassified,
+  buildLlmNativeCall,
   buildTurnClassified,
 } from "./sqlite_events.js";
+import { createNativeHold } from "./native_hold.js";
 import {
   extractRequest,
   extractResponseJson,
@@ -121,6 +123,8 @@ export function forwardHeadersFrom(value, credentials, hopByHop) {
  *   harnessOf?: (() => { client?: object|string, client_version?: string }|null)|null,
  *   harnessInVm?: boolean,              // the session channel of a harness in the VM: messages only
  *   trustedOrigin?: ((r: object) => boolean)|null,  // WebFetch trusted prefix (gateway/web_fetch.js)
+ *   nativeJudge?: ((call: { id: string, name: string, input: object }) => Promise<{ allow: boolean, reason?: string, path?: string }>)|null,
+ *                                       // GAS_NATIVE_FILE_TOOLS=staged: the verdict on each native file call (unified gateway)
  * }} [opts]
  */
 export function createInferenceProxy({
@@ -136,6 +140,7 @@ export function createInferenceProxy({
   harnessOf = null,
   harnessInVm = false,
   trustedOrigin = null,
+  nativeJudge = null,
 } = {}) {
   assertSessionSeam(env);
   const cfg = {
@@ -223,6 +228,22 @@ export function createInferenceProxy({
           theSink.emit(buildLlmIngressClassified(who, trace, record, lineage, requestSeq));
           onIngressClassified?.(record);
         },
+      })
+    : null;
+
+  // Claude Code's own file tools (GAS_NATIVE_FILE_TOOLS=staged): a response
+  // is held from its first tool call, and each native call judged by the
+  // unified gateway, which knows the turn's lease (native_hold.js).
+  if (ingressCfg.nativeFileTools && typeof nativeJudge !== "function") {
+    throw new Error("GAS_NATIVE_FILE_TOOLS=staged needs the unified gateway, which judges each native file call");
+  }
+  const ownTools = `mcp__${ingressCfg.mcpServerName}__`;
+  const nativeHold = ingressCfg.nativeFileTools
+    ? createNativeHold({
+        deniedTool: `${ownTools}native_denied`,
+        isGasCall: (name) => String(name).startsWith(ownTools),
+        judge: nativeJudge,
+        ceilingMs: (Number(env.GAS_HOLD_WAIT_S) > 0 ? Number(env.GAS_HOLD_WAIT_S) : 120) * 1000,
       })
     : null;
 
@@ -391,19 +412,24 @@ export function createInferenceProxy({
     let toolsRemoved = [];
     let fieldsRemoved = [];
     if (reqBody && ingressCfg.stripAll) {
-      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName);
+      toolsRemoved = offerOnlyServedTools(reqBody, ingressCfg.mcpServerName, ingressCfg.nativeFileTools);
       fieldsRemoved = stripProviderFields(reqBody);
     } else if (reqBody && ingressCfg.stripUngoverned) {
       toolsRemoved = stripUngovernedTools(reqBody, ingressCfg.mcpServerName);
     }
     const serverSideRemoved = harnessInVm && reqBody ? stripServerSide(reqBody) : [];
-    if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length) forwardBuf = Buffer.from(JSON.stringify(reqBody));
+    // native_denied out of what the model is offered, and each refused native
+    // call back in the history in Claude Code's own form.
+    const nativePrepared = nativeHold && reqBody ? nativeHold.prepareRequest(reqBody) : null;
+    if (toolsRemoved.length || fieldsRemoved.length || serverSideRemoved.length || nativePrepared?.changed) {
+      forwardBuf = Buffer.from(JSON.stringify(reqBody));
+    }
 
     // A call in the history to a tool the model was not offered means a tool
     // other than the governed ones is open: D0 has failed, mid-job.
     const ungovernedUses = [];
     if (reqBody && ingressCfg.stripAll) {
-      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName)) {
+      for (const use of ungovernedToolUses(reqBody, ingressCfg.mcpServerName, ingressCfg.nativeFileTools)) {
         const key = use.id || `name:${use.name}`;
         if (ungovernedSeen.has(key)) continue;
         ungovernedSeen.add(key);
@@ -593,6 +619,7 @@ export function createInferenceProxy({
 
     const upstreamIsSSE = (upstream.headers.get("content-type") || "").includes("event-stream");
     let raw;
+    let nativeCalls = [];
     let parsed = { completionText: "", promptTokens: null, completionTokens: null, stopReason: null, toolUseIds: [] };
 
     if (translate && upstream.ok) {
@@ -622,7 +649,13 @@ export function createInferenceProxy({
       raw = clientBody;
     } else {
       res.writeHead(upstream.status, resHeaders);
-      raw = await streamAndCollect(upstream, res);
+      if (nativeHold && upstream.ok) {
+        const held = await holdNative(upstream, res, upstreamIsSSE);
+        raw = held.raw;
+        nativeCalls = held.calls;
+      } else {
+        raw = await streamAndCollect(upstream, res);
+      }
       try {
         parsed = upstreamIsSSE ? parseAnthropicSSE(raw) : extractResponseJson(JSON.parse(raw || "{}"));
       } catch {
@@ -650,6 +683,33 @@ export function createInferenceProxy({
       lineage: requestLineage(),
       toolsRemoved, serverSideRemoved, fieldsRemoved, betasRemoved, headersDropped, ungovernedToolUses: ungovernedUses,
     });
+    for (const call of nativeCalls) theSink.emit(buildLlmNativeCall(identity, trace, call, requestLineage(), seq));
+  }
+
+  /** A response held from its first tool call, each native call judged
+   *  (native_hold.js): streamed, or a whole message. What Claude Code got,
+   *  and the verdicts. */
+  async function holdNative(upstream, res, sse) {
+    if (sse) {
+      const held = await nativeHold.relaySse(bodyChunks(upstream), (text) => res.write(text));
+      res.end();
+      return held;
+    }
+    const text = await upstream.text().catch(() => "");
+    let message = null;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      /* not a message: as it came */
+    }
+    if (!message || !Array.isArray(message.content)) {
+      res.end(text);
+      return { raw: text, calls: [] };
+    }
+    const held = await nativeHold.relayJson(message);
+    const out = JSON.stringify(held.message);
+    res.end(out);
+    return { raw: out, calls: held.calls };
   }
 
   // Lemonade's admin API (pull, delete, load, unload, install) would act on the
@@ -739,6 +799,25 @@ export function createInferenceProxy({
       for (const n of names) ingressCfg.workspaceTools.add(n);
     },
   };
+}
+
+/** An upstream response's body, chunk by chunk, until it ends or hangs up. */
+async function* bodyChunks(upstream) {
+  if (!upstream.body) {
+    const text = await upstream.text().catch(() => "");
+    if (text) yield text;
+    return;
+  }
+  const reader = upstream.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  } catch {
+    /* client or upstream hangup: what came is judged */
+  }
 }
 
 // ── Standalone default instance (two-process inference plane) ──

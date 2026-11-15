@@ -208,9 +208,19 @@ async function serveMcp(req, res, body, record) {
             description: "Waits for ms milliseconds, then answers.",
             inputSchema: { type: "object", properties: { ms: { type: "number" } }, required: ["ms"] },
           },
+          {
+            name: "native_denied",
+            description: "Reports one of Claude Code's own file calls that GAS refused, and why.",
+            inputSchema: { type: "object", properties: { tool: { type: "string" }, reason: { type: "string" } }, required: ["tool", "reason"] },
+          },
         ],
       });
     case "tools/call": {
+      if (msg.params?.name === "native_denied") {
+        const { tool, reason } = msg.params?.arguments ?? {};
+        record({ mcp: "native_denied", tool: tool ?? null });
+        return reply({ isError: true, content: [{ type: "text", text: `${tool} was not run. ${reason}` }] });
+      }
       const ms = Number(msg.params?.arguments?.ms) || 0;
       const start = Date.now();
       await pause(ms);

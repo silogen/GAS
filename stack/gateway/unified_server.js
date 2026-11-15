@@ -83,8 +83,9 @@ import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
 import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
-import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
+import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
+import { judgeNativeCall } from "./tool_plane/native_files.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -1018,6 +1019,31 @@ export function createUnifiedGateway({
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
   const trustedFetchDigests = new Set();
+  // GAS_NATIVE_FILE_TOOLS=staged: the verdict on each of Claude Code's own
+  // file calls the inference plane holds, under the current turn's lease.
+  const nativeFiles = String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged";
+  async function judgeNative(call) {
+    await awaitChecks();
+    mintTurnIfNeeded(currentTurn);
+    return judgeNativeCall(call, {
+      envelope: identity.lineage?.envelope ?? null,
+      admit: async ({ id, tool, input }) => {
+        const ask = nativeAdmission(tool, input);
+        if (!ask) return { policyWouldDeny: true, admissionEngine: { reason: "the call is missing what it needs" } };
+        const forCall = identity.forCall();
+        return admission.judge({
+          command: ask.command,
+          tool: ask.tool,
+          input: ask.input,
+          argvRedacted: ask.argvRedacted,
+          identity: forCall,
+          trace: infProxy.traceState.ensure(),
+          cwd: admissionCwd(stateRoot, forCall),
+          toolUseId: id,
+        });
+      },
+    });
+  }
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1031,6 +1057,7 @@ export function createUnifiedGateway({
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
+    nativeJudge: nativeFiles ? judgeNative : null,
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
@@ -1784,6 +1811,17 @@ export function createUnifiedGateway({
           return { content: [{ type: "text", text: out.mcpText }] };
         });
       }
+    }
+    // Listed to Claude Code, never offered to the model (the inference plane
+    // takes it out of every request): the gateway rewrites a refused native
+    // file call into a call to it, and its error tells the model why.
+    if (nativeFiles) {
+      mcp.tool(
+        "native_denied",
+        "Reports one of Claude Code's own file calls that GAS refused, and why.",
+        { tool: z.string(), reason: z.string() },
+        async ({ tool, reason }) => ({ content: [{ type: "text", text: `${tool} was not run. ${reason}` }], isError: true }),
+      );
     }
     mcp.tool("session_info", "Report the gateway session identity + tool call count.", {}, async () => {
       await ensureSession();

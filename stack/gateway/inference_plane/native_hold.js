@@ -16,8 +16,10 @@
 // stream's own ping events keep it alive, and a verdict not in by the ceiling
 // is a refusal. native_denied is never offered to the model.
 
-export const NATIVE_TOOLS = new Set(["Read", "Edit", "Write"]);
-export const NATIVE_WRITES = new Set(["Edit", "Write"]);
+import { NATIVE_FILE_TOOLS, NATIVE_FILE_WRITES } from "../../shared/ingress.js";
+
+const NATIVE_TOOLS = new Set(NATIVE_FILE_TOOLS);
+const NATIVE_WRITES = new Set(NATIVE_FILE_WRITES);
 
 const PING = 'event: ping\ndata: {"type": "ping"}\n\n';
 
@@ -127,7 +129,8 @@ export function createNativeHold({
           .catch((e) => ({ allow: false, reason: `GAS could not judge this call (${e?.message || e}), so it was not run.` })),
         ceiling,
       ]);
-      return decided?.allow ? { allow: true } : { allow: false, reason: decided?.reason || "GAS refused this call.", expired: Boolean(decided?.expired) };
+      const path = typeof decided?.path === "string" ? { path: decided.path } : {};
+      return decided?.allow ? { allow: true, ...path } : { allow: false, reason: decided?.reason || "GAS refused this call.", expired: Boolean(decided?.expired), ...path };
     } finally {
       clearTimeout(timer);
     }
@@ -161,7 +164,17 @@ export function createNativeHold({
       .filter((c) => verdicts.has(c.id))
       .map((c) => {
         const v = verdicts.get(c.id);
-        return { id: c.id, name: c.name, allow: v.allow, ...(v.allow ? {} : { reason: v.reason }), ...(v.split ? { split: true } : {}), ...(v.expired ? { expired: true } : {}) };
+        const file = NATIVE_TOOLS.has(c.name) && typeof c.input?.file_path === "string" ? { file_path: c.input.file_path } : {};
+        return {
+          id: c.id,
+          name: c.name,
+          ...file,
+          ...(v.path ? { path: v.path } : {}),
+          allow: v.allow,
+          ...(v.allow ? {} : { reason: v.reason }),
+          ...(v.split ? { split: true } : {}),
+          ...(v.expired ? { expired: true } : {}),
+        };
       });
 
   const deniedInput = (call, v) => ({ tool: call.name, reason: v.reason });
