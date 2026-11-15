@@ -1068,8 +1068,12 @@ test("at the door the person lists their own live work, the last active first; o
     LEMON_CLASSIFY: "off",
     GATEWAY_MCP_TOKEN: "tok",
   };
-  let stop = null;
-  const approvals = { request: async () => ({ approved: false }), onStop: (cb) => { stop = cb; }, close: () => {} };
+  // As the approver service, a stop reaches every gateway; each acts on its own session's.
+  const onStop = [];
+  const approvals = { request: async () => ({ approved: false }), onStop: (cb) => onStop.push(cb), close: () => {} };
+  const stop = async (msg) => {
+    for (const cb of onStop) cb(msg);
+  };
   const open = [];
   const gateway = async (session, uid) => {
     const kernel = fakeKernel();
