@@ -10,11 +10,12 @@
 // a title, so a screen that says you have left it, under that title, is the
 // harness's. On leaving, the modes the harness left changed are undone, and
 // what the client says goes below the harness's screen. A refused process
-// start is said in the title and, once the harness's screen is still, on its
-// bottom row: taken off before the harness draws, put back once it is still
-// again, until a key. Written at the cursor once, a repaint would draw over it.
+// start, once the developer has made input since the attach, is said in the
+// title and, once the harness's screen is still, on its bottom row: taken off
+// before the harness draws, put back once it is still again, until input.
+// Written at the cursor once, a repaint would draw over it.
 
-import { detachKey, keyFrames, ModeTracker, refusedNotice, resizeFrame, terminalSize, titleSequences } from "../isolation_sandbox/client/terminal.js";
+import { detachKey, keyFrames, ModeTracker, refusedNotice, resizeFrame, terminalSize, titleSequences, userInput } from "../isolation_sandbox/client/terminal.js";
 
 // One notice for a burst of refusals (a hook, retried; a command's pipeline).
 const NOTICE_EVERY_MS = 2_000;
@@ -56,6 +57,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   let refused = 0;
   let noticed = 0;
   let notice = null;
+  let typed = false;
 
   process.stdout.write(title.attach);
   process.stderr.write(
@@ -109,7 +111,10 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
       } else if (frame.kind === "refused") {
         // Claude Code shows only "Interrupted"; this says why, in the title,
         // which the harness cannot set, and on its bottom row.
+        // Before any input, a refusal is Claude Code's own start-up (git,
+        // npm root -g, dpkg -S, rg), nothing the developer did.
         refused += frame.count;
+        if (!typed) continue;
         process.stdout.write(title.refused);
         if (!notice && Date.now() - noticed >= NOTICE_EVERY_MS) {
           noticed = Date.now();
@@ -163,7 +168,10 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   process.stdin.on("data", (chunk) => {
     const at = chunk.indexOf(detach.byte);
     const keys = at >= 0 ? chunk.subarray(0, at) : chunk;
-    if (keys.length) keyPressed();
+    if (userInput(keys)) {
+      typed = true;
+      keyPressed();
+    }
     for (const frame of keyFrames(keys)) socket.write(frame);
     if (at >= 0) {
       detached = true;
