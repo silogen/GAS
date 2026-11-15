@@ -11,8 +11,8 @@
 // harness's. On leaving, the modes the harness left changed are undone, and
 // what the client says goes below the harness's screen. A refused process
 // start is said in the title and, once the harness's screen is still, on its
-// bottom row, again after each repaint until a key: written at the cursor
-// once, a repaint would draw over it.
+// bottom row: taken off before the harness draws, put back once it is still
+// again, until a key. Written at the cursor once, a repaint would draw over it.
 
 import { detachKey, keyFrames, ModeTracker, refusedNotice, resizeFrame, terminalSize, titleSequences } from "../isolation_sandbox/client/terminal.js";
 
@@ -69,12 +69,21 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   const redraw = setTimeout(() => socket.write(resizeFrame(sizeNow())), REDRAW_MS);
 
   // The cursor and its attributes are saved and put back, so the harness
-  // draws on from where it was.
+  // draws on from where it was. The harness does not know the notice is
+  // there: it is erased before anything of the harness's is written, or a
+  // scroll carries it into what the harness draws next.
+  let drawn = false;
+  const bottomRow = (text) => `\x1b7\x1b[${sizeNow().rows};1H\x1b[2K\x1b[0m${text}\x1b8`;
   const showNotice = () => {
     if (!notice) return;
     notice.shown = true;
-    const { rows, cols } = sizeNow();
-    process.stdout.write(`\x1b7\x1b[${rows};1H\x1b[2K\x1b[0m${refusedNotice(label, cols)}\x1b8`);
+    drawn = true;
+    process.stdout.write(bottomRow(refusedNotice(label, sizeNow().cols)));
+  };
+  const eraseNotice = () => {
+    if (!drawn) return;
+    drawn = false;
+    process.stdout.write(bottomRow(""));
   };
   const awaitStill = () => {
     if (!notice) return;
@@ -84,6 +93,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     else notice.timer = setTimeout(showNotice, Math.max(Math.min(NOTICE_QUIET_MS, left), 0));
   };
   const keyPressed = () => {
+    eraseNotice();
     if (!notice?.shown) return;
     clearTimeout(notice.timer);
     notice = null;
@@ -92,6 +102,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   const show = (frames) => {
     for (const frame of frames) {
       if (frame.kind === "data") {
+        eraseNotice();
         modes.push(frame.bytes);
         process.stdout.write(frame.bytes);
         awaitStill();
