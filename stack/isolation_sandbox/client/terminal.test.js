@@ -19,6 +19,7 @@ import {
   detachKey,
   encodeFrame,
   keyFrames,
+  refusedNotice,
   resizeFrame,
   terminalSize,
   titleSequences,
@@ -166,6 +167,18 @@ test("the window title names GAS while attached, and the old one comes back on l
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
   assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
   assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
+});
+
+test("the refused notice names the client it came through and fits on one row", () => {
+  assert.equal(
+    refusedNotice("[session-door]", 200),
+    "[session-door] refused a process start: in the session VM a ! command, a hook or the status line does not run",
+  );
+  assert.match(refusedNotice("[gas-terminal]", 200), /^\[gas-terminal\] refused a process start: /);
+  const cut = refusedNotice("[session-door]", 60);
+  assert.equal(cut.length, 59, "one column short of the row, so the terminal never wraps it");
+  assert.match(cut, /^\[session-door\] refused a process start: .*…$/);
+  assert.equal(refusedNotice("[session-door]", 1), "…");
 });
 
 test("the detach key: Ctrl-] unless GAS_DETACH_KEY names another, never one the keyboard needs", () => {

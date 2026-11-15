@@ -8,13 +8,20 @@
 // key GAS_DETACH_KEY names (ctrl-x, say, where ] needs AltGr). While
 // attached the window title names GAS and the sandbox: the harness cannot set
 // a title, so a screen that says you have left it, under that title, is the
-// harness's. On leaving, the modes the harness left changed are undone. A
-// refused process start is said on a line of its own and in the title.
+// harness's. On leaving, the modes the harness left changed are undone, and
+// what the client says goes below the harness's screen. A refused process
+// start is said in the title and, once the harness's screen is still, on its
+// bottom row: written at the cursor, a repaint would draw over it.
 
-import { detachKey, keyFrames, ModeTracker, REFUSED_NOTICE, resizeFrame, terminalSize, titleSequences } from "../isolation_sandbox/client/terminal.js";
+import { detachKey, keyFrames, ModeTracker, refusedNotice, resizeFrame, terminalSize, titleSequences } from "../isolation_sandbox/client/terminal.js";
 
 // One notice for a burst of refusals (a hook, retried; a command's pipeline).
 const NOTICE_EVERY_MS = 2_000;
+// The harness's screen is still once it has written nothing for this long;
+// a notice waits for that, or at most NOTICE_WAIT_MS.
+const NOTICE_QUIET_MS = 300;
+const NOTICE_WAIT_MS = 10_000;
+const ALT_SCREENS = [47, 1047, 1049];
 // How long the harness has to take the size one row short before the real one.
 const REDRAW_MS = 150;
 
@@ -46,6 +53,7 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   let done = false;
   let refused = 0;
   let noticed = 0;
+  let notice = null;
 
   process.stdout.write(title.attach);
   process.stderr.write(
@@ -58,19 +66,34 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   socket.write(resizeFrame({ rows: size.rows > 1 ? size.rows - 1 : size.rows + 1, cols: size.cols }));
   const redraw = setTimeout(() => socket.write(resizeFrame(sizeNow())), REDRAW_MS);
 
+  // The cursor and its attributes are saved and put back, so the harness
+  // draws on from where it was.
+  const showNotice = () => {
+    notice = null;
+    const { rows, cols } = sizeNow();
+    process.stdout.write(`\x1b7\x1b[${rows};1H\x1b[2K\x1b[0m${refusedNotice(label, cols)}\x1b8`);
+  };
+  const awaitStill = () => {
+    if (!notice) return;
+    clearTimeout(notice.timer);
+    notice.timer = setTimeout(showNotice, Math.max(Math.min(NOTICE_QUIET_MS, NOTICE_WAIT_MS - (Date.now() - notice.since)), 0));
+  };
+
   const show = (frames) => {
     for (const frame of frames) {
       if (frame.kind === "data") {
         modes.push(frame.bytes);
         process.stdout.write(frame.bytes);
+        awaitStill();
       } else if (frame.kind === "refused") {
-        // Claude Code shows only "Interrupted"; this says why, on a line and
-        // in the title, which the harness cannot set.
+        // Claude Code shows only "Interrupted"; this says why, in the title,
+        // which the harness cannot set, and on its bottom row.
         refused += frame.count;
         process.stdout.write(title.refused);
-        if (Date.now() - noticed >= NOTICE_EVERY_MS) {
+        if (!notice && Date.now() - noticed >= NOTICE_EVERY_MS) {
           noticed = Date.now();
-          process.stderr.write(`\r\n${REFUSED_NOTICE}\r\n`);
+          notice = { since: noticed, timer: null };
+          awaitStill();
         }
       } else if (frame.kind === "exit") {
         code = frame.code;
@@ -84,9 +107,14 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     if (done) return;
     done = true;
     clearTimeout(redraw);
+    clearTimeout(notice?.timer);
     if (raw) process.stdin.setRawMode(false);
     process.stdin.pause();
-    process.stdout.write(modes.restore() + title.leave);
+    // Leaving an alternate screen puts the cursor back where it was before
+    // the attach; on the main screen, the line goes under the harness's last row.
+    const onAlt = ALT_SCREENS.some((mode) => modes.modes.get(mode) === true);
+    const below = process.stdout.isTTY && !onAlt ? `\x1b[${sizeNow().rows};1H` : "";
+    process.stdout.write(modes.restore() + title.leave + below);
     const dropped = Object.entries(report?.dropped ?? {}).map(([kind, n]) => `${n} ${kind}`).join(", ");
     const total = report?.refused ?? refused;
     const note =

@@ -16,10 +16,15 @@ import { CONTROL_PROTOCOL_VERSION, SandboxError } from "./isolation_sandbox.js";
 
 export const FRAME = Object.freeze({ DATA: 1, RESIZE: 2, EXIT: 3, REPORT: 4, REFUSED: 5 });
 
-/** What the client says when the harness was refused a new process. */
-export const REFUSED_NOTICE =
-  "[gas-terminal] refused: the harness tried to start a process, and in the session VM it can start none: " +
-  "a ! command, a hook or the status line does not run here";
+/**
+ * What the client says when the harness was refused a new process, cut to
+ * one row of `cols`: a line that wraps scrolls the harness's screen under it.
+ */
+export function refusedNotice(label, cols = 80) {
+  const text = `${label} refused a process start: in the session VM a ! command, a hook or the status line does not run`;
+  const room = Math.max(cols - 1, 1);
+  return text.length <= room ? text : `${text.slice(0, Math.max(room - 1, 0))}…`;
+}
 export const MAX_FRAME = 64 * 1024;
 export const MAX_TTY_SIDE = 1000;
 const MAX_ANSWER_BYTES = 64 * 1024;

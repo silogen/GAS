@@ -1038,7 +1038,10 @@ Written by the broker process itself, in the transaction they record:
   the session door read from the kernel when the session started (the lease's
   `principal_uid`, with `principal_source=kernel`). `identity.session`,
   `lease_id` (the work's root), `lease_epoch`, `uid`, `sandbox_id`, `size`
-  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row.
+  (`rows`, `cols`). A refused attach is the door's `axis.session_door` row
+  and no other: the gateway attaches on the sandbox helper first, so a
+  terminal the helper refused (`terminal_in_use`) never reaches the broker,
+  and one the broker refused is let go before anything is relayed.
 - **`axis.terminal.detach`:** that terminal's end. `identity.session`,
   `lease_id`, `uid`, `sandbox_id`, `bytes_out` (the harness's screen, after
   the sandbox helper's filter), `bytes_in` (the person's keys), `dropped`

@@ -6,12 +6,14 @@
 // harness, through this gateway (session_door.js, POST /session/terminal).
 //
 // The door has read the person's uid from the kernel and checked it is the uid
-// that started the session. Here the broker checks the attach, that the work's
-// root lease is live and the person is its owner, and records
-// axis.terminal.attach (tool_plane/broker.js attachTerminal). Then the gateway
-// attaches to the harness's terminal on the sandbox helper, as the sandbox's
-// owner, and relays it, frames read whole each way: from the person only keys
-// and sizes. While attached it asks the broker again every few seconds, and a
+// that started the session. Here the gateway attaches to the harness's
+// terminal on the sandbox helper, as the sandbox's owner, which refuses a
+// second client. Then, before anything is relayed, the broker checks the
+// attach, that the work's root lease is live and the person is its owner, and
+// records axis.terminal.attach (tool_plane/broker.js attachTerminal): a
+// terminal the helper or the broker refused has the door's refusal row and no
+// other. The gateway relays frames read whole each way: from the person only
+// keys and sizes. While attached it asks the broker again every few seconds, and a
 // lease the broker no longer confirms live closes the terminal, as the
 // gateway closing does. At the end the broker records axis.terminal.detach:
 // the bytes each way, the helper's filter's drops by kind, and why it ended.
@@ -176,15 +178,17 @@ export function createDoorTerminal({
       }
       if (!sandbox_id) return { ok: false, error: "no_terminal" };
       const uid = peer.uid;
-      const lease = attachTerminal(sink, { identity, uid, sandbox_id, rows: size.rows, cols: size.cols });
-      if (!lease?.ok) return { ok: false, error: lease?.reason ?? "attach_refused" };
       let helper;
       try {
         helper = await attachHelper(socketPath, { sandboxId: sandbox_id, size });
       } catch (e) {
-        detachTerminal(sink, { identity, lease_id: lease.lease_id, uid, sandbox_id, bytes_out: 0, bytes_in: 0, reason: "helper_closed" });
         log(`door terminal: the sandbox helper refused: ${e.message || e}`);
         return { ok: false, error: /another client/.test(e.message || "") ? "terminal_in_use" : "terminal_unavailable" };
+      }
+      const lease = attachTerminal(sink, { identity, uid, sandbox_id, rows: size.rows, cols: size.cols });
+      if (!lease?.ok) {
+        helper.socket.destroy();
+        return { ok: false, error: lease?.reason ?? "attach_refused" };
       }
       return { ok: true, run: (socket, head) => relay({ socket, head, helper, lease, sandbox_id, uid }) };
     },
