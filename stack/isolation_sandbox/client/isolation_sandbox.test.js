@@ -191,6 +191,28 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
   }
 });
 
+test("viewFill and viewScan map to view_fill and view_scan", async () => {
+  const scan = { scan_id: 2, files: 1, bytes: 3, changes: [{ path: "a.py", after: { hash: "blake3:aa", size: 3 } }], irregular: [], duration_ms: 1 };
+  const helper = await fakeHelper(({ op }) => {
+    if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
+    if (op.operation === "view_fill") return ok({ kind: "view_filled", fill: { files: 1, bytes: 3, written: 1, removed: 0, skipped: [], duration_ms: 1 } });
+    if (op.operation === "view_scan") return ok({ kind: "view_scanned", scan });
+    return ok({ kind: "destroyed" });
+  });
+  try {
+    const sandbox = await createSessionSandbox({ socketPath: helper.socketPath, sessionId: "s1" });
+    const fill = await sandbox.viewFill({ lease: "L1" });
+    assert.equal(fill.written, 1);
+    assert.deepEqual(helper.requests[1].op, { operation: "view_fill", sandbox_id: HANDLE.sandbox_id, lease: "L1" });
+    assert.deepEqual(await sandbox.viewScan(), scan);
+    assert.deepEqual(helper.requests[2].op, { operation: "view_scan", sandbox_id: HANDLE.sandbox_id });
+    await sandbox.close();
+    await assert.rejects(sandbox.viewScan(), (e) => e.kind === "closed");
+  } finally {
+    helper.close();
+  }
+});
+
 // The same vectors as broker.rs harness_digest_matches_the_client.
 test("harnessDigest binds argv, env, cwd, MCP config, a terminal and first-run state, field by field", () => {
   const full = {

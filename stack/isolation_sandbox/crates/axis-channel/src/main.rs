@@ -23,7 +23,7 @@ mod terminal_probe;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  axis-channel serve --http-sock PATH --mint-sock PATH --cookie-file PATH --wrap-pid-file PATH\n  axis-channel write-wrap-pid PATH\n  axis-channel mint --mint-sock PATH --cookie HEX\n  axis-channel tcp-get [--host 127.0.0.1] [--port 13400]\n  axis-channel messages-probe [--host 127.0.0.1] [--port 13400]\n  axis-channel connect-probe --host HOST --port PORT [--timeout-ms 3000]\n  axis-channel guest-proxy [--listen 127.0.0.1:13400] [--vsock-cid 2] [--vsock-port {HARNESS_VSOCK_PORT}]\n  axis-channel harness-probe open|cat|write|put|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions ...\n  axis-channel terminal-probe --hostile HEX,... --allowed HEX,..."
+        "usage:\n  axis-channel serve --http-sock PATH --mint-sock PATH --cookie-file PATH --wrap-pid-file PATH\n  axis-channel write-wrap-pid PATH\n  axis-channel mint --mint-sock PATH --cookie HEX\n  axis-channel tcp-get [--host 127.0.0.1] [--port 13400]\n  axis-channel messages-probe [--host 127.0.0.1] [--port 13400]\n  axis-channel connect-probe --host HOST --port PORT [--timeout-ms 3000]\n  axis-channel guest-proxy [--listen 127.0.0.1:13400] [--vsock-cid 2] [--vsock-port {HARNESS_VSOCK_PORT}]\n  axis-channel harness-probe open|cat|write|put|rm|mkdir|chmod|symlink|link|mkfifo|hold|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions ...\n  axis-channel terminal-probe --hostile HEX,... --allowed HEX,..."
     );
     std::process::exit(2);
 }

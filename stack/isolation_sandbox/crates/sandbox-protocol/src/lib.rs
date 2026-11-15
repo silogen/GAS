@@ -11,9 +11,11 @@
 //!   newline-delimited JSON frames, with raw tar payloads for export/import.
 //! * [`terminal`]: an interactive harness's pty, runner -> helper -> one
 //!   attached client, in binary frames.
+//! * [`paths`]: the paths GAS never syncs, which both ends refuse.
 
 pub mod control;
 pub mod framing;
+pub mod paths;
 pub mod runner;
 pub mod terminal;
 

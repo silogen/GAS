@@ -385,6 +385,32 @@ export class SessionSandbox {
     return body.import;
   }
 
+  /** Makes the view (a helper with a view drive) hold what the lease
+   *  directory `lease` holds, in place: { files, bytes, written, removed,
+   *  skipped, duration_ms }. Paths GAS never syncs stay as they are. */
+  async viewFill({ lease } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_fill", sandbox_id: this.handle.sandbox_id, lease },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.fill;
+  }
+
+  /** Hashes the view against its last fill: { scan_id, files, bytes,
+   *  changes: [{ path, before?, after?, refused? }], irregular: [{ path,
+   *  kind }], duration_ms }. A file's state is { hash, size, executable? }. */
+  async viewScan() {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_scan", sandbox_id: this.handle.sandbox_id },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.scan;
+  }
+
   /** Replaces the host workspaceSource (or its `path` subdirectory) with the
    *  same directory of the sandbox; `keep` entries directly below it stay as
    *  they are on the host. */

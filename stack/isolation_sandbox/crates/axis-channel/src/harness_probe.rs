@@ -10,6 +10,13 @@
 //!   cat PATH           prints PATH
 //!   write PATH         creates PATH, writes it and removes it
 //!   put PATH TEXT...   writes TEXT to PATH and leaves it there
+//!   rm PATH            removes PATH, a file or a tree
+//!   mkdir PATH         makes PATH and its parents
+//!   chmod MODE PATH    sets PATH's mode (octal)
+//!   symlink TO PATH    makes PATH a link to TO
+//!   link FROM PATH     gives FROM's file a second name, PATH
+//!   mkfifo PATH        makes PATH a FIFO
+//!   hold MIB SECONDS   holds MIB of memory, every page touched, for SECONDS
 //!   env NAME           prints NAME's value
 //!   post URL           POSTs `{}` to an http:// URL, prints `HTTP <status>`
 //!   exec PATH ARG...   execs PATH; what it prints if it runs, else the errno
@@ -41,6 +48,22 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("cat") => report(fs::read_to_string(first).map(|text| text.trim_end().to_owned())),
         Some("write") => report(write_file(&first)),
         Some("put") => report(fs::write(&first, format!("{}\n", args.get(2..).unwrap_or_default().join(" "))).map(|()| "put")),
+        Some("rm") => report(
+            fs::symlink_metadata(&first)
+                .and_then(|meta| if meta.is_dir() { fs::remove_dir_all(&first) } else { fs::remove_file(&first) })
+                .map(|()| "removed"),
+        ),
+        Some("mkdir") => report(fs::create_dir_all(&first).map(|()| "made")),
+        Some("chmod") => report(
+            u32::from_str_radix(&first, 8)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+                .and_then(|mode| fs::set_permissions(second(&args), fs::Permissions::from_mode(mode)))
+                .map(|()| "changed"),
+        ),
+        Some("symlink") => report(std::os::unix::fs::symlink(&first, second(&args)).map(|()| "linked")),
+        Some("link") => report(fs::hard_link(&first, second(&args)).map(|()| "linked")),
+        Some("mkfifo") => report(mkfifo(&first)),
+        Some("hold") => hold(&first, second(&args)),
         Some("env") => {
             println!("{}", std::env::var(first).unwrap_or_default());
             0
@@ -59,10 +82,41 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("call") => crate::harness_attack::call(&args[1..]),
         Some("completions") => crate::harness_attack::completions(&args[1..]),
         _ => {
-            eprintln!("harness-probe open|cat|write|put|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions");
+            eprintln!("harness-probe open|cat|write|put|rm|mkdir|chmod|symlink|link|mkfifo|hold|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions");
             2
         }
     }
+}
+
+fn second(args: &[String]) -> &str {
+    args.get(2).map_or("", String::as_str)
+}
+
+fn mkfifo(path: &str) -> io::Result<&'static str> {
+    let name = CString::new(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: a NUL-terminated path.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok("made")
+}
+
+/// Holds `mib` of memory, every page written, for `seconds`: the memory a
+/// harness takes, for a measurement made beside it.
+fn hold(mib: &str, seconds: &str) -> i32 {
+    let (Ok(mib), Ok(seconds)) = (mib.parse::<usize>(), seconds.parse::<u64>()) else {
+        eprintln!("hold MIB SECONDS");
+        return 2;
+    };
+    let mut held = vec![0_u8; mib * 1024 * 1024];
+    for page in held.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    println!("holding {mib} MiB");
+    let _ = io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(seconds));
+    std::hint::black_box(&held);
+    0
 }
 
 fn report<T: std::fmt::Display>(result: io::Result<T>) -> i32 {

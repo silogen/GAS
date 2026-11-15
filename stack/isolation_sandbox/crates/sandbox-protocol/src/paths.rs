@@ -1,0 +1,79 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Paths GAS never syncs, on either side: the helper's export refuses them,
+//! and the runner's view neither fills nor clears them. Files that make host
+//! tools execute code: everything in a `.git` directory but objects, refs,
+//! logs, the index and HEAD-like files (so no hooks, config, `commondir` or
+//! modules), a `.git` file (a `gitdir:` redirect), direnv, and agent or
+//! editor configs that start commands.
+
+use std::{
+    ffi::OsStr,
+    path::{Component, Path},
+};
+
+/// Entries of a `.git` directory that git only reads as data.
+const GIT_DATA: &[&str] = &[
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "COMMIT_EDITMSG",
+    "description",
+    "index",
+    "packed-refs",
+    "objects",
+    "refs",
+    "logs",
+];
+/// Directories whose contents configure tools that run commands.
+const TOOL_CONFIG_DIRS: &[&str] = &[
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".gemini",
+    ".devcontainer",
+    ".vscode",
+    ".idea",
+];
+
+/// A case-insensitive workspace (a Windows drive under WSL, a casefolded
+/// directory) opens `.VSCODE` as `.vscode`; a casefolded one also opens a
+/// Kelvin sign as `k` and a long s as `s`. Upper- then lowercasing folds all
+/// three.
+fn fold(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+#[must_use]
+pub fn is_refused_path(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => part.to_str().map(fold),
+            _ => None,
+        })
+        .collect();
+    if parts.last().is_some_and(|name| {
+        matches!(name.as_str(), ".envrc" | ".mcp.json" | ".mise.toml")
+            || name.ends_with(".code-workspace")
+            || name.ends_with(".run.xml")
+    }) {
+        return true;
+    }
+    parts.iter().any(|part| TOOL_CONFIG_DIRS.contains(&part.as_str()))
+        || parts
+            .windows(2)
+            .any(|pair| pair[0] == ".git" && !GIT_DATA.iter().any(|data| fold(data) == pair[1]))
+}
+
+/// A regular file named `.git` is a `gitdir:` redirect to a directory the
+/// sandbox chose.
+#[must_use]
+pub fn is_refused_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| fold(name) == ".git")
+}

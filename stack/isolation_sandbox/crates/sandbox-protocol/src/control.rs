@@ -182,6 +182,17 @@ pub enum ControlOperation {
         sandbox_id: Option<String>,
         size: TtySize,
     },
+    /// Make the view (a helper with a view drive) hold what the lease
+    /// directory `lease` holds. See `RunnerRequest::ViewFill`.
+    ViewFill {
+        sandbox_id: String,
+        lease: String,
+    },
+    /// Hash the view: what changed since its last fill, and what no native
+    /// file tool makes. See `RunnerRequest::ViewScan`.
+    ViewScan {
+        sandbox_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -286,6 +297,8 @@ pub enum ControlResult {
     HarnessStarted { result: HarnessResult },
     Listed { handles: Vec<SandboxHandle> },
     TerminalAttached { sandbox_id: String, pid: i32 },
+    ViewFilled { fill: crate::ViewFillReport },
+    ViewScanned { scan: crate::ViewScanReport },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

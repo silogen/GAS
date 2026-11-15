@@ -92,6 +92,7 @@ mod harness_profile;
 mod pack;
 mod project;
 mod terminal;
+mod view;
 
 /// Variables a request may set. Anything else is refused, so loader and
 /// interpreter hooks (`LD_*`, `GCONV_PATH`, `BASH_ENV`, ...) can never reach
@@ -605,6 +606,7 @@ where
     .await?;
 
     let mut harness_pid: Option<i32> = None;
+    let mut view_state = view::ViewState::default();
     loop {
         let line = match read_json_line(&mut stream, config.max_request_bytes).await {
             Ok(line) => line,
@@ -653,7 +655,7 @@ where
                 Err(error) => error_response(request_id, &error),
             })
         } else {
-            dispatch(config, request, &mut harness_pid, &terminal_token).await
+            dispatch(config, request, &mut harness_pid, &mut view_state, &terminal_token).await
         };
         match reply {
             Reply::Frame(response) => write_frame(&mut stream, &response).await?,
@@ -699,6 +701,7 @@ async fn dispatch(
     config: &RunnerConfig,
     request: RunnerRequest,
     harness_pid: &mut Option<i32>,
+    view_state: &mut view::ViewState,
     token: &str,
 ) -> Reply {
     let request_id = request.request_id().to_owned();
@@ -815,7 +818,58 @@ async fn dispatch(
             request_id,
             &RunnerError::Internal("import is handled by serve_stream".into()),
         )),
+        RunnerRequest::ViewFill { lease, .. } => {
+            let filled = match lease_dir(config, &lease) {
+                Ok(lease) => {
+                    let (view, owner) = (config.view_path.clone(), config.harness_user);
+                    on_the_view(config, view_state, move |state| view::fill(&lease, &view, owner, state)).await
+                }
+                Err(error) => Err(error),
+            };
+            Reply::Frame(match filled {
+                Ok(fill) => RunnerResponse::ViewFilled { version: RUNNER_PROTOCOL_VERSION, request_id, fill },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::ViewScan { .. } => {
+            let view = config.view_path.clone();
+            Reply::Frame(match on_the_view(config, view_state, move |state| view::scan(&view, state)).await {
+                Ok(scan) => RunnerResponse::ViewScanned { version: RUNNER_PROTOCOL_VERSION, request_id, scan },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
     }
+}
+
+/// `work` on the view drive, off the async threads: it reads every file.
+async fn on_the_view<T: Send + 'static>(
+    config: &RunnerConfig,
+    state: &mut view::ViewState,
+    work: impl FnOnce(&mut view::ViewState) -> Result<T, RunnerError> + Send + 'static,
+) -> Result<T, RunnerError> {
+    check_view_drive(config).map_err(|message| RunnerError::Rejected(format!("view: {message}")))?;
+    let mut taken = std::mem::take(state);
+    let (taken, result) = tokio::task::spawn_blocking(move || {
+        let result = work(&mut taken);
+        (taken, result)
+    })
+    .await
+    .map_err(|error| RunnerError::Internal(format!("view: {error}")))?;
+    *state = taken;
+    result
+}
+
+/// A lease's directory: one name directly in the workspace, a real directory.
+fn lease_dir(config: &RunnerConfig, lease: &str) -> Result<PathBuf, RunnerError> {
+    let name = relative_normal(Path::new(lease))
+        .filter(|name| name.components().count() == 1)
+        .ok_or_else(|| RunnerError::InvalidRequest(format!("invalid lease {lease:?}")))?;
+    let root = config.workspace_path.join(name);
+    check_real_cwd(&root, &config.workspace_path)?;
+    if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(RunnerError::InvalidRequest(format!("lease {lease:?} is not a directory")));
+    }
+    Ok(root)
 }
 
 async fn drain_payload<R>(stream: &mut R, bytes: u64) -> Result<(), RunnerError>
@@ -2574,6 +2628,29 @@ mod tests {
         );
         let plain = harness_spec(&cfg, vec!["/harness/bin/claude".into()], GUEST_HARNESS_HOME.into(), BTreeMap::new(), false);
         assert_eq!((plain.cwd, plain.project), (PathBuf::from(GUEST_HARNESS_HOME), None));
+    }
+
+    #[tokio::test]
+    async fn a_view_operation_names_one_lease_and_needs_the_view_drive() {
+        let root = scratch("view-ops");
+        let workspace = root.join("work");
+        std::fs::create_dir_all(workspace.join("L1")).unwrap();
+        std::fs::create_dir_all(root.join("view")).unwrap();
+        std::os::unix::fs::symlink(root.join("view"), workspace.join("L2")).unwrap();
+        std::fs::write(workspace.join("file"), "x").unwrap();
+        let config = RunnerConfig { workspace_path: workspace.clone(), view_path: root.join("view"), ..config() };
+        assert_eq!(lease_dir(&config, "L1").unwrap(), workspace.join("L1"));
+        for bad in ["", ".", "..", "L1/src", "/work/session/L1", "L2", "file", "missing"] {
+            assert!(lease_dir(&config, bad).is_err(), "{bad:?}");
+        }
+        let mut state = view::ViewState::default();
+        let request = RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id: "r1".into() };
+        let Reply::Frame(RunnerResponse::Error { error, .. }) = dispatch(&config, request, &mut None, &mut state, "t").await else {
+            panic!("a scan without the view drive is refused");
+        };
+        assert_eq!(error.kind, RunnerErrorKind::Rejected);
+        assert!(error.message.contains("no view drive is mounted"), "{}", error.message);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

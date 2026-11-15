@@ -21,8 +21,9 @@ use std::{
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
-    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT,
-    GUEST_HARNESS_UID, GUEST_PROJECT_PATH, MAX_TTY_SIDE, RUNNER_PROTOCOL_VERSION,
+    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewFillReport, ViewScanReport,
+    GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, GUEST_PROJECT_PATH, MAX_TTY_SIDE,
+    RUNNER_PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -435,6 +436,64 @@ impl Helper {
             }
         }
         started
+    }
+
+    /// Makes the view hold what the lease directory `lease` holds.
+    pub async fn view_fill(&self, caller: u32, sandbox_id: &str, lease: &str) -> Result<ViewFillReport, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewFill {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewFilled { fill, .. } => Some(fill),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Hashes the view against its last fill.
+    pub async fn view_scan(&self, caller: u32, sandbox_id: &str) -> Result<ViewScanReport, HelperError> {
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewScan { version: RUNNER_PROTOCOL_VERSION, request_id };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewScanned { scan, .. } => Some(scan),
+            _ => None,
+        })
+        .await
+    }
+
+    /// One view operation: the runner's report, picked out by `answer`, or
+    /// its refusal. Any other answer is a protocol violation.
+    async fn on_the_view<T>(
+        &self,
+        session: &Arc<Session>,
+        request: impl FnOnce(String) -> RunnerRequest,
+        answer: impl FnOnce(RunnerResponse) -> Option<T>,
+    ) -> Result<T, HelperError> {
+        let mut channel = session.channel.lock().await;
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        let request_id = next_request_id(&mut channel);
+        let deadline = Duration::from_millis(self.config.max_timeout_ms) + RESPONSE_GRACE;
+        let response = match round_trip(&mut channel, &request(request_id.clone()), deadline).await {
+            Ok(response) => response,
+            Err(error) => return Err(self.channel_failed(session, channel, error).await),
+        };
+        drop(channel);
+        session.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
+        if response.request_id() != request_id {
+            return Err(self.poison(session, format!("unexpected runner response {response:?}")).await);
+        }
+        if let RunnerResponse::Error { error, .. } = response {
+            return Err(exec_refusal(error.kind, error.message));
+        }
+        let unexpected = format!("unexpected runner response to a view operation: {response:?}");
+        match answer(response) {
+            Some(report) => Ok(report),
+            None => Err(self.poison(session, unexpected).await),
+        }
     }
 
     /// Attaches the caller to the terminal of the harness in `sandbox_id`,
