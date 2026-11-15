@@ -116,6 +116,10 @@ check(){
     if [ "$v" != "$GUEST_KERNEL_TAG" ]; then row microvm MISSING "kernel ${v:-unknown}, need $GUEST_KERNEL_TAG"
     else row microvm MISSING "kernel ok; firecracker or rootfs.ext4 missing in $MICROVM_ARTIFACTS"; fi
   else row microvm -- "not installed"; fi
+  if [ -x "${BWRAP:-/usr/bin/bwrap}" ]; then
+    if v="$(bash "$HALO_DIR/bwrap_userns.sh" 2>&1)"; then row bwrap ok "${BWRAP:-/usr/bin/bwrap}"
+    else row bwrap blocked "$v"; fi
+  else row bwrap -- "not installed; the microVM needs it"; fi
   if bash "$HALO_DIR/install_service.sh" --check >/dev/null 2>&1; then row service ok "gas-device-sampler (systemctl --user)"
   else row service -- "not running"; fi
 
@@ -202,7 +206,9 @@ fi
 if [ "$want_vm" = 1 ]; then
   m=()
   { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || m+=("needs /dev/kvm read/write (sudo usermod -aG kvm \$USER)")
-  [ -x "${BWRAP:-/usr/bin/bwrap}" ] || m+=("needs bubblewrap (sudo apt-get install -y bubblewrap)")
+  if [ -x "${BWRAP:-/usr/bin/bwrap}" ]; then
+    bw="$(bash "$HALO_DIR/bwrap_userns.sh" 2>&1)" || m+=("$bw")
+  else m+=("needs bubblewrap (sudo apt-get install -y bubblewrap)"); fi
   { docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; } \
     || m+=("needs docker or podman that can build and run containers (sudo apt-get install -y podman-docker)")
   optional microvm install_microvm.sh "${m[@]}"

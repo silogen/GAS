@@ -306,7 +306,10 @@ rootless podman.
 if bubblewrap is not at `/usr/bin/bwrap`, `"jail": {"enabled": false}` to turn
 it off, which the helper logs as a warning). With the jail on and no
 bubblewrap, the helper refuses to start. Firecracker's own jailer needs root,
-so the helper uses bubblewrap instead. Each Firecracker process gets fresh user, mount, pid,
+so the helper uses bubblewrap instead. Ubuntu 24.04 blocks bubblewrap's user
+namespace until an AppArmor profile is loaded, once, as root:
+`sudo bash stack/platforms/halo/bwrap_userns.sh --install` (without `--install`
+it only checks). Each Firecracker process gets fresh user, mount, pid,
 network, ipc, uts and cgroup namespaces, no capabilities, `no_new_privs`, an
 empty environment, and a read-only root holding only its binary, kernel,
 rootfs and `/dev/kvm`, plus its own sandbox dir (and the snapshot template,

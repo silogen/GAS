@@ -68,6 +68,7 @@ What the box needs first:
 | outbound HTTPS to GitHub, crates.io, npm, Hugging Face | downloads | |
 | [Lemonade](https://lemonade-server.ai/install_options.html#linux) serving a model on `:13305` | the local model | `install.sh --check` says whether it is up and which model is loaded |
 | `/dev/kvm` read/write, bubblewrap, docker or podman | the session microVM | `sudo usermod -aG kvm $USER`, `sudo apt-get install -y bubblewrap podman-docker` |
+| an AppArmor profile for bubblewrap, on Ubuntu 24.04 | the session microVM | `sudo bash stack/platforms/halo/bwrap_userns.sh --install`, once; `install.sh --check` says whether the host needs it |
 
 ### Install with your coding agent
 
