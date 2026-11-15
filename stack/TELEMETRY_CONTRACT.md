@@ -543,8 +543,10 @@ only) and the background classifier's verdict, `flagged` \| `no_flag` \|
 `no_answer`, or `null` when it did not run), the result that caused this row (`turn`, `tool`,
 `source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
 turn lease that was retired and the one minted in its place, or `null` when
-the turn was already within the cap (ExecuteLocal or narrower, no egress). A
-narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+the turn was already within the cap (ExecuteLocal or narrower, no egress).
+The retire keeps a lease of the turn that froze an export, as the turn's end
+does (§3.16): `narrowed.kept` names those, and is absent when nothing was
+kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
 whose `axis.approval.pending` row carries the same taint summary.
 
 An approver who approves a held turn with `clear_taint` (`gas-approve approve

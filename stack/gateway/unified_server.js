@@ -505,8 +505,9 @@ export function createUnifiedGateway({
     return revoked;
   }
 
-  // A turn's lease ends with the turn, with everything under it, except a lease
-  // that froze an export and the leases between it and the turn's (retireTurnCone):
+  // A turn's lease ends with the turn, or with its narrowing for taint, with
+  // everything under it, except a lease that froze an export and the leases
+  // between it and the turn's (retireTurnCone):
   // the push, in a later turn, is granted only while its writer and the writer's
   // ancestors are ACTIVE (walkForPublish). The kept leases' commands still end
   // with the turn, and no call can claim one after it.
@@ -882,14 +883,16 @@ export function createUnifiedGateway({
       egress: identity.lineage.egress ?? [],
     };
     if (!cls || !exceedsTaintCap(from)) return null;
-    retire(identity.turnLeaseId);
+    // Narrowing takes authority away; an export the turn already froze stays pushable.
+    const { kept } = retireTurnLease(identity.turnLeaseId);
+    const keptFor = kept.length ? { kept } : {};
     seeder.retired(identity.turnLeaseId);
     identity.turnLeaseId = null;
     const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null, catalog: gatewayCatalog });
-    if (!r.minted) return { from, to: null };
+    if (!r.minted) return { from, to: null, ...keptFor };
     identity.turnLeaseId = r.lease.lease_id;
     if (cls.decisions) admitTurnCatalog(cls, cls.decisions, r);
-    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true } };
+    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true }, ...keptFor };
   }
 
   // A tool result that taints (inference_plane/ingress_screen.js), before the
