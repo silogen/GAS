@@ -48,8 +48,8 @@ use nix::{
 };
 use sandbox_protocol::{
     paths::{is_refused_file, is_refused_path},
-    ViewApplyEntry, ViewApplyReport, ViewChange, ViewConflict, ViewCopyReport, ViewFile, ViewFillReport, ViewIrregular,
-    ViewScanReport,
+    ViewApplyEntry, ViewApplyReport, ViewBytes, ViewChange, ViewConflict, ViewCopyReport, ViewFile, ViewFillReport,
+    ViewIrregular, ViewLeaseFile, ViewScanReport,
 };
 
 use crate::{pack::file_from_fd, RunnerError, ToolUser};
@@ -1050,6 +1050,82 @@ pub(crate) fn finish_apply(
     })
 }
 
+/// All the bytes one read hands over, before base64.
+const MAX_READ: u64 = 32 * 1024 * 1024;
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= chunk.len() { char::from(ALPHABET[(n >> shift) as usize & 63]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// For paths scan `scan_id` (the last) saw change: the bytes it kept, and
+/// the lease's file now, which the gateway checks an Edit against while its
+/// hash is the scan's `before` (otherwise a call changed it: a conflict).
+pub(crate) fn read_for_commit(
+    lease_name: &str,
+    lease_root: &Path,
+    state: &ViewState,
+    scan_id: u64,
+    paths: &[String],
+) -> Result<Vec<ViewBytes>, RunnerError> {
+    match &state.lease {
+        Some(filled) if filled == lease_name => {}
+        Some(filled) => return Err(RunnerError::Rejected(format!("view: it holds lease {filled}, not {lease_name}"))),
+        None => return Err(RunnerError::Rejected("view: it has not been filled".into())),
+    }
+    let last = state
+        .last
+        .as_ref()
+        .filter(|last| last.id == scan_id)
+        .ok_or_else(|| RunnerError::Rejected(format!("view: scan {scan_id} is not the last scan")))?;
+    let lease = open_root(lease_root)?;
+    let mut total = 0_u64;
+    let mut count = |n: usize| -> Result<(), RunnerError> {
+        total += n as u64;
+        if total > MAX_READ {
+            return Err(RunnerError::Rejected(format!("view: the files exceed {MAX_READ} bytes")));
+        }
+        Ok(())
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        if !last.changes.contains_key(path) {
+            return Err(RunnerError::InvalidRequest(format!("view: {path} did not change in scan {scan_id}")));
+        }
+        let after = match last.kept.get(path) {
+            Some(bytes) => {
+                count(bytes.len())?;
+                Some(base64(bytes))
+            }
+            None => None,
+        };
+        let lease_file = match open_regular(&lease, Path::new(path), true) {
+            Ok(Ok((mut file, meta))) => {
+                if meta.len() > MAX_KEPT_FILE {
+                    return Err(RunnerError::Rejected(format!("view: the lease's {path} is larger than {MAX_KEPT_FILE} bytes")));
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(|error| io_error("read", Path::new(path), error))?;
+                count(bytes.len())?;
+                Some(ViewLeaseFile { hash: hex(&blake3::hash(&bytes)), bytes: Some(base64(&bytes)) })
+            }
+            Ok(Err(kind)) => Some(ViewLeaseFile { hash: kind.to_owned(), bytes: None }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => Some(ViewLeaseFile { hash: "not a directory".into(), bytes: None }),
+            Err(error) => return Err(io_error("read", Path::new(path), error)),
+        };
+        files.push(ViewBytes { path: path.clone(), after, lease: lease_file });
+    }
+    Ok(files)
+}
+
 /// The view's file at `path` gone, as the lease has none there.
 fn remove_from_view(view: &File, path: &str, state: &mut ViewState) -> Result<(), RunnerError> {
     let (parent, name) = split(Path::new(path));
@@ -1455,6 +1531,27 @@ mod tests {
         assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, &[good.clone(), good.clone()], &[])).contains("twice"));
         assert!(rejected(plan_apply("L1", &lease, &state, second.scan_id, one, &["which.txt".into()])).contains("twice"));
         assert!(plan_apply("L1", &lease, &state, second.scan_id, one, &[]).is_ok());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_read_hands_over_what_the_scan_kept_and_the_lease_s_file_now() {
+        assert_eq!([base64(b""), base64(b"f"), base64(b"fo"), base64(b"foo"), base64(b"foob")], ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+        let (root, lease, view) = scratch("read");
+        let mut state = ViewState::default();
+        fill("L1", &lease, &view, None, &mut state).unwrap();
+        fs::write(view.join("which.txt"), "edited\n").unwrap();
+        fs::write(view.join("src/new.py"), "x\n").unwrap();
+        fs::remove_file(view.join("run.sh")).unwrap();
+        let scanned = scan(&view, &mut state).unwrap();
+        let paths: Vec<String> = ["which.txt", "src/new.py", "run.sh"].map(String::from).to_vec();
+        let read = read_for_commit("L1", &lease, &state, scanned.scan_id, &paths).unwrap();
+        assert_eq!(read[0].after.as_deref(), Some(base64(b"edited\n").as_str()));
+        assert_eq!(read[0].lease, Some(ViewLeaseFile { hash: hex(&blake3::hash(b"L1\n")), bytes: Some(base64(b"L1\n")) }), "the lease's file, as the view was filled with it");
+        assert_eq!((read[1].after.as_deref(), read[1].lease.as_ref()), (Some(base64(b"x\n").as_str()), None), "a file the lease does not have");
+        assert_eq!(read[2].after, None, "a delete keeps no bytes");
+        assert!(read_for_commit("L1", &lease, &state, scanned.scan_id, &["src/main.py".into()]).is_err(), "only what the scan saw change");
+        assert!(read_for_commit("L1", &lease, &state, scanned.scan_id + 1, &paths).is_err());
         fs::remove_dir_all(&root).ok();
     }
 

@@ -267,6 +267,15 @@ pub async fn dispatch(helper: &Helper, caller: u32, request: ControlRequest) -> 
             .view_copy_back(caller, &sandbox_id, &lease)
             .await
             .map(|copy| ControlResult::ViewCopiedBack { copy }),
+        ControlOperation::ViewRead {
+            sandbox_id,
+            lease,
+            scan_id,
+            paths,
+        } => helper
+            .view_read(caller, &sandbox_id, &lease, scan_id, paths)
+            .await
+            .map(|files| ControlResult::ViewBytesRead { files }),
         ControlOperation::ViewApply {
             sandbox_id,
             lease,

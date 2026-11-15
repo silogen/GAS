@@ -221,6 +221,39 @@ pub enum RunnerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<String>,
     },
+    /// What a commit is checked against, for paths scan `scan_id` (the last)
+    /// saw change: the bytes it kept, and `lease`'s file now, the one an
+    /// Edit was based on while its hash is the scan's `before`.
+    ViewRead {
+        version: u16,
+        request_id: String,
+        lease: String,
+        scan_id: u64,
+        paths: Vec<String>,
+    },
+}
+
+/// A changed path's bytes for the commit's check, base64.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewBytes {
+    pub path: String,
+    /// What the scan kept; none for a delete, or a file too large to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The lease's file now; none if the lease has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<ViewLeaseFile>,
+}
+
+/// A lease file: its hash and bytes, or, for what is no regular file, what
+/// it is in `hash` and no bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewLeaseFile {
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<String>,
 }
 
 /// One change to apply, by its path relative to the project path.
@@ -270,7 +303,8 @@ impl RunnerRequest {
             | Self::ViewFill { version, .. }
             | Self::ViewScan { version, .. }
             | Self::ViewCopyBack { version, .. }
-            | Self::ViewApply { version, .. } => *version,
+            | Self::ViewApply { version, .. }
+            | Self::ViewRead { version, .. } => *version,
         }
     }
 
@@ -285,7 +319,8 @@ impl RunnerRequest {
             | Self::ViewFill { request_id, .. }
             | Self::ViewScan { request_id, .. }
             | Self::ViewCopyBack { request_id, .. }
-            | Self::ViewApply { request_id, .. } => request_id,
+            | Self::ViewApply { request_id, .. }
+            | Self::ViewRead { request_id, .. } => request_id,
         }
     }
 }
@@ -452,6 +487,11 @@ pub enum RunnerResponse {
         request_id: String,
         apply: ViewApplyReport,
     },
+    ViewBytesRead {
+        version: u16,
+        request_id: String,
+        files: Vec<ViewBytes>,
+    },
     Error {
         version: u16,
         request_id: String,
@@ -472,6 +512,7 @@ impl RunnerResponse {
             | Self::ViewScanned { request_id, .. }
             | Self::ViewCopiedBack { request_id, .. }
             | Self::ViewApplied { request_id, .. }
+            | Self::ViewBytesRead { request_id, .. }
             | Self::Error { request_id, .. } => request_id,
         }
     }

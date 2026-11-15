@@ -200,6 +200,7 @@ test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_c
     if (op.operation === "view_scan") return ok({ kind: "view_scanned", scan });
     if (op.operation === "view_copy_back") return ok({ kind: "view_copied_back", copy });
     if (op.operation === "view_apply") return ok({ kind: "view_applied", apply: { applied: ["a.py"], conflicts: [], baseline: [], duration_ms: 1 } });
+    if (op.operation === "view_read") return ok({ kind: "view_bytes_read", files: [{ path: "a.py", after: "eA==", lease: { hash: "blake3:aa", bytes: "dw==" } }] });
     return ok({ kind: "destroyed" });
   });
   try {
@@ -224,6 +225,9 @@ test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_c
       scan_id: 2,
       entries: [{ path: "a.py", after: "blake3:aa" }, { path: "b.py", expect: "blake3:bb" }],
     });
+    const files = await sandbox.viewRead({ lease: "L1", scanId: 2, paths: ["a.py"] });
+    assert.equal(Buffer.from(files[0].after, "base64").toString(), "x");
+    assert.deepEqual(helper.requests[5].op, { operation: "view_read", sandbox_id: HANDLE.sandbox_id, lease: "L1", scan_id: 2, paths: ["a.py"] });
     await sandbox.close();
     await assert.rejects(sandbox.viewScan(), (e) => e.kind === "closed");
   } finally {

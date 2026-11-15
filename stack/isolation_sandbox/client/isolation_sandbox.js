@@ -412,6 +412,20 @@ export class SessionSandbox {
     return body.copy;
   }
 
+  /** What a commit's check reads, for paths scan `scanId` (the last) saw
+   *  change: [{ path, after?, lease?: { hash, bytes? } }], bytes base64.
+   *  `after` is what the scan kept; `lease` is the lease's file now, which
+   *  an Edit was based on while its hash is the scan's `before`. */
+  async viewRead({ lease, scanId, paths = [] } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_read", sandbox_id: this.handle.sandbox_id, lease, scan_id: scanId, paths },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.files;
+  }
+
   /** Applies to `lease`, the lease the view holds, changes scan `scanId`
    *  (the last) saw: `entries` [{ path, expect, after }], each with the hash
    *  of the lease file it was based on (null: none) and the hash the scan

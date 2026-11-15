@@ -854,6 +854,16 @@ async fn dispatch(
                 Err(error) => error_response(request_id, &error),
             })
         }
+        RunnerRequest::ViewRead { lease, scan_id, paths, .. } => {
+            let read = match lease_dir(config, &lease) {
+                Ok(root) => on_the_view(config, view_state, move |state| view::read_for_commit(&lease, &root, state, scan_id, &paths)).await,
+                Err(error) => Err(error),
+            };
+            Reply::Frame(match read {
+                Ok(files) => RunnerResponse::ViewBytesRead { version: RUNNER_PROTOCOL_VERSION, request_id, files },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
         RunnerRequest::ViewApply { lease, scan_id, entries, baseline, policy, .. } => {
             let applied = view_apply(config, view_state, lease, scan_id, entries, baseline, policy).await;
             Reply::Frame(match applied {

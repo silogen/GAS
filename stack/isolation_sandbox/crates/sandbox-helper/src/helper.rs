@@ -471,6 +471,31 @@ impl Helper {
         .await
     }
 
+    /// The bytes a commit is checked against, for paths scan `scan_id` saw.
+    pub async fn view_read(
+        &self,
+        caller: u32,
+        sandbox_id: &str,
+        lease: &str,
+        scan_id: u64,
+        paths: Vec<String>,
+    ) -> Result<Vec<sandbox_protocol::ViewBytes>, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewRead {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+            scan_id,
+            paths,
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewBytesRead { files, .. } => Some(files),
+            _ => None,
+        })
+        .await
+    }
+
     /// Applies to the lease directory `lease` what scan `scan_id` saw.
     #[allow(clippy::too_many_arguments)]
     pub async fn view_apply(

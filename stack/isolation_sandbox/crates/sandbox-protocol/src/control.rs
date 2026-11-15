@@ -199,6 +199,13 @@ pub enum ControlOperation {
         sandbox_id: String,
         lease: String,
     },
+    /// The bytes a commit is checked against. See `RunnerRequest::ViewRead`.
+    ViewRead {
+        sandbox_id: String,
+        lease: String,
+        scan_id: u64,
+        paths: Vec<String>,
+    },
     /// Apply what scan `scan_id` saw to `lease`. See `RunnerRequest::ViewApply`.
     ViewApply {
         sandbox_id: String,
@@ -318,6 +325,7 @@ pub enum ControlResult {
     ViewScanned { scan: crate::ViewScanReport },
     ViewCopiedBack { copy: crate::ViewCopyReport },
     ViewApplied { apply: crate::ViewApplyReport },
+    ViewBytesRead { files: Vec<crate::ViewBytes> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
