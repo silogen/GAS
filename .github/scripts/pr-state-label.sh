@@ -44,11 +44,12 @@ query($owner: String!, $name: String!, $number: Int!) {
       isDraft
       mergeable
       reviewDecision
+      latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
       labels(first: 100) { nodes { name } }
       commits(last: 1) { nodes { commit { statusCheckRollup {
         contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { name databaseId conclusion status checkSuite { workflowRun { workflow { name } } } }
+          ... on CheckRun { name databaseId conclusion status checkSuite { app { databaseId } workflowRun { workflow { databaseId name } } } }
           ... on StatusContext { context state }
         } }
       } } } }
@@ -62,14 +63,21 @@ query($owner: String!, $name: String!, $number: Int!) {
 # The rollup keeps every run of a check on the head commit: a run cancelled
 # because a newer one started (CI's cancel-in-progress) or re-run stays there
 # beside the run that replaced it. Only the newest run of each check counts,
-# as in GitHub's checks tab, or one cancelled run would keep pr/blocked on a
-# pull request until its next push.
+# as `gh pr checks` lists them, or one cancelled run would keep pr/blocked on
+# a pull request until its next push. A check is its app, its workflow's id
+# and its name: workflow names need not be unique, and another app may
+# publish a check of the same name.
+#
+# `main`'s ruleset asks for an approval through required reviewers, not a
+# review count, and for such a branch GitHub leaves reviewDecision null unless
+# changes are requested. The latest reviews of writers stand in for it then.
 REDUCE='
   def checks:
     [ (.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [])[]
       | select((.checkSuite.workflowRun.workflow.name // "") != $self) ]
     | group_by(if .__typename == "CheckRun"
-               then ["check", .checkSuite.workflowRun.workflow.name // "", .name]
+               then ["check", .checkSuite.app.databaseId // 0,
+                     .checkSuite.workflowRun.workflow.databaseId // 0, .name]
                else ["status", .context] end)
     | map(max_by(.databaseId // 0))
     | if length == 0 then "NONE"
@@ -79,9 +87,14 @@ REDUCE='
       elif any(.[]; (.__typename == "CheckRun" and .status != "COMPLETED")
                     or ((.state // "") | IN("PENDING", "EXPECTED"))) then "PENDING"
       else "SUCCESS" end;
+  def review:
+    .reviewDecision // ([.latestOpinionatedReviews.nodes[]?.state] as $s
+      | if any($s[]; . == "CHANGES_REQUESTED") then "CHANGES_REQUESTED"
+        elif any($s[]; . == "APPROVED") then "APPROVED"
+        else "NONE" end);
   [ (if .isDraft then "draft" else "ready" end),
     .mergeable,
-    (.reviewDecision // "NONE"),
+    review,
     checks,
     ([.labels.nodes[].name | select(startswith("pr/"))] | join(",")) ]
   | @tsv'
