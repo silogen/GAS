@@ -261,7 +261,9 @@ with the whole unit suite (1,745 tests) and the Rust tests passing:
   tool's output, which the client trims, and compared it with the exact
   content. The commit, the divergence and the conflict were as expected in
   each (the runner's report shows the conflict and nothing applied). The
-  test now reads the lease's file exactly.
+  first fix, `base64 -w0`, failed the same way: with no newline, AXIS's last
+  log line joined the base64 line, and the client drops every line AXIS logs
+  on. The test now reads the file as wrapped base64 lines.
 
 ## Check 0: rewind is reachable under the governed launch
 

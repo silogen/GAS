@@ -60,10 +60,12 @@ const probe = async (...probeArgs) => {
 };
 /** What Claude Code's native call would leave in the view. */
 const put = (name, text) => probe("puthex", `${P}/${name}`, Buffer.from(text).toString("hex"));
-/** The lease's file, exactly (a tool's output is trimmed): "" when there is none. */
+/** The lease's file, exactly: "" when there is none. A tool's output is
+ *  trimmed, and a line AXIS logs on is dropped, so the bytes come as base64
+ *  lines that each end before AXIS's last line does. */
 const lease = async (name) => {
-  const r = await sandbox.exec({ command: `test -f ${name} && base64 -w0 ${name}`, cwd: "L1", timeoutMs: 20_000 });
-  return r.code === 0 ? Buffer.from(r.stdout.trim(), "base64").toString("utf8") : "";
+  const r = await sandbox.exec({ command: `test -f ${name} && base64 ${name}`, cwd: "L1", timeoutMs: 20_000 });
+  return r.code === 0 ? Buffer.from(r.stdout.replace(/\s+/g, ""), "base64").toString("utf8") : "";
 };
 const edit = (id, file, old_string, new_string, extra = {}) => ({ id, tool: "Edit", path: file, input: { file_path: `${P}/${file}`, old_string, new_string, ...extra }, status: "done" });
 const write = (id, file, content, status = "done") => ({ id, tool: "Write", path: file, input: { file_path: `${P}/${file}`, content }, status });
