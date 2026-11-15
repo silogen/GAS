@@ -34,12 +34,22 @@
 //                         the work is the caller's (principal_mismatch otherwise,
 //                         recorded). A start that bound none may be asked again
 //                         with either; a session that has its work answers 409
-//                         session_has_work, unless resume names that work.
+//                         session_has_work, unless resume names that work. Once
+//                         that work is no longer active (an approver's stop, a
+//                         revoke, its expiry or its completion), the answer has
+//                         `work_ended` { lease_id, state, stopped? }: the
+//                         session takes no other work.
 //   GET  /session         the session's state, and `you`: the uid the kernel
 //                         names for the caller and its account. Once started,
 //                         only the uid that started it sees the state; any
 //                         other caller gets { started: true, you }. Changes
 //                         nothing.
+//   GET  /session/work    the caller's own work this session could resume, as
+//                         a start would offer it, the last active first:
+//                         { you, work: [{ lease_id, started_at, last_active,
+//                         expires_at, this_session }] }. Refused as a start
+//                         would be, not recorded; 503 work_unavailable without
+//                         a ledger. Changes nothing.
 //   POST /session/terminal?rows=R&cols=C, Upgrade: gas-terminal
 //                         the session's harness's terminal, for the uid that
 //                         started the session: the gateway checks the attach
@@ -132,12 +142,13 @@ export function holdLine(held) {
 
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
- * newWork for new work or resume for a lease to resume) or GET /session.
+ * newWork for new work or resume for a lease to resume), GET /session/work
+ * (work: true) or GET /session.
  * Resolves { status, body }; rejects when the door cannot be reached or does
  * not answer within timeoutMs (a start waits for the session to start, the
  * session microVM's boot included).
  */
-export function askSessionDoor(path, { start = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
+export function askSessionDoor(path, { start = false, work = false, newWork = false, resume = null, timeoutMs = 120_000 } = {}) {
   const fields = { ...(newWork ? { new_work: true } : {}), ...(resume ? { resume } : {}) };
   const ask = start && Object.keys(fields).length ? JSON.stringify(fields) : "";
   return new Promise((resolve, reject) => {
@@ -147,7 +158,7 @@ export function askSessionDoor(path, { start = false, newWork = false, resume = 
         // One connection per ask: a pooled one outlives a gateway restarted at the same path.
         agent: false,
         method: start ? "POST" : "GET",
-        path: start ? "/session/start" : "/session",
+        path: start ? "/session/start" : work ? "/session/work" : "/session",
         ...(ask ? { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(ask) } } : {}),
       },
       (res) => {
@@ -394,6 +405,10 @@ export function sessionDoorFromEnv(env = process.env) {
  *   signinRequired?: () => { server: string, command: string }[],
  *   hold?: () => object|null, // the current turn's hold, for `held`
  *   classification?: () => string|null, // a timed-out classification, for `classification`
+ *   // The work `who` could resume (tool_plane/broker.js listResumableWork), or null without a ledger.
+ *   listWork?: (who: { uid: number, user: string }) => { lease_id: string, started_at?: number|null, last_active?: number|null, expires_at?: number|null }[]|null,
+ *   // The bound work-root's lease, once it is no longer active; null while it is.
+ *   workEnded?: () => { lease_id: string, state: string, stopped?: object }|null,
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -413,6 +428,8 @@ export function createSessionDoor({
   signinRequired = () => [],
   hold = () => null,
   classification = () => null,
+  listWork = () => null,
+  workEnded = () => null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -442,6 +459,7 @@ export function createSessionDoor({
     const signin = signinRequired();
     const held = hold();
     const note = classification();
+    const ended = identity.lineageBound ? workEnded() : null;
     return {
       session: identity.session,
       user: identity.user,
@@ -450,10 +468,24 @@ export function createSessionDoor({
       lease_id: identity.lineageBound ? identity.lineage.lease_id : null,
       campaign_id: identity.lineageBound ? identity.lineage.campaign_id ?? null : null,
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
+      ...(ended ? { work_ended: ended } : {}),
       ...(signin.length ? { signin_required: signin } : {}),
       ...(held ? { held } : {}),
       ...(note ? { classification: note } : {}),
     };
+  }
+
+  function workView(peer, account) {
+    const listed = listWork({ uid: peer.uid, user: account.name });
+    if (!Array.isArray(listed)) return null;
+    const mine = startedBy?.uid === peer.uid && identity.lineageBound ? identity.lineage.campaign_id || identity.lineage.lease_id : null;
+    return listed.map((w) => ({
+      lease_id: w.lease_id,
+      started_at: w.started_at ?? null,
+      last_active: w.last_active ?? null,
+      expires_at: w.expires_at ?? null,
+      this_session: mine !== null && (w.lease_id === mine || w.campaign_id === mine),
+    }));
   }
 
   function refusalFor(peer, account) {
@@ -556,10 +588,18 @@ export function createSessionDoor({
     };
     const url = (req.url || "").split("?")[0];
     if (PROJECT_ROUTES[url]) return handleProject(req, res, url, reply);
-    if (url !== "/session" && url !== "/session/start") return reply(404, { error: "not_found" });
+    if (url !== "/session" && url !== "/session/start" && url !== "/session/work") return reply(404, { error: "not_found" });
     const body = await readBody(req);
     const peer = peerOf(req.socket);
     const account = peer && Number.isInteger(peer.uid) && peer.uid >= 0 ? lookupAccount(peer.uid) : null;
+    if (url === "/session/work") {
+      if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
+      const why = refusalFor(peer, account);
+      if (why) return reply(403, { error: why });
+      const work = workView(peer, account);
+      if (!work) return reply(503, { error: "work_unavailable" });
+      return reply(200, { you: { uid: peer.uid, user: account.name }, work });
+    }
     if (url === "/session") {
       if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
       const you = { uid: peer?.uid ?? null, user: account?.name ?? null };

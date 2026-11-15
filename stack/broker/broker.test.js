@@ -31,6 +31,7 @@ import {
   consumePublishGrant,
   detachTerminal,
   freezePublishExport,
+  listResumableWork,
   retireLeaseCone,
 } from "../gateway/tool_plane/broker.js";
 import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
@@ -166,6 +167,37 @@ test("through the broker process, that root resumes only for its uid, whoever's 
   const refusals = db.prepare("SELECT data FROM events WHERE event = 'axis.lineage.principal_mismatch' ORDER BY id").all().map((r) => JSON.parse(r.data));
   assert.deepEqual(refusals.map((r) => r.acting_uid), [2002, 990]);
   assert.deepEqual(refusals[0].owner, { user: "dev", uid: 1001, source: "kernel" });
+  db.close();
+});
+
+test("through the broker process, a kernel-named user's resumable work is listed for that uid alone, and the list records nothing", { skip: process.platform === "win32" }, async (t) => {
+  const b = await startBroker(t);
+  const sink = b.ledger();
+  const startAs = (session, uid, user, env = {}) => {
+    const id = identityFor(session);
+    id.bindKernelUser({ uid, user });
+    assert.equal(commitLineageStart(sink, { identity: id, env }).ok, true, session);
+    return id.lineage.lease_id;
+  };
+  const first = startAs("s-one", 1001, "dev");
+  const second = startAs("s-two", 1001, "dev", { AXIS_NEW_WORK: "1" });
+  const theirs = startAs("s-theirs", 2002, "other");
+  const asking = (uid, user) => ({ session: "s-list", user, userSource: "kernel", uid, tenant: "t1", lineageBound: false, lineage: {} });
+  const db = b.db();
+  const offers = () => db.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.lineage.resume_offer'").get().n;
+  const before = offers();
+
+  const listed = listResumableWork(sink, { identity: asking(1001, "dev") });
+  assert.deepEqual(listed.map((w) => w.lease_id).sort(), [first, second].sort());
+  for (const w of listed) {
+    assert.ok(Number.isFinite(w.started_at) && w.last_active >= w.started_at && w.expires_at > w.last_active, JSON.stringify(w));
+  }
+  assert.ok(listed[0].last_active >= listed[1].last_active, "the last active first");
+  assert.deepEqual(listResumableWork(sink, { identity: asking(2002, "dev") }), [], "another uid of the same name");
+  assert.deepEqual(listResumableWork(sink, { identity: asking(2002, "other") }).map((w) => w.lease_id), [theirs]);
+  retireLeaseCone(sink, first);
+  assert.deepEqual(listResumableWork(sink, { identity: asking(1001, "dev") }).map((w) => w.lease_id), [second], "revoked work is not offered");
+  assert.equal(offers(), before, "listing offers nothing, and binds nothing");
   db.close();
 });
 

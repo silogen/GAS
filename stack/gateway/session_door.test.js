@@ -8,13 +8,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { connect as connectSocket, createServer as createNetServer } from "node:net";
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import { askSessionDoor, createSessionDoor, holdLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
@@ -45,7 +46,7 @@ function fakeKernel() {
   return { set: (peer) => { next = peer; }, readPeer: () => next };
 }
 
-async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, hold = undefined } = {}) {
+async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal = null, signinRequired = undefined, hold = undefined, listWork = undefined, workEnded = undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "session-door-"));
   const kernel = fakeKernel();
   const identity = new SessionIdentity({ AXIS_SESSION: "s-door", ...env });
@@ -68,6 +69,8 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
     env,
     ...(signinRequired ? { signinRequired } : {}),
     ...(hold ? { hold } : {}),
+    ...(listWork ? { listWork } : {}),
+    ...(workEnded ? { workEnded } : {}),
   });
   await door.listen();
   try {
@@ -75,6 +78,7 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
       door, identity, kernel, refused, asks,
       starts: () => starts,
       ask: (start, newWork = false, resume = null) => askSessionDoor(door.path, { start, newWork, resume }),
+      askWork: () => askSessionDoor(door.path, { work: true }),
     });
   } finally {
     await door.close();
@@ -453,6 +457,82 @@ test("new work is the start's own ask: a start that bound no work names the live
     assert.deepEqual(door.firstAsk(), { newWork: true, resume: null }, "the start that binds the session can ask for it");
     assert.deepEqual(asks, [{ newWork: true, resume: null, first: true }]);
   }, { onStart });
+});
+
+test("the caller's own work to resume is listed as a start would offer it, this session's marked; refused as a start would be, recorded nowhere; 503 without a ledger", async () => {
+  const asked = [];
+  const listWork = (who) => {
+    asked.push(who);
+    return [
+      { lease_id: "R-new", campaign_id: "R-new", started_at: 20, last_active: 50, expires_at: 650, updated_at: 650 },
+      { lease_id: "R-old", campaign_id: "R-old", started_at: 10, last_active: 30 },
+    ];
+  };
+  const onStart = ({ newWork }, identity) => {
+    if (newWork) identity.bindLease({ lease_id: "R-new", parent_lease_id: null, lease_epoch: 1, campaign_id: "R-new" });
+    return { ok: true, minted: newWork };
+  };
+  await withDoor(async ({ door, kernel, refused, starts, ask, askWork }) => {
+    kernel.set({ uid: 1001, pid: 12 });
+    let r = await askWork();
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, {
+      you: { uid: 1001, user: "alice" },
+      work: [
+        { lease_id: "R-new", started_at: 20, last_active: 50, expires_at: 650, this_session: false },
+        { lease_id: "R-old", started_at: 10, last_active: 30, expires_at: null, this_session: false },
+      ],
+    });
+    assert.deepEqual(asked, [{ uid: 1001, user: "alice" }]);
+    assert.equal(door.isBound(), false, "listing starts nothing");
+    assert.equal(starts(), 0);
+
+    assert.equal((await ask(true, true)).body.lease_id, "R-new");
+    r = await askWork();
+    assert.deepEqual(r.body.work.map((w) => [w.lease_id, w.this_session]), [["R-new", true], ["R-old", false]]);
+
+    for (const [peer, error] of [
+      [{ uid: 1002, pid: 13 }, "session_belongs_to_another_user"],
+      [{ uid: 0, pid: 1 }, "peer_is_root"],
+      [null, "peer_unreadable"],
+    ]) {
+      kernel.set(peer);
+      assert.deepEqual(await askWork(), { status: 403, body: { error } });
+    }
+    assert.deepEqual(refused, [], "a refused listing is recorded nowhere");
+    assert.equal(asked.length, 2, "and lists nothing");
+  }, { onStart, listWork });
+
+  await withDoor(async ({ kernel, askWork }) => {
+    kernel.set({ uid: 1001, pid: 14 });
+    assert.deepEqual(await askWork(), { status: 503, body: { error: "work_unavailable" } });
+  });
+});
+
+test("once the session's work is no longer active, both answers say how it ended, and the start still answers", async () => {
+  let ended = null;
+  const onStart = ({ newWork }, identity) => {
+    if (newWork) identity.bindLease({ lease_id: "R-mine", parent_lease_id: null, lease_epoch: 1, campaign_id: "R-mine" });
+    return { ok: true, minted: newWork };
+  };
+  await withDoor(async ({ kernel, ask }) => {
+    kernel.set({ uid: 1001, pid: 15 });
+    let r = await ask(true, true);
+    assert.equal("work_ended" in r.body, false, "while it is active");
+    ended = { lease_id: "R-mine", state: "DRAINING", stopped: { by: "approver-1", reason: "enough", at: 99 } };
+    r = await ask(true);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.lease_id, "R-mine");
+    assert.deepEqual(r.body.work_ended, ended);
+    assert.deepEqual((await ask(false)).body.work_ended, ended);
+    kernel.set({ uid: 1002, pid: 16 });
+    assert.deepEqual((await ask(false)).body, { started: true, you: { uid: 1002, user: "bob" } }, "only to the uid that started it");
+  }, { onStart, workEnded: () => ended });
+
+  await withDoor(async ({ kernel, ask }) => {
+    kernel.set({ uid: 1001, pid: 17 });
+    assert.equal("work_ended" in (await ask(true)).body, false, "a session that bound no work has none that ended");
+  }, { workEnded: () => ({ lease_id: "R-x", state: "REVOKED" }) });
 });
 
 test("the door is the gateway's own socket: 0600, or 0660 under GATEWAY_SESSION_DOOR_GID", { skip: process.platform === "win32" }, async () => {
@@ -967,6 +1047,109 @@ test("the person resumes their own work at the door; another account's is refuse
     assert.deepEqual(refusals[0].owner, { user: "alice", uid: 1001, source: "kernel" });
   } finally {
     for (const gw of [...open]) await shut(gw).catch(() => {});
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    } catch (e) {
+      if (e?.code !== "EBUSY") throw e;
+    }
+  }
+});
+
+test("at the door the person lists their own live work, the last active first; once an approver stops the session's work, its answers say who, and the list drops it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-door-work-"));
+  const auditDb = join(dir, "audit.db");
+  const base = {
+    AUDIT_DB: auditDb,
+    GAS_POLICY_ENGINES: "none",
+    GAS_LAYOUT: "user",
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_USER: "",
+    LEMON_CLASSIFY: "off",
+    GATEWAY_MCP_TOKEN: "tok",
+  };
+  let stop = null;
+  const approvals = { request: async () => ({ approved: false }), onStop: (cb) => { stop = cb; }, close: () => {} };
+  const open = [];
+  const gateway = async (session, uid) => {
+    const kernel = fakeKernel();
+    kernel.set({ uid, gid: uid, pid: 800 + open.length });
+    const gw = createUnifiedGateway({
+      env: { ...base, AXIS_SESSION: session, GATEWAY_SESSION_DOOR: doorPath(dir) },
+      exec: okExec,
+      approvals,
+      sessionDoor: { readPeer: kernel.readPeer, lookupAccount },
+    });
+    open.push(gw);
+    await gw.door.listen();
+    return gw;
+  };
+  const shut = async (gw) => {
+    open.splice(open.indexOf(gw), 1);
+    await gw.close();
+  };
+  const cli = (...args) =>
+    new Promise((resolve) => {
+      execFile(process.execPath, [fileURLToPath(new URL("../scripts/session_door.mjs", import.meta.url)), ...args], { timeout: 30_000 }, (e, stdout, stderr) =>
+        resolve({ code: e ? e.code : 0, stdout, stderr }),
+      );
+    });
+  const offers = () => {
+    const db = new Database(auditDb, { readonly: true });
+    const n = db.prepare("SELECT COUNT(*) AS n FROM events WHERE event = 'axis.lineage.resume_offer'").get().n;
+    db.close();
+    return n;
+  };
+  try {
+    let gw = await gateway("gw-work-1", 1001);
+    const older = (await askSessionDoor(gw.door.path, { start: true, newWork: true })).body.lease_id;
+    await shut(gw);
+    gw = await gateway("gw-work-2", 1001);
+    const mine = (await askSessionDoor(gw.door.path, { start: true, newWork: true })).body.lease_id;
+    assert.ok(older && mine && older !== mine);
+    const before = offers();
+
+    let r = await askSessionDoor(gw.door.path, { work: true });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.you, { uid: 1001, user: "alice" });
+    assert.deepEqual(r.body.work.map((w) => [w.lease_id, w.this_session]), [[mine, true], [older, false]]);
+    for (const w of r.body.work) {
+      assert.ok(Number.isFinite(w.started_at) && w.last_active >= w.started_at && w.expires_at > w.last_active, JSON.stringify(w));
+    }
+    assert.equal(offers(), before, "listing offers nothing");
+    const listed = await cli("work", "--door", gw.door.path);
+    assert.equal(listed.code, 0, listed.stderr);
+    const lines = listed.stdout.trim().split("\n");
+    assert.equal(lines[0], "alice: work you can resume, the last active first:");
+    assert.match(lines[1], new RegExp(`^  ${mine}  last active \\d+ s ago  started \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d  expires in 7 days  \\(this session\\)$`));
+    assert.match(lines[2], new RegExp(`^  ${older}  last active `));
+    assert.equal(lines[3], "resume one with --resume LEASE, or start new work with --new-work");
+
+    const theirs = await gateway("gw-work-bob", 1002);
+    assert.deepEqual((await askSessionDoor(theirs.door.path, { work: true })).body, { you: { uid: 1002, user: "bob" }, work: [] });
+    await shut(theirs);
+
+    assert.equal("work_ended" in (await askSessionDoor(gw.door.path, {})).body, false, "while it is active");
+    await stop({ session: "gw-work-2", approver: "approver-1", reason: "enough" });
+    for (const ask of [{ start: true }, {}]) {
+      r = await askSessionDoor(gw.door.path, ask);
+      assert.equal(r.status, 200);
+      assert.equal(r.body.lease_id, mine);
+      const { stopped, ...ended } = r.body.work_ended ?? {};
+      assert.deepEqual(ended, { lease_id: mine, state: "DRAINING" });
+      assert.deepEqual([stopped?.by, stopped?.reason, Number.isFinite(stopped?.at)], ["approver-1", "enough", true]);
+    }
+    const again = await cli("start", "--door", gw.door.path);
+    assert.equal(again.code, 1);
+    assert.match(
+      again.stderr,
+      new RegExp(`your work ${mine} has ended: stopped by approver-1 at \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d \\(enough\\); this session takes no other work, a new session needs the gateway restarted`),
+    );
+    r = await askSessionDoor(gw.door.path, { work: true });
+    assert.deepEqual(r.body.work.map((w) => w.lease_id), [older], "stopped work is not offered");
+    assert.deepEqual(await askSessionDoor(gw.door.path, { start: true, newWork: true }), { status: 409, body: { error: "session_has_work", lease_id: mine } });
+  } finally {
+    for (const g of [...open]) await shut(g).catch(() => {});
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     } catch (e) {

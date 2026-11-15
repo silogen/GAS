@@ -178,6 +178,10 @@ export async function startBroker({
       });
       return { ok: true, result, identity: identityPatch(identity) };
     },
+    listResumableWork: ({ identity: wire }) => ({
+      ok: true,
+      result: writers.listResumableWork(sink, { identity: identityFromWire(wire) }),
+    }),
     commitRunAdmit: ({ args = {} }) => {
       if (!Number.isInteger(args.seq) || args.seq < 0) return { ok: false, error: "invalid_seq" };
       const identity = identityFromWire(args.identity);

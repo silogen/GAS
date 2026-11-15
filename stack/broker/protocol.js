@@ -21,6 +21,7 @@ export const GATEWAY_OPS = new Set([
   "turn_envelope",
   "commitLineageStart",
   "commitLineageComplete",
+  "listResumableWork",
   "commitRunAdmit",
   "commitHarnessStart",
   "terminal.attach",
