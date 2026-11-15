@@ -71,6 +71,38 @@ branch:
   1,710-test unit suite, the session bench, and the terminal e2e (T1 to T3,
   rewind step included).
 
+## Phase 1b: the view, for a harness (`f4550d5`)
+
+A helper with `"view_drive": true` attaches a fifth drive, which the guest
+finds by its label and mounts at `/work/view`. A harness started with `view`
+runs with it at `/work/project` and the leases covered. On Halo, in session
+VMs on a rootfs built from the branch, with one helper that has the drive
+and one that doesn't (`view_e2e.mjs`, 21 checks):
+
+- **Where it works:** it started at `/work/project` with `TMPDIR` `/tmp`.
+  The view was empty at first, with no lease files and no `lost+found`.
+- **The view drive:** `/work/project` was the ext4 view drive, mounted
+  `nosuid`, `nodev` and `noexec`. The harness wrote there, and what it left
+  was there at its next start, detached starts included.
+- **The leases:** `/work/session` was an empty read-only tmpfs in its
+  namespace, which it could not write. A harness without the view still got
+  EACCES there, and found `/work/project` empty and unmounted.
+- **Nothing it writes runs:** a copy of itself in the view neither mapped
+  executable nor ran.
+- **Kept apart from calls:** a tool call at the stable path saw its lease at
+  `/work/project`, not the view. Nothing the harness wrote reached the
+  lease, and the runner found `/work/project` empty for the next call.
+- **Refusals:** a cwd outside `/work/project` was refused, a missing cwd in
+  the view failed the start, and the helper without the drive refused a
+  start with the view while still starting one without it.
+- **Regressions:** all the Rust tests passed, with both namespace tests run
+  for real and the view-image test run. So did the 1,710-test unit suite,
+  the session bench and `stable_path_e2e` on both helpers, and the terminal
+  e2e (T1 to T3), whose terminal start now carries the view's hook.
+
+Not yet covered: a terminal start with the view. The hook is the same one
+the waited and detached starts install, and those passed.
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
