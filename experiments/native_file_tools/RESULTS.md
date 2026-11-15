@@ -236,7 +236,8 @@ gateway's own inference plane and verdicts to the scripted model:
   under") was cut off; the refusals themselves were right. The experiment's
   own tests ran without `--test-reporter=spec`, so their summary line was
   not the one the script looked for. The checks now read the error results
-  whole from the requests Claude Code sent.
+  whole from the requests Claude Code sent, and at `2361e9f` every check
+  passed for both versions, with the experiment's own tests (16).
 
 ## Check 0: rewind is reachable under the governed launch
 
