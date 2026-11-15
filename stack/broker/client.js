@@ -155,6 +155,12 @@ export class BrokerRemote {
     return r.result;
   }
 
+  /** A read: null when the broker did not answer, as without a ledger. */
+  listResumableWork({ identity } = {}) {
+    if (!identity) return null;
+    return this.ledger.call("listResumableWork", { identity: identityToWire(identity) })?.result ?? null;
+  }
+
   commitRunAdmit(args = {}) {
     // An M1 share copies between lease workspaces the broker cannot reach.
     if (args.shareRequest) return refusedAdmit(args, { authorityStoreOk: true, crossLeaseState: true });

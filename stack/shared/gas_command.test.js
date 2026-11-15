@@ -22,11 +22,17 @@ function gas(args, env = {}) {
 }
 
 test("gas: no command, or one it does not know, prints its usage", { skip }, () => {
-  for (const args of [[], ["start"], ["status", "extra"]]) {
+  for (const args of [[], ["start"], ["status", "extra"], ["work", "extra"]]) {
     const r = gas(args);
     assert.equal(r.code, 2, args.join(" "));
-    assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \| gas status \| gas approve/, args.join(" "));
+    assert.match(r.err, /usage: gas claude \[--new-work \| --resume LEASE\] \| gas status \| gas work \| gas approve/, args.join(" "));
   }
+});
+
+test("gas work: refused, and says why, where GAS is not installed", { skip }, () => {
+  const r = gas(["work"]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /no GAS in .*: install it with install_service_accounts\.sh/);
 });
 
 test("gas claude: only the door's own options, and only on a terminal", { skip }, () => {

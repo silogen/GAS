@@ -10,7 +10,10 @@
 #   gas claude [--new-work | --resume LEASE]   start your session at the door, or get it
 #                                               again, and put this terminal on Claude Code
 #                                               in the session microVM
-#   gas status                                  the services, and your session as the door shows it
+#   gas status                                  the services, your session as the door shows it,
+#                                               and your work you can resume
+#   gas work                                    your work you can resume, the last active first:
+#                                               gas claude --resume takes one of these
 #   gas approve [list | approve ID | deny ID | stop SESSION]
 #                                               decide held turns and commands (gas-approvers)
 #
@@ -28,7 +31,7 @@ DOOR="${GATEWAY_SESSION_DOOR:-/run/gas-session/door.sock}"
 die(){ echo "[gas] $*" >&2; exit 2; }
 
 usage(){
-  echo "usage: gas claude [--new-work | --resume LEASE] | gas status | gas approve [list | approve ID | deny ID | stop SESSION]" >&2
+  echo "usage: gas claude [--new-work | --resume LEASE] | gas status | gas work | gas approve [list | approve ID | deny ID | stop SESSION]" >&2
   exit 2
 }
 
@@ -74,7 +77,14 @@ case "$cmd" in
     if in_group gas-session && [ -S "$DOOR" ]; then
       echo "session:"
       "$NODE" "$STACK/scripts/session_door.mjs" show --door "$DOOR" || true
+      echo "work:"
+      "$NODE" "$STACK/scripts/session_door.mjs" work --door "$DOOR" 2>&1 | sed 's/^/  /' || true
     fi
+    ;;
+  work)
+    [ $# -eq 0 ] || usage
+    door_ready
+    exec "$NODE" "$STACK/scripts/session_door.mjs" work --door "$DOOR"
     ;;
   approve)
     APPROVER_ADMIN_SOCKET="${APPROVER_ADMIN_SOCKET:-/run/gas-approver/admin.sock}"

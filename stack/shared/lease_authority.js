@@ -866,15 +866,17 @@ export class LeaseAuthority {
   }
 
   /**
-   * Resumable roots for this identity in this ledger. Unstamped legacy roots
-   * are omitted when `user` is set (wallet can still name them).
+   * Resumable roots for this identity in this ledger, the last active first.
+   * Unstamped legacy roots are omitted when `user` is set (wallet can still
+   * name them). A root's expiry slides a TTL past its last use, so that use is
+   * the expiry less the TTL.
    */
   listResumableRoots({ user, tenant, workspace } = {}) {
     const rows = this.#db
-      .prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL")
+      .prepare("SELECT lease_id, created_at FROM leases WHERE parent_lease_id IS NULL")
       .all();
     const out = [];
-    for (const { lease_id } of rows) {
+    for (const { lease_id, created_at } of rows) {
       const read = this.#read(lease_id);
       if (read.err) continue;
       const row = this.#expireIfDue(read.row);
@@ -890,13 +892,18 @@ export class LeaseAuthority {
           continue;
         }
       }
+      const started = Number.isFinite(created_at) ? created_at : null;
+      const expires = Number.isFinite(row.expiry) ? row.expiry : null;
       out.push({
         lease_id: row.lease_id,
         campaign_id: row.campaign_id,
         updated_at: row.expiry ?? 0,
+        started_at: started,
+        last_active: expires === null ? started : Math.max(expires - this.#ttlSec, started ?? -Infinity),
+        expires_at: expires,
       });
     }
-    return out;
+    return out.sort((a, b) => (b.last_active ?? 0) - (a.last_active ?? 0));
   }
 
   #refuseNonActive(row) {

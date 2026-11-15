@@ -560,6 +560,11 @@ EOF
     else
       fail "T3: an attach after the revoke: exit $rc: $(tail -2 <<<"$again")"
     fi
+    if grep -qF "your work $ROOT has ended: revoked" <<<"$again"; then
+      pass "T3: and the start says the session's work has ended, revoked"
+    else
+      fail "T3: the start after the revoke did not say the work ended: $(head -2 <<<"$again")"
+    fi
     if python3 - "$T3_DB" <<'EOF'
 import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])

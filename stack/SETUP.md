@@ -582,10 +582,13 @@ it.
 Resume is explicit, and `gateway.env` cannot ask for new work (`AXIS_NEW_WORK`
 is refused there as standing configuration). So while the ledger holds live
 work of yours, a start binds none: the door's answer names that work
-(`unbound`) and the session runs nothing. Start new work from the door, or
-resume one of the roots it named:
+(`unbound`) and the session runs nothing. `gas work` lists it, the last
+active first, with when each piece started, was last active and expires
+(`gas status` shows the same list). Start new work from the door, or resume
+one of the roots it named:
 
 ```bash
+gas work
 gas claude --new-work
 gas claude --resume <root>
 ```
@@ -643,6 +646,10 @@ each transfer (counts and a digest, never content); after each pull that
 changed something or found a new conflict, the client reports what landed,
 recorded as `axis.project_landed` (counts and digests, marked as the client's
 report).
+
+Once the session's work is stopped (`gas approve stop SESSION`), revoked or expired,
+`gas claude` says so, and by whom for a stop. That gateway takes no other
+work: restart it (`sudo systemctl restart gas-gateway`) for a new session.
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

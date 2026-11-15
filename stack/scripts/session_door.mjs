@@ -9,6 +9,7 @@
 //
 //   node scripts/session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH]   start it, or get it again
 //   node scripts/session_door.mjs show  [--door PATH]                                                  the session, and who the kernel says you are
+//   node scripts/session_door.mjs work  [--door PATH]                                                  your work you can resume
 //   node scripts/session_door.mjs status [--door PATH]                                                 whether the current turn is held for an approver, in one line
 //   node scripts/session_door.mjs watch [--door PATH] [--interval S]                                   that line, each time it changes, until the door goes away
 //   node scripts/session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]          the agent's edits into DIR
@@ -30,7 +31,10 @@
 // listed (gateway/project_client.js).
 //
 // show prints the session's state only to the account that started it; anyone
-// else learns only that it started.
+// else learns only that it started. work lists only your own work, the last
+// active first, as a start would offer it. A start that finds live work of
+// yours and was not told which lists it the same way; one whose work has
+// ended (an approver's stop, a revoke, its expiry) says so.
 // --new-work starts new work even beside live work of yours in the ledger
 // (AXIS_NEW_WORK, for this start). --resume resumes that work, if it is yours
 // (AXIS_LEASE_ID, for this start). --interactive then puts this terminal on
@@ -75,7 +79,7 @@ const isDir = (p) => {
 };
 const quiet = rest.includes("--quiet");
 if (
-  !["start", "show", "status", "watch", "project"].includes(cmd) ||
+  !["start", "show", "work", "status", "watch", "project"].includes(cmd) ||
   !door ||
   ((newWork || resume !== null || interactive) && cmd !== "start") ||
   (quiet && !interactive) ||
@@ -88,7 +92,7 @@ if (
   (every !== null && !(Number(every) >= 100))
 ) {
   console.error(
-    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH] | show [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
+    "usage: node session_door.mjs start [--new-work | --resume LEASE] [--project DIR] [--interactive [--quiet]] [--door PATH] | show [--door PATH] | work [--door PATH] | status [--door PATH] | watch [--door PATH] [--interval S]\n" +
       "       node session_door.mjs project pull|watch --project DIR [--every MS] [--door PATH]  (or set GATEWAY_SESSION_DOOR)",
   );
   process.exit(2);
@@ -176,6 +180,7 @@ if (cmd === "watch") {
   }
 }
 
+const ENDED = "the work's lease is no longer active (stopped, revoked, expired or completed)";
 // What the person can do about a terminal the door refuses.
 const TERMINAL_NEXT = {
   no_terminal:
@@ -183,7 +188,78 @@ const TERMINAL_NEXT = {
   terminal_in_use: "another terminal is attached to it; its detach key there (Ctrl-], or GAS_DETACH_KEY's) detaches it",
   terminal_unavailable: "the sandbox helper has no terminal for it, as when the harness has exited (journalctl -u gas-gateway)",
   session_has_no_work: "start it with --new-work, or --resume LEASE",
+  lease_not_active: ENDED,
+  parent_not_active: ENDED,
 };
+// Why a start that presented a lease bound none.
+const RESUME_REFUSED = {
+  not_active: "that work is no longer active: it was stopped or revoked",
+  lease_expired: "that work has expired",
+  lease_completed: "that work is completed",
+  lease_completing: "that work is completing",
+  not_found: "this gateway's ledger has no such work",
+};
+
+const two = (n) => String(n).padStart(2, "0");
+const at = (t) => {
+  const d = new Date(t * 1000);
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+const span = (s) => (s < 90 ? `${Math.max(Math.round(s), 0)} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 129_600 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86_400)} days`);
+const now = () => Date.now() / 1000;
+
+/** One line per piece of work, the last active first. */
+function workLines(work) {
+  return work.map((w) => {
+    const parts = [w.lease_id];
+    if (Number.isFinite(w.last_active)) parts.push(`last active ${span(now() - w.last_active)} ago`);
+    if (Number.isFinite(w.started_at)) parts.push(`started ${at(w.started_at)}`);
+    if (Number.isFinite(w.expires_at)) parts.push(`expires in ${span(w.expires_at - now())}`);
+    if (w.this_session) parts.push("(this session)");
+    return `  ${parts.join("  ")}`;
+  });
+}
+
+/** Your work, as the door lists it; null when it does not. */
+async function listWork() {
+  try {
+    const r = await askSessionDoor(door, { work: true, timeoutMs: 15_000 });
+    return r.status === 200 && Array.isArray(r.body?.work) ? r.body.work : null;
+  } catch {
+    return null;
+  }
+}
+
+function endedLine(ended) {
+  const s = ended.stopped;
+  const how = s
+    ? `stopped${s.by ? ` by ${s.by}` : ""}${Number.isFinite(s.at) ? ` at ${at(s.at)}` : ""}${s.reason ? ` (${s.reason})` : ""}`
+    : { REVOKED: "revoked", DRAINING: "revoked", EXPIRED: "expired", COMPLETED: "completed", COMPLETING: "completing" }[ended.state] ?? ended.state;
+  return `[session-door] your work ${ended.lease_id} has ended: ${how}; this session takes no other work, a new session needs the gateway restarted`;
+}
+
+if (cmd === "work") {
+  let answer;
+  try {
+    answer = await askSessionDoor(door, { work: true });
+  } catch (e) {
+    console.error(`[session-door] ${door}: ${e.message || e}`);
+    process.exit(2);
+  }
+  if (answer.status !== 200 || !Array.isArray(answer.body?.work)) {
+    console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}`);
+    process.exit(1);
+  }
+  const { work, you } = answer.body;
+  if (!work.length) {
+    console.log(`${you?.user ?? "you"}: no work to resume; a start begins new work`);
+  } else {
+    console.log(`${you?.user ?? "you"}: work you can resume, the last active first:`);
+    for (const line of workLines(work)) console.log(line);
+    console.log("resume one with --resume LEASE, or start new work with --new-work");
+  }
+  process.exit(0);
+}
 
 const detach = interactive ? detachKeyOrExit("[session-door]") : null;
 let answer;
@@ -209,8 +285,15 @@ if (cmd === "start" && unbound) {
       ? "; start new work with --new-work, or resume yours with --resume LEASE"
       : unbound.code === "principal_mismatch"
         ? `; ${resume ?? "that lease"} is another account's work`
-        : "";
+        : RESUME_REFUSED[unbound.code]
+          ? `; ${RESUME_REFUSED[unbound.code]}`
+          : "";
   console.error(`[session-door] the session started without work: ${unbound.code}${live}${next}`);
+  const work = await listWork();
+  if (work?.length) {
+    console.error("[session-door] your work you can resume, the last active first:");
+    for (const line of workLines(work)) console.error(line);
+  }
   process.exit(1);
 }
 if (cmd === "start" && checkout) {
@@ -235,6 +318,12 @@ if (interactive && checkout) {
   const note = (text) => appendFileSync(log, `${new Date().toISOString()} ${text}\n`);
   console.error(`[session-door] project: the agent's edits go into ${checkout} while you are attached (log ${log})`);
   watch(door, checkout, { report: (r) => note(pulled(r)), fail: (e) => note(`[session-door] project: ${e.message || e}`) });
+}
+const ended = answer.body?.work_ended;
+if (cmd === "start" && ended) {
+  console.error(endedLine(ended));
+  // The terminal is still asked for: the broker refuses it, and the door records that.
+  if (!interactive) process.exit(1);
 }
 if (interactive) {
   let attached;

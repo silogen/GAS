@@ -212,6 +212,9 @@ function discoverResumable(identity, sink) {
       lease_id: c.lease_id,
       campaign_id: c.campaign_id,
       updated_at: c.updated_at ?? 0,
+      started_at: c.started_at ?? null,
+      last_active: c.last_active ?? null,
+      expires_at: c.expires_at ?? null,
     });
   }
   const listed =
@@ -231,9 +234,23 @@ function discoverResumable(identity, sink) {
       lease_id: row.lease_id,
       campaign_id: row.campaign_id,
       updated_at: c.updated_at ?? 0,
+      started_at: null,
+      last_active: null,
+      expires_at: Number.isFinite(row.expiry) ? row.expiry : null,
     });
   }
   return out;
+}
+
+/**
+ * The work `identity` could resume, as a start would offer it, for its owner
+ * to choose from. A read: no resume offer is recorded and nothing binds.
+ * Null without a ledger.
+ */
+export function listResumableWork(sink, { identity } = {}) {
+  if (sink?.brokerRemote) return sink.brokerRemote.listResumableWork({ identity });
+  if (!sink?.ok?.() || typeof sink.leases !== "function" || !identity) return null;
+  return discoverResumable(identity, sink);
 }
 
 function emitResumeOffer(sink, identity, candidates) {
