@@ -103,6 +103,46 @@ and one that doesn't (`view_e2e.mjs`, 21 checks):
 Not yet covered: a terminal start with the view. The hook is the same one
 the waited and detached starts install, and those passed.
 
+## Phase 1c: the view's fill and scan (`ee393b4`)
+
+The runner fills the view from a lease, in place, and at a sync point hashes
+every file in it with BLAKE3 against the fill. On Halo (`view_sync_e2e.mjs`,
+`view_cost.mjs`):
+
+- **Fill:** the lease's files reached the view, without what GAS never
+  syncs, and a second fill wrote nothing. A fill reset the view in place and
+  kept `.claude/settings.local.json`. With a link the harness put where a
+  directory was, the fill wrote nothing through it and put the directory back.
+- **Scan:** every change the harness made was reported, and only those:
+  modify, create, delete, a mode-only change (same hash, executable bit
+  flipped), and a refused path marked refused. A file put back as it was was
+  no change.
+- **Irregular entries:** links, a FIFO and both names of a hard link were
+  named, never read through. A FIFO did not stall the scan, and a linked
+  directory was not walked. A hard link from the harness's home into the
+  view failed with EXDEV: the view is its own drive.
+- **Two failed checks, both the test's:** AXIS refuses a tool `ln -s` in its
+  lease (EPERM). The setup expected it to succeed, and the `&&` chain then
+  skipped the `.mcp.json` the next check looked for. So a lease holds no link
+  a tool made, and the fill's handling of one is covered by the unit tests.
+
+Cost, on 10,000 files and 200 MB in a VM of 2 vCPUs and 1 GiB (runner's own
+times, p95 of 10):
+
+| Step | Alone | Beside a harness holding 400 MiB | Target |
+|---|---|---|---|
+| Sync point, no change | 46 ms | 71 ms | 150 ms |
+| Sync point, 10 changed files | 47 ms | 211 ms | 250 ms |
+| Turn switch, the lease identical to the view | 129 ms | 913 ms | 150 ms |
+| Turn switch putting back 10 files | 116 ms | 584 ms | 150 ms |
+
+The first fill, writing all 200 MB, took 566 ms. The scan is within budget
+either way. The fill read both trees in full, 400 MB, which no longer fits
+in the guest's page cache beside the harness. Phase 1d therefore records
+each file's hash with the stat it was read under, for each lease and for the
+view, and an import records what it writes. A fill reads again only what
+changed since; a scan still reads everything.
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and

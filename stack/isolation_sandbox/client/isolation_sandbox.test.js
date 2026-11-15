@@ -191,12 +191,14 @@ test("startHarness maps to start_harness and returns pid/uid", async () => {
   }
 });
 
-test("viewFill and viewScan map to view_fill and view_scan", async () => {
+test("viewFill, viewScan and viewCopyBack map to view_fill, view_scan and view_copy_back", async () => {
   const scan = { scan_id: 2, files: 1, bytes: 3, changes: [{ path: "a.py", after: { hash: "blake3:aa", size: 3 } }], irregular: [], duration_ms: 1 };
+  const copy = { files: 1, hashed: 1, changes: [], skipped: [], duration_ms: 1 };
   const helper = await fakeHelper(({ op }) => {
     if (op.operation === "create") return ok({ kind: "created", handle: HANDLE });
-    if (op.operation === "view_fill") return ok({ kind: "view_filled", fill: { files: 1, bytes: 3, written: 1, removed: 0, skipped: [], duration_ms: 1 } });
+    if (op.operation === "view_fill") return ok({ kind: "view_filled", fill: { files: 1, bytes: 3, written: 1, removed: 0, hashed: 2, skipped: [], duration_ms: 1 } });
     if (op.operation === "view_scan") return ok({ kind: "view_scanned", scan });
+    if (op.operation === "view_copy_back") return ok({ kind: "view_copied_back", copy });
     return ok({ kind: "destroyed" });
   });
   try {
@@ -206,6 +208,8 @@ test("viewFill and viewScan map to view_fill and view_scan", async () => {
     assert.deepEqual(helper.requests[1].op, { operation: "view_fill", sandbox_id: HANDLE.sandbox_id, lease: "L1" });
     assert.deepEqual(await sandbox.viewScan(), scan);
     assert.deepEqual(helper.requests[2].op, { operation: "view_scan", sandbox_id: HANDLE.sandbox_id });
+    assert.deepEqual(await sandbox.viewCopyBack({ lease: "L1" }), copy);
+    assert.deepEqual(helper.requests[3].op, { operation: "view_copy_back", sandbox_id: HANDLE.sandbox_id, lease: "L1" });
     await sandbox.close();
     await assert.rejects(sandbox.viewScan(), (e) => e.kind === "closed");
   } finally {

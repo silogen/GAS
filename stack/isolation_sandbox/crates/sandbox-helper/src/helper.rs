@@ -21,7 +21,7 @@ use std::{
 use sandbox_protocol::{
     read_json_line, write_json_line, ControlErrorKind, CreateSpec, ExecResult, ExecSpec,
     ExportResult, HarnessResult, HarnessSpec, ImportResult, LeaseRef, RunnerHello,
-    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewFillReport, ViewScanReport,
+    RunnerRequest, RunnerResponse, SandboxHandle, TtySize, ViewCopyReport, ViewFillReport, ViewScanReport,
     GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_HARNESS_UID, GUEST_PROJECT_PATH, MAX_TTY_SIDE,
     RUNNER_PROTOCOL_VERSION,
 };
@@ -449,6 +449,23 @@ impl Helper {
         };
         self.on_the_view(&session, request, |response| match response {
             RunnerResponse::ViewFilled { fill, .. } => Some(fill),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Copies into the view what a tool call changed in the lease directory
+    /// `lease`.
+    pub async fn view_copy_back(&self, caller: u32, sandbox_id: &str, lease: &str) -> Result<ViewCopyReport, HelperError> {
+        validate_id("lease", lease)?;
+        let session = self.owned(caller, sandbox_id).await?;
+        let request = |request_id| RunnerRequest::ViewCopyBack {
+            version: RUNNER_PROTOCOL_VERSION,
+            request_id,
+            lease: lease.to_owned(),
+        };
+        self.on_the_view(&session, request, |response| match response {
+            RunnerResponse::ViewCopiedBack { copy, .. } => Some(copy),
             _ => None,
         })
         .await

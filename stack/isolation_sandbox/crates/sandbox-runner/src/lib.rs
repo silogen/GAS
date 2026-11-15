@@ -41,7 +41,7 @@ use nix::{
 };
 use sandbox_protocol::{
     read_json_line, write_json_line, CallLimits, EnforcementReport, RunnerErrorKind, RunnerHello,
-    RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady,
+    RunnerProtocolError, RunnerRequest, RunnerResponse, RunnerTemplateReady, ViewFile,
     GUEST_HARNESS_BASE_URL, GUEST_HARNESS_HOME, GUEST_HARNESS_ROOT, GUEST_VIEW_PATH,
     RUNNER_PROTOCOL_VERSION, RUNNER_VSOCK_PORT,
 };
@@ -647,11 +647,14 @@ where
                 import_stream(config, &dest, &mut stream, bytes).await?
             };
             Reply::Frame(match imported {
-                Ok(files) => RunnerResponse::Imported {
-                    version: RUNNER_PROTOCOL_VERSION,
-                    request_id,
-                    files,
-                },
+                Ok(Imported { files, dest, written }) => {
+                    view_state.record_import(&dest, written);
+                    RunnerResponse::Imported {
+                        version: RUNNER_PROTOCOL_VERSION,
+                        request_id,
+                        files,
+                    }
+                }
                 Err(error) => error_response(request_id, &error),
             })
         } else {
@@ -820,14 +823,27 @@ async fn dispatch(
         )),
         RunnerRequest::ViewFill { lease, .. } => {
             let filled = match lease_dir(config, &lease) {
-                Ok(lease) => {
+                Ok(root) => {
                     let (view, owner) = (config.view_path.clone(), config.harness_user);
-                    on_the_view(config, view_state, move |state| view::fill(&lease, &view, owner, state)).await
+                    on_the_view(config, view_state, move |state| view::fill(&lease, &root, &view, owner, state)).await
                 }
                 Err(error) => Err(error),
             };
             Reply::Frame(match filled {
                 Ok(fill) => RunnerResponse::ViewFilled { version: RUNNER_PROTOCOL_VERSION, request_id, fill },
+                Err(error) => error_response(request_id, &error),
+            })
+        }
+        RunnerRequest::ViewCopyBack { lease, .. } => {
+            let copied = match lease_dir(config, &lease) {
+                Ok(root) => {
+                    let (view, owner) = (config.view_path.clone(), config.harness_user);
+                    on_the_view(config, view_state, move |state| view::copy_back(&lease, &root, &view, owner, state)).await
+                }
+                Err(error) => Err(error),
+            };
+            Reply::Frame(match copied {
+                Ok(copy) => RunnerResponse::ViewCopiedBack { version: RUNNER_PROTOCOL_VERSION, request_id, copy },
                 Err(error) => error_response(request_id, &error),
             })
         }
@@ -898,7 +914,7 @@ async fn import_stream<R>(
     dest: &str,
     stream: &mut R,
     bytes: u64,
-) -> Result<Result<u64, RunnerError>, RunnerError>
+) -> Result<Result<Imported, RunnerError>, RunnerError>
 where
     R: AsyncRead + Unpin,
 {
@@ -997,12 +1013,14 @@ fn chown_tool(path: &Path, owner: Option<ToolUser>) -> io::Result<()> {
 
 /// Unpacks a host-supplied tar into `<workspace>/<dest>`. Regular files and
 /// directories only; an existing entry is removed and recreated, never
-/// opened, so nothing the tool left behind can redirect a root write.
+/// opened, so nothing the tool left behind can redirect a root write. Each
+/// file is hashed as it is written: the files, and what was written, by
+/// path below `dest`, for the lease's record.
 async fn import_archive(
     config: &RunnerConfig,
     dest: &str,
     archive: impl io::Read + Send + 'static,
-) -> Result<u64, RunnerError> {
+) -> Result<Imported, RunnerError> {
     let dest = relative_normal(Path::new(dest))
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| RunnerError::InvalidRequest(format!("invalid import dest {dest:?}")))?;
@@ -1012,6 +1030,7 @@ async fn import_archive(
         let io_error = |error: io::Error| RunnerError::Io(format!("import: {error}"));
         let root = ensure_real_dir(&workspace, &dest, owner).map_err(io_error)?;
         let mut files = 0;
+        let mut written = Vec::new();
         let mut tar = tar::Archive::new(archive);
         for entry in tar.entries().map_err(io_error)? {
             let mut entry = entry.map_err(io_error)?;
@@ -1048,17 +1067,28 @@ async fn import_archive(
                         .mode(if executable { 0o755 } else { 0o644 })
                         .open(&target)
                         .map_err(io_error)?;
-                    io::copy(&mut entry, &mut file).map_err(io_error)?;
+                    let (size, hash) = view::copy_hashed(&mut entry, &mut file).map_err(io_error)?;
                     chown_tool(&target, owner).map_err(io_error)?;
+                    let stat = view::Stat::of_meta(&file.metadata().map_err(io_error)?);
+                    if let Some(path) = relative.to_str() {
+                        written.push((path.to_owned(), stat, ViewFile { hash, size, executable }));
+                    }
                     files += 1;
                 }
                 _ => {}
             }
         }
-        Ok(files)
+        Ok(Imported { files, dest, written })
     })
     .await
     .map_err(|error| RunnerError::Internal(error.to_string()))?
+}
+
+/// What an import wrote: `written` is by path below `dest`.
+struct Imported {
+    files: u64,
+    dest: PathBuf,
+    written: Vec<view::Record>,
 }
 
 /// Every tool invocation is `[setpriv ...] axis run --policy <P> -- argv`.
@@ -3128,7 +3158,7 @@ mod tests {
             ..RunnerConfig::default()
         };
 
-        let files = import_archive(&config, "inbox", io::Cursor::new(archive))
+        let imported = import_archive(&config, "inbox", io::Cursor::new(archive))
             .await
             .unwrap();
         let inbox = std::fs::symlink_metadata(workspace.join("inbox")).unwrap();
@@ -3136,7 +3166,13 @@ mod tests {
         let leaked = outside.join("note").exists();
         let refused = import_archive(&config, "../x", io::empty()).await.is_err();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(files, 1);
+        assert_eq!(imported.files, 1);
+        assert_eq!(imported.dest, Path::new("inbox"));
+        let [(path, _, file)] = imported.written.as_slice() else {
+            panic!("one file recorded");
+        };
+        assert_eq!((path.as_str(), file.size), ("note", 4));
+        assert_eq!(file.hash, format!("blake3:{}", blake3::hash(b"hi!\n").to_hex()), "hashed as it was written");
         assert!(inbox.is_dir() && !inbox.file_type().is_symlink());
         assert_eq!(written, "hi!\n");
         assert!(!leaked, "import wrote through the planted symlink");

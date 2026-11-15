@@ -193,6 +193,12 @@ pub enum ControlOperation {
     ViewScan {
         sandbox_id: String,
     },
+    /// Copy into the view what a tool call changed in `lease`. See
+    /// `RunnerRequest::ViewCopyBack`.
+    ViewCopyBack {
+        sandbox_id: String,
+        lease: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -299,6 +305,7 @@ pub enum ControlResult {
     TerminalAttached { sandbox_id: String, pid: i32 },
     ViewFilled { fill: crate::ViewFillReport },
     ViewScanned { scan: crate::ViewScanReport },
+    ViewCopiedBack { copy: crate::ViewCopyReport },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

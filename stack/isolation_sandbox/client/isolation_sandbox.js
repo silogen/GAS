@@ -387,7 +387,8 @@ export class SessionSandbox {
 
   /** Makes the view (a helper with a view drive) hold what the lease
    *  directory `lease` holds, in place: { files, bytes, written, removed,
-   *  skipped, duration_ms }. Paths GAS never syncs stay as they are. */
+   *  hashed, skipped, duration_ms }. Paths GAS never syncs stay as they
+   *  are. `hashed` counts the files read, their stat having changed. */
   async viewFill({ lease } = {}) {
     if (this.closed) throw new SandboxError("closed", "sandbox already closed");
     const body = await controlRequest(
@@ -396,6 +397,19 @@ export class SessionSandbox {
       { timeoutMs: ARCHIVE_TIMEOUT_MS },
     );
     return body.fill;
+  }
+
+  /** Copies into the view what a tool call changed in `lease`, the lease
+   *  it was filled from: { files, hashed, changes, skipped, duration_ms }.
+   *  Never a mirror: what is only in the view stays. */
+  async viewCopyBack({ lease } = {}) {
+    if (this.closed) throw new SandboxError("closed", "sandbox already closed");
+    const body = await controlRequest(
+      this.socketPath,
+      { operation: "view_copy_back", sandbox_id: this.handle.sandbox_id, lease },
+      { timeoutMs: ARCHIVE_TIMEOUT_MS },
+    );
+    return body.copy;
   }
 
   /** Hashes the view against its last fill: { scan_id, files, bytes,

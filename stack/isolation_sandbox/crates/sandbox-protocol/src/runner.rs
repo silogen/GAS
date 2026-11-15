@@ -196,6 +196,14 @@ pub enum RunnerRequest {
         version: u16,
         request_id: String,
     },
+    /// Copy into the view what changed in `lease`, the lease it was filled
+    /// from, since the view last held it: after a tool call that can write.
+    /// Never a mirror: what is only in the view stays.
+    ViewCopyBack {
+        version: u16,
+        request_id: String,
+        lease: String,
+    },
 }
 
 impl RunnerRequest {
@@ -208,7 +216,8 @@ impl RunnerRequest {
             | Self::Shutdown { version, .. }
             | Self::StartHarness { version, .. }
             | Self::ViewFill { version, .. }
-            | Self::ViewScan { version, .. } => *version,
+            | Self::ViewScan { version, .. }
+            | Self::ViewCopyBack { version, .. } => *version,
         }
     }
 
@@ -221,7 +230,8 @@ impl RunnerRequest {
             | Self::Shutdown { request_id, .. }
             | Self::StartHarness { request_id, .. }
             | Self::ViewFill { request_id, .. }
-            | Self::ViewScan { request_id, .. } => request_id,
+            | Self::ViewScan { request_id, .. }
+            | Self::ViewCopyBack { request_id, .. } => request_id,
         }
     }
 }
@@ -287,8 +297,24 @@ pub struct ViewFillReport {
     pub written: u64,
     /// Entries removed from the view: not in the lease, or irregular.
     pub removed: u64,
+    /// Files read and hashed, in the lease or the view, because their stat
+    /// changed since their hash was recorded; the rest were not read.
+    pub hashed: u64,
     /// Lease entries left out, `<path> (<why>)`: links, special files,
     /// paths GAS never syncs.
+    pub skipped: Vec<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewCopyReport {
+    /// The lease's files, each looked at by its stat.
+    pub files: u64,
+    /// Those read and hashed, their stat having changed.
+    pub hashed: u64,
+    /// What the view holds now that it did not: `before` is what it held.
+    pub changes: Vec<ViewChange>,
     pub skipped: Vec<String>,
     pub duration_ms: u64,
 }
@@ -362,6 +388,11 @@ pub enum RunnerResponse {
         request_id: String,
         scan: ViewScanReport,
     },
+    ViewCopiedBack {
+        version: u16,
+        request_id: String,
+        copy: ViewCopyReport,
+    },
     Error {
         version: u16,
         request_id: String,
@@ -380,6 +411,7 @@ impl RunnerResponse {
             | Self::HarnessStarted { request_id, .. }
             | Self::ViewFilled { request_id, .. }
             | Self::ViewScanned { request_id, .. }
+            | Self::ViewCopiedBack { request_id, .. }
             | Self::Error { request_id, .. } => request_id,
         }
     }
@@ -528,6 +560,9 @@ mod tests {
         assert!(matches!(fill, RunnerRequest::ViewFill { ref lease, .. } if lease == "L1"));
         let scan: RunnerRequest = serde_json::from_str(r#"{"operation":"view_scan","version":1,"request_id":"r2"}"#).unwrap();
         assert_eq!(scan.version(), 1);
+        let copy: RunnerRequest =
+            serde_json::from_str(r#"{"operation":"view_copy_back","version":1,"request_id":"r4","lease":"L1"}"#).unwrap();
+        assert!(matches!(copy, RunnerRequest::ViewCopyBack { ref lease, .. } if lease == "L1"));
         assert!(serde_json::from_str::<RunnerRequest>(r#"{"operation":"view_scan","version":1,"request_id":"r3","lease":"L1"}"#).is_err());
 
         let state = |hash: &str, executable| ViewFile { hash: hash.into(), size: 3, executable };

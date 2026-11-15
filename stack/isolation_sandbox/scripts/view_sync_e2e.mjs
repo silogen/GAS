@@ -46,6 +46,9 @@ fs.mkdirSync(path.join(args.workspace, "L1", "src"), { recursive: true });
 fs.writeFileSync(path.join(args.workspace, "L1", "which.txt"), "L1\n");
 fs.writeFileSync(path.join(args.workspace, "L1", "src", "main.py"), "print('lease')\n");
 fs.writeFileSync(path.join(args.workspace, "L1", "run.sh"), "#!/bin/sh\necho run\n");
+fs.rmSync(path.join(args.workspace, "L2"), { recursive: true, force: true });
+fs.mkdirSync(path.join(args.workspace, "L2"), { recursive: true });
+fs.writeFileSync(path.join(args.workspace, "L2", "which.txt"), "L2\n");
 
 const sandbox = await createSessionSandbox({
   socketPath: args.socket,
@@ -76,14 +79,16 @@ const refusedWith = async (call) => {
 
 try {
   await sandbox.importPath("L1");
-  const planted = await tool("chmod +x run.sh && mkdir -p .vscode && echo '{}' > .vscode/settings.json && ln -s /etc/passwd link && echo '{}' > .mcp.json");
-  check("the lease holds a refused config, an MCP file and a link", planted.code === 0, JSON.stringify(planted));
+  const planted = await tool("chmod +x run.sh && mkdir -p .vscode && echo '{}' > .vscode/settings.json && echo '{}' > .mcp.json");
+  check("the lease holds a refused config and an MCP file", planted.code === 0, JSON.stringify(planted));
+  const link = await tool("ln -s /etc/passwd link");
+  check("AXIS refuses a tool a link in its lease", link.code !== 0 && /not permitted|denied/i.test(link.stderr), JSON.stringify(link.stderr));
 
   const fill = await sandbox.viewFill({ lease: "L1" });
   check("a fill copies the lease's files into the view", fill.files === 3 && fill.written === 3, JSON.stringify(fill));
   check(
-    "and leaves out what GAS never syncs, and the link",
-    [".vscode (refused)", ".mcp.json (refused)", "link (symlink)"].every((s) => fill.skipped.includes(s)),
+    "and leaves out what GAS never syncs",
+    [".vscode (refused)", ".mcp.json (refused)"].every((s) => fill.skipped.includes(s)),
     JSON.stringify(fill.skipped),
   );
   check("the harness sees the lease's files at /work/project", (await probe("cat", `${P}/src/main.py`)) === "print('lease')", "");
@@ -157,6 +162,42 @@ try {
   const write = await tool("echo changed > which.txt");
   const refill = await sandbox.viewFill({ lease: "L1" });
   check("a tool's change to the lease reaches the view at the next fill, and only that file is written", write.code === 0 && refill.written === 1 && (await probe("cat", `${P}/which.txt`)) === "changed", JSON.stringify(refill));
+
+  await probe("put", `${P}/only-in-view.txt`, "mine");
+  const ran = await tool("echo copied > which.txt && rm run.sh && mkdir -p build/out && echo obj > build/out/a.o && mkdir -p .idea && echo x > .idea/workspace.xml");
+  const copied = await sandbox.viewCopyBack({ lease: "L1" });
+  check(
+    "a copy back brings a tool's changes into the view: a modify, a delete, a create in new directories",
+    ran.code === 0 && copied.changes.map((c) => c.path).join(",") === "build/out/a.o,run.sh,which.txt",
+    JSON.stringify(copied),
+  );
+  check(
+    "the harness sees them",
+    (await probe("cat", `${P}/which.txt`)) === "copied" && (await probe("cat", `${P}/build/out/a.o`)) === "obj" && (await probe("open", `${P}/run.sh`)) === "ENOENT",
+    "",
+  );
+  check("what GAS never syncs is not copied back", (await probe("open", `${P}/.idea/workspace.xml`)) === "ENOENT", "");
+  check(
+    "a copy back is never a mirror: what is only in the view stays",
+    (await probe("cat", `${P}/only-in-view.txt`)) === "mine" && (await probe("cat", `${P}/.claude/settings.local.json`)) === "{}",
+    "",
+  );
+  const afterCopy = await sandbox.viewScan();
+  check(
+    "what was copied back is what the view holds: a scan sees only the view's own files",
+    afterCopy.changes.map((c) => c.path).sort().join(",") === ".claude/settings.local.json,only-in-view.txt",
+    JSON.stringify(afterCopy.changes),
+  );
+  const idle = await sandbox.viewCopyBack({ lease: "L1" });
+  check("a copy back after nothing changed copies nothing", idle.changes.length === 0, JSON.stringify(idle));
+  await tool("printf ab > same.txt");
+  await sandbox.viewCopyBack({ lease: "L1" });
+  await tool("printf cd > same.txt");
+  const sameSize = await sandbox.viewCopyBack({ lease: "L1" });
+  check("a rewrite of the same size is copied back", sameSize.changes.length === 1 && (await probe("cat", `${P}/same.txt`)) === "cd", JSON.stringify(sameSize));
+  await sandbox.importPath("L2");
+  const otherLease = await refusedWith(() => sandbox.viewCopyBack({ lease: "L2" }));
+  check("a copy back from a lease the view does not hold is refused", otherLease?.kind === "rejected" && /holds lease L1/.test(otherLease.message), otherLease?.message);
 
   for (const bad of ["", "..", "L1/src", "missing"]) {
     const refused = await refusedWith(() => sandbox.viewFill({ lease: bad }));
