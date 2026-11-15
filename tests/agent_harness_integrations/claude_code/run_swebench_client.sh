@@ -27,7 +27,8 @@
 # Inference access (bring your own; see tests/lib/inference_env.sh): set one of
 #   ANTHROPIC_API_KEY | ANTHROPIC_BASE_URL+ANTHROPIC_AUTH_TOKEN |
 #   ANTHROPIC_BASE_URL+ANTHROPIC_CUSTOM_HEADERS. Custom-header alias: GATEWAY_KEY.
-# Env: MODEL, AXIS_BIN, AUDIT_DB, RUN_CC, MAXTURNS, CC_TIMEOUT
+# Env: MODEL, AXIS_BIN, AUDIT_DB, RUN_CC, MAXTURNS, CC_TIMEOUT,
+#   GAS_POLICY_ENGINES (default amd: the AMD rules alone, no DefenseClaw)
 #
 # One work identity: flask-5014 is one broker-allocated root. This runner does
 # not set AXIS_LEASE_ID or AXIS_TASK. Chip does not mint a lease. file.read is
@@ -69,6 +70,7 @@ AXIS_POLICY_FILE="$ART/axis-swebench.yaml"
 SESSION="cc-swe-func"
 MAXTURNS="${MAXTURNS:-40}"
 CC_TIMEOUT="${CC_TIMEOUT:-1200}"
+GAS_POLICY_ENGINES="${GAS_POLICY_ENGINES:-amd}"
 
 log(){ echo "[swe-client] $*"; }
 pass=0; fail=0
@@ -216,6 +218,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
       -e "s#@WORK@#$GATING_WORKDIR#g" \
       -e "s#@GATING_ATTESTED@##g" \
       -e "s#@ATTESTATION_CHOKEPOINT@##g" \
+      -e "s#@GAS_POLICY_ENGINES@#$GAS_POLICY_ENGINES#g" \
       "$HERE/mcp.json.tmpl" > "$GATING_MCP"
   export AUDIT_DB
   export AXIS_SESSION="$SESSION"
@@ -239,6 +242,7 @@ if [ "${RUN_CC:-1}" -eq 1 ] && command -v claude >/dev/null 2>&1; then
       -e "s#@WORK@#$WORK#g" \
       -e "s#@GATING_ATTESTED@#1#g" \
       -e "s#@ATTESTATION_CHOKEPOINT@#verified#g" \
+      -e "s#@GAS_POLICY_ENGINES@#$GAS_POLICY_ENGINES#g" \
       "$HERE/mcp.json.tmpl" > "$MCP_JSON"
   # shellcheck source=../../../stack/scripts/require_chokepoint.sh
   source "$CSI/scripts/require_chokepoint.sh"
