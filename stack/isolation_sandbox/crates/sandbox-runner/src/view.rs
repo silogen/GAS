@@ -1065,9 +1065,11 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// For paths scan `scan_id` (the last) saw change: the bytes it kept, and
-/// the lease's file now, which the gateway checks an Edit against while its
-/// hash is the scan's `before` (otherwise a call changed it: a conflict).
+/// For each path: the bytes scan `scan_id` (the last) kept if it changed,
+/// and the lease's file now, which the gateway checks an Edit against while
+/// its hash is the scan's `before` (otherwise a call changed it: a
+/// conflict). A path that did not change is read too: a call reported
+/// successful that changed nothing is checked against the lease's file.
 pub(crate) fn read_for_commit(
     lease_name: &str,
     lease_root: &Path,
@@ -1096,8 +1098,8 @@ pub(crate) fn read_for_commit(
     };
     let mut files = Vec::new();
     for path in paths {
-        if !last.changes.contains_key(path) {
-            return Err(RunnerError::InvalidRequest(format!("view: {path} did not change in scan {scan_id}")));
+        if refused(Path::new(path), Kind::File) || crate::relative_normal(Path::new(path)).is_none_or(|p| p.as_os_str().is_empty()) {
+            return Err(RunnerError::InvalidRequest(format!("view: {path} is no path a commit reads")));
         }
         let after = match last.kept.get(path) {
             Some(bytes) => {
@@ -1550,7 +1552,12 @@ mod tests {
         assert_eq!(read[0].lease, Some(ViewLeaseFile { hash: hex(&blake3::hash(b"L1\n")), bytes: Some(base64(b"L1\n")) }), "the lease's file, as the view was filled with it");
         assert_eq!((read[1].after.as_deref(), read[1].lease.as_ref()), (Some(base64(b"x\n").as_str()), None), "a file the lease does not have");
         assert_eq!(read[2].after, None, "a delete keeps no bytes");
-        assert!(read_for_commit("L1", &lease, &state, scanned.scan_id, &["src/main.py".into()]).is_err(), "only what the scan saw change");
+        let unchanged = read_for_commit("L1", &lease, &state, scanned.scan_id, &["src/main.py".into()]).unwrap();
+        assert_eq!(unchanged[0].after, None, "a file that did not change: no bytes kept");
+        assert_eq!(unchanged[0].lease.as_ref().unwrap().bytes.as_deref(), Some(base64(b"print('lease')\n").as_str()));
+        for bad in ["../x", "", ".envrc"] {
+            assert!(read_for_commit("L1", &lease, &state, scanned.scan_id, &[bad.into()]).is_err(), "{bad:?}");
+        }
         assert!(read_for_commit("L1", &lease, &state, scanned.scan_id + 1, &paths).is_err());
         fs::remove_dir_all(&root).ok();
     }

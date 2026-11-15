@@ -10,6 +10,7 @@
 //!   cat PATH           prints PATH
 //!   write PATH         creates PATH, writes it and removes it
 //!   put PATH TEXT...   writes TEXT to PATH and leaves it there
+//!   puthex PATH HEX    writes the bytes HEX spells to PATH, exactly
 //!   rm PATH            removes PATH, a file or a tree
 //!   mkdir PATH         makes PATH and its parents
 //!   chmod MODE PATH    sets PATH's mode (octal)
@@ -48,6 +49,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("cat") => report(fs::read_to_string(first).map(|text| text.trim_end().to_owned())),
         Some("write") => report(write_file(&first)),
         Some("put") => report(fs::write(&first, format!("{}\n", args.get(2..).unwrap_or_default().join(" "))).map(|()| "put")),
+        Some("puthex") => report(unhex(second(&args)).and_then(|bytes| fs::write(&first, bytes)).map(|()| "put")),
         Some("rm") => report(
             fs::symlink_metadata(&first)
                 .and_then(|meta| if meta.is_dir() { fs::remove_dir_all(&first) } else { fs::remove_file(&first) })
@@ -82,7 +84,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         Some("call") => crate::harness_attack::call(&args[1..]),
         Some("completions") => crate::harness_attack::completions(&args[1..]),
         _ => {
-            eprintln!("harness-probe open|cat|write|put|rm|mkdir|chmod|symlink|link|mkfifo|hold|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions");
+            eprintln!("harness-probe open|cat|write|put|puthex|rm|mkdir|chmod|symlink|link|mkfifo|hold|env|post|exec|exec-memfd|procs|profile|view|say|attack|call|completions");
             2
         }
     }
@@ -90,6 +92,17 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
 
 fn second(args: &[String]) -> &str {
     args.get(2).map_or("", String::as_str)
+}
+
+fn unhex(text: &str) -> io::Result<Vec<u8>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "not hex");
+    if text.len() % 2 != 0 {
+        return Err(invalid());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| text.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()).ok_or_else(invalid))
+        .collect()
 }
 
 fn mkfifo(path: &str) -> io::Result<&'static str> {
