@@ -60,7 +60,11 @@ const probe = async (...probeArgs) => {
 };
 /** What Claude Code's native call would leave in the view. */
 const put = (name, text) => probe("puthex", `${P}/${name}`, Buffer.from(text).toString("hex"));
-const lease = async (name) => (await sandbox.exec({ command: `cat ${name}`, cwd: "L1", timeoutMs: 20_000 })).stdout;
+/** The lease's file, exactly (a tool's output is trimmed): "" when there is none. */
+const lease = async (name) => {
+  const r = await sandbox.exec({ command: `test -f ${name} && base64 -w0 ${name}`, cwd: "L1", timeoutMs: 20_000 });
+  return r.code === 0 ? Buffer.from(r.stdout.trim(), "base64").toString("utf8") : "";
+};
 const edit = (id, file, old_string, new_string, extra = {}) => ({ id, tool: "Edit", path: file, input: { file_path: `${P}/${file}`, old_string, new_string, ...extra }, status: "done" });
 const write = (id, file, content, status = "done") => ({ id, tool: "Write", path: file, input: { file_path: `${P}/${file}`, content }, status });
 const commit = (calls) => commitView(sandbox, { lease: "L1", calls });

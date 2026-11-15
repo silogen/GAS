@@ -239,6 +239,30 @@ gateway's own inference plane and verdicts to the scripted model:
   whole from the requests Claude Code sent, and at `2361e9f` every check
   passed for both versions, with the experiment's own tests (16).
 
+## Phase 3: the commit at a sync point, by a test harness (`33db462`)
+
+The harness probe writes in the view what Claude Code's native calls would;
+the gateway's own commit (`native_commit.js`, with `native_check.js`) scans,
+reads the bytes (`view_read`), justifies each change by the calls announced
+for its file, and applies through the runner. On Halo (`view_commit_e2e.mjs`),
+with the whole unit suite (1,745 tests) and the Rust tests passing:
+
+- **Applied:** an Edit at the second occurrence, a new file, two Edits to one
+  file, replace_all over repeated text, and an Edit kept in the file's own
+  curly quotes, in one commit; the baseline taken and never in the lease; the
+  next commit found nothing.
+- **Divergence, and nothing applied:** a change no call announced, a Write
+  that wrote other content, a link in the view, a call reported failed whose
+  change was there.
+- **A conflict, not divergence:** a lease file a tool changed since the
+  view's copy was not applied, the view's copy was reset to the lease's, and
+  the next commit found nothing.
+- **Three failed checks, the test's:** they read the lease's file through a
+  tool's output, which the client trims, and compared it with the exact
+  content. The commit, the divergence and the conflict were as expected in
+  each (the runner's report shows the conflict and nothing applied). The
+  test now reads the lease's file exactly.
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
