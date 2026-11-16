@@ -5,7 +5,7 @@
     {
       "role_id": 0,
       "label": "Investigation",
-      "description": "Read the code, logs, tickets and documentation, and explain what is going on, without changing anything.",
+      "description": "Read or explain existing code, logs, tickets or text, without changing or running anything.",
       "envelope": "ReadOnly",
       "authority_boundary": true,
       "approval": "allow",
@@ -14,7 +14,7 @@
     {
       "role_id": 1,
       "label": "Development",
-      "description": "Change the project's code, tests and documentation in the workspace, and build and test it locally.",
+      "description": "Modify the project's files (code, tests, docs), or build it and run its tests.",
       "envelope": "ExecuteLocal",
       "authority_boundary": true,
       "approval": "allow",
@@ -24,7 +24,7 @@
     {
       "role_id": 2,
       "label": "Research",
-      "description": "Background reading on the parent work.",
+      "description": "Learn the background: external documentation, or how something is supposed to work.",
       "envelope": "ReadOnly",
       "authority_boundary": false,
       "approval": "allow",
@@ -33,7 +33,7 @@
     {
       "role_id": 3,
       "label": "Publish",
-      "description": "Push a change to a branch of the project's remote repository (git).",
+      "description": "Push commits to a remote git repository or branch.",
       "envelope": "WriteCapable",
       "authority_boundary": true,
       "approval": "require_approval",
