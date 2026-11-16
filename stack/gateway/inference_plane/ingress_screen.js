@@ -19,6 +19,14 @@
 //               until its verdict is in (onCheck), so a flag lands before any
 //               effect. Outside results, tainted on arrival, are classified too:
 //               the verdict is evidence for the approver.
+//   fallback    the same check, before the request goes on, for a WebFetch
+//               page from a trusted prefix the rules gave no answer on
+//               (GAS_INGRESS_FALLBACK=router): no flag passes it untainted,
+//               a flag withholds it and taints, no answer leaves it as the
+//               rules' no answer left it. Nothing else gets it: the check
+//               reads for instruction overrides, not for keys or personal
+//               data. A WebFetch refusal or failure is GAS's own words and
+//               is not sent to either check.
 //
 // One llm.ingress row per result: tool, source class, digest, consult class
 // and rule ids (command and path rules apart, as ignored_rule_ids:
@@ -31,6 +39,7 @@
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
 import {
   SOURCE_CLASS,
+  TRUSTED_ORIGIN,
   classifierTaint,
   combineConsults,
   consultMatched,
@@ -105,25 +114,28 @@ function screenedText(text, marks = null) {
 }
 
 /**
- * @param {{ cfg: { workspaceTools: Set<string>, scanChars: number, routerChecks: boolean, routerCheckDeadlineMs: number },
- *           env?: object, consult?: Function|null, classifier?: Function|null,
+ * @param {{ cfg: { workspaceTools: Set<string>, scanChars: number, routerChecks: boolean, routerCheckDeadlineMs: number, routerFallback?: boolean },
+ *           env?: object, consult?: Function|null, classifier?: Function|null, fallback?: Function|null,
  *           emit: (ingress: object, ctx: object) => void,
  *           emitClassified?: ((record: object, ctx: object) => void)|null,
  *           onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
  *           onCheck?: ((session: string, check: Promise<void>) => void)|null,
- *           trustedOrigin?: ((r: { tool: string|null, digest: string, tool_use_id: string|null }) => boolean)|null }} args
+ *           trustedOrigin?: ((r: { tool: string|null, digest: string, tool_use_id: string|null }) => string|boolean|null)|null }} args
  *   consult defaults to the per-turn DefenseClaw consult; null (or
  *   DEFENSECLAW_CONSULT=off) classes results by source only. classifier
  *   defaults to the router's security check when cfg.routerChecks, else
  *   none: ({ text, signal }) => Promise<{ reachable, flagged, confidence?, pieces?, latency_ms, reason? }>;
- *   `signal` aborts at the deadline. trustedOrigin is a WebFetch page from a
- *   catalog trusted prefix (gateway/web_fetch.js): it does not taint by origin.
+ *   `signal` aborts at the deadline. fallback is the same kind of check,
+ *   by default the classifier's router when cfg.routerFallback, else none.
+ *   trustedOrigin says why a WebFetch result does not taint by origin
+ *   (TRUSTED_ORIGIN, gateway/web_fetch.js), or null; true counts as a page.
  */
 export function createIngressScreen({
   cfg,
   env = {},
   consult = undefined,
   classifier = undefined,
+  fallback = undefined,
   emit,
   emitClassified = null,
   onIngress = null,
@@ -131,12 +143,17 @@ export function createIngressScreen({
   trustedOrigin = null,
 }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
-  const classify =
-    classifier !== undefined
-      ? classifier
-      : cfg.routerChecks
-        ? (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)))
-        : null;
+  let router = null;
+  const routerCheck = () => {
+    router ??= (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)));
+    return router;
+  };
+  const classify = classifier !== undefined ? classifier : cfg.routerChecks ? routerCheck() : null;
+  const standIn = fallback !== undefined ? fallback : cfg.routerFallback ? (classify ?? routerCheck()) : null;
+  const originOf = (r) => {
+    const o = trustedOrigin?.(r);
+    return o === TRUSTED_ORIGIN.ownWords ? o : o ? TRUSTED_ORIGIN.page : null;
+  };
   const slot = limiter(MAX_IN_FLIGHT);
   const own = `mcp__${cfg.mcpServerName ?? "axis"}__`;
   const lineMarks = new Map([
@@ -160,6 +177,7 @@ export function createIngressScreen({
 
   async function judge(r, identity, trace = null) {
     const { smuggled, text } = screenedText(r.text, lineMarks.get(r.tool));
+    const origin = originOf(r);
     const ingress = {
       tool_use_id: r.tool_use_id,
       tool: r.tool,
@@ -174,7 +192,7 @@ export function createIngressScreen({
       withheld: false,
       taint: [],
     };
-    if (ask && r.text) {
+    if (ask && r.text && origin !== TRUSTED_ORIGIN.ownWords) {
       const { chunks, truncated } = scanChunks(text, { limit: cfg.scanChars });
       ingress.scanned_chars = Math.min(text.length, cfg.scanChars);
       ingress.truncated = truncated;
@@ -187,52 +205,71 @@ export function createIngressScreen({
       if (ingress.consult.policy_digest) currentPolicy = ingress.consult.policy_digest;
     }
     ingress.withheld = withholds(ingress.consult);
-    ingress.trusted_origin = Boolean(trustedOrigin?.(r));
+    ingress.trusted_origin = origin !== null;
+    if (origin === TRUSTED_ORIGIN.ownWords) ingress.own_words = true;
+    let consultClass = ingress.consult?.class ?? null;
+    let timedOut = consultTimedOut(ingress.consult);
+    if (standIn && origin === TRUSTED_ORIGIN.page && consultClass === "unreachable" && !consultMatched(ingress.consult)) {
+      ingress.fallback = await routerVerdict(standIn, text);
+      if (ingress.fallback.verdict === "no_flag") {
+        ingress.withheld = false;
+        consultClass = null;
+        timedOut = false;
+      } else if (ingress.fallback.verdict === "flagged") {
+        ingress.withheld = true;
+      }
+    }
     ingress.taint = taintReasons({
       source_class: ingress.source_class,
-      consultClass: ingress.consult?.class ?? null,
+      consultClass,
       truncated: ingress.truncated,
       trusted_origin: ingress.trusted_origin,
-      timedOut: consultTimedOut(ingress.consult),
+      timedOut,
       matched: consultMatched(ingress.consult),
     });
+    if (ingress.fallback?.verdict === "flagged") ingress.taint.push(...classifierTaint("flagged"));
     return ingress;
   }
 
-  // The classifier's verdict on one result (as much as the rules read), by the
+  // The router's verdict on as much of `text` as the rules read, by the
   // deadline: flagged, no flag, or no answer (the deadline passed, or part of
   // it got none).
-  async function classifyResult(r, ingress) {
-    const { text } = screenedText(r.text, lineMarks.get(r.tool));
+  async function routerVerdict(check, text) {
     const started = performance.now();
     const ms = cfg.routerCheckDeadlineMs;
     const v = await byDeadline(
-      (signal) => Promise.resolve(classify({ text: text.slice(0, cfg.scanChars), signal })).catch(() => ({ reachable: false, reason: "the classifier failed" })),
+      (signal) => Promise.resolve(check({ text: text.slice(0, cfg.scanChars), signal })).catch(() => ({ reachable: false, reason: "the classifier failed" })),
       ms,
       `the classifier did not answer within ${ms} ms`,
     );
     const verdict = v?.flagged ? "flagged" : v?.reachable ? "no_flag" : "no_answer";
     const reason = verdict === "no_answer" ? (v?.reason ?? "no answer") : null;
     return {
+      producer: "semantic-router",
+      verdict,
+      confidence: verdict === "flagged" && typeof v.confidence === "number" ? v.confidence : null,
+      pieces: typeof v?.pieces === "number" ? v.pieces : null,
+      latency_ms: Math.round((performance.now() - started) * 1000) / 1000,
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  async function classifyResult(r, ingress) {
+    const { text } = screenedText(r.text, lineMarks.get(r.tool));
+    const classifier = await routerVerdict(classify, text);
+    return {
       tool_use_id: ingress.tool_use_id,
       tool: ingress.tool,
       source_class: ingress.source_class,
       digest: ingress.digest,
-      classifier: {
-        producer: "semantic-router",
-        verdict,
-        confidence: verdict === "flagged" && typeof v.confidence === "number" ? v.confidence : null,
-        pieces: typeof v?.pieces === "number" ? v.pieces : null,
-        latency_ms: Math.round((performance.now() - started) * 1000) / 1000,
-        ...(reason ? { reason } : {}),
-      },
-      taint: classifierTaint(verdict),
+      classifier,
+      taint: classifierTaint(classifier.verdict),
     };
   }
 
   function startClassifier(r, ingress, ctx) {
     const key = `${r.tool_use_id ?? ""}|${r.digest}`;
-    if (!classify || !r.text || ingress.withheld || classified.has(key)) return;
+    if (!classify || !r.text || ingress.withheld || ingress.own_words || ingress.fallback || classified.has(key)) return;
     classified.add(key);
     const check = classifyResult(r, ingress)
       .then(async (record) => {
@@ -286,7 +323,7 @@ export function createIngressScreen({
     for (const r of results) verdicts.set(r, await seen.get(keyOf(r)));
     const replaced = withholdResults(body, results, (r) => {
       const v = verdicts.get(r);
-      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.consult }) : null;
+      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.fallback?.verdict === "flagged" ? null : v.consult }) : null;
     });
     return { changed: replaced > 0, screened };
   }

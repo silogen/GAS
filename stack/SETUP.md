@@ -324,6 +324,39 @@ session that uses it:
 The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
 `gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
 from the kernel, as the session door does.
+
+**An outside fetch server, trusted per site.** `trusted` is one flag per
+server, and a tainted session may call only trusted servers. A contained
+stdio server reaches only the `hosts` its entry names, through AXIS's proxy,
+so trust per site is two entries of the same server: one trusted, whose
+hosts are the documentation sites you trust, and one not, for the rest.
+After an untrusted page the agent can still read the documentation; it can
+no longer reach the other sites.
+
+```json
+[
+  {
+    "name": "docs",
+    "command": "/opt/mcp/fetch/bin/mcp-server-fetch",
+    "read": ["/opt/mcp/fetch"],
+    "hosts": ["docs.python.org:443", "developer.mozilla.org:443", "nodejs.org:443", "rocm.docs.amd.com:443"],
+    "trusted": true
+  },
+  {
+    "name": "web",
+    "command": "/opt/mcp/fetch/bin/mcp-server-fetch",
+    "read": ["/opt/mcp/fetch"],
+    "hosts": ["pypi.org:443", "github.com:443"]
+  }
+]
+```
+
+Trust here is by site, not by path, and a trusted server's answers are
+passed on as it sent them. The gateway's own `web_fetch` (the catalog's
+`web` items) trusts by path prefix and checks that what reaches the model is
+the page it fetched; prefer it for documentation, and keep a fetch server for
+what it does not cover. Outside production, a trusted entry with
+`"contain": false` can read any site; the gateway says so when it starts it.
 `--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6), and so does
 an install over one whose gateway still had the ledger: the ledger goes to
 the broker, the wallet and state tree to the gateway, and the old path is left
