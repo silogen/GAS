@@ -15,7 +15,8 @@
 // only if this turn has no child yet (classify off or failed).
 //
 // Transports on one HTTP server:
-//   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
+//   - inference: POST /v1/messages, /v1/chat/completions, and /v1/responses
+//                where GAS_RESPONSES_UPSTREAM is set (+ passthrough) — HTTP
 //   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
 //                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
@@ -53,8 +54,11 @@ import {
   buildSubagentEvent,
   buildTurnEnd,
   buildModelAuthDenied,
+  buildProjectLanded,
+  buildProjectTransfer,
 } from "./tool_plane/sqlite_events.js";
 import { createSessionDoor, sessionDoorFromEnv } from "./session_door.js";
+import { createProjectDoor } from "./project_door.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import {
   createRefusalLog,
@@ -81,22 +85,29 @@ import { credentialTicketSock, personTokenHttp } from "../shared/credential_prox
 import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { describeClassification, describeHold, handleRun, shortOfEnvelope } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
-import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
+import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone, retireTurnCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
-import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
+import { LEASE_ENDED_ON, RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { toolNaming, userText } from "../shared/harness_profile.js";
 import { sessionHarness } from "../shared/agent_id.js";
-import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
+import {
+  hostLeaseSettler,
+  leaseCgroupsForProcess,
+  leaseLimitsDigest,
+  leaseLimitsFor,
+  runHostLeaseCall,
+} from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
@@ -111,6 +122,7 @@ import { withCatalogBind } from "./tool_plane/run_authority_bind.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { defaultCatalogPath, loadCatalogFile, catalogRoleHelp } from "../shared/catalog.js";
 import { capMintForTaint, ENVELOPE_RANK } from "../shared/catalog_admit.js";
+import { parseWorkspaceExport } from "../shared/publish.js";
 import {
   SOURCE_CLASS,
   consultMatched,
@@ -179,7 +191,10 @@ function approvedDecisions(decisions) {
  * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
  * user the kernel named for the delegating session, and that session) starts
  * a subagent's gateway as that user, so it acts as the uid its lease names;
- * it is never read from env.
+ * it is never read from env. `settleParent` (a subagent's gateway: settles
+ * the delegating turn's lease, AXIS_PARENT_LEASE_ID, where the delegating
+ * session runs it: in its sandbox, which alone knows what that lease left
+ * there, or on host AXIS, whose calls of that lease only it knows).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -190,6 +205,7 @@ export function createUnifiedGateway({
   sessionDoor = {},
   inheritedTaint = null,
   kernelUser = null,
+  settleParent = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -214,6 +230,7 @@ export function createUnifiedGateway({
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
   cfg.fileTools = fileToolsOn(env);
+  const hostCalls = new HostLeaseCalls();
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   if (kernelUser) identity.bindKernelUser(kernelUser);
@@ -347,10 +364,15 @@ export function createUnifiedGateway({
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
   // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).
+  const ownSettler = sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups, () => hostCalls);
+  const parentLeaseId = String(env.AXIS_PARENT_LEASE_ID || "").trim() || null;
   const seeder = createWorkspaceSeeder({
     sink,
     stateRoot,
-    executor: sandboxing.executor,
+    executor:
+      settleParent && parentLeaseId
+        ? { settle: (id, opts) => (id === parentLeaseId ? settleParent(id) : ownSettler.settle(id, opts)) }
+        : ownSettler,
     record: (who, seed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
     log,
@@ -395,6 +417,10 @@ export function createUnifiedGateway({
     };
     return `sha256:${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`;
   }
+  // Leases whose `export` this session froze.
+  const exported = new Set();
+  // Ended turns' leases a retire kept ACTIVE for an export; the session's end revokes them.
+  const keptTurns = new Set();
   const leaseServers = [];
   // A push needs a named approver, and production has no GATEWAY_APPROVER.
   // Only a lease the approver service released has one here: the approved
@@ -529,10 +555,36 @@ export function createUnifiedGateway({
   function retire(leaseId) {
     const revoked = retireLeaseCone(sink, leaseId);
     for (const id of revoked) {
+      hostCalls.end(id);
       void leaseCgroups?.release(id);
       leaseApprover.delete(id);
     }
     return revoked;
+  }
+
+  // A turn's lease ends with the turn, or with its narrowing for taint, with
+  // everything under it, except a lease that froze an export and the leases
+  // between it and the turn's (retireTurnCone):
+  // the push, in a later turn, is granted only while its writer and the writer's
+  // ancestors are ACTIVE (walkForPublish). The kept leases' commands still end
+  // with the turn, and no call can claim one after it.
+  function retireTurnLease(leaseId) {
+    const { revoked, kept } = retireTurnCone(sink, leaseId, [...exported]);
+    for (const id of revoked) {
+      void leaseCgroups?.release(id);
+      leaseApprover.delete(id);
+    }
+    if (!kept.length) return { revoked, kept };
+    keptTurns.add(leaseId);
+    for (const id of kept) void leaseCgroups?.release(id);
+    const gone = new Set(kept);
+    if (Array.isArray(identity.catalogAdmit?.authorities)) {
+      identity.catalogAdmit = {
+        ...identity.catalogAdmit,
+        authorities: identity.catalogAdmit.authorities.filter((a) => !gone.has(a?.lease_id)),
+      };
+    }
+    return { revoked, kept };
   }
 
   // The next turn revokes this turn's lease and everything under it, which
@@ -540,7 +592,7 @@ export function createUnifiedGateway({
   // every lease the revoke reached.
   function endTurn(nextTurn) {
     const leaseId = identity.turnLeaseId;
-    const revoked = retire(leaseId);
+    const { revoked, kept } = retireTurnLease(leaseId);
     seeder.retired(leaseId);
     emitDurable({
       sqliteSink: sink,
@@ -551,6 +603,7 @@ export function createUnifiedGateway({
         reason: "next_turn",
         next_turn: nextTurn,
         revoked,
+        ...(kept.length ? { kept } : {}),
       }),
     });
     identity.turnLeaseId = null;
@@ -1034,14 +1087,16 @@ export function createUnifiedGateway({
       egress: identity.lineage.egress ?? [],
     };
     if (!cls || !exceedsTaintCap(from)) return null;
-    retire(identity.turnLeaseId);
+    // Narrowing takes authority away; an export the turn already froze stays pushable.
+    const { kept } = retireTurnLease(identity.turnLeaseId);
+    const keptFor = kept.length ? { kept } : {};
     seeder.retired(identity.turnLeaseId);
     identity.turnLeaseId = null;
     const r = mintTurnChild({ sink, identity, turn, env, envelopeSource: turnSource(), approver: null, catalog: gatewayCatalog });
-    if (!r.minted) return { from, to: null };
+    if (!r.minted) return { from, to: null, ...keptFor };
     identity.turnLeaseId = r.lease.lease_id;
     if (cls.decisions) admitTurnCatalog(cls, cls.decisions, r);
-    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true } };
+    return { from, to: { lease_id: r.lease.lease_id, envelope: r.envelope, held: r.held === true }, ...keptFor };
   }
 
   // A tool result that taints (inference_plane/ingress_screen.js), before the
@@ -1105,7 +1160,7 @@ export function createUnifiedGateway({
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
   }
 
-  const ownToolName = (name = "run") => `mcp__${mcpServerName}__${name}`;
+  const ownToolName = (name = "run") => gatewayNaming.spell(name);
 
   // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
   // calls taints the session before the call that completes it runs: in a
@@ -1202,7 +1257,7 @@ export function createUnifiedGateway({
   // gateway's identity.session so llm.request and axis.toolcall correlate (and the
   // seam key agrees) regardless of whether AXIS_SESSION was set.
   let harnessClient = null;
-  const trustedFetchDigests = new Set();
+  const trustedFetchDigests = new Map();
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
     sink,
@@ -1211,12 +1266,14 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
-    trustedOrigin: (r) => isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") && trustedFetchDigests.has(r.digest),
+    trustedOrigin: (r) => (isWebFetchTool(r.tool, gatewayNaming) ? (trustedFetchDigests.get(r.digest) ?? null) : null),
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
+    ownTools: servedToolNames,
   });
+  if (infProxy.ingressPosture?.note) log(infProxy.ingressPosture.note);
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
   identity.sessionTrace = infProxy.sessionTrace;
   if (kernelUser) infProxy.identity.adoptKernelUser(kernelUser);
@@ -1251,6 +1308,22 @@ export function createUnifiedGateway({
             log,
           })
         : null,
+      // The developer's checkout in and out of the work (GAS #103).
+      project: stateRoot
+        ? createProjectDoor({
+            stateRoot,
+            identity,
+            executor: sandboxing.executor,
+            record: (direction, moved) =>
+              emitDurable({
+                sqliteSink: sink,
+                fallbackSink: fallback,
+                event: direction === "landed" ? buildProjectLanded(identity, moved) : buildProjectTransfer(identity, direction, moved),
+              }),
+            log,
+            env,
+          })
+        : null,
       record: (refused) =>
         emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSessionDoorRefused(identity, refused) }),
       hold: holdView,
@@ -1271,6 +1344,8 @@ export function createUnifiedGateway({
   // launcher (GAS_MCP_LAUNCHER_SOCKET).
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis";
+  // How the harness names the gateway's tools (GAS_HARNESS's profile).
+  const gatewayNaming = toolNaming({ profile: ingressCfg.harness, server: mcpServerName });
   const outsideServers = outsideServersFromEnv(env);
   const outsideEvents = {
     tools: buildOutsideToolsEvent,
@@ -1330,10 +1405,10 @@ export function createUnifiedGateway({
     emit: (phase, record) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildFetchEvent(identity, phase, record) }),
     onApproval: emitApproval,
-    onTrusted: (digest) => trustedFetchDigests.add(digest),
+    onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
     log,
   });
-  const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));
+  const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
   // With a session door they start once its user is bound there (ensureSession):
   // none is launched or connected to, and no tool list is screened or recorded,
   // before someone the kernel named has started the session. close() waits for
@@ -1379,7 +1454,7 @@ export function createUnifiedGateway({
     if (dcSession) await dcSession.turn();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(info.lastUserText || info.promptText, sessionEnv, { lineage: boundLineage() });
+    const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
     await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };
@@ -1475,7 +1550,8 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
+        const unseeded =
+          turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.
@@ -1509,10 +1585,13 @@ export function createUnifiedGateway({
               signal: ctx.signal,
               limits,
               host: () =>
-                runInLeaseCgroup({
+                runHostLeaseCall({
+                  calls: hostCalls,
+                  stateRoot,
                   leaseCgroups,
                   leaseId: call.lineage.lease_id,
                   values: limits.values,
+                  tmpdir: leaseTmp,
                   run: (cgroupProcs) =>
                     runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
                 }),
@@ -1540,6 +1619,7 @@ export function createUnifiedGateway({
           env,
           stateRoot,
           ...judged,
+          workspaceNotSeeded: unseeded,
           harness,
           exec: runExec,
           approver: env.GATEWAY_APPROVER || leaseApprover.get(call.lineage?.lease_id) || null,
@@ -1552,8 +1632,10 @@ export function createUnifiedGateway({
         if (approver && out.event.block_reason === "policy" && out.event.admission?.decision === "require_approval") {
           out = await approveHeldCommand(out, runArgs);
         }
+        if (out.ran === true && parseWorkspaceExport(command)) exported.add(out.event.lease_id);
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+          if (LEASE_ENDED_ON.has(out.event.block_reason)) hostCalls.end(out.event.lease_id);
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {
@@ -1627,6 +1709,8 @@ export function createUnifiedGateway({
         own.delete(leaseId);
         return leaseCgroups.release(leaseId);
       },
+      idle: (leaseId) => leaseCgroups.idle(leaseId),
+      quiet: (leaseId) => leaseCgroups.quiet(leaseId),
       async close() {
         await Promise.all([...own].map((id) => leaseCgroups.release(id)));
         own.clear();
@@ -1664,7 +1748,8 @@ export function createUnifiedGateway({
     const timeoutMs = subagentTimeout(delegation);
     if (!timeoutMs) return refuse("no_time_left", { deadline_ms: delegation.deadline });
     // The subagent starts from this turn's files as they are now.
-    await seeder.ensure(identity.forCall());
+    const seeded = await seeder.ensure(identity.forCall());
+    if (unseededReason(seeded)) return refuse("parent_not_synced", { sync_error: seeded.sync_error ?? seeded.refused });
     if (sandboxing.executor) {
       const synced = await sandboxing.executor.syncLease(parentLease);
       if (!synced.ok && synced.reason !== "not_imported") return refuse("parent_not_synced", { sync_error: synced.reason });
@@ -1779,6 +1864,7 @@ export function createUnifiedGateway({
         createSandbox,
         approvals: null,
         leaseCgroups: subagentCgroups(),
+        settleParent: (id) => ownSettler.settle(id, { keep: true }),
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
         kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });
@@ -1862,7 +1948,7 @@ export function createUnifiedGateway({
     if (childTaint.length) {
       taintSession(identity.session, currentTurn, {
         taint: ["subagent_tainted"],
-        tool: "mcp__axis__delegate",
+        tool: ownToolName("delegate"),
         source_class: "subagent",
         digest: ingressDigest(answer),
         withheld: false,
@@ -1924,6 +2010,19 @@ export function createUnifiedGateway({
     };
   }
 
+  // The names makeMcpServer lists, and under strip, strip-all and refuse the
+  // only tools under the gateway's server name the model is offered.
+  function servedToolNames() {
+    return [
+      "run",
+      ...(cfg.fileTools ? fileToolDefinitions(roleHelp).map((def) => def.name) : []),
+      "session_info",
+      ...(delegation.offered ? ["delegate"] : []),
+      ...(webFetch.offered ? [WEB_FETCH_TOOL] : []),
+      ...outside.offered().map((t) => t.offered),
+    ];
+  }
+
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
@@ -1935,14 +2034,16 @@ export function createUnifiedGateway({
         "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
         "`git push` of this work, which changes only those paths on the branch, and runs in a turn " +
         "that can write, not in the turn that pushes. " +
-        `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
+        `authority is optional: leave it out to act with this turn's own authority; it is a catalog role_id (${roleHelp || "see catalog"}).`,
       {
         command: z.string(),
         authority: z
           .union([z.number(), z.string()])
           .optional()
           .describe(
-            `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+            `Leave it out to act with this turn's own authority. Give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
+              "only to act as that role: a narrower role runs narrower, and one above this turn's never runs with more than this turn's authority. " +
+              "Not a label and not a lease id.",
           ),
       },
       async ({ command, authority }, extra) => {
@@ -1992,6 +2093,7 @@ export function createUnifiedGateway({
             (id) => sink.leases?.()?.get?.(id) ?? null,
             gatewayCatalog,
           ),
+          ingress: infProxy.ingressPosture,
         }, null, 2) }],
       };
     });
@@ -2185,6 +2287,10 @@ export function createUnifiedGateway({
     await Promise.allSettled([...delegations.values()]);
     modelAuthRefusals.close();
     stopExpiryWatcher();
+    // What retireTurnLease kept ACTIVE for an export ends with the session.
+    for (const leaseId of keptTurns) retire(leaseId);
+    keptTurns.clear();
+    exported.clear();
     await door?.close().catch((e) => log("session door close:", e.message || e));
     for (const srv of leaseServers) {
       try { srv.close(); } catch { /* best-effort */ }

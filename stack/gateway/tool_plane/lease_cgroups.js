@@ -20,7 +20,7 @@ import { basename, join } from "node:path";
 import { policyDir } from "../../shared/envelope_policy.js";
 import { leaseLimitsRequired, loadLeaseLimits } from "../../shared/lease_limits.js";
 import { safeLeaseId } from "../../shared/state_namespace.js";
-import { hostAxisRuns, refusedResult } from "./session_sandbox.js";
+import { hostAxisRuns, markedInSandbox, refusedResult, SANDBOX_LOST, SANDBOX_LOST_TEXT } from "./session_sandbox.js";
 
 const CGROUP_ROOT = "/sys/fs/cgroup";
 const CONTROLLERS = ["cpu", "memory", "pids"];
@@ -88,6 +88,8 @@ function sleepMs(ms) {
 export class LeaseCgroups {
   #root;
   #leases = new Set();
+  /** @type {Map<string, Promise<boolean>>} */
+  #released = new Map();
 
   constructor(root) {
     this.#root = root;
@@ -144,15 +146,50 @@ export class LeaseCgroups {
     if (existsSync(join(dir, "memory.swap.max"))) writeFileSync(join(dir, "memory.swap.max"), "0");
     writeFileSync(join(dir, "cpu.max"), `${Math.round(cpus * CPU_PERIOD_US)} ${CPU_PERIOD_US}`);
     this.#leases.add(id);
+    this.#released.delete(id);
     return join(dir, "cgroup.procs");
   }
 
-  /** Kill whatever still runs in `leaseId`'s cgroup, then remove it. */
-  async release(leaseId) {
+  /** Whether nothing runs in `leaseId`'s cgroup or below it (cgroup.events):
+   *  true without one, false when that cannot be read. */
+  idle(leaseId) {
     const id = safeLeaseId(leaseId);
-    if (!id || !this.#leases.has(id)) return;
-    this.#leases.delete(id);
+    if (!id) return false;
     const dir = join(this.#root, `lease-${id}`);
+    try {
+      return /^populated 0$/m.test(readFileSync(join(dir, "cgroup.events"), "utf8"));
+    } catch (e) {
+      return e.code === "ENOENT" && !existsSync(dir);
+    }
+  }
+
+  /** Kill whatever still runs in `leaseId`'s cgroup, then remove it. Whether
+   *  it emptied: false when its processes outlive about a second, or it cannot
+   *  be removed. Every call for one lease gets the first one's answer. */
+  release(leaseId) {
+    const id = safeLeaseId(leaseId);
+    if (!id) return Promise.resolve(false);
+    if (!this.#released.has(id)) {
+      if (!this.#leases.has(id)) return Promise.resolve(this.idle(id));
+      this.#leases.delete(id);
+      this.#released.set(id, this.#remove(join(this.#root, `lease-${id}`)));
+    }
+    return this.#released.get(id);
+  }
+
+  /** Whether `leaseId`'s commands have ended, without ending them: once a
+   *  release started, its answer or, when that was no, whether the cgroup is
+   *  idle now. Processes that outlived the release's wait end later, and a
+   *  no that stayed would refuse every later turn of the work. */
+  async quiet(leaseId) {
+    const id = safeLeaseId(leaseId);
+    if (!id) return false;
+    const released = this.#released.get(id);
+    if (!released) return this.idle(id);
+    return (await released) || this.idle(id);
+  }
+
+  async #remove(dir) {
     try {
       if (existsSync(join(dir, "cgroup.kill"))) writeFileSync(join(dir, "cgroup.kill"), "1");
     } catch {
@@ -161,13 +198,15 @@ export class LeaseCgroups {
     for (let attempt = 0; attempt < 50; attempt++) {
       try {
         rmdirSync(dir);
-        return;
+        return true;
       } catch (e) {
+        if (e.code === "ENOENT") return true;
         // EBUSY: its processes are still dying. Anything else will not change.
-        if (e.code !== "EBUSY") return;
+        if (e.code !== "EBUSY") return false;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
     }
+    return false;
   }
 
   async close() {
@@ -224,4 +263,55 @@ export function runInLeaseCgroup({ leaseCgroups, leaseId, values, run }) {
     return Promise.resolve(refusedResult("limits_unavailable", `lease cgroup: ${e.code || e.message}`));
   }
   return run(procs);
+}
+
+/**
+ * A lease's host AXIS call (runInLeaseCgroup) as one of `calls`
+ * (HostLeaseCalls, axis.js), so the `.axis-tmp` a call cut short leaves goes
+ * once no call of the lease runs and its cgroup, where it has one, is empty.
+ * Refused (lease_ended), never run, when the lease ended while it waited,
+ * and (sandbox_lost) when a session sandbox under `stateRoot` holds the
+ * lease's latest files, which its host directory lacks.
+ */
+export function runHostLeaseCall({ calls, leaseCgroups, leaseId, values, tmpdir, run, stateRoot = null }) {
+  if (stateRoot && markedInSandbox(stateRoot, leaseId)) {
+    return Promise.resolve(refusedResult(SANDBOX_LOST, SANDBOX_LOST_TEXT));
+  }
+  const idle = values && leaseCgroups ? () => leaseCgroups.idle(leaseId) : () => true;
+  return calls.run({
+    leaseId,
+    tmpdir,
+    idle,
+    call: () => runInLeaseCgroup({ leaseCgroups, leaseId, values, run }),
+    ended: () => refusedResult("lease_ended", "the lease ended before the call could start; nothing ran"),
+  });
+}
+
+/**
+ * The workspace seeder's `executor` where calls run on host AXIS, whose lease
+ * directories are the host's: a lease is current once no call of it runs
+ * (`calls()`'s HostLeaseCalls, after a cut call's leftover is cleared) and
+ * its commands ended (`cgroups()`'s LeaseCgroups). Its commands are never
+ * ended here: a retired lease's were when it was retired. A lease whose
+ * calls or commands outlived that is source_busy, not copied. Without a
+ * cgroup, a command a call that returned left running is not seen. A current
+ * lease is held: its next call waits until the caller has copied its files
+ * and calls `release`.
+ */
+export function hostLeaseSettler(cgroups, calls = () => null) {
+  return {
+    async settle(leaseId) {
+      const hostCalls = calls();
+      await hostCalls?.cleared(leaseId);
+      const release = hostCalls?.hold(leaseId);
+      const busy = () => {
+        release?.();
+        return { current: false, inSandbox: false, error: "source_busy" };
+      };
+      if (hostCalls?.running(leaseId)) return busy();
+      const leaseCgroups = cgroups();
+      if (leaseCgroups && !(await leaseCgroups.quiet(leaseId))) return busy();
+      return { current: true, inSandbox: false, ...(release ? { release } : {}) };
+    },
+  };
 }

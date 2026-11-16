@@ -29,6 +29,7 @@ export const GATEWAY_OPS = new Set([
   "commitTurnChild",
   "commitCatalogChildren",
   "retireLeaseCone",
+  "retireTurnCone",
   "commitPolicyProbe",
   "commitPublishGrant",
   "consumePublishGrant",

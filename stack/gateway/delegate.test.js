@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,6 +23,7 @@ import { createUnifiedGateway } from "./unified_server.js";
 import { askSessionDoor } from "./session_door.js";
 import { retireLeaseCone } from "./tool_plane/broker.js";
 import { readHead } from "./tool_plane/workspace_seed.js";
+import { inSandboxDir } from "./tool_plane/session_sandbox.js";
 import { startFakeDefenseClaw } from "../shared/testing/fake_defenseclaw.js";
 
 const HARNESS = fileURLToPath(new URL("../shared/testing/fake_subagent.mjs", import.meta.url));
@@ -46,6 +47,37 @@ const fileExec = async (command, { cwd }) => {
   }
   return done(`ran ${command}`);
 };
+/** A session-sandbox helper whose sandboxes keep their own copy of each
+ *  imported lease directory, running fileExec there: a file a command writes
+ *  reaches the host only when it is synced back. */
+function emulatedHelper(stateRoot) {
+  const disks = mkdtempSync(join(tmpdir(), "delegate-vm-"));
+  let n = 0;
+  const create = async () => {
+    const disk = join(disks, `sbx-${++n}`);
+    mkdirSync(disk);
+    return {
+      handle: { sandbox_id: `sbx-${n}` },
+      bindInfo: () => ({ sandbox_id: `sbx-${n}`, backend: "emulated", assurance: "high", boot_ms: 1, enforcing: true }),
+      importPath: async (path) => cpSync(join(stateRoot, path), join(disk, path), { recursive: true, force: true }),
+      exec: ({ command, cwd }) => fileExec(command.replace(/^(ulimit [^;]*; )+/, ""), { cwd: join(disk, cwd) }),
+      syncBack: async ({ path, keep }) => {
+        const host = join(stateRoot, path);
+        const fresh = `${host}.sync`;
+        cpSync(join(disk, path), fresh, { recursive: true });
+        for (const k of keep) {
+          rmSync(join(fresh, k), { recursive: true, force: true });
+          if (existsSync(join(host, k))) cpSync(join(host, k), join(fresh, k), { recursive: true });
+        }
+        rmSync(host, { recursive: true, force: true });
+        renameSync(fresh, host);
+        return { files: 1, bytes: 0, skipped: [] };
+      },
+      close: async () => {},
+    };
+  };
+  return { create, cleanup: () => rmSync(disks, { recursive: true, force: true }) };
+}
 /** A delegate result's answer: what follows its first paragraph. */
 const answerOf = (text) => JSON.parse(text.slice(text.indexOf("\n\n") + 2));
 const until = async (check, ms = 10_000) => {
@@ -84,7 +116,7 @@ function deskDoor(dir, desk) {
   };
 }
 
-async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null } = {}) {
+async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = null, sandboxed = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "delegate-"));
   const door = desk ? deskDoor(dir, desk) : null;
   const dc = await startFakeDefenseClaw({ mode: "enforce" });
@@ -113,9 +145,17 @@ async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = nul
     GAS_DELEGATE_HARNESS: HARNESS,
     GATEWAY_MCP_TOKEN: "parent-token",
     ...(door ? { GATEWAY_SESSION_DOOR: door.path } : {}),
+    ...(sandboxed ? { SANDBOX_SOCKET: "/nonexistent/helper.sock" } : {}),
     ...extra,
   };
-  const gw = createUnifiedGateway({ env, exec, ...(door ? { sessionDoor: door.sessionDoor } : {}) });
+  const helper = sandboxed ? emulatedHelper(env.AXIS_STATE_ROOT) : null;
+  const gw = createUnifiedGateway({
+    env,
+    // An injected exec runs in place of the sandbox.
+    exec: helper ? null : exec,
+    ...(helper ? { createSandbox: helper.create } : {}),
+    ...(door ? { sessionDoor: door.sessionDoor } : {}),
+  });
   if (door) await gw.door.listen();
   await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
   const port = gw.httpServer.address().port;
@@ -151,6 +191,7 @@ async function withDelegation(fn, { env: extra = {}, exec = echoExec, desk = nul
     await fn({ gw, env, port, post, rows, lease, childrenOf, dir, shut });
   } finally {
     await shut();
+    helper?.cleanup();
     await dc.close();
     up.server.close();
     await rm(dir, { recursive: true, force: true });
@@ -172,7 +213,7 @@ test("delegate mints the subagent's lease under the turn, runs it on a gateway o
     const answer = JSON.parse(out.answer);
     assert.equal(answer.lease, out.lease);
     assert.equal(answer.depth, 1);
-    assert.deepEqual(answer.tools, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "write"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
+    assert.deepEqual(answer.tools, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"], "below GAS_DELEGATE_DEPTH a subagent delegates too");
     assert.equal(answer.runs.length, 1);
     assert.equal(answer.runs[0].isError, false);
     assert.match(answer.runs[0].text, /ran pytest -x/);
@@ -389,7 +430,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     await post(conversation("run the tests"));
     const { client, names } = await tools(port);
     try {
-      assert.deepEqual(names, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "write"]);
+      assert.deepEqual(names, ["delegate", "edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
       const res = await client.callTool({ name: "delegate", arguments: { task: "run the tests RUN<<pytest -q>>" } });
       assert.equal(res.isError, undefined);
       assert.match(res.content[0].text, /^Sub-agent parent\.sub-\w+ answered/);
@@ -401,7 +442,7 @@ test("the model reaches delegate through /mcp only when GAS_DELEGATE=on", async 
     async ({ port }) => {
       const { client, names } = await tools(port);
       await client.close();
-      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
+      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
     },
     { env: { GAS_DELEGATE: "off" } },
   );
@@ -423,7 +464,7 @@ test("a subagent delegates in turn: each level's lease hangs off the turn above 
     assert.deepEqual([two.depth, two.tools.includes("delegate")], [2, true]);
     assert.match(two.delegated[0].text, /answered \(level 3, /);
     const three = answerOf(two.delegated[0].text);
-    assert.deepEqual(three.tools, ["edit", "glob", "grep", "read", "run", "session_info", "write"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
+    assert.deepEqual(three.tools, ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"], "level 3 of GAS_DELEGATE_DEPTH=3 does not delegate");
     assert.match(three.runs[0].text, /ran pytest -k two/);
 
     const starts = Object.fromEntries(rows("axis.subagent.start").map((e) => [e.subagent.depth, e.subagent]));
@@ -449,7 +490,7 @@ test("with GAS_DELEGATE_DEPTH=1 a subagent is not offered delegate", async () =>
       const out = await gw.delegate("run the tests DELEGATE[[run the tests]]");
       assert.equal(out.outcome, "answered", out.text);
       const one = JSON.parse(out.answer);
-      assert.deepEqual(one.tools, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
+      assert.deepEqual(one.tools, ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
       assert.deepEqual(one.delegated, [{ text: "delegate is not offered", isError: true }]);
     },
     { env: { GAS_DELEGATE_DEPTH: "1" } },
@@ -531,6 +572,56 @@ test("a subagent starts from the delegating turn's files, and the files it chang
     { exec: fileExec },
   );
 });
+
+test("in a session sandbox, a subagent starts from the delegating turn's files that are still only in the sandbox", async () => {
+  await withDelegation(
+    async ({ gw, env, post, rows }) => {
+      await post(conversation("run the tests"));
+      await gw.runTool("write app.py v1");
+      const turn = gw.identity.turnLeaseId;
+      const out = await gw.delegate("run the tests RUN<<cat app.py>>");
+      assert.equal(out.outcome, "answered", out.text);
+      assert.match(JSON.parse(out.answer).runs[0].text, /^v1/, "it starts from this turn's files");
+      const seed = rows("axis.workspace_seed").find((r) => r.source_lease_id === turn && r.lease_id !== turn);
+      assert.ok(seed, "the subagent's lease was seeded from the turn");
+      assert.equal(seed.refused, null);
+      assert.equal(seed.source_synced, true);
+      assert.equal(existsSync(join(inSandboxDir(env.AXIS_STATE_ROOT), turn)), true, "the turn still runs in its sandbox");
+    },
+    { sandboxed: true },
+  );
+});
+
+test(
+  "on host AXIS without lease limits, a subagent does not start from files a command of the turn is still writing",
+  { skip: process.platform === "win32" && "the stand-in for axis is a shell script" },
+  async () => {
+    const bin = await mkdtemp(join(tmpdir(), "delegate-axis-"));
+    const axis = join(bin, "axis");
+    // Runs the command AXIS was given, without a sandbox: what this test needs is host calls.
+    await writeFile(axis, '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+    try {
+      await withDelegation(
+        async ({ gw, post, rows }) => {
+          await post(conversation("run the tests"));
+          assert.equal((await gw.runTool("echo v1 > app.py")).ran, true);
+          const turn = gw.identity.turnLeaseId;
+          const writing = gw.runTool("sleep 1; echo v2 > app.py");
+          await new Promise((r) => setTimeout(r, 200));
+          const out = await gw.delegate("run the tests RUN<<cat app.py>>");
+          const seed = rows("axis.workspace_seed").find((r) => r.source_lease_id === turn && r.lease_id !== turn);
+          assert.ok(seed, out.text);
+          assert.equal(seed.refused, "source_busy", "the turn's command was still running");
+          assert.doesNotMatch(out.answer ?? "", /v1/, "the subagent ran nothing on a copy taken mid-write");
+          assert.equal((await writing).ran, true);
+        },
+        { exec: null, env: { AXIS_BIN: axis, GAS_LEASE_LIMITS: "off" } },
+      );
+    } finally {
+      await rm(bin, { recursive: true, force: true });
+    }
+  },
+);
 
 test("changes come back level by level: what a subagent takes from its own subagent reaches the turn above it", async () => {
   await withDelegation(

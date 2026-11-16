@@ -150,7 +150,7 @@ export function controlArchive(socketPath, op, { timeoutMs = ARCHIVE_TIMEOUT_MS,
     const take = (chunk) => {
       parts.push(chunk);
       received += chunk.length;
-      if (received >= header.bytes) finish(resolve, Buffer.concat(parts).subarray(0, header.bytes));
+      if (received >= header.bytes) finish(resolve, { archive: Buffer.concat(parts).subarray(0, header.bytes), retries: header.retries });
     };
     socket.on("connect", () => {
       socket.write(JSON.stringify({ version: CONTROL_PROTOCOL_VERSION, op }) + "\n");
@@ -179,7 +179,7 @@ export function controlArchive(socketPath, op, { timeoutMs = ARCHIVE_TIMEOUT_MS,
         finish(reject, new SandboxError("protocol", `bad archive header ${JSON.stringify(response.body)}`));
         return;
       }
-      header = { bytes };
+      header = { bytes, retries: Array.isArray(response.body.retries) ? response.body.retries : [] };
       parts = [];
       take(buffered.subarray(newline + 1));
     });
@@ -384,14 +384,15 @@ export class SessionSandbox {
   async syncBack({ keep = [], path } = {}) {
     if (this.tree) {
       if (!path) throw new SandboxError("invalid_request", "sync_back of a kept tree needs a path");
-      const archive = await controlArchive(this.socketPath, {
+      const { archive, retries } = await controlArchive(this.socketPath, {
         operation: "fetch_archive",
         sandbox_id: this.handle.sandbox_id,
         path,
       });
       const keepArgs = keep.flatMap((name) => ["--keep", name]);
       const { stdout } = await runTree(this.tree.bin, ["unpack", this.tree.root, path, ...keepArgs], { input: archive });
-      return JSON.parse(stdout.toString("utf8"));
+      const synced = JSON.parse(stdout.toString("utf8"));
+      return retries.length ? { ...synced, retries } : synced;
     }
     const body = await controlRequest(
       this.socketPath,

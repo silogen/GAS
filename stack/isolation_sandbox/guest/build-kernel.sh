@@ -11,7 +11,7 @@
 # probe refuses the sandbox. Upstream kernel.org sources do not boot under
 # Firecracker's ACPI tables, hence the amazonlinux tree. 6.1 only has Landlock
 # ABI 2 and AXIS needs >= 3, hence 6.18 (the Firecracker config for it first
-# ships in v1.17.0; the resulting kernel boots on Firecracker v1.13.1).
+# ships in v1.17.0, the release `platforms/halo/versions.env` pins).
 #
 #   bash guest/build-kernel.sh [out_dir]
 #

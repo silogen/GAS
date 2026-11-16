@@ -1,0 +1,498 @@
+{
+  "harness": "claude-code",
+  "version": "2.1.121 (Claude Code)",
+  "captured_at": "2026-11-13T13:35:16.786Z",
+  "mcp_server": "axis",
+  "served": [
+    "run",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "session_info"
+  ],
+  "run_called": true,
+  "result_returned": true,
+  "harness_exit": {
+    "exit": 0,
+    "signal": null,
+    "timedOut": false
+  },
+  "requests": [
+    {
+      "method": "HEAD",
+      "path": "/",
+      "wire": null,
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "connection",
+        "host",
+        "user-agent"
+      ],
+      "user_agent": "Bun/1.3.14",
+      "body": null,
+      "answered": "text"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "wire": "anthropic-messages",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-dangerous-direct-browser-access",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-app",
+        "x-claude-code-session-id",
+        "x-stainless-arch",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "claude-cli/2.1.121 (external, sdk-cli)",
+      "body": {
+        "model": "claude-haiku-4-5-20251001",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": ""
+              }
+            ]
+          }
+        ],
+        "system": [
+          {
+            "type": "text",
+            "text": ""
+          },
+          {
+            "type": "text",
+            "text": ""
+          },
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "tools": [],
+        "metadata": {},
+        "max_tokens": 32000,
+        "temperature": 1,
+        "output_config": {},
+        "stream": true
+      },
+      "answered": "text"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "wire": "anthropic-messages",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-dangerous-direct-browser-access",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-app",
+        "x-claude-code-session-id",
+        "x-stainless-arch",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "claude-cli/2.1.121 (external, sdk-cli)",
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>..."
+              },
+              {
+                "type": "text",
+                "text": ""
+              }
+            ]
+          }
+        ],
+        "system": [
+          {
+            "type": "text",
+            "text": ""
+          },
+          {
+            "type": "text",
+            "text": ""
+          },
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "tools": [
+          {
+            "name": "Agent"
+          },
+          {
+            "name": "AskUserQuestion"
+          },
+          {
+            "name": "Bash"
+          },
+          {
+            "name": "CronCreate"
+          },
+          {
+            "name": "CronDelete"
+          },
+          {
+            "name": "CronList"
+          },
+          {
+            "name": "Edit"
+          },
+          {
+            "name": "EnterPlanMode"
+          },
+          {
+            "name": "EnterWorktree"
+          },
+          {
+            "name": "ExitPlanMode"
+          },
+          {
+            "name": "ExitWorktree"
+          },
+          {
+            "name": "Glob"
+          },
+          {
+            "name": "Grep"
+          },
+          {
+            "name": "Monitor"
+          },
+          {
+            "name": "NotebookEdit"
+          },
+          {
+            "name": "PushNotification"
+          },
+          {
+            "name": "Read"
+          },
+          {
+            "name": "RemoteTrigger"
+          },
+          {
+            "name": "ScheduleWakeup"
+          },
+          {
+            "name": "Skill"
+          },
+          {
+            "name": "TaskOutput"
+          },
+          {
+            "name": "TaskStop"
+          },
+          {
+            "name": "TodoWrite"
+          },
+          {
+            "name": "WebFetch"
+          },
+          {
+            "name": "WebSearch"
+          },
+          {
+            "name": "Write"
+          },
+          {
+            "name": "mcp__axis__edit"
+          },
+          {
+            "name": "mcp__axis__glob"
+          },
+          {
+            "name": "mcp__axis__grep"
+          },
+          {
+            "name": "mcp__axis__read"
+          },
+          {
+            "name": "mcp__axis__run"
+          },
+          {
+            "name": "mcp__axis__session_info"
+          },
+          {
+            "name": "mcp__axis__write"
+          }
+        ],
+        "metadata": {},
+        "max_tokens": 32000,
+        "thinking": {},
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            }
+          ]
+        },
+        "output_config": {
+          "effort": "high"
+        },
+        "stream": true
+      },
+      "answered": {
+        "call": {
+          "name": "mcp__axis__run",
+          "namespace": null
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "wire": "anthropic-messages",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-dangerous-direct-browser-access",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-app",
+        "x-claude-code-session-id",
+        "x-stainless-arch",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ],
+      "user_agent": "claude-cli/2.1.121 (external, sdk-cli)",
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>..."
+              },
+              {
+                "type": "text",
+                "text": ""
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_b30ab54936bedb3a",
+                "name": "mcp__axis__run",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "tool_use_id": "toolu_b30ab54936bedb3a",
+                "type": "tool_result",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": ""
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "system": [
+          {
+            "type": "text",
+            "text": ""
+          },
+          {
+            "type": "text",
+            "text": ""
+          },
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "tools": [
+          {
+            "name": "Agent"
+          },
+          {
+            "name": "AskUserQuestion"
+          },
+          {
+            "name": "Bash"
+          },
+          {
+            "name": "CronCreate"
+          },
+          {
+            "name": "CronDelete"
+          },
+          {
+            "name": "CronList"
+          },
+          {
+            "name": "Edit"
+          },
+          {
+            "name": "EnterPlanMode"
+          },
+          {
+            "name": "EnterWorktree"
+          },
+          {
+            "name": "ExitPlanMode"
+          },
+          {
+            "name": "ExitWorktree"
+          },
+          {
+            "name": "Glob"
+          },
+          {
+            "name": "Grep"
+          },
+          {
+            "name": "Monitor"
+          },
+          {
+            "name": "NotebookEdit"
+          },
+          {
+            "name": "PushNotification"
+          },
+          {
+            "name": "Read"
+          },
+          {
+            "name": "RemoteTrigger"
+          },
+          {
+            "name": "ScheduleWakeup"
+          },
+          {
+            "name": "Skill"
+          },
+          {
+            "name": "TaskOutput"
+          },
+          {
+            "name": "TaskStop"
+          },
+          {
+            "name": "TodoWrite"
+          },
+          {
+            "name": "WebFetch"
+          },
+          {
+            "name": "WebSearch"
+          },
+          {
+            "name": "Write"
+          },
+          {
+            "name": "mcp__axis__edit"
+          },
+          {
+            "name": "mcp__axis__glob"
+          },
+          {
+            "name": "mcp__axis__grep"
+          },
+          {
+            "name": "mcp__axis__read"
+          },
+          {
+            "name": "mcp__axis__run"
+          },
+          {
+            "name": "mcp__axis__session_info"
+          },
+          {
+            "name": "mcp__axis__write"
+          }
+        ],
+        "metadata": {},
+        "max_tokens": 32000,
+        "thinking": {},
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            }
+          ]
+        },
+        "output_config": {
+          "effort": "high"
+        },
+        "stream": true
+      },
+      "answered": "text"
+    }
+  ]
+}

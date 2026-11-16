@@ -23,6 +23,7 @@ import { approvalClientFromEnv } from "./approval_client.js";
 import { startApprover } from "../approver/server.js";
 import { readLines, requestOnce, send } from "../approver/protocol.js";
 import { defaultCatalogPath } from "../shared/catalog.js";
+import { startFakeAnthropic } from "../shared/testing/fake_anthropic.js";
 
 const ipc = (dir, name) =>
   process.platform === "win32" ? `\\\\.\\pipe\\gas-test-${randomUUID().slice(0, 8)}-${name}` : join(dir, `${name}.sock`);
@@ -644,6 +645,57 @@ test("an approval for a turn the user has moved past is stale and mints nothing"
     assert.equal(db.prepare("SELECT COUNT(*) n FROM leases WHERE envelope='WriteCapable'").get().n, 0);
     db.close();
   });
+});
+
+test("a held turn the harness re-sends stays the one held turn: no second hold, no second approval request", async () => {
+  const api = await startFakeAnthropic();
+  const upstream = { LEMON_UPSTREAM: api.url, LEMON_TRANSLATE_LOCAL: "0", DEVICE_SAMPLE_INTERVAL_MS: "0" };
+  try {
+    await withApprover(
+      async ({ gw, env, approver, admin, approvalRows }) => {
+        await new Promise((r) => gw.httpServer.listen(0, "127.0.0.1", r));
+        const post = async () => {
+          const res = await fetch(`http://127.0.0.1:${gw.httpServer.address().port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "m", max_tokens: 16, messages: [{ role: "user", content: "apply the fix and patch the production file" }] }),
+          });
+          await res.text();
+          return res.status;
+        };
+        try {
+          assert.equal(await post(), 200);
+          const held = gw.identity.turnLeaseId;
+          await waitFor(() => approver.pending.size === 1);
+          assert.equal(await post(), 200);
+          assert.equal(gw.identity.turnLeaseId, held);
+          assert.equal((await gw.runTool("echo attempt")).event.envelope, "ReadOnly");
+          assert.equal(approver.pending.size, 1);
+          assert.deepEqual(approvalRows().map((r) => [r.event, r.held_lease_id]), [["axis.approval.pending", held]]);
+          const db = new Database(env.AUDIT_DB, { readonly: true });
+          try {
+            const root = db.prepare("SELECT lease_id FROM leases WHERE parent_lease_id IS NULL").get().lease_id;
+            assert.deepEqual(db.prepare("SELECT lease_id, envelope FROM leases WHERE parent_lease_id = ?").all(root), [{ lease_id: held, envelope: "ReadOnly" }]);
+            assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE event = 'llm.turn_classified'").get().n, 1);
+          } finally {
+            db.close();
+          }
+
+          // The approval asked for on the first send still decides that turn.
+          const [id] = approver.pending.keys();
+          await admin({ op: "approve", approval_id: id });
+          await gw.approvalsSettled();
+          assert.equal(approvalRows().find((r) => r.event === "axis.approval.decided").outcome, "approved");
+          assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+        } finally {
+          await new Promise((r) => gw.httpServer.close(r));
+        }
+      },
+      { env: upstream },
+    );
+  } finally {
+    await api.close();
+  }
 });
 
 test("stop revokes the session's leases; the next call refuses", async () => {
