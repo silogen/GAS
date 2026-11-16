@@ -8,14 +8,19 @@
 # start that: it needs a sandbox helper that can boot the VM, a channel
 # between the two, the command the harness runs, and the model the local
 # Lemonade serves. This sets them up, runs run_unified.sh in the foreground,
-# and on Ctrl-C stops the gateway and the helper.
+# and on Ctrl-C (with --prompt, once claude ends) stops the gateway and the
+# helper.
 #
 #   source stack/platforms/halo/env.sh
 #   bash stack/platforms/halo/run_vm_gateway.sh                    # Claude Code on a terminal in the VM
-#   bash stack/platforms/halo/run_vm_gateway.sh --prompt "<task>"  # one claude -p run
+#   bash stack/platforms/halo/run_vm_gateway.sh --prompt "<task>"  # one claude -p run: prints its answer and returns
 #
 # On a terminal, attach from another shell with the command it prints
 # (scripts/gas_terminal.mjs attach); Ctrl-] detaches and the harness goes on.
+# With --prompt the helper does not report when the detached claude ends, so
+# this asks the VM, as the harness user, every 2 s; once claude is gone it
+# prints the VM's /home/harness/harness.log, where claude -p writes the
+# answer, and stops the gateway and the helper.
 #
 # Needs: npm ci in stack/; install_microvm.sh's artifacts in MICROVM_ARTIFACTS
 # (firecracker, vmlinux, rootfs.ext4, claude-harness); /dev/kvm; cargo; and a
@@ -30,6 +35,7 @@
 #   HARNESS_PERMISSION_MODE  default        Claude Code's permission mode on the
 #                                           terminal (never bypassPermissions)
 #   HELPER_WAIT_S            60             how long to wait for the helper's socket
+#   PROMPT_START_S           300            --prompt: how long to wait for claude to start in the VM
 #   GAS_LAYOUT               user           a checkout the desk user can change
 #                                           (gas_layout.js); system is the installer's
 #   every run_unified.sh variable, AUDIT_DB (./audit.db) among them.
@@ -185,4 +191,35 @@ if [ -z "$PROMPT" ]; then
 fi
 bash "$STACK/gateway/run_unified.sh" </dev/null &
 GW_PID=$!
-wait "$GW_PID"
+if [ -z "$PROMPT" ]; then
+  wait "$GW_PID"
+  exit
+fi
+
+# The harness user's view of the VM: claude in its processes, and what it wrote.
+probe(){ HARNESS_WAIT=1 HARNESS_TIMEOUT_MS=15000 node "$STACK/scripts/guest_sandbox_ctl.mjs" harness /usr/local/bin/axis-channel harness-probe "$@" 2>/dev/null; }
+# claude_runs: 0 it runs, 1 it does not, 2 the VM did not answer.
+claude_runs(){ local p; p="$(probe procs)" || return 2; grep -qw claude <<<"$p"; }
+wrote(){ local t; t="$(probe cat /home/harness/harness.log)" && [ -n "$t" ]; }
+gw_alive(){ kill -0 "$GW_PID" 2>/dev/null || die "the gateway exited before claude -p finished; see its output above"; }
+start_s="${PROMPT_START_S:-300}" started=0
+for _ in $(seq 1 $((start_s / 2))); do
+  gw_alive
+  if claude_runs || wrote; then started=1; break; fi
+  sleep 2
+done
+[ "$started" = 1 ] || die "claude -p did not start in the VM within ${start_s}s (PROMPT_START_S)"
+unanswered=0
+while :; do
+  gw_alive
+  rc=0; claude_runs || rc=$?
+  [ "$rc" = 1 ] && break
+  if [ "$rc" = 2 ]; then
+    unanswered=$((unanswered + 1))
+    [ "$unanswered" -lt 3 ] || die "the VM stopped answering whether claude -p still runs"
+  else unanswered=0; fi
+  sleep 2
+done
+out="$(probe cat /home/harness/harness.log)" || die "claude -p ended, and its /home/harness/harness.log could not be read"
+echo "[vm-gateway] claude -p ended; its output (the VM's /home/harness/harness.log):" >&2
+if [ -n "$out" ]; then printf '%s\n' "$out"; else echo "[vm-gateway] (it wrote nothing)" >&2; fi
