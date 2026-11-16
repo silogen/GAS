@@ -103,6 +103,7 @@ const GROUP = [
   "gas-broker-helper:x:962:gas-broker,gas-sandbox",
   "gas-broker-proxy:x:963:gas-broker,gas-cred",
   "gas-helper-socket:x:964:gas-sandbox,gas",
+  "gas-broker-approver:x:965:gas-broker,gas-approver",
   "gas-broker:x:970:",
   "gas-sandbox:x:975:",
   "gas-approver:x:980:",
@@ -362,9 +363,11 @@ const BROKER_ENV = {
   BROKER_GATEWAY_SOCKET: "/run/gas-broker/gateway.sock",
   BROKER_HELPER_SOCKET: "/run/gas-broker/helper.sock",
   BROKER_PROXY_SOCKET: "/run/gas-broker/proxy.sock",
+  BROKER_APPROVER_SOCKET: "/run/gas-broker/approver.sock",
   BROKER_GATEWAY_GID: "961",
   BROKER_HELPER_GID: "962",
   BROKER_PROXY_GID: "963",
+  BROKER_APPROVER_GID: "965",
   AXIS_POLICY_DIR: "/opt/gas/stack/platforms/halo",
   LEDGER_TPM_AUTH_FILE: "/etc/gas/ledger-key.auth",
   LEDGER_TPM_PUBKEY_FILE: "/etc/gas/ledger-key.pub.pem",
@@ -407,6 +410,11 @@ test("each broker socket is open to its one client; a group two services share i
     /group gas-broker-helper holds gas-sandbox, gas; it is for one client/,
   );
   some(brokerProblems(() => {}, { env: { ...BROKER_ENV, BROKER_PROXY_GID: "" } }), /BROKER_PROXY_GID unset/);
+  some(brokerProblems(() => {}, { env: { ...BROKER_ENV, BROKER_APPROVER_GID: "" } }), /BROKER_APPROVER_GID unset/);
+  some(
+    brokerProblems(() => {}, { group: widen("gas-broker-approver:x:965:gas-broker,gas-approver", "gas") }),
+    /group gas-broker-approver holds gas-approver, gas; it is for one client/,
+  );
   some(brokerProblems((f) => { f["/run/gas-broker"] = dir(DESK, 0o755); }), /BROKER_GATEWAY_SOCKET: \/run\/gas-broker is owned by uid 1000/);
 });
 

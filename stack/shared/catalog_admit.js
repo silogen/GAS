@@ -301,10 +301,12 @@ export function turnGrantFromCatalog(catalog, { envelope = null, egress = [], ca
 /**
  * The broker's grant for catalog children, from its own catalog. A mint
  * decision gets its row's envelope, and the row's egress and AXIS capabilities
- * it asks for. A label the catalog lacks, a row without its own authority
- * boundary, or a row needing approval the decision does not carry is not minted.
+ * it asks for. A label the catalog lacks or a row without its own authority
+ * boundary is not minted, nor is a row needing approval unless `approved(d)`
+ * says the broker holds an approval for that label. Decisions come over the
+ * gateway's socket, so an "approved" reason on one is only the gateway's claim.
  */
-export function childGrantsFromCatalog(catalog, decisions) {
+export function childGrantsFromCatalog(catalog, decisions, { approved = () => false } = {}) {
   if (!Array.isArray(decisions)) return [];
   const rows = rowsByLabel(catalog);
   return decisions.map((d) => {
@@ -314,7 +316,7 @@ export function childGrantsFromCatalog(catalog, decisions) {
     if (row.authority_boundary !== true) {
       return { ...d, mint: false, action: "fold", reason: "no_authority_boundary" };
     }
-    if (row.approval === "require_approval" && d.reason !== "approved") {
+    if (row.approval === "require_approval" && !approved(d)) {
       return { ...d, mint: false, action: "require_approval", reason: "catalog_require_approval" };
     }
     return {

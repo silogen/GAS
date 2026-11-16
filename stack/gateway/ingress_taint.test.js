@@ -166,8 +166,8 @@ test("an outside result taints the session even when clean: the write turn it ar
       );
       assert.match(
         (await gw.runTool("git push origin main")).mcpText,
-        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); command was not run$/,
-        "a refused push says what took the network away",
+        /^\[blocked\] egress refused: ReadOnly has no network, because the session read outside content \(mcp__qa__ask, \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\); turn \d+ asked for WriteCapable[^;]*, which needs an approver's decision, and no approver service is set: the turn stays ReadOnly; command was not run$/,
+        "a refused push says what took the network away, and that the held turn will not widen",
       );
 
       // GATEWAY_APPROVER no longer pre-authorizes a write turn in this session...
@@ -272,6 +272,35 @@ test("the approver gets the narrowed turn again with the taint, and can still gr
       await admin({ op: "approve", approval_id: again.approval_id });
       await waitFor(() => approver.pending.size === 0);
       await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
+    },
+    { approver: true },
+  );
+});
+
+test("an approval given on a taint the session no longer has mints nothing, and the turn is asked again with the current taint", async () => {
+  await withGateway(
+    async ({ gw, post, approver, admin, rows }) => {
+      await post(conversation(FIX));
+      await waitFor(() => approver.pending.size === 1);
+      const [first] = (await admin({ op: "list" })).pending;
+      assert.equal(first.taint, null);
+
+      await post(conversation(FIX, [{ id: "toolu_1", tool: "mcp__axis__run", text: POISON }]));
+      assert.equal(approver.pending.size, 1, "the taint narrows the held turn without a second request");
+      await admin({ op: "approve", approval_id: first.approval_id });
+      await waitFor(() => approver.pending.size === 1 && !approver.pending.has(first.approval_id));
+      assert.equal((await gw.runTool("echo after")).event.envelope, "ReadOnly");
+      const decided = rows("axis.approval.decided").at(-1).approval;
+      assert.deepEqual([decided.approval_id, decided.outcome, decided.lease_id], [first.approval_id, "taint_changed", null]);
+
+      const [again] = (await admin({ op: "list" })).pending;
+      assert.equal(again.turn, first.turn);
+      assert.deepEqual([again.taint.reasons, again.taint.rule_ids], [["consult_veto"], ["TRUST-IGNORE-PREVIOUS"]]);
+      await admin({ op: "approve", approval_id: again.approval_id });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal(rows("axis.approval.decided").at(-1).approval.outcome, "approved");
       assert.equal((await gw.runTool("echo approved")).event.envelope, "WriteCapable");
     },
     { approver: true },
@@ -391,11 +420,11 @@ test("the approver can clear the taint with a written reason; the next result th
       assert.deepEqual([last.reasons, last.retainted_after.reason, last.cleared], [["consult_veto"], "read the answer: plain documentation", null]);
       assert.match(
         (await gw.runTool("git push origin main")).mcpText,
-        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); command was not run$/,
-        "after a clear, refusals name what tainted the session again",
+        /: ReadOnly has no network, because a tool result was withheld \(mcp__axis__run, [^)]+\); turn \d+ asked for WriteCapable[^;]* and is held for approval since \S+: wait for the approver's decision, then try again; command was not run$/,
+        "after a clear, refusals name what tainted the session again, and the turn now held for the approver",
       );
     },
-    { approver: true },
+    { approver: true, env: { GAS_HOLD_WAIT_S: "0" } },
   );
 });
 

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 // The broker as its own process. It opens AUDIT_DB and is the only process
-// that writes it. Three sockets, one per principal:
+// that writes it. Four sockets, one per principal:
 //
 //   gateway socket  the gateway's ledger: events, device samples, the reads
 //                   it makes, and the authority writers of
@@ -15,6 +15,12 @@
 //   proxy socket    the credential proxy and the file hop check a ticket, an
 //                   apply or the root lease a person's token is asked under,
 //                   against live STATE.
+//   approver socket the approver service records each turn it approves
+//                   (broker/approvals.js). With this socket, a turn lease
+//                   that needs an approver and a catalog child whose row
+//                   needs approval mint only against such a record; the
+//                   approver a gateway names, or an "approved" reason on its
+//                   decisions, counts only on a development broker without it.
 //
 // Which principal can reach which socket is file ownership and mode (see
 // platforms/halo/install_broker.sh), not anything a client says. What the
@@ -57,8 +63,9 @@ import {
   redeemHarness,
   redeemReceipt,
 } from "./checks.js";
+import { approvalRecordFromWire, checkTurnApproval, childApproved } from "./approvals.js";
 import { identityFromWire, identityPatch } from "./identity_wire.js";
-import { BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
+import { APPROVER_OPS, BROKER_EVENTS, GATEWAY_OPS, HELPER_OPS, PROXY_OPS, readLines, send } from "./protocol.js";
 
 const NARROWING_FLAGS = ["AXIS_ADMISSION_REFUSE", "AXIS_ADMISSION_REQUIRE_APPROVAL"];
 const INTENT_FLAGS = ["AXIS_NEW_WORK", "AXIS_COMPLETE"];
@@ -161,9 +168,11 @@ export async function startBroker({
   gatewaySocket,
   helperSocket = null,
   proxySocket = null,
+  approverSocket = null,
   gatewayGid = null,
   helperGid = null,
   proxyGid = null,
+  approverGid = null,
   env = process.env,
   receiptTtlS = DEFAULT_RECEIPT_TTL_S,
   log = () => {},
@@ -200,6 +209,7 @@ export async function startBroker({
   }
   // AXIS_CATALOG_LEASE_MAP lets a test name catalog children; production mints its own ids.
   const gatewayLeaseIds = !isProduction(env);
+  const gatewayApproves = !production && !approverSocket;
 
   const recorded = (fn) => {
     const before = sink.health().dropped;
@@ -245,6 +255,7 @@ export async function startBroker({
         trace: args.trace && typeof args.trace === "object" ? { trace_id: args.trace.trace_id ?? null } : null,
         policyWouldDeny: args.policyWouldDeny === true,
         guardUnavailable: args.guardUnavailable === true,
+        workspaceNotSeeded: str(args.workspaceNotSeeded),
         requireApproval: args.requireApproval === true,
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),
@@ -276,43 +287,78 @@ export async function startBroker({
         approval: str(args.approval),
         subagent,
       });
-      return {
-        ok: true,
-        result: writers.commitTurnChild(sink, {
-          identity: identityFromWire(args.identity),
+      const identity = identityFromWire(args.identity);
+      const parent = str(args.parent_lease_id) || identity.lineage.campaign_id || identity.lineage.lease_id || null;
+      const approval_id = str(args.approval_id);
+      let approver = gatewayApproves ? str(args.approver) : null;
+      let approvalRefused = null;
+      if (approval_id) {
+        const checked = checkTurnApproval(sink, approval_id, {
+          session: identity.session,
+          parent,
           envelope: grant.envelope,
-          approval: grant.approval,
-          approver: str(args.approver),
-          parent_lease_id: str(args.parent_lease_id),
-          egress: grant.egress,
-          catalog,
           category,
-          subagent,
-          ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
-          env: callEnv(env, args.env),
-        }),
-      };
+        });
+        if (checked.ok) approver = checked.approval.approver;
+        else {
+          approver = null;
+          approvalRefused = checked.reason;
+          log(`approval ${approval_id} refused for a turn lease: ${checked.reason}`);
+        }
+      }
+      const result = writers.commitTurnChild(sink, {
+        identity,
+        envelope: grant.envelope,
+        approval: grant.approval,
+        approver,
+        parent_lease_id: str(args.parent_lease_id),
+        egress: grant.egress,
+        catalog,
+        category,
+        subagent,
+        ttl_sec: Number.isInteger(args.ttl_sec) && args.ttl_sec > 0 ? args.ttl_sec : null,
+        env: callEnv(env, args.env),
+      });
+      if (approval_id && !approvalRefused && result?.minted && !result.held) {
+        sink.spendApprovalOnTurn(approval_id, result.lease.lease_id);
+      }
+      return { ok: true, result: approvalRefused && result ? { ...result, approval_refused: approvalRefused } : result };
     },
     commitCatalogChildren: ({ args = {} }) => {
       const parent = str(args.parent_lease_id);
       // A catalog child is never wider than the lease it is minted under.
       const parentEnvelope = parent ? sink.leases()?.get(parent)?.envelope ?? null : null;
+      // Each approved label mints once, also within one request.
+      const spending = new Set();
+      const key = (d) => `${d.approval_id}\0${d.label}`;
+      const approved = gatewayApproves
+        ? (d) => d.reason === "approved"
+        : (d) => {
+            if (spending.has(key(d)) || !childApproved(sink, d, parent)) return false;
+            spending.add(key(d));
+            return true;
+          };
       const decisions = Array.isArray(args.decisions)
-        ? capMintToEnvelope(childGrantsFromCatalog(catalog, args.decisions), parentEnvelope)
+        ? capMintToEnvelope(childGrantsFromCatalog(catalog, args.decisions, { approved }), parentEnvelope)
         : null;
       const ids = gatewayLeaseIds && args.leaseIds && typeof args.leaseIds === "object" ? args.leaseIds : null;
-      return {
-        ok: true,
-        result: writers.commitCatalogChildren(sink, {
-          parent_lease_id: parent,
-          decisions,
-          maxEnvelope: str(args.maxEnvelope),
-          presented_lease_id: str(args.presented_lease_id),
-          leaseIdFor: ids ? (label) => str(ids[label]) : null,
-        }),
-      };
+      const result = writers.commitCatalogChildren(sink, {
+        parent_lease_id: parent,
+        decisions,
+        maxEnvelope: str(args.maxEnvelope),
+        presented_lease_id: str(args.presented_lease_id),
+        leaseIdFor: ids ? (label) => str(ids[label]) : null,
+      });
+      for (const d of Array.isArray(result) ? result : []) {
+        if (d?.mint && d.lease_id && spending.has(key(d))) sink.spendApprovalOnChild(d.approval_id, d.label, d.lease_id);
+      }
+      return { ok: true, result };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
+    retireTurnCone: ({ lease_id, keep }) => ({
+      ok: true,
+      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : []),
+    }),
     // The start gate's probe receipts; the policies are this process's own.
     commitPolicyProbe: ({ args = {} }) => ({
       ok: true,
@@ -405,6 +451,19 @@ export async function startBroker({
     },
   };
 
+  const approverOps = {
+    health: () => ({ ok: true }),
+    "approval.record": (msg) => {
+      const parsed = approvalRecordFromWire(sink, msg);
+      const out = parsed.ok ? sink.recordApproval(parsed.row) : parsed;
+      if (!out.ok) {
+        log(`approval ${str(msg.approval_id) ?? "?"} not recorded: ${out.reason}`);
+        return { ok: false, error: out.reason };
+      }
+      return { ok: true, approval_id: out.approval.approval_id, expires_at: out.approval.expires_at };
+    },
+  };
+
   const conns = new Set();
   const servers = [];
   const serve = async (path, gid, ops, allowed, name) => {
@@ -437,10 +496,12 @@ export async function startBroker({
   await serve(gatewaySocket, gatewayGid, gateway, GATEWAY_OPS, "gateway");
   await serve(helperSocket, helperGid, helper, HELPER_OPS, "helper");
   await serve(proxySocket, proxyGid, proxy, PROXY_OPS, "proxy");
+  await serve(approverSocket, approverGid, approverOps, APPROVER_OPS, "approver");
   const h = ledger.checkpointer?.health();
   log(
     `broker listening: ledger=${dbPath} gateway=${gatewaySocket} helper=${helperSocket ?? "-"} ` +
-      `proxy=${proxySocket ?? "-"} receipt_ttl=${receiptTtlS}s` +
+      `proxy=${proxySocket ?? "-"} approver=${approverSocket ?? "-"} receipt_ttl=${receiptTtlS}s` +
+      (gatewayApproves ? " approvals=gateway-named(dev)" : "") +
       (h ? ` checkpoint=${h.last_seq} witnessed=${h.witnessed_seq} key=${h.key_id}` : " checkpoints=off"),
   );
 
@@ -452,7 +513,7 @@ export async function startBroker({
       await Promise.all(servers.map((s) => new Promise((done) => s.close(() => done()))));
       await ledger.checkpointer?.stop("stop");
       if (process.platform !== "win32") {
-        for (const path of [gatewaySocket, helperSocket, proxySocket]) {
+        for (const path of [gatewaySocket, helperSocket, proxySocket, approverSocket]) {
           try {
             if (path) unlinkSync(path);
           } catch {

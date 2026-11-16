@@ -13,7 +13,10 @@
 # with bubblewrap (BWRAP, default /usr/bin/bwrap); JAIL=0 turns that off.
 #
 # Needs /dev/kvm read/write (user in the kvm group). Produce the artifacts with
-# guest/fetch-firecracker.sh and guest/build-rootfs.sh.
+# guest/fetch-firecracker.sh and guest/build-rootfs.sh. Then STRESS_ROUNDS
+# (default 10) round trips of a 5 MiB file and 3000 small ones are synced back
+# and compared byte for byte (sync_back_stress.mjs), as the helper does them
+# and as the gateway under its own account does (`--tree-bin`).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,4 +88,12 @@ if ! node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --work
   echo "--- guest console (last failed boot) ---" >&2
   find "$work/state" -name console.log -exec tail -40 {} \; >&2 || true
   exit 1
+fi
+
+# A large lease directory synced back round after round, compared byte for
+# byte: STRESS_ROUNDS=0 skips it.
+if [ "${STRESS_ROUNDS:-10}" -gt 0 ]; then
+  node "$HERE/sync_back_stress.mjs" --socket "$work/helper.sock" --root "$work/src" --rounds "${STRESS_ROUNDS:-10}"
+  node "$HERE/sync_back_stress.mjs" --socket "$work/helper.sock" --root "$work/src" --rounds "${STRESS_ROUNDS:-10}" \
+    --tree-bin "$BIN/sandbox-helper"
 fi

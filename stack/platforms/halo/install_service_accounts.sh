@@ -119,7 +119,9 @@
 #   socket groups       one per socket, holding its server and its one client:
 #                       gas-helper-socket (helper; gas), gas-broker-gateway (broker; gas),
 #                       gas-broker-helper (broker; gas-sandbox), gas-broker-proxy (broker;
-#                       gas-cred), gas-ticket-socket (credential proxy; gas). Node cannot
+#                       gas-cred), gas-broker-approver (broker; gas-approver, where the
+#                       approver records each turn it approves and the broker mints
+#                       against), gas-ticket-socket (credential proxy; gas). Node cannot
 #                       see a unix-socket caller's uid, so the group is the whole check.
 #   session door        /run/gas-session/door.sock (gas:gas-session, 0660), where
 #                       --desk-user starts the gateway's session: gas-session holds gas
@@ -428,7 +430,7 @@ if [ -n "$servers_src" ] && has_person "$servers_src"; then PERSON=1; fi
 # gas-cred runs for the App, for people's sign-in, or both.
 PROXY=0
 if [ "$CRED" = 1 ] || [ "$PERSON" = 1 ]; then PROXY=1; fi
-SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket"
+SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket"
 for g in gas gas-broker gas-sandbox gas-cred $SOCKET_GROUPS; do
   if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx "$g"; then
     die "$DESK_USER is in group $g, so it could reach a GAS service's socket or files (gpasswd -d $DESK_USER $g)"
@@ -584,6 +586,13 @@ if [ "$PROXY" = 1 ]; then
   socket_group gas-ticket-socket gas-cred gas
 else
   socket_group gas-broker-proxy gas-broker
+fi
+if [ "${#APPROVERS[@]}" -gt 0 ]; then
+  # install_approver.sh, later, keeps this account.
+  id gas-approver >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin gas-approver
+  socket_group gas-broker-approver gas-broker gas-approver
+else
+  socket_group gas-broker-approver gas-broker
 fi
 # The session door's group says who may reach it; the kernel says who asked.
 socket_group gas-session gas "$DESK_USER"
@@ -913,6 +922,7 @@ systemctl daemon-reload
 if [ "${#APPROVERS[@]}" -gt 0 ]; then
   say "approver for gas"
   GAS_PEERCRED_BIN="$OPT/bin/gas-peercred" NODE="$OPT/bin/node" STACK="$OPT/stack" \
+    APPROVER_BROKER_SOCKET=/run/gas-broker/approver.sock GAS_BROKER_UID="$(uid_of gas-broker)" \
     bash "$OPT/stack/platforms/halo/install_approver.sh" gas "${APPROVERS[@]}"
   systemctl restart gas-approver.service
 fi

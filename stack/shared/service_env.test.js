@@ -185,6 +185,11 @@ test("by default the broker and the gateway both run the production profile, the
   assert.equal(gateway.GAS_LAYOUT, "system");
   assert.equal(broker.GATEWAY_UID, "990");
   assert.equal(broker.LEDGER_WITNESS_PUBKEY_FILE, "/etc/gas/witness-key.pub.pem");
+  assert.deepEqual(
+    [broker.BROKER_APPROVER_SOCKET, broker.BROKER_APPROVER_GID],
+    ["/run/gas-broker/approver.sock", "961"],
+    "the broker always opens the approver's socket, so it never mints on an approval the gateway only names",
+  );
 });
 
 test("the broker mints from the catalog the gateway pins", { skip }, () => {

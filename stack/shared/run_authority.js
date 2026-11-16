@@ -214,7 +214,9 @@ export function resolveRunAuthority({
     return {
       bind: true,
       claimed_role_id: parsed.claimed,
-      derived_role_id: parsed.claimed,
+      // The broker's role for this row. The call runs on the turn lease, and
+      // the ordinal the model was shown need not be this role's number.
+      derived_role_id: minted.role_id ?? null,
       derived_lease_id: fallback.lease_id,
       mismatch: null,
       lease: leaseForBind(fallback, leaseGet),

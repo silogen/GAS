@@ -19,7 +19,8 @@ import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 
 const BROKERD = fileURLToPath(new URL("./brokerd.mjs", import.meta.url));
 
-export async function startBrokerProcess(t, extraEnv = {}) {
+/** `approver: true` opens the approver socket, so approvals count only as the broker recorded them. */
+export async function startBrokerProcess(t, extraEnv = {}, { approver = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gas-broker-"));
   // Windows has no socket files: a named pipe per socket instead.
   const sock = (name) =>
@@ -31,6 +32,7 @@ export async function startBrokerProcess(t, extraEnv = {}) {
     BROKER_GATEWAY_SOCKET: sock("gateway"),
     BROKER_HELPER_SOCKET: sock("helper"),
     BROKER_PROXY_SOCKET: sock("proxy"),
+    ...(approver ? { BROKER_APPROVER_SOCKET: sock("approver") } : {}),
     AXIS_POLICY: policyPathForEnvelope(ENVELOPE.ReadOnly, {}),
     ...extraEnv,
   };
@@ -60,6 +62,7 @@ export async function startBrokerProcess(t, extraEnv = {}) {
     },
     helper: (msg) => requestOnce(env.BROKER_HELPER_SOCKET, msg),
     proxy: (msg) => requestOnce(env.BROKER_PROXY_SOCKET, msg),
+    approver: (msg) => requestOnce(env.BROKER_APPROVER_SOCKET, msg),
     gateway: (msg) => requestOnce(env.BROKER_GATEWAY_SOCKET, msg),
     db: () => new Database(env.BROKER_AUDIT_DB, { readonly: true }),
   };

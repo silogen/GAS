@@ -216,6 +216,50 @@ function migratePublish(db) {
   );
 }
 
+// A turn approval as the approver service reported it to the broker over the
+// approver's own socket. Only the broker writes these rows; a turn lease above
+// what the classifier allows, and a catalog child whose row needs approval,
+// mint against one, once.
+function migrateApprovals(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approvals (
+      approval_id TEXT PRIMARY KEY,
+      session TEXT NOT NULL,
+      turn INTEGER,
+      held_lease_id TEXT NOT NULL,
+      envelope TEXT NOT NULL,
+      category TEXT,
+      labels TEXT NOT NULL,
+      approver TEXT NOT NULL,
+      approver_uid INTEGER,
+      approver_source TEXT,
+      decided_at REAL,
+      recorded_at REAL NOT NULL,
+      expires_at REAL NOT NULL,
+      turn_lease_id TEXT,
+      used_at REAL
+    );
+    CREATE TABLE IF NOT EXISTS approval_children (
+      approval_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      lease_id TEXT NOT NULL,
+      used_at REAL NOT NULL,
+      PRIMARY KEY (approval_id, label)
+    );
+  `);
+}
+
+function parseApprovalRow(row) {
+  if (!row) return null;
+  let labels = [];
+  try {
+    labels = JSON.parse(row.labels);
+  } catch {
+    labels = [];
+  }
+  return { ...row, labels: Array.isArray(labels) ? labels : [] };
+}
+
 const SAFE_SHA = /^[0-9a-f]{40,64}$/;
 
 function parseDest(row) {
@@ -316,6 +360,7 @@ export class SqliteSink {
       migrateEnvelopes(this.#db);
       migrateHandles(this.#db);
       migratePublish(this.#db);
+      migrateApprovals(this.#db);
       ensureCampaignJoin(this.#db, "envelopes", "writer_lease_id");
       ensureCampaignJoin(this.#db, "handles", "lease_id");
       ensureCampaignJoin(this.#db, "publish_grants", "lease_id");
@@ -500,6 +545,105 @@ export class SqliteSink {
         receipt: null,
         admission: null,
       };
+    }
+  }
+
+  #inWriteTx(fn) {
+    return this.#db.inTransaction ? fn() : this.#writeTx.immediate(fn);
+  }
+
+  /**
+   * Broker-only: store one turn approval the approver service reported. The
+   * approver retrying a record the broker already holds gets that record back.
+   * Never throws.
+   */
+  recordApproval(row) {
+    if (!this.#db || !this.#writeTx) return { ok: false, reason: "store_unavailable", approval: null };
+    try {
+      return this.#inWriteTx(() => {
+        const existing = this.approval(row.approval_id);
+        if (existing) return { ok: true, reason: "replay", approval: existing };
+        this.#db
+          .prepare(
+            `INSERT INTO approvals (approval_id, session, turn, held_lease_id, envelope, category, labels, approver,
+               approver_uid, approver_source, decided_at, recorded_at, expires_at)
+             VALUES (@approval_id, @session, @turn, @held_lease_id, @envelope, @category, @labels, @approver,
+               @approver_uid, @approver_source, @decided_at, @recorded_at, @expires_at)`,
+          )
+          .run({ ...row, labels: JSON.stringify(row.labels ?? []) });
+        this.#insertEventInner({
+          event: "axis.approval.recorded",
+          time: row.recorded_at,
+          identity: { session: row.session },
+          lease_id: row.held_lease_id,
+          approval_id: row.approval_id,
+          turn: row.turn,
+          envelope: row.envelope,
+          category: row.category,
+          labels: row.labels ?? [],
+          approver: row.approver,
+          approver_uid: row.approver_uid,
+          approver_source: row.approver_source,
+          expires_at: row.expires_at,
+        });
+        return { ok: true, reason: null, approval: this.approval(row.approval_id) };
+      });
+    } catch (e) {
+      console.error("[sqlite-sink] approval write failed:", e.message || e);
+      return { ok: false, reason: "store_unavailable", approval: null };
+    }
+  }
+
+  /** One approval record with the catalog children minted against it, or null. */
+  approval(approval_id) {
+    if (!this.#db || !approval_id) return null;
+    try {
+      const row = parseApprovalRow(
+        this.#db.prepare("SELECT * FROM approvals WHERE approval_id = ?").get(String(approval_id)),
+      );
+      if (!row) return null;
+      row.children = this.#db
+        .prepare("SELECT label, lease_id, used_at FROM approval_children WHERE approval_id = ?")
+        .all(row.approval_id);
+      return row;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Broker-only: mark an approval spent on the turn lease it minted. False
+   *  when it was already spent. Never throws. */
+  spendApprovalOnTurn(approval_id, lease_id, at = Date.now() / 1000) {
+    if (!this.#db || !this.#writeTx) return false;
+    try {
+      return this.#inWriteTx(() => {
+        const info = this.#db
+          .prepare("UPDATE approvals SET turn_lease_id = ?, used_at = ? WHERE approval_id = ? AND turn_lease_id IS NULL")
+          .run(String(lease_id), at, String(approval_id));
+        if (info.changes !== 1) return false;
+        this.#insertEventInner({ event: "axis.approval.used", time: at, lease_id, approval_id, use: "turn" });
+        return true;
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Broker-only: mark one approved label spent on the catalog child it
+   *  minted. False when that label was already minted. Never throws. */
+  spendApprovalOnChild(approval_id, label, lease_id, at = Date.now() / 1000) {
+    if (!this.#db || !this.#writeTx) return false;
+    try {
+      return this.#inWriteTx(() => {
+        const info = this.#db
+          .prepare("INSERT OR IGNORE INTO approval_children (approval_id, label, lease_id, used_at) VALUES (?, ?, ?, ?)")
+          .run(String(approval_id), String(label), String(lease_id), at);
+        if (info.changes !== 1) return false;
+        this.#insertEventInner({ event: "axis.approval.used", time: at, lease_id, approval_id, use: "catalog_child", label });
+        return true;
+      });
+    } catch {
+      return false;
     }
   }
 
@@ -933,6 +1077,24 @@ export class SqliteSink {
         "SELECT 1 AS ok FROM publish_exports WHERE campaign_id = ? LIMIT 1",
       ).get(String(campaign_id));
       return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether an export this lease ran was frozen: every path carries its hash. */
+  hasFrozenExport(lease_id) {
+    if (!this.#db || !lease_id) return false;
+    try {
+      const rows = this.#db.prepare("SELECT paths FROM publish_exports WHERE lease_id = ?").all(String(lease_id));
+      return rows.some((r) => {
+        try {
+          const items = JSON.parse(r.paths);
+          return Array.isArray(items) && items.length > 0 && items.every((m) => m?.path && m?.hash);
+        } catch {
+          return false;
+        }
+      });
     } catch {
       return false;
     }

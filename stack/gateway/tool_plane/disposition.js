@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 //                           a NEW field — never decision=deny on the execution record
 // block_reason            = null on allow; on block one of:
 //                           policy | audit_unavailable | ledger_state_mismatch |
-//                           guard_unavailable |
+//                           guard_unavailable | workspace_not_seeded |
 //                           conflicting_intent | principal_mismatch |
 //                           lease_revoked | lease_expired |
 //                           lease_completed | lease_completing | unknown_lease |
@@ -31,7 +31,8 @@ import { createHash } from "node:crypto";
 //   audit_unavailable > ledger_state_mismatch > guard_unavailable > conflicting_intent >
 //   principal_mismatch > lease_revoked > lease_expired > lease_completed > lease_completing >
 //   unknown_lease >
-//   resume_unresolved > stale_epoch > cross_lease_state > require_approval > policy
+//   resume_unresolved > stale_epoch > cross_lease_state > workspace_not_seeded >
+//   require_approval > policy
 //   If the audit sink is down, any in-memory policy/guard/lease opinion is
 //   untrustworthy — label the bail, not the would-have-denied. admission.decision
 //   is then admit (not refuse): a Judge must not treat infra failure as a policy stop.
@@ -61,6 +62,9 @@ import { createHash } from "node:crypto";
 // (`..`, absolute, mount EXDEV). export_symlink is freeze: a named export
 // path is a symlink or crosses a recorded pack skip. The packer skips links
 // (never follows) so session-end still gets the rest of the tree.
+// workspace_not_seeded is the turn's lease without the work's latest files:
+// they are behind a sandbox that has not handed them back (workspace_seed.js).
+// An approval would be asked for a call that cannot run, so it comes first.
 // export_too_many is the inode cap. These are not a generic tar failure.
 // writer_lease_revoked / writer_ancestor_revoked / writer_walk_truncated are
 // grant-mint liveness: the authority behind the freeze bytes, not the caller.
@@ -77,6 +81,7 @@ export const BLOCK_REASON = {
   audit_unavailable: "audit_unavailable",
   ledger_state_mismatch: "ledger_state_mismatch",
   guard_unavailable: "guard_unavailable",
+  workspace_not_seeded: "workspace_not_seeded",
   conflicting_intent: "conflicting_intent",
   principal_mismatch: "principal_mismatch",
   lease_revoked: "lease_revoked",
@@ -292,6 +297,7 @@ function infraAdmission(reason, evidence = []) {
  *   auditRequired: boolean,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
+ *   workspaceNotSeeded?: boolean,
  *   requireApproval?: boolean,
  *   leaseRevoked?: boolean,
  *   leaseExpired?: boolean,
@@ -314,6 +320,7 @@ export function planAdmission({
   auditRequired: required,
   policyWouldDeny = false,
   guardUnavailable = false,
+  workspaceNotSeeded = false,
   requireApproval = false,
   leaseRevoked = false,
   leaseExpired = false,
@@ -501,6 +508,15 @@ export function planAdmission({
         approver: null,
         evidence,
       }),
+    };
+  }
+  if (workspaceNotSeeded) {
+    return {
+      run: false,
+      decision: "block",
+      outcome: "not_run",
+      block_reason: BLOCK_REASON.workspace_not_seeded,
+      policyAdmission: infraAdmission("workspace_not_seeded", evidence),
     };
   }
   if (requireApproval) {

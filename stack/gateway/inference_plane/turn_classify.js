@@ -119,6 +119,9 @@ export async function classifyTurn(
     egress: [],
     scores_digest: null,
     source: "fail_closed",
+    // true when the classifier ran out of time, as opposed to an empty prompt
+    // or a broken replay: the developer is told this turn is ReadOnly for that.
+    timed_out: false,
     cross_check: null,
     decisions: [],
     task_digest: null,
@@ -159,7 +162,12 @@ export async function classifyTurn(
       consult: consultSummary(verdict),
       hidden_chars: hidden,
     };
-  } catch {
-    return failClosed;
+  } catch (err) {
+    return { ...failClosed, timed_out: isTimeout(err) };
   }
+}
+
+/** A classifier that did not answer in time: a fetch or LAYA timeout. */
+export function isTimeout(err) {
+  return err?.name === "TimeoutError" || err?.name === "AbortError" || /timed? ?out/i.test(String(err?.message ?? ""));
 }

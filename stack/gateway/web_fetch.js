@@ -31,16 +31,20 @@
 //   record    axis.fetch.intent before the GET leaves, axis.fetch when the
 //             call ends, refused calls included. The URL is kept redacted,
 //             as a command is (tool_plane/axis.js), with its digest.
-//   page      text only, up to page_bytes. The ingress screen reads it as
+//   page      text only, up to page_bytes, and returned up to result_chars,
+//             with a note where it was cut. The ingress screen reads it as
 //             outside content; it taints unless the URL was trusted
-//             (shared/ingress.js trusted_origin).
+//             (shared/ingress.js trusted_origin). A refusal or failure is
+//             GAS's own words and does not taint by origin either.
 
 import { randomUUID } from "node:crypto";
 
 import { consultSummary, createPromptConsult } from "../shared/admit_consult.js";
-import { WITHHOLD_CLASSES, combineConsults, ingressDigest, outboundConsult, scanChunks } from "../shared/ingress.js";
+import { TRUSTED_ORIGIN, WITHHOLD_CLASSES, combineConsults, ingressDigest, outboundConsult, scanChunks } from "../shared/ingress.js";
 import {
+  FetchFailure,
   WEB_AUDIENCE,
+  cutPage,
   decodedAscii,
   fetchLimits,
   fetchUrl,
@@ -48,6 +52,7 @@ import {
   isTrustedPage,
   pageText,
   readCapped,
+  resultCharsFrom,
   urlClass,
   urlRefusal,
 } from "../shared/web_fetch.js";
@@ -111,6 +116,23 @@ function consultText(href) {
   return decoded === href ? href : `${href}\n${decoded}`;
 }
 
+/** What the model is told when a fetch fails: GAS's words only, so it does
+ *  not taint. The site's own error text stays in the ledger. */
+function failureText(e, limits) {
+  if (e instanceof FetchFailure) return e.message;
+  if (e?.name === "TimeoutError" || e?.name === "AbortError") return `the site did not answer within ${limits.timeout_ms} ms (timeout)`;
+  return "the site could not be reached";
+}
+
+/** The page as returned: at most `max` characters, a note of the cut
+ *  included. */
+function returnedPage(text, max) {
+  const note = (kept) => `\n\n[GAS cut this page: the first ${kept} of ${text.length} characters.]`;
+  if (text.length <= max) return { text, cut: false };
+  const head = cutPage(text, Math.max(0, max - note(max).length)).text;
+  return { text: `${head}${note(head.length)}`, cut: true };
+}
+
 /** True when a row of `catalog` names sites to fetch. */
 export function catalogNamesWeb(catalog) {
   return (catalog?.rows ?? []).some((row) => (row.egress ?? []).some((e) => e?.audience === WEB_AUDIENCE));
@@ -122,11 +144,13 @@ export function catalogNamesWeb(catalog) {
  *   grantOf?: () => ({ lease_id: string, item: object }|null),
  *   approvalContext?: () => object, emit?: (phase: "intent"|"result", record: object) => void,
  *   onApproval?: (kind: "pending"|"decided", approval: object) => void,
- *   onTrusted?: (digest: string) => void,
+ *   onTrusted?: (digest: string, origin: string) => void,
  *   log?: Function, fetchImpl?: Function }} args
  *   consult defaults to the DefenseClaw consult the screen uses; grantOf
  *   returns the web item the current turn holds and the lease holding it.
- *   onTrusted is told the digest of a page that should not taint by origin.
+ *   onTrusted is told the digest of each result that should not taint by
+ *   origin, and why (TRUSTED_ORIGIN): a page from a trusted prefix, as
+ *   returned, or GAS's own words, which the screen does not consult.
  */
 export function createWebFetch({
   env = {},
@@ -144,6 +168,7 @@ export function createWebFetch({
 } = {}) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
   const offered = catalogNamesWeb(catalog);
+  const resultChars = resultCharsFrom(env);
   let sent = 0;
 
   async function rulesVerdict(text, trace) {
@@ -156,9 +181,15 @@ export function createWebFetch({
     }
   }
 
+  // GAS's own words, not the site's: they do not taint by origin.
+  function ownWords(text) {
+    onTrusted(ingressDigest(text), TRUSTED_ORIGIN.ownWords);
+    return { isError: true, content: [{ type: "text", text }] };
+  }
+
   function refuse(record, why) {
     emit("result", { ...record, decision: "refused", reasons: [...record.reasons, why] });
-    return { isError: true, content: [{ type: "text", text: `[GAS blocked this fetch: ${REFUSALS[why]}. Nothing was sent.]` }] };
+    return ownWords(`[GAS blocked this fetch: ${REFUSALS[why]}. Nothing was sent.]`);
   }
 
   async function askApprover(record, holds, shownUrl) {
@@ -266,12 +297,12 @@ export function createWebFetch({
           if (!isRedirectStatus(res.status)) break;
           if (res.body) await res.body.cancel().catch(() => {});
           const location = res.headers.get("location");
-          if (!location) throw new Error(`the server answered HTTP ${res.status} with no Location`);
+          if (!location) throw new FetchFailure(`the server answered HTTP ${res.status} with no Location`);
           let next;
           try {
             next = fetchUrl(new URL(location, href).href);
           } catch {
-            throw new Error("the redirect was not a URL");
+            throw new FetchFailure("the redirect was not a URL");
           }
           hops.push({ from: href, to: next, status: res.status });
           record.hops = hopHosts();
@@ -283,13 +314,14 @@ export function createWebFetch({
           const hopRefused = await admit(record, href, grant, trace);
           if (hopRefused) return hopRefused;
         }
-        if (!res.ok) throw new Error(`the server answered HTTP ${res.status}`);
+        if (!res.ok) throw new FetchFailure(`the server answered HTTP ${res.status}`);
         const { bytes, contentType } = await readCapped(res, limits.page_bytes);
         const page = pageText(bytes, contentType);
         if (page.refuse) return refuse({ ...record, hops: hopHosts(), content_type: String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null, latency_ms: latency() }, page.refuse);
         const trusted = isTrustedPage(href, grant.item);
-        const digest = ingressDigest(page.text);
-        if (trusted) onTrusted(digest);
+        const returned = returnedPage(page.text, Math.min(grant.item?.limits?.result_chars ?? resultChars, resultChars));
+        const digest = ingressDigest(returned.text);
+        if (trusted) onTrusted(digest, TRUSTED_ORIGIN.page);
         emit("result", {
           ...record,
           decision: "sent",
@@ -298,14 +330,15 @@ export function createWebFetch({
           trusted,
           content_type: String(contentType ?? "").split(";")[0].trim().slice(0, 128) || null,
           result_digest: digest,
-          result_chars: page.text.length,
+          result_chars: returned.text.length,
+          ...(returned.cut ? { page_chars: page.text.length, cut: true } : {}),
           latency_ms: latency(),
         });
-        return { content: [{ type: "text", text: page.text }] };
+        return { content: [{ type: "text", text: returned.text }] };
       } catch (e) {
         const reason = String(e?.message || e).slice(0, 300);
         emit("result", { ...record, decision: "failed", reason, hops: hopHosts(), latency_ms: latency() });
-        return { isError: true, content: [{ type: "text", text: `[the fetch failed: ${reason}]` }] };
+        return ownWords(`[the fetch failed: ${failureText(e, limits)}]`);
       }
     } finally {
       if (!leaves) sent -= 1;

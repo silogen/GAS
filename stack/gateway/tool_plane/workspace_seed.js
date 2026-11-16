@@ -13,15 +13,29 @@
 //
 // The copy is files and directories only. Nothing is linked, so revoking or
 // deleting one lease's directory leaves the others; no symlink is followed;
-// inbox/ (envelopes addressed to that one lease) and tmp/ stay behind. A
+// inbox/ (envelopes addressed to that one lease), tmp/ and .axis-tmp/ stay behind. A
 // directory that already holds files is never seeded. The new lease keeps its
 // own envelope policy: a ReadOnly lease can read the copy, not change it.
 //
 // Works never mix. The head is looked up by the target's root as the lease
 // authority stores it, and both leases must walk parent_lease_id to that same
 // root. A head outside the target's work, or one that is not ACTIVE and was
-// not retired by this session at a turn boundary, seeds nothing. Neither does
-// a head the sandbox ran that did not sync back. AXIS_NEW_WORK mints a new
+// not retired by this session at a turn boundary, seeds nothing.
+//
+// The head names the lease whose directory holds the work's latest files. It
+// moves to a lease only once that lease received them: the copy succeeded or
+// there was nothing to copy. A head whose host copy is behind a sandbox's is
+// never copied: one that did not sync back (source_not_synced), one whose
+// sandbox is gone before it did, also across a gateway restart and onto host
+// AXIS (source_lost, from `<state root>.in-sandbox/`, session_sandbox.js), one that ended
+// outside a turn boundary of this gateway (source_not_active), one on host
+// AXIS whose commands outlived its retirement (source_busy, lease_cgroups.js),
+// and a copy or a seed that failed (copy_failed) all leave the head where it was, and
+// every call on the lease they did not seed is refused (workspace_not_seeded,
+// `unseededReason`). The next turn tries again; after source_lost that fails
+// until an operator removes the head's in-sandbox mark, to continue from the
+// host's copy (or one recovered from the helper's export_root) while the head
+// may still seed, and after source_not_active until AXIS_NEW_WORK mints a new
 // root, whose work has no head.
 //
 // The head pointer lives in `<state root>.heads/`, beside the state root and
@@ -40,6 +54,7 @@ import {
   closeSync,
   constants,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -54,9 +69,41 @@ import { join, resolve } from "node:path";
 
 import { LEASE_STATE } from "../../shared/lease_authority.js";
 import { safeLeaseId, workspacePath } from "../../shared/state_namespace.js";
+import { inSandboxDir, SANDBOX_LOST } from "./session_sandbox.js";
 
-/** Top-level names of a lease directory that a seed never copies. */
-export const SEED_SKIP = ["inbox", "tmp"];
+/** Top-level names of a lease directory that a seed never copies: a call
+ *  cut short leaves AXIS's exclusive `.axis-tmp`, which would fail every
+ *  later call of the lease it was copied into. */
+export const SEED_SKIP = ["inbox", "tmp", ".axis-tmp"];
+
+/** Refusals after which the work's files exist but are not in the lease. */
+const UNSEEDED = new Set(["source_not_synced", "source_lost", "source_not_active", "source_busy", "copy_failed"]);
+
+const UNSEEDED_WHY = {
+  source_not_synced: (seed) => `the work's files did not come back from the sandbox (${seed.sync_error ?? "no reason given"})`,
+  source_lost: () =>
+    "the sandbox that ran the work's last turn is gone and its files never came back; " +
+    "an operator can continue from the copy the host has, or start new work (AXIS_NEW_WORK)",
+  source_not_active: () =>
+    "the lease that holds the work's files ended outside a turn boundary of this gateway " +
+    "(revoked, expired, or retired before a restart), so no later turn starts from it; " +
+    "an operator can recover its files by hand, or start new work (AXIS_NEW_WORK)",
+  source_busy: () => "commands of the work's last turn are still running, so its files may still change",
+  copy_failed: () => "the work's files could not be copied",
+};
+
+/** The refusal for a head the executor's settle found not current. */
+function notCurrent(error) {
+  if (error === SANDBOX_LOST) return "source_lost";
+  return error === "source_busy" ? "source_busy" : "source_not_synced";
+}
+
+/** Why no call runs on a lease `seed` left without the work's files
+ *  (workspace_not_seeded, disposition.js), or null when calls may run. */
+export function unseededReason(seed) {
+  if (!UNSEEDED.has(seed?.refused)) return null;
+  return `${seed.refused}: ${UNSEEDED_WHY[seed.refused](seed)}`;
+}
 
 export function headsDir(stateRoot) {
   return `${resolve(stateRoot)}.heads`;
@@ -184,8 +231,9 @@ export function copyWorkTree(src, dst, { skip = SEED_SKIP } = {}) {
  *     Promise<{ current: boolean, inSandbox: boolean, error?: string }> } | null,
  *   record?: (identity: object, seed: object) => void,
  *   log?: (...a: unknown[]) => void }} opts
- *   executor is the session sandbox (null with host AXIS, whose lease
- *   directories are the host's); record writes axis.workspace_seed.
+ *   executor is the session sandbox, or with host AXIS, whose lease
+ *   directories are the host's, hostLeaseSettler (lease_cgroups.js); record
+ *   writes axis.workspace_seed.
  *   headKey is the lease the session presented (SessionIdentity
  *   presentedLeaseId): a subagent's lease keeps the head of its own turns.
  */
@@ -206,7 +254,29 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     if (!row) return "unknown_source";
     if (rootOf(get, head) !== root || (row.campaign_id && row.campaign_id !== root)) return "cross_work";
     if (row.state === LEASE_STATE.ACTIVE) return null;
-    return head !== root && retired.has(head) ? null : "source_not_active";
+    if (head !== root && retired.has(head)) return null;
+    // Retired by a gateway that is gone: its in-sandbox mark says whether its
+    // directory ever came back, which the retired set cannot after a restart.
+    return inSandbox(head) ? "source_lost" : "source_not_active";
+  }
+
+  /** A sandbox holds `leaseId`'s directory, which the host may lack. */
+  function inSandbox(leaseId) {
+    const id = safeLeaseId(leaseId);
+    return Boolean(id) && existsSync(join(inSandboxDir(stateRoot), id));
+  }
+
+  /** A seed that threw: the lease has not been given the work's files, so no
+   *  call runs on it, as after a copy that failed. */
+  function failed(identity, target, e) {
+    log(`workspace seed for ${target}: ${e.message}`);
+    const seedRecord = { lease_id: target, refused: "copy_failed", sync_error: e.message };
+    try {
+      record(identity, seedRecord);
+    } catch (recordError) {
+      log(`workspace seed record for ${target}: ${recordError.message}`);
+    }
+    return seedRecord;
   }
 
   async function seed(identity, target) {
@@ -220,34 +290,51 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     const key = headKey || root;
     const pointed = readHead(stateRoot, key) ?? (key !== root ? readHead(stateRoot, root) : null);
     const head = pointed && pointed !== target ? pointed : root;
-    const seedRecord = { lease_id: target, source_lease_id: head, source_synced: null };
+    const seedRecord = {
+      lease_id: target,
+      source_lease_id: head,
+      source_synced: null,
+      head_before: pointed ?? null,
+      head_advanced: false,
+    };
     const refused = refusal(head, root);
     if (refused) {
       seedRecord.refused = refused;
     } else {
-      const settled = executor ? await executor.settle(head, { reason: "turn_end" }) : { current: true, inSandbox: false };
-      if (settled.inSandbox) seedRecord.source_synced = settled.current;
-      if (!settled.current) {
-        seedRecord.refused = "source_not_synced";
-        seedRecord.sync_error = settled.error ?? null;
-      } else {
-        const src = workspacePath(stateRoot, head);
-        if (holdsNoWork(src)) {
-          if (head === root && !pointed) seedRecord.source_lease_id = null;
+      let settled = executor ? await executor.settle(head, { reason: "turn_end" }) : { current: true, inSandbox: false };
+      // Until released, no host call of `head` starts and changes what is copied.
+      const release = settled.release ?? (() => {});
+      try {
+        // A settler that ran no sandbox for `head` cannot see one an earlier
+        // gateway ran it in, as on host AXIS after a restart without a sandbox.
+        if (!settled.inSandbox && inSandbox(head)) settled = { current: false, inSandbox: false, error: SANDBOX_LOST };
+        if (settled.inSandbox) seedRecord.source_synced = settled.current;
+        if (!settled.current) {
+          seedRecord.refused = notCurrent(settled.error);
+          seedRecord.sync_error = settled.error ?? null;
         } else {
-          try {
-            Object.assign(seedRecord, copyWorkTree(src, dst));
-          } catch (e) {
-            seedRecord.refused = "copy_failed";
-            log(`workspace seed copy ${head} -> ${target}: ${e.message}`);
+          const src = workspacePath(stateRoot, head);
+          if (holdsNoWork(src)) {
+            if (head === root && !pointed) seedRecord.source_lease_id = null;
+          } else {
+            try {
+              Object.assign(seedRecord, copyWorkTree(src, dst));
+            } catch (e) {
+              seedRecord.refused = "copy_failed";
+              log(`workspace seed copy ${head} -> ${target}: ${e.message}`);
+            }
           }
         }
+      } finally {
+        release();
       }
     }
-    try {
-      writeHead(stateRoot, key, target);
-    } catch (e) {
-      log(`workspace head of ${key}: ${e.message}`);
+    if (!UNSEEDED.has(seedRecord.refused)) {
+      try {
+        seedRecord.head_advanced = writeHead(stateRoot, key, target);
+      } catch (e) {
+        log(`workspace head of ${key}: ${e.message}`);
+      }
     }
     if (seedRecord.refused) log(`workspace seed for ${target} from ${head} refused: ${seedRecord.refused}`);
     try {
@@ -275,10 +362,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         const before = seeded.get(leaseId) ?? Promise.resolve(null);
         seeded.set(
           target,
-          before.then(() => seed(identity, target)).catch((e) => {
-            log(`workspace seed for ${target}: ${e.message}`);
-            return null;
-          }),
+          before.then(() => seed(identity, target)).catch((e) => failed(identity, target, e)),
         );
       }
       return seeded.get(target);
@@ -290,10 +374,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       if (!seeded.has(target)) {
         seeded.set(
           target,
-          seed(identity, target).catch((e) => {
-            log(`workspace seed for ${target}: ${e.message}`);
-            return null;
-          }),
+          seed(identity, target).catch((e) => failed(identity, target, e)),
         );
       }
       return seeded.get(target);

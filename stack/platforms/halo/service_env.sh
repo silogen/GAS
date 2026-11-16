@@ -63,9 +63,11 @@ broker_env(){
   echo "BROKER_GATEWAY_SOCKET=/run/gas-broker/gateway.sock"
   echo "BROKER_HELPER_SOCKET=/run/gas-broker/helper.sock"
   echo "BROKER_PROXY_SOCKET=/run/gas-broker/proxy.sock"
+  echo "BROKER_APPROVER_SOCKET=/run/gas-broker/approver.sock"
   echo "BROKER_GATEWAY_GID=$(gid_of gas-broker-gateway)"
   echo "BROKER_HELPER_GID=$(gid_of gas-broker-helper)"
   echo "BROKER_PROXY_GID=$(gid_of gas-broker-proxy)"
+  echo "BROKER_APPROVER_GID=$(gid_of gas-broker-approver)"
   echo "GATEWAY_UID=$(uid_of gas)"
   # The gateway's policies (run_unified.sh's defaults), or receipts will not match.
   echo "AXIS_POLICY_DIR=$OPT/stack/platforms/halo"

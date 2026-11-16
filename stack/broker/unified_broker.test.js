@@ -11,12 +11,24 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
+import { brokerApprovalRecorderFromEnv } from "./client.js";
 import { startBrokerProcess } from "./test_support.js";
+import { startApprover } from "../approver/server.js";
+import { requestOnce } from "../approver/protocol.js";
 import { createUnifiedGateway } from "../gateway/unified_server.js";
 import { SessionIdentity } from "../gateway/tool_plane/identity.js";
-import { commitLineageStart, commitTurnChild, retireLeaseCone } from "../gateway/tool_plane/broker.js";
+import {
+  commitLineageStart,
+  commitPublishExport,
+  commitRunAdmit,
+  commitTurnChild,
+  freezePublishExport,
+  retireLeaseCone,
+  retireTurnCone,
+} from "../gateway/tool_plane/broker.js";
+import { commitTurnCatalogAdmit } from "../gateway/tool_plane/catalog_session.js";
 import { verifyEnvelopePolicyDigest } from "../shared/envelope_policy.js";
 
 const ok = { code: 0, stdout: "ok", stderr: "", stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 };
@@ -148,4 +160,97 @@ test("a subagent's gateway mints its turns under its own lease: never wider, and
   const after = await gw.runTool("npm test");
   assert.equal(after.ran, false);
   assert.equal(after.event.admission.reason, "lease_revoked");
+});
+
+async function waitFor(pred, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+test("through a broker with an approver socket, an approved turn and its approved catalog child mint only when the approver recorded the approval there", async (t) => {
+  for (const records of [true, false]) {
+    const broker = await startBrokerProcess(t, {}, { approver: true });
+    const dir = await mkdtemp(join(tmpdir(), "unified-broker-approval-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const ipc = (name) => (process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}-${name}` : join(dir, `${name}.sock`));
+    const sockets = { gateway: ipc("approver-gw"), admin: ipc("approver-admin") };
+    const approver = await startApprover({
+      gatewaySocket: sockets.gateway,
+      adminSocket: sockets.admin,
+      timeoutS: 30,
+      recordApproval: records ? brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: broker.env.BROKER_APPROVER_SOCKET }) : null,
+    });
+    t.after(() => approver.close());
+    const gw = createUnifiedGateway({
+      env: {
+        GAS_BROKER_SOCKET: broker.env.BROKER_GATEWAY_SOCKET,
+        AUDIT_DB: join(dir, "gateway", "audit.db"),
+        GAS_POLICY_ENGINES: "none",
+        AXIS_WORKSPACE: dir,
+        AXIS_STATE_ROOT: join(dir, "state"),
+        AXIS_SESSION: `gw-approval-${records}`,
+        AXIS_USER: "alice",
+        LEMON_CLASSIFY: "on",
+        LEMON_CLASSIFY_MODE: "keyword",
+        APPROVER_GATEWAY_SOCKET: sockets.gateway,
+      },
+      exec: async () => ok,
+    });
+    t.after(() => gw.close());
+
+    await gw.classifyRequest({ messages: [{ role: "user", content: "apply the fix and patch the production file" }] });
+    assert.equal((await gw.runTool("echo before")).event.envelope, "ReadOnly");
+    await waitFor(() => approver.pending.size === 1);
+    const [held] = (await requestOnce(sockets.admin, { op: "list" })).pending;
+    assert.deepEqual(held.labels, ["Remediation"]);
+    assert.equal(held.held_lease_id, gw.identity.turnLeaseId);
+    assert.deepEqual(await requestOnce(sockets.admin, { op: "approve", approval_id: held.approval_id, approver: "bob" }), { type: "ok", approver: "bob" });
+    await waitFor(() => approver.pending.size === 0);
+    await gw.approvalsSettled();
+
+    const after = await gw.runTool("echo after");
+    const remediation = (gw.identity.catalogAdmit?.authorities || []).find((a) => a.label === "Remediation" && a.mint && a.lease_id);
+    if (records) {
+      assert.equal(after.event.envelope, "WriteCapable");
+      assert.ok(remediation, "the approved label's catalog child is minted");
+    } else {
+      assert.equal(after.event.envelope, "ReadOnly", "the gateway's word that bob approved is not the broker's record");
+      assert.equal(remediation, undefined);
+    }
+  }
+});
+
+test("through the broker, a turn that froze an export keeps its own lease when it ends; its catalog child does not", async (t) => {
+  const broker = await startBrokerProcess(t);
+  const sink = broker.ledger();
+  const identity = new SessionIdentity({ AXIS_SESSION: "gw-export", AXIS_USER: "alice" });
+  assert.equal(commitLineageStart(sink, { identity, env: {} }).ok, true);
+  const turn = commitTurnChild(sink, { identity, envelope: "ExecuteLocal", category: "Testing", approval: "allow", env: {} }).lease.lease_id;
+  const [child] = commitTurnCatalogAdmit({
+    sink, identity, parent_lease_id: turn, maxEnvelope: "ExecuteLocal", env: {},
+    decisions: [{ label: "Testing", mint: true, envelope: "ExecuteLocal", egress: [] }],
+  }).authorities;
+  const onTurn = new SessionIdentity({
+    AXIS_SESSION: "gw-export",
+    AXIS_USER: "alice",
+    AXIS_LEASE_ID: turn,
+    AXIS_CAMPAIGN_ID: identity.lineage.campaign_id,
+  });
+  assert.equal(commitLineageStart(sink, { identity: onTurn, env: {} }).ok, true);
+  const run = commitRunAdmit(sink, { identity: onTurn, seq: 0, env: {}, argvRedacted: ["bash", "-c", "export notes.txt"], evidence: [] });
+  assert.equal(run.receipt.lease_id, turn);
+  const command_id = run.receipt.command_id;
+  assert.equal(commitPublishExport(sink, { command_id, lease_id: turn, paths: [{ path: "notes.txt" }] }).ok, true);
+  assert.equal(freezePublishExport(sink, command_id, [{ path: "notes.txt", hash: "sha256:" + "a".repeat(64) }]).ok, true);
+  const { revoked, kept } = retireTurnCone(sink, turn, [turn, child.lease_id]);
+  assert.deepEqual(kept, [turn]);
+  assert.deepEqual(revoked, [child.lease_id]);
+  const db = broker.db();
+  const state = (id) => db.prepare("SELECT state FROM leases WHERE lease_id = ?").get(id).state;
+  assert.equal(state(turn), "ACTIVE");
+  assert.notEqual(state(child.lease_id), "ACTIVE");
+  db.close();
 });
