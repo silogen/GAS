@@ -226,8 +226,10 @@ deps() { # <worktree> <side>
       [[ -n ${REDTEAM_AB_CA:-} ]] && ca=(-v "$REDTEAM_AB_CA:/etc/redteam-ab-ca.pem:ro" -e NODE_EXTRA_CA_CERTS=/etc/redteam-ab-ca.pem)
       docker run --rm "${ctr[@]}" "${ca[@]}" -e npm_config_cache=/tmp/npm -v "$dir.$$:/w" -w /w "$image" \
         npm ci --ignore-scripts --no-audit --no-fund --loglevel=error >&2 || die "npm ci failed for $2"
-      # The image's own headers, so node-gyp downloads none.
-      docker run --rm --network none "${ctr[@]}" -e npm_config_nodedir=/usr/local -v "$dir.$$:/w" -w /w "$image" \
+      # The image's own headers, so node-gyp downloads none; onnxruntime-node
+      # would download CUDA libraries, which no kit uses.
+      docker run --rm --network none "${ctr[@]}" -e npm_config_nodedir=/usr/local -e ONNXRUNTIME_NODE_INSTALL=skip \
+        -v "$dir.$$:/w" -w /w "$image" \
         npm rebuild --no-audit --no-fund --loglevel=error >&2 || die "npm rebuild (no network) failed for $2"
       mkdir -p "$dir"
       mv -T "$dir.$$/node_modules" "$dir/node_modules" 2>/dev/null || true
