@@ -342,6 +342,41 @@ turn leases:
   reset the view. A lease gone from the sandbox dropped its calls too, and
   none of them reached the host.
 
+## Phase 6: the gate, and Claude Code on its view with a real model (`4d90349`, `c91a984`)
+
+`GAS_NATIVE_FILE_TOOLS=staged` refuses to start without `HARNESS_IN_VM=1`,
+`HARNESS_TTY=1`, Firecracker at high assurance, `GAS_UNGOVERNED_TOOLS`
+`strip-all` or `refuse`, the harness at `/work/project` and the hook-safe
+launch flags; the native baseline is a pinned policy file beside the catalog,
+its owner's; each commit is applied under its lease's own AXIS policy, and a
+refused apply stops the session with `apply_refused`.
+
+At `4d90349`, on Halo: the Rust tests, the whole unit suite (1,774 tests, the
+gate's and the baseline's by name), every VM e2e, the terminal e2e, and the
+gate itself (a gateway with the setting and without what it needs did not
+start, and said what) passed. The real-model e2e did not reach the model: its
+first prompt, sent in one burst, read as a paste, and its Enter stayed in the
+input box. At `c91a984`, which changes only that test to press Enter on its
+own, `halo_claude_native_e2e.sh` passed with Claude Code 2.1.121's own
+interface in the session VM and the frontier model behind the gateway (the
+unit suite and the terminal e2e skipped, the rest again passing):
+
+- Claude Code started at `/work/project`, its view, under the hook-safe flags.
+- **Turn 1:** its own Write made `notes.txt`; allowed at the hold, committed
+  into the turn's lease at the next request.
+- **Turn 2:** its own Edit changed it; committed into the new turn's lease.
+  Each turn's first native call filled the view from its lease (nothing
+  written: the new lease was the last one's copy).
+- **Rewind:** a double Escape opened its menu, "Restore code" put the file
+  back, and the next prompt's request committed it as a rewind under the
+  lease it was made in, to the state the Write had made.
+- No divergence, nothing refused or dropped; `axis.session_start` named the
+  baseline; the file on the host was `hello`, what GAS kept.
+
+Not covered here: Claude Code 2.1.317 in this e2e (Phase 2's hold ran on it),
+a write in a ReadOnly turn held for an approver (#139: refused until then),
+and the cost with the harness running (`view_cost.mjs`, `RUN_COST=1`).
+
 ## Check 0: rewind is reachable under the governed launch
 
 **Passed.** Rewind is the main reason to bring the native file tools back, and
