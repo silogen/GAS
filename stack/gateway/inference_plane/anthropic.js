@@ -29,12 +29,30 @@ function contentToText(content) {
   return "";
 }
 
+// Claude Code sends each of its reminders as a text block of its own beside
+// the user's words. A block that is nothing but <system-reminder> elements is
+// the harness's; a tag inside the user's own text is the user's, and is read.
+const REMINDER_BLOCK = /^\s*(?:<system-reminder>(?:(?!<\/?system-reminder>)[\s\S])*<\/system-reminder>\s*)+$/;
+
+/** A user message's own words: its text without the blocks that are only reminders. */
+function ownWords(content) {
+  if (!Array.isArray(content)) return contentToText(content).trim();
+  return content
+    .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : ""))
+    .filter((t) => t && !REMINDER_BLOCK.test(t))
+    .join("\n")
+    .trim();
+}
+
+const carriesToolResult = (content) => Array.isArray(content) && content.some((b) => b?.type === "tool_result");
+
 /** Pull model/stream/message-count/prompt text out of a Messages request body.
  *  `promptText` is the whole flattened prompt (for telemetry char counts).
- *  `lastUserText` is just the final user turn's text — the task the agent is
- *  actually asking about — which is what the semantic router should classify.
- *  Classifying the full prompt would embed the agent's huge (~35KB) system
- *  harness on every call, which is slow (CPU embedding) and drowns the signal. */
+ *  `lastUserText` is just the final user turn's own words — the task the agent
+ *  is actually asking about, without the harness's reminders — which is what
+ *  the semantic router and the turn classifier should read. Classifying the
+ *  full prompt would embed the agent's huge (~35KB) system harness on every
+ *  call, which is slow (CPU embedding) and drowns the signal. */
 export function extractRequest(body) {
   const out = {
     model: typeof body?.model === "string" ? body.model : "unknown",
@@ -48,10 +66,15 @@ export function extractRequest(body) {
   if (Array.isArray(body?.messages)) {
     for (const m of body.messages) parts.push(contentToText(m?.content));
     for (let i = body.messages.length - 1; i >= 0; i--) {
-      if (body.messages[i]?.role === "user") {
-        const t = contentToText(body.messages[i].content);
-        if (t) { out.lastUserText = t; break; }
-      }
+      const m = body.messages[i];
+      if (m?.role !== "user") continue;
+      const own = ownWords(m.content);
+      if (own) { out.lastUserText = own; break; }
+      // Text that is all reminders: beside a tool result, the task is in an
+      // earlier message; as a prompt, GAS cannot tell it from the harness's,
+      // so it is read as the model reads it, never an earlier prompt instead.
+      const all = contentToText(m.content).trim();
+      if (all && !carriesToolResult(m.content)) { out.lastUserText = all; break; }
     }
   }
   out.promptText = parts.filter(Boolean).join("\n");
