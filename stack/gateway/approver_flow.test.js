@@ -454,6 +454,29 @@ test("while held, a failure that is not a denied write does not wait, and a wait
   }, { env: { GAS_HOLD_WAIT_S: "0.2" } });
 });
 
+test("while held, a call denied a path outside the sandbox does not wait, and is told no approval changes that", async () => {
+  await withApprover(async ({ gw, approver }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const host = "/home/dev1/work/testbed/calc.py";
+    const denied = (stderr) => async () => ({ code: 1, stdout: "", stderr, stderrRaw: "", stdoutRaw: "", timedOut: false, durationMs: 1 });
+    const t0 = Date.now();
+    const edit = await gw.runFileTool(
+      "edit",
+      { file_path: host, old_string: "a - b", new_string: "a + b" },
+      denied(`${host}: permission denied (this turn may not do that here)\n`),
+    );
+    const sed = await gw.runTool(`sed -i s/a/b/ ${host}`, denied(`sed: couldn't open temporary file ${host}.tmp: Permission denied`));
+    assert.ok(Date.now() - t0 < 2000, "returned without waiting");
+    assert.equal(approver.pending.size, 1, "the hold is still pending");
+    for (const out of [edit, sed]) {
+      assert.equal(out.event.envelope, "ReadOnly");
+      assert.match(out.mcpText, /\/home\/dev1\/work\/testbed\/calc\.py(\.tmp)? is not in this sandbox, and no approval changes that: /);
+      assert.doesNotMatch(out.mcpText, /wait for the approver/);
+    }
+  }, { env: { GAS_HOLD_WAIT_S: "30" } });
+});
+
 test("Claude Code's background request (no tools, after the conversation offered some) opens no turn, so the held turn's approval still applies", async () => {
   await withApprover(async ({ gw, approver, admin, approvalRows }) => {
     const tools = [{ name: "mcp__axis__run", input_schema: { type: "object" } }];
