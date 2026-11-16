@@ -21,9 +21,19 @@ export const FRAME = Object.freeze({ DATA: 1, RESIZE: 2, EXIT: 3, REPORT: 4, REF
  * one row of `cols`: a line that wraps scrolls the harness's screen under it.
  */
 export function refusedNotice(label, cols = 80) {
-  const text = `${label} refused a process start: in the session VM a ! command, a hook or the status line does not run`;
+  return noticeLine(label, "refused a process start: in the session VM a ! command, a hook or the status line does not run", cols);
+}
+
+/** `text` with no control character, one line: what the gateway words never moves the cursor or sets a title. */
+export function plainText(text) {
+  return String(text ?? "").replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+}
+
+/** `label` and `text` as one row of `cols`, cut as refusedNotice is. */
+export function noticeLine(label, text, cols = 80) {
+  const line = `${label} ${plainText(text)}`;
   const room = Math.max(cols - 1, 1);
-  return text.length <= room ? text : `${text.slice(0, Math.max(room - 1, 0))}…`;
+  return line.length <= room ? line : `${line.slice(0, Math.max(room - 1, 0))}…`;
 }
 
 /**
@@ -227,7 +237,9 @@ export function titleSequences(sandboxId, key = "Ctrl-]") {
   const id = String(sandboxId ?? "").replace(/[^\w.-]/g, "");
   return {
     attach: `\x1b[22;0t\x1b]0;GAS: ${id} (${key} detaches)\x07`,
+    plain: `\x1b]0;GAS: ${id} (${key} detaches)\x07`,
     refused: `\x1b]0;GAS: ${id}: refused a process start (${key} detaches)\x07`,
+    note: (text) => `\x1b]0;GAS: ${id}: ${plainText(text).slice(0, 120)} (${key} detaches)\x07`,
     leave: `\x1b]0;GAS: detached from ${id}\x07\x1b[23;0t`,
   };
 }

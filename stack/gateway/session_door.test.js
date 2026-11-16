@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-import { askSessionDoor, createSessionDoor, holdLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askSessionDoor, createSessionDoor, holdKey, holdLine, holdTitle, keptLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -331,6 +331,31 @@ test("holdLine words the hold for the session's user", () => {
   assert.equal(
     holdLine({ ...h, state: "expired", decided_at: "2026-11-12T12:11:07Z" }),
     "turn 3: WriteCapable (Remediation) not approved (expired) at 2026-11-12T12:11:07Z: the turn stays ReadOnly",
+  );
+});
+
+test("an attached terminal titles a hold only while it waits, and says each decision once", () => {
+  const h = { turn: 3, envelope: "WriteCapable", approval_id: "ap-1" };
+  assert.equal(holdTitle({ ...h, state: "pending", waiting: 1 }), "turn 3 held for approval of WriteCapable, 1 waiting");
+  assert.equal(holdTitle({ ...h, state: "pending" }), "turn 3 held for approval of WriteCapable");
+  for (const state of ["approved", "denied", "expired", "no_approver"]) assert.equal(holdTitle({ ...h, state }), null, state);
+  assert.equal(holdTitle(null), null);
+  // More calls waiting is the same hold; a decision, or the next turn's hold, is a new one.
+  assert.equal(holdKey({ ...h, state: "pending", waiting: 1 }), holdKey({ ...h, state: "pending", waiting: 4 }));
+  assert.notEqual(holdKey({ ...h, state: "pending" }), holdKey({ ...h, state: "approved" }));
+  assert.notEqual(holdKey({ ...h, state: "pending" }), holdKey({ ...h, turn: 4, approval_id: "ap-2", state: "pending" }));
+  assert.equal(holdKey(null), null);
+});
+
+test("keptLine names the developer's files a pull left alone, two at most, and the log", () => {
+  const c = (path, reason = "changed_in_checkout") => ({ path, reason });
+  assert.equal(
+    keptLine([c("src/main.c")], "/home/dev/.local/state/gas/projects/x.log"),
+    "kept yours: src/main.c (changed_in_checkout), the agent's edit not written; log /home/dev/.local/state/gas/projects/x.log",
+  );
+  assert.equal(
+    keptLine([c("a"), c("githooks/pre-commit", "hooks_path"), c("b"), c("d")]),
+    "kept yours: a (changed_in_checkout), githooks/pre-commit (hooks_path) and 2 more, the agent's edit not written",
   );
 });
 
