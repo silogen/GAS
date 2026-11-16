@@ -9,9 +9,10 @@
 // (shared/ingress.js) and it taints the session unless its prefix is trusted.
 
 import { PRIVATE_KEY_HEADER, PROVIDER_KEY_SHAPES } from "./credential_shapes.js";
+import { namingOf } from "./harness_profile.js";
 
 export const WEB_AUDIENCE = "web";
-/** The tool's name on the gateway's /mcp (mcp__<server>__web_fetch). */
+/** The tool's name on the gateway's /mcp (to Claude Code, mcp__<server>__web_fetch). */
 export const WEB_FETCH_TOOL = "web_fetch";
 export const FETCH_PAGE_APPROVALS = Object.freeze(["allow", "require_approval"]);
 
@@ -305,9 +306,11 @@ export function isTrustedPage(href, item) {
   return trustRefusal(href) == null;
 }
 
-export function isWebFetchTool(name, serverName = "axis") {
+/** `naming`: a toolNaming (shared/harness_profile.js), or an MCP server name
+ *  for Claude Code's. */
+export function isWebFetchTool(name, naming = "axis") {
   const n = String(name ?? "");
-  return n === WEB_FETCH_TOOL || n === `mcp__${serverName}__${WEB_FETCH_TOOL}`;
+  return n === WEB_FETCH_TOOL || namingOf(naming).tool(n) === WEB_FETCH_TOOL;
 }
 
 function mediaType(contentType) {

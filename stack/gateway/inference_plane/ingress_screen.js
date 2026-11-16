@@ -37,7 +37,9 @@
 // shows DefenseClaw's policy changed.
 
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
+import { toolNaming } from "../../shared/harness_profile.js";
 import {
+  MESSAGE_SHAPES,
   SOURCE_CLASS,
   TRUSTED_ORIGIN,
   classifierTaint,
@@ -50,7 +52,6 @@ import {
   smuggledText,
   sourceClass,
   taintReasons,
-  toolResults,
   withheldNotice,
   withholdResults,
   withholds,
@@ -155,12 +156,14 @@ export function createIngressScreen({
     return o === TRUSTED_ORIGIN.ownWords ? o : o ? TRUSTED_ORIGIN.page : null;
   };
   const slot = limiter(MAX_IN_FLIGHT);
-  const own = `mcp__${cfg.mcpServerName ?? "axis"}__`;
-  const lineMarks = new Map([
-    [`${own}read`, LINE_NUMBER],
-    [`${own}write`, DIFF_MARK],
-    [`${own}edit`, DIFF_MARK],
-  ]);
+  const naming = toolNaming({ profile: cfg.harness, server: cfg.mcpServerName ?? "axis" });
+  const lineMarks = new Map(
+    [
+      ["read", LINE_NUMBER],
+      ["write", DIFF_MARK],
+      ["edit", DIFF_MARK],
+    ].flatMap(([tool, mark]) => naming.names(tool).map((name) => [name, mark])),
+  );
   const seen = new Map();
   const settled = new Map();
   const classified = new Set();
@@ -291,8 +294,8 @@ export function createIngressScreen({
    * this call. Throws when a tainting result could not be handed to onIngress;
    * the caller must not forward the request then.
    */
-  async function screen(body, { identity, trace = null, lineage = null, requestSeq = null } = {}) {
-    const results = toolResults(body);
+  async function screen(body, { identity, trace = null, lineage = null, requestSeq = null, shape = MESSAGE_SHAPES } = {}) {
+    const results = shape.toolResults(body);
     if (results.length === 0) return { changed: false, screened: [] };
     const ctx = { identity, trace, lineage, requestSeq };
     const keyOf = (r) => `${r.tool_use_id ?? ""}|${r.digest}`;
@@ -321,10 +324,15 @@ export function createIngressScreen({
     const screened = await Promise.all(fresh);
     const verdicts = new Map();
     for (const r of results) verdicts.set(r, await seen.get(keyOf(r)));
-    const replaced = withholdResults(body, results, (r) => {
-      const v = verdicts.get(r);
-      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.fallback?.verdict === "flagged" ? null : v.consult }) : null;
-    });
+    const replaced = withholdResults(
+      body,
+      results,
+      (r) => {
+        const v = verdicts.get(r);
+        return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.fallback?.verdict === "flagged" ? null : v.consult }) : null;
+      },
+      shape,
+    );
     return { changed: replaced > 0, screened };
   }
 

@@ -15,7 +15,8 @@
 // only if this turn has no child yet (classify off or failed).
 //
 // Transports on one HTTP server:
-//   - inference: POST /v1/messages, /v1/chat/completions (+ passthrough) — HTTP
+//   - inference: POST /v1/messages, /v1/chat/completions, and /v1/responses
+//                where GAS_RESPONSES_UPSTREAM is set (+ passthrough) — HTTP
 //   - tools:     POST /mcp — MCP over Streamable HTTP: run and, unless
 //                GAS_FILE_TOOLS=off, the file tools, each down run's path
 // Both planes share identity.session (from AXIS_SESSION) so llm.request and
@@ -98,6 +99,7 @@ import { LEASE_ENDED_ON, RELEASE_ON, harnessStartReasons, routeExec, sessionSand
 import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
+import { toolNaming, userText } from "../shared/harness_profile.js";
 import { sessionHarness } from "../shared/agent_id.js";
 import {
   hostLeaseSettler,
@@ -976,7 +978,7 @@ export function createUnifiedGateway({
     if (narrowed?.to?.held) requestTurnApproval(turn, narrowed.to.lease_id);
   }
 
-  const ownToolName = (name = "run") => `mcp__${mcpServerName}__${name}`;
+  const ownToolName = (name = "run") => gatewayNaming.spell(name);
 
   // DEFENSECLAW_SESSION=on. A chain DefenseClaw found across this session's
   // calls taints the session before the call that completes it runs: in a
@@ -1079,12 +1081,12 @@ export function createUnifiedGateway({
     onIngressCheck: trackCheck,
     onIngressClassified: noteClassified,
     onAuditedRequest: ensureSession,
-    trustedOrigin: (r) =>
-      isWebFetchTool(r.tool, String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis") ? (trustedFetchDigests.get(r.digest) ?? null) : null,
+    trustedOrigin: (r) => (isWebFetchTool(r.tool, gatewayNaming) ? (trustedFetchDigests.get(r.digest) ?? null) : null),
     onNewTurn: dcSession ? (_session, _turn, trace) => dcSession.turn(trace) : null,
     lineageOf: boundLineage,
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
+    ownTools: servedToolNames,
   });
   if (infProxy.ingressPosture?.note) log(infProxy.ingressPosture.note);
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
@@ -1155,6 +1157,8 @@ export function createUnifiedGateway({
   // launcher (GAS_MCP_LAUNCHER_SOCKET).
   const ingressCfg = ingressConfig(env, { production: isProduction(env) });
   const mcpServerName = String(env.GAS_MCP_SERVER_NAME || "axis").trim() || "axis";
+  // How the harness names the gateway's tools (GAS_HARNESS's profile).
+  const gatewayNaming = toolNaming({ profile: ingressCfg.harness, server: mcpServerName });
   const outsideServers = outsideServersFromEnv(env);
   const outsideEvents = {
     tools: buildOutsideToolsEvent,
@@ -1217,7 +1221,7 @@ export function createUnifiedGateway({
     onTrusted: (digest, origin) => trustedFetchDigests.set(digest, origin),
     log,
   });
-  const trustOutside = () => infProxy.trustTools(outside.trusted().map((t) => `mcp__${mcpServerName}__${t}`));
+  const trustOutside = () => infProxy.trustTools(outside.trusted().flatMap((t) => gatewayNaming.names(t)));
   // With a session door they start once its user is bound there (ensureSession):
   // none is launched or connected to, and no tool list is screened or recorded,
   // before someone the kernel named has started the session. close() waits for
@@ -1263,7 +1267,7 @@ export function createUnifiedGateway({
     if (dcSession) await dcSession.turn();
     classifyCounter += 1;
     const info = extractRequest(reqBody);
-    const cls = await classifyTurn(info.lastUserText || info.promptText, sessionEnv, { lineage: boundLineage() });
+    const cls = await classifyTurn(userText(info.lastUserText || info.promptText, ingressCfg.harness), sessionEnv, { lineage: boundLineage() });
     sink.emit(buildTurnClassified(identity, { turn: classifyCounter }, cls));
     await recordTurn(identity.session, classifyCounter, cls);
     return { classified: true, turn: classifyCounter, envelope: cls.envelope };
@@ -1751,7 +1755,7 @@ export function createUnifiedGateway({
     if (childTaint.length) {
       taintSession(identity.session, currentTurn, {
         taint: ["subagent_tainted"],
-        tool: "mcp__axis__delegate",
+        tool: ownToolName("delegate"),
         source_class: "subagent",
         digest: ingressDigest(answer),
         withheld: false,
@@ -1813,6 +1817,19 @@ export function createUnifiedGateway({
     };
   }
 
+  // The names makeMcpServer lists, and under strip, strip-all and refuse the
+  // only tools under the gateway's server name the model is offered.
+  function servedToolNames() {
+    return [
+      "run",
+      ...(cfg.fileTools ? fileToolDefinitions(roleHelp).map((def) => def.name) : []),
+      "session_info",
+      ...(delegation.offered ? ["delegate"] : []),
+      ...(webFetch.offered ? [WEB_FETCH_TOOL] : []),
+      ...outside.offered().map((t) => t.offered),
+    ];
+  }
+
   // Stateless streamable-HTTP: a fresh McpServer per request, sharing runTool.
   function makeMcpServer(channelLeaseId = null) {
     const mcp = new McpServer({ name: "axis-unified", version: "0.1.0" });
@@ -1824,14 +1841,16 @@ export function createUnifiedGateway({
         "`export <path> ...` is GAS's own command, not the shell's: it hands those files to a later " +
         "`git push` of this work, which changes only those paths on the branch, and runs in a turn " +
         "that can write, not in the turn that pushes. " +
-        `authority is a catalog role_id (${roleHelp || "see catalog"}).`,
+        `authority is optional: leave it out to act with this turn's own authority; it is a catalog role_id (${roleHelp || "see catalog"}).`,
       {
         command: z.string(),
         authority: z
           .union([z.number(), z.string()])
           .optional()
           .describe(
-            `Catalog role_id ordinal (${roleHelp || "authored catalog"}). Not a label and not a lease id.`,
+            `Leave it out to act with this turn's own authority. Give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
+              "only to act as that role: a narrower role runs narrower, and one above this turn's never runs with more than this turn's authority. " +
+              "Not a label and not a lease id.",
           ),
       },
       async ({ command, authority }, extra) => {
