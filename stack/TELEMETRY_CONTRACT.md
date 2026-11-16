@@ -543,8 +543,10 @@ only) and the background classifier's verdict, `flagged` \| `no_flag` \|
 `no_answer`, or `null` when it did not run), the result that caused this row (`turn`, `tool`,
 `source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
 turn lease that was retired and the one minted in its place, or `null` when
-the turn was already within the cap (ExecuteLocal or narrower, no egress). A
-narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+the turn was already within the cap (ExecuteLocal or narrower, no egress).
+The retire keeps a lease of the turn that froze an export, as the turn's end
+does (§3.16): `narrowed.kept` names those, and is absent when nothing was
+kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
 whose `axis.approval.pending` row carries the same taint summary.
 
 An approver who approves a held turn with `clear_taint` (`gas-approve approve
@@ -916,8 +918,12 @@ that subagent's own turns. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
 ended turn), `lease_id` (its lease), `reason` (`next_turn`), `next_turn`, and
-`revoked`: every lease id the revoke reached. A turn re-minted within itself
-(narrowed for taint, released by an approver) is not an end; `axis.taint` and
+`revoked`: every lease id the revoke reached. A lease of the turn that froze
+an export (`export`), and the leases between it and the turn's, stay ACTIVE for
+the push in a later turn, which needs its writer and the writer's ancestors
+ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
+lease is never kept, and the session's end revokes what was. A turn re-minted
+within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
 `axis.approval.decided` record those. An approver's stop revokes the whole
 work and is recorded by `axis.approval.stop`.
 

@@ -15,6 +15,7 @@ import { SqliteEventSink } from "../sqlite_events.js";
 import { JsonlFallbackSink } from "../fallback_sink.js";
 import { SessionIdentity } from "../identity.js";
 import { handleRun } from "../run_handler.js";
+import { retireLeaseCone, retireTurnCone } from "../broker.js";
 import { BLOCK_REASON, ADMISSION_DECISION, reasonIsRetryable } from "../disposition.js";
 import { LEASE_OP, LEASE_STATE } from "../../../shared/lease_authority.js";
 import { ENVELOPE } from "../../../shared/envelope_policy.js";
@@ -296,6 +297,74 @@ test("grant-to-effect interval is consumed_at − created_at", async () => {
     assert.equal(spent.ok, true);
     const grant = sink.publishGrant("C-int");
     assert.ok(grant.consumed_at >= grant.created_at);
+  });
+});
+
+// A work-root, a turn under it with two catalog children (one with a child of
+// its own) and a subagent, and the next turn's publisher.
+function turnTree(sink) {
+  mint(sink, "R");
+  mint(sink, "T1", "R", { envelope: ENVELOPE.ExecuteLocal });
+  mint(sink, "C1", "T1", { envelope: ENVELOPE.ExecuteLocal });
+  mint(sink, "C2", "T1", { envelope: ENVELOPE.ExecuteLocal });
+  mint(sink, "G", "C2", { envelope: ENVELOPE.ExecuteLocal });
+  const sub = sink.applyLeaseCommand({
+    command_id: "mint:S",
+    op: LEASE_OP.mint,
+    lease_id: "S",
+    parent_lease_id: "T1",
+    envelope: ENVELOPE.ExecuteLocal,
+    egress: [],
+    subagent_depth: 1,
+  });
+  assert.equal(sub.ok, true, sub.error || sub.code);
+  mintPublisher(sink, "P", "R");
+}
+
+function freeze(sink, lease_id) {
+  const command_id = `export:${lease_id}`;
+  assert.equal(sink.recordPublishExport({ command_id, lease_id, paths: [{ path: "MARKER" }] }).ok, true);
+  assert.equal(sink.freezePublishExport(command_id, MANIFEST).ok, true);
+}
+
+const state = (sink, id) => sink.leases().get(id)?.state;
+
+test("retireTurnCone: an exporting turn keeps only its own lease; its children and subagent end", async () => {
+  await withSink((sink, dbPath) => {
+    turnTree(sink);
+    freeze(sink, "T1");
+    const { revoked, kept } = retireTurnCone(sink, "T1", ["T1"]);
+    assert.deepEqual(kept, ["T1"]);
+    assert.deepEqual([...revoked].sort(), ["C1", "C2", "G", "S"]);
+    assert.equal(state(sink, "T1"), LEASE_STATE.ACTIVE);
+    for (const id of ["C1", "C2", "G", "S"]) assert.notEqual(state(sink, id), LEASE_STATE.ACTIVE, id);
+    assertGranted(sink, dbPath, sink.recordPublishGrant(gitGrant("C-kept-turn", "T1", "P")), "C-kept-turn");
+    assert.ok(retireLeaseCone(sink, "T1").includes("T1"), "the session's end revokes what was kept");
+  });
+});
+
+test("retireTurnCone: an export on a catalog child keeps it and the turn's lease, nothing else", async () => {
+  await withSink((sink, dbPath) => {
+    turnTree(sink);
+    freeze(sink, "C1");
+    const { revoked, kept } = retireTurnCone(sink, "T1", ["C1"]);
+    assert.deepEqual([...kept].sort(), ["C1", "T1"]);
+    assert.deepEqual([...revoked].sort(), ["C2", "G", "S"]);
+    assertGranted(sink, dbPath, sink.recordPublishGrant(gitGrant("C-kept-child", "C1", "P")), "C-kept-child");
+  });
+});
+
+test("retireTurnCone: keeps nothing for a subagent's export, an unfrozen export, or a lease outside the turn", async () => {
+  await withSink((sink) => {
+    turnTree(sink);
+    freeze(sink, "S");
+    assert.equal(sink.recordPublishExport({ command_id: "export:C1", lease_id: "C1", paths: [{ path: "MARKER" }] }).ok, true);
+    mint(sink, "T0", "R", { envelope: ENVELOPE.ExecuteLocal });
+    freeze(sink, "T0");
+    const { revoked, kept } = retireTurnCone(sink, "T1", ["S", "C1", "T0"]);
+    assert.deepEqual(kept, []);
+    assert.deepEqual([...revoked].sort(), ["C1", "C2", "G", "S", "T1"]);
+    assert.equal(state(sink, "T0"), LEASE_STATE.ACTIVE, "a lease outside the turn is not touched");
   });
 });
 
