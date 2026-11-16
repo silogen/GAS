@@ -398,6 +398,7 @@ if [ -n "$PUBLISH_REPO$PUBLISH_ID$PUBLISH_REF" ]; then
     || die "--publish-repo, --publish-repository-id and --publish-ref go together"
   publish_src="${CATALOG:-$ETC/catalog.json}"
   [ -s "$publish_src" ] || die "--publish-repo: no catalog to pin; give --catalog interactive|production|<file>"
+  [ -n "$CATALOG" ] || FROM[CATALOG]=installed
   CATALOG_TMP="$(mktemp -d)"
   trap 'rm -rf "$CATALOG_TMP"' EXIT
   "$NODE" --input-type=module -e "
