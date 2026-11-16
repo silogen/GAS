@@ -19,9 +19,11 @@
 # request into the turn's lease, by the tool user, recorded in the ledger. A
 # double Escape opens its rewind menu and "Restore code" puts the file back;
 # the next prompt's request commits that as a rewind under the lease it was
-# made in, and that turn's GAS run runs at /work/project, the path Claude Code
-# sees, and reads the file as the rewind left it. No divergence, no
-# apply_refused, and the file on the host is the one GAS kept.
+# made in. That turn's GAS run runs at /work/project, the path Claude Code
+# sees, and writes marker.txt there from the file as the rewind left it.
+# Claude Code folds a tool's output off the screen, so the proof is the file
+# the lease holds on the host, not the screen. No divergence, no
+# apply_refused, and the host holds the file GAS kept.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_native_e2e: PASS" at the end.
 set -uo pipefail
@@ -142,13 +144,14 @@ MCP_READY='{"send": "/mcp"}, {"wait": 1}, {"send": "\r"},
 
 # What the ledger shows so far, for the drive's checks and the end.
 cat > "$D/ledger.py" <<'EOF'
-import json, sqlite3, sys
+import json, os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
+root = sys.argv[2]
 rows = lambda name: [json.loads(r[0]) for r in db.execute("select data from events where event = ? order by id", (name,))]
 calls = [r["native_call"] for r in rows("llm.native_call")]
 commits = [r["native_commit"] | {"row_lease": r.get("lease_id")} for r in rows("llm.native_commit")]
 applied = [(c["lease_id"], a["provenance"]) for c in commits for a in c.get("applied", []) if a["path"] == "notes.txt"]
-want = sys.argv[2]
+want = sys.argv[3]
 if want == "requests":
     for r in rows("llm.request"):
         req = r.get("request") or {}
@@ -156,20 +159,36 @@ if want == "requests":
                           "tools": req.get("tools"), "messages": req.get("messages"), "removed": req.get("tools_removed"),
                           "ungoverned": req.get("ungoverned_tool_uses"), "lease": r.get("lease_id")}))
     sys.exit(0)
+def marker_of(lease):
+    path = os.path.join(root, lease or "", "marker.txt")
+    try:
+        return open(path).read()
+    except OSError:
+        return None
+runs = [{"lease": r.get("lease_id"), "decision": r.get("decision"), "outcome": r.get("outcome"),
+         "argv": (r.get("command") or {}).get("argv_redacted"), "marker": marker_of(r.get("lease_id"))}
+        for r in rows("axis.toolcall")]
 def wrote():
     return any(c["tool"] == "Write" and c["verdict"] == "allow" and c["path"] == "notes.txt" for c in calls) and [p for _, p in applied].count("call") >= 1
 def edited():
     return [p for _, p in applied].count("call") >= 2
 def rewound():
     return "rewind" in [p for _, p in applied]
-ok = {"wrote": wrote, "edited": edited, "rewound": rewound}[want]()
-print(json.dumps({"calls": [(c["tool"], c["path"], c["verdict"], c.get("reason")) for c in calls], "applied": applied,
-                  "divergence": [d for c in commits for d in c.get("divergence", [])],
-                  "apply_refused": [c["apply_refused"] for c in commits if c.get("apply_refused")],
-                  "dropped": [c.get("dropped_because") for c in commits if c.get("dropped")]}))
+def ran():
+    # The screen hides a tool's output. The lease's file is what the command did.
+    return any(m["decision"] == "allow" and m["outcome"] == "ok" and m["marker"]
+               and "_work_project" in m["marker"] and "HELLO" in m["marker"] for m in runs)
+ok = {"wrote": wrote, "edited": edited, "rewound": rewound, "ran": ran}[want]()
+out = {"calls": [(c["tool"], c["path"], c["verdict"], c.get("reason")) for c in calls], "applied": applied,
+       "divergence": [d for c in commits for d in c.get("divergence", [])],
+       "apply_refused": [c["apply_refused"] for c in commits if c.get("apply_refused")],
+       "dropped": [c.get("dropped_because") for c in commits if c.get("dropped")]}
+if want == "ran":
+    out["runs"] = runs
+print(json.dumps(out))
 sys.exit(0 if ok else 1)
 EOF
-LEDGER=(python3 "$D/ledger.py" "$AUDIT_DB")
+LEDGER=(python3 "$D/ledger.py" "$AUDIT_DB" "$AXIS_STATE_ROOT")
 
 echo "=== N2: Claude Code's own Write, Edit and rewind on its view, through the gateway ==="
 _hdr="${ANTHROPIC_CUSTOM_HEADERS:-}"
@@ -238,24 +257,25 @@ else
   {"expect": "$PROMPT_RE", "timeout": 60},
   {"send": "\u0015"},
   {"wait": 0.5},
-  {"send": "Run the tests step: with the run tool, run this exact command: pwd | tr / _; tr a-z A-Z < notes.txt -- then reply DONE."},
+  {"send": "Run the tests step: with the run tool, run this exact command, then reply DONE: pwd | tr / _ > marker.txt; tr a-z A-Z < notes.txt >> marker.txt"},
   {"wait": 1.5},
   {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" rewound), "code": 0, "retry": 180, "timeout": 30},
-  {"expect": "_work_project", "timeout": 180},
-  {"expect": "HELLO", "timeout": 60},
+  {"check": $(json_cmd "${LEDGER[@]}" ran), "code": 0, "retry": 240, "timeout": 30},
   {"wait": 5},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
   if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/n2.bin" --steps "$D/n2.json" -- "${ATTACH[@]}" > "$D/n2.drive" 2>&1; then
-    pass "N2: Claude Code's own file calls in two turns were judged and committed into their turns' leases, its rewind was committed as a rewind, and the next turn's GAS run ran at /work/project and read the file as the rewind left it"
+    pass "N2: Claude Code's own file calls in two turns were judged and committed into their turns' leases, its rewind was committed as a rewind, and the next turn's GAS run wrote marker.txt from /work/project with the file as the rewind left it"
   else
     fail "N2: the drive failed: $(grep -m1 'FAIL' "$D/n2.drive")"
     tail -4 "$D/n2.drive" | sed 's/^/      /'
     echo "  the model requests the gateway saw:"
     "${LEDGER[@]}" requests 2>&1 | tail -n 12 | sed 's/^/    /'
+    echo "  the run's marker:"
+    "${LEDGER[@]}" ran 2>&1 | tail -n 2 | sed 's/^/    /'
     echo "  the gateway's last words:"
     grep -vE '^\s*$' "$D/gw.log" | tail -n 25 | cut -c1-240 | sed 's/^/    /'
   fi
@@ -294,6 +314,15 @@ else:
     edit = [a for _, a in applied if a["provenance"] == "call"][-1]
     if a["after"] != edit["before"]:
         problems.append(f"the rewind's state {a['after']} is not the one before the Edit {edit['before']}")
+markers = []
+for r in rows("axis.toolcall"):
+    lease = r.get("lease_id") or ""
+    path = os.path.join(sys.argv[2], lease, "marker.txt")
+    if os.path.isfile(path):
+        markers.append((lease, open(path).read(), r.get("decision"), r.get("outcome")))
+if not any(text and "_work_project" in text and "HELLO" in text and decision == "allow" and outcome == "ok"
+           for _, text, decision, outcome in markers):
+    problems.append(f"no allowed run left marker.txt with _work_project and HELLO: {markers or 'no marker.txt'}")
 for p in problems:
     print("  " + p)
 if not problems:
@@ -301,7 +330,7 @@ if not problems:
 sys.exit(1 if problems else 0)
 EOF
   then
-    pass "N2: no divergence, nothing refused or dropped; the session names its baseline; the file on the host is what GAS kept after the rewind"
+    pass "N2: no divergence, nothing refused or dropped; the session names its baseline; the host holds the rewound file and the run's marker"
   else
     fail "N2: the ledger and the host's files (above)"
   fi
