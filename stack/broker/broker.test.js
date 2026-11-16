@@ -13,7 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { RemoteLedger, verifyBrokerSocket } from "./client.js";
+import { approvalRecordFromWire, checkTurnApproval } from "./approvals.js";
+import { RemoteLedger, brokerApprovalRecorderFromEnv, verifyBrokerSocket } from "./client.js";
 import { identityToWire } from "./identity_wire.js";
 import { startBroker as startBrokerHere } from "./server.js";
 import { startBrokerProcess } from "./test_support.js";
@@ -38,6 +39,7 @@ import {
 import { harnessDigest } from "../isolation_sandbox/client/isolation_sandbox.js";
 import { ENVELOPE, policyPathForEnvelope } from "../shared/envelope_policy.js";
 import { digestFile } from "../shared/policy_digest.js";
+import { SqliteSink } from "../shared/sqlite_sink.js";
 
 const READONLY = digestFile(policyPathForEnvelope(ENVELOPE.ReadOnly, {}));
 const WRITE_CAPABLE = digestFile(policyPathForEnvelope(ENVELOPE.WriteCapable, {}));
@@ -580,6 +582,110 @@ test("the broker mints from its own catalog; the gateway's proposal can only nar
   assert.deepEqual([ship.mint, ship.reason], [false, "catalog_require_approval"]);
 });
 
+const SHIP = { label: "Ship", action: "mint", mint: true, reason: "approved", envelope: ENVELOPE.WriteCapable, egress: GITHUB, authority_boundary: true };
+
+function approvalFor(session, held, over = {}) {
+  return {
+    op: "approval.record",
+    approval_id: "ap-1",
+    session,
+    turn: 1,
+    held_lease_id: held,
+    envelope: ENVELOPE.WriteCapable,
+    category: "Ship",
+    labels: ["Ship"],
+    approver: "alice",
+    approver_uid: 1001,
+    approver_source: "kernel",
+    decided_at: Date.now() / 1000,
+    ...over,
+  };
+}
+
+test("with an approver socket, a turn and its catalog children mint on the approval the broker recorded, once, and never on the gateway's word", async (t) => {
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: CATALOG }, { approver: true });
+  const sink = b.ledger();
+  const identity = identityFor("s-approved");
+  commitLineageStart(sink, { identity, env: {} });
+  const ship = (over) => commitTurnChild(sink, { identity, envelope: ENVELOPE.WriteCapable, category: "Ship", egress: GITHUB, env: {}, ...over });
+
+  const held = ship({ approver: "mallory" });
+  assert.deepEqual([held.minted, held.held, held.envelope], [true, true, ENVELOPE.ReadOnly], "an approver the gateway names is not one");
+  assert.equal((await b.gateway(approvalFor("s-approved", held.lease.lease_id))).error, "op_not_allowed");
+  assert.equal((await b.approver({ op: "commitTurnChild", args: {} })).error, "op_not_allowed");
+  assert.equal((await b.approver(approvalFor("s-approved", "no-such-lease"))).error, "unknown_held_lease");
+  assert.equal((await b.approver(approvalFor("s-approved", held.lease.lease_id))).ok, true);
+  assert.equal((await b.approver(approvalFor("s-approved", held.lease.lease_id))).ok, true, "the approver's retry gets the same record");
+  assert.equal(
+    (await b.approver(approvalFor("s-approved", held.lease.lease_id, { approval_id: "ap-narrow", envelope: ENVELOPE.ExecuteLocal }))).ok,
+    true,
+  );
+  assert.equal(ship({ approval_id: "ap-narrow" }).approval_refused, "approval_narrower");
+  assert.equal(ship({ approval_id: "ap-unknown" }).approval_refused, "approval_unknown");
+  const other = identityFor("s-other");
+  commitLineageStart(sink, { identity: other, env: {} });
+  const stolen = commitTurnChild(sink, { identity: other, envelope: ENVELOPE.WriteCapable, category: "Ship", egress: GITHUB, approval_id: "ap-1", env: {} });
+  assert.deepEqual([stolen.held, stolen.approval_refused], [true, "approval_other_session"]);
+  assert.equal(ship({ approval_id: "ap-1", category: "ShipFiles", egress: FILES }).approval_refused, "approval_other_category");
+
+  const turn = ship({ approval_id: "ap-1" });
+  assert.deepEqual([turn.minted, turn.held, turn.envelope, turn.approval_refused], [true, false, ENVELOPE.WriteCapable, undefined]);
+  assert.deepEqual(sink.leases().get(turn.lease.lease_id).egress.map((e) => e.audience), ["github"]);
+  assert.equal(ship({ approval_id: "ap-1" }).approval_refused, "approval_used");
+
+  const parent_lease_id = turn.lease.lease_id;
+  const children = (decisions) => commitCatalogChildren(sink, { parent_lease_id, decisions });
+  const [claimed] = children([SHIP]);
+  assert.deepEqual([claimed.mint, claimed.reason], [false, "catalog_require_approval"], "an \"approved\" reason is the gateway's claim");
+  const [first, again, build] = children([
+    { ...SHIP, approval_id: "ap-1" },
+    { ...SHIP, approval_id: "ap-1" },
+    { label: "Build", action: "mint", mint: true, envelope: ENVELOPE.ExecuteLocal },
+  ]);
+  assert.equal(first.mint, true);
+  assert.equal(sink.leases().get(first.lease_id).parent_lease_id, parent_lease_id);
+  assert.deepEqual([again.mint, again.reason], [false, "catalog_require_approval"], "an approved label mints once");
+  assert.equal(build.mint, true, "a row that needs no approval still mints");
+  assert.equal(children([{ ...SHIP, approval_id: "ap-1" }])[0].mint, false);
+  assert.equal(
+    commitCatalogChildren(sink, { parent_lease_id: held.lease.lease_id, decisions: [{ ...SHIP, approval_id: "ap-narrow" }] })[0].mint,
+    false,
+    "an approval no turn lease was minted on mints no child",
+  );
+
+  const db = b.db();
+  const rows = db.prepare("SELECT event, data FROM events WHERE event LIKE 'axis.approval.%' ORDER BY id").all();
+  db.close();
+  assert.deepEqual(
+    rows.map((r) => [r.event, JSON.parse(r.data).approval_id, JSON.parse(r.data).use ?? null]),
+    [
+      ["axis.approval.recorded", "ap-1", null],
+      ["axis.approval.recorded", "ap-narrow", null],
+      ["axis.approval.used", "ap-1", "turn"],
+      ["axis.approval.used", "ap-1", "catalog_child"],
+    ],
+  );
+  assert.equal(JSON.parse(rows[0].data).approver, "alice");
+});
+
+test("an approval the broker recorded expires unused", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gas-approval-expiry-"));
+  const sink = new SqliteSink({ dbPath: join(dir, "audit.db") });
+  t.after(async () => {
+    await sink.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const identity = identityFor("s-expiry");
+  commitLineageStart(sink, { identity, env: {} });
+  const held = commitTurnChild(sink, { identity, envelope: ENVELOPE.WriteCapable, egress: [], env: {} });
+  const parsed = approvalRecordFromWire(sink, approvalFor("s-expiry", held.lease.lease_id, { category: null }), { now: 1000, ttlS: 60 });
+  assert.equal(sink.recordApproval(parsed.row).ok, true);
+  const ask = (now) =>
+    checkTurnApproval(sink, "ap-1", { session: "s-expiry", parent: identity.lineage.campaign_id, envelope: ENVELOPE.WriteCapable, category: null, now });
+  assert.equal(ask(1059).ok, true);
+  assert.equal(ask(1061).reason, "approval_expired");
+});
+
 test("the start gate's probe calls redeem through the broker process, once each", { skip: process.platform === "win32" }, async (t) => {
   const b = await startBroker(t);
   const sink = b.ledger();
@@ -659,4 +765,13 @@ test("verifyBrokerSocket wants the broker's uid on the socket and its directory"
   assert.equal(verifyBrokerSocket(b.env.BROKER_PROXY_SOCKET, me).ok, true);
   assert.equal(verifyBrokerSocket(b.env.BROKER_PROXY_SOCKET, me + 1).reason, "socket_owner");
   assert.equal(verifyBrokerSocket(join(b.dir, "nope.sock"), me).reason, "no_socket");
+});
+
+test("the approver's broker: production needs its socket and the broker's uid, and a socket another uid owns records nothing", { skip: process.platform === "win32" }, async (t) => {
+  assert.throws(() => brokerApprovalRecorderFromEnv({}, { production: true }), /APPROVER_BROKER_SOCKET unset/);
+  assert.throws(() => brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: "/x.sock" }, { production: true }), /GAS_BROKER_UID unset/);
+  assert.equal(brokerApprovalRecorderFromEnv({}), null);
+  const b = await startBrokerProcess(t, { AXIS_CATALOG: CATALOG }, { approver: true });
+  const record = brokerApprovalRecorderFromEnv({ APPROVER_BROKER_SOCKET: b.env.BROKER_APPROVER_SOCKET, GAS_BROKER_UID: String(process.getuid() + 1) });
+  assert.equal((await record({ approval_id: "ap-x" })).error, "broker_socket_owner");
 });

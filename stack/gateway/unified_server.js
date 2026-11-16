@@ -159,11 +159,11 @@ function pinnedMcpToken(env) {
   return token;
 }
 
-function approvedDecisions(decisions) {
+function approvedDecisions(decisions, approval_id) {
   return decisions.map((d) => {
     if (!APPROVABLE.has(d.reason)) return d;
     return d.authority_boundary
-      ? { ...d, action: "mint", mint: true, reason: "approved" }
+      ? { ...d, action: "mint", mint: true, reason: "approved", approval_id }
       : { ...d, action: "fold", mint: false, fold_to: "parent", reason: "approved_fold" };
   });
 }
@@ -640,6 +640,7 @@ export function createUnifiedGateway({
           env,
           envelopeSource: turnState.source(),
           approver: d.approver,
+          approval_id: approval.approval_id,
           catalog: gatewayCatalog,
         });
         if (r.minted && !r.held) {
@@ -647,11 +648,14 @@ export function createUnifiedGateway({
           leaseId = r.lease.lease_id;
           superseded.set(approval.held_lease_id, leaseId);
           seeding = seeder.supersede(approval.held_lease_id, identity.forCall());
-          admitTurnCatalog(cls, approvedDecisions(cls.decisions || []), r, { approved: true });
+          admitTurnCatalog(cls, approvedDecisions(cls.decisions || [], approval.approval_id), r, { approved: true });
           rememberApproved(approval, leaseId, d.approver);
           log(`turn ${approval.turn}: approved by ${d.approver}; minted ${r.envelope} child ${leaseId}`);
         } else {
+          // The broker held the turn again (no record of this approval): act on that lease.
+          if (r.minted) identity.turnLeaseId = r.lease.lease_id;
           outcome = "mint_failed";
+          log(`turn ${approval.turn}: approved by ${d.approver}, not minted (${r.approval_refused || r.reason || "held"})`);
         }
       }
     }

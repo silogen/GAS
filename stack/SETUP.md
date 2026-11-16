@@ -294,7 +294,7 @@ first, and `--env` cannot set `HARNESS_IN_VM` or `HARNESS_ARGV`.
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
 its one client (`gas-helper-socket`, `gas-broker-gateway`, `gas-broker-helper`,
-`gas-broker-proxy`, `gas-ticket-socket`): Node cannot see a unix-socket
+`gas-broker-proxy`, `gas-broker-approver`, `gas-ticket-socket`): Node cannot see a unix-socket
 caller's uid, so the group is the whole check, and the broker refuses to start
 on a socket group with more in it. The sandbox helper and its Firecracker VMMs
 run as `gas-sandbox`, which cannot open the ledger or the gateway's state

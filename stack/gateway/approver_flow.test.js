@@ -117,6 +117,64 @@ test("approved: the held turn's WriteCapable child is minted and recorded with a
   });
 });
 
+test("with a broker to record in, a turn is approved only once the broker recorded it; a held command is not recorded", async () => {
+  const records = [];
+  let brokerUp = false;
+  const recordApproval = async (r) => {
+    records.push(r);
+    return brokerUp ? { ok: true } : { ok: false, error: "broker_unavailable" };
+  };
+  await withApprover(
+    async ({ gw, approver, admin, logPath, sockets }) => {
+      await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+      await gw.runTool("echo before");
+      await waitFor(() => approver.pending.size === 1);
+      const [held] = (await admin({ op: "list" })).pending;
+
+      const refused = await admin({ op: "approve", approval_id: held.approval_id });
+      assert.match(refused.error, /the broker did not record this approval, so it is still pending \(broker_unavailable\)/);
+      assert.equal(approver.pending.size, 1);
+      assert.equal((await gw.runTool("echo still")).event.envelope, "ReadOnly");
+
+      brokerUp = true;
+      assert.deepEqual(await admin({ op: "approve", approval_id: held.approval_id }), { type: "ok", approver: "bob" });
+      await waitFor(() => approver.pending.size === 0);
+      await gw.approvalsSettled();
+      assert.equal((await gw.runTool("echo after")).event.envelope, "WriteCapable");
+      const { decided_at, ...recorded } = records[1];
+      assert.ok(decided_at > 0);
+      assert.deepEqual(recorded, {
+        approval_id: held.approval_id,
+        session: held.session,
+        turn: held.turn,
+        held_lease_id: held.held_lease_id,
+        envelope: "WriteCapable",
+        category: "Remediation",
+        labels: ["Remediation"],
+        approver: "bob",
+        approver_uid: null,
+        approver_source: "claimed",
+      });
+      const log = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(log.map((e) => e.type), ["pending", "unrecorded", "decision"]);
+
+      const socket = net.createConnection(sockets.gateway);
+      const replies = [];
+      readLines(socket, (m) => replies.push(m));
+      socket.on("connect", () =>
+        send(socket, { op: "request", approval: { approval_id: "c1", kind: "command", session: "s", command: "git push" } }),
+      );
+      await waitFor(() => replies.length === 1);
+      assert.equal((await admin({ op: "approve", approval_id: "c1" })).type, "ok");
+      await waitFor(() => replies.length === 2);
+      assert.equal(replies[1].decision, "approved");
+      assert.equal(records.length, 2, "a held command is not a turn lease: nothing to record");
+      socket.destroy();
+    },
+    { approverOpts: { recordApproval } },
+  );
+});
+
 const AMD_RULES = {
   GAS_POLICY_ENGINES: "amd",
   AXIS_POLICY: fileURLToPath(new URL("../platforms/halo/axis-policy-native.yaml", import.meta.url)),

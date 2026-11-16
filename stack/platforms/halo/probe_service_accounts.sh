@@ -90,7 +90,7 @@ ledger_dir="$(stat -c '%U %a' /var/lib/gas-broker 2>/dev/null)"
 [ "$ledger_dir" = "gas-broker 700" ] && ok "the ledger's directory is gas-broker's alone (0700)" || bad "the ledger's directory is ${ledger_dir:-missing}"
 key="$(stat -c '%U %a' /etc/gas/ledger-key.auth 2>/dev/null)"
 [ "$key" = "gas-broker 600" ] && ok "the ledger key's auth file is gas-broker's alone (0600)" || bad "the ledger key's auth file is ${key:-missing}"
-for pair in gateway:gas-broker-gateway helper:gas-broker-helper proxy:gas-broker-proxy; do
+for pair in gateway:gas-broker-gateway helper:gas-broker-helper proxy:gas-broker-proxy approver:gas-broker-approver; do
   s="${pair%%:*}" g="${pair#*:}"
   got="$(stat -c '%U %G %a' "/run/gas-broker/$s.sock" 2>/dev/null)"
   [ "$got" = "gas-broker $g 660" ] && ok "the broker's $s socket is gas-broker's, open to group $g only" || bad "the broker's $s socket is ${got:-missing}"
@@ -114,10 +114,15 @@ if [ -e "$CRED_UNIT" ]; then
 else
   expect_group gas-broker-proxy gas-broker
 fi
+if [ -e /etc/systemd/system/gas-approver.service ]; then
+  expect_group gas-broker-approver gas-approver gas-broker
+else
+  expect_group gas-broker-approver gas-broker
+fi
 expect_group gas-session gas "$(id -un)"
 ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
 in_group=0
-for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-ticket-socket; do
+for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket; do
   if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi
 done
 [ "$in_group" = 1 ] || ok "$(id -un) is in no GAS service or socket group"

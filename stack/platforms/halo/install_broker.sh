@@ -25,7 +25,9 @@
 # stack's), whose pin it checks at start: the gateway's should be the same.
 # It runs from this checkout, which the desk user can change (GAS_LAYOUT=user),
 # so not as GAS_PROFILE=production; install_service_accounts.sh installs the
-# protected layout, broker included.
+# protected layout, broker included. It opens no approver socket either, so
+# it mints an approved turn on the approver the gateway names; the protected
+# layout mints only on what the approver recorded with the broker.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }

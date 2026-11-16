@@ -775,7 +775,22 @@ the name `gas-approve` sends. `approval` carries:
   `revoked` (the lease ids retired), `sandbox_killed`.
 
 A refused approve leaves the request waiting and is in the approver's own log
-(`refused`, with the approver's uid and the reason), not in these rows.
+(`refused`, with the approver's uid and the reason), not in these rows. So is
+a turn approve the broker did not record (`unrecorded`, below).
+
+With a broker approver socket, a turn approval is recorded by the broker
+before the gateway hears of it, in the broker's own rows (§3.14):
+
+- **`axis.approval.recorded`:** `approval_id`, `lease_id` (the held lease),
+  `turn`, `envelope`, `category`, `labels`, `approver`, `approver_uid`,
+  `approver_source`, `expires_at`; `identity.session`.
+- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted),
+  `use` (`turn` \| `catalog_child`), and the `label` of a catalog child.
+
+A turn lease asked for with an approval the broker does not hold, or holds
+for another session, category, parent, or a narrower envelope, or that has
+expired or was used, is minted held; the gateway's `decided` row then says
+`mint_failed`.
 
 The approver sees the redacted command; these rows never carry it. A held
 page's row carries the redacted URL, not the URL the approver is shown.

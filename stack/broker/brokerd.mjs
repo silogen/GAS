@@ -9,7 +9,11 @@
 //   BROKER_GATEWAY_SOCKET  /run/gas-broker/gateway.sock   (group: the gateway's)
 //   BROKER_HELPER_SOCKET   /run/gas-broker/helper.sock    (group: the sandbox helper's)
 //   BROKER_PROXY_SOCKET    /run/gas-broker/proxy.sock     (group: the credential proxy's and file hop's)
-//   BROKER_GATEWAY_GID, BROKER_HELPER_GID, BROKER_PROXY_GID   group of each socket
+//   BROKER_APPROVER_SOCKET (unset)  e.g. /run/gas-broker/approver.sock (group: the approver's).
+//                          The approver records the turns it approves here; with
+//                          it, or in production, a turn or catalog lease needing
+//                          approval mints only against that record
+//   BROKER_GATEWAY_GID, BROKER_HELPER_GID, BROKER_PROXY_GID, BROKER_APPROVER_GID   group of each socket
 //   BROKER_RECEIPT_TTL_S   900   a receipt not redeemed by then is refused
 //   GATEWAY_UID            refuse to start under this uid
 //   GAS_LAYOUT             system (default): refuse to start where another account
@@ -61,9 +65,11 @@ try {
     gatewaySocket: env.BROKER_GATEWAY_SOCKET,
     helperSocket: env.BROKER_HELPER_SOCKET,
     proxySocket: env.BROKER_PROXY_SOCKET,
+    approverSocket: String(env.BROKER_APPROVER_SOCKET || "").trim() || null,
     gatewayGid: gid(env.BROKER_GATEWAY_GID),
     helperGid: gid(env.BROKER_HELPER_GID),
     proxyGid: gid(env.BROKER_PROXY_GID),
+    approverGid: gid(env.BROKER_APPROVER_GID),
     env,
     receiptTtlS: Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_RECEIPT_TTL_S,
     log,

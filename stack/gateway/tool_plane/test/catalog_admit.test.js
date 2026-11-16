@@ -154,7 +154,7 @@ test("broker subagent grant: without a category, what it asks for, left to its p
 
 test("broker child grants: the row's envelope, egress and capabilities, or no lease", () => {
   const catalog = loadCatalogFile(CATALOG_PATH);
-  const [testing, unknown, research, held, approved, skipped] = childGrantsFromCatalog(catalog, [
+  const [testing, unknown, research, held, claimed, skipped] = childGrantsFromCatalog(catalog, [
     { label: "Testing", mint: true, envelope: "WriteCapable", egress: GITHUB, axis: ["gpu", "rocm"], role_id: 9 },
     { label: "Admin", mint: true, envelope: "ReadOnly" },
     { label: "Research", mint: true, envelope: "ReadOnly" },
@@ -169,7 +169,11 @@ test("broker child grants: the row's envelope, egress and capabilities, or no le
   assert.deepEqual([unknown.mint, unknown.reason], [false, "unknown_catalog_row"]);
   assert.deepEqual([research.mint, research.reason], [false, "no_authority_boundary"]);
   assert.deepEqual([held.mint, held.reason], [false, "catalog_require_approval"]);
-  assert.deepEqual([approved.mint, approved.envelope], [true, "WriteCapable"]);
+  assert.deepEqual([claimed.mint, claimed.reason], [false, "catalog_require_approval"], "an approval the gateway claims is not the broker's evidence");
+  const [approved] = childGrantsFromCatalog(catalog, [{ label: "Remediation", mint: true, approval_id: "a1" }], {
+    approved: (d) => d.approval_id === "a1",
+  });
+  assert.deepEqual([approved.mint, approved.envelope], [true, "WriteCapable"], "one the broker holds an approval for mints");
   assert.deepEqual(skipped, { label: "Investigation", mint: false, action: "skip", reason: "below_threshold" });
   assert.deepEqual(childGrantsFromCatalog(catalog, [{ label: "Testing", mint: true, axis: [] }])[0].axis, []);
   assert.equal(childGrantsFromCatalog(null, [{ label: "Testing", mint: true }])[0].mint, false);
