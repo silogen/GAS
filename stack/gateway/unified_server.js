@@ -801,8 +801,17 @@ export function createUnifiedGateway({
   // otherwise, its note says so; still pending, it returns as it was.
   async function waitOnHold(out, rerun) {
     const hold = holdDecision;
-    if (!holdWaitMs || !hold || identity.held?.state !== "pending" || identity.held.approval_id !== hold.approval_id) return out;
-    if (out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    if (!holdWaitMs || !hold || out.event?.lease_id !== hold.held_lease_id || !shortOfEnvelope(out)) return out;
+    // Decided while the call ran, which took its note while still pending.
+    if (approvedHold?.approval_id === hold.approval_id) {
+      await hold.settled;
+      return rerun();
+    }
+    if (identity.held?.approval_id !== hold.approval_id) return out;
+    if (identity.held.state !== "pending") {
+      const pending = describeHold({ ...identity.held, state: "pending" });
+      return { ...out, mcpText: out.mcpText.replace(pending, describeHold(identity.held)) };
+    }
     const before = describeHold(identity.held);
     let timer;
     holdWaiting += 1;

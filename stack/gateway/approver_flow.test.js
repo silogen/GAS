@@ -401,6 +401,63 @@ test("a write the held lease denies waits for the approver; approved, it runs ag
   });
 });
 
+// The first call is denied as the ReadOnly sandbox denies a write, but only
+// once release() is called: the decision can land while it runs.
+const deniedWhileRunning = () => {
+  const calls = [];
+  let release;
+  const running = new Promise((r) => { release = r; });
+  const exec = async (cmd) => {
+    calls.push(cmd);
+    if (calls.length > 1) return okExec();
+    await running;
+    return deniedWrite();
+  };
+  return { exec, calls, release };
+};
+
+test("an approval that lands while the denied write still runs: it runs again on the minted lease, as one that waited does", async () => {
+  await withApprover(async ({ gw, approver, admin, approvalRows }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls, release } = deniedWhileRunning();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+
+    await admin({ op: "approve", approval_id: id });
+    await gw.approvalsSettled();
+    release();
+    const out = await run;
+    assert.equal(calls.length, 2);
+    assert.equal(out.result.code, 0);
+    assert.equal(out.event.envelope, "WriteCapable");
+    const decided = approvalRows().find((r) => r.event === "axis.approval.decided");
+    assert.equal(out.event.lease_id, decided.lease_id);
+    assert.doesNotMatch(out.mcpText, /held for approval|asked for/);
+  });
+});
+
+test("a denial that lands while the denied write still runs: not run again, and told the approver denied it, not to wait", async () => {
+  await withApprover(async ({ gw, approver, admin }) => {
+    await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
+    await waitFor(() => approver.pending.size === 1);
+    const [id] = approver.pending.keys();
+    const { exec, calls, release } = deniedWhileRunning();
+    const run = gw.runTool("touch notes.md", exec);
+    await waitFor(() => calls.length === 1);
+
+    await admin({ op: "deny", approval_id: id, reason: "not today" });
+    await gw.approvalsSettled();
+    release();
+    const out = await run;
+    assert.equal(calls.length, 1);
+    assert.equal(out.event.envelope, "ReadOnly");
+    assert.match(out.mcpText, /and the approver denied it: the turn stays ReadOnly\]$/);
+    assert.doesNotMatch(out.mcpText, /wait for/);
+  });
+});
+
 test("an edit the held lease denies waits for the approver too; approved, it runs again on the minted lease", async () => {
   await withApprover(async ({ gw, approver, admin }) => {
     await gw.classifyRequest(newTurn("apply the fix and patch the production file"));
