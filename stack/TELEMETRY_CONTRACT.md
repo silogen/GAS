@@ -451,7 +451,9 @@ child — including a **revoked** one — is not a mismatch: that bind is
 honored and admission refuses `lease_revoked`. Neither is an ordinal for the
 row the call's turn lease was minted for: it acts on the turn lease, which
 holds the work, as an unbound call does, and not on that row's child, which
-does not.
+does not. `derived_role_id` is the role of the lease the call runs under,
+numbered as in the catalog that minted it: the broker's, which need not number
+its rows as the copy the model was shown.
 
 ```json
 {
@@ -834,10 +836,25 @@ the name `gas-approve` sends. `approval` carries:
   `revoked` (the lease ids retired), `sandbox_killed`.
 
 A refused approve leaves the request waiting and is in the approver's own log
-(`refused`, with the approver's uid and the reason), not in these rows. A held
+(`refused`, with the approver's uid and the reason), not in these rows. So is
+a turn approve the broker did not record (`unrecorded`, below). A held
 command longer than the approver lists whole (4,096 characters) is refused
 before it waits: the approver's log has `refused` with `command_too_long`, and
 the decided row has `unavailable` and the command stays blocked.
+
+With a broker approver socket, a turn approval is recorded by the broker
+before the gateway hears of it, in the broker's own rows (§3.14):
+
+- **`axis.approval.recorded`:** `approval_id`, `lease_id` (the held lease),
+  `turn`, `envelope`, `category`, `labels`, `approver`, `approver_uid`,
+  `approver_source`, `expires_at`; `identity.session`.
+- **`axis.approval.used`:** `approval_id`, `lease_id` (the lease it minted),
+  `use` (`turn` \| `catalog_child`), and the `label` of a catalog child.
+
+A turn lease asked for with an approval the broker does not hold, or holds
+for another session, category, parent, or a narrower envelope, or that has
+expired or was used, is minted held; the gateway's `decided` row then says
+`mint_failed`.
 
 The approver sees the redacted command; these rows never carry it. A held
 page's row carries the redacted URL, not the URL the approver is shown.

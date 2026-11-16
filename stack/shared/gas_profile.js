@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 
 import { DEFAULT_ENGINES, policyEngines } from "./admission/factory.js";
-import { defaultCatalogPath } from "./catalog.js";
+import { defaultCatalogPath, loadCatalogFile } from "./catalog.js";
 import { LAYOUT, layoutMode } from "./gas_layout.js";
 import { crossCheckEnabled, llmSelectorConfig } from "./llm_selector.js";
 import { productionOutsideReasons } from "./outside_containment.js";
@@ -59,6 +59,28 @@ export function verifyCatalogPin(catalogPath, { required = false } = {}) {
     expectedDigest: expected,
     required: required || Boolean(expected),
   });
+}
+
+/** This process's one copy of the catalog, read and pin-checked once at start:
+ *  the broker mints from it, the gateway proposes from it. Production refuses
+ *  a load or pin failure. Dev logs it and keeps what loaded (null when nothing
+ *  did). */
+export function loadPinnedCatalog(env = process.env, { log = () => {} } = {}) {
+  const catalogPath = String(env.AXIS_CATALOG || "").trim() || defaultCatalogPath();
+  try {
+    const catalog = loadCatalogFile(catalogPath);
+    const pin = verifyCatalogPin(catalogPath, { required: isProduction(env) });
+    if (pin.abort) {
+      const msg = `catalog pin ${pin.reason} actual=${pin.actual} expected=${pin.expected || "empty"}`;
+      if (isProduction(env)) throw new Error(msg);
+      log(msg);
+    }
+    return catalog;
+  } catch (e) {
+    if (isProduction(env)) throw e;
+    log("catalog load failed:", e.message || e);
+    return null;
+  }
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
