@@ -18,8 +18,15 @@
 // approver is the name the client sends, recorded as claimed. The service
 // writes every decision to its own log, which the gateway cannot write.
 //
+// With `recordApproval` (approverd with APPROVER_BROKER_SOCKET), a turn is
+// approved only once the broker has recorded the approval on the approver's
+// own broker socket: the broker mints the approved turn lease and its
+// approval-needing catalog children against that record, not against what
+// the gateway says (broker/approvals.js). A record the broker refuses fails
+// the approve and the request stays pending.
+//
 // Gateway protocol (JSON lines):
-//   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, ...}}
+//   -> {op:"request", approval:{approval_id, session, turn, envelope, category, labels, held_lease_id, ...}}
 //   -> {op:"request", approval:{approval_id, kind:"command", session, turn, command, rule_ids, reason, lease_id}}
 //   -> {op:"request", approval:{approval_id, kind:"web_fetch", session, turn, url, rule_ids, reason, lease_id}}
 //      url is the page that will leave, up to the fetch row's url_chars, with
@@ -121,11 +128,13 @@ function listen(server, path, gid = null) {
  *   adminGid?: number|null, timeoutS?: number, logPath?: string|null,
  *   readPeer?: ((socket: unknown) => { uid: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
+ *   recordApproval?: ((record: object) => Promise<{ ok: boolean, error?: string }>)|null,
  *   now?: () => number, log?: Function }} opts
  *   The gids set each socket's group (mode 0660): the gateway's group on the
  *   gateway socket, the approvers' group on the admin socket. readPeer reads
  *   an admin connection's peer from the kernel (shared/peercred.js);
- *   lookupAccount names its uid.
+ *   lookupAccount names its uid. recordApproval records a turn approval with
+ *   the broker before the gateway hears of it.
  */
 export async function startApprover({
   gatewaySocket,
@@ -137,6 +146,7 @@ export async function startApprover({
   logPath = null,
   readPeer = null,
   lookupAccount = accountForUid,
+  recordApproval = null,
   now = () => Date.now(),
   log = () => {},
 }) {
@@ -180,10 +190,7 @@ export async function startApprover({
     self_approval: "nobody approves their own request: the session that asked is yours (self_approval)",
   };
 
-  // Null when the answer goes to `reply` later, once the gateway has said
-  // what it did with clear_taint (applied).
-  function decide(id, decision, who, reason = null, clearTaint = null, reply = null) {
-    const p = pending.get(id);
+  function refusal(p, id, decision, who, clearTaint) {
     if (!p) return { type: "error", error: "unknown approval_id" };
     const refused = decision === "approved" ? refusedApproval(p, who) : null;
     if (refused) {
@@ -204,6 +211,15 @@ export async function startApprover({
         return { type: "error", error: `clearing a taint needs a written reason (at least ${MIN_CLEAR_REASON} characters)` };
       }
     }
+    return null;
+  }
+
+  // Null when the answer goes to `reply` later, once the gateway has said
+  // what it did with clear_taint (applied).
+  function decide(id, decision, who, reason = null, clearTaint = null, reply = null) {
+    const p = pending.get(id);
+    const refused = refusal(p, id, decision, who, clearTaint);
+    if (refused) return refused;
     clearTimeout(p.timer);
     pending.delete(id);
     const msg = {
@@ -242,6 +258,41 @@ export async function startApprover({
     a.reply({ ...a.ok, clear_taint });
   }
 
+  async function approve(id, who, reason, clearTaint, reply) {
+    const p = pending.get(id);
+    if (!recordApproval || p?.approval.kind !== "turn") return decide(id, "approved", who, reason, clearTaint, reply);
+    const refused = refusal(p, id, "approved", who, clearTaint);
+    if (refused) return refused;
+    if (p.recording) return { type: "error", error: "this request is already being approved" };
+    p.recording = true;
+    let out;
+    try {
+      out = await recordApproval({
+        approval_id: id,
+        session: p.approval.session,
+        turn: p.approval.turn,
+        held_lease_id: p.approval.held_lease_id,
+        envelope: p.approval.envelope,
+        category: p.approval.category,
+        labels: p.approval.labels,
+        approver: who.name,
+        approver_uid: who.uid,
+        approver_source: who.source,
+        decided_at: now() / 1000,
+      });
+    } catch (e) {
+      out = { ok: false, error: e.message || String(e) };
+    }
+    p.recording = false;
+    if (!out?.ok) {
+      const why = out?.error || "broker_refused";
+      record({ type: "unrecorded", approval_id: id, session: p.approval.session, approver: who.name, approver_uid: who.uid, reason: why });
+      return { type: "error", error: `the broker did not record this approval, so it is still pending (${why})` };
+    }
+    if (pending.get(id) !== p) return { type: "error", error: "this request ended while the broker recorded the approval" };
+    return decide(id, "approved", who, reason, clearTaint, reply);
+  }
+
   function onGatewayRequest(socket, msg) {
     if (msg?.op === "applied") {
       applied(str(msg.approval_id, 128), msg.clear_taint, socket);
@@ -270,6 +321,7 @@ export async function startApprover({
       envelope: str(a.envelope, 32),
       category: str(a.category, 64),
       labels: strs(a.labels),
+      held_lease_id: str(a.held_lease_id, 64),
       egress: Array.isArray(a.egress) ? a.egress.slice(0, 8) : [],
       requester: requesterOf(a.requester),
       taint: taintOf(a.taint),
@@ -309,15 +361,11 @@ export async function startApprover({
         const who = approverOf(msg, peer);
         if (who.error) return send(socket, { type: "error", error: who.error });
         const clearTaint = msg.op === "approve" && msg.clear_taint ? { reason: str(msg.clear_taint.reason, 500) } : null;
-        const answer = decide(
-          str(msg.approval_id, 128),
-          msg.op === "approve" ? "approved" : "denied",
-          who,
-          str(msg.reason),
-          clearTaint,
-          (later) => send(socket, later),
-        );
-        if (answer) send(socket, answer);
+        const id = str(msg.approval_id, 128);
+        if (msg.op === "deny") return send(socket, decide(id, "denied", who, str(msg.reason), null));
+        approve(id, who, str(msg.reason), clearTaint, (later) => send(socket, later)).then((answer) => {
+          if (answer) send(socket, answer);
+        });
         return;
       }
       case "stop": {
@@ -378,7 +426,8 @@ export async function startApprover({
   await listen(adminServer, adminSocket, adminGid);
   log(
     `approver listening: gateway=${gatewaySocket} admin=${adminSocket} timeout=${timeoutS}s; ` +
-      `approvers named by ${readPeer ? "the kernel" : "the name they send"}`,
+      `approvers named by ${readPeer ? "the kernel" : "the name they send"}; ` +
+      `turn approvals ${recordApproval ? "recorded with the broker" : "not recorded with a broker"}`,
   );
 
   return {

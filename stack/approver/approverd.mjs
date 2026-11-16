@@ -14,6 +14,12 @@
 //   GATEWAY_UID              refuse to start under this uid
 //   GAS_PEERCRED_BIN         the helper that reads an admin connection's uid from the
 //                            kernel; without it, one is built in a private directory
+//   APPROVER_BROKER_SOCKET   /run/gas-broker/approver.sock: the broker's approver
+//                            socket. A turn is approved only once the broker has
+//                            recorded it there; the broker mints the approved
+//                            lease against that record, not the gateway's word
+//   GAS_BROKER_UID           the broker's uid; the socket must be its
+//   GAS_PROFILE=production   both of the above are required
 //
 // On Linux the kernel names each approver, and nobody approves their own
 // request. Windows' named pipes carry no peer credentials, and gas.ps1 runs
@@ -24,6 +30,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { brokerApprovalRecorderFromEnv } from "../broker/client.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { startApprover } from "./server.js";
 
@@ -48,6 +55,14 @@ if (process.platform === "linux") {
   readPeer = (socket) => readPeerCred(socket, bin);
 }
 
+let recordApproval;
+try {
+  recordApproval = brokerApprovalRecorderFromEnv(env, { production: String(env.GAS_PROFILE || "").trim() === "production" });
+} catch (e) {
+  console.error(`[approver] FAIL: ${e.message}`);
+  process.exit(2);
+}
+
 const timeoutS = Number(env.APPROVER_TIMEOUT_S || 600);
 const approver = await startApprover({
   gatewaySocket: env.APPROVER_GATEWAY_SOCKET || "/run/gas-approver/gateway.sock",
@@ -57,6 +72,7 @@ const approver = await startApprover({
   timeoutS: Number.isFinite(timeoutS) && timeoutS > 0 ? timeoutS : 600,
   logPath: env.APPROVER_LOG || "/var/log/gas-approver/decisions.jsonl",
   readPeer,
+  recordApproval,
   log: (...a) => console.error("[approver]", ...a),
 });
 
