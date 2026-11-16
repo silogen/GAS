@@ -86,7 +86,8 @@ import { handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable, nativeAdmission } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
 import { judgeNativeCall, judgeRewind } from "./tool_plane/native_files.js";
-import { commitRecord, createNativeSession, divergenceText } from "./tool_plane/native_session.js";
+import { createNativeSession } from "./tool_plane/native_session.js";
+import { createNativeView, notReadyText } from "./tool_plane/native_view.js";
 import { commitHarnessStart, commitLineageStart, commitTurnChild, retireLeaseCone } from "./tool_plane/broker.js";
 import { LEASE_CODE } from "../shared/lease_authority.js";
 import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
@@ -131,6 +132,7 @@ import { createRouterChecks, routerChecksConfig } from "../shared/router_checks.
 import { assertCatalogCapabilitiesFromEnv, normalizeEnvelope, selectPolicyForLease } from "../shared/envelope_policy.js";
 import { LEASE_STATE } from "../shared/lease_authority.js";
 import {
+  ensureLeaseWorkspace,
   stateRootFromAuditDb,
   tmpPath,
   workspacePath,
@@ -342,6 +344,7 @@ export function createUnifiedGateway({
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxRelease(identity, released) }),
     onSyncFailed: (failed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildSandboxSyncFailed(identity, failed) }),
+    onViewCopyBack: (copied) => nativeView?.copied(copied),
     authorizeHarness: (harness_sha256) => commitHarnessStart(sink, { identity, harness_sha256 }),
     harnessToken: cfg.mcpToken,
     modelAuth: cfg.modelAuth,
@@ -371,6 +374,9 @@ export function createUnifiedGateway({
   let currentTurn = 0;
   let classifyCounter = 0;
   let lastMintedTurn = -1;
+  // Leases this session ended at a turn boundary or an approval, whose
+  // native calls are still kept (GAS_NATIVE_FILE_TOOLS=staged; native_view.js).
+  const endedHere = new Set();
   let turnTrace = null; // the trace of the turn identity.turnLeaseId belongs to
   let sessionStart = null; // memoized once-only session start promise
   let door = null; // GATEWAY_SESSION_DOOR (session_door.js), set below
@@ -507,6 +513,7 @@ export function createUnifiedGateway({
   // every lease the revoke reached.
   function endTurn(nextTurn) {
     const leaseId = identity.turnLeaseId;
+    endedHere.add(leaseId);
     const revoked = retire(leaseId);
     seeder.retired(leaseId);
     emitDurable({
@@ -644,6 +651,7 @@ export function createUnifiedGateway({
         outcome = "stale";
       } else {
         clearTaint(approval, d);
+        endedHere.add(identity.turnLeaseId);
         retire(identity.turnLeaseId);
         seeder.retired(identity.turnLeaseId);
         identity.turnLeaseId = null;
@@ -1038,14 +1046,10 @@ export function createUnifiedGateway({
       toolUseId: id,
     });
   }
-  async function judgeNative(call) {
-    await awaitChecks();
-    mintTurnIfNeeded(currentTurn);
-    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
-  }
-  // The native writes released since the last commit, and the commit at each
-  // sync point, on the turn lease's directory in the session sandbox. With
-  // no view filled there yet, there is nothing to commit.
+  // The native writes released since the last commit (native_session.js),
+  // and the harness's view across turns (native_view.js): filled from each
+  // turn's lease before that turn's first native call is judged, committed
+  // at each sync point under the lease it holds.
   const nativeSession = nativeFiles
     ? createNativeSession({
         judgeRewind: async (rewind) => {
@@ -1055,22 +1059,38 @@ export function createUnifiedGateway({
         },
       })
     : null;
-  async function syncNative(body) {
-    nativeSession.observe(body);
-    if (nativeSession.stopped) return { refuse: divergenceText(nativeSession.stopped) };
-    const lease = identity.turnLeaseId;
-    if (nativeSession.isSyncPoint(body) && sandboxing.executor && lease) {
-      const out = await sandboxing.executor.view(lease, (sandbox, dir) =>
-        nativeSession.sync(sandbox, dir, { body }).catch((e) => {
-          if (/has not been filled|no view drive/.test(String(e?.message))) return null;
-          throw e;
-        }),
-      );
-      const record = out ? commitRecord(out) : null;
-      if (record) sink.emit(buildLlmNativeCommit(infProxy.identity, infProxy.traceState.ensure(), record, boundLineage()));
-      if (nativeSession.stopped) return { refuse: divergenceText(nativeSession.stopped) };
+  const nativeView =
+    nativeFiles && sandboxing.executor
+      ? createNativeView({
+          session: nativeSession,
+          executor: sandboxing.executor,
+          prepare: async (leaseId) => {
+            const call = identity.forCall();
+            if (call.lineage?.lease_id === leaseId) await seeder.ensure(call);
+            ensureLeaseWorkspace(stateRoot, leaseId);
+          },
+          leaseState: (id) => sink.leases?.()?.get?.(id)?.state ?? null,
+          endedHere: (id) => endedHere.has(id),
+          onRecord: (record) => {
+            const lineage = boundLineage();
+            sink.emit(
+              buildLlmNativeCommit(infProxy.identity, infProxy.traceState.ensure(), record, lineage ? { ...lineage, lease_id: record.lease_id } : null),
+            );
+          },
+          log,
+        })
+      : null;
+  async function judgeNative(call) {
+    await awaitChecks();
+    mintTurnIfNeeded(currentTurn);
+    if (nativeView) {
+      const ready = await nativeView.ensure(identity.turnLeaseId).catch((e) => {
+        log(`native view: the fill from ${identity.turnLeaseId} failed: ${e.message}`);
+        return false;
+      });
+      if (!ready) return { allow: false, reason: notReadyText(call.name) };
     }
-    return { changed: nativeSession.rewrite(body) > 0 };
+    return judgeNativeCall(call, { envelope: identity.lineage?.envelope ?? null, admit: admitNative });
   }
   const infProxy = createInferenceProxy({
     env: { ...env, AXIS_SESSION: identity.session, LLM_SESSION: identity.session },
@@ -1086,7 +1106,7 @@ export function createUnifiedGateway({
     harnessOf: () => identity.harness || { ...(harnessClient ? { client: harnessClient } : {}), ...sessionIds },
     harnessInVm: envFlagOn(env.HARNESS_IN_VM),
     nativeJudge: nativeFiles ? judgeNative : null,
-    nativeSync: nativeFiles ? syncNative : null,
+    nativeSync: nativeView ? (body) => nativeView.sync(body) : null,
     onNativeCalls: nativeFiles ? (calls) => nativeSession.announce(calls) : null,
   });
   // One session trace for both planes' session rows (TELEMETRY_CONTRACT §8).
@@ -2094,6 +2114,10 @@ export function createUnifiedGateway({
     approvalsSettled: () => Promise.all([...approvalsInFlight]),
     outsideReady: () => outsideStart ?? Promise.resolve(),
     personReady: () => personReady,
+    // GAS_NATIVE_FILE_TOOLS=staged: the inference plane's hooks, as it calls them.
+    native: nativeFiles
+      ? { judge: judgeNative, sync: nativeView ? (body) => nativeView.sync(body) : null, announce: (calls) => nativeSession.announce(calls), view: nativeView }
+      : null,
   };
 }
 

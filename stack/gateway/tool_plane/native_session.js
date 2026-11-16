@@ -177,6 +177,16 @@ export function createNativeSession({ commit = commitView, baseline = DEFAULT_BA
       return { ...outcome, calls, conflicted: ids, told };
     },
 
+    /** Every call since the last commit, not kept (its lease ended first):
+     *  each result, now or when it comes, rewritten to `text(path)`, the path
+     *  as the model knows it. Returns the calls dropped. */
+    drop(text) {
+      const dropped = pending.map((p) => ({ id: p.id, path: p.path }));
+      for (const p of pending) conflicted.set(p.id, text(`${projectPath}/${p.path}`));
+      pending = [];
+      return dropped;
+    },
+
     /** In `body`: each conflicted call's result rewritten to the conflict's
      *  error, and each note added to its message. Returns how many were. */
     rewrite(body) {

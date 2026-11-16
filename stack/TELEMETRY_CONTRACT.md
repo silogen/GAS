@@ -1447,9 +1447,13 @@ the session. A change with no call that takes a file back to a state it held
 this session is Claude Code's rewind, applied as a revert: a state from an
 earlier lease is judged again as a Write of that content under this one, and
 a refused rewind has its view copy reset, with a note to the model in the
-request. One row per commit that changed, took or refused anything, with
-`turn`, `request_seq` and the §10 join fields (`lease_id` is the lease written).
-`native_commit` carries:
+request. The commit runs under the lease the harness's view holds, the one
+its calls were granted under, even after the turn moved on; a lease revoked
+otherwise, or gone from the session sandbox, before its calls were kept has
+them dropped instead: nothing applied, each result rewritten to say so. One
+row per commit that changed, took or refused anything, and per drop, with
+`turn`, `request_seq` and the §10 join fields (`lease_id` is the lease written,
+or the one whose calls were dropped). `native_commit` carries:
 
 | Field | Meaning |
 |-------|---------|
@@ -1457,6 +1461,9 @@ request. One row per commit that changed, took or refused anything, with
 | `applied` | `[{ path, before, after, provenance, tool_use_ids }]`: each file written, relative to the work's root, its BLAKE3 hashes (null for none), `call` or `rewind`, and the calls that made it (none for a rewind) |
 | `conflicts` | `[{ path, provenance, tool_use_ids }]`: not applied; the view's copy reset to the lease's |
 | `rewinds_refused` | `[{ path, reason }]`: rewinds the policy refused; the view's copy reset to the lease's |
+| `dropped` | `[{ path, tool_use_ids }]`, on a drop only: calls not kept; the view is reset at its next fill |
+| `dropped_because` | on a drop only: `lease_revoked`, `lease_gone` (it left the session sandbox) or `turn_ended` (the next turn's fill came first) |
+| `lease_id` | the lease written, or whose calls were dropped |
 | `baseline` | paths taken as the harness's own, never applied |
 | `divergence` | `[{ path, why }]`: nothing applied, the session stopped |
 | `applied_by` | `tool_user`: the harness wrote the view, the tool user (uid 10001) wrote the lease |

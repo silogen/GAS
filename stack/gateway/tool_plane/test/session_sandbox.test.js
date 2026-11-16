@@ -184,6 +184,43 @@ test("releasing one lease syncs it back and keeps the sandbox for the others", a
   assert.deepEqual([...ex.leases.keys()], ["L3"]);
 });
 
+test("fillView imports the lease, fills the view, and each call on that lease is copied back into the view until the lease leaves", async () => {
+  const root = stateRoot();
+  const fake = fakeFactory();
+  let failCopy = false;
+  const create = async (opts) => ({
+    ...(await fake.create(opts)),
+    viewFill: async ({ lease }) => (fake.calls.push(["view_fill", lease]), { written: 2, removed: 0 }),
+    viewCopyBack: async ({ lease }) => {
+      fake.calls.push(["view_copy_back", lease]);
+      if (failCopy) throw new SandboxError("rejected", "view: it holds lease L9");
+      return { files: 1, hashed: 1, changes: [{ path: "out.txt", after: { hash: "h:o" } }], skipped: [] };
+    },
+  });
+  const copied = [];
+  const logged = [];
+  const { ex, calls } = executor(root, { onViewCopyBack: (r) => copied.push(r), log: (m) => logged.push(m) }, { create, calls: fake.calls });
+  const w2 = ensureLeaseWorkspace(root, "L2");
+  const w3 = ensureLeaseWorkspace(root, "L3");
+  assert.deepEqual(await ex.fillView("L2"), { written: 2, removed: 0 });
+  assert.equal(ex.viewLeaseId, "L2");
+  assert.deepEqual(calls.filter((c) => c[0] === "import" || c[0] === "view_fill").map((c) => c.at(-1)), ["L2", "L2"], "imported, then filled");
+  await ex.exec({ command: "make", workspace: w2, lease: L2, env: {} });
+  await ex.exec({ command: "make", workspace: w3, lease: L3, env: {} });
+  assert.deepEqual(only(calls, "view_copy_back"), [["view_copy_back", "L2"]], "only a call on the view's lease is copied back");
+  assert.deepEqual(copied.map((c) => [c.leaseId, c.copy.changes[0].path]), [["L2", "out.txt"]]);
+  failCopy = true;
+  const ran = await ex.exec({ command: "make", workspace: w2, lease: L2, env: {} });
+  assert.equal(ran.code, 0, "a copy back that fails does not fail the call");
+  assert.ok(logged.some((m) => /copy back of L2 into the view failed/.test(m)));
+  await ex.release("L2", { reason: "lease_revoked" });
+  assert.equal(ex.viewLeaseId, null, "a lease that left the sandbox is no longer the view's");
+  await ex.fillView("L3");
+  await ex.stop();
+  assert.equal(ex.viewLeaseId, null);
+  await assert.rejects(ex.fillView("../x"), /needs a lease/);
+});
+
 test("inbox is imported again only when the host copy changed", async () => {
   const root = stateRoot();
   const { ex, calls } = executor(root);

@@ -314,7 +314,7 @@ export function harnessLaunchFromEnv(env = process.env, { token = String(env.GAT
   };
 }
 
-export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, authorizeHarness = null, harnessToken, modelAuth }) {
+export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onRelease, onSyncFailed, onViewCopyBack, authorizeHarness = null, harnessToken, modelAuth }) {
   const profile = sandboxProfile(env);
   if (profile.requested && profile.requested !== "high_assurance") {
     log(`unknown SANDBOX_PROFILE=${profile.requested}; using high_assurance`);
@@ -338,6 +338,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         log,
         onRelease,
         onSyncFailed,
+        onViewCopyBack,
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
         authorizeHarness,
@@ -379,11 +380,14 @@ export class SessionSandboxExecutor {
    *   onRelease?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
    *     reason: string, synced: any, syncError: string | null }) => void,
    *   onSyncFailed?: (r: { leaseId: string, sandboxId: string, backend: string, assurance: string,
-   *     reason: string, syncError: string }) => void }} opts
+   *     reason: string, syncError: string }) => void,
+   *   onViewCopyBack?: (r: { leaseId: string, copy: object }) => void }} opts
    *   synced is the helper's sync-back result, null when the directory did not
    *   reach the host; syncError then says why. requireReceipts refuses a helper
    *   that does not redeem receipts with the broker. authorizeHarness(digest)
    *   asks the broker for the harness receipt ({ ok, reason, command_id }).
+   *   onViewCopyBack gets what a call on the view's lease changed, copied
+   *   into the view (fillView).
    */
   constructor({
     socketPath,
@@ -401,6 +405,7 @@ export class SessionSandboxExecutor {
     requireReceipts = false,
     onRelease = () => {},
     onSyncFailed = () => {},
+    onViewCopyBack = () => {},
     harnessInVm = false,
     harnessLaunch = null,
     authorizeHarness = null,
@@ -420,6 +425,7 @@ export class SessionSandboxExecutor {
     this.requireReceipts = requireReceipts;
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
+    this.onViewCopyBack = onViewCopyBack;
     this.harnessInVm = harnessInVm;
     this.harnessLaunch = harnessLaunch;
     this.authorizeHarness = authorizeHarness;
@@ -429,6 +435,8 @@ export class SessionSandboxExecutor {
     this.leases = new Map();
     /** @type {Map<string, string>} released leases whose sync-back failed: lease id → dir */
     this.unsynced = new Map();
+    /** The lease the view was last filled from, while it is in the sandbox. */
+    this.viewLeaseId = null;
     this.turn = Promise.resolve();
     this.closing = false;
     this.lastActivity = Date.now();
@@ -505,6 +513,7 @@ export class SessionSandboxExecutor {
       this.log(`session sandbox refused ${leaseId}: ${e.message}`);
       return refusedResult(errorKind(e), e.message);
     }
+    if (leaseId === this.viewLeaseId) await this.#copyBack(sandbox, leaseId, dir);
     if (this.syncEach) {
       await sandbox
         .syncBack({ path: dir, keep: HOST_AUTHORITATIVE })
@@ -578,7 +587,7 @@ export class SessionSandboxExecutor {
 
   /** `fn(sandbox, dir)` on the session's sandbox and `leaseId`'s directory
    *  in it, in the same one-at-a-time queue as every call: the view's
-   *  operations (GAS_NATIVE_FILE_TOOLS=staged; native_session.js) and the
+   *  operations (GAS_NATIVE_FILE_TOOLS=staged; native_view.js) and the
    *  calls that write the lease never overlap. Null while the lease has not
    *  been in the sandbox. */
   view(leaseId, fn) {
@@ -587,6 +596,42 @@ export class SessionSandboxExecutor {
       if (!seen) return null;
       return fn(await this.#sandbox(), seen.dir);
     });
+  }
+
+  /** Fills the harness's view from `leaseId`, imported first if this
+   *  sandbox has not had it: the view changes where the lease differs. From
+   *  then on each call on that lease is copied back into the view, until
+   *  the lease leaves the sandbox. Returns the runner's fill report. */
+  fillView(leaseId) {
+    const dir = safeLeaseId(leaseId);
+    if (!dir) return Promise.reject(new SandboxError("invalid_request", "the view needs a lease"));
+    if (this.closing) return Promise.reject(new SandboxError("closing", "the session is ending"));
+    return this.#serial(async () => {
+      const sandbox = await this.#sandbox();
+      await this.#bringIn(sandbox, leaseId, dir);
+      this.viewLeaseId = null;
+      const fill = await sandbox.viewFill({ lease: dir });
+      this.viewLeaseId = leaseId;
+      return fill;
+    });
+  }
+
+  /** What a call changed in the view's lease, into the view. A copy that
+   *  fails leaves the view behind the lease: an edit made on it then meets
+   *  the apply's expected hash, a conflict, never a lost update. */
+  async #copyBack(sandbox, leaseId, dir) {
+    let copy;
+    try {
+      copy = await sandbox.viewCopyBack({ lease: dir });
+    } catch (e) {
+      this.log(`copy back of ${leaseId} into the view failed: ${e.message}`);
+      return;
+    }
+    try {
+      this.onViewCopyBack({ leaseId, copy });
+    } catch (e) {
+      this.log(`copy-back hook for ${leaseId}: ${e.message}`);
+    }
   }
 
   async #syncLease(leaseId) {
@@ -626,6 +671,7 @@ export class SessionSandboxExecutor {
     const lease = this.leases.get(leaseId);
     if (!lease || !this.ready) return { released: false, synced: null, error: null };
     this.leases.delete(leaseId);
+    if (this.viewLeaseId === leaseId) this.viewLeaseId = null;
     let sandbox;
     try {
       sandbox = await this.ready;
@@ -749,6 +795,7 @@ export class SessionSandboxExecutor {
     for (const [leaseId, r] of results) this.#emitRelease(sandbox, leaseId, "idle", r.synced, null);
     this.leases.clear();
     this.unsynced.clear();
+    this.viewLeaseId = null;
     this.ready = null;
     await sandbox.close().catch((e) => this.log(`destroy idle session sandbox: ${e.message}`));
     this.log(`idle: synced ${results.length} lease(s) back, destroyed session sandbox ${sandbox.handle?.sandbox_id}`);
@@ -773,6 +820,7 @@ export class SessionSandboxExecutor {
     const ready = this.ready;
     if (!ready) return false;
     this.ready = null;
+    this.viewLeaseId = null;
     this.#disarmIdle();
     let sandbox;
     try {
@@ -794,6 +842,7 @@ export class SessionSandboxExecutor {
   async #lost(sandbox) {
     if (!this.ready) return;
     this.ready = null;
+    this.viewLeaseId = null;
     this.#disarmIdle();
     for (const leaseId of [...this.leases.keys()]) {
       this.leases.delete(leaseId);
