@@ -757,6 +757,12 @@ from it again, and the calls of this lease are blocked
 (`block_reason=workspace_not_seeded`) instead of running without the work's
 files.
 
+A session with no turn leases (`LEMON_CLASSIFY=off`) records one for each
+catalog child its `AXIS_TASK` minted, at that child's first call:
+`source_lease_id` is the work-root (null when it holds no files and the work
+has no head) and `head_advanced` is false, as the root stays the head. A refused seed of such a child is recorded again at its next
+call, which tries again.
+
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
 A developer's checkout came into the work-root at the session door, or files

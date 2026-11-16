@@ -112,6 +112,7 @@ import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
   commitTurnCatalogAdmit,
+  launcherChild,
   runCatalogAdmit,
   sessionAdmitSkippedForClassify,
 } from "./tool_plane/catalog_session.js";
@@ -367,6 +368,13 @@ export function createUnifiedGateway({
     log,
     headKey: identity.presentedLeaseId,
   });
+  // A call on its turn's lease, or with no turn lease (LEMON_CLASSIFY=off) on
+  // a catalog child AXIS_TASK minted, runs on the work's files.
+  function seedCall(call, turnLease) {
+    const lease = call.lineage.lease_id;
+    if (turnLease) return lease === turnLease ? seeder.ensure(call) : null;
+    return launcherChild(call.catalogAdmit, lease) ? seeder.ensure(call, { catalogChild: true }) : null;
+  }
   const approver =
     approvals === undefined ? approvalClientFromEnv(env, { production: isProduction(env), log }) : approvals;
   const approvalsInFlight = new Set();
@@ -1544,8 +1552,7 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        const unseeded =
-          turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
+        const unseeded = unseededReason(await seedCall(call, turnLease));
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.

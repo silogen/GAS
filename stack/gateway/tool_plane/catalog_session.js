@@ -221,6 +221,12 @@ export function commitTurnCatalogAdmit({
   };
 }
 
+/** `leaseId` is a catalog child the session's AXIS_TASK admit minted. */
+export function launcherChild(catalogAdmit, leaseId) {
+  if (!leaseId || catalogAdmit?.task_source !== "launcher") return false;
+  return (catalogAdmit.authorities || []).some((a) => a.mint && a.lease_id === leaseId);
+}
+
 /** Chat classification owns admit; AXIS_TASK is launcher-only. */
 export function sessionAdmitSkippedForClassify(env = {}) {
   return env.LEMON_CLASSIFY === "on";

@@ -48,6 +48,12 @@
 // its first turn starts from the work's head, its later turns from its own,
 // and the work's head stays with the parent, so the parent's next turn never
 // starts from a subagent's retired lease.
+//
+// A session with no turn leases (LEMON_CLASSIFY=off) runs its calls on the
+// catalog children AXIS_TASK minted at its start. Each is seeded before its
+// first call from the work-root, never from a sibling, which may be revoked or
+// still running. The root stays the head, and a refused seed is tried again on
+// the child's next call, since no next turn would.
 
 import { createHash } from "node:crypto";
 import {
@@ -279,7 +285,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     return seedRecord;
   }
 
-  async function seed(identity, target) {
+  async function seed(identity, target, { fromRoot = false } = {}) {
     const row = get(target);
     // A root runs in its own directory, which outlives its sessions.
     if (!row?.parent_lease_id) return null;
@@ -289,7 +295,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
     if (!dst || !holdsNoWork(dst)) return null;
     const key = headKey || root;
     const pointed = readHead(stateRoot, key) ?? (key !== root ? readHead(stateRoot, root) : null);
-    const head = pointed && pointed !== target ? pointed : root;
+    const head = !fromRoot && pointed && pointed !== target ? pointed : root;
     const seedRecord = {
       lease_id: target,
       source_lease_id: head,
@@ -329,7 +335,7 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
         release();
       }
     }
-    if (!UNSEEDED.has(seedRecord.refused)) {
+    if (!fromRoot && !UNSEEDED.has(seedRecord.refused)) {
       try {
         seedRecord.head_advanced = writeHead(stateRoot, key, target);
       } catch (e) {
@@ -367,15 +373,21 @@ export function createWorkspaceSeeder({ sink, stateRoot, executor = null, record
       }
       return seeded.get(target);
     },
-    /** Seeds the call's lease once; every call of that lease waits for it. */
-    ensure(identity) {
+    /** Seeds the call's lease once; every call of that lease waits for it.
+     *  With `catalogChild`, a session catalog child with no turn lease above
+     *  it: seeded from the work-root, which stays the head, and a refusal is
+     *  not kept. */
+    ensure(identity, { catalogChild = false } = {}) {
       const target = safeLeaseId(identity?.lineage?.lease_id);
       if (!target) return Promise.resolve(null);
       if (!seeded.has(target)) {
-        seeded.set(
-          target,
-          seed(identity, target).catch((e) => failed(identity, target, e)),
-        );
+        const seeding = seed(identity, target, { fromRoot: catalogChild }).catch((e) => failed(identity, target, e));
+        seeded.set(target, seeding);
+        if (catalogChild) {
+          seeding.then((s) => {
+            if (unseededReason(s) && seeded.get(target) === seeding) seeded.delete(target);
+          });
+        }
       }
       return seeded.get(target);
     },

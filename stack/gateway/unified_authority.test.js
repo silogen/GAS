@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -18,6 +18,7 @@ import { createUnifiedGateway, leaseChannelSock } from "./unified_server.js";
 import { LEASE_OP } from "../shared/lease_authority.js";
 import { catalogSessionView } from "../shared/run_authority.js";
 import { loadCatalogFile, defaultCatalogPath } from "../shared/catalog.js";
+import { readHead } from "./tool_plane/workspace_seed.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const JEV_REPLAY = join(HERE, "../demos/jev_broker_poster/jev.replay.json");
@@ -112,6 +113,62 @@ test("unified: catalog ordinal binds for the call; revoke Testing; Investigation
       .get().n;
     assert.equal(refused, 1);
     db.close();
+  } finally {
+    gw.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified: with LEMON_CLASSIFY=off, a catalog child starts with the files brought into the work-root", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unified-auth-"));
+  const env = {
+    AUDIT_DB: join(dir, "audit.db"),
+    AXIS_WORKSPACE: dir,
+    AXIS_STATE_ROOT: join(dir, "state"),
+    AXIS_SESSION: "project-catalog",
+    AXIS_USER: "alice",
+    AXIS_TASK: "Investigate a production regression and propose a fix. Reproduce locally if you can.",
+    AXIS_JEV_REPLAY: JEV_REPLAY,
+    AXIS_CATALOG: CATALOG,
+    AXIS_CATALOG_LEASE_MAP: JSON.stringify({ Investigation: "L102", Testing: "L103" }),
+    LEMON_CLASSIFY: "off",
+    GAS_POLICY_ENGINES: "none",
+  };
+  const catExec = async (command, ctx = {}) => {
+    const path = join(ctx.cwd, command.replace(/^cat /, ""));
+    const stdout = existsSync(path) ? readFileSync(path, "utf8") : "";
+    return { code: stdout ? 0 : 1, stdout, stderr: "", stderrRaw: "", stdoutRaw: stdout, timedOut: false, durationMs: 1 };
+  };
+  const gw = createUnifiedGateway({ env, exec: catExec });
+  try {
+    await gw.ensureSession();
+    const root = gw.identity.lineage.lease_id;
+    // What `session_door.mjs start --project` writes before the first call.
+    mkdirSync(join(env.AXIS_STATE_ROOT, root, "src"), { recursive: true });
+    writeFileSync(join(env.AXIS_STATE_ROOT, root, "src/main.c"), "int main(void) { return 0; }\n");
+
+    const inv = await gw.runTool("cat src/main.c", undefined, null, 0);
+    assert.equal(inv.ran, true);
+    assert.equal(inv.event.lease_id, "L102");
+    assert.equal(inv.result.stdout, "int main(void) { return 0; }\n");
+    const testing = await gw.runTool("cat src/main.c", undefined, null, 1);
+    assert.equal(testing.event.lease_id, "L103");
+    assert.equal(testing.result.stdout, "int main(void) { return 0; }\n");
+    const unclaimed = await gw.runTool("cat src/main.c");
+    assert.equal(unclaimed.event.lease_id, "L102");
+    assert.equal(unclaimed.result.stdout, "int main(void) { return 0; }\n");
+    assert.equal(readHead(env.AXIS_STATE_ROOT, root), null, "the root stays the work's head");
+
+    const db = new Database(env.AUDIT_DB, { readonly: true });
+    const seeds = db
+      .prepare("SELECT data FROM events WHERE event='axis.workspace_seed' ORDER BY id")
+      .all()
+      .map((r) => JSON.parse(r.data));
+    db.close();
+    assert.deepEqual(
+      seeds.map((s) => [s.lease_id, s.source_lease_id, s.files]),
+      [["L102", root, 1], ["L103", root, 1]],
+    );
   } finally {
     gw.close();
     await rm(dir, { recursive: true, force: true });

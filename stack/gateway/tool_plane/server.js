@@ -52,7 +52,7 @@ import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
 import { startExpiryWatcher } from "../../shared/in_flight.js";
-import { runCatalogAdmit } from "./catalog_session.js";
+import { launcherChild, runCatalogAdmit } from "./catalog_session.js";
 import { withCatalogBind } from "./run_authority_bind.js";
 import { brokerLedgerFromEnv } from "../../broker/client.js";
 import { assertPlatformReady, isProduction, loadPinnedCatalog } from "../../shared/gas_profile.js";
@@ -146,6 +146,13 @@ const seeder = createWorkspaceSeeder({
   log,
   headKey: identity.presentedLeaseId,
 });
+// A call on its turn's lease, or with no turn lease on a catalog child
+// AXIS_TASK minted, runs on the work's files.
+function seedCall(call, turnLease) {
+  const lease = call.lineage.lease_id;
+  if (turnLease) return lease === turnLease ? seeder.ensure(call) : null;
+  return launcherChild(call.catalogAdmit, lease) ? seeder.ensure(call, { catalogChild: true }) : null;
+}
 
 // The harness conversation the launcher named (GAS_HARNESS_CONVERSATION_ID)
 // belongs to the work-root the broker bound for this session, once.
@@ -336,8 +343,7 @@ server.tool(
         seq,
       },
       async ({ resolved, bound }) => {
-    const unseeded =
-      turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
+    const unseeded = unseededReason(await seedCall(call, turnLease));
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Every lease runs under its own envelope policy, verified against its
     // committed pin (H0 per policy; a missing pin is NOT a silent pass). A lease

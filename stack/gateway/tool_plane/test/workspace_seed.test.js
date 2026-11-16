@@ -399,3 +399,66 @@ test("the work-root's own directory seeds the first turn lease; a root or a leas
     await t.cleanup();
   }
 });
+
+test("a session catalog child starts from the work-root, never a sibling, and the root stays the head", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("L102", root);
+    t.mint("L103", root);
+    t.write("R", "src/main.c", "int main(void) { return 0; }\n");
+    const settled = [];
+    const s = t.seeder({
+      settle: async (leaseId) => {
+        settled.push(leaseId);
+        return { current: true, inSandbox: true };
+      },
+    });
+    const inv = await s.ensure(t.call("L102"), { catalogChild: true });
+    assert.equal(inv.source_lease_id, "R");
+    assert.equal(inv.files, 1);
+    assert.equal(inv.head_advanced, false);
+    assert.equal(t.read("L102", "src/main.c"), "int main(void) { return 0; }\n");
+    assert.equal(readHead(t.stateRoot, root), null, "the root stays the head");
+
+    t.write("L102", "notes.txt", "Investigation's\n");
+    t.sink.applyLeaseCommand({ command_id: "revoke:L102", op: LEASE_OP.revoke, lease_id: "L102" });
+    const testing = await s.ensure(t.call("L103"), { catalogChild: true });
+    assert.equal(testing.source_lease_id, "R", "a revoked sibling is not the source");
+    assert.equal(unseededReason(testing), null);
+    assert.equal(t.read("L103", "src/main.c"), "int main(void) { return 0; }\n");
+    assert.equal(t.read("L103", "notes.txt"), null);
+    assert.deepEqual(settled, ["R", "R"]);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test("a session catalog child whose seed was refused is seeded on its next call", async () => {
+  const t = await setup();
+  try {
+    const root = t.mint("R");
+    t.mint("L102", root);
+    t.mint("T1", root);
+    t.write("R", "src/main.c", "int main(void) { return 0; }\n");
+    const executor = { settle: async () => ({ current: false, inSandbox: false, error: "source_busy" }) };
+    const s = t.seeder(executor);
+    const busy = await s.ensure(t.call("L102"), { catalogChild: true });
+    assert.match(unseededReason(busy), /^source_busy/);
+    assert.equal(holdsNoWork(join(t.stateRoot, "L102")), true);
+
+    executor.settle = async () => ({ current: true, inSandbox: false });
+    const seeded = await s.ensure(t.call("L102"), { catalogChild: true });
+    assert.equal(unseededReason(seeded), null);
+    assert.equal(t.read("L102", "src/main.c"), "int main(void) { return 0; }\n");
+    assert.equal(await s.ensure(t.call("L102"), { catalogChild: true }), seeded, "once seeded, not again");
+
+    // A turn lease's refusal stays: its next turn mints a new lease.
+    executor.settle = async () => ({ current: false, inSandbox: false, error: "source_busy" });
+    const turn = await s.ensure(t.call("T1"));
+    executor.settle = async () => ({ current: true, inSandbox: false });
+    assert.equal(await s.ensure(t.call("T1")), turn);
+  } finally {
+    await t.cleanup();
+  }
+});
