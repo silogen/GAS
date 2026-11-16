@@ -43,6 +43,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
   assert.equal(BLOCK_REASON.resume_unresolved, "resume_unresolved");
   assert.equal(BLOCK_REASON.ledger_state_mismatch, "ledger_state_mismatch");
   assert.equal(BLOCK_REASON.principal_mismatch, "principal_mismatch");
+  assert.equal(BLOCK_REASON.workspace_not_seeded, "workspace_not_seeded");
   assert.deepEqual(Object.keys(BLOCK_REASON).sort(), [
     "audit_unavailable",
     "conflicting_intent",
@@ -64,6 +65,7 @@ test("BLOCK_REASON enum reserves guard_unavailable, lease_revoked, unknown_lease
     "resume_unresolved",
     "stale_epoch",
     "unknown_lease",
+    "workspace_not_seeded",
     "writer_ancestor_revoked",
     "writer_lease_revoked",
     "writer_lease_stale_epoch",
@@ -151,6 +153,15 @@ test("planAdmission: guard_unavailable beats policy when audit is up", () => {
     guardUnavailable: true,
   });
   assert.equal(blocked.block_reason, BLOCK_REASON.guard_unavailable);
+});
+
+test("planAdmission: workspace_not_seeded beats approval and policy, never a lease's own state", () => {
+  const unseeded = planAdmission({ sinkOk: true, auditRequired: true, workspaceNotSeeded: true, requireApproval: true, policyWouldDeny: true });
+  assert.equal(unseeded.run, false);
+  assert.equal(unseeded.block_reason, BLOCK_REASON.workspace_not_seeded);
+  assert.deepEqual([unseeded.policyAdmission.decision, unseeded.policyAdmission.reason], [ADMISSION_DECISION.admit, "workspace_not_seeded"]);
+  assert.equal(planAdmission({ sinkOk: true, workspaceNotSeeded: true, leaseRevoked: true }).block_reason, BLOCK_REASON.lease_revoked);
+  assert.equal(planAdmission({ sinkOk: true, workspaceNotSeeded: true, crossLeaseState: true }).block_reason, BLOCK_REASON.cross_lease_state);
 });
 
 test("planAdmission: policy block when audit and guard are up", () => {

@@ -135,6 +135,9 @@ function blockedText(blockReason, admissionDecision, engine = null, extra = {}) 
     return say("[blocked] admission requires approval");
   }
   if (blockReason === "guard_unavailable") return say("[blocked] admission guard unavailable");
+  if (blockReason === BLOCK_REASON.workspace_not_seeded) {
+    return say("[blocked] workspace not seeded", { why: extra.unseeded });
+  }
   if (blockReason === BLOCK_REASON.ledger_state_mismatch) {
     return say("[blocked] ledger integrity", {
       why: "this lease's record does not match the authority log",
@@ -278,6 +281,7 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   env?: NodeJS.ProcessEnv,
  *   policyWouldDeny?: boolean,
  *   guardUnavailable?: boolean,
+ *   workspaceNotSeeded?: string | null,
  *   requireApproval?: boolean,
  *   policyDigest?: string | null,
  *   approver?: string | null,
@@ -301,6 +305,8 @@ function renewOrDie({ sink, identity, seq, env }) {
  *   (shared/admission/contract.js engineBlock); in enforce mode its verdict
  *   has already been turned into policyWouldDeny / requireApproval /
  *   guardUnavailable by the caller, so it reaches the broker before any receipt.
+ *   workspaceNotSeeded says why the call's lease lacks the work's files
+ *   (workspace_seed.js unseededRefusal); the call is then refused.
  */
 export async function handleRun({
   command,
@@ -313,6 +319,7 @@ export async function handleRun({
   env = process.env,
   policyWouldDeny = false,
   guardUnavailable = false,
+  workspaceNotSeeded = null,
   requireApproval = false,
   policyDigest = null,
   approver = null,
@@ -366,6 +373,7 @@ export async function handleRun({
         auditRequired: auditRequired(env),
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
+        workspaceNotSeeded,
         requireApproval:
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
@@ -422,6 +430,7 @@ export async function handleRun({
         principalMismatch,
         policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
         guardUnavailable,
+        workspaceNotSeeded,
         requireApproval:
           requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
         policyDigest,
@@ -438,6 +447,7 @@ export async function handleRun({
       leaseCompleted: true,
       policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       policyDigest,
@@ -452,6 +462,7 @@ export async function handleRun({
       leaseCompleting: true,
       policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       policyDigest,
@@ -482,6 +493,7 @@ export async function handleRun({
         stateRoot,
         policyWouldDeny,
         guardUnavailable,
+        workspaceNotSeeded,
         requireApproval,
         policyDigest,
         approver,
@@ -552,6 +564,7 @@ export async function handleRun({
       auditRequired: auditRequired(env),
       policyWouldDeny: policyWouldDeny || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable,
+      workspaceNotSeeded,
       requireApproval:
         requireApproval || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       leaseRevoked,
@@ -606,7 +619,7 @@ export async function handleRun({
         classified.block_reason,
         admission.policyAdmission.decision,
         admission.policyAdmission.engine,
-        { candidates: started?.candidates, publishScan, egressCause, mismatch, context: envelopeAndTaint(lease) },
+        { candidates: started?.candidates, publishScan, egressCause, mismatch, unseeded: workspaceNotSeeded, context: envelopeAndTaint(lease) },
       ),
     };
   };

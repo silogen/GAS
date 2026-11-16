@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { SessionIdentity } from "./identity.js";
 import { TraceReader } from "./trace.js";
-import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./axis.js";
 import { createDebugLog, debugLogPath } from "./debug_log.js";
 import { admissionCwd, connectorAdmission } from "./admission.js";
 import {
@@ -37,11 +37,17 @@ import {
   buildWorkspaceSeed,
   buildHarnessConversation,
 } from "./sqlite_events.js";
-import { RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
-import { createWorkspaceSeeder } from "./workspace_seed.js";
+import { LEASE_ENDED_ON, RELEASE_ON, routeExec, sessionSandboxFromEnv } from "./session_sandbox.js";
+import { createWorkspaceSeeder, unseededReason } from "./workspace_seed.js";
 import { bindHarnessConversation } from "../../shared/work_conversation.js";
 import { sessionHarness } from "../../shared/agent_id.js";
-import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./lease_cgroups.js";
+import {
+  hostLeaseSettler,
+  leaseCgroupsForProcess,
+  leaseLimitsDigest,
+  leaseLimitsFor,
+  runHostLeaseCall,
+} from "./lease_cgroups.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./chokepoint.js";
 import { handleRun } from "./run_handler.js";
 import { stripStandingIntentFlags } from "./disposition.js";
@@ -140,7 +146,7 @@ const sandboxing = sessionSandboxFromEnv(process.env, {
 const seeder = createWorkspaceSeeder({
   sink,
   stateRoot,
-  executor: sandboxing.executor,
+  executor: sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups, () => hostCalls),
   record: (who, seed) => emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
   log,
   headKey: identity.presentedLeaseId,
@@ -187,6 +193,7 @@ if (limits.required && !limits.cgroups) {
   process.exit(2);
 }
 const leaseCgroups = limits.cgroups;
+const hostCalls = new HostLeaseCalls();
 
 async function ensureSessionStarted() {
   if (identity.start()) {
@@ -331,7 +338,8 @@ server.tool(
         seq,
       },
       async ({ resolved, bound }) => {
-    if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
+    const unseeded =
+      turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
     const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
     // Every lease runs under its own envelope policy, verified against its
     // committed pin (H0 per policy; a missing pin is NOT a silent pass). A lease
@@ -374,6 +382,7 @@ server.tool(
         ? (leaseId) => sandboxing.executor.syncLease(leaseId)
         : null,
       resultBodies: !(bound && resolved.reason === "catalog_allow"),
+      workspaceNotSeeded: unseeded,
       exec: (cmd, ctx = {}) =>
         routeExec(sandboxing, {
           command: cmd,
@@ -384,10 +393,13 @@ server.tool(
           signal: ctx.signal,
           limits,
           host: () =>
-            runInLeaseCgroup({
+            runHostLeaseCall({
+              calls: hostCalls,
+              stateRoot,
               leaseCgroups,
               leaseId: call.lineage.lease_id,
               values: limits.values,
+              tmpdir: leaseTmp,
               run: (cgroupProcs) =>
                 runInSandbox({
                   axisBin: cfg.axisBin,
@@ -407,6 +419,7 @@ server.tool(
           reason: out.event.block_reason,
         });
       }
+      if (LEASE_ENDED_ON.has(out.event.block_reason)) hostCalls.end(out.event.lease_id);
       await leaseCgroups?.release(out.event.lease_id);
     }
     log(

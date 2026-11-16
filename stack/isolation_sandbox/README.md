@@ -257,7 +257,17 @@ rootless podman.
   that held them. The sandbox can neither change nor add them.
   Entries a hostile archive makes conflict (a duplicate name, a file where a
   directory is expected) are skipped. Everything skipped is listed in the
-  result. A sync-back that fails leaves the host tree as it was.
+  result. A sync-back that fails leaves the host tree as it was. The runner
+  sends the archive's sha256 with its size; an archive that arrives with
+  another digest, or does not extract, is exported again, up to three times;
+  the result's `retries` (and the lease's `axis.sandbox_release`) names each
+  one asked for again, with both digests. A repeated block of an archive's
+  zero tail leaves the archive whole and its digest right; the zeros it adds
+  before the runner's next reply are skipped. The digest is runner protocol 2:
+  the helper refuses a guest image built for protocol 1 before it serves a
+  session (at startup, when it boots its snapshot template, else when a
+  sandbox boots), so a helper upgrade needs the rootfs rebuilt from the same
+  tree (`install_microvm.sh` rebuilds it when the crates change).
 - **A terminal is drawn on the host.** A harness on a terminal writes bytes that
   the developer's terminal emulator obeys, and an emulator can write the
   clipboard (OSC 52), show a link whose target is not its text (OSC 8), or
@@ -420,6 +430,20 @@ command runs changes.
   destroys the VM. A VM the helper lost is released too (`sandbox_lost`): the
   next call boots a new one. A command already running is not interrupted.
   Each lease release is an `axis.sandbox_release` ledger event.
+- **Behind the VM.** From a lease's first import until its directory comes
+  back, `<state root>.in-sandbox/<lease_id>` says the host copy may lack what
+  the VM wrote; an approver stop, which discards it, removes it too, and so
+  does a first import that fails, before any command has run. It
+  outlives the VM and the gateway: a lease still marked after its VM is gone
+  runs nothing (`sandbox_lost`), on host AXIS too, and seeds no later turn (`source_lost`; that
+  turn's calls are blocked, `workspace_not_seeded`). Removing the mark lets
+  the next turn continue from the host copy (or one recovered from the
+  helper's `export_root`) only while the lease is still active, or was
+  retired at a turn boundary by the gateway that is running now. A lease
+  that ended any other way, or before a gateway restart, seeds no later turn
+  even without a mark (`source_not_active`; that turn's calls are blocked
+  too): its files stay in its own directory under the state root, for an
+  operator to recover by hand, and `AXIS_NEW_WORK` starts anew.
 - **One call at a time.** Calls of a session run in order, in its one VM.
 - **Fail closed.** A VM that cannot start, is `not_enforcing`, or was lost,
   and any other failure, returns an `AXIS:`-stamped refusal (exit 125), which

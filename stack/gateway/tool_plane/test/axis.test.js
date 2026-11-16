@@ -4,9 +4,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   buildAxisArgv,
+  clearAxisTmpdir,
   inCgroup,
   ulimitPrefix,
   runInSandbox,
@@ -196,6 +200,40 @@ test("runInSandbox maps error.code to exit and detects timeout", async () => {
   );
   assert.equal(res.code, 7);
   assert.equal(res.timedOut, true);
+});
+
+test("runInSandbox leaves a cut call's .axis-tmp; clearAxisTmpdir removes it and never follows a link", async () => {
+  const lease = mkdtempSync(join(tmpdir(), "axis-tmp-lease-"));
+  const tmp = join(lease, ".axis-tmp");
+  const outside = mkdtempSync(join(tmpdir(), "axis-tmp-outside-"));
+  try {
+    const leaving = (err) => (bin, args, opts, cb) => {
+      mkdirSync(join(opts.env.TMPDIR, "nested"), { recursive: true });
+      writeFileSync(join(opts.env.TMPDIR, "nested", "scratch"), "x");
+      cb(err, "", "");
+    };
+    const env = { PATH: "/bin", TMPDIR: tmp };
+    // Another call of the lease may still be using it (HostLeaseCalls decides).
+    await runInSandbox(
+      { axisBin: "axis", policy: "/p.yaml", command: "sleep 9", env },
+      leaving(Object.assign(new Error("killed"), { killed: true, signal: "SIGTERM" })),
+    );
+    assert.equal(existsSync(join(tmp, "nested", "scratch")), true);
+    clearAxisTmpdir(tmp);
+    assert.equal(existsSync(tmp), false);
+
+    // A tool that replaced it with a link: the link goes, not what it names.
+    writeFileSync(join(outside, "keep"), "x");
+    // A junction needs no symlink privilege on Windows.
+    symlinkSync(outside, tmp, process.platform === "win32" ? "junction" : "dir");
+    clearAxisTmpdir(tmp);
+    assert.equal(existsSync(tmp), false);
+    assert.equal(existsSync(join(outside, "keep")), true);
+    clearAxisTmpdir(join(lease, "not-axis-tmp"));
+  } finally {
+    rmSync(lease, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
 });
 
 test("runInSandbox passes cwd through to execFile", async () => {

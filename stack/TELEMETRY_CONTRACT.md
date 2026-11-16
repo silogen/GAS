@@ -510,8 +510,14 @@ reached; nothing is synced back). `sync_back` is measured by the host helper,
 not reported by the guest; `skipped` lists the entries it refused to copy to
 the host (links, devices, `.git` entries other than objects/refs/logs/index/HEAD,
 a `.git` file, `.envrc`, `.mise.toml`, `.devcontainer/`, agent configs such as
-`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `null` when
-sync-back failed or was not possible. Carries the §10 lineage fields. When a
+`.claude/`, `.cursor/`, `.mcp.json`, and conflicting entries). `retries`
+lists the exports before the one that held that arrived corrupt and were asked
+for again (at most two): `runner_sha256` (the digest the runner sent),
+`received_sha256` (of the bytes the helper read; the same when the archive
+arrived whole but did not extract) and `error`; empty when the first export
+held. `null` when sync-back failed or was not possible; `sync_error` then
+carries the last attempt's error, with both digests when they differed.
+Carries the §10 lineage fields. When a
 call ran in a session sandbox, its `axis.toolcall` also carries
 `sandbox: { id, backend, assurance, reported_by: "sandbox" }`.
 
@@ -525,7 +531,7 @@ from the helper's handle, not from the guest.
   "lease_id": "L103",
   "sandbox": { "id": "sbx-3806373a0525278e", "backend": "firecracker", "assurance": "high" },
   "reason": "session_end",
-  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"] }
+  "sync_back": { "files": 3, "bytes": 190, "skipped": ["leak (Symlink)", ".envrc (refused)"], "retries": [] }
 }
 ```
 
@@ -735,7 +741,19 @@ A turn lease's directory started as a copy of its work's latest one
 `source_lease_id`, `source_synced`, `files`, `bytes`, `digest` (of the names,
 sizes and content hashes copied), `skipped`, `refused` (why nothing was copied
 when a source was named), `sync_error` when the source could not be synced
-first. Lineage fields of the acting lease. Never content.
+first, `head_before` (the work's head as this seed found it, null before the
+first) and `head_advanced` (whether the head now names this lease). Lineage
+fields of the acting lease. Never content. A source that did not sync
+(`source_not_synced`), whose sandbox is gone before it did, also when the
+gateway was restarted on host AXIS (`source_lost`, `sync_error`
+`sandbox_lost`), whose host AXIS calls or commands still run
+(`source_busy`; for a subagent's first lease, the calls of the gateway that
+delegated) or that could not be copied, or
+whose seed failed (`copy_failed`, with `sync_error` the failure) stays the
+work's head, so the next turn's lease is seeded
+from it again, and the calls of this lease are blocked
+(`block_reason=workspace_not_seeded`) instead of running without the work's
+files.
 
 ### 3.9.2 `axis.project_in`, `axis.project_out`
 
@@ -1034,6 +1052,7 @@ What happened **after** admission.
 | `audit_unavailable` | `AUDIT_REQUIRED=1` and the SQLite sink is down, or has lost an event since the connector started. Dominates policy. `admission.decision` stays `admit`. |
 | `ledger_state_mismatch` | The lease row this call would act on (or its parent) disagrees with the authority log (§17): edited, injected or rewound outside the broker. `admission.decision` stays `admit`, `admission.reason=ledger_state_mismatch`; an `axis.ledger.state_mismatch` event names the row and field. |
 | `guard_unavailable` | A policy engine gave no verdict and none refused (`admission.engine.reachable=false`). `admission.decision` stays `admit`, `admission.reason=guard_unavailable`. |
+| `workspace_not_seeded` | The turn's lease was not given the work's latest files (`axis.workspace_seed` §3.9 says why: `source_not_synced`, `source_lost`, `source_busy` or `copy_failed`), so no call runs on it. `admission.decision` stays `admit`, `admission.reason=workspace_not_seeded`. AXIS never ran. |
 | `principal_mismatch` | The presented lease is another account's work (§3.3.3): its owner the kernel named as another uid than the session acts as, or (a session the kernel named) an asserted owner of another name. Recorded as `axis.lineage.principal_mismatch`. |
 | `lease_revoked` | Parent or self is no longer `ACTIVE` (DRAINING or REVOKED). Never used for store-down. |
 | `unknown_lease` | Presented lease id is not in STATE. Not a mint. Never upsert. `lease_id` on the refused toolcall is that presented id. `campaign_id` is **NULL** (no derived root). Not `campaign_mismatch`. |
@@ -1047,7 +1066,7 @@ What happened **after** admission.
 | `export_too_many` | Pack walk hit the export entry cap. AXIS never ran. |
 
 Precedence: `audit_unavailable` > `ledger_state_mismatch` > `guard_unavailable` >
-`lease_revoked` > `cross_lease_state` > `require_approval` > `policy`.
+`lease_revoked` > `cross_lease_state` > `workspace_not_seeded` > `require_approval` > `policy`.
 
 **Fallback sink.** A `block_reason=audit_unavailable` event cannot be written to
 the SQLite file that just failed. Producers also append to `AUDIT_FALLBACK`

@@ -84,7 +84,7 @@ import { credentialTicketSock, personTokenHttp } from "../shared/credential_prox
 import { signinCommandFor } from "../shared/person_auth.js";
 import { zodShape } from "./mcp_schema.js";
 import { approvalClientFromEnv } from "./approval_client.js";
-import { redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
+import { HostLeaseCalls, redactCommand, runInSandbox, sandboxEnvAllowlist } from "./tool_plane/axis.js";
 import { handleRun } from "./tool_plane/run_handler.js";
 import { PYTHON, compileFileCall, fileToolDefinitions, fileToolsOn, fileToolsRunnable } from "./tool_plane/file_tools.js";
 import { admissionCwd, connectorAdmission } from "./tool_plane/admission.js";
@@ -94,12 +94,18 @@ import { stripStandingIntentFlags } from "./tool_plane/disposition.js";
 import { killInFlight, startExpiryWatcher } from "../shared/in_flight.js";
 import { mintTurnChild } from "./tool_plane/turn_lease.js";
 import { JsonlFallbackSink, defaultFallbackPath, emitDurable } from "./tool_plane/fallback_sink.js";
-import { RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
-import { createWorkspaceSeeder, readHead, writeHead } from "./tool_plane/workspace_seed.js";
+import { LEASE_ENDED_ON, RELEASE_ON, harnessStartReasons, routeExec, sessionSandboxFromEnv } from "./tool_plane/session_sandbox.js";
+import { createWorkspaceSeeder, readHead, unseededReason, writeHead } from "./tool_plane/workspace_seed.js";
 import { changedSince, changesBetween, deliverChanges, hasChanges, treeManifest } from "./tool_plane/workspace_changes.js";
 import { bindHarnessConversation } from "../shared/work_conversation.js";
 import { sessionHarness } from "../shared/agent_id.js";
-import { leaseCgroupsForProcess, leaseLimitsDigest, leaseLimitsFor, runInLeaseCgroup } from "./tool_plane/lease_cgroups.js";
+import {
+  hostLeaseSettler,
+  leaseCgroupsForProcess,
+  leaseLimitsDigest,
+  leaseLimitsFor,
+  runHostLeaseCall,
+} from "./tool_plane/lease_cgroups.js";
 import { createDebugLog, debugLogPath } from "./tool_plane/debug_log.js";
 import { resolveChokepoint, gatingAttestedFromEnv } from "./tool_plane/chokepoint.js";
 import {
@@ -182,7 +188,10 @@ function approvedDecisions(decisions) {
  * session that delegated to it is. `kernelUser` ({ uid, user, session }: the
  * user the kernel named for the delegating session, and that session) starts
  * a subagent's gateway as that user, so it acts as the uid its lease names;
- * it is never read from env.
+ * it is never read from env. `settleParent` (a subagent's gateway: settles
+ * the delegating turn's lease, AXIS_PARENT_LEASE_ID, where the delegating
+ * session runs it: in its sandbox, which alone knows what that lease left
+ * there, or on host AXIS, whose calls of that lease only it knows).
  */
 export function createUnifiedGateway({
   env = process.env,
@@ -193,6 +202,7 @@ export function createUnifiedGateway({
   sessionDoor = {},
   inheritedTaint = null,
   kernelUser = null,
+  settleParent = null,
 } = {}) {
   const standingIntent = stripStandingIntentFlags(env);
   // DefenseClaw consulted and DEFENSECLAW_SESSION unset: report the session.
@@ -217,6 +227,7 @@ export function createUnifiedGateway({
   const admission = connectorAdmission(env);
   cfg.admission = admission.label;
   cfg.fileTools = fileToolsOn(env);
+  const hostCalls = new HostLeaseCalls();
   const stateRoot = stateRootFromAuditDb(cfg.auditDb, env);
   const identity = new SessionIdentity(env);
   if (kernelUser) identity.bindKernelUser(kernelUser);
@@ -350,10 +361,15 @@ export function createUnifiedGateway({
   });
   if (sandboxing.executor && createSandbox) sandboxing.executor.create = createSandbox;
   // Each turn's lease starts with its work's files (tool_plane/workspace_seed.js).
+  const ownSettler = sandboxing.executor ?? hostLeaseSettler(() => leaseCgroups, () => hostCalls);
+  const parentLeaseId = String(env.AXIS_PARENT_LEASE_ID || "").trim() || null;
   const seeder = createWorkspaceSeeder({
     sink,
     stateRoot,
-    executor: sandboxing.executor,
+    executor:
+      settleParent && parentLeaseId
+        ? { settle: (id, opts) => (id === parentLeaseId ? settleParent(id) : ownSettler.settle(id, opts)) }
+        : ownSettler,
     record: (who, seed) =>
       emitDurable({ sqliteSink: sink, fallbackSink: fallback, event: buildWorkspaceSeed(who, seed) }),
     log,
@@ -502,6 +518,7 @@ export function createUnifiedGateway({
   function retire(leaseId) {
     const revoked = retireLeaseCone(sink, leaseId);
     for (const id of revoked) {
+      hostCalls.end(id);
       void leaseCgroups?.release(id);
       leaseApprover.delete(id);
     }
@@ -1336,7 +1353,8 @@ export function createUnifiedGateway({
           : null,
       },
       async ({ resolved, bound }) => {
-        if (turnLease && call.lineage.lease_id === turnLease) await seeder.ensure(call);
+        const unseeded =
+          turnLease && call.lineage.lease_id === turnLease ? unseededReason(await seeder.ensure(call)) : null;
         const leaseTmp = tmpPath(stateRoot, call.lineage.lease_id);
         // Fail-closed: H0-verify the lease's policy. A lease without an envelope and
         // any failure get ReadOnly; a null policy refuses the call.
@@ -1370,10 +1388,13 @@ export function createUnifiedGateway({
               signal: ctx.signal,
               limits,
               host: () =>
-                runInLeaseCgroup({
+                runHostLeaseCall({
+                  calls: hostCalls,
+                  stateRoot,
                   leaseCgroups,
                   leaseId: call.lineage.lease_id,
                   values: limits.values,
+                  tmpdir: leaseTmp,
                   run: (cgroupProcs) =>
                     runInSandbox({ axisBin: cfg.axisBin, policy: leasePolicy, command: cmd, cwd: ctx.cwd, env: sandboxEnv, cgroupProcs, signal: ctx.signal }),
                 }),
@@ -1401,6 +1422,7 @@ export function createUnifiedGateway({
           env,
           stateRoot,
           ...judged,
+          workspaceNotSeeded: unseeded,
           harness,
           exec: runExec,
           approver: env.GATEWAY_APPROVER || leaseApprover.get(call.lineage?.lease_id) || null,
@@ -1416,6 +1438,7 @@ export function createUnifiedGateway({
         if (out.ran === true && parseWorkspaceExport(command)) exported.add(out.event.lease_id);
         if (RELEASE_ON.has(out.event.block_reason)) {
           if (sandboxing.executor) await sandboxing.executor.release(out.event.lease_id, { reason: out.event.block_reason });
+          if (LEASE_ENDED_ON.has(out.event.block_reason)) hostCalls.end(out.event.lease_id);
           await leaseCgroups?.release(out.event.lease_id);
         }
         if (dcSession?.pairing) {
@@ -1489,6 +1512,8 @@ export function createUnifiedGateway({
         own.delete(leaseId);
         return leaseCgroups.release(leaseId);
       },
+      idle: (leaseId) => leaseCgroups.idle(leaseId),
+      quiet: (leaseId) => leaseCgroups.quiet(leaseId),
       async close() {
         await Promise.all([...own].map((id) => leaseCgroups.release(id)));
         own.clear();
@@ -1526,7 +1551,8 @@ export function createUnifiedGateway({
     const timeoutMs = subagentTimeout(delegation);
     if (!timeoutMs) return refuse("no_time_left", { deadline_ms: delegation.deadline });
     // The subagent starts from this turn's files as they are now.
-    await seeder.ensure(identity.forCall());
+    const seeded = await seeder.ensure(identity.forCall());
+    if (unseededReason(seeded)) return refuse("parent_not_synced", { sync_error: seeded.sync_error ?? seeded.refused });
     if (sandboxing.executor) {
       const synced = await sandboxing.executor.syncLease(parentLease);
       if (!synced.ok && synced.reason !== "not_imported") return refuse("parent_not_synced", { sync_error: synced.reason });
@@ -1641,6 +1667,7 @@ export function createUnifiedGateway({
         createSandbox,
         approvals: null,
         leaseCgroups: subagentCgroups(),
+        settleParent: (id) => ownSettler.settle(id, { keep: true }),
         inheritedTaint: tainted ? { ...taintSummary(identity.taint), session: identity.session } : null,
         kernelUser: identity.userSource === "kernel" ? { uid: identity.uid, user: identity.user, session: identity.session } : null,
       });
