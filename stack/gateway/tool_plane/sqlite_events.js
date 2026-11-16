@@ -34,6 +34,12 @@
 //   axis.workspace_seed { lineage, source_lease_id, source_synced, files,
 //                         bytes, digest, skipped[], refused } — a turn lease
 //                         started from its work's files (names and hashes)
+//   axis.project_in / axis.project_out { lineage, lease_id, files, bytes,
+//                         digest, skipped[] (in only) } — a developer's checkout
+//                         into the work-root, or work head files out to it
+//   axis.project_landed { lineage, lease_id, reported_by, written, removed, kept,
+//                         reasons, *_digest } — what a pull did in the checkout,
+//                         as the session door's client reports it
 //   axis.harness.conversation { lineage, harness, conversation_id, resumed }
 //                         — the harness conversation a work continues (an id)
 //   axis.session_end    { event, time, identity, D1 lineage when lease_id is bound,
@@ -429,6 +435,49 @@ export function buildWorkspaceSeed(identity, seed) {
     head_before: seed.head_before ?? null,
     head_advanced: seed.head_advanced ?? false,
     ...(seed.sync_error ? { sync_error: seed.sync_error } : {}),
+  };
+}
+
+/** project_in / project_out — a developer's checkout came into the work-root
+ *  at the session door, or files of the work head went out to it
+ *  (gateway/project_door.js). Counts and a digest of names, sizes and hashes,
+ *  never content. */
+export function buildProjectTransfer(identity, direction, moved) {
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: direction === "in" ? "axis.project_in" : "axis.project_out",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    lease_id: moved.lease_id,
+    identity: identity.identityBlock(),
+    files: moved.files ?? 0,
+    bytes: moved.bytes ?? 0,
+    digest: moved.digest ?? null,
+    ...(direction === "in" ? { skipped: moved.skipped ?? [] } : {}),
+  };
+}
+
+/** project_landed — what one pull did in the developer's checkout, as the
+ *  session door's client reports it (gateway/project_door.js landed): counts,
+ *  a digest of each list, conflicts by reason. Never names or content. */
+export function buildProjectLanded(identity, landed) {
+  const lineage = identity.lineageFields ? identity.lineageFields() : lineageEventFields(identity.lineage);
+  return {
+    event: "axis.project_landed",
+    time: nowEpoch(),
+    ...otelEnvelope({ identity, trace: null, spanId: newSpanId(), parentSpanId: null }),
+    ...lineage,
+    lease_id: landed.lease_id,
+    identity: identity.identityBlock(),
+    reported_by: "client",
+    written: landed.written,
+    removed: landed.removed,
+    kept: landed.kept,
+    reasons: landed.reasons,
+    written_digest: landed.written_digest,
+    removed_digest: landed.removed_digest,
+    kept_digest: landed.kept_digest,
   };
 }
 

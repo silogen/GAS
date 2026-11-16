@@ -284,6 +284,7 @@ export function buildLlmRequest({
   betasRemoved = [],
   headersDropped = [],
   ungovernedToolUses = [],
+  retryOfTurn = null,
 }) {
   const spanId = newSpanId();
   const tier = routing?.tier ?? "local";
@@ -333,6 +334,7 @@ export function buildLlmRequest({
       ...(betasRemoved.length ? { betas_removed: betasRemoved } : {}),
       ...(headersDropped.length ? { headers_dropped: headersDropped } : {}),
       ...(ungovernedToolUses.length ? { ungoverned_tool_uses: ungovernedToolUses } : {}),
+      ...(Number.isInteger(retryOfTurn) ? { retry_of_turn: retryOfTurn } : {}),
     },
     decision,
     routing: routingBlock(routing),

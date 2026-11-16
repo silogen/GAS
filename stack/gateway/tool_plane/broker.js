@@ -891,6 +891,46 @@ export function retireLeaseCone(sink, lease_id) {
 }
 
 /**
+ * Revoke a turn's lease and every descendant but the leases of `keep` that froze
+ * an export, and the leases between those and the turn's: the push, in a later
+ * turn, needs its writer and the writer's ancestors ACTIVE (walkForPublish).
+ * Nothing is kept on a path with a subagent's lease on it, whose run would go on.
+ */
+export function retireTurnCone(sink, lease_id, keep = []) {
+  const none = { revoked: [], kept: [] };
+  if (sink?.brokerRemote) return lease_id ? sink.brokerRemote.retireTurnCone(lease_id, keep) : none;
+  if (!lease_id || typeof sink?.applyLeaseCommand !== "function") return none;
+  const store = typeof sink.leases === "function" ? sink.leases() : null;
+  const ids = typeof store?.cone === "function" ? store.cone(lease_id) : [lease_id];
+  const inCone = new Set(ids);
+  const kept = new Set();
+  for (const id of new Set(Array.isArray(keep) ? keep : [])) {
+    if (!inCone.has(id) || typeof sink.hasFrozenExport !== "function" || !sink.hasFrozenExport(id)) continue;
+    const path = [];
+    let row = store?.get?.(id);
+    while (row && inCone.has(row.lease_id) && !path.includes(row.lease_id)) {
+      path.push(row.lease_id);
+      if (row.lease_id === lease_id) break;
+      row = row.parent_lease_id ? store.get(row.parent_lease_id) : null;
+    }
+    if (path[path.length - 1] !== lease_id) continue;
+    if (path.some((p) => store.get(p)?.subagent_depth != null)) continue;
+    for (const p of path) kept.add(p);
+  }
+  const revoked = [];
+  for (const id of ids) {
+    if (kept.has(id)) continue;
+    const r = sink.applyLeaseCommand({
+      command_id: `retire:${id}`,
+      op: LEASE_OP.revoke,
+      lease_id: id,
+    });
+    if (r?.ok) revoked.push(id);
+  }
+  return { revoked, kept: [...kept] };
+}
+
+/**
  * With `presented_lease_id` (the lease the session presented), every child
  * holds no more than that lease when it has an envelope (a subagent's), and a
  * lease the ledger does not have mints nothing.

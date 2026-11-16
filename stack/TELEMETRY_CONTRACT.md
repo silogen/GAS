@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS device_samples (  -- one row per sampler tick, §9.3;
   gpu_aer_cor INTEGER, gpu_aer_nonfatal INTEGER, gpu_aer_fatal INTEGER,  -- totals since boot
   lemonade_up INTEGER, lemonade_ms REAL, lemonade_model TEXT,
   router_up INTEGER, router_ms REAL,
+  defenseclaw_up INTEGER, defenseclaw_ms REAL,
   lease_id TEXT,          -- attribution; in data and an indexed join
   campaign_id TEXT,       -- attribution; derived from the lease graph at write
   user TEXT,              -- attribution; identity.user at the tick
@@ -549,8 +550,10 @@ only) and the background classifier's verdict, `flagged` \| `no_flag` \|
 `no_answer`, or `null` when it did not run), the result that caused this row (`turn`, `tool`,
 `source_class`, `digest`, `withheld`, its own `reasons`), and `narrowed`: the
 turn lease that was retired and the one minted in its place, or `null` when
-the turn was already within the cap (ExecuteLocal or narrower, no egress). A
-narrowed turn is held: it acts ReadOnly and is submitted to the approver,
+the turn was already within the cap (ExecuteLocal or narrower, no egress).
+The retire keeps a lease of the turn that froze an export, as the turn's end
+does (§3.16): `narrowed.kept` names those, and is absent when nothing was
+kept. A narrowed turn is held: it acts ReadOnly and is submitted to the approver,
 whose `axis.approval.pending` row carries the same taint summary.
 
 An approver who approves a held turn with `clear_taint` (`gas-approve approve
@@ -704,8 +707,11 @@ URL that went out), `rule_ids` (DefenseClaw's data rules that matched),
 `consult` (`class`, `policy_digest`), `approval` once it was held
 (`approval_id`, `held_for`, `decision`, `approver`), and, once sent,
 `trusted` (the page does not taint by origin), `content_type`, `hops`
-(redirects as `{from_host, to_host, status}`), `result_digest`,
-`result_chars` and `latency_ms`; on `failed`, `reason`. Never the page.
+(redirects as `{from_host, to_host, status}`), `result_digest` and
+`result_chars` (of the text returned, which is what `trusted` is keyed on),
+`page_chars` and `cut: true` when the page was longer than `result_chars`
+allows and was cut, and `latency_ms`; on `failed`, `reason` (what the site or
+the network said; the model is told only GAS's own wording). Never the page.
 
 ```json
 {
@@ -748,6 +754,29 @@ work's head, so the next turn's lease is seeded
 from it again, and the calls of this lease are blocked
 (`block_reason=workspace_not_seeded`) instead of running without the work's
 files.
+
+### 3.9.2 `axis.project_in`, `axis.project_out`
+
+A developer's checkout came into the work-root at the session door, or files
+of the work head went out to it (`gateway/project_door.js`). `lease_id` (the
+work-root for `in`, the head lease for `out`), `files`, `bytes`, `digest` (of
+the names, sizes and content hashes moved), and for `in` `skipped`. Lineage
+fields of the session. Never content.
+
+### 3.9.3 `axis.project_landed`
+
+What one pull did in the developer's checkout, as the session door's client
+reports it after the pull (`gateway/project_client.js`; `POST
+/session/project/landed`). `reported_by` is `client`: the gateway checks the
+receipt's shape, not its truth. `lease_id` (the head lease pulled from),
+`written`, `removed`, `kept` (conflicts not reported before: the checkout's
+file was left as it was), `reasons` (a count per conflict reason:
+`changed_in_checkout`, `exists_in_checkout`, `deleted_in_checkout`,
+`path_blocked`, `hooks_path`, `hook_config`, `git_config`), and
+`written_digest`, `removed_digest`, `kept_digest` (sha256 of the sorted
+names, with each written file's hash and each conflict's reason; null for an
+empty list). Sent for each pull that wrote, removed, or found a conflict not
+reported before. Lineage fields of the session. Never names or content.
 
 ### 3.10 `axis.catalog.admit`
 
@@ -911,8 +940,12 @@ that subagent's own turns. It is the turn's end, so it carries the ended
 turn's `trace_id` (its `parent_span_id` is that turn's root span) and the §10
 lineage fields of the ended turn's lease. `turn_end` carries `turn` (the
 ended turn), `lease_id` (its lease), `reason` (`next_turn`), `next_turn`, and
-`revoked`: every lease id the revoke reached. A turn re-minted within itself
-(narrowed for taint, released by an approver) is not an end; `axis.taint` and
+`revoked`: every lease id the revoke reached. A lease of the turn that froze
+an export (`export`), and the leases between it and the turn's, stay ACTIVE for
+the push in a later turn, which needs its writer and the writer's ancestors
+ACTIVE; `kept` names them, and is absent when nothing was kept. A subagent's
+lease is never kept, and the session's end revokes what was. A turn re-minted
+within itself (narrowed for taint, released by an approver) is not an end; `axis.taint` and
 `axis.approval.decided` record those. An approver's stop revokes the whole
 work and is recorded by `axis.approval.stop`.
 
@@ -1237,6 +1270,7 @@ prompt and completion text are **never** stored — only their character counts.
 | `request.betas_removed` | string[] \| absent | `anthropic-beta` values not sent to the frontier (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): those for provider-side tools, and any not in `GAS_FRONTIER_BETAS` when it is set |
 | `request.headers_dropped` | string[] \| absent | Names (never values) of the harness's headers not sent upstream because they are not on the upstream's allow-list (`GAS_FORWARD_HEADERS`), lowercased, each once per session, at most 64 |
 | `request.ungoverned_tool_uses` | string[] \| absent | Names of the calls in the request's history to tools the model was not offered, each call counted once per session (`GAS_UNGOVERNED_TOOLS=strip-all\|refuse`): the D0 check on every request |
+| `request.retry_of_turn` | integer \| absent | The turn (`attributes."axis.turn"`) this prompt continued instead of opening a new one: its system prompt and messages are those of the request that opened the current turn (on the Responses API: `instructions`, `input`, `previous_response_id` and `conversation`), as when a harness re-sends after a cut stream or an overload. Model, stream, token limits, metadata and `prompt_cache_key` are not compared. Not classified, and the turn keeps its trace and lease as they are, narrowed or held included (§6.8) |
 | `decision` | string | `allow` (upstream status < 400) \| `unknown` (upstream error, or no response) \| `block` (with the harness in the session VM, a request other than a message or `count_tokens`, refused on the session channel and not forwarded; under `GAS_UNGOVERNED_TOOLS=strip\|strip-all\|refuse`, the same for any request but a message, `count_tokens` or a `GET`/`HEAD`, such as the Responses API; `result.status` is `404`) \| `refused` (not forwarded: under `GAS_UNGOVERNED_TOOLS=refuse` the session called a tool it was not offered; `result.status` is 403, and every later model call in the session is refused too) |
 | `result.status` | integer | upstream HTTP status; `502` when the upstream could not be reached |
 | `result.duration_ms` | integer | wall-clock time |
@@ -1350,10 +1384,12 @@ the result first arrived in: the model call it fed, §8), and `ingress`:
 | `digest` | `sha256:` of the result's text. The join to `axis.taint` and to `admission.evidence` `ingress` |
 | `chars`, `hidden_chars`, `smuggled_chars` | Length; characters a reader would not see (HTML comments, zero-width and bidi controls, tag characters); characters spelled by Unicode tag characters, which the consult reads as the ASCII they spell |
 | `scanned_chars`, `truncated` | How much DefenseClaw read (`GAS_INGRESS_SCAN_CHARS`, in 16K-character pieces; a piece DefenseClaw's 200 ms scan cap stops is asked again in 4K pieces); `truncated` when the result was longer |
-| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off`. Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
+| `consult` | DefenseClaw's verdict on the text as on a prompt (`producer`, `class`, `verdict`, `reachable`, `severity`, `rule_ids`, `latency_ms`, `policy_digest`, the policy that judged, and `reason` when DefenseClaw did not answer; the worst piece wins), or `null` with `DEFENSECLAW_CONSULT=off` and for GAS's own words (`own_words`). Command and path rules (`CMD-*`, `PATH-*`) do not count on content: they move to `ignored_rule_ids`, and a verdict that rested only on them has `class` `clean`. A cached verdict is judged again, as a new row, once a newer one shows a different `policy_digest` |
 | `withheld` | `class` is `malicious`, `HIGH` or `CRITICAL`: the model got a fixed notice with the digest instead of the result, and the kind of finding in plain words when the rule ids name one (a prompt injection, a credential, an attempt to send data out, company or personal data); the rule ids are only here. Also when `class` is `unreachable` because no answer came in time (`reason` "DefenseClaw did not answer within N ms", asked once more first, or DefenseClaw's "HTTP 504"): the notice says the result could not be checked and that the call already ran, so it is not to be repeated |
-| `trusted_origin` | A `web_fetch` result whose digest is a page the gateway fetched from a catalog trusted prefix (§3.9.1 `trusted`): it does not taint as `outside_source`. False when the harness carried back anything but the page as sent |
-| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, and `defenseclaw_chain` (below). A result withheld for want of a timely answer has neither `consult_unreachable` nor `unscanned`, and has `consult_confirm` when another of its pieces matched a rule |
+| `trusted_origin` | A `web_fetch` result whose digest is one the gateway returned as not tainting: a page from a catalog trusted prefix as returned (§3.9.1 `trusted`), or GAS's own refusal or failure message. It does not taint as `outside_source`. False when the harness carried back anything but the text as sent |
+| `own_words` | `true` for a `web_fetch` refusal or failure that came back exactly as the gateway returned it: the text is GAS's, holds nothing the site sent, and is not sent to DefenseClaw or the classifier, so DefenseClaw being down does not taint it. Absent otherwise |
+| `fallback` | With `GAS_INGRESS_FALLBACK=router`, on a page from a trusted prefix whose `consult` is `unreachable` with no rule matched: the semantic router's check in DefenseClaw's place, before the request went on (`producer` `semantic-router`, `verdict` `no_flag`, `flagged` or `no_answer`, `confidence`, `pieces`, `latency_ms`, and `reason` when it did not answer). `no_flag` passes the page untainted and unwithheld; `flagged` withholds it and taints as `classifier_flag`; `no_answer` leaves the result as `consult` left it. It reads for instruction overrides only, so no other result gets it. Absent otherwise |
+| `taint` | Why the result taints the session, empty when it does not: `outside_source`, `consult_veto`, `consult_confirm`, `consult_unreachable`, `unscanned`, `classifier_flag` (from `fallback`), and `defenseclaw_chain` (below). A result withheld for want of a timely answer has neither `consult_unreachable` nor `unscanned`, and has `consult_confirm` when another of its pieces matched a rule |
 | `screen`, `hook_event` | With `DEFENSECLAW_SESSION=on`, a second row for each `run` result: `screen` `post_run`, written by the tool plane as the call returns, before the harness sees the result. `hook_event` is how the call was reported to DefenseClaw (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and `consult` its verdict on the result. A `chain.*` rule id there taints with `defenseclaw_chain`. Absent on the proxy's own rows |
 
 The summary a compacted conversation starts with (§6.9) is screened the same
@@ -1394,7 +1430,10 @@ same label), `granted` (the label the turn got, null when it fell to
 ReadOnly) and, when LAYA failed, `error`: the code or name of LAYA's error
 (such as `ERR_MODULE_NOT_FOUND`), never its message. Never the prompt. A request is a user prompt when its last
 message is a user message without a tool result and it is not part of a
-compaction (§6.9).
+compaction (§6.9). A prompt whose system prompt and messages are those of the
+request that opened the current turn is a retry: it continues that turn and is
+not classified again (`llm.request.request.retry_of_turn`, §6.2). Once another
+turn has opened, the same prompt is a new turn.
 
 ### 6.9 `llm.compaction`
 
@@ -1454,7 +1493,8 @@ The inference proxy is the trace authority; it writes to `AXIS_TRACE_STATE`, whi
 the tool connector reads. On the unified gateway a turn opens with
 `llm.turn_classified` and ends with `axis.turn_end` (§3.15) when the next turn
 revokes its leases; both carry the turn's `trace_id`. A compaction (§6.9) is not
-a prompt: it stays in the turn's trace.
+a prompt: it stays in the turn's trace, as does a harness's retry of the prompt
+that opened the turn (§6.8).
 
 **Session lifecycle events** (`session_start` / `session_end`) bracket the whole
 session rather than a single turn, so they carry a **session-scoped** trace: both
@@ -1653,6 +1693,7 @@ join keys on the event once bound.
 | `lemonade_ms` | number \| null | health check latency, ms; NULL when down |
 | `lemonade_model` | string \| null | `model_loaded` from the health answer; NULL when none is loaded |
 | `router_up` / `router_ms` | integer / number \| null | the same for the semantic router; NULL when `LEMON_ROUTER` is not `on` (not configured is not down) |
+| `defenseclaw_up` / `defenseclaw_ms` | integer / number \| null | the same for DefenseClaw (`GET <DEFENSECLAW_URL>/health`); NULL when `DEFENSECLAW_CONSULT` is not `enforce` |
 | `lease_id` | string \| null | attribution (this turn's child once classified; NULL if unbound) |
 | `campaign_id` | string \| null | attribution (root `lease_id`); NULL if unbound or the lease row is missing |
 | `user` | string \| null | attribution (`identity.user` at this tick) |
