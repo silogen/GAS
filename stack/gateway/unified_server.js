@@ -837,8 +837,17 @@ export function createUnifiedGateway({
   const taintSeen = (summary) =>
     summary ? JSON.stringify([summary.taint_id, summary.digests, summary.cleared?.at ?? null]) : null;
 
+  // Why an approve that asked to clear the taint did not, by the decision's outcome.
+  const NOT_CLEARED = {
+    stale: "the hold it answered was no longer the turn's (stale), so nothing was approved or cleared",
+    epoch_changed: "the authority changed before the decision applied (epoch_changed), so nothing was approved or cleared",
+    taint_changed:
+      "the session read more outside content after this request was made (taint_changed): it is asked again, with that content",
+  };
+
   function applyApprovalDecision(approval, cls, d) {
     let outcome = d.decision;
+    let cleared = null;
     let leaseId = null;
     let seeding = null;
     let askAgain = false;
@@ -851,7 +860,7 @@ export function createUnifiedGateway({
         outcome = "taint_changed";
         askAgain = true;
       } else {
-        clearTaint(approval, d);
+        cleared = clearTaint(approval, d);
         retire(identity.turnLeaseId);
         seeder.retired(identity.turnLeaseId);
         identity.turnLeaseId = null;
@@ -908,6 +917,7 @@ export function createUnifiedGateway({
       latency_ms: Math.round(((d.decided_at ?? Date.now() / 1000) - approval.requested_at) * 1000),
       lease_id: leaseId,
     });
+    if (d.clear_taint) approver.report?.(approval.approval_id, cleared ?? { cleared: false, why: NOT_CLEARED[outcome] ?? outcome });
     if (askAgain) requestTurnApproval(approval.turn, approval.held_lease_id);
     // Settled once the approved lease has its workspace, so a call waitOnHold
     // runs again finds it there.
@@ -1065,7 +1075,9 @@ export function createUnifiedGateway({
   // like a taint, with who cleared it and why.
   function clearTaint(approval, d) {
     const reason = typeof d.clear_taint?.reason === "string" ? d.clear_taint.reason.trim() : "";
-    if (!d.clear_taint || !reason || !isTainted()) return;
+    if (!d.clear_taint) return null;
+    if (!reason) return { cleared: false, why: "no reason was given" };
+    if (!isTainted()) return { cleared: false, why: "the session's taint was already cleared" };
     identity.taint.cleared = { by: d.approver ?? null, reason, turn: approval.turn, approval_id: approval.approval_id, at: Date.now() / 1000 };
     emitDurable({
       sqliteSink: sink,
@@ -1073,6 +1085,7 @@ export function createUnifiedGateway({
       event: buildTaintEvent(identity, { ...taintSummary(identity.taint), turn: approval.turn, narrowed: null }),
     });
     log(`turn ${approval.turn}: taint cleared by ${d.approver} (${reason})`);
+    return { cleared: true };
   }
 
   // The current turn holds more than a tainted session may: retire its lease
