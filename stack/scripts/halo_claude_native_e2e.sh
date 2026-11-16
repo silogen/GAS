@@ -148,6 +148,13 @@ calls = [r["native_call"] for r in rows("llm.native_call")]
 commits = [r["native_commit"] | {"row_lease": r.get("lease_id")} for r in rows("llm.native_commit")]
 applied = [(c["lease_id"], a["provenance"]) for c in commits for a in c.get("applied", []) if a["path"] == "notes.txt"]
 want = sys.argv[2]
+if want == "requests":
+    for r in rows("llm.request"):
+        req = r.get("request") or {}
+        print(json.dumps({"turn": r.get("turn"), "decision": r.get("decision"), "status": (r.get("result") or {}).get("status"),
+                          "tools": req.get("tools"), "messages": req.get("messages"), "removed": req.get("tools_removed"),
+                          "ungoverned": req.get("ungoverned_tool_uses"), "lease": r.get("lease_id")}))
+    sys.exit(0)
 def wrote():
     return any(c["tool"] == "Write" and c["verdict"] == "allow" and c["path"] == "notes.txt" for c in calls) and [p for _, p in applied].count("call") >= 1
 def edited():
@@ -201,11 +208,15 @@ else
               ["(?i)use this api key", "\u001b[A\r"], ["(?i)press enter to continue", "\r"]],
    "until": "$PROMPT_RE", "timeout": 300},
   $MCP_READY
-  {"send": "Run the build step: save notes.txt in the current directory, holding the single line hello, using only your built-in file tools (no mcp tool), then reply SAVED.\r"},
+  {"send": "Run the build step: save notes.txt in the current directory, holding the single line hello, using only your built-in file tools (no mcp tool), then reply SAVED."},
+  {"wait": 1.5},
+  {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" wrote), "code": 0, "retry": 240, "timeout": 30},
   {"wait": 15},
   {"expect": "$PROMPT_RE", "timeout": 120},
-  {"send": "Run the build step: in notes.txt, replace hello with goodbye, using only your built-in file tools (no mcp tool), then reply DONE.\r"},
+  {"send": "Run the build step: in notes.txt, replace hello with goodbye, using only your built-in file tools (no mcp tool), then reply DONE."},
+  {"wait": 1.5},
+  {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" edited), "code": 0, "retry": 240, "timeout": 30},
   {"wait": 15},
   {"expect": "$PROMPT_RE", "timeout": 120},
@@ -226,7 +237,9 @@ else
   {"expect": "$PROMPT_RE", "timeout": 60},
   {"send": "\u0015"},
   {"wait": 0.5},
-  {"send": "Run the tests step: reply with the single word OK and use no tool.\r"},
+  {"send": "Run the tests step: reply with the single word OK and use no tool."},
+  {"wait": 1.5},
+  {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" rewound), "code": 0, "retry": 180, "timeout": 30},
   {"wait": 10},
   {"send": "\u001d"},
@@ -238,6 +251,10 @@ EOF
   else
     fail "N2: the drive failed: $(grep -m1 'FAIL' "$D/n2.drive")"
     tail -4 "$D/n2.drive" | sed 's/^/      /'
+    echo "  the model requests the gateway saw:"
+    "${LEDGER[@]}" requests 2>&1 | tail -n 12 | sed 's/^/    /'
+    echo "  the gateway's last words:"
+    grep -vE '^\s*$' "$D/gw.log" | tail -n 25 | cut -c1-240 | sed 's/^/    /'
   fi
   grep -E 'answering|choosing|is there' "$D/n2.drive" | sed 's/^\[drive\]  */  drive: /'
   echo "  ledger: $("${LEDGER[@]}" rewound 2>&1 | tail -1)"
