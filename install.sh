@@ -128,7 +128,7 @@ check(){
       [ "$v" = active ] && row "$u" ok "active" || row "$u" "${v:-unknown}" "journalctl -u $u"
     done
     if [ "${OPT_REF%% *}" = "$HEAD_REF" ]; then row /opt/gas ok "$OPT_REF, this checkout"
-    else row /opt/gas differs "$OPT_REF; this checkout is $HEAD_REF: $UPGRADE_CMD"; fi
+    else row /opt/gas differs "$OPT_REF; this checkout is $HEAD_REF: ./install.sh --toolchain, then $UPGRADE_CMD"; fi
   else row services -- "not installed"; fi
   echo
   set -e
@@ -141,6 +141,7 @@ if services_installed && [ "$want_toolchain" = 0 ]; then
   say "the protected services run on this desk, from /opt/gas ($OPT_REF): nothing to install"
   echo "  As the desk user, start a session at the door (stack/SETUP.md, \"Who the session is for\"):"
   echo "    /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project <your checkout> --interactive --door /run/gas-session/door.sock"
+  echo "  bash stack/platforms/halo/probe_service_accounts.sh checks the services, as smoke.sh does a toolchain."
   echo "  ./install.sh --check shows what runs. ./install.sh --toolchain installs the toolchain in your"
   echo "  home anyway: the first half of an upgrade to this checkout ($HEAD_REF), or a development setup."
   exit 0
