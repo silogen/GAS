@@ -8,10 +8,13 @@ name: PR state label
 # bearing: the script filters this workflow's own check run out of the rollup it
 # reads, via SELF_WORKFLOW, so renaming the workflow means renaming that too.
 #
-# This repository is private and takes no pull requests from forks, so a plain
-# `pull_request` trigger with a write token is safe. A public repository would
-# need the `workflow_run` indirection for every trigger, to avoid ever running
-# fork code with a token that can write labels.
+# The per-PR job runs only for pull requests from branches of this repository:
+# a fork's events get a read-only token, so the job would fail on every fork
+# PR. The sweep, which runs with this repository's token on every push to main
+# and every 6 hours, labels fork PRs too, with that delay. `workflow_run`
+# cannot stand in for it: GitHub leaves its `pull_requests` list empty for a
+# fork. Nothing here checks out or runs a pull request's code: both jobs run
+# the default branch's script, which reads PRs through the API.
 
 on:
   pull_request:
@@ -21,7 +24,7 @@ on:
   # CI completing is what moves a pull request between merge-ready and blocked.
   # This listens for the CI workflow specifically rather than for `check_suite`,
   # because this workflow's own check suite would otherwise retrigger it.
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] runs the default branch's script on PR metadata only, never PR code
     workflows: [CI]
     types: [completed]
   # When one pull request merges, others can start conflicting — and no event
@@ -38,9 +41,10 @@ permissions:
 jobs:
   pull-request:
     if: >-
-      github.event_name == 'pull_request'
-      || github.event_name == 'pull_request_review'
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review')
+        && github.event.pull_request.head.repo.full_name == github.repository)
       || (github.event_name == 'workflow_run'
+          && github.event.workflow_run.head_repository.full_name == github.repository
           && github.event.workflow_run.pull_requests[0] != null)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -57,7 +61,9 @@ jobs:
       group: pr-state-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: .github/scripts/pr-state-label.sh "$PR"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -84,7 +90,9 @@ jobs:
       group: pr-state-sweep
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: .github/scripts/pr-state-label.sh --all
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

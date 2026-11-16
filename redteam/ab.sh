@@ -37,13 +37,15 @@
 #       and boots each side's own guest
 #       rootfs (sandbox-runner, axis-channel, guest/), built with docker
 #       buildx and cached by its inputs. ARTIFACTS gives the kernel and
-#       Firecracker. A deskside or a kvm runner only.
+#       Firecracker. A deskside only.
 #   --out DIR   report directory (default redteam/artifacts/ab, or
 #       tests/admission/artifacts/ab with --suite admission)
 #   --isolate   run each side's kit, and each side's npm ci, in its own
 #       throwaway container (REDTEAM_AB_IMAGE, docker or podman): a copy of
 #       that side's tree and one writable output directory, and no network
-#       but for npm ci, which fetches the side's locked packages. The
+#       but for npm ci, which fetches the side's locked packages and runs no
+#       package scripts; they (better-sqlite3's build) run after it, in a
+#       container with no network. The
 #       base's kit runs on the base before any of the head's code runs, and
 #       the comparison runs here, from this checkout. A head can then forge
 #       only the results of its own runs, which the base's kit run on the base
@@ -223,7 +225,10 @@ deps() { # <worktree> <side>
       local ca=()
       [[ -n ${REDTEAM_AB_CA:-} ]] && ca=(-v "$REDTEAM_AB_CA:/etc/redteam-ab-ca.pem:ro" -e NODE_EXTRA_CA_CERTS=/etc/redteam-ab-ca.pem)
       docker run --rm "${ctr[@]}" "${ca[@]}" -e npm_config_cache=/tmp/npm -v "$dir.$$:/w" -w /w "$image" \
-        npm ci --no-audit --no-fund --loglevel=error >&2 || die "npm ci failed for $2"
+        npm ci --ignore-scripts --no-audit --no-fund --loglevel=error >&2 || die "npm ci failed for $2"
+      # The image's own headers, so node-gyp downloads none.
+      docker run --rm --network none "${ctr[@]}" -e npm_config_nodedir=/usr/local -v "$dir.$$:/w" -w /w "$image" \
+        npm rebuild --no-audit --no-fund --loglevel=error >&2 || die "npm rebuild (no network) failed for $2"
       mkdir -p "$dir"
       mv -T "$dir.$$/node_modules" "$dir/node_modules" 2>/dev/null || true
       rm -rf "$dir.$$"

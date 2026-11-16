@@ -142,11 +142,15 @@ document that repeats a probe id or whose `summary` does not count its probes.
 runs on `pull_request_target`, so the workflow, `ab.sh` and the comparators
 are the base branch's: a change cannot edit what judges it, and a change to
 them takes effect once it is merged. It runs `ab.sh --isolate`, which puts
-each kit run, and the head's `npm ci`, in its own throwaway container with no
-network, a copy of that side's tree and one writable output directory. The
-head's code cannot reach the comparator, the base's results or a cache a
+each kit run, and the head's `npm ci`, in its own throwaway container with a
+copy of that side's tree and one writable output directory. Only `npm ci`
+has the network, to fetch the locked packages, and it runs no package
+scripts; they run after it (`npm rebuild`) with no network, as the kits do.
+The head's code cannot reach the comparator, the base's results or a cache a
 later run uses. The `redteam` and `admission-rules` jobs in `ci.yml` run the
-same A/B as the change has it, for feedback.
+same A/B with the base's runner, for feedback, and `admission-rules` also
+runs the change's own `ab.sh --isolate`, which the gate meets only once the
+change is merged.
 
 What this does not catch: code the head runs inside a probe's process,
 under `stack/` or in a dependency its `package-lock.json` pins, that behaves
@@ -157,17 +161,19 @@ dependency changes does.
 Require `redteam-gate.yml` with a ruleset's "Require workflows to pass before
 merging", pinned to the default branch. A required status check matches by
 name, and a change can add a workflow of its own that reports any name. A live
-A/B runs the head's code on the kvm runner outside any container; see
-`redteam-live.yml`.
+A/B runs the head's code outside any container, so it runs on a deskside, by
+hand.
 
-Two tiers, as red-team suites for AI systems usually split them: what is
-deterministic and takes seconds runs on every change, what needs hardware or
-takes minutes runs by hand.
+Three tiers, as red-team suites for AI systems usually split them: what is
+deterministic and takes seconds runs on every change as a verdict, what needs
+KVM runs on every change for information, and an A/B of the live probes runs
+by hand.
 
 | Tier | What | Where |
 |---|---|---|
-| Every pull request | Hermetic probes, as an A/B against the base (`ab.sh --isolate`) | `redteam-gate.yml` (the verdict), and the `redteam` job in `ci.yml` (feedback). A breach the base already has does not fail an unrelated change. `workflow_dispatch` runs the absolute suite (`run.mjs`). |
-| By hand | Live probes on real AXIS and in the session microVM (`ab.sh --live`, which runs `run_halo.sh` on each side) | `redteam-live.yml`, `workflow_dispatch` from the default branch with a PR number, on a self-hosted runner labelled `kvm` with `AXIS_BIN` and `ARTIFACTS`; or `bash redteam/ab.sh --live <PR>` on a deskside. |
+| Every pull request | Hermetic probes, as an A/B against the base (`ab.sh --isolate`) | `redteam-gate.yml` (the verdict), and the `redteam` job in `ci.yml` (feedback). A breach the base already has does not fail an unrelated change. The nightly run and `workflow_dispatch` run the absolute suite (`run.mjs`). |
+| Every pull request, and nightly | Live probes on real AXIS and in the session microVM (`run_halo.sh`), the change's own suite against `known_gaps.json` | The `microvm` job in `ci.yml`, on a GitHub-hosted runner with KVM. It does not block the merge: GitHub calls nested virtualization unsupported, so it is on record before anything depends on it. |
+| By hand | The live probes as an A/B (`ab.sh --live`, which runs `run_halo.sh` on each side) | `bash redteam/ab.sh --live <PR>` on a deskside with `AXIS_BIN` and `ARTIFACTS`. |
 
 ### Writing a probe that survives an A/B
 

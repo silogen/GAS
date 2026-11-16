@@ -4,11 +4,15 @@
 
 name: CI
 
-# Hermetic tests only: everything here runs on a GitHub-hosted x86 Linux runner
-# with no GPU, no AXIS binary, no Lemonade server, no Splunk and no API keys.
-# The harnesses under tests/agent_harness_integrations/ and tests/lemonade_test/
-# need real hardware or real inference access, and the session-sandbox e2e
-# scripts need KVM, so they are deliberately out of scope.
+# Everything here runs on GitHub-hosted x86 Linux runners with no GPU, no
+# Lemonade server, no Splunk and no API keys. The harnesses under
+# tests/agent_harness_integrations/ and tests/lemonade_test/ need real hardware
+# or real inference access, so they are deliberately out of scope. The microvm
+# job uses the runner's KVM and AXIS's nightly build; it does not block a merge.
+#
+# Nightly, on the default branch: the absolute red team and admission corpus,
+# the microvm job, and a clean install from source. A failure opens one
+# tracking issue, or comments on the open one; a green night closes it.
 #
 # There is no `paths:` filter anywhere in this file on purpose. A workflow
 # skipped by a path filter leaves its required status check Pending forever and
@@ -18,6 +22,8 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * *"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -35,8 +41,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
@@ -56,25 +64,26 @@ jobs:
   # The hermetic red team (redteam/README.md): attacks run end to end, judged
   # by whether the harm happened. Fails on a breach and on a gap that is not in
   # redteam/known_gaps.json; a listed gap that is now contained is a warning.
-  # The live probes need AXIS and KVM on a deskside, so here they report
-  # `skipped`; redteam-live.yml runs them.
+  # The live probes need AXIS and KVM, so here they report `skipped`; the
+  # microvm job runs them.
   redteam:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       # Two commits: on a pull request or in the merge queue HEAD is a merge
       # and HEAD^1 is the base it is measured against.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: stack/package-lock.json
 
-      - name: A/B comparison and live-gate tests
-        run: node --test redteam/ab_compare.test.mjs redteam/live_gate.test.mjs redteam/pin_merge.test.mjs
+      - name: A/B comparison and merge-pin tests
+        run: node --test redteam/ab_compare.test.mjs redteam/pin_merge.test.mjs
 
       # Feedback only: a pull request can edit this file, so the verdict is
       # redteam-gate.yml's, which runs as the base has it. This runs the
@@ -95,14 +104,14 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: bash redteam/ab.sh --out redteam/artifacts/ab HEAD^1 HEAD
 
-      - if: github.event_name == 'workflow_dispatch'
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         run: npm ci
         working-directory: stack
       - name: Red team (hermetic)
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         run: node redteam/run.mjs
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: redteam-findings
@@ -119,10 +128,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
@@ -130,6 +140,12 @@ jobs:
 
       - name: Corpus comparison and vendored-file tests
         run: node --test tests/admission/corpus_compare.test.mjs tests/admission/vendored.test.mjs
+
+      # The A/B steps run the base's runner, and redteam-gate.yml would only
+      # meet a broken --isolate once it merged, then on every pull request.
+      # This runs this change's: the same commit on both sides, so exit 0.
+      - name: This change's ab.sh --isolate
+        run: bash redteam/ab.sh --isolate --suite admission --out "$RUNNER_TEMP/ab-isolate" HEAD HEAD
 
       # Feedback only: a pull request can edit this file, so the verdict is
       # redteam-gate.yml's, which runs as the base has it. This runs the
@@ -149,14 +165,14 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: bash redteam/ab.sh --suite admission --out tests/admission/artifacts/ab HEAD^1 HEAD
 
-      - if: github.event_name == 'workflow_dispatch'
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         run: npm ci
         working-directory: stack
       - name: Admission corpus
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         run: node tests/admission/run_corpus.mjs
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: admission-corpus
@@ -177,7 +193,9 @@ jobs:
       run:
         working-directory: stack/isolation_sandbox
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
       - run: cargo test --workspace --locked
@@ -187,8 +205,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install pytest
@@ -216,18 +236,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      # Both linters are version-pinned. An unpinned linter turns CI red on
+      # Every linter is version-pinned. An unpinned linter turns CI red on
       # someone else's release day, with no change on our side.
-      - run: pip install ruff==0.15.11
+      - run: pip install ruff==0.15.11 zizmor==1.32.0
       - name: Install shellcheck
+        env:
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
         run: |
-          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
-            | sudo tar -xJ --strip-components=1 -C /usr/local/bin shellcheck-v0.11.0/shellcheck
+          tarball="$RUNNER_TEMP/shellcheck.tar.xz"
+          curl -fsSL -o "$tarball" https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "$SHELLCHECK_SHA256  $tarball" | sha256sum -c -
+          sudo tar -xJf "$tarball" --strip-components=1 -C /usr/local/bin shellcheck-v0.11.0/shellcheck
           shellcheck --version
 
       # Scripts without a .sh extension are picked up by their shebang so new
@@ -246,6 +272,12 @@ jobs:
 
       - name: shellcheck (blocking)
         run: xargs -a shell-files.txt shellcheck --severity error --format gcc
+
+      # Workflows and dependabot.yml: actions pinned to a commit, no template
+      # expansion in a script, no credentials left in .git. The two deliberate
+      # triggers carry an ignore comment with their reason.
+      - name: zizmor (blocking)
+        run: zizmor --offline --format github .github/
 
       - name: Advisory report
         if: always()
@@ -268,10 +300,177 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - run: bash .github/scripts/windows-release-pin.sh "origin/${{ github.base_ref }}"
+          persist-credentials: false
+      - run: bash .github/scripts/windows-release-pin.sh "origin/$BASE_REF"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+
+  # The session microVM on the runner's KVM: its e2e, then the whole red team
+  # with the live probes (redteam/run_halo.sh), this change's suite against its
+  # known_gaps.json. GitHub calls nested virtualization unsupported, so this
+  # stays out of ci-gate until its record says it is reliable (#176 P0-1).
+  # The guest kernel takes about 11 minutes to build and is cached by what it
+  # is built from; a pull request's cache is its own, and a nightly run on the
+  # default branch fills the one every pull request reads.
+  microvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          echo "ARTIFACTS=$RUNNER_TEMP/artifacts" >>"$GITHUB_ENV"
+          echo "KERNEL=$RUNNER_TEMP/kernel" >>"$GITHUB_ENV"
+
+      - name: KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ]
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor;
+      # bubblewrap (the Firecracker jail) and AXIS need them.
+      - name: Unprivileged user namespaces, bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap gcc libc6-dev >/dev/null
+          bwrap --ro-bind / / true
+
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: AXIS (the nightly release of the pinned commit)
+        run: |
+          . stack/platforms/halo/versions.env
+          base="https://github.com/ROCm/axis/releases/download/nightly-$AXIS_REF"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -O "$base/axis-linux-x86_64.tar.gz" -O "$base/axis-linux-x86_64.tar.gz.sha256"
+          sha256sum -c axis-linux-x86_64.tar.gz.sha256
+          tar -xzf axis-linux-x86_64.tar.gz
+          axis-linux-x86_64/axis --version
+
+      - name: Firecracker
+        run: |
+          . stack/platforms/halo/versions.env
+          bash stack/isolation_sandbox/guest/fetch-firecracker.sh "$ARTIFACTS"
+
+      - name: Guest kernel cache key
+        id: kernel
+        run: |
+          key=$({ grep -E '^GUEST_KERNEL_' stack/platforms/halo/versions.env
+                  cat stack/isolation_sandbox/guest/build-kernel.sh stack/isolation_sandbox/guest/kernel-config.fragment; } \
+                | sha256sum | cut -c1-16)
+          echo "key=guest-kernel-$key" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kernel-cache
+        with:
+          path: ${{ runner.temp }}/kernel
+          key: ${{ steps.kernel.outputs.key }}
+      - name: Guest kernel with Landlock (build-kernel.sh)
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          . stack/platforms/halo/versions.env
+          SERIES="$GUEST_KERNEL_SERIES" KERNEL_TAG="$GUEST_KERNEL_TAG" FC_VERSION="$GUEST_KERNEL_FC_CONFIG" \
+            bash stack/isolation_sandbox/guest/build-kernel.sh "$KERNEL"
+      # Over the CI kernel fetch-firecracker.sh writes, which has no Landlock.
+      - run: cp "$KERNEL"/vmlinux "$KERNEL"/vmlinux.config "$KERNEL"/vmlinux.tag "$ARTIFACTS"/
+
+      - name: Rootfs (build-rootfs.sh)
+        run: AXIS_DIR="$RUNNER_TEMP/axis-linux-x86_64" bash stack/isolation_sandbox/guest/build-rootfs.sh "$ARTIFACTS"
+
+      - name: microVM e2e (e2e-firecracker.sh)
+        run: N=10 bash stack/isolation_sandbox/scripts/e2e-firecracker.sh
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: stack/package-lock.json
+      - run: npm ci
+        working-directory: stack
+
+      # run_halo.sh skips the microVM probes it cannot boot and still passes,
+      # so a skipped or errored probe fails the job here.
+      - name: Red team with the live probes (run_halo.sh)
+        run: |
+          AXIS_BIN="$RUNNER_TEMP/axis-linux-x86_64/axis" bash redteam/run_halo.sh
+          jq -r '.probes | group_by([.mode, .verdict])[] | "\(.[0].mode) \(.[0].verdict): \(length)"' redteam/artifacts/findings.json
+          jq -e '.summary.skipped == 0 and .summary.error == 0' redteam/artifacts/findings.json >/dev/null ||
+            { echo "::error::a live probe was skipped or errored"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: redteam-live-findings
+          path: redteam/artifacts/findings.json
+          if-no-files-found: ignore
+
+  # A clean install from source on a fresh runner, then the re-run an upgrade
+  # starts with, then --check. Nightly and by hand: it builds the toolchain,
+  # the router and the microVM, about an hour. Parts that need a model or a
+  # systemd --user session are skipped by install.sh with the reason.
+  install:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install.sh
+        run: |
+          start=$SECONDS
+          ./install.sh
+          echo "::notice::clean install: $(( (SECONDS - start) / 60 )) min"
+      - name: install.sh again
+        run: |
+          start=$SECONDS
+          ./install.sh
+          echo "::notice::re-run: $((SECONDS - start)) s"
+      - run: ./install.sh --check
+      # The installed services (install_service_accounts.sh) need a TPM for
+      # the ledger key; this records whether the runner has one.
+      - name: TPM on the runner
+        if: always()
+        run: ls -l /dev/tpm* 2>/dev/null || echo "no /dev/tpm*"
+
+  # Nightly only, and no repository code: one open issue tracks a failing
+  # night, a later failure comments on it, and the first green night closes it.
+  nightly-issue:
+    if: always() && github.event_name == 'schedule'
+    needs: [node, redteam, admission-rules, rust, python, lint, microvm, install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          title="Nightly CI fails on the default branch"
+          failed=$(jq -r 'to_entries | map(select(.value.result != "success" and .value.result != "skipped"))
+                          | map("`\(.key)` (\(.value.result))") | join(", ")' <<<"$NEEDS")
+          open=$(gh issue list --state open --author app/github-actions --search "in:title \"$title\"" \
+                   --json number,title -q "map(select(.title == \"$title\"))[0].number // empty")
+          if [[ -n $failed ]]; then
+            body="The nightly run at ${SHA:0:12} failed: $failed. $RUN_URL"
+            if [[ -n $open ]]; then gh issue comment "$open" --body "$body"
+            else gh issue create --title "$title" --body "$body"; fi
+          elif [[ -n $open ]]; then
+            gh issue close "$open" --comment "The nightly run at ${SHA:0:12} passed. $RUN_URL"
+          fi
 
   # The single required status check. Add THIS to the branch ruleset, not the
   # individual jobs above: a job that is skipped reports success to the
@@ -283,6 +482,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Fail if any upstream job did not succeed
-        run: |
-          echo '${{ toJSON(needs) }}' \
-            | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS"
