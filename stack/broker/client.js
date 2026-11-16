@@ -116,6 +116,7 @@ function refusedAdmit(args, { authorityStoreOk = false, crossLeaseState = false 
       auditRequired: auditRequired(env),
       policyWouldDeny: args?.policyWouldDeny === true || envFlag(env, "AXIS_ADMISSION_REFUSE"),
       guardUnavailable: args?.guardUnavailable === true,
+      workspaceNotSeeded: Boolean(args?.workspaceNotSeeded),
       requireApproval: args?.requireApproval === true || envFlag(env, "AXIS_ADMISSION_REQUIRE_APPROVAL"),
       crossLeaseState,
       policyDigest: args?.policyDigest ?? null,
@@ -224,6 +225,14 @@ export class BrokerRemote {
     return Array.isArray(r?.result) ? r.result : [];
   }
 
+  retireTurnCone(lease_id, keep = []) {
+    const r = this.#write("retireTurnCone", { lease_id, keep });
+    return {
+      revoked: Array.isArray(r?.result?.revoked) ? r.result.revoked : [],
+      kept: Array.isArray(r?.result?.kept) ? r.result.kept : [],
+    };
+  }
+
   commitPolicyProbe({ session, targets = [] } = {}) {
     return this.#write("commitPolicyProbe", { args: { session, targets } })?.result ?? { ok: false, reason: "store_unavailable" };
   }
@@ -250,9 +259,9 @@ export class BrokerRemote {
     return this.#write("freezePublishExport", { command_id, paths })?.result ?? { ok: false, reason: "store_unavailable" };
   }
 
-  campaignPublishExport(campaign_id) {
+  campaignPublishExport(campaign_id, repo = "") {
     return (
-      this.ledger.call("campaignPublishExport", { campaign_id })?.result ?? {
+      this.ledger.call("campaignPublishExport", { campaign_id, repo })?.result ?? {
         ok: false,
         reason: "store_unavailable",
         writer_lease_id: null,
@@ -334,8 +343,8 @@ export class RemoteLedger {
     return command_id ? this.call("grant.get", { command_id })?.result ?? null : null;
   }
 
-  campaignPublishExport(campaign_id) {
-    return this.brokerRemote.campaignPublishExport(campaign_id);
+  campaignPublishExport(campaign_id, repo = "") {
+    return this.brokerRemote.campaignPublishExport(campaign_id, repo);
   }
 
   latestTurnEnvelope(session, turn) {

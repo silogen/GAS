@@ -18,7 +18,7 @@ The unprivileged box shapes three choices, all baked into `platforms/halo/`:
 | Aspect | Configuration on Halo |
 |--------|-----------------------|
 | AXIS backend | **`platforms/halo/axis-policy-native.yaml`** — `axis_native` (Landlock + seccomp + netns block); no privileged lxc-exec needed |
-| Process limits | no writable cgroups → **userspace `ulimit -u`** cap (`AXIS_ULIMIT_NPROC`), sized above the live thread baseline |
+| Process limits | no writable cgroups → **userspace `ulimit -u`** cap (`AXIS_ULIMIT_NPROC`), sized above the live thread baseline; host AXIS only: in the session microVM the lease's call cgroup caps tasks |
 | Audit | **fail-closed** (`AUDIT_REQUIRED=1`) by default — a tool call is refused if the SQLite audit DB is unwritable, or once a write to it has failed (until the connector restarts) |
 | Toolchain | Go/Rust/AXIS built into `$HALO_TOOLS`, not committed |
 
@@ -46,6 +46,24 @@ RUN_CC=1 bash stack/platforms/halo/run.sh    # + best-effort Claude-Code-via-Lem
 
 `platforms/halo/setup.sh` is the Go/Rust/AXIS/npm part of `install.sh`, for
 a box that already has Node 22.
+
+**Point Claude Code at a gateway.** A model call needs the gateway's token
+whenever `GATEWAY_MODEL_AUTH=token`, which is the default under
+`GAS_PROFILE=production` and so for the installed services. Without it the
+call gets 401 and the ledger records `axis.model_auth_denied`; a placeholder
+such as `ANTHROPIC_API_KEY=dummy-local` is not the token. On the installed
+services every model call, with the token or without, gets 403
+`session_not_started` until the desk user starts the session at the door
+("Who the session is for", below). Send the token as `ANTHROPIC_AUTH_TOKEN`:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:13400        # GATEWAY_PORT, or the installer's --port
+export ANTHROPIC_AUTH_TOKEN="$(cat /etc/gas/mcp-token)"  # the installed services (group gas-users)
+# a gateway you run yourself: the GATEWAY_MCP_TOKEN you gave it, the file in
+# GATEWAY_MCP_TOKEN_FILE, or the token it prints at start when neither is set
+```
+
+The same token is the `/mcp` bearer token in the client's `mcp.json`.
 
 ## 2. Optional pieces
 
@@ -93,15 +111,15 @@ DefenseClaw client's live test
 (`gateway/tool_plane/test/defenseclaw_admission.test.js`) need a gateway with
 these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 `platforms/halo/start_defenseclaw.sh` writes them:
-- DefenseClaw 1.0.2 (`config_version: 8`), the release the corpus was
+- DefenseClaw 1.0.8 (`config_version: 8`), the release the corpus was
   recorded against;
 - the Claude Code connector (`claw.mode` and `guardrail.connector:
   claudecode`), whose hook route can block;
 - `guardrail.rule_pack: amd`, a custom pack pinned by digest: DefenseClaw's
   default pack plus `platforms/halo/defenseclaw/rules/amd.yaml`. The default
-  pack alone refuses 2 of the corpus's 16 should-refuse commands, since a
-  pattern match on a tool call only alerts in 1.x; the AMD pack's CEL rules
-  bring that to 10;
+  pack alone refuses 7 of the corpus's 16 should-refuse commands and holds
+  none of its 6 should-approve ones; with the AMD pack's rules it refuses all
+  16 and holds all 6;
 - `guardrail.mode: action`, `guardrail.hilt` at `HIGH` (so `git push --force`
   is held for approval), and `guardrail.detection_strategy: regex_only`, so
   nothing leaves the box;
@@ -111,8 +129,12 @@ these settings, named by `DEFENSECLAW_URL` and `DEFENSECLAW_TOKEN_FILE`;
 
 Check it with real AXIS: `GAS_POLICY_ENGINES=defenseclaw,amd bash scripts/admission_demo.sh`.
 
+On 1.0.8 the first call of each session takes about 0.6 s and later ones
+about 15 ms (Halo, November 2026).
+
 What to expect from it, measured with DefenseClaw 1.0.2's own normalizer,
-partition and scorer, and on one third-party benchmark (Halo, October 2026):
+partition and scorer, and on one third-party benchmark (Halo, October 2026;
+not rerun on 1.0.8):
 - Ordinary commands. Of DefenseClaw's validation and test partitions of nl2bash
   and tldr (7,744 and 7,741 commands), the pack here blocks or holds 5 and 1,
   DefenseClaw's default pack 4 and 1 (the 4 are `secretsdump.py`, a
@@ -209,6 +231,7 @@ refuses it. To install, after `npm ci`, the microVM build and the ledger key:
 ```bash
 sudo NODE="$(command -v node)" bash platforms/halo/install_service_accounts.sh \
   --desk-user "$USER" --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+  --harness host \
   --env AXIS_SELECTOR_MODEL=<the selector model> \
   [--github-app-id <id> --github-app-installation <id> --github-app-key <pem> --catalog <json>] \
   [--mcp-servers <servers.json>] \
@@ -222,7 +245,51 @@ would write and refuses, changing nothing, with what that check names:
 DefenseClaw (not `--no-defenseclaw`) and the selector model above among them.
 `--profile dev` installs the gateway with the development
 defaults instead, for a test install. A service that does not get ready fails
-the install, after its status and log.
+the install, after its status and log; the others are still started, and the
+install ends with every unit's state.
+
+**Upgrade an installed desk.** The installer says whether it installs fresh
+or upgrades, and prints its plan before it changes anything. An upgrade takes
+every value it is not given from the install (the desk user, the ledger key
+and the witness, the ports, the profile, DefenseClaw, the approvers, the
+GitHub App, the catalog, the server list) and keeps every setting in
+`/etc/gas/gateway.env` that the installer does not write itself: earlier
+`--env` lines and lines added by hand, such as `FRONTIER_*`. From the
+checkout you trust, at the new commit:
+
+```bash
+git pull
+./install.sh                                         # the toolchain; it says "upgrade" and leaves the services alone
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade --dry-run   # the plan only
+sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade
+bash stack/platforms/halo/probe_service_accounts.sh  # as the desk user
+```
+
+The plan names the commit `/opt/gas` moves from and to, where each value came
+from (a flag, the install, or the default), the settings kept, set or dropped
+(by name, not value), any of the installer's own settings whose value
+changes, and the services restarted. Add `--env KEY=VALUE` to change a
+setting and `--unset KEY` to drop one; the old file stays as
+`/etc/gas/gateway.env.previous`. `--upgrade` refuses a desk with nothing
+installed, and `--fresh` one with an install. `./install.sh --check` lists the
+services and the commit `/opt/gas` was built from.
+
+The operator running the upgrade need not be the desk user. Without
+`--microvm` or `--defenseclaw`, the installer takes the microVM artifacts and
+DefenseClaw from the desk user's `~/halo-toolchain`, then the operator's, and
+then the copies `/opt/gas` already has; the plan's `microVM` and `DefenseClaw`
+lines name the one it took. Run `install_microvm.sh` first if the new commit
+needs new microVM artifacts.
+
+`--harness` says where the harness runs. Its default, `vm`, has the session
+microVM start the harness, and the installed services cannot run that yet:
+the sandbox helper, as `gas-sandbox`, cannot reach the gateway's channel
+socket, and in that mode the gateway binds no TCP port. So the installer
+refuses it, and `--harness host` is the mode to install: Claude Code runs on
+the desk as `--desk-user`, its tool calls in the session microVM
+(`HARNESS_IN_VM=0`). A re-run keeps `host`. Whatever `--profile`, the
+installer asks the gateway's own start-up check about the harness settings
+first, and `--env` cannot set `HARNESS_IN_VM` or `HARNESS_ARGV`.
 
 The header of `install_service_accounts.sh` lists the accounts, paths and units.
 Each socket a service serves has a group of its own, holding that service and
@@ -257,6 +324,39 @@ session that uses it:
 The sign-in socket, `/run/gas-cred/signin.sock`, is open to group
 `gas-signin` (`gas-cred` and the desk user), and the proxy reads who signs in
 from the kernel, as the session door does.
+
+**An outside fetch server, trusted per site.** `trusted` is one flag per
+server, and a tainted session may call only trusted servers. A contained
+stdio server reaches only the `hosts` its entry names, through AXIS's proxy,
+so trust per site is two entries of the same server: one trusted, whose
+hosts are the documentation sites you trust, and one not, for the rest.
+After an untrusted page the agent can still read the documentation; it can
+no longer reach the other sites.
+
+```json
+[
+  {
+    "name": "docs",
+    "command": "/opt/mcp/fetch/bin/mcp-server-fetch",
+    "read": ["/opt/mcp/fetch"],
+    "hosts": ["docs.python.org:443", "developer.mozilla.org:443", "nodejs.org:443", "rocm.docs.amd.com:443"],
+    "trusted": true
+  },
+  {
+    "name": "web",
+    "command": "/opt/mcp/fetch/bin/mcp-server-fetch",
+    "read": ["/opt/mcp/fetch"],
+    "hosts": ["pypi.org:443", "github.com:443"]
+  }
+]
+```
+
+Trust here is by site, not by path, and a trusted server's answers are
+passed on as it sent them. The gateway's own `web_fetch` (the catalog's
+`web` items) trusts by path prefix and checks that what reaches the model is
+the page it fetched; prefer it for documentation, and keep a fetch server for
+what it does not cover. Outside production, a trusted entry with
+`"contain": false` can read any site; the gateway says so when it starts it.
 `--promote` uses `platforms/halo/promote_ledger.sh` (freeze §8.6), and so does
 an install over one whose gateway still had the ledger: the ledger goes to
 the broker, the wallet and state tree to the gateway, and the old path is left
@@ -293,6 +393,54 @@ resume one of the roots it named:
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --door /run/gas-session/door.sock
 /opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --resume <root> --door /run/gas-session/door.sock
 ```
+
+**Your checkout in and out of the session.** `--project` brings a checkout
+into new work before its first turn, and `--interactive` then keeps writing
+the agent's edits into it while you are attached, so your editor and
+`git status` show each one:
+
+```bash
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs start --new-work --project ~/src/myproject --interactive --door /run/gas-session/door.sock
+# or, beside a session you started without --interactive:
+/opt/gas/bin/node /opt/gas/stack/scripts/session_door.mjs project watch --project ~/src/myproject --door /run/gas-session/door.sock
+```
+
+The door's client does the reading and writing, as you: the gateway's account
+never opens your checkout, and you never open its state tree. The checkout
+goes in, `.git` included, less what git ignores (the client asks git, as you,
+in the checkout and in each repository nested in it) and names that commonly
+hold credentials whatever git says (`.env` and `.env.*` but templates such as
+`.env.example`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.pgpass`,
+private keys, `.ssh/`, `.aws/`, `.gnupg/`). Of `.git/config` only its `[core]`
+and `[extensions]` sections go; `.git/FETCH_HEAD` stays. Links, special files
+and top-level `inbox/`, `tmp/` and `.axis-tmp/` stay behind too. `start`
+lists everything it left out. A file the deny-list leaves out that git
+tracks shows as deleted to git inside the work. What comes back is what the
+agent changed in the work's latest turn, filtered as the sandbox's export
+filters it: nothing under `.git` (commit or push the agent's changes
+yourself, or through the governed publish), no editor or agent configs
+(`.vscode`, `.cursor`, `.claude`, ...), no `.envrc` or `.mcp.json`. Nor is
+anything written under the directory `core.hooksPath` names, into a hook
+manager's files (`.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`), or
+over a git config file your config includes from the checkout: the watcher
+reports those as conflicts. A new file git ignores, or with a credentials
+name, stays in the work. Each name is judged as your filesystem may resolve
+it (case, trailing dots and spaces, NTFS streams and short names, the code
+points HFS+ ignores), and nothing is written into `.git` or the hooks
+directory by any name, checked by device and inode. Each file is written
+beside its target and renamed over it, so open editors and file watchers keep
+working. A file you changed since the last pull is never overwritten or
+deleted, even while the pull runs (it is checked again just before it is
+replaced), and a file only you have is never touched: the watcher reports it
+(`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
+without it a pull first syncs the turn's lease back from the sandbox, at most
+every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). Resumed work keeps its
+own files: `--project` with `--resume` only brings edits out, into the
+checkout that started the work. `axis.project_in` and `axis.project_out` record
+each transfer (counts and a digest, never content); after each pull that
+changed something or found a new conflict, the client reports what landed,
+recorded as `axis.project_landed` (counts and digests, marked as the client's
+report).
 
 Work is its owner's: a root minted for an account the kernel named, and every
 lease under it, is resumed, completed or minted under only by a session acting

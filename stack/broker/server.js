@@ -189,6 +189,7 @@ export async function startBroker({
         trace: args.trace && typeof args.trace === "object" ? { trace_id: args.trace.trace_id ?? null } : null,
         policyWouldDeny: args.policyWouldDeny === true,
         guardUnavailable: args.guardUnavailable === true,
+        workspaceNotSeeded: str(args.workspaceNotSeeded),
         requireApproval: args.requireApproval === true,
         policyDigest: str(args.policyDigest),
         approver: str(args.approver),
@@ -244,6 +245,10 @@ export async function startBroker({
       };
     },
     retireLeaseCone: ({ lease_id }) => ({ ok: true, result: writers.retireLeaseCone(sink, str(lease_id)) }),
+    retireTurnCone: ({ lease_id, keep }) => ({
+      ok: true,
+      result: writers.retireTurnCone(sink, str(lease_id), Array.isArray(keep) ? keep.map(str).filter(Boolean) : []),
+    }),
     // The start gate's probe receipts; the policies are this process's own.
     commitPolicyProbe: ({ args = {} }) => ({
       ok: true,
@@ -265,9 +270,9 @@ export async function startBroker({
       ok: true,
       result: writers.freezePublishExport(sink, str(command_id), paths),
     }),
-    campaignPublishExport: ({ campaign_id }) => ({
+    campaignPublishExport: ({ campaign_id, repo }) => ({
       ok: true,
-      result: writers.campaignPublishExport(sink, str(campaign_id)),
+      result: writers.campaignPublishExport(sink, str(campaign_id), str(repo)),
     }),
     commitPublishGrant: ({ grant }) => {
       // A grant is minted for an admitted run of the publish lease.

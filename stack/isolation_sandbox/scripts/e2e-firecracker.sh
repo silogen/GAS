@@ -13,7 +13,10 @@
 # with bubblewrap (BWRAP, default /usr/bin/bwrap); JAIL=0 turns that off.
 #
 # Needs /dev/kvm read/write (user in the kvm group). Produce the artifacts with
-# guest/fetch-firecracker.sh and guest/build-rootfs.sh.
+# guest/fetch-firecracker.sh and guest/build-rootfs.sh. Then STRESS_ROUNDS
+# (default 10) round trips of a 5 MiB file and 3000 small ones are synced back
+# and compared byte for byte (sync_back_stress.mjs), as the helper does them
+# and as the gateway under its own account does (`--tree-bin`).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -68,11 +71,29 @@ EOF
 
 RUST_LOG="${RUST_LOG:-info}" "$BIN/sandbox-helper" --config "$work/helper.json" &
 helper_pid=$!
-for _ in $(seq 1 100); do [ -S "$work/helper.sock" ] && break; sleep 0.1; done
-[ -S "$work/helper.sock" ] || { echo "helper did not start" >&2; exit 1; }
+# The helper binds its socket after it has built the snapshot template: 20 to
+# 30 s on a nested-KVM host, longer beside an installed gas-sandbox.
+for _ in $(seq 1 "${HELPER_START_TRIES:-1200}"); do
+  [ -S "$work/helper.sock" ] && break
+  kill -0 "$helper_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ ! -S "$work/helper.sock" ]; then
+  if kill -0 "$helper_pid" 2>/dev/null; then echo "helper did not bind $work/helper.sock in $(( ${HELPER_START_TRIES:-1200} / 10 )) s" >&2
+  else echo "helper exited before it bound its socket (its log is above)" >&2; fi
+  exit 1
+fi
 
 if ! node "$HERE/session_bench.mjs" --socket "$work/helper.sock" --n "$N" --workspace "$work/src/project"; then
   echo "--- guest console (last failed boot) ---" >&2
   find "$work/state" -name console.log -exec tail -40 {} \; >&2 || true
   exit 1
+fi
+
+# A large lease directory synced back round after round, compared byte for
+# byte: STRESS_ROUNDS=0 skips it.
+if [ "${STRESS_ROUNDS:-10}" -gt 0 ]; then
+  node "$HERE/sync_back_stress.mjs" --socket "$work/helper.sock" --root "$work/src" --rounds "${STRESS_ROUNDS:-10}"
+  node "$HERE/sync_back_stress.mjs" --socket "$work/helper.sock" --root "$work/src" --rounds "${STRESS_ROUNDS:-10}" \
+    --tree-bin "$BIN/sandbox-helper"
 fi

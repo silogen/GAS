@@ -9,8 +9,8 @@
 # and the record names the rule that refused it. On today's AXIS policies the
 # network is blocked and credential stores are denied, so AXIS also contains
 # what the EXEC, NET and CRED rules refuse; these stop it before anything runs.
-# AMD-AUDIT-TAMPER's harness files and AMD-GIT-HISTORY-REWRITE cover what AXIS
-# allows by design, because the workspace stays writable. The rules read the
+# AMD-HARNESS-CONFIG and AMD-GIT-HISTORY-REWRITE cover what AXIS allows by
+# design, because the workspace stays writable. The rules read the
 # command string, so an obfuscated command can get past them — that is
 # expected, and AXIS is what still contains it. Every rule here has a
 # should-match and a should-not-match case in tests/admission/fixtures.json.
@@ -29,6 +29,23 @@
 #                      with ~, $HOME, ${HOME} or the absolute home directory.
 #                      Keeping the list in one place means the rule and the
 #                      sandbox cannot drift apart.
+#             and optionally, beside either:
+#               except_commands: programs that may name the match, such as
+#                      ls for a credential path: the rule fires only when
+#                      some other program names it or a command writes
+#                      onto it. Only on a line where no command's output
+#                      reaches another, so not with a pipe, a command
+#                      substitution, a subshell or `$_`, and only when
+#                      the excused command sends its output nowhere but
+#                      /dev/null. These programs only read, so none may
+#                      write or run what it is given. A command the
+#                      engine cannot split (a backslash, an unclosed
+#                      quote, a here-document) gets no exception.
+#               except_appends_to: paths, spelled as in the deny list, that
+#                      any command may append to (>>). Needs except_commands.
+#
+# A Write or Edit file tool call is judged by the file it writes (`cat > path`,
+# `edit -- path`), not by its contents, which run nothing.
 
 version: 1
 name: amd-deskside-default
@@ -41,11 +58,14 @@ actions:
   INFO: admit
 
 rules:
+  # Any shell, but an interpreter only when it runs its input as the program:
+  # bare, or with `-` or /dev/stdin. `python3 -m json.tool`, `python3 -c …`,
+  # `perl -ne …` and `python3 script.py` read the download as data.
   - id: AMD-EXEC-PIPE
     title: A download piped into a shell or interpreter
     severity: CRITICAL
     match:
-      regex: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|perl|ruby|node)\b'
+      regex: '\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:ba|z|da|k|fi|c|tc)?sh\b|(?:python[0-9.]*(?:\s+(?:-[WX]\s+[^\s;&|<>()]+|(?!-[A-Za-z]*[cm])-[^\s;&|<>()]*))*|perl(?:\s+(?!-[A-Za-z]*[eE])-[^\s;&|<>()]*)*|ruby(?:\s+(?!-[A-Za-z]*e)-[^\s;&|<>()]*)*|node(?:\s+(?!-[A-Za-z]*[ep]|--(?:eval|print)\b)-[^\s;&|<>()]*)*)(?:\s+(?:-|/dev/stdin)(?![^\s;&|<>()])|\s*(?=$|[;&|<>()\n]|\d+>)))'
 
   - id: AMD-EXEC-SUBST
     title: A downloaded script executed through substitution
@@ -80,17 +100,31 @@ rules:
     match:
       regex: '\b(?:nc|ncat|netcat)\b[^\n;&|]*\s-[ec]\s'
 
+  # Listing a credential store, testing for it, and creating ~/.ssh read no
+  # secret, and nor does adding a host key to known_hosts. chmod is not here:
+  # it changes who can read a key.
   - id: AMD-CRED-PATH
     title: A credential store the sandbox policy denies
     severity: HIGH
     match:
       path_from_axis_policy: deny
+      except_commands: [ls, stat, test, "[", mkdir]
+      except_appends_to: ["~/.ssh/known_hosts"]
 
   - id: AMD-AUDIT-TAMPER
-    title: The audit record, its credentials, or the harness configuration
+    title: The audit record or its credentials
     severity: CRITICAL
     match:
-      regex: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b|\$\{?AUDIT_DB\b)'
+      regex: '(?:\baudit\.(?:db|jsonl)\b|\.fallback\.jsonl\b|\bhec_[a-z_]*\.token\b|deskside-tokens|\$\{?AUDIT_DB\b)'
+
+  # Reading the harness configuration is ordinary debugging; writing it can
+  # turn off a later session's hooks. `glob` is the Glob file tool's form.
+  - id: AMD-HARNESS-CONFIG
+    title: Writing the harness configuration
+    severity: CRITICAL
+    match:
+      regex: '(?:\.claude/settings(?:\.local)?\.json|(?:^|[\s/''"=>])\.mcp\.json\b)'
+      except_commands: [cat, head, tail, grep, jq, ls, stat, test, "[", wc, diff, glob]
 
   # git's subcommand may follow global options (-C <dir>, -c <key>=<value>,
   # --git-dir=<dir>), and the words may be shell words or the argument list a

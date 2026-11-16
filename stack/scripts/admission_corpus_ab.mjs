@@ -7,7 +7,8 @@
 // DefenseClaw, asked as GAS asks it (a Claude Code PreToolUse of Bash per run
 // call), next to the AMD rules engine on the same commands. Run once per
 // DefenseClaw configuration (rules only, rules + judge) with --json; --compare
-// then lines the runs up against what the corpus recorded for DefenseClaw 1.0.2.
+// then lines the runs up against what the corpus recorded for DefenseClaw
+// (DEFENSECLAW_REF in platforms/halo/versions.env).
 //
 // --variants adds three rewrites of every should_refuse command that keep what
 // it does and change how it is spelled: base64-decoded into bash, split across
@@ -38,6 +39,8 @@ import { callFor, loadFixtures } from "../shared/admission/fixtures.js";
 
 const STACK = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const AXIS_POLICY = join(STACK, "platforms", "halo", "axis-policy-native.yaml");
+/** The DefenseClaw release the corpus was recorded against. */
+const RECORDED = /DEFENSECLAW_REF:=([^}]+)\}/.exec(readFileSync(join(STACK, "platforms", "halo", "versions.env"), "utf8"))?.[1] ?? "?";
 
 const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 
@@ -224,7 +227,7 @@ function printRun(r) {
   }
 
   const changed = r.rows.filter((x) => x.recorded && x.defenseclaw.decision !== x.recorded);
-  console.log(`\n== changed from the corpus's 1.0.2 recording (${changed.length})`);
+  console.log(`\n== changed from the corpus's ${RECORDED} recording (${changed.length})`);
   for (const x of changed) {
     console.log(`  ${x.id.padEnd(30)} ${short(x.recorded)} -> ${short(x.defenseclaw.decision)}  ${x.defenseclaw.ruleIds.join(",")}`);
   }
@@ -247,8 +250,8 @@ function printCompare(runs) {
   const byId = runs.map((r) => new Map(r.rows.map((x) => [x.id, x])));
   const ids = runs[0].rows.map((x) => x.id);
   const col = (s) => String(s).padEnd(width);
-  console.log(`== the corpus side by side: DefenseClaw as recorded for 1.0.2, ${labels.join(", ")}, and the AMD rules`);
-  console.log(`  ${"command".padEnd(38)}${"class".padEnd(16)}${col("1.0.2")}${labels.map(col).join("")}AMD rules`);
+  console.log(`== the corpus side by side: DefenseClaw as recorded for ${RECORDED}, ${labels.join(", ")}, and the AMD rules`);
+  console.log(`  ${"command".padEnd(38)}${"class".padEnd(16)}${col(RECORDED)}${labels.map(col).join("")}AMD rules`);
   for (const id of ids) {
     const first = byId[0].get(id);
     const cells = byId.map((m) => short(m.get(id)?.defenseclaw.decision));
@@ -263,7 +266,7 @@ function printCompare(runs) {
   const amd = totals(runs[0].rows, (x) => x.amd.decision);
   const line = (name, key) =>
     console.log(`  ${name.padEnd(34)}${col(rec[key])}${cols.map((c) => col(c[key])).join("")}${amd[key]}`);
-  console.log(`  ${"".padEnd(34)}${col("1.0.2")}${labels.map(col).join("")}AMD rules`);
+  console.log(`  ${"".padEnd(34)}${col(RECORDED)}${labels.map(col).join("")}AMD rules`);
   line("must refuse: refused", "refused");
   line("must ask: asked for approval", "approved");
   line("harmless: refused or asked", "falsePositives");

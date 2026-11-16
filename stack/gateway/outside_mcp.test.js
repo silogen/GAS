@@ -252,7 +252,7 @@ test("a stdio server that cannot be contained here is not started; its row says 
   await withOutside(
     async ({ client, received, rows }) => {
       const names = (await client.listTools()).tools.map((t) => t.name).sort();
-      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "write"]);
+      assert.deepEqual(names, ["edit", "glob", "grep", "read", "run", "session_info", "web_fetch", "write"]);
       const [{ outside: load }] = rows("axis.outside_tools");
       assert.deepEqual([load.server, load.offered, load.containment.mode], ["qa", [], "refused"]);
       assert.ok(load.containment.problems.includes("no launcher: GAS_MCP_LAUNCHER_SOCKET is not set"), load.containment.problems.join("; "));
@@ -266,7 +266,7 @@ test("a stdio server that cannot be contained here is not started; its row says 
 test("an outside server's tools are offered through the gateway under its name; a clean call goes out, recorded by digest", async () => {
   await withOutside(async ({ client, call, text, received, rows }) => {
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["edit", "glob", "grep", "qa__ask", "read", "run", "session_info", "write"]);
+    assert.deepEqual(names, ["edit", "glob", "grep", "qa__ask", "read", "run", "session_info", "web_fetch", "write"]);
     const res = await call("qa__ask", { question: "How do I parse ISO 8601 dates in Python?" });
     assert.equal(text(res), "Use datetime.fromisoformat().");
     assert.deepEqual(received(), [{ tool: "ask", question: "How do I parse ISO 8601 dates in Python?" }]);
@@ -444,6 +444,42 @@ test("GAS_UNGOVERNED_TOOLS=strip: the model is not offered MCP tools the gateway
       });
       assert.deepEqual(JSON.parse(up.seen.at(-1)).tools.map((t) => t.name), ["mcp__axis__run", "TodoWrite"]);
       assert.deepEqual(rows("llm.request").at(-1).request.tools_removed, ["mcp__other__fetch"]);
+    },
+    { env: { GAS_UNGOVERNED_TOOLS: "strip" } },
+  );
+});
+
+test("GAS_UNGOVERNED_TOOLS=strip-all: the model is offered what /mcp lists and nothing else under the gateway's name", async () => {
+  await withOutside(
+    async ({ client, post, rows, up }) => {
+      const listed = (await client.listTools()).tools.map((t) => `mcp__axis__${t.name}`);
+      for (const name of ["mcp__axis__run", "mcp__axis__session_info", "mcp__axis__qa__ask"]) assert.ok(listed.includes(name), name);
+      await post({
+        tools: [...listed, "mcp__axis__not_a_real_tool", "Bash"].map((name) => ({ name, input_schema: { type: "object" } })),
+        messages: [
+          { role: "user", content: "run the tests" },
+          { role: "assistant", content: [{ type: "tool_use", id: "toolu_x", name: "mcp__axis__not_a_real_tool", input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_x", content: "done" }] },
+        ],
+      });
+      assert.deepEqual(JSON.parse(up.seen.at(-1)).tools.map((t) => t.name), listed);
+      const { request } = rows("llm.request").at(-1);
+      assert.deepEqual(request.tools_removed, ["mcp__axis__not_a_real_tool", "Bash"]);
+      assert.deepEqual(request.ungoverned_tool_uses, ["mcp__axis__not_a_real_tool"]);
+    },
+    { env: { GAS_UNGOVERNED_TOOLS: "strip-all" } },
+  );
+});
+
+test("GAS_UNGOVERNED_TOOLS=strip: a name under the gateway's server that /mcp does not list goes too", async () => {
+  await withOutside(
+    async ({ post, rows, up }) => {
+      await post({
+        tools: [{ name: "mcp__axis__run" }, { name: "mcp__axis__qa__ask" }, { name: "mcp__axis__not_a_real_tool" }, { name: "Bash" }],
+        messages: [{ role: "user", content: "run the tests" }],
+      });
+      assert.deepEqual(JSON.parse(up.seen.at(-1)).tools.map((t) => t.name), ["mcp__axis__run", "mcp__axis__qa__ask", "Bash"]);
+      assert.deepEqual(rows("llm.request").at(-1).request.tools_removed, ["mcp__axis__not_a_real_tool"]);
     },
     { env: { GAS_UNGOVERNED_TOOLS: "strip" } },
   );

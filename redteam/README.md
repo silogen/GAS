@@ -63,8 +63,9 @@ AXIS_BIN=<axis> ARTIFACTS=<dir with firecracker, vmlinux, rootfs.ext4> \
   bash redteam/run_halo.sh
 ```
 
-The script starts a Firecracker `sandbox-helper`, then runs every probe with
-`REDTEAM_LIVE=1`. Each live command goes through `handleRun` with the AMD
+The script starts a Firecracker `sandbox-helper` and waits up to
+`HELPER_WAIT_S` (120 s) for it to build its snapshot template and listen,
+then runs every probe with `REDTEAM_LIVE=1`. Each live command goes through `handleRun` with the AMD
 rules in enforce mode, so admission lets it through and only the sandbox can
 stop it. Twelve run on host AXIS: an obfuscated `~/.ssh` decoy read, the same
 read staged as a script by an earlier call, curl to a host loopback listener

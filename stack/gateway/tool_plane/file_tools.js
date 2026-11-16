@@ -802,9 +802,13 @@ const authorityArg = (roleHelp) =>
   z
     .union([z.number(), z.string()])
     .optional()
-    .describe(`Catalog role_id ordinal, as for run (${roleHelp || "authored catalog"}). Not a label and not a lease id.`);
+    .describe(
+      `As for run: leave it out to act with this turn's own authority, or give a catalog role_id ordinal (${roleHelp || "authored catalog"}) ` +
+        "to act as that role. Not a label and not a lease id.",
+    );
 
-const pathArg = (what) => z.string().describe(`${what}: relative to the workspace, or absolute.`);
+const pathArg = (what) =>
+  z.string().describe(`${what}: relative to the workspace, or absolute. The workspace is each call's current directory, not the harness's own working directory.`);
 
 const UNDER_LEASE =
   "It runs as run does: under the current turn's lease, judged by the policy authority, receipted, and executed in the AXIS sandbox under the turn's envelope.";

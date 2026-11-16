@@ -36,7 +36,10 @@
 //                         with either; a session that has its work answers 409
 //                         session_has_work, unless resume names that work.
 //   GET  /session         the session's state, and `you`: the uid the kernel
-//                         names for the caller and its account. Changes nothing.
+//                         names for the caller and its account. Once started,
+//                         only the uid that started it sees the state; any
+//                         other caller gets { started: true, you }. Changes
+//                         nothing.
 //   POST /session/terminal?rows=R&cols=C, Upgrade: gas-terminal
 //                         the session's harness's terminal, for the uid that
 //                         started the session: the gateway checks the attach
@@ -45,11 +48,28 @@
 //                         sandbox helper's attach_terminal carries: one answer
 //                         line, then terminal frames. Refused, and recorded,
 //                         before the switch.
+//   POST /session/project          the developer's checkout, as frames
+//                         (shared/project_tree.js), into the work-root's
+//                         directory before its first turn (gateway/project_door.js).
+//   GET  /session/project/manifest the work head's files that may leave it.
+//   POST /session/project/files    {"paths": [...]}: those files, as frames.
+//   POST /session/project/landed   what one pull did in the checkout, as the
+//                         client reports it (counts and digests), for the ledger.
+//                         The four, for the uid that started the session only;
+//                         a refusal is recorded (route "project").
 //
 // Both answers list `signin_required` [{ server, command }]: the outside MCP
 // servers ("auth": "person", gateway/outside_mcp.js) whose tools this session
 // does not offer, because its user has not signed in to them, and what they
 // run on the host to sign in.
+//
+// Both answers also carry `held` while the current turn is held for an
+// approver, or was approved and is still the current turn: { turn, envelope,
+// category, state (pending, approved, denied, expired, no_approver, stale,
+// epoch_changed, mint_failed), approval_id, since, decided_by, decided_at,
+// waiting (calls waiting for the decision), note (what the model is told) }.
+// So the session's user sees the hold without the model; holdLine words it
+// (scripts/session_door.mjs status | watch).
 //
 // The socket is 0600, or 0660 under GATEWAY_SESSION_DOOR_GID: the group is who
 // may reach the door; the kernel's uid is who they are.
@@ -70,9 +90,13 @@ import { LAYOUT, layoutMode } from "../shared/gas_layout.js";
 import { accountForUid } from "../shared/identity_utils.js";
 import { peercredHelper, readPeerCred } from "../shared/peercred.js";
 import { safeLeaseId } from "../shared/state_namespace.js";
+import { readFrames, writeFrames } from "../shared/project_tree.js";
 
 const MAX_BODY = 1024;
+const MAX_PATHS_BODY = 64 * 1024 * 1024;
+const MAX_RECEIPT_BODY = 4096;
 export const TERMINAL_UPGRADE = "gas-terminal";
+export const FRAMES_TYPE = "application/x-gas-frames";
 const STATUS_TEXT = { 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 409: "Conflict" };
 
 export const DOOR_REFUSALS = Object.freeze([
@@ -83,6 +107,28 @@ export const DOOR_REFUSALS = Object.freeze([
   "user_mismatch",
   "session_belongs_to_another_user",
 ]);
+
+/** A session's `held` in one line, for its user. */
+export function holdLine(held) {
+  if (!held) return "no turn is held for approval";
+  const what = `${held.envelope}${held.category ? ` (${held.category})` : ""}`;
+  const by = `${held.decided_by ? ` by ${held.decided_by}` : ""}${held.decided_at ? ` at ${held.decided_at}` : ""}`;
+  switch (held.state) {
+    case "pending": {
+      const n = held.waiting || 0;
+      const waiting = n ? `; ${n} call${n === 1 ? "" : "s"} waiting for the decision` : "";
+      return `turn ${held.turn} asks for ${what}: held for approval${held.since ? ` since ${held.since}` : ""}${waiting}`;
+    }
+    case "approved":
+      return `turn ${held.turn}: ${what} approved${by}`;
+    case "denied":
+      return `turn ${held.turn}: ${what} denied${by}: the turn stays ReadOnly`;
+    case "no_approver":
+      return `turn ${held.turn} asks for ${what}, which needs an approver, and no approver service is set: the turn stays ReadOnly`;
+    default:
+      return `turn ${held.turn}: ${what} not approved (${held.state})${by}: the turn stays ReadOnly`;
+  }
+}
 
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
@@ -163,6 +209,89 @@ export function openDoorTerminal(path, { rows, cols, timeoutMs = 120_000 } = {})
     });
     req.on("error", reject);
     req.end();
+  });
+}
+
+/** One request to a door's project route. `send(req)` writes the body and
+ *  ends it; `onResponse(res)` reads a 200 answer. Rejects with the door's
+ *  refusal as the error's code. */
+function projectRequest(path, { method, route, type = null, send = (req) => req.end(), onResponse, timeoutMs = 600_000 }) {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { socketPath: path, agent: false, method, path: route, headers: type ? { "content-type": type } : {} },
+      (res) => {
+        if (res.statusCode === 200) {
+          Promise.resolve(onResponse(res)).then(resolve, reject);
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          let body = null;
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            /* not JSON */
+          }
+          const code = body?.error ?? `HTTP ${res.statusCode}`;
+          reject(Object.assign(new Error(body?.detail ? `${code}: ${body.detail}` : code), { status: res.statusCode, code }));
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`the session door did not answer within ${timeoutMs} ms`)));
+    req.on("error", reject);
+    Promise.resolve(send(req)).catch((e) => req.destroy(e));
+  });
+}
+
+const jsonOf = async (res) => {
+  const chunks = [];
+  for await (const c of res) chunks.push(c);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+};
+
+/** Sends the files `rels` below `checkout` to the door's work-root, `content`
+ *  (rel -> Buffer) in place of those files' bytes. Resolves the gateway's
+ *  answer { lease_id, files, bytes, digest, skipped }. */
+export function sendProject(path, checkout, rels, { content = null } = {}) {
+  return projectRequest(path, {
+    method: "POST",
+    route: "/session/project",
+    type: FRAMES_TYPE,
+    send: async (req) => {
+      await writeFrames(req, checkout, rels, { content });
+      req.end();
+    },
+    onResponse: jsonOf,
+  });
+}
+
+/** The work head's files that may leave it: { root, lease_id, files }. */
+export function projectManifest(path) {
+  return projectRequest(path, { method: "GET", route: "/session/project/manifest", onResponse: jsonOf });
+}
+
+/** Fetches `paths` from the work head; each frame goes to `onFile` / `onGone` (readFrames). */
+export function fetchProjectFiles(path, paths, onFile, onGone) {
+  const body = JSON.stringify({ paths });
+  return projectRequest(path, {
+    method: "POST",
+    route: "/session/project/files",
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: (res) => readFrames(res, { onFile, onGone }),
+  });
+}
+
+/** Reports what one pull did in the checkout (project_door.js landed). */
+export function reportProjectLanded(path, receipt) {
+  const body = JSON.stringify(receipt);
+  return projectRequest(path, {
+    method: "POST",
+    route: "/session/project/landed",
+    type: "application/json",
+    send: (req) => req.end(body),
+    onResponse: jsonOf,
   });
 }
 
@@ -259,8 +388,12 @@ export function sessionDoorFromEnv(env = process.env) {
  *   // open() refuses with an error, or gives what runs the switched connection.
  *   terminal?: { open: (who: { peer: object, account: object, size: { rows: number, cols: number } }) =>
  *     Promise<{ ok: false, error: string }|{ ok: true, run: (socket: unknown, head: Buffer) => Promise<void> }> }|null,
+ *   // The developer's checkout (gateway/project_door.js), or null without one.
+ *   project?: ReturnType<typeof import("./project_door.js").createProjectDoor>|null,
  *   record?: (refused: object) => void, // a refused start or terminal, for the ledger
  *   signinRequired?: () => { server: string, command: string }[],
+ *   hold?: () => object|null, // the current turn's hold, for `held`
+ *   classification?: () => string|null, // a timed-out classification, for `classification`
  *   log?: (...args: unknown[]) => void,
  *   readPeer?: ((socket: unknown) => { uid: number, gid?: number, pid?: number }|null)|null,
  *   lookupAccount?: (uid: number) => { name: string }|null,
@@ -275,8 +408,11 @@ export function createSessionDoor({
   start,
   onBound = () => {},
   terminal = null,
+  project = null,
   record = () => {},
   signinRequired = () => [],
+  hold = () => null,
+  classification = () => null,
   log = () => {},
   readPeer = null,
   lookupAccount = accountForUid,
@@ -304,6 +440,8 @@ export function createSessionDoor({
 
   function sessionView() {
     const signin = signinRequired();
+    const held = hold();
+    const note = classification();
     return {
       session: identity.session,
       user: identity.user,
@@ -313,6 +451,8 @@ export function createSessionDoor({
       campaign_id: identity.lineageBound ? identity.lineage.campaign_id ?? null : null,
       ...(unbound && !identity.lineageBound ? { unbound } : {}),
       ...(signin.length ? { signin_required: signin } : {}),
+      ...(held ? { held } : {}),
+      ...(note ? { classification: note } : {}),
     };
   }
 
@@ -326,15 +466,86 @@ export function createSessionDoor({
     return null;
   }
 
-  async function readBody(req) {
+  async function readBody(req, max = MAX_BODY) {
     const chunks = [];
     let size = 0;
     for await (const c of req) {
       size += c.length;
-      if (size > MAX_BODY) return null;
+      if (size > max) return null;
       chunks.push(c);
     }
     return Buffer.concat(chunks).toString("utf8").trim();
+  }
+
+  const PROJECT_ROUTES = {
+    "/session/project": "POST",
+    "/session/project/manifest": "GET",
+    "/session/project/files": "POST",
+    "/session/project/landed": "POST",
+  };
+
+  async function handleProject(req, res, url, reply) {
+    const peer = peerOf(req.socket);
+    const account = peer && Number.isInteger(peer.uid) && peer.uid >= 0 ? lookupAccount(peer.uid) : null;
+    if (req.method !== PROJECT_ROUTES[url]) return reply(405, { error: "method_not_allowed" });
+    const why = refusalFor(peer, account) ?? (!startedBy ? "session_not_started" : !project ? "no_project" : null);
+    if (why) {
+      const r = { reason: why, route: "project", peer_uid: peer?.uid ?? null, peer_pid: peer?.pid ?? null, peer_user: account?.name ?? null };
+      log(`session door refused a project request from uid ${r.peer_uid ?? "?"} (pid ${r.peer_pid ?? "?"}): ${why}`);
+      try {
+        record(r);
+      } catch (e) {
+        log("session door record failed:", e.message || e);
+      }
+      req.resume();
+      return reply(403, { error: why });
+    }
+    const refused = (e) => {
+      if (!["no_work", "work_started", "work_not_empty", "bad_frames", "bad_receipt"].includes(e?.code)) throw e;
+      log(`session ${identity.session}: project ${url} refused: ${e.message}`);
+      req.resume();
+      return reply(["bad_frames", "bad_receipt"].includes(e.code) ? 400 : 409, { error: e.code, detail: e.message });
+    };
+    if (url === "/session/project/landed") {
+      const raw = await readBody(req, MAX_RECEIPT_BODY);
+      let receipt = null;
+      try {
+        receipt = JSON.parse(raw ?? "");
+      } catch {
+        /* refused below */
+      }
+      try {
+        return reply(200, project.landed(receipt));
+      } catch (e) {
+        return refused(e);
+      }
+    }
+    if (url === "/session/project") {
+      try {
+        return reply(200, await project.receive(req));
+      } catch (e) {
+        return refused(e);
+      }
+    }
+    if (url === "/session/project/manifest") {
+      try {
+        return reply(200, await project.manifest());
+      } catch (e) {
+        return refused(e);
+      }
+    }
+    const body = await readBody(req, MAX_PATHS_BODY);
+    let paths;
+    try {
+      paths = JSON.parse(body ?? "").paths;
+    } catch {
+      paths = null;
+    }
+    if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string")) return reply(400, { error: "bad_body" });
+    if (!project.workRoot()) return reply(409, { error: "no_work", detail: "the session has no work yet" });
+    res.writeHead(200, { "content-type": FRAMES_TYPE });
+    await project.send(paths, res);
+    res.end();
   }
 
   async function handle(req, res) {
@@ -344,6 +555,7 @@ export function createSessionDoor({
       res.end(text);
     };
     const url = (req.url || "").split("?")[0];
+    if (PROJECT_ROUTES[url]) return handleProject(req, res, url, reply);
     if (url !== "/session" && url !== "/session/start") return reply(404, { error: "not_found" });
     const body = await readBody(req);
     const peer = peerOf(req.socket);
@@ -351,7 +563,9 @@ export function createSessionDoor({
     if (url === "/session") {
       if (req.method !== "GET") return reply(405, { error: "method_not_allowed" });
       const you = { uid: peer?.uid ?? null, user: account?.name ?? null };
-      return reply(200, startedBy ? { started: true, ...sessionView(), you } : { started: false, session: identity.session, you });
+      if (!startedBy) return reply(200, { started: false, session: identity.session, you });
+      if (peer?.uid !== startedBy.uid) return reply(200, { started: true, you });
+      return reply(200, { started: true, ...sessionView(), you });
     }
     if (req.method !== "POST") return reply(405, { error: "method_not_allowed" });
     if (body === null) return reply(413, { error: "body_too_large" });

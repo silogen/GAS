@@ -399,7 +399,7 @@ while :; do sleep 0.05; done"#;
         let mut line = String::new();
         host.read_line(&mut line).await.unwrap();
         let request = serde_json::json!({
-            "operation": "start_harness", "version": 1, "request_id": "r1",
+            "operation": "start_harness", "version": RUNNER_PROTOCOL_VERSION, "request_id": "r1",
             "argv": ["/bin/sh", "-c", SCRIPT], "cwd": dir.to_str().unwrap(),
             "env": {"PATH": "/usr/bin:/bin"}, "tty": {"rows": 24, "cols": 80},
         });

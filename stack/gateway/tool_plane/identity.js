@@ -97,6 +97,10 @@ export class SessionIdentity {
     // Untrusted content the model has seen this session (the unified gateway's
     // ingress screen). null until a tool result taints the session.
     this.taint = null;
+    // The current turn when it asked for more than it acts with (the unified
+    // gateway's approval hold): { turn, envelope, category, state, since,
+    // approval_id }. null when the turn is not held.
+    this.held = null;
   }
 
   /** This session as one tool call sees it. The lineage is the call's own, so

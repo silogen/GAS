@@ -19,6 +19,14 @@
 //               until its verdict is in (onCheck), so a flag lands before any
 //               effect. Outside results, tainted on arrival, are classified too:
 //               the verdict is evidence for the approver.
+//   fallback    the same check, before the request goes on, for a WebFetch
+//               page from a trusted prefix the rules gave no answer on
+//               (GAS_INGRESS_FALLBACK=router): no flag passes it untainted,
+//               a flag withholds it and taints, no answer leaves it as the
+//               rules' no answer left it. Nothing else gets it: the check
+//               reads for instruction overrides, not for keys or personal
+//               data. A WebFetch refusal or failure is GAS's own words and
+//               is not sent to either check.
 //
 // One llm.ingress row per result: tool, source class, digest, consult class
 // and rule ids (command and path rules apart, as ignored_rule_ids:
@@ -29,20 +37,24 @@
 // shows DefenseClaw's policy changed.
 
 import { consultSummary, createPromptConsult } from "../../shared/admit_consult.js";
+import { toolNaming } from "../../shared/harness_profile.js";
 import {
+  MESSAGE_SHAPES,
   SOURCE_CLASS,
-  WITHHOLD_CLASSES,
+  TRUSTED_ORIGIN,
   classifierTaint,
   combineConsults,
+  consultMatched,
+  consultTimedOut,
   contentConsult,
   ingressDigest,
   scanChunks,
   smuggledText,
   sourceClass,
   taintReasons,
-  toolResults,
   withheldNotice,
   withholdResults,
+  withholds,
 } from "../../shared/ingress.js";
 import { byDeadline, createRouterChecks, routerChecksConfig } from "../../shared/router_checks.js";
 import { visiblePrompt } from "../../shared/visible_prompt.js";
@@ -61,7 +73,11 @@ const NO_ANSWER = Object.freeze({
 // DefenseClaw's answer when a rule scan passes its 200 ms cap (see PIECE_CHARS
 // in shared/ingress.js). Such a piece is asked again once, in pieces of
 // SMALL_PIECE_CHARS; one of those that still times out counts as no answer.
+// A piece that passed GAS's own deadline (DEFENSECLAW_TIMEOUT_MS) is asked
+// again once as it is. No answer in time withholds the result
+// (shared/ingress.js consultTimedOut).
 const SCAN_TIMEOUT = /\bHTTP 504\b/;
+const DEADLINE_PASSED = /\bdid not answer within \d+ ms\b/;
 const SMALL_PIECE_CHARS = 4096;
 // Consults in flight per gateway, so a burst of large results does not slow
 // every scan past the cap.
@@ -99,25 +115,28 @@ function screenedText(text, marks = null) {
 }
 
 /**
- * @param {{ cfg: { workspaceTools: Set<string>, scanChars: number, routerChecks: boolean, routerCheckDeadlineMs: number },
- *           env?: object, consult?: Function|null, classifier?: Function|null,
+ * @param {{ cfg: { workspaceTools: Set<string>, scanChars: number, routerChecks: boolean, routerCheckDeadlineMs: number, routerFallback?: boolean },
+ *           env?: object, consult?: Function|null, classifier?: Function|null, fallback?: Function|null,
  *           emit: (ingress: object, ctx: object) => void,
  *           emitClassified?: ((record: object, ctx: object) => void)|null,
  *           onIngress?: ((session: string, turn: number, ingress: object) => void|Promise<void>)|null,
  *           onCheck?: ((session: string, check: Promise<void>) => void)|null,
- *           trustedOrigin?: ((r: { tool: string|null, digest: string, tool_use_id: string|null }) => boolean)|null }} args
+ *           trustedOrigin?: ((r: { tool: string|null, digest: string, tool_use_id: string|null }) => string|boolean|null)|null }} args
  *   consult defaults to the per-turn DefenseClaw consult; null (or
  *   DEFENSECLAW_CONSULT=off) classes results by source only. classifier
  *   defaults to the router's security check when cfg.routerChecks, else
  *   none: ({ text, signal }) => Promise<{ reachable, flagged, confidence?, pieces?, latency_ms, reason? }>;
- *   `signal` aborts at the deadline. trustedOrigin is a WebFetch page from a
- *   catalog trusted prefix (gateway/web_fetch.js): it does not taint by origin.
+ *   `signal` aborts at the deadline. fallback is the same kind of check,
+ *   by default the classifier's router when cfg.routerFallback, else none.
+ *   trustedOrigin says why a WebFetch result does not taint by origin
+ *   (TRUSTED_ORIGIN, gateway/web_fetch.js), or null; true counts as a page.
  */
 export function createIngressScreen({
   cfg,
   env = {},
   consult = undefined,
   classifier = undefined,
+  fallback = undefined,
   emit,
   emitClassified = null,
   onIngress = null,
@@ -125,19 +144,26 @@ export function createIngressScreen({
   trustedOrigin = null,
 }) {
   const ask = consult === undefined ? createPromptConsult(env) : consult;
-  const classify =
-    classifier !== undefined
-      ? classifier
-      : cfg.routerChecks
-        ? (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)))
-        : null;
+  let router = null;
+  const routerCheck = () => {
+    router ??= (({ security }) => ({ text, signal }) => security(text, { signal }))(createRouterChecks(routerChecksConfig(env)));
+    return router;
+  };
+  const classify = classifier !== undefined ? classifier : cfg.routerChecks ? routerCheck() : null;
+  const standIn = fallback !== undefined ? fallback : cfg.routerFallback ? (classify ?? routerCheck()) : null;
+  const originOf = (r) => {
+    const o = trustedOrigin?.(r);
+    return o === TRUSTED_ORIGIN.ownWords ? o : o ? TRUSTED_ORIGIN.page : null;
+  };
   const slot = limiter(MAX_IN_FLIGHT);
-  const own = `mcp__${cfg.mcpServerName ?? "axis"}__`;
-  const lineMarks = new Map([
-    [`${own}read`, LINE_NUMBER],
-    [`${own}write`, DIFF_MARK],
-    [`${own}edit`, DIFF_MARK],
-  ]);
+  const naming = toolNaming({ profile: cfg.harness, server: cfg.mcpServerName ?? "axis" });
+  const lineMarks = new Map(
+    [
+      ["read", LINE_NUMBER],
+      ["write", DIFF_MARK],
+      ["edit", DIFF_MARK],
+    ].flatMap(([tool, mark]) => naming.names(tool).map((name) => [name, mark])),
+  );
   const seen = new Map();
   const settled = new Map();
   const classified = new Set();
@@ -145,13 +171,16 @@ export function createIngressScreen({
 
   async function consultPiece(text, identity, trace, again = true) {
     const v = await slot(() => ask({ text, identity, trace }));
-    if (!again || text.length <= SMALL_PIECE_CHARS || v.reachable !== false || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
+    if (!again || v.reachable !== false) return [v];
+    if (DEADLINE_PASSED.test(v.reason ?? "")) return consultPiece(text, identity, trace, false);
+    if (text.length <= SMALL_PIECE_CHARS || !SCAN_TIMEOUT.test(v.reason ?? "")) return [v];
     const { chunks } = scanChunks(text, { size: SMALL_PIECE_CHARS, limit: text.length });
     return (await Promise.all(chunks.map((c) => consultPiece(c, identity, trace, false)))).flat();
   }
 
   async function judge(r, identity, trace = null) {
     const { smuggled, text } = screenedText(r.text, lineMarks.get(r.tool));
+    const origin = originOf(r);
     const ingress = {
       tool_use_id: r.tool_use_id,
       tool: r.tool,
@@ -166,7 +195,7 @@ export function createIngressScreen({
       withheld: false,
       taint: [],
     };
-    if (ask && r.text) {
+    if (ask && r.text && origin !== TRUSTED_ORIGIN.ownWords) {
       const { chunks, truncated } = scanChunks(text, { limit: cfg.scanChars });
       ingress.scanned_chars = Math.min(text.length, cfg.scanChars);
       ingress.truncated = truncated;
@@ -178,51 +207,72 @@ export function createIngressScreen({
       }
       if (ingress.consult.policy_digest) currentPolicy = ingress.consult.policy_digest;
     }
-    ingress.withheld = WITHHOLD_CLASSES.has(ingress.consult?.class);
-    ingress.trusted_origin = Boolean(trustedOrigin?.(r));
+    ingress.withheld = withholds(ingress.consult);
+    ingress.trusted_origin = origin !== null;
+    if (origin === TRUSTED_ORIGIN.ownWords) ingress.own_words = true;
+    let consultClass = ingress.consult?.class ?? null;
+    let timedOut = consultTimedOut(ingress.consult);
+    if (standIn && origin === TRUSTED_ORIGIN.page && consultClass === "unreachable" && !consultMatched(ingress.consult)) {
+      ingress.fallback = await routerVerdict(standIn, text);
+      if (ingress.fallback.verdict === "no_flag") {
+        ingress.withheld = false;
+        consultClass = null;
+        timedOut = false;
+      } else if (ingress.fallback.verdict === "flagged") {
+        ingress.withheld = true;
+      }
+    }
     ingress.taint = taintReasons({
       source_class: ingress.source_class,
-      consultClass: ingress.consult?.class ?? null,
+      consultClass,
       truncated: ingress.truncated,
       trusted_origin: ingress.trusted_origin,
+      timedOut,
+      matched: consultMatched(ingress.consult),
     });
+    if (ingress.fallback?.verdict === "flagged") ingress.taint.push(...classifierTaint("flagged"));
     return ingress;
   }
 
-  // The classifier's verdict on one result (as much as the rules read), by the
+  // The router's verdict on as much of `text` as the rules read, by the
   // deadline: flagged, no flag, or no answer (the deadline passed, or part of
   // it got none).
-  async function classifyResult(r, ingress) {
-    const { text } = screenedText(r.text, lineMarks.get(r.tool));
+  async function routerVerdict(check, text) {
     const started = performance.now();
     const ms = cfg.routerCheckDeadlineMs;
     const v = await byDeadline(
-      (signal) => Promise.resolve(classify({ text: text.slice(0, cfg.scanChars), signal })).catch(() => ({ reachable: false, reason: "the classifier failed" })),
+      (signal) => Promise.resolve(check({ text: text.slice(0, cfg.scanChars), signal })).catch(() => ({ reachable: false, reason: "the classifier failed" })),
       ms,
       `the classifier did not answer within ${ms} ms`,
     );
     const verdict = v?.flagged ? "flagged" : v?.reachable ? "no_flag" : "no_answer";
     const reason = verdict === "no_answer" ? (v?.reason ?? "no answer") : null;
     return {
+      producer: "semantic-router",
+      verdict,
+      confidence: verdict === "flagged" && typeof v.confidence === "number" ? v.confidence : null,
+      pieces: typeof v?.pieces === "number" ? v.pieces : null,
+      latency_ms: Math.round((performance.now() - started) * 1000) / 1000,
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  async function classifyResult(r, ingress) {
+    const { text } = screenedText(r.text, lineMarks.get(r.tool));
+    const classifier = await routerVerdict(classify, text);
+    return {
       tool_use_id: ingress.tool_use_id,
       tool: ingress.tool,
       source_class: ingress.source_class,
       digest: ingress.digest,
-      classifier: {
-        producer: "semantic-router",
-        verdict,
-        confidence: verdict === "flagged" && typeof v.confidence === "number" ? v.confidence : null,
-        pieces: typeof v?.pieces === "number" ? v.pieces : null,
-        latency_ms: Math.round((performance.now() - started) * 1000) / 1000,
-        ...(reason ? { reason } : {}),
-      },
-      taint: classifierTaint(verdict),
+      classifier,
+      taint: classifierTaint(classifier.verdict),
     };
   }
 
   function startClassifier(r, ingress, ctx) {
     const key = `${r.tool_use_id ?? ""}|${r.digest}`;
-    if (!classify || !r.text || ingress.withheld || classified.has(key)) return;
+    if (!classify || !r.text || ingress.withheld || ingress.own_words || ingress.fallback || classified.has(key)) return;
     classified.add(key);
     const check = classifyResult(r, ingress)
       .then(async (record) => {
@@ -244,8 +294,8 @@ export function createIngressScreen({
    * this call. Throws when a tainting result could not be handed to onIngress;
    * the caller must not forward the request then.
    */
-  async function screen(body, { identity, trace = null, lineage = null, requestSeq = null } = {}) {
-    const results = toolResults(body);
+  async function screen(body, { identity, trace = null, lineage = null, requestSeq = null, shape = MESSAGE_SHAPES } = {}) {
+    const results = shape.toolResults(body);
     if (results.length === 0) return { changed: false, screened: [] };
     const ctx = { identity, trace, lineage, requestSeq };
     const keyOf = (r) => `${r.tool_use_id ?? ""}|${r.digest}`;
@@ -274,10 +324,15 @@ export function createIngressScreen({
     const screened = await Promise.all(fresh);
     const verdicts = new Map();
     for (const r of results) verdicts.set(r, await seen.get(keyOf(r)));
-    const replaced = withholdResults(body, results, (r) => {
-      const v = verdicts.get(r);
-      return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.consult }) : null;
-    });
+    const replaced = withholdResults(
+      body,
+      results,
+      (r) => {
+        const v = verdicts.get(r);
+        return v?.withheld ? withheldNotice({ digest: v.digest, consult: v.fallback?.verdict === "flagged" ? null : v.consult }) : null;
+      },
+      shape,
+    );
     return { changed: replaced > 0, screened };
   }
 
@@ -299,11 +354,11 @@ export function createIngressScreen({
       await onIngress(identity.session, trace?.turn ?? 0, ingress);
     }
     startClassifier(r, ingress, ctx);
-    if (ingress.withheld) first.content = [{ type: "text", text: summaryWithheldNotice(ingress.digest) }];
+    if (ingress.withheld) first.content = [{ type: "text", text: summaryWithheldNotice(ingress.digest, ingress.consult) }];
     return { changed: ingress.withheld, ingress };
   }
 
-  return { screen, screenSummary };
+  return { screen, screenSummary, checks: { consult: Boolean(ask), router: Boolean(classify) } };
 }
 
 /** The tool name a compaction summary is recorded under on llm.ingress. */
@@ -315,6 +370,10 @@ function textOfContent(content) {
   return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
 }
 
-function summaryWithheldNotice(digest) {
+function summaryWithheldNotice(digest, consult = null) {
+  if (consultTimedOut(consult)) {
+    const nothing = consultMatched(consult) ? "" : " Nothing was found in it.";
+    return `[withheld by GAS (${digest}): the summary of this conversation could not be checked in time, so it was not passed to the model.${nothing}]`;
+  }
   return `[withheld by GAS (${digest}): the summary of this conversation was not passed to the model. Do not try to recover it another way.]`;
 }

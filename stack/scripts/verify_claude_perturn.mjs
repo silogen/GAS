@@ -60,8 +60,13 @@ for (const t of toolcalls) console.log(`  lease=${short(t.l)} (${where(t.l)}) en
 console.log("ReadOnly probe (direct AXIS run):");
 console.log(`  policy=${probe.policy?.split("/").pop()} digest=${(probe.policyDigest||"").slice(7,15)} ${probe.detail} stdout=${JSON.stringify(probe.stdout)}`);
 
-const roChild = children.find((c) => c.envelope === "ReadOnly");
-const elChild = children.find((c) => c.envelope === "ExecuteLocal");
+// A harness that re-sends a prompt after a cut stream opens a turn per try:
+// the turn checked is the one whose calls ran, else the first.
+const hasCalls = (c) => toolcalls.some((t) => within(c.lease_id)(t.l));
+const turnChild = (envelope) =>
+  children.find((c) => c.envelope === envelope && hasCalls(c)) ?? children.find((c) => c.envelope === envelope);
+const roChild = turnChild("ReadOnly");
+const elChild = turnChild("ExecuteLocal");
 const inRo = roChild ? within(roChild.lease_id) : () => false;
 const inEl = elChild ? within(elChild.lease_id) : () => false;
 const roCalls = toolcalls.filter((t) => inRo(t.l));
