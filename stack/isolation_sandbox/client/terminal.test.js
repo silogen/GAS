@@ -19,6 +19,8 @@ import {
   detachKey,
   encodeFrame,
   keyFrames,
+  noticeLine,
+  plainText,
   refusedNotice,
   resizeFrame,
   terminalSize,
@@ -168,6 +170,20 @@ test("the window title names GAS while attached, and the old one comes back on l
   const odd = titleSequences("sbx\x07\x1b]52;c;eA==\x07");
   assert.equal(odd.attach, "\x1b[22;0t\x1b]0;GAS: sbx52ceA (Ctrl-] detaches)\x07");
   assert.equal(titleSequences("sbx-1a2b", "Ctrl-X").attach, "\x1b[22;0t\x1b]0;GAS: sbx-1a2b (Ctrl-X detaches)\x07", "the detach key in use");
+  assert.equal(title.plain, "\x1b]0;GAS: sbx-1a2b (Ctrl-] detaches)\x07", "no second push on the title stack");
+  assert.equal(title.note("turn 3 held for approval of WriteCapable"), "\x1b]0;GAS: sbx-1a2b: turn 3 held for approval of WriteCapable (Ctrl-] detaches)\x07");
+  // What the gateway words never ends the title early or starts a sequence of its own.
+  assert.equal(title.note("by bob\x07\x1b]52;c;eA==\x07"), "\x1b]0;GAS: sbx-1a2b: by bob ]52;c;eA== (Ctrl-] detaches)\x07");
+  assert.equal(title.note("x".repeat(500)).length, title.note("x".repeat(120)).length, "a title note is cut");
+});
+
+test("a notice from the client's caller is one row, with no control character", () => {
+  assert.equal(noticeLine("[session-door]", "kept yours: src/main.c (changed_in_checkout)", 200), "[session-door] kept yours: src/main.c (changed_in_checkout)");
+  assert.equal(noticeLine("[session-door]", "a\r\nb\x1b[2Jc\x9b", 200), "[session-door] a b [2Jc");
+  const cut = noticeLine("[session-door]", "y".repeat(200), 40);
+  assert.equal(cut.length, 39);
+  assert.match(cut, /…$/);
+  assert.equal(plainText(null), "");
 });
 
 test("the refused notice names the client it came through and fits on one row", () => {

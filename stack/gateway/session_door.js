@@ -143,6 +143,23 @@ export function holdLine(held) {
   }
 }
 
+/** What a terminal's title says of `held` while it waits for a decision; null otherwise. */
+export function holdTitle(held) {
+  if (held?.state !== "pending") return null;
+  const n = held.waiting || 0;
+  return `turn ${held.turn} held for approval of ${held.envelope}${n ? `, ${n} waiting` : ""}`;
+}
+
+/** One hold's decision, once: a new turn, approval or state is a new one. */
+export const holdKey = (held) => (held ? `${held.turn} ${held.approval_id ?? ""} ${held.state}` : null);
+
+/** A pull's conflicts in one line: the developer's files it did not overwrite, and where the rest is. */
+export function keptLine(conflicts, log) {
+  const first = conflicts.slice(0, 2).map((c) => `${c.path} (${c.reason})`);
+  const more = conflicts.length > 2 ? ` and ${conflicts.length - 2} more` : "";
+  return `kept yours: ${first.join(", ")}${more}, the agent's edit not written${log ? `; log ${log}` : ""}`;
+}
+
 /**
  * Asks a session door, as this process: POST /session/start (start: true, with
  * newWork for new work or resume for a lease to resume), GET /session/work

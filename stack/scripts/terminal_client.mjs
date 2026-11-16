@@ -13,9 +13,11 @@
 // start, once the developer has made input since the attach, is said in the
 // title and, once the harness's screen is still, on its bottom row: taken off
 // before the harness draws, put back once it is still again, until input.
-// Written at the cursor once, a repaint would draw over it.
+// Written at the cursor once, a repaint would draw over it. What the caller
+// has to say (a hold, a file kept) goes the same way, through the handle
+// runTerminal returns.
 
-import { detachKey, keyFrames, ModeTracker, refusedNotice, resizeFrame, terminalSize, titleSequences, userInput } from "../isolation_sandbox/client/terminal.js";
+import { detachKey, keyFrames, ModeTracker, noticeLine, refusedNotice, resizeFrame, terminalSize, titleSequences, userInput } from "../isolation_sandbox/client/terminal.js";
 
 // One notice for a burst of refusals (a hook, retried; a command's pipeline).
 const NOTICE_EVERY_MS = 2_000;
@@ -43,7 +45,9 @@ export function detachKeyOrExit(label) {
 /**
  * Runs the terminal `attached` names ({ socket, reader, sandboxId, pid,
  * frames }) until it ends, and exits: with the harness's exit code when it
- * ends, 0 on a detach, 1 when the terminal closes.
+ * ends, 0 on a detach, 1 when the terminal closes. Returns { notify(text),
+ * titleNote(text) }: a notice on the bottom row, as a refusal's, and what the
+ * title says until titleNote(null).
  */
 export function runTerminal(attached, { label = "[gas-terminal]", detach = detachKeyOrExit(label) } = {}) {
   const { socket, reader } = attached;
@@ -58,6 +62,9 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   let noticed = 0;
   let notice = null;
   let typed = false;
+  let titled = null;
+  let refusedTitle = false;
+  const titleNow = () => (titled ? title.note(titled) : refusedTitle ? title.refused : title.plain);
 
   process.stdout.write(title.attach);
   process.stderr.write(
@@ -80,12 +87,19 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
     if (!notice) return;
     notice.shown = true;
     drawn = true;
-    process.stdout.write(bottomRow(refusedNotice(label, sizeNow().cols)));
+    process.stdout.write(bottomRow(notice.line(sizeNow().cols)));
   };
   const eraseNotice = () => {
     if (!drawn) return;
     drawn = false;
     process.stdout.write(bottomRow(""));
+  };
+  // A new notice takes the place of one not yet taken off.
+  const raise = (line) => {
+    eraseNotice();
+    clearTimeout(notice?.timer);
+    notice = { line, since: Date.now(), timer: null, shown: false };
+    awaitStill();
   };
   const awaitStill = () => {
     if (!notice) return;
@@ -115,11 +129,11 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
         // npm root -g, dpkg -S, rg), nothing the developer did.
         refused += frame.count;
         if (!typed) continue;
-        process.stdout.write(title.refused);
+        refusedTitle = true;
+        process.stdout.write(titleNow());
         if (!notice && Date.now() - noticed >= NOTICE_EVERY_MS) {
           noticed = Date.now();
-          notice = { since: noticed, timer: null, shown: false };
-          awaitStill();
+          raise((cols) => refusedNotice(label, cols));
         }
       } else if (frame.kind === "exit") {
         code = frame.code;
@@ -181,4 +195,15 @@ export function runTerminal(attached, { label = "[gas-terminal]", detach = detac
   process.stdin.on("end", () => socket.end());
   process.stdout.on("resize", () => socket.write(resizeFrame(sizeNow())));
   for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => socket.destroy());
+
+  return {
+    notify(text) {
+      if (!done) raise((cols) => noticeLine(label, text, cols));
+    },
+    titleNote(text) {
+      if (done) return;
+      titled = text || null;
+      process.stdout.write(titleNow());
+    },
+  };
 }

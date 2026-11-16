@@ -634,7 +634,9 @@ beside its target and renamed over it, so open editors and file watchers keep
 working. A file you changed since the last pull is never overwritten or
 deleted, even while the pull runs (it is checked again just before it is
 replaced), and a file only you have is never touched: the watcher reports it
-(`kept yours`). Edits arrive after each command with `SANDBOX_SYNC=each`;
+(`kept yours`), and with `start --interactive` so does the bottom row of
+Claude Code's screen, once per file, beside the turn's hold as the door keeps
+it (also in the window title while it waits for a decision). Edits arrive after each command with `SANDBOX_SYNC=each`;
 without it a pull first syncs the turn's lease back from the sandbox, at most
 every `GAS_PROJECT_SYNC_MS` (3000; 0 turns that off). While the sandbox has
 files the host lacks, because that sync-back failed (`head_not_synced`) or the
