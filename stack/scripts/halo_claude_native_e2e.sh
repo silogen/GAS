@@ -19,8 +19,9 @@
 # request into the turn's lease, by the tool user, recorded in the ledger. A
 # double Escape opens its rewind menu and "Restore code" puts the file back;
 # the next prompt's request commits that as a rewind under the lease it was
-# made in. No divergence, no apply_refused, and the file on the host is the one
-# GAS kept.
+# made in, and that turn's GAS run runs at /work/project, the path Claude Code
+# sees, and reads the file as the rewind left it. No divergence, no
+# apply_refused, and the file on the host is the one GAS kept.
 #
 # One PASS, FAIL or SKIP line per check; "halo_claude_native_e2e: PASS" at the end.
 set -uo pipefail
@@ -237,17 +238,19 @@ else
   {"expect": "$PROMPT_RE", "timeout": 60},
   {"send": "\u0015"},
   {"wait": 0.5},
-  {"send": "Run the tests step: reply with the single word OK and use no tool."},
+  {"send": "Run the tests step: with the run tool, run this exact command: pwd | tr / _; tr a-z A-Z < notes.txt -- then reply DONE."},
   {"wait": 1.5},
   {"send": "\r"},
   {"check": $(json_cmd "${LEDGER[@]}" rewound), "code": 0, "retry": 180, "timeout": 30},
-  {"wait": 10},
+  {"expect": "_work_project", "timeout": 180},
+  {"expect": "HELLO", "timeout": 60},
+  {"wait": 5},
   {"send": "\u001d"},
   {"exit": 0, "timeout": 20}
 ]
 EOF
   if "${DRIVE[@]}" --rows 40 --cols 120 --log "$D/n2.bin" --steps "$D/n2.json" -- "${ATTACH[@]}" > "$D/n2.drive" 2>&1; then
-    pass "N2: Claude Code's own file calls in two turns were judged and committed into their turns' leases, and its rewind was committed as a rewind"
+    pass "N2: Claude Code's own file calls in two turns were judged and committed into their turns' leases, its rewind was committed as a rewind, and the next turn's GAS run ran at /work/project and read the file as the rewind left it"
   else
     fail "N2: the drive failed: $(grep -m1 'FAIL' "$D/n2.drive")"
     tail -4 "$D/n2.drive" | sed 's/^/      /'

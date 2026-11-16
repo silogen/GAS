@@ -392,6 +392,7 @@ export function sessionSandboxFromEnv(env, { sessionId, stateRoot, log, onReleas
         onRelease,
         onSyncFailed,
         onViewCopyBack,
+        stablePath: String(env.GAS_NATIVE_FILE_TOOLS ?? "").trim() === "staged",
         harnessInVm,
         harnessLaunch: harnessInVm ? harnessLaunchFromEnv(env, { token: harnessToken, modelAuth }) : null,
         authorizeHarness,
@@ -440,7 +441,10 @@ export class SessionSandboxExecutor {
    *   that does not redeem receipts with the broker. authorizeHarness(digest)
    *   asks the broker for the harness receipt ({ ok, reason, command_id }).
    *   onViewCopyBack gets what a call on the view's lease changed, copied
-   *   into the view (fillView).
+   *   into the view (fillView). stablePath runs every call with its lease at
+   *   /work/project, where the harness sees its view
+   *   (GAS_NATIVE_FILE_TOOLS=staged), so a path and a traceback name the
+   *   file the harness edits.
    */
   constructor({
     socketPath,
@@ -459,6 +463,7 @@ export class SessionSandboxExecutor {
     onRelease = () => {},
     onSyncFailed = () => {},
     onViewCopyBack = () => {},
+    stablePath = false,
     harnessInVm = false,
     harnessLaunch = null,
     authorizeHarness = null,
@@ -479,6 +484,7 @@ export class SessionSandboxExecutor {
     this.onRelease = onRelease;
     this.onSyncFailed = onSyncFailed;
     this.onViewCopyBack = onViewCopyBack;
+    this.stablePath = stablePath;
     this.harnessInVm = harnessInVm;
     this.harnessLaunch = harnessLaunch;
     this.authorizeHarness = authorizeHarness;
@@ -559,6 +565,7 @@ export class SessionSandboxExecutor {
         limits,
         timeoutMs,
         signal,
+        ...(this.stablePath ? { stablePath: true } : {}),
         ...(receipt?.command_id ? { receipt: receipt.command_id } : {}),
       });
     } catch (e) {

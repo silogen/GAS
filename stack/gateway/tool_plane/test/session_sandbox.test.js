@@ -37,6 +37,7 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
   let running = 0;
   calls.maxRunning = 0;
   calls.execLimits = [];
+  calls.execStable = [];
   calls.harnessSpecs = [];
   const create = async (opts) => {
     calls.push(["create", opts.workspaceSource, opts.emptyWorkspace]);
@@ -51,9 +52,10 @@ function fakeFactory({ failCreate, failExec, failSync, execDelayMs = 0, backend 
         calls.harnessSpecs.push(spec);
         return { pid: 9, uid: 10000, waited: Boolean(spec?.wait), exit_code: spec?.wait ? 0 : null, stdout: "", stderr: "" };
       },
-      exec: async ({ command, cwd, policy, limits }) => {
+      exec: async ({ command, cwd, policy, limits, stablePath }) => {
         calls.push(["exec", id, command, cwd, policy]);
         calls.execLimits.push(limits);
+        calls.execStable.push(stablePath);
         calls.maxRunning = Math.max(calls.maxRunning, ++running);
         try {
           if (execDelayMs) await new Promise((r) => setTimeout(r, execDelayMs));
@@ -220,6 +222,18 @@ test("fillView imports the lease, fills the view, and each call on that lease is
   await ex.stop();
   assert.equal(ex.viewLeaseId, null);
   await assert.rejects(ex.fillView("../x"), /needs a lease/);
+});
+
+test("under GAS_NATIVE_FILE_TOOLS=staged every call runs with its lease at /work/project, where the harness sees its view; off, at its own path", async () => {
+  const root = stateRoot();
+  for (const stablePath of [true, false]) {
+    const { ex, calls } = executor(root, { stablePath });
+    await ex.exec({ command: "pwd", workspace: ensureLeaseWorkspace(root, "L2"), lease: L2, env: {} });
+    assert.deepEqual(calls.execStable, [stablePath ? true : undefined], String(stablePath));
+  }
+  const fromEnv = (extra) => sessionSandboxFromEnv({ SANDBOX_SOCKET: "/run/gas-sandbox/helper.sock", ...extra }, { sessionId: "s", stateRoot: root, log: () => {} }).executor;
+  assert.equal(fromEnv({ GAS_NATIVE_FILE_TOOLS: "staged" }).stablePath, true);
+  assert.equal(fromEnv({}).stablePath, false);
 });
 
 test("inbox is imported again only when the host copy changed", async () => {
