@@ -571,6 +571,11 @@ export class SessionSandboxExecutor {
     }
   }
 
+  /** Whether this sandbox runs the lease: its directory may be ahead of the host's. */
+  holds(leaseId) {
+    return this.leases.has(leaseId);
+  }
+
   /** Syncs the lease's directory back to the host without releasing it. */
   syncLease(leaseId) {
     return this.#serial(() => this.#syncLease(leaseId));

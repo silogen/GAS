@@ -731,6 +731,29 @@ sizes and content hashes copied), `skipped`, `refused` (why nothing was copied
 when a source was named), `sync_error` when the source could not be synced
 first. Lineage fields of the acting lease. Never content.
 
+### 3.9.2 `axis.project_in`, `axis.project_out`
+
+A developer's checkout came into the work-root at the session door, or files
+of the work head went out to it (`gateway/project_door.js`). `lease_id` (the
+work-root for `in`, the head lease for `out`), `files`, `bytes`, `digest` (of
+the names, sizes and content hashes moved), and for `in` `skipped`. Lineage
+fields of the session. Never content.
+
+### 3.9.3 `axis.project_landed`
+
+What one pull did in the developer's checkout, as the session door's client
+reports it after the pull (`gateway/project_client.js`; `POST
+/session/project/landed`). `reported_by` is `client`: the gateway checks the
+receipt's shape, not its truth. `lease_id` (the head lease pulled from),
+`written`, `removed`, `kept` (conflicts not reported before: the checkout's
+file was left as it was), `reasons` (a count per conflict reason:
+`changed_in_checkout`, `exists_in_checkout`, `deleted_in_checkout`,
+`path_blocked`, `hooks_path`, `hook_config`, `git_config`), and
+`written_digest`, `removed_digest`, `kept_digest` (sha256 of the sorted
+names, with each written file's hash and each conflict's reason; null for an
+empty list). Sent for each pull that wrote, removed, or found a conflict not
+reported before. Lineage fields of the session. Never names or content.
+
 ### 3.10 `axis.catalog.admit`
 
 Session or turn admission of catalog roles (`tool_plane/catalog_session.js`):
