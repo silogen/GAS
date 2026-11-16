@@ -185,7 +185,13 @@ for (const s of answer.body?.signin_required ?? []) {
   console.error(`[session-door] ${s.server}: not offered in this session, you have not signed in to it; sign in with: ${s.command}`);
 }
 if (answer.status !== 200) {
-  console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}`);
+  const hint = {
+    user_mismatch: "this account is not a desk user of this gateway. An operator adds one with install_service_accounts.sh --add-desk-user, and the account logs in again",
+    session_belongs_to_another_user: "this gateway already has a session for another desk user. One gateway is one session",
+    desk_users_missing: "the gateway's desk-user list is missing or empty",
+    desk_users_unreadable: "the gateway cannot read its desk-user list",
+  }[answer.body?.error];
+  console.error(`[session-door] refused: ${answer.body?.error ?? `HTTP ${answer.status}`}${hint ? `; ${hint}` : ""}`);
   process.exit(1);
 }
 const unbound = answer.body?.unbound;

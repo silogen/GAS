@@ -9,7 +9,7 @@
 # witness (stack/witness/README.md) is what catches that.
 #
 #   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh \
-#     --desk-user <user> --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
+#     --desk-user <user> [--desk-user <user>]... --ledger-key <dir> --witness-url <url> --witness-pubkey <file> \
 #     --authority-manifest <manifest.json> --authority-anchors <anchors.json> \
 #     [--tpm-handle 0x81010021] [--microvm <dir>] [--helper <sandbox-helper>] \
 #     [--defenseclaw <halo-toolchain dir> | --no-defenseclaw] [--approver <user>]... \
@@ -22,6 +22,7 @@
 #     [--profile production|dev] [--harness vm|host] [--harness-argv '<JSON array>'] \
 #     [--unset KEY]... [--fresh | --upgrade] [--dry-run]
 #   sudo NODE="$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
+#   sudo bash stack/platforms/halo/install_service_accounts.sh --add-desk-user <user> [--add-desk-user <user>]... [--dry-run]
 #   sudo bash stack/platforms/halo/install_service_accounts.sh --uninstall
 #
 # Run it from a checkout you trust, after `npm ci` and the microVM build: it
@@ -43,6 +44,17 @@
 # --env lines and lines added by hand (FRONTIER_* and the like). A new
 # --env KEY=VALUE replaces one, --unset KEY drops one, and the old file stays
 # as gateway.env.previous. The plan names each kept setting, not its value.
+#
+# --desk-user may be repeated. Every account is a desk user of this one
+# gateway, and on an upgrade a --desk-user adds to the accounts already
+# installed rather than replacing them. Another account later, without a
+# re-install and without restarting the gateway:
+#   sudo bash stack/platforms/halo/install_service_accounts.sh --add-desk-user <user>
+# It puts the account in the session door's group, and in sign-in, the /mcp
+# token's group and the audit snapshots' group, and appends it to
+# /etc/gas/desk-users, which the running gateway reads on the next start. The
+# account logs in again first, so the new group applies. One gateway is still
+# one session: while another desk user's session is live, a start is refused.
 #
 # --port is the gateway's loopback port,
 # --defenseclaw-port DefenseClaw's API (its guardrail proxy takes the next
@@ -141,7 +153,8 @@
 #                       --harness vm also axis-channel, libaxis_channel.so and the
 #                       Claude harness tree
 #   /etc/gas            root: gateway.env (and gateway.env.previous) and broker.env
-#                       (0600, systemd reads them),
+#                       (0600, systemd reads them), desk-users (0644: one account
+#                       per line, read on every session start),
 #                       sandbox-helper.json, ledger-key.auth (gas-broker, 0600; the copy
 #                       in --ledger-key is removed), mcp-token (root:gas-users, 0640),
 #                       defenseclaw.token (gas, 0600), github-app.pem (gas-cred, 0600;
@@ -161,7 +174,7 @@
 #                       Firecracker VMMs; joins the kvm group), gas-policy (DefenseClaw),
 #                       gas-cred (the credential proxy); groups gas-users (may read the
 #                       /mcp token) and gas-audit (may read snapshots), both given to
-#                       --desk-user
+#                       every --desk-user
 #   socket groups       one per socket, holding its server and its one client:
 #                       gas-helper-socket (helper; gas), gas-broker-gateway (broker; gas),
 #                       gas-broker-helper (broker; gas-sandbox), gas-broker-proxy (broker;
@@ -171,14 +184,15 @@
 #                       --harness vm gas-channel-socket (gateway's channel; gas-sandbox).
 #                       Node cannot see a unix-socket caller's uid, so the group is the
 #                       whole check.
-#   session door        /run/gas-session/door.sock (gas:gas-session, 0660), where
-#                       --desk-user starts the gateway's session: gas-session holds gas
-#                       and --desk-user, and the gateway reads which uid asked with
-#                       SO_PEERCRED through /opt/gas/bin/gas-peercred (built here from
-#                       stack/shared/peercred.c). The session is that account's.
+#   session door        /run/gas-session/door.sock (gas:gas-session, 0660), where a
+#                       desk user starts the gateway's session: gas-session holds gas
+#                       and every --desk-user, and the gateway reads which uid asked
+#                       with SO_PEERCRED through /opt/gas/bin/gas-peercred (built here
+#                       from stack/shared/peercred.c). The session is that account's.
+#                       /etc/gas/desk-users names who of them may start it.
 #   sign-in             /run/gas-cred/signin.sock (gas-cred:gas-signin, 0660), with a person
 #                       server or --desk-secrets on: gas-signin holds gas-cred and
-#                       --desk-user, and the proxy reads who signs in the same way
+#                       every --desk-user, and the proxy reads who signs in the same way
 #   units               gas-broker, gas-sandbox, gas-policy, gas-gateway, gas-cred with an
 #                       App, a person server or --desk-secrets on, and gas-approver (install_approver.sh)
 #                       when --approver is given
@@ -218,7 +232,7 @@ uninstall(){
   echo "kept: $ETC (with the App key and the authority manifest), $BROKER (the ledger), $VAR, $AUDIT, $POLICY, $SANDBOX, the accounts, and gas-approver if installed"
 }
 
-DESK_USER="" LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC="" PROMOTE=""
+DESK_USER="" GIVEN_DESK_USERS=() ADD_DESK_USERS=() LEDGER_KEY="" WITNESS_URL="" WITNESS_PUB="" MICROVM="" HELPER="" DC_TOOLS="" NO_DC="" PROMOTE=""
 TPM_HANDLE="" GW_PORT="" DC_API_PORT="" PROFILE=""
 APP_ID="" APP_INSTALL="" APP_KEY="" CATALOG="" CRED_PORT="" SERVERS_FILE=""
 PUBLISH_REPO="" PUBLISH_ID="" PUBLISH_REF=""
@@ -231,7 +245,8 @@ while [ $# -gt 0 ]; do
     --fresh) WANT_MODE=fresh; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --unset) UNSET+=("$2"); shift 2 ;;
-    --desk-user) DESK_USER="$2"; shift 2 ;;
+    --desk-user) GIVEN_DESK_USERS+=("$2"); shift 2 ;;
+    --add-desk-user) ADD_DESK_USERS+=("$2"); shift 2 ;;
     --ledger-key) LEDGER_KEY="$2"; shift 2 ;;
     --tpm-handle) TPM_HANDLE="$2"; shift 2 ;;
     --witness-url) WITNESS_URL="$2"; shift 2 ;;
@@ -271,6 +286,70 @@ done
 uid_of(){ id -u "$1"; }
 gid_of(){ getent group "$1" | cut -d: -f3; }
 
+# A desk user is a person's login. A service account, or an account that can
+# reach a service socket or approve turns, is refused.
+check_desk_account(){
+  local u="$1" g
+  [[ "$u" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die "$u is not an account name the session door accepts"
+  id "$u" >/dev/null 2>&1 || die "no user $u"
+  case "$u" in
+    root|gas|gas-*) die "$u is not a desk user: it is a service account" ;;
+  esac
+  for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket gas-channel-socket gas-approvers; do
+    if id -nG "$u" | tr ' ' '\n' | grep -qx "$g"; then
+      die "$u is in group $g, so it could reach a GAS service's socket or files, or approve its own turns (gpasswd -d $u $g)"
+    fi
+  done
+}
+
+# Adds accounts to an installed gateway: groups and /etc/gas/desk-users. The
+# running gateway reads that file on the next start.
+add_desk_users(){
+  local file="$ETC/desk-users" names u got added=() current=() merged=()
+  [ -s "$OLD_GW" ] && [ -f "$UNITS/gas-gateway.service" ] || die "--add-desk-user: nothing is installed here (no $OLD_GW and gas-gateway unit); install first"
+  got="$(env_last "$OLD_GW" GATEWAY_DESK_USERS_FILE)"
+  [ "$got" = "$file" ] || die "--add-desk-user: this gateway reads '${got:-no desk-user list}' rather than $file. Upgrade it from this checkout first (install_service_accounts.sh --upgrade), then add the account"
+  if [ -e "$file" ]; then
+    names="$(desk_users_in "$file")" || die "cannot read $file"
+    [ -n "$names" ] || die "$file names no desk user"
+    mapfile -t current <<< "$names"
+  else
+    names="$(env_last "$OLD_GW" AXIS_USER)"
+    [ -n "$names" ] || die "--add-desk-user: no desk user in $OLD_GW (AXIS_USER) and no $file"
+    current=("$names")
+  fi
+  for u in "${current[@]}" "${ADD_DESK_USERS[@]}"; do
+    check_desk_account "$u"
+    case " ${merged[*]-} " in *" $u "*) ;; *) merged+=("$u") ;; esac
+  done
+  for u in "${ADD_DESK_USERS[@]}"; do
+    case " ${current[*]} " in *" $u "*) ;; *) added+=("$u") ;; esac
+  done
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "dry run: desk users would be: ${merged[*]}"
+    if [ "${#added[@]}" -eq 0 ]; then echo "dry run: ${ADD_DESK_USERS[*]} already a desk user"
+    else echo "dry run: would add ${added[*]} to gas-session, gas-users, gas-audit, and gas-signin when that group exists"; fi
+    echo "dry run: nothing changed. The same command without --dry-run does the above."
+    exit 0
+  fi
+  getent group gas-session >/dev/null || die "no group gas-session: the install is incomplete"
+  getent group gas-users >/dev/null || die "no group gas-users: the install is incomplete"
+  getent group gas-audit >/dev/null || die "no group gas-audit: the install is incomplete"
+  for u in "${merged[@]}"; do
+    usermod -aG gas-session,gas-users,gas-audit "$u"
+    if getent group gas-signin >/dev/null; then usermod -aG gas-signin "$u"; fi
+  done
+  install -d -m 0755 "$ETC"
+  write_desk_users "$file" "${merged[@]}"
+  chown root:root "$file"
+  echo "desk users: ${merged[*]}"
+  if [ "${#added[@]}" -eq 0 ]; then echo "already a desk user: ${ADD_DESK_USERS[*]}"
+  else echo "added: ${added[*]}"; fi
+  echo "Each added account logs in again before the session door's group applies."
+  echo "The running gateway reads $file on the next start, so this does not re-install and it does not restart the gateway."
+  echo "One gateway is one session. While another desk user's session is live, a start is refused (session_belongs_to_another_user)."
+}
+
 # --- fresh install or upgrade ---
 OLD_GW="$ETC/gateway.env" OLD_BROKER="$ETC/broker.env"
 MODE=fresh
@@ -279,17 +358,22 @@ case "$WANT_MODE:$MODE" in
   upgrade:fresh) die "--upgrade: nothing is installed here (no $OLD_GW and gas-gateway unit); install without --upgrade first" ;;
   fresh:upgrade) die "--fresh: GAS is installed here; --upgrade installs this checkout over it, keeping its settings (or --uninstall first)" ;;
 esac
+if [ "${#ADD_DESK_USERS[@]}" -gt 0 ]; then
+  [ -z "$WANT_MODE" ] && [ "${#GIVEN_DESK_USERS[@]}" -eq 0 ] && [ -z "${LEDGER_KEY}${WITNESS_URL}${WITNESS_PUB}${MICROVM}${HELPER}${DC_TOOLS}${NO_DC}${PROMOTE}${TPM_HANDLE}${GW_PORT}${DC_API_PORT}${PROFILE}${APP_ID}${APP_INSTALL}${APP_KEY}${CATALOG}${CRED_PORT}${SERVERS_FILE}${HARNESS}" ] && [ "${#APPROVERS[@]}" -eq 0 ] && [ "${#EXTRA_ENV[@]}" -eq 0 ] && [ "${#UNSET[@]}" -eq 0 ] \
+    || die "--add-desk-user only adds a desk user to the installed gateway (it may be repeated, with --dry-run). It is not an install or an upgrade"
+  add_desk_users
+  exit 0
+fi
 # The plan says where each value came from: a flag, the install, or the default.
 declare -A FROM=()
 given(){ local v; for v in "$@"; do [ -z "${!v}" ] || FROM[$v]=flag; done; }
-given DESK_USER LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS SELF_APPROVE
+given LEDGER_KEY WITNESS_URL WITNESS_PUB TPM_HANDLE GW_PORT DC_API_PORT PROFILE NO_DC HARNESS DESK_SECRETS SELF_APPROVE
 [ "${#APPROVERS[@]}" -eq 0 ] || FROM[APPROVERS]=flag
 installed(){ # VAR VALUE: VALUE for a flag the upgrade was not given
   [ -z "${!1}" ] && [ -n "$2" ] || return 0
   printf -v "$1" '%s' "$2"; FROM[$1]=installed
 }
 if [ "$MODE" = upgrade ]; then
-  installed DESK_USER "$(env_last "$OLD_GW" AXIS_USER)"
   [ ! -s "$ETC/ledger-key.auth" ] || installed LEDGER_KEY "$ETC"
   installed WITNESS_URL "$(env_last "$OLD_BROKER" LEDGER_WITNESS_URL)"
   [ ! -s "$ETC/witness-key.pub.pem" ] || installed WITNESS_PUB "$ETC/witness-key.pub.pem"
@@ -338,9 +422,29 @@ from_env(){ case " ${NEW_ENV[*]-} " in *" $1="*) echo "--env $1" ;; *) echo "the
 
 # --- what has to be there before anything changes ---
 command -v systemctl >/dev/null || die "systemd is required"
-[ -n "$DESK_USER" ] || die "--desk-user is required"
-id "$DESK_USER" >/dev/null 2>&1 || die "no user $DESK_USER"
-case "$DESK_USER" in root|gas|gas-*) die "--desk-user is the human's login account" ;; esac
+# The first --desk-user is who the toolchain is taken from. An upgrade keeps
+# every account already installed and adds any --desk-user given this time.
+DESK_USERS=()
+desk_add(){ local n; for n in "$@"; do [ -n "$n" ] || continue; case " ${DESK_USERS[*]-} " in *" $n "*) ;; *) DESK_USERS+=("$n") ;; esac; done; }
+if [ "$MODE" = upgrade ]; then
+  if [ -e "$ETC/desk-users" ]; then
+    names="$(desk_users_in "$ETC/desk-users")" || die "cannot read $ETC/desk-users"
+    [ -n "$names" ] || die "$ETC/desk-users names no desk user"
+    mapfile -t installed_desk <<< "$names"
+    desk_add "${installed_desk[@]}"
+  else
+    one="$(env_last "$OLD_GW" AXIS_USER)"
+    [ -z "$one" ] || desk_add "$one"
+  fi
+  [ "${#DESK_USERS[@]}" -eq 0 ] || FROM[DESK_USER]=installed
+fi
+if [ "${#GIVEN_DESK_USERS[@]}" -gt 0 ]; then
+  desk_add "${GIVEN_DESK_USERS[@]}"
+  if [ "${FROM[DESK_USER]:-}" = installed ]; then FROM[DESK_USER]="installed, and --desk-user"; else FROM[DESK_USER]=flag; fi
+fi
+[ "${#DESK_USERS[@]}" -gt 0 ] || die "--desk-user is required"
+for u in "${DESK_USERS[@]}"; do check_desk_account "$u"; done
+DESK_USER="${DESK_USERS[0]}"
 DESK_HOME="$(getent passwd "$DESK_USER" | cut -d: -f6)"
 TOOLS="$DESK_HOME/halo-toolchain"
 NODE="${NODE:-}"
@@ -434,7 +538,9 @@ if [ "$NO_DC" = 0 ]; then
   [ -d "$DC_TOOLS/repos/defenseclaw/policies" ] || die "no DefenseClaw rule packs in $DC_TOOLS/repos/defenseclaw"
 fi
 for u in ${APPROVERS[@]+"${APPROVERS[@]}"}; do
-  [ "$u" != "$DESK_USER" ] || die "--approver $u: the desk user's processes would approve their own turns"
+  for d in "${DESK_USERS[@]}"; do
+    [ "$u" != "$d" ] || die "--approver $u: the desk user's processes would approve their own turns"
+  done
 done
 case "$SELF_APPROVE" in off|ExecuteLocal|WriteCapable) ;; *) die "--self-approve is off, ExecuteLocal or WriteCapable, not $SELF_APPROVE" ;; esac
 [ "$SELF_APPROVE" = off ] || [ "${#APPROVERS[@]}" -gt 0 ] || die "--self-approve $SELF_APPROVE: the developer approves on the approver service, which needs --approver"
@@ -550,12 +656,6 @@ if [ -n "$servers_src" ] && has_person "$servers_src"; then PERSON=1; fi
 PROXY=0 SIGNIN=0
 if [ "$PERSON" = 1 ] || [ "$DESK" = 1 ]; then SIGNIN=1; fi
 if [ "$CRED" = 1 ] || [ "$SIGNIN" = 1 ]; then PROXY=1; fi
-SOCKET_GROUPS="gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket gas-channel-socket"
-for g in gas gas-broker gas-sandbox gas-cred $SOCKET_GROUPS; do
-  if id -nG "$DESK_USER" | tr ' ' '\n' | grep -qx "$g"; then
-    die "$DESK_USER is in group $g, so it could reach a GAS service's socket or files (gpasswd -d $DESK_USER $g)"
-  fi
-done
 for p in "$GW_PORT" "$DC_API_PORT" "$CRED_PORT"; do
   [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1024 ] && [ "$p" -lt 65535 ] || die "port $p: want 1025-65534"
 done
@@ -632,7 +732,7 @@ if [ "$MODE" = upgrade ]; then
 else
   say "fresh install, from $NEW_REF"
 fi
-plan "desk user" "$DESK_USER $(src DESK_USER)"
+plan "desk users" "${DESK_USERS[*]} $(src DESK_USER)"
 plan "ledger key" "$LEDGER_KEY $(src LEDGER_KEY), TPM handle $TPM_HANDLE $(src TPM_HANDLE)"
 plan "witness" "$WITNESS_URL $(src WITNESS_URL), key $WITNESS_PUB $(src WITNESS_PUB)"
 plan "profile" "$PROFILE $(src PROFILE)"
@@ -775,10 +875,11 @@ if [ "$HARNESS" = vm ]; then
 elif getent group gas-channel-socket >/dev/null; then
   socket_group gas-channel-socket gas
 fi
-# The session door's group says who may reach it; the kernel says who asked.
-socket_group gas-session gas "$DESK_USER"
+# The session door's group says who may open it; the kernel says who asked,
+# and desk-users says which of them may start the session.
+socket_group gas-session gas "${DESK_USERS[@]}"
 # The same for the credential proxy's sign-in socket.
-[ "$SIGNIN" = 0 ] || socket_group gas-signin gas-cred "$DESK_USER"
+[ "$SIGNIN" = 0 ] || socket_group gas-signin gas-cred "${DESK_USERS[@]}"
 for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   dev="${pair%%:*}" who="${pair#*:}"
   [ -e "$dev" ] || continue
@@ -788,7 +889,7 @@ for pair in /dev/kvm:gas-sandbox /dev/tpmrm0:gas-broker; do
   # Earlier installs gave the gateway's account the VMMs' group and the TPM's.
   if id -nG gas | tr ' ' '\n' | grep -qx "$g"; then gpasswd -d gas "$g" >/dev/null; fi
 done
-usermod -aG gas-users,gas-audit "$DESK_USER"
+for u in "${DESK_USERS[@]}"; do usermod -aG gas-users,gas-audit "$u"; done
 
 say "stopping the services while their files change"
 systemctl stop gas-gateway.service gas-cred.service gas-sandbox.service gas-policy.service 2>/dev/null || true
@@ -834,6 +935,8 @@ rm -rf "$OPT.old"
 
 say "config in $ETC"
 install -d -m 0755 "$ETC"
+write_desk_users "$ETC/desk-users" "${DESK_USERS[@]}"
+chown root:root "$ETC/desk-users"
 if [ "$(realpath "$LEDGER_KEY")" = "$ETC" ]; then
   chown gas-broker:gas-broker "$ETC/ledger-key.auth"; chmod 0600 "$ETC/ledger-key.auth"; chmod 0644 "$ETC/ledger-key.pub.pem"
 else
@@ -841,7 +944,7 @@ else
   install -m 0644 "$LEDGER_KEY/ledger-key.pub.pem" "$ETC/ledger-key.pub.pem"
   if cmp -s "$LEDGER_KEY/ledger-key.auth" "$ETC/ledger-key.auth"; then
     rm -f "$LEDGER_KEY/ledger-key.auth"
-    echo "moved ledger-key.auth into $ETC: with it, $DESK_USER could sign checkpoints with the ledger key"
+    echo "moved ledger-key.auth into $ETC: with it, a desk user could sign checkpoints with the ledger key"
   fi
 fi
 [ "$(realpath "$WITNESS_PUB")" = "$ETC/witness-key.pub.pem" ] || install -m 0644 "$WITNESS_PUB" "$ETC/witness-key.pub.pem"
@@ -875,7 +978,7 @@ if [ "$CRED" = 1 ]; then
     install -o gas-cred -g gas-cred -m 0600 "$APP_KEY" "$ETC/github-app.pem"
     if cmp -s "$APP_KEY" "$ETC/github-app.pem"; then
       rm -f "$APP_KEY"
-      echo "moved the App key into $ETC: with it, $DESK_USER could mint push tokens for the App's repositories"
+      echo "moved the App key into $ETC: with it, a desk user could mint push tokens for the App's repositories"
     fi
   fi
   chown gas-cred:gas-cred "$ETC/github-app.pem"; chmod 0600 "$ETC/github-app.pem"
@@ -1223,9 +1326,9 @@ fi)
   ledger      $BROKER/audit.db, written by gas-broker alone    logs: journalctl -u gas-broker -f
 $(if [ "$HARNESS" = vm ]; then
   echo "  harness     vm: the session microVM starts $(printf '%s' "$HARNESS_ARGV" | cut -c1-60)... as uid 10000"
-  echo "              once $DESK_USER starts the session (HARNESS_IN_VM=1; --harness-argv to change it)"
+  echo "              once a desk user starts the session (HARNESS_IN_VM=1; --harness-argv to change it)"
 else
-  echo "  harness     host: Claude Code runs as $DESK_USER on this machine, its tool calls in the session microVM (HARNESS_IN_VM=0)"
+  echo "  harness     host: Claude Code runs on this machine as the desk user who started the session, its tool calls in the session microVM (HARNESS_IN_VM=0)"
 fi)
 $(if [ "$CRED" = 1 ]; then
   echo "  publish     gas-cred holds the App key for $dest; git hop 127.0.0.1:$CRED_PORT, logs: journalctl -u gas-cred -f"
@@ -1233,24 +1336,27 @@ else
   echo "  publish     none: no GitHub App (--github-app-id, --github-app-installation, --github-app-key)"
 fi)
 $(if [ "$PERSON" = 1 ]; then
-  echo "  sign-in     as $DESK_USER, once per \"auth\": \"person\" server, before the session that uses it:"
+  echo "  sign-in     as a desk user (${DESK_USERS[*]}), once per \"auth\": \"person\" server, before the session that uses it:"
   echo "              $OPT/bin/node $OPT/stack/scripts/gas_signin.mjs <server>   (and --status, --signout <server>)"
   echo "              (group gas-signin: log in again first; gas-cred keeps the tokens in /var/lib/gas-cred)"
 fi)
-  desk MCP    as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/gas_mcp.mjs add --name <name> --url https://...$([ "$DESK" = 0 ] || echo " [--header <name>]")
+  desk MCP    as a desk user: $OPT/bin/node $OPT/stack/scripts/gas_mcp.mjs add --name <name> --url https://...$([ "$DESK" = 0 ] || echo " [--header <name>]")
               (and list, remove --name <name>); a mid-session add needs GAS_DESK_MCP_ORIGINS in gateway.env (--env)$([ "$DESK" = 1 ] || echo "
               --desk-secrets on lets a desk server take a header such as an API key")
-  session     as $DESK_USER: $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
+  session     as a desk user (${DESK_USERS[*]}): $OPT/bin/node $OPT/stack/scripts/session_door.mjs start --door /run/gas-session/door.sock
               (group gas-session: log in again first; the gateway runs nothing until then,
               and the session is the account the kernel names; --new-work for new work
-              or --resume <root> for one of $DESK_USER's while the ledger holds live work)
-  /mcp token  $ETC/mcp-token (group gas-users: $DESK_USER logs in again to read it); model
+              or --resume <root> for one of that account's while the ledger holds live work.
+              One gateway is one session: another desk user is refused while it is live)
+  /mcp token  $ETC/mcp-token (group gas-users: a desk user logs in again to read it); model
               calls need it too, so a client sends ANTHROPIC_AUTH_TOKEN="\$(cat $ETC/mcp-token)"
               with ANTHROPIC_BASE_URL=http://127.0.0.1:$GW_PORT, or gets 401 (and every
               call gets 403 session_not_started until the session is started, above)
+  another     sudo bash $OPT/stack/platforms/halo/install_service_accounts.sh --add-desk-user <user>
+              adds a desk user without a re-install; that account logs in again
   upgrade     from a newer checkout: ./install.sh --toolchain, then
               sudo NODE="\$(command -v node)" bash stack/platforms/halo/install_service_accounts.sh --upgrade [--dry-run]
   snapshots   $AUDIT/audit.db (group gas-audit), e.g.
               AUDIT_DB=$AUDIT/audit.db LEDGER_WITNESS_URL=$WITNESS_URL node $OPT/stack/scripts/ledger_checkpoint.mjs verify
-  check it    as $DESK_USER: GAS_PORT=$GW_PORT bash $OPT/stack/platforms/halo/probe_service_accounts.sh
+  check it    as a desk user: GAS_PORT=$GW_PORT bash $OPT/stack/platforms/halo/probe_service_accounts.sh
 EOF

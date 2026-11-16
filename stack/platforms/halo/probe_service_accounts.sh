@@ -14,6 +14,8 @@
 # and gas-sandbox: then the desk user must not reach it, and no TCP port either;
 # the session door's answer below is what shows the gateway up.
 set -uo pipefail
+# shellcheck source=service_env.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/service_env.sh"
 
 [ "$(id -u)" != 0 ] || { echo "run as the desk user, not root" >&2; exit 2; }
 PORT="${GAS_PORT:-13400}"
@@ -127,9 +129,19 @@ if [ -e /etc/systemd/system/gas-approver.service ]; then
 else
   expect_group gas-broker-approver gas-broker
 fi
-expect_group gas-session gas "$(id -un)"
-! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
 [ "$VM" = 0 ] || expect_group gas-channel-socket gas gas-sandbox
+# gas-session holds gas and every desk user. An install from before desk-users
+# held gas and the one account running this probe.
+if [ -r /etc/gas/desk-users ]; then
+  mapfile -t desks < <(desk_users_in /etc/gas/desk-users)
+  [ "${#desks[@]}" -gt 0 ] && ok "desk users: ${desks[*]}" || bad "/etc/gas/desk-users names no desk user"
+  expect_group gas-session gas "${desks[@]}"
+  printf '%s\n' "${desks[@]}" | grep -qx "$(id -un)" && ok "$(id -un) is a desk user" || bad "$(id -un) is not listed in /etc/gas/desk-users"
+  ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "${desks[@]}"
+else
+  expect_group gas-session gas "$(id -un)"
+  ! cred_sets CREDENTIAL_SIGNIN_SOCK || expect_group gas-signin gas-cred "$(id -un)"
+fi
 in_group=0
 for g in gas gas-broker gas-sandbox gas-cred gas-helper-socket gas-broker-gateway gas-broker-helper gas-broker-proxy gas-broker-approver gas-ticket-socket gas-channel-socket; do
   if id -nG | tr ' ' '\n' | grep -qx "$g"; then bad "$(id -un) is in group $g, so it could reach a GAS socket or file"; in_group=1; fi

@@ -12,12 +12,12 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { connect as connectSocket, createServer as createNetServer } from "node:net";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { askDeskMcp, askSessionDoor, createSessionDoor, holdLine, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
+import { askDeskMcp, askSessionDoor, createSessionDoor, deskUserNames, holdLine, loadDeskUsers, openDoorTerminal, sessionDoorFromEnv } from "./session_door.js";
 import { encodeFrame, FRAME, FrameReader, readAnswer } from "../isolation_sandbox/client/terminal.js";
 import { createDoorTerminal } from "./door_terminal.js";
 import { createUnifiedGateway } from "./unified_server.js";
@@ -86,12 +86,17 @@ async function withDoor(fn, { env = {}, ownUid = 990, onStart = null, terminal =
 test("sessionDoorFromEnv: off without GATEWAY_SESSION_DOOR; AXIS_USER names the desk; the system layout keeps the gateway's own account out", () => {
   assert.equal(sessionDoorFromEnv({}), null);
   assert.deepEqual(sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/run/gas-session/door.sock", GATEWAY_SESSION_DOOR_GID: "977", AXIS_USER: "alice" }), {
-    path: "/run/gas-session/door.sock", gid: 977, deskUser: "alice", refuseOwnUid: true,
+    path: "/run/gas-session/door.sock", gid: 977, deskUser: "alice", deskUsersFile: null, refuseOwnUid: true,
   });
   const dev = sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/tmp/d.sock", GAS_LAYOUT: "user" });
   assert.equal(dev.gid, null);
   assert.equal(dev.deskUser, null);
+  assert.equal(dev.deskUsersFile, null);
   assert.equal(dev.refuseOwnUid, false);
+  assert.equal(
+    sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/d.sock", GATEWAY_DESK_USERS_FILE: "  /etc/gas/desk-users  " }).deskUsersFile,
+    "/etc/gas/desk-users",
+  );
   assert.throws(() => sessionDoorFromEnv({ GATEWAY_SESSION_DOOR: "/tmp/d.sock", GATEWAY_SESSION_DOOR_GID: "gas-session" }), /not a gid/);
 });
 
@@ -329,6 +334,80 @@ test("holdLine words the hold for the session's user", () => {
     holdLine({ ...h, state: "expired", decided_at: "2026-11-12T12:11:07Z" }),
     "turn 3: WriteCapable (Remediation) not approved (expired) at 2026-11-12T12:11:07Z: the turn stays ReadOnly",
   );
+});
+
+test("deskUserNames and loadDeskUsers: comments and blanks ignored, a bad line or a missing file refuses", () => {
+  assert.deepEqual(deskUserNames("# desk\n\nalice\nbob\nalice\n"), { names: ["alice", "bob"] });
+  assert.deepEqual(deskUserNames(""), { error: "desk_users_missing" });
+  assert.deepEqual(deskUserNames("# only a comment\n"), { error: "desk_users_missing" });
+  assert.deepEqual(deskUserNames("alice bob\n"), { error: "desk_users_unreadable" });
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  try {
+    assert.equal(loadDeskUsers(join(dir, "missing")).error, "desk_users_missing");
+    const file = join(dir, "desk-users");
+    writeFileSync(file, "alice\n");
+    assert.deepEqual(loadDeskUsers(file), { names: ["alice"] });
+    if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+      chmodSync(file, 0);
+      try {
+        assert.equal(loadDeskUsers(file).error, "desk_users_unreadable");
+      } finally {
+        chmodSync(file, 0o644);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a desk-users file names every account that may start, and the next start reads a rewrite", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  const file = join(dir, "desk-users");
+  writeFileSync(file, "alice\n");
+  try {
+    await withDoor(async ({ door, kernel, ask }) => {
+      kernel.set({ uid: 1002, pid: 4 });
+      let r = await ask(true);
+      assert.equal(r.status, 403);
+      assert.equal(r.body.error, "user_mismatch", "AXIS_USER does not add an account the file leaves out");
+      assert.equal(door.isBound(), false);
+      writeFileSync(file, "# desk users\n\nalice\nbob\n");
+      r = await ask(true);
+      assert.equal(r.status, 200);
+      assert.equal(r.body.user, "bob");
+      assert.equal(r.body.uid, 1002);
+    }, { env: { AXIS_USER: "alice", GATEWAY_DESK_USERS_FILE: file } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a second listed desk user is refused while the first caller's session is live", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "desk-users-"));
+  const file = join(dir, "desk-users");
+  writeFileSync(file, "alice\nbob\n");
+  try {
+    await withDoor(async ({ kernel, ask }) => {
+      kernel.set({ uid: 1001, pid: 5 });
+      assert.equal((await ask(true)).status, 200);
+      kernel.set({ uid: 1002, pid: 6 });
+      const r = await ask(true);
+      assert.equal(r.status, 403);
+      assert.equal(r.body.error, "session_belongs_to_another_user");
+    }, { env: { GATEWAY_DESK_USERS_FILE: file } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing desk-users file refuses the start, including AXIS_USER", async () => {
+  await withDoor(async ({ door, kernel, ask }) => {
+    kernel.set({ uid: 1001, pid: 7 });
+    const r = await ask(true);
+    assert.equal(r.status, 403);
+    assert.equal(r.body.error, "desk_users_missing");
+    assert.equal(door.isBound(), false);
+  }, { env: { AXIS_USER: "alice", GATEWAY_DESK_USERS_FILE: join(tmpdir(), `no-desk-users-${process.pid}`) } });
 });
 
 test("root, the gateway's own account, an unknown uid, an unreadable peer and anyone but AXIS_USER are refused, and bind nothing", async () => {
